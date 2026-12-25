@@ -39,7 +39,9 @@ async function liveCounts(ls) {
     let hasPublish = robotStreamerService._activePublish?.has(ls.id);
     try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
     const rsActive = !!(hasBridge || hasPublish);
-    let externalComplete = !rsActive || (Number.isSafeInteger(rsVc) && rsVc >= 0);
+    // RobotStreamer on with no count from it in the last two minutes (its poll failing, slow, or not run yet): its count is
+    // unknown (null, added as 0), so the total is a floor, not every place counted.
+    let externalComplete = !rsActive || robotStreamerService.hasRsViewerCount(ls.user_id, slotId);
     const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId);
     if (ext && ext.complete === false) externalComplete = false;
     // OpenRestream destinations of this slot (12-16, the owner: viewers by destination): platforms the legacy
