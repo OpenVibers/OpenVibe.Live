@@ -144,7 +144,9 @@ test('held-not-published', async () => {
     transcribe.transcribeMediaDetailed = async () => ({ text: 'Welcome everyone.', segments: SEGMENTS, ok: true });
     principal.serviceHeaders = async () => ({ Authorization: 'Bearer test-service-token' });
     media.signedMediaUrl = async (kind, id) => ({ url: `https://openvibe.media/${kind}/${id}?signature=test` });
-    media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, duration_seconds: 1 });
+    // Public recordings: the local overview pass asks Media first and waits while it cannot say (frame-visibility.js, #1894).
+    media.getVod = async (id) => ({ id, status: 'ready', user_id: 7, duration_seconds: 1, visibility: 'public' });
+    media.getClip = async (id) => ({ id, status: 'ready', user_id: 7, duration_seconds: 1, visibility: 'public' });
     media.getObjectV2 = async () => ({ id: 'med_resolved000000000000809' });
     const originalFetch = global.fetch;
     global.fetch = async (url, opts) => {
