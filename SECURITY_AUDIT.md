@@ -105,7 +105,7 @@ validation, private VOD cache leak, HTTP-FLV bound to loopback, admin bans never
 
 ## 5. Next hardening steps
 
-1. Rotate every `managed_streams.stream_key` after the serializer fix is deployed. Since migration 0076 the database
+1. Rotate every `managed_streams.stream_key` after the serializer fix is deployed. Since migration 0082 the database
    stamps every key write (`stream_key_set_at`), and the owner's `GET /api/admin/security/stream-key-exposure` lists
    the slots with no key written since the fix (never the keys): each stays listed until its streamer presses
    "New key". It changes nothing; `verified: true` means no slot can still hold a key that was public.

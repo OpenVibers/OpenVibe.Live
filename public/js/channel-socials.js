@@ -107,7 +107,8 @@
             if (card.dataset.loaded) return;
             card.dataset.loaded = '1';
             const i = card.dataset.i;
-            fetch(`/api/social/preview/${encodeURIComponent(username)}/${i}`, { headers: { Accept: 'application/json' } })
+            card._ovPreview = `/api/social/preview/${encodeURIComponent(username)}/${i}`;
+            fetch(card._ovPreview, { headers: { Accept: 'application/json' } })
                 .then((r) => (r.ok ? r.json() : null)).then((p) => fill(card, links[i], p)).catch(() => {});
         };
         const all = host.querySelectorAll('.ch-social-card');
@@ -118,18 +119,44 @@
         } else all.forEach(load);
     }
 
+    // A live card whose cover is missing, or failed to load, asks for its preview again while it stays on the page (review,
+    // 12-21): a restream Kick has not snapshotted gets OpenVibe's own live frame once the restream is up. 30 s (the
+    // preview's cache for such a card), then longer, at most every 5 minutes; nothing while the tab is hidden.
+    const RECOVER_MS = [30000, 60000, 120000, 300000];
+    function recover(card, link) {
+        if (card._ovRecover || !card._ovPreview) return;
+        const n = card._ovRecoverN || 0;
+        card._ovRecover = setTimeout(function ovRecoverCover() {
+            card._ovRecover = null;
+            if (!card.isConnected) return;
+            if (document.hidden) { recover(card, link); return; }
+            card._ovRecoverN = n + 1;
+            fetch(card._ovPreview, { headers: { Accept: 'application/json' }, cache: 'no-cache' })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((p) => { if (!card.isConnected) return; if (p) fill(card, link, p); else recover(card, link); })
+                .catch(() => { if (card.isConnected) recover(card, link); });
+        }, RECOVER_MS[Math.min(n, RECOVER_MS.length - 1)]);
+    }
+
     function fill(card, link, p) {
         if (!p || p.error || p.disabled) return;
         const body = card.querySelector('.ch-social-body');
         const bits = [];
-        if (p.live && p.live.live) {
-            card.querySelector('.ch-social-live').hidden = false;
-            card.classList.add('is-live');
-            if (p.live.thumbnail) bits.push(`<a class="ch-social-livethumb" href="${escH(link.url)}" target="_blank" rel="noopener"><img src="${escH(p.live.thumbnail)}" alt="" loading="lazy">${p.live.viewers != null ? `<span><i class="fa-solid fa-eye"></i> ${escH(Number(p.live.viewers).toLocaleString())}</span>` : ''}</a>`);
+        const live = !!(p.live && p.live.live);
+        // The LIVE badge follows the latest answer: a card that asked again may hear the stream ended.
+        const badge = card.querySelector('.ch-social-live');
+        if (badge) badge.hidden = !live;
+        card.classList.toggle('is-live', live);
+        // The viewer count stands on its own line when there is no cover, so a missing or failed picture never takes
+        // the count with it (review, 12-21); over a cover it sits in the picture's corner.
+        const count = live && p.live.viewers != null ? `<span class="ch-social-livecount"><i class="fa-solid fa-eye" aria-hidden="true"></i> ${escH(Number(p.live.viewers).toLocaleString())}</span>` : '';
+        if (live) {
+            if (p.live.thumbnail) bits.push(`<a class="ch-social-livethumb" href="${escH(link.url)}" target="_blank" rel="noopener"><img src="${escH(p.live.thumbnail)}" alt="" loading="lazy">${count}</a>`);
+            else if (count) bits.push(`<p class="ch-social-livemeta">${count}</p>`);
             if (p.live.title) bits.push(`<p class="ch-social-livetitle">${escH(p.live.title)}</p>`);
         }
         // OpenVibe's card (12-15): the person's picture takes the icon's place, the counts sit by their name as chips, and
-        // what they wear is an inventory grid; no line under the header that only says it again.
+        // their inventory is a grid; no line under the header that only says it again.
         if (link.kind === 'openvibe' && (p.image || (p.chips || []).length || (p.tiles || []).length)) {
             const ico = card.querySelector('.ch-social-ico');
             if (ico && p.image) { ico.classList.add('has-face'); ico.innerHTML = `<img src="${escH(p.image)}" alt="" loading="lazy">`; }
@@ -137,11 +164,11 @@
             if (id && (p.chips || []).length && !id.querySelector('.ch-social-chips')) id.insertAdjacentHTML('beforeend', `<span class="ch-social-chips">${p.chips.map((c) => `<span>${escH(c)}</span>`).join('')}</span>`);
             const tiles = (p.tiles || []).map((t) => {
                 const tip = `${t.name}${t.kind ? ` · ${t.rarity.charAt(0).toUpperCase() + t.rarity.slice(1)} ${t.kind.toLowerCase()}` : ''}`;
-                const pic = t.image ? `<img src="${escH(/^https:\/\/openvibe\.media\/o\//.test(t.image) ? `${t.image}?w=96&fmt=webp` : t.image)}" alt="" loading="lazy">` : `<i class="fa-solid fa-gem" aria-hidden="true"></i>`;
+                const pic = t.image ? `<img src="${escH(/^https:\/\/openvibe\.media\/o\//.test(t.image) ? `${t.image}?w=96&fmt=webp` : t.image)}" alt="" loading="lazy">` : (t.emoji ? `<span class="ch-social-tile-emoji" aria-hidden="true">${escH(t.emoji)}</span>` : `<i class="fa-solid fa-gem" aria-hidden="true"></i>`);
                 return `<a class="ch-social-tile" data-rarity="${escH(t.rarity)}" href="${escH(t.url || link.url)}" target="_blank" rel="noopener" title="${escH(tip)}" aria-label="${escH(tip)}" data-ov-tip="${escH(tip)}">${pic}</a>`;
             });
-            if (p.more && p.more.count) tiles.push(`<a class="ch-social-tile is-more" href="${escH(p.more.url || link.url)}" target="_blank" rel="noopener" title="Their whole inventory">+${escH(String(p.more.count))}</a>`);
-            if (tiles.length) bits.push(`<div class="ch-social-tiles" role="list" aria-label="What they wear">${tiles.join('')}</div>`);
+            if (p.more && p.more.count) tiles.push(`<a class="ch-social-tile is-more" href="${escH(p.more.url || link.url)}" target="_blank" rel="noopener" title="Their whole inventory">+${escH(String(p.more.count))}${p.more.plus ? '+' : ''}</a>`);
+            if (tiles.length) bits.push(`<div class="ch-social-tiles" role="list" aria-label="Their inventory">${tiles.join('')}</div>`);
         } else if ((p.title && p.title.trim().toLowerCase() !== String(link.name || '').trim().toLowerCase() && p.title.trim().replace(/^@/, '').toLowerCase() !== String(link.handle || '').replace(/^@/, '').toLowerCase()) || p.subtitle) {
             bits.push(`<div class="ch-social-meta">${p.image && !(p.live && p.live.live) ? `<img class="ch-social-avatar" src="${escH(p.image)}" alt="" loading="lazy">` : ''}<div>${p.title ? `<b>${escH(p.title)}</b>` : ''}${p.subtitle ? `<small>${escH(p.subtitle)}</small>` : ''}</div></div>`);
         }
@@ -150,6 +177,19 @@
         }
         if (p.embed) bits.push(`<button type="button" class="btn btn-sm btn-outline ch-social-embed-btn"><i class="fa-brands fa-x-twitter"></i> Show recent posts</button>`);
         body.innerHTML = bits.join('');
+        // A live cover that does not load (an ended stream's frame answers 404, never an archive picture) must not sit
+        // on screen as a broken image: the picture goes, the count takes its own line, LIVE and the title stay, and the
+        // card asks again for a cover (review, 12-20 and 12-21).
+        const liveImg = body.querySelector('.ch-social-livethumb img');
+        if (liveImg) {
+            liveImg.addEventListener('load', () => { card._ovRecoverN = 0; }, { once: true });
+            liveImg.addEventListener('error', () => {
+                const tile = liveImg.closest('.ch-social-livethumb');
+                if (!tile || !tile.isConnected) return;
+                if (count) { const line = document.createElement('p'); line.className = 'ch-social-livemeta'; line.innerHTML = count; tile.replaceWith(line); } else tile.remove();
+                recover(card, link);
+            }, { once: true });
+        } else if (live) recover(card, link);
         const btn = body.querySelector('.ch-social-embed-btn');
         if (btn) btn.addEventListener('click', () => {
             const f = document.createElement('iframe');

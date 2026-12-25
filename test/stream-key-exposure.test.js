@@ -1,6 +1,6 @@
 /**
  * Stream keys exposed until 2026-09-17 (SECURITY_AUDIT.md §2): the owner can see which slots have not had a new key
- * since. The database stamps every key write (migration 0076), so a slot made before that record began stays listed
+ * since. The database stamps every key write (migration 0082), so a slot made before that record began stays listed
  * until its key changes, a stamp cannot be set without changing the key, and a failed read is never "all clear".
  * The real migrated database and the real admin router; only sign-in is stubbed (`x-test-user` header).
  *

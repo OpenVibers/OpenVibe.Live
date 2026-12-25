@@ -200,7 +200,7 @@ async function _tick() {
     _busy = true;
     try {
         let streams = [];
-        try { streams = await db.getLiveStreams() || []; } catch { /* */ }
+        try { streams = await db.getListedStreams() || []; } catch { /* */ }
         for (const s of streams) { await _checkLiveStream(s); } // serial → bounded Media load
     } finally { _busy = false; }
 }

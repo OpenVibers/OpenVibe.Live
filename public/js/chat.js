@@ -1432,6 +1432,15 @@ function _chatCacheRead(room) {
         const v = JSON.parse(raw);
         if (!v || !v.data || !Array.isArray(v.data.messages)) return null;
         if (Date.now() - (v.at || 0) > 3 * 86400000) return null; // older than three days: not worth showing
+        // A kept line whose expiry has passed since (the sweep's delete came while this page was away) is neither
+        // painted nor kept: judged by this browser's clock, as the copy is only a head start the fetch then replaces.
+        const now = Date.now(), live = (rows) => (Array.isArray(rows) ? rows.filter((m) => !_chatLineExpired(m, now)) : rows);
+        const messages = live(v.data.messages), globalMsgs = live(v.globalMsgs);
+        if (messages.length !== v.data.messages.length || (Array.isArray(globalMsgs) && globalMsgs.length !== v.globalMsgs.length)) {
+            v.data.messages = messages;
+            if (Array.isArray(globalMsgs)) v.globalMsgs = globalMsgs;
+            try { localStorage.setItem(_chatCacheKey(room), JSON.stringify(v)); } catch { /* the copy is optional */ }
+        }
         return v;
     } catch { return null; }
 }
@@ -2277,6 +2286,7 @@ function handleChatMessage(msg) {
             _applyChatEmbeds(msg);
             break;
         case 'chat':
+            if (_chatLineExpired(msg)) break;   // already past its expiry: never drawn, never spoken
             addChatMessage(msg);
             // Self-mode TTS: speak every incoming chat message via browser synthesis
             // Only use broadcast TTS when viewing own channel chat
@@ -2466,6 +2476,7 @@ function handleChatMessage(msg) {
             break;
         }
         case 'tts':
+            if (_chatLineExpired(msg)) break;
             // Shown as a chat line too (people heard /tts and saw nothing); speaking below is unchanged.
             addChatMessage({ ...msg, type: 'chat', message_type: 'tts' });
             // Legacy browser-side TTS (Self TTS mode)
@@ -3362,7 +3373,11 @@ function _chatEventOf(m) {
         const streamerUsername = meta && typeof meta.username === 'string' && meta.username ? meta.username : null;
         const name = (live && live[1]) || (meta && meta.name) || streamerUsername || 'Someone';
         const key = subject ? `live-subj:${subject}` : streamerUsername ? `live-user:${streamerUsername.toLowerCase()}` : `live-row:${m.id}`;
-        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb: _chatEvThumb(meta && meta.thumb) };
+        const thumb = _chatEvThumb(meta && meta.thumb);
+        // The stream it announced (12-23): Live names its first frame first-<stream id>.jpg; a channel's own row also
+        // carries the stream, a global one does not. Its card asks whether that broadcast is still on.
+        const sid = Number((/\/api\/thumbnails\/first-(\d{1,12})\.jpg$/.exec(thumb || '') || [])[1]) || (!m.is_global && Number(m.stream_id)) || 0;
+        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb, streamId: Number.isSafeInteger(sid) && sid > 0 ? sid : null };
     }
     const rd = text.match(_CHAT_EV_RUNDOWN_RE);
     if ((meta && meta.rundown_episode) || rd) {
@@ -3392,6 +3407,8 @@ function _chatEvCss() {
     // streamer's picture with the live ring round it, who and what in one line with the time after it, and a small
     // Watch or Read. The whole row opens it (the button's own link is stretched over the card), so the button can be
     // small without being hard to hit; the link's own menu copies its address.
+    // 12-23 (the owner at 1280 px: names cut to "i…", "T…"): the name comes first, on its own line the card's width,
+    // with "is live" (or "stream ended") and the time small under it; the picture gives way under 380 px.
     st.textContent = `.chat-msg.system.chat-ev,.chat-msg.system.chat-ev *{font-style:normal}
 .chat-ev{--ev:var(--accent,#3b82f6);--ev-ink:var(--on-accent,#fff);container-type:inline-size;position:relative;flex-shrink:0;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:0 8px;min-height:36px;margin:6px 0;padding:3px 5px 3px 4px;border-radius:999px;border:1px solid color-mix(in srgb,var(--ev) 26%,transparent);background:linear-gradient(90deg,color-mix(in srgb,var(--ev) 13%,transparent),color-mix(in srgb,var(--ev) 3%,transparent) 75%);color:var(--text-secondary,#a8b3c4);font-size:.84rem;line-height:1.3;transition:border-color .15s ease,background-color .15s ease}
 .chat-ev:hover{border-color:color-mix(in srgb,var(--ev) 55%,transparent)}
@@ -3423,8 +3440,22 @@ html[data-ov-motion=off] .chat-ev--fresh .chat-ev-icon::after{animation:none;opa
 .chat-ev-cta i{font-size:.68rem}
 .chat-ev:hover .chat-ev-cta{filter:brightness(1.1)}.chat-ev:active .chat-ev-cta{transform:scale(.95)}
 .chat-ev-cta:focus-visible{outline:2px solid var(--ev);outline-offset:2px}
+.chat-ev-cta[hidden]{display:none}
+.chat-ev--asking .chat-ev-cta{opacity:0}
+.chat-ev--live.chat-ev--over{--ev:var(--text-muted,#7d8aa0);--ev-ink:var(--text-primary,#e6edf7)}
+.chat-ev--over .chat-ev-what{color:var(--text-muted,#7d8aa0)}
+.chat-ev-replay{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:0 11px;border-radius:999px;border:1px solid var(--border,#1f2d47);background:var(--bg-card,transparent);color:var(--text-primary,#e6edf7);font-weight:700;font-size:.75rem;text-decoration:none;white-space:nowrap}
+.chat-ev-replay::after{content:'';position:absolute;inset:-4px 0}
+.chat-ev-replay i{font-size:.68rem}
+.chat-ev-replay:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:2px}
 @container (max-width:230px){.chat-ev-cta{padding:0;width:28px;justify-content:center;font-size:0}.chat-ev-cta i{font-size:.7rem}.chat-ev-meta{display:none}.chat-ev-thumb{display:none}}
 .chat-ev--here{grid-template-columns:auto minmax(0,1fr);min-height:30px}.chat-ev--here .chat-ev-icon{width:22px;height:22px}
+.chat-ev--live .chat-ev-line{flex-wrap:wrap}.chat-ev--live .chat-ev-line b{flex:1 1 100%}
+.chat-ev--live .chat-ev-what,.chat-ev--live .chat-ev-meta{font-size:.72rem;line-height:1.25;color:var(--text-secondary,#a8b3c4)}
+.chat-ev--live .chat-ev-meta{display:inline;margin-left:0}.chat-ev--live .chat-ev-what+.chat-ev-meta::before{content:'· '}
+.chat-ev--over:not(:has(.chat-ev-replay)){grid-template-columns:auto minmax(0,1fr)}.chat-ev--over .chat-ev-acts:not(:has(.chat-ev-replay)){display:none}
+@container (max-width:380px){.chat-ev--live .chat-ev-thumb{display:none}}
+@container (max-width:230px){.chat-ev-replay{padding:0;width:28px;justify-content:center;font-size:0}.chat-ev-replay i{font-size:.7rem}.chat-ev--over:has(.chat-ev-replay) .chat-ev-meta{display:none}}
 
 .chat-ev--pic{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;align-items:center;margin:6px 0;padding:6px;border-radius:14px;position:relative;flex-shrink:0;min-height:0}
 .chat-ev-pic{position:relative;display:block;width:128px;aspect-ratio:16/9;border-radius:9px;overflow:hidden;background:color-mix(in srgb,var(--ev) 14%,var(--bg-tertiary,#151c28));flex:none}
@@ -3475,6 +3506,93 @@ function _chatEvFreshen(el, at) {
     clearTimeout(el._ovFresh);
     el.classList.toggle('chat-ev--fresh', left > 0);
     if (left > 0) el._ovFresh = setTimeout(() => el.classList.remove('chat-ev--fresh'), left);
+}
+/* Is the stream a go-live card announced still on (12-23, the owner on a channel's chat: lines from 10:50 and 11:52
+ * still had a red Watch hours later)? Each card names its stream; the page asks GET /api/streams/states for all of
+ * them at once, a line loaded from history the same as a new one. An ended one loses Watch, says "stream ended" and
+ * offers its public recording when there is one. A failed read changes nothing (Watch stays) and is asked again;
+ * an answer that comes late lands on whatever card names that stream then, never on one a fold moved on. */
+const _chatEvStates = new Map();   // stream id → { live, vod_id, settled }
+const _chatEvAskedAt = new Map();  // stream id → when it was last asked
+const _chatEvAsking = new Set();   // stream ids in flight
+const _CHAT_EV_RECHECK_MS = 2 * 60 * 1000;
+// A read slower than this counts as failed: the card stops waiting (Watch shows) and the stream is asked again. Without
+// it a Live that was slow to answer kept a live stream's Watch hidden for as long as the request stayed open.
+const _CHAT_EV_READ_MS = 6000;
+let _chatEvAskT = null, _chatEvRecheckT = null;
+function _chatEvApply(el, st) {
+    const over = !!st && st.live === false;
+    el.classList.remove('chat-ev--asking');
+    el.classList.toggle('chat-ev--over', over);
+    if (over) { clearTimeout(el._ovFresh); el.classList.remove('chat-ev--fresh'); }
+    const what = el.querySelector('.chat-ev-what');
+    if (what) what.textContent = over ? 'stream ended' : 'is live';
+    const cta = el.querySelector('.chat-ev-cta');
+    if (cta) cta.hidden = over;
+    let replay = el.querySelector('.chat-ev-replay');
+    const vodId = over ? Number(st.vod_id) : 0;
+    if (!(Number.isSafeInteger(vodId) && vodId > 0)) { if (replay) replay.remove(); return; }
+    if (!replay) {
+        replay = document.createElement('a');
+        replay.className = 'chat-ev-replay';
+        replay.innerHTML = '<i class="fa-solid fa-film" aria-hidden="true"></i> Replay';
+        const acts = el.querySelector('.chat-ev-acts');
+        if (acts) acts.appendChild(replay);
+    }
+    // Recordings play on OpenVibe.Video: a plain link off Live (public/js/app.js videoHref), no SPA navigation.
+    replay.href = videoHref('vod', vodId);
+    const who = el.querySelector('.chat-ev-line b');
+    replay.setAttribute('aria-label', who && who.textContent ? `Watch the replay of ${who.textContent}'s stream` : 'Watch the replay');
+}
+/** Point a card at its stream (or at none) and ask about it. */
+function _chatEvTrack(el, sid) {
+    if (!sid) { delete el.dataset.evStream; _chatEvApply(el, null); return; }
+    el.dataset.evStream = String(sid);
+    const st = _chatEvStates.get(sid);
+    _chatEvApply(el, st || null);
+    if (!st) el.classList.add('chat-ev--asking');
+    if (!st || !st.settled) _chatEvAsk(250);
+}
+function _chatEvAsk(wait) {
+    if (_chatEvAskT) return;
+    _chatEvAskT = setTimeout(_chatEvAskNow, wait);
+}
+function _chatEvAskNow() {
+    _chatEvAskT = null;
+    clearTimeout(_chatEvRecheckT); _chatEvRecheckT = null;
+    const now = Date.now();
+    const want = new Set(), open = new Set();
+    for (const el of document.querySelectorAll('.chat-ev--live[data-ev-stream]')) {
+        const sid = Number(el.dataset.evStream);
+        const st = _chatEvStates.get(sid);
+        if (st && st.settled) continue;
+        open.add(sid);
+        if (_chatEvAsking.has(sid)) continue;
+        // Known once: asked again every two minutes until settled, and not while the tab is hidden.
+        if (st && (document.hidden || now - (_chatEvAskedAt.get(sid) || 0) < _CHAT_EV_RECHECK_MS - 1000)) continue;
+        want.add(sid);
+    }
+    if (open.size) _chatEvRecheckT = setTimeout(() => _chatEvAsk(0), _CHAT_EV_RECHECK_MS);
+    const ids = [...want];
+    for (let i = 0; i < ids.length; i += 24) _chatEvRead(ids.slice(i, i + 24));
+}
+async function _chatEvRead(ids) {
+    for (const sid of ids) { _chatEvAsking.add(sid); _chatEvAskedAt.set(sid, Date.now()); }
+    let got = null;
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const limit = ctl ? setTimeout(() => ctl.abort(), _CHAT_EV_READ_MS) : null;
+    try {
+        const r = await fetch(`/api/streams/states?ids=${ids.join(',')}`, { credentials: 'same-origin', ...(ctl ? { signal: ctl.signal } : {}) });
+        if (r.ok) { const d = await r.json(); if (d && d.streams && typeof d.streams === 'object') got = d.streams; }
+    } catch { /* not known this time (failed, or past the time limit) */ } finally { clearTimeout(limit); }
+    for (const sid of ids) {
+        _chatEvAsking.delete(sid);
+        // A stream the site does not know is left as it was, and not asked about again.
+        const one = got && got[sid];
+        const st = !got ? null : one ? { live: one.live !== false, vod_id: one.vod_id || null, settled: one.live === false && !!one.settled } : { live: true, vod_id: null, settled: true };
+        if (st) _chatEvStates.set(sid, st);
+        for (const el of document.querySelectorAll(`.chat-ev--live[data-ev-stream="${sid}"]`)) _chatEvApply(el, st || _chatEvStates.get(sid) || null);
+    }
 }
 /* A saved broadcast as a picture card (12-15, the owner: "add thumbnails to these and other info maybe", "the design/
    styling of these is messed up … could be sized better and maybe full width even which would allow a bit bigger
@@ -3651,6 +3769,8 @@ function renderChatEventCard(ev, opts = {}) {
             }
             const faceEl = recent.querySelector('.chat-ev-face');
             if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
+            // The newer announcement's stream is the one the card is about now (an ended first one must not hide Watch).
+            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId);
             }
             return;
         }
@@ -3755,6 +3875,7 @@ function renderChatEventCard(ev, opts = {}) {
     if (here) el.append(icon, body);
     else el.append(icon, body, acts);
     container.appendChild(el);
+    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId);
     if (!_loadingHistory) {
         if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
         if (typeof queueFullscreenChatEntry === 'function') {
@@ -6231,6 +6352,7 @@ function _closeGlobalFeed() {
 function _handleGlobalFeedMessage(msg) {
     // Only process chat messages — ignore system, auth, user-count, etc.
     if (msg.type !== 'chat') return;
+    if (_chatLineExpired(msg)) return;   // Global's copy of a line already past its expiry
 
     const hasStreamChannel = !!msg.stream_channel;
 
@@ -6300,6 +6422,24 @@ function _parseMsgTime(raw) {
     const s = String(raw);
     const isUTC = s.includes('Z') || s.includes('+') || s.includes('T');
     return new Date(isUTC ? s : s.replace(' ', 'T') + 'Z');
+}
+
+/**
+ * True when a chat line's expiry (auto_delete_at) has passed, so no panel may draw it (plan card 44, CHAT-UX-02).
+ * Chat no longer pushes such a line live (OpenVibe.Chat#1030) and its history reads leave it out; this covers a Chat
+ * release from before that (a relay's late retry, Global's mirror copy) and this browser's cached copy of a room.
+ * A socket line is judged against the server's own send time (its `timestamp`), so a browser clock that runs fast
+ * never hides a live line; pass `now` to judge by another clock. No zone means UTC; an expiry that cannot be read
+ * counts as passed, as Chat reads it.
+ */
+function _chatLineExpired(msg, now) {
+    const raw = msg && msg.auto_delete_at;
+    if (raw == null || raw === '') return false;
+    const at = typeof raw === 'string' ? _parseMsgTime(raw).getTime() : NaN;
+    if (!Number.isFinite(at)) return true;
+    let ref = now != null ? Number(now) : (msg.timestamp ? _parseMsgTime(msg.timestamp).getTime() : NaN);
+    if (!Number.isFinite(ref)) ref = Date.now();
+    return !(at > ref);
 }
 
 function _buildCrossfeedEl(msg) {
@@ -7808,7 +7948,7 @@ function _getChatPopoutContainers(mode) {
     ].filter(Boolean);
 }
 
-function popoutChat(mode = 'global', streamId = null, username = null) {
+function popoutChat(mode = 'global', streamId = null, username = null, slot = null) {
     // Key by channel, not stream id: the popout follows the channel's live state, so
     // re-clicking the button after a stream swap should focus the same window.
     const key = mode === 'stream' ? `chan-${(username || streamId)}` : 'global';
@@ -7829,7 +7969,8 @@ function popoutChat(mode = 'global', streamId = null, username = null) {
     // page. Legacy query form only when no username is known.
     let url;
     if (mode === 'stream' && username) {
-        url = `/popout/${encodeURIComponent(username)}${streamId ? '/' + streamId : ''}`;
+        // ?slot=: the slot's name, so the pop-out finds a named unlisted stream (never found by its number alone).
+        url = `/popout/${encodeURIComponent(username)}${streamId ? '/' + streamId : ''}${slot ? `?slot=${encodeURIComponent(slot)}` : ''}`;
     } else if (mode === 'stream' && streamId) {
         url = `/popout-chat.html?popout=1&mode=stream&stream=${encodeURIComponent(streamId)}`; // popout resolves + upgrades
     } else {
@@ -7872,7 +8013,11 @@ function popoutStreamChat() {
         toast('Not in a channel chat', 'error');
         return;
     }
-    popoutChat('stream', chatStreamId || null, username);
+    // The slot of the page's own address (/@name/<slot>), as the channel page asks with it (_slotAsk).
+    const m = /^\/@[^/]+\/([^/?#]+)/.exec(location.pathname);
+    let slot = null;
+    try { slot = m ? decodeURIComponent(m[1]) : null; } catch { slot = m ? m[1] : null; }
+    popoutChat('stream', chatStreamId || null, username, slot);
 }
 
 /* ── Chat Users List ──────────────────────────────────────────── */
@@ -7901,24 +8046,44 @@ function toggleChatUsers(btn) {
 }
 
 /**
+ * Where a "who's here" row links and which picture it shows (plan 06 ID-02). Chat's list carries each person's
+ * subject; their username is the one they joined with, so after a rename /@old is someone else's, or nobody's.
+ * A known subject links /u/<subject> (the app's router looks it up in place, openChannelBySubject; a full load is sent
+ * on by the server's channelGuard) and swaps a picture addressed by the old name for the one by subject. No subject:
+ * the row stays as it was.
+ */
+function chatUserRowRefs(u) {
+    const subject = u && typeof u.subject === 'string' && OV_NAME_SUBJECT.test(u.subject) ? u.subject : null;
+    let avatar = (u && u.avatar_url) || null;
+    if (subject && avatar && /^https:\/\/openvibe\.network\/avatar\/(?!u\/)[^/?#]+(?:[?#].*)?$/.test(avatar)) {
+        avatar = `https://openvibe.network/avatar/u/${subject}?s=64`;
+    }
+    return { href: subject ? `/u/${subject}` : `/@${(u && u.username) || ''}`, avatar };
+}
+
+/**
  * Render the users list into all open panels, and hand it to the popout's own panel.
  */
 function renderChatUsersList(users) {
     if (!users) return;
+    // Every reader of the list (these panels, the popout's own, the @-mention suggestions) gets the picture by subject.
+    users = { ...users, logged: (Array.isArray(users.logged) ? users.logged : []).map((u) => ({ ...u, avatar_url: chatUserRowRefs(u).avatar })) };
     _chatUsersData = users;
-    const { logged = [], anonCount = 0 } = users;
+    const { logged, anonCount = 0 } = users;
     const total = logged.length + anonCount;
 
     // Build the shared list markup once, reused by on-page panels and the popout.
     let listHtml = '<div class="chat-users-list">';
     for (const u of logged) {
+        const ref = chatUserRowRefs(u);   // the link; u.avatar_url is already the picture by subject (above)
         const avatar = u.avatar_url
             // A picture that fails twice (the resized copy, then the original) becomes the plain avatar, never the
             // browser's broken-image mark (12-10, Maticus: Alfio's row showed one for days).
             ? `<img src="${esc(ovImgW(u.avatar_url, 64))}" data-full="${esc(u.avatar_url)}" class="chat-users-avatar" alt="" loading="lazy" onerror="${OV_IMG_RETRY}this.onerror=null;this.outerHTML='&lt;div class=&quot;chat-users-avatar chat-users-avatar-default&quot;&gt;&lt;i class=&quot;fa-solid fa-user&quot;&gt;&lt;/i&gt;&lt;/div&gt;'">`
             : `<div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user"></i></div>`;
         const badge = getBadgeHTML(u.role);
-        listHtml += `<div class="chat-users-row"><a href="/@${esc(u.username)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
+        // An in-app move for /u/<subject> too (the router resolves it): a page load would end a call or a browser broadcast.
+        listHtml += `<div class="chat-users-row"><a href="${esc(ref.href)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
     }
     if (anonCount > 0) {
         listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anonymous viewer${anonCount !== 1 ? 's' : ''}</span></div>`;

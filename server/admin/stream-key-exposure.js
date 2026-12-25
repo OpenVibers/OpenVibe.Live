@@ -3,7 +3,7 @@
  * Are the stream keys exposed in September still usable? (SECURITY_AUDIT.md §2 and §5.1, plan "Verify revocation of
  * exposed Live stream credentials".) Until the fix of 2026-09-17, GET /api/streams/channel/:username returned every
  * slot's stream_key. A slot's key is known to be new only when the database recorded a key write after the fix
- * (managed_streams.stream_key_set_at, stamped by the trigger of migration 0076). A slot with a key and no such record
+ * (managed_streams.stream_key_set_at, stamped by the trigger of migration 0082). A slot with a key and no such record
  * may still hold the key that was public: it stays on the list until its streamer presses "New key".
  *
  * Read-only. It never reads, shows or changes a key, and it rotates nothing: rotation stays the owner's call, done by

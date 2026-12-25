@@ -2,7 +2,7 @@
    with ?tv=1 (public/js/app.js, feature "tv"); phones and desktops never load it, so nothing changes there.
    The arrow keys move focus to the nearest control in that direction, Enter presses it (the browser's own; TV mode's
    for a checkbox, a radio or a custom role="button", never a disabled one), and a TV remote's Back button closes the
-   open dialog, sheet or menu (focus goes back to what opened it), else goes back a page. A field keeps the arrows it uses (a text field's caret, a slider's own axis)
+   open dialog, sheet or menu (focus goes back to what opened it), else leaves full screen, else goes back a page. A field keeps the arrows it uses (a text field's caret, a slider's own axis)
    and lets go of the rest, and Back in a field lets go of it, so the remote is never stuck in one. ?tv=0 turns it off.
    Its look (larger text, a clear focus ring) is css/tv.css. */
 (function (root, factory) {
@@ -130,6 +130,7 @@
     }
 
     const gap = (a1, a2, b1, b2) => Math.max(0, a1 - b2, b1 - a2);
+    const overlap = (a1, a2, b1, b2) => Math.max(0, Math.min(a2, b2) - Math.max(a1, b1));
 
     /**
      * The nearest candidate in direction `dir` from the rect `from` ({ left, top, right, bottom }), or null.
@@ -142,19 +143,26 @@
         let best = null, bestScore = Infinity;
         for (const c of cands) {
             const r = c.rect, cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
-            let beyond, along, side, cross;
+            let beyond, along, side, cross, shared, size;
             if (dir === 'right' || dir === 'left') {
                 beyond = dir === 'right' ? cx > fcx && r.right > from.right : cx < fcx && r.left < from.left;
                 along = dir === 'right' ? r.left - from.right : from.left - r.right;
                 side = gap(r.top, r.bottom, from.top, from.bottom);
                 cross = Math.abs(cy - fcy);
+                shared = overlap(r.left, r.right, from.left, from.right);
+                size = Math.min(r.right - r.left, from.right - from.left);
             } else {
                 beyond = dir === 'down' ? cy > fcy && r.bottom > from.bottom : cy < fcy && r.top < from.top;
                 along = dir === 'down' ? r.top - from.bottom : from.top - r.bottom;
                 side = gap(r.left, r.right, from.left, from.right);
                 cross = Math.abs(cx - fcx);
+                shared = overlap(r.top, r.bottom, from.top, from.bottom);
+                size = Math.min(r.bottom - r.top, from.bottom - from.top);
             }
-            if (!beyond) continue;
+            // Mostly level with `from` is beside it, not beyond: home's stat tile lifts a pixel when focused, which put
+            // its own row "below" it (Down went sideways for ever), and chat's resize grip, as tall as the chat, was
+            // "above" the chat box.
+            if (!beyond || shared * 2 > size) continue;
             const score = Math.max(0, along) + 2 * side + cross / 20;
             if (score < bestScore) { bestScore = score; best = c.item; }
         }
@@ -173,13 +181,31 @@
         const r = el.getBoundingClientRect();
         if (r.width < 1 || r.height < 1) return false;
         if (el.closest('[inert], [aria-hidden="true"]')) return false;
+        // A closed <details> still lays out its content (Chrome gives it a box) but nothing in it takes focus: the
+        // channel's More menu took every Down from Share and nothing moved. Its own summary stays.
+        const shut = el.closest('details:not([open])');
+        if (shut && !(String(el.tagName).toUpperCase() === 'SUMMARY' && el.parentElement === shut)) return false;
+        if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ visibilityProperty: true })) return false;
         return win.getComputedStyle(el).visibility !== 'hidden';
     }
 
-    // An open dialog keeps focus inside it, as Tab does.
+    /** The element shown full screen (the player), or null. */
+    function fullscreenOf(doc) {
+        return doc.fullscreenElement || doc.webkitFullscreenElement || null;
+    }
+
+    /** True when the layer shows over a full-screen element: inside it, or a modal dialog in the top layer. */
+    function overFullscreen(layer, fs) {
+        if (!fs || fs.contains(layer)) return true;
+        try { return layer.matches(':modal'); } catch { return false; }
+    }
+
+    // An open dialog keeps focus inside it, as Tab does; so does the player in full screen, whose page lies hidden
+    // behind it (the arrows went to the chat and links there, out of sight).
     function scopeOf(doc) {
-        const open = [...doc.querySelectorAll('dialog[open], [aria-modal="true"]')].filter((d) => d.getBoundingClientRect().width > 0);
-        return open.length ? open[open.length - 1] : doc;
+        const fs = fullscreenOf(doc);
+        const open = [...doc.querySelectorAll('dialog[open], [aria-modal="true"]')].filter((d) => d.getBoundingClientRect().width > 0 && overFullscreen(d, fs));
+        return open.length ? open[open.length - 1] : fs || doc;
     }
 
     /** The open top-layer thing Back should close first: a light-dismiss popover, else the top open modal. */
@@ -188,7 +214,27 @@
         try { pops = [...doc.querySelectorAll('[popover]')].filter((p) => p.popover !== 'manual' && p.matches(':popover-open')); } catch { /* no popovers */ }
         if (pops.length) return pops[pops.length - 1];
         const scope = scopeOf(doc);
-        return scope !== doc ? scope : null;
+        return scope !== doc && scope !== fullscreenOf(doc) ? scope : null;
+    }
+
+    /** Leave full screen (focus stays on the player's control); a refusal is the browser's to report. */
+    function exitFullscreen(doc) {
+        const exit = doc.exitFullscreen || doc.webkitExitFullscreen;
+        try { const p = exit && exit.call(doc); if (p && p.catch) p.catch(() => {}); } catch { /* already out */ }
+    }
+
+    // Controls and fields: an arrow on one of them leaves it. Anything else focusable (the player's box, a list) is a
+    // region, which an arrow goes into when it holds controls.
+    const CONTROL_TAGS = /^(A|AREA|BUTTON|INPUT|SELECT|TEXTAREA|SUMMARY|AUDIO|VIDEO)$/;
+    const isRegion = (el) => !!el && !CONTROL_TAGS.test(String(el.tagName || '').toUpperCase()) && !el.isContentEditable
+        && !ENTER_ROLES.test((el.getAttribute && el.getAttribute('role')) || '');
+
+    /** The side of `r` that an arrow going `dir` comes in by, as a line: from there pick() finds the first inside. */
+    function entry(r, dir) {
+        if (dir === 'down') return { left: r.left, right: r.right, top: r.top - 1, bottom: r.top - 1 };
+        if (dir === 'up') return { left: r.left, right: r.right, top: r.bottom + 1, bottom: r.bottom + 1 };
+        if (dir === 'right') return { left: r.left - 1, right: r.left - 1, top: r.top, bottom: r.bottom };
+        return { left: r.right + 1, right: r.right + 1, top: r.top, bottom: r.bottom };
     }
 
     // Where focus was before it went into each open layer, to put it back when Back closes that layer.
@@ -252,6 +298,9 @@
                 return;
             }
             refused = null;
+            // The player in full screen: Back leaves full screen and stays on the page. Going back a page left the
+            // player full screen over the next page, which hid it: a black screen the remote could not leave.
+            if (fullscreenOf(doc)) { e.preventDefault(); exitFullscreen(doc); return; }
             if (win.history.length > 1) { e.preventDefault(); win.history.back(); }
             return;
         }
@@ -267,12 +316,17 @@
         const dir = DIRS[e.key];
         if (!dir) return;
         if (active && active !== released && keepsArrow(active, dir)) return;
-        const cands = [];
-        for (const el of scopeOf(doc).querySelectorAll(FOCUSABLE)) {
-            if (el === active || (active && el.contains(active)) || !navigable(el, win)) continue;
-            cands.push({ rect: el.getBoundingClientRect(), item: el });
+        const scope = scopeOf(doc);
+        const here = active && active !== scope && (scope === doc || scope.contains(active)) ? active : null;   // else start afresh
+        const cands = [], inner = [];
+        for (const el of scope.querySelectorAll(FOCUSABLE)) {
+            if (el === here || (here && el.contains(here)) || !navigable(el, win)) continue;
+            (here && here.contains(el) ? inner : cands).push({ rect: el.getBoundingClientRect(), item: el });
         }
-        const next = active ? pick(active.getBoundingClientRect(), cands, dir) : pick(START, cands, 'down');
+        // A focused region goes into its own controls first: the player's box held its play, sound and full-screen
+        // buttons, which no arrow reached from it (none lies beyond the box that holds it).
+        const into = here && inner.length && isRegion(here) ? pick(entry(here.getBoundingClientRect(), dir), inner, dir) : null;
+        const next = into || (here ? pick(here.getBoundingClientRect(), cands.concat(inner), dir) : pick(START, cands, 'down'));
         if (!next) return;   // nothing that way: the arrow scrolls the page (or moves the caret) as usual
         e.preventDefault();
         released = null;
