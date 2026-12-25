@@ -29,6 +29,7 @@ const db = require('../db/database');
 const read = require('./read');
 const browse = require('./browse');
 const settings = require('./settings');
+const sharing = require('./sharing');
 const del = require('./delete');
 const { createCitations } = require('./citations');
 const day = require('./day');
@@ -156,10 +157,19 @@ router.put('/settings', requireAuth, async (req, res) => {
     try {
         const b = req.body || {};
         const audience = String(b.default_audience || '');
-        await settings.setDefaultAudience(req.user.id, audience);
         // "Apply to all my existing episodes" (VISIBILITY-EVERYWHERE rule 2): the same request, so the
-        // default and what it was applied to can never disagree.
-        const applied = b.apply ? await settings.applyToEpisodes(req.user.id, req.user.subject, audience) : 0;
+        // default and what it was applied to can never disagree. Everything that would stop the apply is
+        // checked before the default is saved: the sharing system knows the owner by their Network subject
+        // (as viewerOf), and an account it cannot name, or a release without it, is an error, never "0".
+        let subject = null;
+        if (b.apply) {
+            if (audience === 'people') return res.status(400).json({ error: 'Specific people is chosen per episode' });
+            subject = await require('../auth/identity-sync').subjectOf(req.user.id);
+            if (!subject) return res.status(409).json({ error: 'Your account is not linked to OpenVibe yet. Sign out and back in, then try again.' });
+            if (!sharing.available()) return res.status(503).json({ error: 'Sharing is not available right now. Try again later.' });
+        }
+        await settings.setDefaultAudience(req.user.id, audience);
+        const applied = b.apply ? await settings.applyToEpisodes(req.user.id, subject, audience) : 0;
         res.json({ ...(await settings.settingsFor(req.user.id)), applied });
     } catch (err) { fail(res, err, 'Failed to save your settings'); }
 });

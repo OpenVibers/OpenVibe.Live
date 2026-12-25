@@ -81,6 +81,12 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         if (!r) return res.status(404).json({ error: 'No report for this stream' });
         // The broadcast resumed while this was read: the report found is not the one the gate above decided on.
         if (!owner && Number(r.stream && r.stream.id) !== reportId) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
+        // Asked again right before it is sent: a report built on first view takes a while, and the episode, its
+        // recording or its agent stream may have been made stricter meanwhile. Stricter now than the gate above: nothing.
+        if (!owner) {
+            const again = await mayRead(reportId, reportStream.user_id, reader);
+            if (!again.ok || visibility.stricter(again.eff.audience, gate.eff.audience) !== gate.eff.audience) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
+        }
         res.set('Cache-Control', everyone ? 'public, max-age=120' : 'private, no-store');
         const more = await recap.everyoneOnly((await recap.listRecaps(r.streamer.id, recap.lookAt(6))).filter((y) => y.stream_id !== reportId), 6);
         res.json({ recap: r, more });

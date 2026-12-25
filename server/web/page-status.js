@@ -43,6 +43,7 @@ const access = require('../media-proxy/access');
 
 const OK = 200;
 const NOT_FOUND = 404;
+const UNAVAILABLE = 503;   // a channel whose account the database did not answer (in time): "Try again", never a held page
 
 // Pages that exist only at their exact path.
 const EXACT = new Set(['content', 'moments', 'vods', 'clips', 'pastes', 'updates', 'documentation', 'glossary', 'settings', 'admin', 'themes', 'search']);
@@ -152,9 +153,13 @@ async function pasteStatus(req, slug) {
 async function channelStatus(segment) {
     const m = CHANNEL_RE.exec(segment);
     if (!m) return NOT_FOUND;
-    try {
-        return (await db.getChannelByUsername(m[1]) || await db.getUserByUsername(m[1])) ? OK : NOT_FOUND;
-    } catch { return OK; }
+    // As the /@user page itself (seo/pages.js _channelAccount, plan 79 OPS-06): a database that does not answer within
+    // LOOKUP_DEADLINE_MS, or fails, is a 503 "try again" at once, never a held request.
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, LOOKUP_DEADLINE_MS, UNAVAILABLE); });
+    const read = (async () => (await db.getChannelByUsername(m[1]) || await db.getUserByUsername(m[1])) ? OK : NOT_FOUND)()
+        .catch(() => UNAVAILABLE);
+    return Promise.race([read, late]).finally(() => clearTimeout(timer));
 }
 
 /** /@user/agents/<ags_…>: an agent stream that exists, under its owner's channel. */
@@ -173,7 +178,8 @@ async function streamStatus(id) {
 }
 
 /**
- * 200 or 404 for a GET of `req.path`, which the SPA fallback is about to answer with the shell.
+ * 200 or 404 for a GET of `req.path`, which the SPA fallback is about to answer with the shell (503 for a channel whose
+ * account the database did not answer: the fallback sends the "Try again" page instead).
  * Never rejects.
  */
 async function statusFor(req) {
@@ -219,6 +225,7 @@ function spaFallback(sendShell) {
         }
         let status = await statusFor(req);
         if (res.headersSent) return;
+        if (status === UNAVAILABLE) return require('../seo/pages').sendChannelUnavailable(req, res, req.path).catch(next);
         if (status === NOT_FOUND) {
             // Aliases are temporary and privacy-sensitive; never consult local audit history.
             const m = /^\/@([A-Za-z0-9_]{3,24})(\/[^/]+)?\/?$/.exec(req.path);
