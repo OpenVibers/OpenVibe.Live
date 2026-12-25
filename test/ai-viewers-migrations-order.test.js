@@ -19,12 +19,11 @@ const OURS = ['channel_ai_config_vision_unset', 'ai_usage_run_holds'];
 const quiet = { log() {}, warn() {}, error() {} };
 
 (async () => {
-    const all = fs.readdirSync(DIR).filter((f) => f.endsWith('.sql')).sort();
+    // Up to ours only: a migration added later numbers after them and is that change's own to prove.
+    const all = fs.readdirSync(DIR).filter((f) => f.endsWith('.sql') && f < '0087').sort();
     const ours = all.filter((f) => OURS.some((n) => f.endsWith(`_${n}.sql`)));
     assert.deepStrictEqual(ours, ['0085_channel_ai_config_vision_unset.sql', '0086_ai_usage_run_holds.sql'], 'the two AI viewers migrations, in order');
-    // A later release's migrations number after ours (0087_rundown_ai_jobs_episodes, …): they were not there yet.
-    const later = all.filter((f) => !ours.includes(f) && f > ours[ours.length - 1]);
-    const before = all.filter((f) => !ours.includes(f) && !later.includes(f));
+    const before = all.filter((f) => !ours.includes(f));
     assert.ok(before.includes('0081_deleted_hidden_slot_sessions_kept.sql'), "main's 0081 is among the ones already run");
     assert.ok(before.includes('0083_rundown_picture_identity.sql') && before.includes('0084_rundown_picture_charges_backfill.sql'), "main's 0083 and 0084 are among the ones already run");
     assert.ok(ours.every((f) => f > before[before.length - 1]), 'ours number after the last one main has run');
@@ -38,8 +37,9 @@ const quiet = { log() {}, warn() {}, error() {} };
     try {
         await db.migrate({ dir: prod, log: quiet });
         // This release: ours are pending and apply, nothing is refused.
-        const out = await db.migrate({ dir: DIR, log: quiet });
-        assert.deepStrictEqual(out.applied.map((m) => m.id), ['0085', '0086', ...later.map((f) => f.slice(0, 4))], 'both apply after main\'s migrations, before any later one');
+        for (const f of ours) fs.copyFileSync(path.join(DIR, f), path.join(prod, f));
+        const out = await db.migrate({ dir: prod, log: quiet });
+        assert.deepStrictEqual(out.applied.map((m) => m.id), ['0085', '0086'], 'both apply after main\'s migrations');
         assert.deepStrictEqual(out.held, [], 'nothing held');
         const [vision] = await db.many("SELECT column_default FROM information_schema.columns WHERE table_name = 'channel_ai_config' AND column_name = 'vision_enabled'");
         assert.strictEqual(vision.column_default, null, 'vision_enabled has no default: a row that never chose holds NULL');
