@@ -34,10 +34,13 @@ function forgetCopies(worker, bot = null, brain = null) {
 
 /**
  * @param {object} worker { userId, bots, botLines: Map<botId, string[]>, settings }
+ * Options: guard (stop/Pause/Kill fence, rechecked before every write); admit (an extra check for the AI request
+ * only: the engine's wait after AI refused a run); onOutcome (the run's typed answer, ai-run.js viewerAttempt()).
  * @returns {Promise<{updated:number, cost:number}|null>}
  */
-async function foldAll(worker, { provider = null, guard = null } = {}) {
+async function foldAll(worker, { provider = null, guard = null, admit = null, onOutcome = null } = {}) {
     const allowed = async () => !guard || await guard();
+    const admitted = async () => (!admit || await admit()) && await allowed();
     if (!await allowed()) return null;
     const botStates = new Map();
     const candidates = [];
@@ -114,7 +117,7 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
         writeChannel = false;
     }
     if (!entries.length) return null;
-    if (!await allowed()) return null;
+    if (!await admitted()) return null;
 
     // The fold instructions and schema are OpenVibe.AI's versioned template live.viewers.fold (WS-O task 2).
     const r = await viewerRun('live.viewers.fold', {
@@ -124,7 +127,7 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
             memory: pastStreams.memoryWithHistory(e.state.trustedMemory, past),
             lines: e.lines.map(l => clip(l, 400)).slice(-20),
         })),
-    }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary', guard: allowed, carries: [] });
+    }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary', guard: admitted, carries: [], onOutcome });
     if (!r || !await allowed()) return null;
     const out = r.output;
     if (!out || !Array.isArray(out.memories)) return null;
