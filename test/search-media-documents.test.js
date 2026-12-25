@@ -138,6 +138,35 @@ const vod = (id, extra = {}) => ({ id, app_id: 'live', user_id: 1, stream_id: 1,
     const row = await d.prepare("SELECT deleted, revision FROM search_media_pushes WHERE kind = 'vod' AND media_id = 912").get();
     assert.deepStrictEqual(row, { deleted: 0, revision: 3 }, 'made public again: sent at the next revision');
 
+    // 12-24: shared with named people only. Media keeps visibility 'public' and lists it; the audience decides.
+    assert.deepStrictEqual(await docs.documentFor('vod', vod(920, { stream_id: s1, audience: 'people' })), { deleted: true }, 'named people only: no document');
+    assert.strictEqual((await docs.documentFor('vod', vod(920, { stream_id: s1, audience: 'public' }))).deleted, false, 'audience public: still a document');
+    const before = index().length;
+    const gone = (kind, id) => index().slice(before).filter((e) => e.event_type === 'live.index_document.deleted' && e.subject.type === kind && e.subject.id === String(id));
+    items.vod.set(912, vod(912, { stream_id: s1, audience: 'people' }));
+    items.vod.set(921, vod(921, { stream_id: s1, audience: 'people', title: 'Never public' }));
+    await docs.scan();
+    await docs.touch('vod', 912);
+    await docs.refresh();
+    await outbox.flush();
+    assert.strictEqual(gone('vod', 912).length, 1, 'already indexed: one tombstone, by the 5-minute scan');
+    valid(gone('vod', 912)[0]);
+    assert.deepStrictEqual(gone('vod', 912)[0].payload, { type: 'vod', id: '912', revision: 4 });
+    assert.ok(!index().slice(before).some((e) => e.event_type === 'live.index_document.upserted'), 'nothing shared with named people is sent');
+    assert.strictEqual(await d.prepare("SELECT 1 FROM search_media_pushes WHERE kind = 'vod' AND media_id = 921").get(), undefined, 'never indexed: nothing sent at all');
+    // A clip, through the daily refresh and through touch().
+    items.clip.set(3109, { id: 3109, app_id: 'live', vod_id: null, stream_id: s1, channel_user_id: 1, user_id: 2, title: 'The fix', status: 'ready', visibility: 'public', is_public: true, auto_generated: false, duration_seconds: 20, created_at: '2026-09-25 02:00:00' });
+    items.clip.set(3110, { ...items.clip.get(3109), id: 3110 });
+    assert.strictEqual(await docs.touch('clip', 3109), 'sent');
+    assert.strictEqual(await docs.touch('clip', 3110), 'sent');
+    items.clip.get(3109).audience = 'people';
+    items.clip.get(3110).audience = 'private';
+    await docs.refresh();
+    assert.strictEqual(await docs.touch('clip', 3109), 'unchanged', 'the refresh sent it already');
+    await outbox.flush();
+    assert.strictEqual(gone('clip', 3109).length, 1, 'clip shared with named people: one tombstone');
+    assert.strictEqual(gone('clip', 3110).length, 1, 'clip with a private audience: one tombstone');
+
     outbox.stop && outbox.stop();
     stub.close();
     quiet('search media documents: all checks passed');

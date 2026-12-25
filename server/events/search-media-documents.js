@@ -4,7 +4,7 @@
  * live.index_document.* types vod and clip): Live owns the Media items recorded from its streams (title,
  * channel, AI overview, transcript); their canonical pages are OpenVibe.Video's (../web/video-url.js), so Live sends
  * their Search documents through its transactional outbox (./stream-events.js), with a tombstone once
- * an item is deleted, made private or unlisted, or failed. Items come from Media (media-client), never
+ * an item is deleted, made private or unlisted, shared with named people only, or failed. Items come from Media (media-client), never
  * from the frozen local vods/clips tables; the AI overview and transcript are Live's vod_ai_state and
  * clip_ai_state.
  *
@@ -22,6 +22,7 @@ const crypto = require('crypto');
 const db = require('../db/database');
 const streamEvents = require('./stream-events');
 const { videoUrl } = require('../web/video-url');
+const { isPublic } = require('../media-proxy/lookups');
 
 const DAY_MS = 86400000;
 const PAGE = 200;
@@ -46,11 +47,14 @@ async function aiState(kind, id) {
     return { overview: st.ai_overview || st.ai_overview_short || '', short: st.ai_overview_short || '', transcript };
 }
 
-/** Would Live's page for this item be public? (the same rule as its SSR meta and the Media sitemap) */
+/**
+ * Would Live's page for this item be public? (the same rule as its SSR meta and the Media sitemap) Public is
+ * lookups.isPublic: a recording shared with named people only (share.v1 audience 'people', or any audience but
+ * 'public') is not, whatever its legacy visibility says, so Search gets a tombstone for it.
+ */
 function isListable(kind, row) {
     if (!row || row.id == null) return false;
-    const visibility = row.visibility || (row.is_public ? 'public' : 'private');
-    if (visibility !== 'public' || row.is_public === false || Number(row.is_public) === 0) return false;
+    if (!isPublic(row) || row.is_public === false || Number(row.is_public) === 0) return false;
     if (kind === 'vod' && (row.is_recording || row.clips_only || row.status !== 'ready')) return false;
     if (kind === 'clip' && (row.status || 'ready') !== 'ready') return false;
     if (row.readiness && row.readiness.playable === false) return false;
