@@ -27,6 +27,9 @@ async function setDefaultAudience(userId, audience) {
     await db.run(`INSERT INTO rundown_prefs (user_id, default_audience, updated_at) VALUES (?, ?, ov_now())
         ON CONFLICT (user_id) DO UPDATE SET default_audience = excluded.default_audience, updated_at = excluded.updated_at`,
     [Number(userId), audience]);
+    // An episode with no share row yet (its registration failed) is shown with this default, so the Rundown pages
+    // rendered for anonymous readers (server/seo/pages.js, five minutes) may carry words it now withdraws: they go.
+    require('./read').forgetRenderedPages();
     return audience;
 }
 

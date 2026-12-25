@@ -79,15 +79,20 @@ async function request(method, path, { body, idempotencyKey, trace, assertion, r
         const kind = !write || connectionNeverMade(err) ? 'unavailable' : 'unknown';
         throw new BillingCallError(kind, { detail: `${method} ${path}: ${err.name === 'TimeoutError' ? 'timed out' : err.message}`, cause: err });
     }
-    const text = await res.text().catch(() => '');
-    let json = null;
-    try { json = text ? JSON.parse(text) : {}; } catch { /* not JSON */ }
+    let json = null, unread = null;
+    try { const text = await res.text(); json = text ? JSON.parse(text) : {}; }
+    catch (err) { unread = err; /* the answer broke off, or is not JSON */ }
     if (res.status === 401 && !retried) {           // token rotated/expired under us: once more with a fresh one
         principal.invalidate(AUDIENCE);
         return await request(method, path, { body, idempotencyKey, trace, assertion, retried: true });
     }
     if (res.ok) {
-        const out = json || {};
+        // Billing did it, but its receipt never arrived whole: a write is "unknown" (the same key gets the receipt again),
+        // never "done" without the transaction it made, which a refund could not find.
+        if (unread || !json || typeof json !== 'object') {
+            throw new BillingCallError(write ? 'unknown' : 'unavailable', { status: 502, code: 'billing.receipt_unread', detail: `${method} ${path}: the answer could not be read`, cause: unread });
+        }
+        const out = json;
         if (res.headers.get('idempotent-replayed') === 'true') Object.defineProperty(out, '_replayed', { value: true });
         return out;
     }
