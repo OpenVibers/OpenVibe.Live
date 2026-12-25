@@ -855,12 +855,20 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
         if (!now || clipClosedTo(now, req.viewer)) return fail(res, 403, 'clip_owner_only', 'Only the owner can clip a private or unlisted stream');
         if (String(now.vod_id || '') !== String(row.vod_id)) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const media = require('../media-client');
+        // Media makes a clip public when it is sent no visibility: never more visible than the stream or its recording.
+        const publication = require('../ai/clip-publication');
+        const vodVisibility = await publication.vodVisibility({ id: row.vod_id });
+        // Asked after Media answered, right before the send: the stream may have been made private meanwhile, and a
+        // public stream's clip takes the owner's clip default as every other clip of the stream does.
+        const wanted = await require('../db/database').resolveStreamClipVisibility({ user_id: row.user_id, managed_stream_id: row.managed_stream_id });
+        const visibility = publication.visibilityFor({ vodVisibility, wanted });
         const made = await media.createClip({
             vod_id: row.vod_id,
             start_s: window.start_s,
             end_s: window.end_s,
             title: String(step.title).slice(0, 120),
             user_id: req.viewer.id,
+            visibility,
         }).catch((err) => { throw Object.assign(new Error(err.message || 'Media refused the clip'), { status: 502, code: 'clip_failed' }); });
         res.status(201).json({ clip: made });
     } catch (err) {
