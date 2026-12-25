@@ -413,7 +413,7 @@ app.use(helmet({
             // i.ytimg.com / i.vimeocdn.com carry media-request thumbnails. Without them
             // every queued item renders as a broken image, which is what the media
             // request tab was doing for every YouTube link.
-            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google or GitHub, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
+            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
             // https://cloudflareinsights.com is where Cloudflare Web Analytics' beacon (script-src static.cloudflareinsights.com) reports.
             // https://openvibe.chat: the channel chat's feed card asks Chat which feed a slot shows (public/js/chat.js).
             connectSrc: ["'self'", "wss:", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
@@ -965,6 +965,7 @@ const searchMedia = require('./events/search-media-documents');
 app.use('/api/vods', searchMedia.afterChange('vod'), vodRoutes);
 app.use('/api/clips', searchMedia.afterChange('clip'), clipRoutes);
 app.use('/api/v1/views', require('./media-proxy/view-counts').createViewCounts());
+app.use('/api/v1/views', require('./report-views/card').createViewsCard());   // the dashboard's share card (off: LIVE_DASHBOARD_SHARE_CARD)
 app.use('/api/chat-ai', require('./ai/chat-ai-routes'));
 app.use('/api/rundown', require('./rundown/routes'));        // what streamers talked about, written up (docs/rundown.md)
 app.use('/api/today', require('./today/routes').createTodayRoutes());   // a channel's schedule, read from OpenVibe.Today

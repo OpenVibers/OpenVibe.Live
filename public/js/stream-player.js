@@ -4821,11 +4821,16 @@ async function _serverLiveClipAttempt(isRetry, by) {
         const clip = data.clip || {};
         const clipId = clip.id;
         const dedup = data.deduplicated || clip.deduplicated;
-        if (dedup) toast('That moment is already clipped — opening it', 'info');
-        if (clipId && clip.job_id && clip.status === 'processing' && !dedup && window.OVClipJobs) {
-            toast('Clip created — cutting it on the server…', 'success');
-            _followClipCut(clipId, clip.job_id, by);
+        // 202: Media still has to make it (a cut, or `pending`: it waits for the recording's parts). Follow that job, also
+        // for a repeat of a clip still being made, rather than open the editor on a clip that is not there yet.
+        const jobId = data.job_id || (clip.status === 'processing' ? clip.job_id : null);
+        const pending = data.pending === true || clip.pending === true;
+        if (clipId && jobId && window.OVClipJobs) {
+            if (pending) toast(dedup ? 'That moment is already clipped. It is still waiting for the recording.' : 'Clip saved. It waits for the recording to be ready, which can take a while. We will tell you when it is done.', 'info');
+            else toast(dedup ? 'That moment is already clipped — still cutting it…' : 'Clip created — cutting it on the server…', 'success');
+            _followClipCut(clipId, jobId, by, pending);
         } else {
+            if (dedup) toast('That moment is already clipped — opening it', 'info');
             if (!dedup) toast('Clip created! — Trim & title it', 'success');
             if (clipId) openClipTrimEditor(clipId, by);
         }
@@ -4849,7 +4854,7 @@ const _clipCutHandlers = {
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
-function _followClipCut(clipId, jobId, by) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by); }
+function _followClipCut(clipId, jobId, by, pending) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by, { pending: !!pending }); }
 // A trim saved in the clip editor is cut again on the server: its outcome is a toast only (the editor is done), also
 // when a reload resumes it (ov-clip-jobs.js keeps its kind, 'trim').
 const _clipTrimHandlers = {

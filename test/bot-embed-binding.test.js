@@ -4,7 +4,9 @@
  * With LIVE_BOT_EMBED off the binding route answers 404 and the channel JSON has no `bot_embed` key.
  * With it on, only the channel owner binds (mods and others 403, anonymous 401), bad ids are 400, null
  * unbinds, and the channel GET carries { enabled, robot_id, url } built from LIVE_BOT_URL.
- * The real routers run on the test database; only sign-in is stubbed (`x-test-user` header).
+ * Only a robot the owner owns or runs on Bot binds, to the channel or a slot (403 otherwise, 503 when Bot cannot
+ * say), and an agent stream's end stops only such a robot, naming its owner (server/bot/may-bind.js, kill.js).
+ * The real routers run on the test database; only sign-in (`x-test-user` header) and Bot's HTTP door are stubbed.
  *
  *   node test/bot-embed-binding.test.js
  */
@@ -42,7 +44,31 @@ console.warn = (...a) => { warnings.push(a.join(' ')); };
     await addUser(2, 'modguy', 'user');
     await addUser(3, 'stranger', 'streamer');
     await db.ensureChannel(1);
+    await db.ensureChannel(3);
     const chan = await db.getChannelByUserId(1);
+    const ROVER = 'usr_01J9ROVERROVERROVERROVER00';
+    await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (1, 'network', '801', ?)").run(ROVER);
+
+    // OpenVibe.Bot, stubbed: Network's token door and Bot's GET /robots/:id/role (OpenVibe.Bot server/api/v1.js).
+    // roles: 'robot|subject' → role; a robot in no key is unknown to Bot (404). down: Bot answers 500.
+    const roles = new Map([[`rob_sim123|${ROVER}`, 'owner']]);
+    const known = (robot) => [...roles.keys()].some((k) => k.startsWith(`${robot}|`));
+    const botAsked = [];
+    let down = false;
+    const botStub = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 'live-bot-token', token_type: 'Bearer', expires_in: 300 }));
+        const u = new URL(req.url, 'http://bot');
+        const m = /^\/api\/v1\/robots\/([^/]+)\/role$/.exec(u.pathname);
+        botAsked.push(u.pathname);
+        if (down) { res.statusCode = 500; return res.end('{}'); }
+        if (!m || !known(decodeURIComponent(m[1]))) { res.statusCode = 404; return res.end(JSON.stringify({ code: 'bot.robot_not_found' })); }
+        const subject = u.searchParams.get('subject');
+        res.end(JSON.stringify({ subject, role: roles.get(`${decodeURIComponent(m[1])}|${subject}`) || null }));
+    }).listen(0, '127.0.0.1');
+    if (!botStub.listening) await new Promise((r) => botStub.once('listening', r));
+    const botUrl = `http://127.0.0.1:${botStub.address().port}`;
+    Object.assign(process.env, { OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_NETWORK_INTERNAL_URL: botUrl, LIVE_BOT_INTERNAL_URL: botUrl });
 
     // modguy is a channel moderator of rover (read from Chat through the moderation client).
     const moderation = require('../server/chat/moderation-client');
@@ -202,6 +228,106 @@ console.warn = (...a) => { warnings.push(a.join(' ')); };
         assert.strictEqual((await db.getChannelByUserId(1)).bot_robot_id, 'rob_sim123', 'binding kept for when the flag returns');
     });
 
+    process.env.LIVE_BOT_EMBED = '1';
+    const THEIRS = 'rob_theirs01';
+    roles.set(`${THEIRS}|usr_01J9SOMEONEELSESOMEONE0000`, 'owner');
+
+    await check('a robot someone else owns does not bind: 403, and the channel keeps its robot', async () => {
+        const r = await bind(THEIRS);
+        assert.strictEqual(r.status, 403, r.text);
+        assert.match(r.body.error, /own or run/);
+        assert.strictEqual((await db.getChannelByUserId(1)).bot_robot_id, 'rob_sim123');
+        const both = await call('PUT', '/api/streams/channel/rover/bot', { user: 1, body: { robot_id: THEIRS, controls_mode: 'overlay' } });
+        assert.strictEqual(both.status, 403, 'nothing of the PUT is saved');
+        assert.strictEqual((await db.getChannelByUserId(1)).bot_controls_mode, 'panel');
+        assert.strictEqual((await bind('rob_nosuch01')).status, 403, 'a robot Bot does not know');
+    });
+
+    await check('the robot\'s operators and mods bind it; a viewer does not; a role taken back is seen at once', async () => {
+        roles.set(`${THEIRS}|${ROVER}`, 'viewer');
+        assert.strictEqual((await bind(THEIRS)).status, 403, 'a viewer on the robot');
+        for (const role of ['operator', 'mod']) {
+            roles.set(`${THEIRS}|${ROVER}`, role);
+            const r = await bind(THEIRS);
+            assert.strictEqual(r.status, 200, `${role}: ${r.text}`);
+            assert.strictEqual((await db.getChannelByUserId(1)).bot_robot_id, THEIRS);
+        }
+        roles.delete(`${THEIRS}|${ROVER}`);
+        assert.strictEqual((await bind(THEIRS)).status, 403, 'asked again, not from a cache');
+        assert.strictEqual((await bind('rob_sim123')).status, 200);
+    });
+
+    await check('Bot not answering is not a yes: 503 and nothing saved; changing only the controls or unbinding does not ask Bot', async () => {
+        down = true;
+        try {
+            const r = await bind(THEIRS);
+            assert.strictEqual(r.status, 503, r.text);
+            assert.strictEqual((await db.getChannelByUserId(1)).bot_robot_id, 'rob_sim123');
+            const asked = botAsked.length;
+            assert.strictEqual((await call('PUT', '/api/streams/channel/rover/bot', { user: 1, body: { controls_mode: 'compact' } })).status, 200);
+            assert.strictEqual((await bind(null)).status, 200);
+            assert.strictEqual(botAsked.length, asked, 'Bot was not asked');
+        } finally { down = false; }
+        assert.strictEqual((await bind('rob_sim123')).status, 200);
+    });
+
+    await check('a channel owner with no Network account linked cannot bind a robot (409)', async () => {
+        roles.set(`rob_strange1|usr_01J9NOBODYNOBODYNOBODY00000`, 'owner');
+        const r = await call('PUT', '/api/streams/channel/stranger/bot', { user: 3, body: { robot_id: 'rob_strange1' } });
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual((await db.getChannelByUserId(3)).bot_robot_id, null);
+    });
+
+    await check('a stream slot takes only a robot its owner owns or runs; the channel\'s robot and none need no check', async () => {
+        const msId = Number((await db.createManagedStream({ user_id: 1, channel_id: chan.id, slug: 'bind', title: 'bind', protocol: 'webrtc', stream_key: 'bind'.padEnd(40, 'k') })).lastInsertRowid);
+        const setBot = (bot) => call('PUT', `/api/streams/managed/${msId}`, { user: 1, body: { bot } });
+        const r = await setBot(THEIRS);
+        assert.strictEqual(r.status, 403, r.text);
+        assert.strictEqual((await db.getManagedStreamById(msId)).bot_attach, null, 'untouched');
+        down = true;
+        try {
+            assert.strictEqual((await setBot('rob_sim123')).status, 503);
+            assert.strictEqual((await setBot('none')).status, 200);
+            assert.strictEqual((await setBot('channel')).status, 200);
+        } finally { down = false; }
+        const ok = await setBot('rob_sim123');
+        assert.strictEqual(ok.status, 200, ok.text);
+        assert.deepStrictEqual(ok.body.managed_stream.bot_attach, { robot_id: 'rob_sim123' });
+    });
+
+    await check('an agent stream\'s end stops only a robot its channel\'s owner owns or runs, and names them', async () => {
+        const kill = require('../server/bot/kill');
+        process.env.BOT_KILL_URL = 'https://bot.test';
+        process.env.BOT_KILL_SECRET = 'kill-secret';
+        const sent = [];
+        const end = () => kill.stop({ channel_id: chan.id, public_id: 'as_test' }, { fetchImpl: async (url, opts) => { sent.push({ url, body: JSON.parse(opts.body) }); return { ok: true, status: 200 }; } });
+        try {
+            // Bound before binding asked Bot: the stored robot is someone else's.
+            await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run(THEIRS, chan.id);
+            assert.deepStrictEqual(await end(), { stopped: false, robot_id: THEIRS, reason: 'bot_not_theirs' });
+            down = true;
+            try { assert.deepStrictEqual(await end(), { stopped: false, robot_id: THEIRS, reason: 'bot_role_unknown' }); } finally { down = false; }
+            assert.strictEqual(sent.length, 0, 'no stop was sent for a robot that is not theirs');
+            roles.set(`${THEIRS}|${ROVER}`, 'operator');
+            assert.deepStrictEqual(await end(), { stopped: true, robot_id: THEIRS });
+            await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run('rob_sim123', chan.id);
+            assert.deepStrictEqual(await end(), { stopped: true, robot_id: 'rob_sim123' });
+            assert.deepStrictEqual(sent.map((c) => [c.url, c.body.subject]), [
+                [`https://bot.test/internal/robots/${THEIRS}/stop`, ROVER],
+                ['https://bot.test/internal/robots/rob_sim123/stop', ROVER],
+            ]);
+            // A channel owner with no Network account sends nothing.
+            await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE user_id = 3').run('rob_strange1');
+            const other = await db.getChannelByUserId(3);
+            assert.deepStrictEqual(await kill.stop({ channel_id: other.id }, { fetchImpl: async () => { throw new Error('sent'); } }),
+                { stopped: false, robot_id: 'rob_strange1', reason: 'bot_kill_no_subject' });
+        } finally {
+            delete process.env.BOT_KILL_URL;
+            delete process.env.BOT_KILL_SECRET;
+        }
+    });
+
+    botStub.close();
     server.close();
     if (failures) { console.log(`bot-embed-binding: ${failures} failed`); process.exit(1); }
     console.log('bot-embed-binding: all passed');

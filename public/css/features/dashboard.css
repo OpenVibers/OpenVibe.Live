@@ -642,3 +642,12 @@
     position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 /* Asking OpenVibe and sharing are not offered for this tab yet: the bar shows only what works here. */
 body:has(#dash-grid-overlays.ov-arrange-editing) .ov-arrange-bar :is(form[data-ask], [data-share]) { display: none; }
+/* The share card (plan card 56): Report's rounded card, three figures that shrink to fit a 390 px screen. */
+.dash-vcard-fig { margin: 0 0 14px; padding: 16px; max-width: 520px; border-radius: 18px; background: var(--bg-secondary); border: 1px solid var(--border); }
+.dash-vcard-fig figcaption { display: grid; gap: 2px; margin-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
+.dash-vcard-fig figcaption b { font-size: 1.1rem; color: var(--text-primary); }
+.dash-vcard-fig figcaption span, .dash-vcard-fig dt { font-size: .82rem; color: var(--text-muted); }
+.dash-vcard-fig dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.dash-vcard-fig dl > div { min-width: 0; overflow-wrap: anywhere; }
+.dash-vcard-fig dd { margin: 2px 0 0; font-size: clamp(1.15rem, 5vw, 1.55rem); font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
+.dash-vcard-note { margin: 10px 0 0; font-size: .85rem; }
