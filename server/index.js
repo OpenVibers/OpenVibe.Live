@@ -413,7 +413,7 @@ app.use(helmet({
             // i.ytimg.com / i.vimeocdn.com carry media-request thumbnails. Without them
             // every queued item renders as a broken image, which is what the media
             // request tab was doing for every YouTube link.
-            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google or GitHub, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
+            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
             // https://cloudflareinsights.com is where Cloudflare Web Analytics' beacon (script-src static.cloudflareinsights.com) reports.
             // https://openvibe.chat: the channel chat's feed card asks Chat which feed a slot shows (public/js/chat.js).
             connectSrc: ["'self'", "wss:", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
@@ -712,6 +712,10 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
         res.setHeader('Cache-Control', cache.assetHeaders(req.originalUrl, { hashed }));
         if (hashed) res.setHeader('CDN-Cache-Control', cache.IMMUTABLE);
         res.setHeader('Content-Type', type);
+        const urlPath = '/shared/' + fileName;
+        if (assets.servedSmall(urlPath)) {
+            return assets.sendSmall(res, () => res.status(503).type('text/plain').send('Unavailable'), filePath, urlPath, hashed ? req.query.v : null);
+        }
         res.sendFile(filePath, (err) => {
             // A listed file that cannot be read is this server's fault, and passing: never a cacheable answer
             // (its headers above said immutable; Cloudflare kept a 404 navbar through a deploy on 2026-10-17).
@@ -762,6 +766,11 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
+// Moved and guessed pages: /how-it-works, /how-openvibe-works, /feed → OpenVibe.Network; /videos, /recordings → /content.
+require('./web/moved-pages').register(app);
+// Terms, Privacy and DMCA from openvibe-shared/legal (profile streaming); the old addresses of Live's own pages 301 to
+// /terms, /privacy and /dmca. Before the standalone .html pages, the static files and the SPA fallback.
+require('./web/legal-pages').register(app);
 app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
@@ -810,9 +819,10 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js)
-app.use('/data/ai-moments', express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
-    maxAge: '30d', immutable: true, index: false, dotfiles: 'deny',
+// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js). They leave with their
+// recording (media-proxy/hidden-streams.js), so no cache may keep one for a month: five minutes, then it asks again.
+app.use('/data/ai-moments', require('./media-proxy/hidden-streams').pictureGate, express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
+    maxAge: '5m', index: false, dotfiles: 'deny',
 }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
@@ -934,6 +944,8 @@ function shareRouterFor(req, res, next) {
         }) || null;
     }
     if (!_shareRouter) return next();
+    // A Rundown episode's audience changed: its kept anonymous pages go once the change is committed.
+    require('./rundown/sharing').watchShareWrite(req, res);
     return _shareRouter(req, res, next);
 }
 app.use(shareRouterFor);
@@ -951,6 +963,7 @@ const searchMedia = require('./events/search-media-documents');
 app.use('/api/vods', searchMedia.afterChange('vod'), vodRoutes);
 app.use('/api/clips', searchMedia.afterChange('clip'), clipRoutes);
 app.use('/api/v1/views', require('./media-proxy/view-counts').createViewCounts());
+app.use('/api/v1/views', require('./report-views/card').createViewsCard());   // the dashboard's share card (off: LIVE_DASHBOARD_SHARE_CARD)
 app.use('/api/chat-ai', require('./ai/chat-ai-routes'));
 app.use('/api/rundown', require('./rundown/routes'));        // what streamers talked about, written up (docs/rundown.md)
 app.use('/api/today', require('./today/routes').createTodayRoutes());   // a channel's schedule, read from OpenVibe.Today
@@ -1237,20 +1250,6 @@ app.get(/^\/replay\/(\d{1,12})\/?$/, require('./streaming/replay-link').handler)
 // The Arena became The Rundown (2026-10-19): a fighter's page is the streamer's Rundown page; every other Arena page
 // (drama stories, beefs, the ears) is gone, so it lands on the Rundown.
 app.get(/^\/arena(?:\/.*)?$/, (req, res) => res.redirect(301, require('./rundown/routes').arenaRedirect(req.path)));
-
-// ── Legal Pages ───────────────────────────────────────────────
-app.get('/dmca', (req, res) => {
-    sendDocument(res, 'dmca.html');
-});
-app.get('/tos', (req, res) => {
-    sendDocument(res, 'tos.html');
-});
-app.get('/terms', (req, res) => {
-    res.redirect(302, '/tos');
-});
-app.get('/privacy', (req, res) => {
-    sendDocument(res, 'privacy.html');
-});
 
 // ── WHIP Endpoint (WebRTC-HTTP Ingestion Protocol) ───────────
 // OBS and other WHIP-compatible encoders send WebRTC media via HTTP POST.
@@ -1852,6 +1851,9 @@ async function start() {
         return sync.backfillSubjects();
     },
         { initialDelayMs: 3 * 60 * 1000, jitterMs: 60 * 1000 });
+
+    // Who said no to AI training, read once for everybody right after a start (server/auth/ai-training.js warm).
+    require('./utils/jobs').every('ai-training-warm', 6 * 60 * 60 * 1000, () => require('./auth/ai-training').warm(), { initialDelayMs: 500, jitterMs: 0 });
 
     // 8b2. Raw analytics retention (ADR-021): events older than 30 days go, bot events older than 7, in bounded
     // batches; hourly/daily rollups stay. Nightly, first run a few minutes after boot.

@@ -1,98 +1,14 @@
-{
-  "packageScope": "be9e23126fbc766f1092cb54d27582050d7a4af9d01b646ef82ca28933a22a89",
-  "common": [
-    "test/package.json",
-    "test/helpers/package.json",
-    "test/helpers/no-db-guard.js"
-  ],
-  "paths": {
-    "package.json": "f8a580a5c49c0a0f7f90f448b735d51222f757126625ab0efe4fe72121688c6a",
-    "public/css/features/home.css": "f919fd27dd114df1dc80b82b183c7783f5073e6a6b5fd8a0352fda5ecb8a6699",
-    "public/css/home-fx.css": "a999da1d7b58df5dfe96a5ee29f4583863178bb4e42c12506735a9a036ff25de",
-    "public/css/style.css": "efd26eac16471e937fdd924181d452362e0b2431115360019ef3a7e335aba2a3",
-    "public/features.json": "1652674c5c0353083d1d27d5ce73a14e85631ed2f36e51cd4186f4d03ccf5711",
-    "public/fragments/home.html": "011e7d02956057d0fdf6a33e7027562d7ced3ec4058e6811e1030d1a41ecadec",
-    "public/index.html": "11b63e7c5ab7d3c609677ed1619c044b38c9382efe8ff699978ff4fdc4c3a6ff",
-    "public/js/app-home.js": "081ffa4f922b240cc04e74cd4892efadb6729eaf486d0918d7e1838c65d09f7a",
-    "public/js/home-featured.js": "11ace201d4421e06640c805db8e6e2e81ccf8b7b035cffa8ae113185f654a708",
-    "public/js/home-fx.js": "4740d4ab22ee8d5f69a130412a19093f8e161c58b011220a7d325de0759eba74",
-    "public/js/stats-nerds.js": "78352655e2bae7fc3cd02f37fc0d361f87fc53a11d983223811e1b895927c952",
-    "server/bot/embed": null,
-    "server/bot/embed.js": "608ebf87433e4f6c4ae7cd9b25f235661e8955700dbfb07dcd7bc707034c16f2",
-    "server/bot/package.json": null,
-    "server/package.json": null,
-    "server/streaming/package.json": null,
-    "server/streaming/restream-issues": null,
-    "server/streaming/restream-issues.js": "8f3de36d886f821a0b77df91f85c2017c395503309673f5988a7b14818eea132",
-    "server/streaming/routes.js": "1d48dd7faf1155434175a36cb5dcc6cc6b58a8662e166eaddbc1ac15aff21a4f",
-    "test/helpers/no-db-guard.js": "e47d7d6a0cb3813a03e3f54535183608dfb984b8fa3d69e31b88cb2d84139dea",
-    "test/helpers/package.json": null,
-    "test/home-feature-ready.test.js": "0673a48071cbcb26636db469b163b76b2090650aec51bc3daaaa5049d5bdea78",
-    "test/home-featured-note.test.js": "befcaa8e3e50b707c6bff635adf62cb99573cb2cfef305e547a7a2b966346bd2",
-    "test/home-feed-glimpse.test.js": "51c087e7062b47c2e0064d05a7215302cdb304b9dddd34e333491adad7ea9ebb",
-    "test/home-idle-rests.test.js": "0302c69851e6b5af4c9816af4589fd5fb92e4bce4d728b0d39a777ccac8c793b",
-    "test/home-lite.test.js": "08dcec641982f64d6750c79b7425d94ee062589a784b357eb0a760a381608b70",
-    "test/home-live-order.test.js": "3bc08bb85c115d0607cd3aef97ea7429efc7dedf1c6c944c1abe4f7e76084ee9",
-    "test/home-stage-live.test.js": "35276911d16712df5328120e62d4c75de9854789dffd4e39bf25f55c1c377289",
-    "test/home-star-open.test.js": "6f8adaf5fca4068d48fc729d1fd6cb27274538e9acb94999d1f97473a93f1bd8",
-    "test/home-stat-board.test.js": "ca5fedfcff8c04792cf562347fb4eb78d7e74a13c88afbbe8f93ce5bbc7cc255",
-    "test/home-stat-quiet.test.js": "cb656686a56d6a22e469a3f276e93d16e70a48e79b8e30f1105855c6eea34bf2",
-    "test/package.json": null,
-    "test/restream-issues.test.js": "29fad38a1d40d383ca5359f7f40bd088339d031e5e4265970cc4e47544be18f0"
-  },
-  "tests": {
-    "home-feature-ready.test.js": [
-      "package.json",
-      "public/features.json",
-      "public/js/app-home.js"
-    ],
-    "home-featured-note.test.js": [
-      "public/js/home-featured.js"
-    ],
-    "home-feed-glimpse.test.js": [
-      "public/css/features/home.css",
-      "public/features.json",
-      "public/fragments/home.html",
-      "public/js/app-home.js"
-    ],
-    "home-idle-rests.test.js": [
-      "public/css/home-fx.css"
-    ],
-    "home-lite.test.js": [
-      "public/css/home-fx.css",
-      "public/css/style.css",
-      "public/index.html",
-      "public/js/home-fx.js"
-    ],
-    "home-live-order.test.js": [
-      "public/fragments/home.html",
-      "public/js/app-home.js"
-    ],
-    "home-stage-live.test.js": [
-      "public/css/style.css",
-      "public/js/app-home.js",
-      "server/bot/embed",
-      "server/bot/embed.js",
-      "server/bot/package.json",
-      "server/package.json",
-      "server/streaming/routes.js"
-    ],
-    "home-star-open.test.js": [
-      "public/css/features/home.css",
-      "public/js/app-home.js"
-    ],
-    "home-stat-board.test.js": [
-      "public/js/app-home.js",
-      "public/js/stats-nerds.js"
-    ],
-    "home-stat-quiet.test.js": [
-      "public/js/app-home.js"
-    ],
-    "restream-issues.test.js": [
-      "server/package.json",
-      "server/streaming/package.json",
-      "server/streaming/restream-issues",
-      "server/streaming/restream-issues.js"
-    ]
-  }
-}
+[
+  "home-feature-ready.test.js",
+  "home-featured-note.test.js",
+  "home-feed-glimpse.test.js",
+  "home-idle-rests.test.js",
+  "home-lite.test.js",
+  "home-live-order.test.js",
+  "home-stage-live.test.js",
+  "home-star-open.test.js",
+  "home-stat-board.test.js",
+  "home-stat-quiet.test.js",
+  "legal-pages.test.js",
+  "restream-issues.test.js"
+]
