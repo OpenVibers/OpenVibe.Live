@@ -71,8 +71,15 @@ const path = require('path');
     assert.ok(/totalsInfoById\(\)/.test(home) && /pulse\.liveNow = channels\[0\]/.test(home), "Happening Now's Live now");
     assert.strictEqual((home.match(/require\('\.\.\/streaming\/viewer-totals'\)\.attach\(live\)/g) || []).length, 2,
         'the featured card and the side rail');
-    assert.ok(/homeStats\.viewersNow = await require\('\.\.\/streaming\/viewer-totals'\)\.liveTotal\(\)/.test(read('server/seo/pages.js')),
-        'the server-rendered home');
+    // The server-rendered home: its "Watching" is the same sum, read by rendering the page's data (not by matching source).
+    const liveRows = [{ ...a, username: 'one' }, { ...b, username: 'two' }];
+    const originalLive = db.getLiveStreams;
+    db.getLiveStreams = async () => liveRows.map((r) => ({ ...r }));
+    try {
+        const meta = await require('../server/seo/pages')._pageMeta('/');
+        assert.strictEqual(meta.homeStats.viewersNow, 16, 'the server-rendered home shows the one count');
+        assert.strictEqual(meta.liveNow, 2, 'and both live streams');
+    } finally { db.getLiveStreams = originalLive; }
     assert.ok(/p\.liveNow\.total_viewer_count != null \? p\.liveNow\.total_viewer_count : p\.liveNow\.viewer_count/.test(read('public/js/app-home.js')),
         'the Live now card shows the total');
 

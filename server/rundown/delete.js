@@ -19,9 +19,23 @@ function receipt(episodes, takes) {
     return { episodes: e, takes: t, message: parts.length ? `Deleted ${parts.join(' and ')}` : 'Nothing to delete' };
 }
 
+/**
+ * A topic page rewrite kept for later (server/rundown/desk.js, RUNDOWN_TOPIC_BATCH) was asked from takes that are
+ * being deleted: it is cancelled and its kept input and snapshot blanked now, so its answer is never applied and its
+ * words never sent to AI again. The desk asks AI to cancel the run on its next pass. → rows cancelled
+ */
+async function cancelTopicJobs(topicIds) {
+    const ids = [...new Set((topicIds || []).map(Number).filter(Boolean))];
+    if (!ids.length) return 0;
+    const rows = await db.all(`UPDATE rundown_ai_jobs SET status = 'cancelled', input = '{}'::jsonb, context = '{}'::jsonb, updated_at = ?
+        WHERE kind = 'topic' AND item_id = ANY(?) AND status IN ('pending', 'fallback') RETURNING item_id`, [Date.now(), ids]);
+    return rows.length;
+}
+
 /** The topics these takes were filed under, recounted; a topic left with nothing is removed. */
 async function recountTopics(topicIds) {
     const ids = [...new Set((topicIds || []).map(Number).filter(Boolean))];
+    await cancelTopicJobs(ids);
     for (const id of ids) {
         await db.run(`UPDATE rundown_topics SET
             takes = (SELECT COUNT(*) FROM rundown_segments WHERE topic_id = ? AND status = 'live'),
@@ -31,9 +45,14 @@ async function recountTopics(topicIds) {
         // The page of a topic was written from takes that are gone: it is cleared, so the desk writes it again from
         // what is left (two takes or more) or leaves it empty.
         await db.run('UPDATE rundown_topics SET headline = NULL, summary = NULL, summary_takes = 0, summary_at = NULL WHERE id = ?', [id]);
+        // With its record of the takes it was written from, so the takes left are uncovered and the topic is due.
+        await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [id]);
         const left = await db.get('SELECT COUNT(*) AS n FROM rundown_segments WHERE topic_id = ? AND status = \'live\'', [id]);
         if (!Number(left && left.n)) await db.run('DELETE FROM rundown_topics WHERE id = ?', [id]);
     }
+    // Every delete path ends here: the Rundown pages rendered for anonymous readers (server/seo/pages.js, five
+    // minutes) are dropped too, so none keeps the deleted words in its description.
+    try { require('../seo/pages').invalidateRundown(); } catch (e) { console.warn('[Rundown] rendered pages not dropped:', e.message); }
 }
 
 /** The sharing row of an episode goes with it: there is nothing left to share. */
@@ -114,4 +133,4 @@ async function restore(streamId, user) {
     return { restored: true, stream_id: id };
 }
 
-module.exports = { receipt, recountTopics, deleteTake, deleteEpisode, deleteAll, restore, markDeleted, forgetShare };
+module.exports = { receipt, cancelTopicJobs, recountTopics, deleteTake, deleteEpisode, deleteAll, restore, markDeleted, forgetShare };

@@ -853,8 +853,15 @@ async function removeRequest(id) {
 async function refundRequest(id) {
     if (!confirm('Refund coins and remove this request?')) return;
     try {
-        await mpApi(`/api/media/queue/${id}/refund`, { method: 'POST' });
-        await mpApi(`/api/media/queue/${id}`, { method: 'DELETE' });
+        const r = await mpApi(`/api/media/queue/${id}/refund`, { method: 'POST' });
+        const req = (r && r.request) || {};
+        // A refund that did not happen leaves the request in the queue, so Refund can be pressed again.
+        if (Number(req.cost) > 0 && req.currency !== 'free' && !Number(req.refunded)) {
+            await refreshState();
+            alert('The refund did not go through, so the request stays. Try again in a moment.');
+            return;
+        }
+        if (req.status === 'pending' || req.status === 'playing') await mpApi(`/api/media/queue/${id}`, { method: 'DELETE' });
         await refreshState();
     } catch (err) {
         alert(err.message || 'Refund failed');

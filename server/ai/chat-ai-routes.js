@@ -15,10 +15,12 @@
 'use strict';
 
 const express = require('express');
+const hiddenStreams = require('../media-proxy/hidden-streams');
 const router = express.Router();
 const db = require('../db/database');
 const insights = require('../chat/insight-client');
 const { optionalAuth } = require('../auth/auth');
+const liveCaptions = require('./live-captions');
 
 router.get('/user/:id', async (req, res) => {
     try {
@@ -29,16 +31,17 @@ router.get('/user/:id', async (req, res) => {
 
         // If this user is a streamer with an AI overview, lead the popover with who they
         // are as a streamer (their overview + recent stream "memories" as context/timeline)
-        // before the chat-behavior insight.
+        // before the chat-behavior insight. None when they set their AI overview to hide, as their channel page.
         let streamer = null;
         try {
-            const ov = await db.getStreamerOverview(uid);
+            const ov = await hiddenStreams.overviewShown(uid);
             if (ov && (ov.overview || ov.overview_short)) {
                 // 8 was hardcoded, and duplicates meant a viewer saw ~4 distinct moments —
                 // the "memories don't include everything" complaint. Allow a caller to ask
                 // for more, and default high enough to read as a real timeline.
                 const memLimit = Math.min(200, Math.max(1, parseInt(req.query.memories, 10) || 40));
-                const mems = (await db.getStreamMemoriesByUser(uid, memLimit) || []).map(m => ({
+                const shown = await hiddenStreams.forUser(uid);
+                const mems = (shown.complete ? await db.getStreamMemoriesByUser(uid, memLimit, { without: shown.hidden }) : []).map(m => ({
                     description: db.publicMemoryText(m.description),
                     created_at: m.created_at,
                     stream_id: m.stream_id,
@@ -76,11 +79,13 @@ async function _combinedOverview(userId, streamerOv, chatIns) {
     if (!sOv || !cOv) return sOv || cOv;
 
     const key = `ai_whole_overview_${userId}`;
-    const srcLen = sOv.length + '|' + cOv.length; // cheap change-detector
-    let cachedText = null, fresh = false;
+    // What the synthesis was made from, by content: two lengths matched an equal-length rewrite, and the synthesis of a
+    // withdrawn overview was shown again (2026-12-23 review). A row keyed the old way never matches, so it is made again.
+    const srcLen = 'sha256:' + require('crypto').createHash('sha256').update(sOv).update('\0').update(cOv).digest('hex');
+    let cachedText = null, fresh = false, same = false;
     try {
         const raw = await db.getState(key);
-        if (raw) { const j = JSON.parse(raw); cachedText = j.text ? String(j.text).replace(/^\s*(combined\s+overview|overview)\s*[:\-–]\s*/i, '').trim() : null; fresh = j.src === srcLen && (Date.now() - (j.generated_at || 0) < 24 * 60 * 60 * 1000); }
+        if (raw) { const j = JSON.parse(raw); cachedText = j.text ? String(j.text).replace(/^\s*(combined\s+overview|overview)\s*[:\-–]\s*/i, '').trim() : null; same = j.src === srcLen; fresh = same && (Date.now() - (j.generated_at || 0) < 24 * 60 * 60 * 1000); }
     } catch { /* rebuild */ }
     if (cachedText && fresh) return cachedText;
 
@@ -94,8 +99,9 @@ async function _combinedOverview(userId, streamerOv, chatIns) {
             .catch(() => { })
             .finally(() => _combinedBusy.delete(userId));
     }
-    // Return whatever we have now: last synthesis (even if stale) or a simple stitch.
-    return cachedText || `${sOv}\n\n${cOv}`;
+    // The last synthesis while it was made from these same two texts, else a simple stitch: one made from an overview
+    // that was withdrawn since is not shown again.
+    return (same && cachedText) || `${sOv}\n\n${cOv}`;
 }
 
 // Background: give sessions SHORT, catchy AI titles (streamers reuse literal stream titles,
@@ -140,7 +146,9 @@ router.get('/timeline/:username', async (req, res) => {
             const vods = await require('../media-proxy/lookups').publicVodIdsByStream(user.id);
             timeline = await db.buildStreamerAiTimeline(user.id, vods.byStream, { store: vods.complete });
         }
-        const allSessions = timeline.sessions || [];
+        // The kept timeline may be older than a recording's going private: what is hidden now leaves on every read.
+        const shown = await hiddenStreams.forUser(user.id);
+        const allSessions = shown.complete ? (timeline.sessions || []).filter((s) => !shown.hidden.has(Number(s.id))) : [];
         const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
         const limit = Math.min(30, Math.max(1, parseInt(req.query.limit, 10) || 12));
         const page = allSessions.slice(offset, offset + limit);
@@ -156,25 +164,29 @@ router.get('/timeline/:username', async (req, res) => {
         // First page also carries the CHATTER side (how they behave in chat) + a combined
         // "whole person" overview fusing streamer + chatter. Both are best-effort. The channel's chat
         // insight is the same one shape every Chat room answers (Chat's /api/v1/rooms/channel:<id>/insight).
-        let chatInsight, combinedOverview, channelInsight, chatMemory;
+        let chatInsight, combinedOverview, channelInsight, chatMemory, overview = null;
         if (first) {
+            // The row overviewFor checked, not the timeline's copy: that is kept 15 minutes and may hold an overview
+            // written again since, because it told of a stream that is hidden now.
+            const ov = await hiddenStreams.overviewFor(user.id);
+            overview = ov ? { overview: ov.overview, overview_short: ov.overview_short, generated_at: ov.generated_at } : null;
             chatInsight = await insights.getUser(user.id);
             channelInsight = await insights.getChannel(user.id);
             chatMemory = await insights.getPersonMemory(user.username);
-            try { combinedOverview = await _combinedOverview(user.id, timeline.overview, chatInsight); } catch { combinedOverview = null; }
+            try { combinedOverview = await _combinedOverview(user.id, overview, chatInsight); } catch { combinedOverview = null; }
             try { await _ensureSessionTitles(user.id); } catch { /* background titling is best-effort */ }
         }
 
         res.json({
             username: user.username,
             display_name: user.display_name || user.username,
-            overview: first ? timeline.overview : undefined,
+            overview: first ? overview : undefined,
             chatInsight,
             chatMemory,
             channelInsight,
             combinedOverview,
-            sessionCount: timeline.sessionCount,
-            momentCount: timeline.momentCount,
+            sessionCount: allSessions.length,
+            momentCount: allSessions.reduce((n, s) => n + (Array.isArray(s.memories) ? s.memories.length : 0), 0),
             generatedAt: timeline.generatedAt,
             index,
             sessions: page,
@@ -189,16 +201,23 @@ router.get('/timeline/:username', async (req, res) => {
 /**
  * Live captions feed for a channel: the newest speech rows of the current live stream, with
  * the English rendering for non-English streamers. Poll with ?after=<last id>.
- *   { language:{code,name,flag}, available, live, stream_id, lines:[{id,t,text,text_en,lang}] }
- * `available` is false when the AI timeline is off, whisper is missing, or a non-English
- * channel has no multilingual model — the client hides the panel rather than showing an
+ *   { language:{code,name,flag}, languages:[{code,name,flag}], target?:{code,name,flag}, revised?:[{id,text_to}],
+ *     available, live, stream_id, lines:[{id,t,text,text_en,lang,text_to?}] }
+ * `?to=<lang>` (any language in `languages`) adds each line's `text_to` in the viewer's chosen language —
+ * same-language lines and stored English reuse the row, other lines go through Live's cached i18n batch
+ * (never invented text), waiting up to LIVE_CAPTION_DEADLINE_MS (4 s) per poll. With `to`, `revised:[{id,text_to}]`
+ * carries lines at or before `after` (the last 10) whose translation is now cached, so one that missed its
+ * first poll's deadline still arrives: replace that line's text by id. `available` is false when the AI timeline is off, whisper is missing, or a
+ * non-English channel has no multilingual model — the client hides the panel rather than showing an
  * empty one.
  */
 router.get('/live-captions/:username', async (req, res) => {
     try {
+        const i18n = require('../i18n/translate');
+        const wanted = liveCaptions.normalizeTarget(req.query.to, i18n);
+        if (wanted.error) return res.status(400).json({ error: wanted.error });
         const user = await db.get('SELECT * FROM users WHERE lower(username) = lower(?)', [String(req.params.username || '').trim()]);
         if (!user) return res.status(404).json({ error: 'Channel not found' });
-        const i18n = require('../i18n/translate');
         const transcribe = require('./transcribe');
         const code = await i18n.channelLanguage(user.id);
         let timelineOn = false;
@@ -206,14 +225,24 @@ router.get('/live-captions/:username', async (req, res) => {
         let whisperOk = false, multi = false;
         try { whisperOk = transcribe.available(); multi = !!transcribe.multilingualModel(); } catch { /* */ }
         const available = timelineOn && whisperOk && (code === 'en' || multi);
-        const live = (await db.getLiveStreamsByUserId(user.id) || [])[0] || null;
+        const live = (await db.getChannelLiveStreams(user.id, { slot: req.query.slot }))[0] || null;
         const after = Math.max(0, parseInt(req.query.after, 10) || 0);
-        const lines = (live && available) ? (await db.getTimelineSpeechSince(live.id, after, 40)).map(l => ({
+        const shape = (l) => ({
             id: l.id, t: l.start_sec, text: l.text, text_en: l.text_en || null, lang: l.lang || 'en', at: l.created_at,
-        })) : [];
+        });
+        const rows = (live && available) ? (await db.getTimelineSpeechSince(live.id, after, 40)).map(shape) : [];
+        // An implicit HEAD is still a read-only header probe: never start model translation for it.
+        const target = req.method === 'HEAD' ? null : wanted.target;
+        const lines = target ? await liveCaptions.localizeLines(rows, target, { i18n }) : rows;
+        // Lines sent on an earlier poll whose translation landed after that poll's deadline (cache only, no model call).
+        const revised = (target && live && available && after > 0)
+            ? await liveCaptions.lateTranslations((await db.getTimelineSpeechUpTo(live.id, after, liveCaptions.REVISE_WINDOW)).map(shape), target, { i18n })
+            : [];
         res.set('Cache-Control', 'no-store');
         res.json({
             language: { code, name: i18n.langName(code), flag: i18n.langFlag(code) },
+            languages: liveCaptions.supportedLanguages(i18n),
+            ...(target ? { target: { code: target, name: i18n.langName(target), flag: i18n.langFlag(target) }, revised } : {}),
             available, live: !!live, stream_id: live ? live.id : null, lines,
         });
     } catch (err) {
@@ -337,6 +366,8 @@ router.get('/transcript/:streamId', async (req, res) => {
     try {
         const sid = parseInt(req.params.streamId, 10);
         if (!Number.isFinite(sid)) return res.status(400).json({ error: 'Invalid stream id' });
+        // A stream that is not everyone's reads as one without a word (an answer, not a 404: pages opened before this ask for it too).
+        if (await hiddenStreams.isHidden(sid)) { res.set('Cache-Control', 'no-store'); return res.json({ streamId: sid, vodId: null, parts: [], segments: [], events: [], coverageSec: 0 }); }
         const segments = await db.getStreamTranscriptSegments(sid) || [];
         let vodId = null;
         try {

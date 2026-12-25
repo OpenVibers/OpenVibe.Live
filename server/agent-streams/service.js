@@ -276,7 +276,7 @@ async function create({ user, title, task, visibility = 'private', allowSites = 
  * One change to an agent stream, and its event. Runs in one transaction so the outbox row exists if and only if the
  * change committed. `field` is the `agent_streams` column list to write.
  */
-async function update(row, { set = {}, event = null }) {
+async function update(row, { set = {}, event = null, expireGuestViews = false }) {
     const names = Object.keys(set);
     if (!names.length) return;
     const env = event ? {
@@ -298,6 +298,9 @@ async function update(row, { set = {}, event = null }) {
             `UPDATE agent_streams SET ${names.map((n) => `${n} = ?`).join(', ')}, updated_at = now() WHERE managed_stream_id = ?`,
             [...names.map((n) => set[n]), row.managed_stream_id]
         );
+        // Who may watch changed: the guests' tickets stop with it, in the same commit (tickets.issueView share-locks
+        // the row, so a ticket minted against the old row is either seen here or refused there).
+        if (expireGuestViews) await require('./tickets').expireGuestViews(row.managed_stream_id);
         if (Object.prototype.hasOwnProperty.call(set, 'visibility') && set.visibility !== 'public') {
             // An agent session that was not public for the whole session is never dataset-eligible, even if made public again.
             await db.run(`UPDATE stream_dataset_eligibility SET public_whole_session = false
@@ -327,6 +330,20 @@ function reportClientFor() {
     return reportClient;
 }
 
+/** Bot stops launched by end() and not yet settled. Tracked so a failure is logged and a shutdown or a
+ * test can see them land — but never awaited by teardown: an optional external call must not hold up
+ * ingest, playback, curtain or chat closure on any end path (owner End, revoke, moderation, expiry). */
+const pendingBotStops = new Set();
+
+function trackBotStop(row) {
+    const stopped = Promise.resolve()
+        .then(() => require('../bot/kill').stop(row))
+        .catch((err) => { console.warn('[AgentStream] bot stop: ' + err.message); });
+    pendingBotStops.add(stopped);
+    stopped.finally(() => pendingBotStops.delete(stopped));
+    return stopped;
+}
+
 async function end(row, { reason = 'ended' } = {}) {
     if (row.state === 'ended') return row;
     const session = await liveSession(row.managed_stream_id);
@@ -338,10 +355,13 @@ async function end(row, { reason = 'ended' } = {}) {
         set: { state: 'ended', ended_at: now, worked_seconds: worked, curtain_up: 0, curtain_since: null, curtain_reason: null, paused: 0, paused_by: null, paused_by_role: null, paused_at: null },
         event: { kind: 'ended', extra: { reason } },
     });
+    // S7: a robot the channel is bound to is stopped. Dispatched the moment the row says ended, before any other
+    // teardown step: nothing below (tickets, the schedule, WHIP, Chat, Report's token and write, 15 s each) may
+    // delay it, and nothing in end() waits on Bot (pendingBotStops tracks it).
+    trackBotStop(row);
     await require('./tickets').revokeAll(row.managed_stream_id);
-    // S7: the schedule that started this stream ends with it, and a robot the channel is bound to is stopped.
+    // S7: the schedule that started this stream ends with it.
     try { await require('./schedules').markEnded(row.managed_stream_id); } catch (err) { console.warn('[AgentStream] schedule end: ' + err.message); }
-    try { require('../bot/kill').stop(row); } catch (err) { console.warn('[AgentStream] bot stop: ' + err.message); }
     if (session) {
         try {
             const whip = require('../streaming/whip-handler');
@@ -395,9 +415,25 @@ async function setVisibility(row, visibility) {
     const next = await update(row, {
         set: { visibility, ...(secret ? { unlisted_secret_hash: sha256(secret) } : {}) },
         event: { kind: 'visibility', extra: { visibility } },
+        expireGuestViews: true,
     });
     await sharing.setAudience(row, visibility);
+    // Who may see its sessions changed (database.js hiddenSlotSql): the public pages' 60 s answer goes now, and Search
+    // hears it now. Its scan keys on streams, follows, users and channels moving, never on this row, so a document
+    // that said "live" with the title stayed until the daily refresh (as streaming/unlisted.js does for a slot).
+    require('../media-proxy/hidden-streams').forget(row.user_id);
+    try { await require('../events/search-documents').publish(row.user_id); } catch (e) { console.warn('[AgentStream] search:', e.message); }
+    // Made private or unlisted on air: the sites that heard "started" while it was public hear "ended" now, though it
+    // goes on (as streaming/unlisted.js does for a slot); a start never told is told no end (stream-events envelopeFor).
+    if (row.visibility === 'public' && visibility !== 'public') {
+        for (const s of await db.all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1', [row.managed_stream_id])) {
+            try { await require('../events/stream-events').leave(s.id); } catch (e) { console.warn('[AgentStream] leave event:', e.message); }
+        }
+    }
     syncChatRoom(next);
+    // What was recorded goes private with the stream; a stream made public never widens its recording (plan 319).
+    // Written down before Media is asked, and a slow Media never holds the owner's answer (./recording-privacy).
+    if (visibility !== 'public') await require('./recording-privacy').narrowSoon(next);
     if (secret) next.unlisted_secret = secret;
     return next;
 }
@@ -428,10 +464,10 @@ function closeChatRoom(row) {
     } catch { /* */ }
 }
 
-/** A fresh unlisted link secret: the old links stop working at once. */
+/** A fresh unlisted link secret: the old links, and the view tickets they were exchanged for, stop working at once. */
 async function rotateLink(row) {
     const secret = linkSecret();
-    const next = await update(row, { set: { unlisted_secret_hash: sha256(secret) } });
+    const next = await update(row, { set: { unlisted_secret_hash: sha256(secret) }, expireGuestViews: true });
     syncChatRoom(next);
     return secret;
 }
@@ -492,6 +528,51 @@ async function mayView(row, { viewer = null, secret = null } = {}) {
     return await sharing.canView(shareRef(row.public_id), { subject: { type: 'user', id: subject } });
 }
 
+/**
+ * The one rule for who may see an agent stream: its owner, a view ticket for it (`ticket`, the raw `wvt_`), or mayView
+ * (public; the unlisted link's secret; the sharing system for a private one). Its page (GET /api/streams/agent/:id)
+ * and its watch reads (routes.js watchable) both ask it. A session read by its number opens less: a private or
+ * unlisted one to its streamer and staff only (streaming/routes.js unlistedStreamClosed).
+ */
+async function mayWatch(row, { viewer = null, secret = null, ticket = null } = {}) {
+    if (!row) return false;
+    if (viewer && Number(viewer.id) === Number(row.user_id)) return true;
+    if (typeof ticket === 'string' && await require('./tickets').findViewById(ticket, row.managed_stream_id)) return true;
+    return await mayView(row, { viewer, secret });
+}
+
+/**
+ * A clip stays its maker's after a share or a link is taken back, so on a private or unlisted stream only its owner
+ * makes one (the rule of media-proxy/vods.js agentStreamClosedTo). On a public stream anyone who may watch does.
+ */
+function clipClosedTo(row, viewer) {
+    if (!row || row.visibility === 'public') return false;
+    return !viewer || Number(viewer.id) !== Number(row.user_id);
+}
+
+/**
+ * The same rule for a clip asked of a recording or a live session rather than of the agent stream (the general clip
+ * route, POST /api/vods/clips): whether any agent stream behind these session ids, recording ids or slot ids is closed
+ * to this viewer. Media's own visibility of an agent stream's recording follows the channel's default, so it does not
+ * decide this. Read fresh each time; a failed read throws (never "no agent stream").
+ */
+async function clipClosedFor(viewer, { streamIds = [], vodIds = [], managedStreamIds = [] } = {}) {
+    const slots = new Set(managedStreamIds.filter((x) => x != null && x !== '').map(Number));
+    for (const sid of new Set(streamIds.filter((x) => x != null && x !== '').map(Number))) {
+        if (!Number.isFinite(sid)) continue;
+        const s = await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [sid]);
+        if (s && s.managed_stream_id) slots.add(Number(s.managed_stream_id));
+    }
+    for (const vid of new Set(vodIds.filter((x) => x != null && x !== '').map(String))) {
+        for (const r of await db.all('SELECT managed_stream_id FROM agent_streams WHERE vod_id = ?', [vid])) slots.add(Number(r.managed_stream_id));
+    }
+    for (const slot of slots) {
+        if (!Number.isFinite(slot)) continue;
+        if (clipClosedTo(await getByManagedStreamId(slot), viewer)) return true;
+    }
+    return false;
+}
+
 /** The unlisted link's secret matches (constant time). */
 function secureEqual(a, b) {
     const x = Buffer.from(String(a || ''));
@@ -506,6 +587,6 @@ module.exports = {
     sha256, token, agentId, iso, pageUrl, whipUrl, shareRef,
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
-    create, update, markPublishing, end, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
-    mayView, syncChatRoom, closeChatRoom,
+    create, update, markPublishing, end, pendingBotStops, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
+    mayView, mayWatch, clipClosedTo, clipClosedFor, syncChatRoom, closeChatRoom,
 };

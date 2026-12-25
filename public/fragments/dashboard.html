@@ -117,7 +117,7 @@
                 </section>
 
                 <section class="dash-card dash-ovl" id="dash-card-viewers" data-ovl="viewers" aria-labelledby="dash-ovl-viewers-h">
-                    <header class="dash-ovl-head"><h3 id="dash-ovl-viewers-h"><i class="fa-solid fa-eye" aria-hidden="true"></i> Viewer count</h3>
+                    <header class="dash-ovl-head"><h3 id="dash-ovl-viewers-h"><i class="fa-solid fa-user-group" aria-hidden="true"></i> Viewer count</h3>
                         <p class="muted">How many people watch you, on OpenVibe and every platform you restream to.</p></header>
                     <div class="dash-ovl-body">
                         <div class="dash-ovl-settings" role="group" aria-label="How the viewer count looks">
@@ -187,6 +187,31 @@
                                 </div>
                             </div>
                             <p class="dash-ovl-size"><i class="fa-solid fa-up-right-and-down-left-from-center" aria-hidden="true"></i> Size it 1920 × 1080, the whole screen. It stays clear until something happens.</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Your stream as a source (plan 176): the popout (/@you/popout) as a browser source, its two modes as switches,
+                     both off, in the link. No preview: it would play your live sound in the dashboard. -->
+                <section class="dash-card dash-ovl" id="dash-card-stream-source" data-ovl="stream" aria-labelledby="dash-ovl-stream-h">
+                    <header class="dash-ovl-head"><h3 id="dash-ovl-stream-h"><i class="fa-solid fa-display" aria-hidden="true"></i> Your stream as a source</h3>
+                        <p class="muted">Just your picture and sound, filling the source. Use it to show your stream inside another scene.</p></header>
+                    <div class="dash-ovl-body">
+                        <div class="dash-ovl-settings" role="group" aria-label="How your stream shows">
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Clean overlay</b><small>Only the picture, on a clear ground. Nothing shows while you're offline.</small></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-sclean"></label>
+                            <label class="ovk-set-row"><span class="ovk-set-text"><b>Hide the volume control</b><small>The arrow keys and M still work.</small></span>
+                                <input type="checkbox" class="ovk-switch" role="switch" name="dash-ovl-sbare"></label>
+                        </div>
+                        <div class="dash-ovl-side">
+                            <div class="dash-ovl-link">
+                                <input type="text" id="dash-obs-stream-url" readonly class="form-input" aria-label="Your stream's link">
+                                <div class="dash-ovl-btns">
+                                    <button type="button" class="btn btn-small btn-primary" data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link</button>
+                                    <button type="button" class="btn btn-small" data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Open</button>
+                                </div>
+                            </div>
+                            <p class="dash-ovl-size"><i class="fa-solid fa-up-right-and-down-left-from-center" aria-hidden="true"></i> Size it 1920 × 1080, or any 16:9 size. No sign-in needed. An 18+ stream asks once: answer it with <b>Interact</b> in OBS.</p>
                         </div>
                     </div>
                 </section>
@@ -388,6 +413,11 @@
                                     <option value="computer">A model on my own computer (free)</option>
                                 </select>
                             </label>
+                            <div id="aiv-local" class="aiv-local" hidden>
+                                <p class="aiv-local-sends" id="aiv-local-sends"></p>
+                                <label class="ovk-set-row ovk-set-switch aiv-local-switch"><span class="ovk-set-text"><b>Nothing leaves this computer</b><small>Jobs your computer cannot do are skipped, never sent elsewhere</small></span><input type="checkbox" class="ovk-switch" role="switch" id="aiv-local-only" onchange="aivSetLocalOnly(this)"></label>
+                                <p class="aiv-local-rests" id="aiv-local-rests" role="status" hidden></p>
+                            </div>
                             <div id="aiv-node-fields" style="display:none">
                                 <p class="ai-bot-hint">Your viewers think with Ollama, LM Studio or llama.cpp on your own computer, through the OpenVibe Link: free, and no port is opened. Install it with <code>--ai</code> from <a href="https://openvibe.link/machines" target="_blank" rel="noopener">openvibe.link/machines</a>, then turn on "Let my AI use this computer's models" there.</p>
                                 <label>
@@ -566,6 +596,14 @@
                     <div id="dash-redemptions-list"></div>
                 </div>
 
+                <!-- Share card (plan card 56): Report's rounded card for your last 30 days; hidden until it has one (LIVE_DASHBOARD_SHARE_CARD) -->
+                <section class="dash-card dash-card-wide dash-vcard" id="dash-card-views-share" aria-labelledby="dash-vcard-h" hidden>
+                    <h3 id="dash-vcard-h"><i class="fa-solid fa-chart-line"></i> Share card</h3>
+                    <figure class="dash-vcard-fig"><figcaption><b id="dash-vcard-who"></b><span id="dash-vcard-period"></span></figcaption><dl id="dash-vcard-figures"></dl></figure>
+                    <div class="dash-schedule-actions" id="dash-vcard-actions"><a class="btn btn-outline btn-small" id="dash-vcard-report" href="https://openvibe.report/views?days=30" target="_blank" rel="noopener">See all on OpenVibe.Report</a></div>
+                    <p class="muted dash-vcard-note">Rounded down, with no viewer names. Nothing is sent until you press Share.</p>
+                </section>
+
                 <!-- Profile / Account (migrated from /settings) -->
                 <!-- Schedule (OpenVibe.Today): the next streams on this channel, and where to plan one -->
                 <!-- Wide like the Profile cards beside it (UI note #472, 12-11: a third of the column on a desktop). -->
@@ -638,13 +676,13 @@
                     <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
                         <div class="form-group" style="flex:1 1 200px;margin:0">
                             <label for="dash-vod-visibility">New VODs</label>
-                            <select id="dash-vod-visibility" class="form-input"><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
+                            <select id="dash-vod-visibility" class="form-input" disabled><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
                         </div>
                         <div class="form-group" style="flex:1 1 200px;margin:0">
                             <label for="dash-clip-visibility">New clips</label>
-                            <select id="dash-clip-visibility" class="form-input"><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
+                            <select id="dash-clip-visibility" class="form-input" disabled><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
                         </div>
-                        <button class="btn btn-primary btn-small" style="min-height:44px" onclick="saveRecordingVisibility()"><i class="fa-solid fa-floppy-disk"></i> Save for every slot</button>
+                        <button id="dash-recordings-save" class="btn btn-primary btn-small" style="min-height:44px" onclick="saveRecordingVisibility()" disabled><i class="fa-solid fa-floppy-disk"></i> Save for every slot</button>
                     </div>
                     <span id="dash-recordings-status" class="muted" style="display:block;margin-top:8px;font-size:0.82rem" role="status"></span>
                 </div>
@@ -656,8 +694,13 @@
                         <input type="checkbox" id="dash-ai-derivation" checked onchange="saveAiDerivationSetting(this)">
                         <span>Let OpenVibe's AI make Moments from my streams</span>
                     </label>
-                    <p class="muted" style="font-size:0.85rem;margin:0">Moments are auto-clips cut when chat reacts, frames the AI picks and posts as notes, and AI-written after-show recaps. They are always labelled as AI-made, never credited to you, and kept out of search. Turned off, the AI makes no new ones from your streams (your after-show report keeps its stats). Moments already made stay until you delete them under Content, then AI Moments.</p>
+                    <p class="muted" style="font-size:0.85rem;margin:0">Moments are auto-clips cut when chat reacts, frames the AI picks and posts as notes, and AI-written after-show recaps. They are always labelled as AI-made, never credited to you, and kept out of search. Turned off, the AI makes no new ones from your streams (your after-show report keeps its stats). Clips the AI already cut stay until you remove them here or under Content, then AI Moments.</p>
+                    <p class="muted" id="dash-ai-private-pictures" style="font-size:0.85rem;margin:6px 0 0">Pictures from a private recording, or from a clip that is not public, are never sent to an outside AI.</p>
                     <span id="dash-ai-derivation-status" class="muted" style="font-size:0.82rem"></span>
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px">
+                        <button type="button" class="btn btn-outline btn-small" id="dash-ai-remove" style="min-height:44px" onclick="removeAiClipsAlreadyMade(this)"><i class="fa-solid fa-trash"></i> Remove what's already there</button>
+                        <span id="dash-ai-remove-status" class="muted" style="font-size:0.82rem" role="status"></span>
+                    </div>
                 </div>
 
                 <!-- Offline Screen (migrated from /settings) -->

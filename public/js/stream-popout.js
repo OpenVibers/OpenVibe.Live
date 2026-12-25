@@ -8,6 +8,8 @@
  * after a moment, so a browser source (OBS) shows only the picture. Keys: up and down for the volume, M to mute, F or a
  * double click for full screen. ?muted=1 starts it muted; for a browser source, ?fit=cover fills the frame (crops instead
  * of black bars) and ?bg=transparent leaves the bars clear (12-02).
+ * ?overlay=1 (the picture alone, nothing else on a clear ground) and ?controls=0 (no volume control) are classes the
+ * server puts on <html> (server/streaming/channel-embed.js presentation(), plan 176).
  */
 (() => {
     const box = document.getElementById('video-container');
@@ -16,6 +18,9 @@
     if (!cfg || typeof cfg.username !== 'string') return;
     const user = String(cfg.username || '');
     const slotId = cfg.slotId != null ? String(cfg.slotId) : null;
+    // The read names the slot as the page's address did (its name when it has one): a named unlisted slot opens by its
+    // name only. A page from the release before has no slotRef: its number, as before.
+    const slotRef = cfg.slotRef != null ? String(cfg.slotRef) : slotId;
     const video = document.getElementById('video-element');
     const ui = document.getElementById('pv');
     const slider = document.getElementById('pv-vol');
@@ -86,7 +91,7 @@
     const gate = document.getElementById('gate');
     async function load() {
         try {
-            const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1`);
+            const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1${slotRef ? `&slot=${encodeURIComponent(slotRef)}` : ''}`);
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
             const streams = (data.streams || (data.stream ? [data.stream] : [])).filter((s) => s && s.is_live);

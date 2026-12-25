@@ -82,8 +82,12 @@ const express = require('express');
 const seo = require('../server/seo');
 const pageStatus = require('../server/web/page-status');
 const app = express();
+app.use('/api/rundown', require('../server/rundown/routes'));
 require('../server/web/video-handover').register(app);   // before SEO, as server/index.js mounts it
 seo.register(app);
+const agentApp = express();
+require('../server/agent-pages').mount(agentApp);
+app.use((req, res, next) => req.path.startsWith('/rundown') ? agentApp(req, res, next) : next());
 const sendShell = require('../server/web/shell').createSendShell({
     shellHtml: seo.shellHtml,
     sendDocument: async () => false,
@@ -268,7 +272,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await check('/chat and /search have their own title and canonical; search results are noindex (browser check, WS-Q task 3)', async () => {
         const chat = (await get('/chat')).body;
         assert.deepStrictEqual(canonicalsOf(chat), ['https://openvibe.live/chat']);
-        assert.strictEqual(titleOf(chat), 'Chat | OpenVibe.Live');
+        assert.strictEqual(titleOf(chat), 'Free live chat rooms online | OpenVibe.Live');
         const search = (await get('/search?q=minecraft')).body;
         assert.deepStrictEqual(canonicalsOf(search), ['https://openvibe.live/search'], 'every query is the one search page');
         assert.ok(/<meta name="robots" content="noindex,follow">/.test(head(search)));
@@ -287,12 +291,14 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     });
 
     await check('the legal pages name themselves canonical and carry share tags', () => {
-        for (const name of ['tos', 'privacy', 'dmca']) {
-            const html = fs.readFileSync(path.join(__dirname, '..', 'public', `${name}.html`), 'utf8');
-            assert.ok(html.includes(`<link rel="canonical" href="https://openvibe.live/${name}">`), name);
-            assert.ok(html.includes(`<meta property="og:url" content="https://openvibe.live/${name}">`), name);
-            assert.ok(/<meta property="og:title" content="[^"]+">/.test(html) && html.includes('<meta property="og:image" content="https://openvibe.live/shared/social/live.jpg">'), name);
-            assert.ok(!/for the OpenVibe\b/.test(html.slice(0, html.indexOf('</head>'))), `${name}: "for the OpenVibe" reads wrong`);
+        // Since 12-24 they are openvibe-shared's (server/web/legal-pages.js); test/legal-pages.test.js reads them over HTTP.
+        const { SITE, withLookBoot } = require('../server/web/legal-pages'), legal = require('openvibe-shared/legal');
+        for (const kind of ['terms', 'privacy', 'dmca']) {
+            const html = withLookBoot(legal.page(kind, SITE)), head = html.slice(0, html.indexOf('</head>'));
+            assert.ok(head.includes(`<link rel="canonical" href="https://openvibe.live/${kind}">`), `${kind}: canonical`);
+            assert.ok(head.includes(`<meta property="og:url" content="https://openvibe.live/${kind}">`), `${kind}: og:url`);
+            assert.ok(/<meta property="og:title" content="[^"]+">/.test(head) && /<meta property="og:image" content="https:\/\/[^"]+">/.test(head), `${kind}: title and picture`);
+            assert.ok(!/for the OpenVibe\b/.test(head), `${kind}: "for the OpenVibe" reads wrong`);
         }
     });
 
@@ -372,9 +378,20 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await check('the home page paints its first hero frame with the HTML (preloaded, on the first layer)', async () => {
         const pages = require('../server/seo/pages');
         const frame = 'https://openvibe.media/o/med_01HEROFRAME';
+        // Only a recording Media confirms public gives the page its first frame (server/home/routes.js heroShownMoments).
+        const media = require('../server/media-client');
+        const authority = media.rundownSourceAuthority;
+        const owner = (await db.run("INSERT INTO users (username, password_hash) VALUES ('hero-frame-owner', 'x') RETURNING id")).lastInsertRowid;
+        const stream = Number((await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid);
+        await db.run("INSERT INTO stream_history (stream_id, vod_id, kind, at_sec, end_sec) VALUES (?, 100, 'part', 0, 10)", [stream]);
+        let audience = 'public';
+        media.rundownSourceAuthority = async (streamId, vodId) => (streamId === stream && vodId === 100 ? { exists: true, visibility: audience } : null);
         await db.setState('home_hero_moments', JSON.stringify({ moments: [{ vodId: 100, offset: 5, title: 'x', thumbnail: frame }] }));
         const meta = await pages._pageMeta('/');
         assert.strictEqual(meta.heroImage, frame);
+        audience = 'private';
+        assert.strictEqual((await pages._pageMeta('/')).heroImage, null, 'a recording made private is not the first frame');
+        audience = 'public';
         const html = pages.render(meta, '/');
         assert.ok(head(html).includes(`<link rel="preload" as="image" href="${frame}" fetchpriority="high">`), 'preloaded in the head');
         assert.ok(html.includes(`<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`), 'the first layer shows it');
@@ -383,6 +400,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.strictEqual((await pages._pageMeta('/')).heroImage, null);
         await db.setState('home_hero_moments', '{}');
         assert.ok(!pages.render(await pages._pageMeta('/'), '/').includes('rel="preload" as="image"'), 'no frame, no preload');
+        media.rundownSourceAuthority = authority;
     });
 
     await check('no other shell page claims the home page as canonical; a slot names its channel', async () => {
@@ -471,6 +489,74 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
             assert.ok(r.body.includes('href="/rundown/e/2981#rd-take-41"'), 'the first highlight links to its take');
             assert.ok(r.body.includes('href="/rundown/e/2982#rd-take-42"'), 'the second highlight links to its take');
         } finally { today.get = orig; }
+    });
+
+    await check('Rundown HTML, Markdown and day JSON withhold the Today card after withdrawal', async () => {
+        const today = require('../server/rundown/today');
+        const date = today.utcDay();
+        const stream = (await db.run("INSERT INTO streams (user_id, title, protocol) VALUES (3, 'Workshop', 'rtmp') RETURNING id")).lastInsertRowid;
+        const addTake = async () => (await db.run(`INSERT INTO rundown_segments (stream_id, user_id, start_sec, end_sec, title, what, said_at)
+            VALUES (?, 3, 0, 10, 'Take', 'Paint', ?) RETURNING id`, [stream, date + ' 09:00:00'])).lastInsertRowid;
+        const take = await addTake();
+        const other = await addTake();   // the summary drew on it too, though it is no highlight
+        await db.setSetting(today.KEY(date), JSON.stringify({ status: 'ready', version: today.CARD_VERSION, date, take_ids: [take, other],
+            headline: 'Workshop card', summary: 'Paint dried.', highlights: [{ take_id: take, stream_id: stream, line: 'Dry paint' }] }));
+        const twins = [
+            ['/rundown.md', {}],
+            ['/rundown?format=markdown', {}],
+            ['/rundown/', { accept: 'text/markdown' }],
+            ['/rundown/.md', {}],
+        ];
+        const tags = new Map();
+        for (const [path, headers] of twins) {
+            const live = await get(path, headers);
+            assert.equal(live.status, 200, path);
+            assert.match(live.headers['content-type'], /^text\/markdown/, path);
+            assert.match(live.body, /Workshop card/, path);
+            tags.set(path, live.headers.etag);
+            assert.equal(live.cache, 'no-store', path);
+            assert.ok(live.headers.etag, path);
+            const cached = await get(path, { ...headers, 'if-none-match': live.headers.etag });
+            assert.equal(cached.status, 304, path);
+            assert.equal(cached.cache, 'no-store', path);
+            for (const query of ['topic=paint', 'q=paint', 'page=2', 'topic=paint&topic=', 'topic[]=paint']) {
+                const filtered = await get(path + (path.includes('?') ? '&' : '?') + query, headers);
+                assert.equal(filtered.status, 200, path);
+                assert.match(filtered.headers['content-type'], /^text\/markdown/, path);
+                assert.ok(!filtered.body.includes('Workshop card'), path + ' with ' + query);
+            }
+        }
+        assert.match((await get('/rundown')).body, /Workshop card/);
+        require('../server/seo/pages')._clearCache();
+        const aliases = ['/rundown/topics', '/rundown?page=2&topic=paint', '/rundown?page=2&sort=new'];
+        for (const path of aliases) assert.equal((await get(path)).status, 200, path);
+        for (const [withdraw, restore] of [
+            ["UPDATE rundown_segments SET status='out' WHERE id=?", "UPDATE rundown_segments SET status='live' WHERE id=?"],
+            ['DELETE FROM rundown_segments WHERE id=?', null],
+        ]) {
+            await db.run(withdraw, [other]);
+            for (const [path, headers] of twins) {
+                const withdrawn = await get(path, { ...headers, 'if-none-match': tags.get(path) });
+                assert.equal(withdrawn.status, 200, path);
+                assert.match(withdrawn.headers['content-type'], /^text\/markdown/, path);
+                assert.doesNotMatch(withdrawn.body, /Workshop card/, path);
+            }
+            assert.doesNotMatch((await get('/rundown')).body, /Workshop card/, 'a contributing take withdrawn or deleted: no server-rendered card');
+            for (const path of aliases) assert.doesNotMatch((await get(path)).body, /Workshop card/, path);
+            assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today, null, 'and none in the day JSON');
+            if (restore) {
+                await db.run(restore, [other]);
+                assert.match((await get('/rundown')).body, /Workshop card/);
+            }
+        }
+        await db.run("UPDATE rundown_segments SET status='live' WHERE id=?", [take]);
+        await db.setSetting(today.KEY(date), JSON.stringify({ status: 'ready', version: today.CARD_VERSION, date, take_ids: [take],
+            headline: 'Workshop card', summary: 'Paint dried.', highlights: [{ take_id: take, stream_id: stream, line: 'Dry paint' }] }));
+        assert.match((await get('/rundown')).body, /Workshop card/);
+        assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today.highlights[0].display_name, 'Alice');
+        await db.run("UPDATE rundown_segments SET status='hidden' WHERE id=?", [take]);
+        assert.doesNotMatch((await get('/rundown')).body, /Workshop card/);
+        assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today, null);
     });
 
     await check('pre-reuse only: N-1 and outages keep the ordinary public channel, never a bound link or denied name', async () => {

@@ -39,7 +39,7 @@ async function buildSitemap(liveStreams = []) {
     // 12-15 (the owner: "anything not offered to search engines is offered"): the Rundown's topic list, Go live and the
     // site's own policy and update pages were indexable but in no sitemap.
     const statics = [['/', 'daily', 1.0], ['/content', 'hourly', 0.9], ['/moments', 'hourly', 0.7], ['/vods', 'hourly', 0.8], ['/clips', 'hourly', 0.8], ['/pastes', 'hourly', 0.7], ['/chat', 'daily', 0.5], ['/rundown', 'hourly', 0.7],
-        ['/rundown/topics', 'daily', 0.6], ['/glossary', 'weekly', 0.5], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/tos', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
+        ['/rundown/topics', 'daily', 0.6], ['/glossary', 'weekly', 0.5], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/terms', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
     // Rendered docs (server/docs/routes.js): /docs is the index (README.md), the rest by file name.
     try {
         for (const f of fs.readdirSync(DOCS_DIR)) {
@@ -129,7 +129,7 @@ async function buildSitemap(liveStreams = []) {
     return seo.sitemapXml(urls);
 }
 async function sitemapHandler(req, res) {
-    const liveStreams = await db.getLiveStreams();
+    const liveStreams = await db.getListedStreams();
     const liveSignature = liveStreams.filter(s => s && s.is_live && !s.is_nsfw).map(s => `${s.id}:${s.started_at}`).sort().join('|');
     const liveChanged = liveSignature !== _sitemapLiveSignature;
     if (!_sitemap || (Date.now() - _sitemapAt) > SITEMAP_TTL_MS || liveChanged) {
@@ -159,7 +159,7 @@ const LLMS_DOCS = [
     ['vods-and-clips', 'How VODs and clips are recorded and cut'],
     ['architecture', 'System design and how Live fits the OpenVibe network'],
 ];
-const LLMS_SUMMARY = 'Open-source, community-run live streaming. Anyone can go live straight from a web browser, with no OBS, no downloads and no follower, subscriber or equipment requirement: press Go Live, allow camera and microphone, and the stream is live (WebRTC, under a second of delay; Chromebooks, laptops and phones). OBS (RTMP), WHIP and command-line ingest are there for produced shows. Every stream can be recorded as a VOD, clipped and discussed. Part of the OpenVibe network: one account across openvibe.network, openvibe.media, openvibe.community, openvibe.tools and the other OpenVibe sites.';
+const LLMS_SUMMARY = 'Open-source, community-run live streaming. Anyone can go live straight from a web browser, with no OBS, no downloads and no follower, subscriber or equipment requirement: press Go Live, allow camera and microphone, and the stream is live (WebRTC, under a second of delay; Chromebooks, laptops and phones). OBS (RTMP), WHIP and command-line ingest are there for produced shows. Every stream can be recorded as a VOD, clipped and discussed. Free RTMP streaming for OBS/Studio and phone streaming from the browser work alongside WebRTC, with or without OBS. Part of the OpenVibe network: one account across openvibe.network, openvibe.media, openvibe.community, openvibe.tools and the other OpenVibe sites.';
 const _docsPresent = () => LLMS_DOCS.filter(([name]) => { try { return fs.existsSync(path.join(DOCS_DIR, `${name}.md`)); } catch { return false; } });
 const commandLine = () => {
     const b = baseUrl();
@@ -190,7 +190,7 @@ async function llmsTxt() {
         markdown: true,
         base: b,
         summary: LLMS_SUMMARY,
-        details: 'People\'s work and AI-made material are kept apart everywhere on this site. The Content pages list what people made; AI Moments list what the platform\'s AI derived from streams. Every AI item is labelled AI-generated, credited to no person, marked noindex,follow and made canonical to the source recording at the moment it came from, on OpenVibe.Video (https://openvibe.video/watch?v=<watch_id>&t=<seconds>). In the JSON feeds, AI items carry "ai": true and an "ai_label".',
+        details: 'Playback also works where H.264 cannot: the JSMPEG path decodes MPEG-1 in JavaScript on a canvas, so a stream plays in browsers without the proprietary codecs (including CEF in-game browsers), older browsers and headless devices. People\'s work and AI-made material are kept apart everywhere on this site. The Content pages list what people made; AI Moments list what the platform\'s AI derived from streams. Every AI item is labelled AI-generated, credited to no person, marked noindex,follow and made canonical to the source recording at the moment it came from, on OpenVibe.Video (https://openvibe.video/watch?v=<watch_id>&t=<seconds>). In the JSON feeds, AI items carry "ai": true and an "ai_label".',
         sections: [
             { title: 'Going live from a browser (no OBS)', links: [
                 { title: 'How to go live in your browser', url: `${b}/docs/go-live-in-your-browser`, note: `open ${b}, sign in, press Go Live, allow camera and microphone, start. No software, no follower minimum.` },
@@ -216,6 +216,12 @@ async function llmsTxt() {
                 url: `${b}/@${encodeURIComponent(a.username)}/agents/${a.public_id}`,
                 note: `${a.task && a.task.title ? a.task.title : 'a task'} · labelled AI agent · people chat beside it`,
             })) }] : []),
+            { title: 'Elsewhere on OpenVibe', links: [
+                { title: 'Watch recordings and upload video free on OpenVibe.Video', url: 'https://openvibe.video/', note: 'the canonical watch pages for VODs and clips, plus free video uploads with AI captions and chapters; record in the browser or upload MP4, MOV, WebM or MKV' },
+                { title: 'Free chat rooms and group chat on OpenVibe.Chat', url: 'https://openvibe.chat/', note: 'the global chat room, public servers with voice channels, group chats and calls; one free account across the network' },
+                { title: 'Public media library on OpenVibe.Media', url: 'https://openvibe.media/', note: 'every public video, clip, image and file on the network, browsable and playable without an account' },
+                { title: 'One free account for every OpenVibe site', url: 'https://openvibe.network/', note: 'go live, chat, upload and watch with a single sign-in; open source and community run' },
+            ] },
             { title: 'API and docs', links: [
                 { title: 'API docs', url: `${b}/documentation`, note: 'every feature has an open API (chat, streams, clips, overlays, robots, sound commands)' },
                 { title: 'Glossary', url: `${b}/glossary`, note: 'the OpenVibe terms linked across Live: sites, tools and streaming pages, with DefinedTerm structured data' },

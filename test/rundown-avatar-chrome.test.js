@@ -2,9 +2,15 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
+const express = require('express');
+const sharp = require('sharp');
+const avatarFiles = require('../server/media/avatar-files');
+const imageProxy = require('../server/media/external-image-proxy');
+const egress = require('../server/net/egress');
 const browser = require('openvibe-shared/browser-harness');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const shared = require('openvibe-shared/files');
 const { localChromeArgs } = require('./helpers/chrome-ready');
 
@@ -43,7 +49,7 @@ const assets = {
     '/rundown.js': [path.join(__dirname, '../public/js/rundown.js'), 'text/javascript'],
     '/rundown.css': [path.join(__dirname, '../public/css/features/rundown.css'), 'text/css'],
 };
-const server = http.createServer((req, res) => {
+function serveFixture(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https://openvibe.media");
     if (assets[url.pathname]) {
@@ -59,14 +65,50 @@ const server = http.createServer((req, res) => {
         res.setHeader('Content-Type', 'application/json');
         return res.end(JSON.stringify({ user: lena, episodes: [], topics: [], lines: [], crossovers: [] }));
     }
-    if (url.pathname === diskAvatar
-        || (url.pathname === '/api/img-proxy' && url.searchParams.get('url') === source + 'avatar-ok.png')) {
-        res.setHeader('Content-Type', 'image/svg+xml');
-        return res.end(avatarImage);
-    }
     res.statusCode = 404;
     res.end();
-});
+}
+
+async function fixture() {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rundown-avatars-'));
+    try {
+        const image = await sharp({ create: { width: 32, height: 32, channels: 3, background: 'teal' } }).png().toBuffer();
+        fs.writeFileSync(path.join(directory, path.basename(diskAvatar)), image);
+        const app = express();
+        app.use('/data/avatars', avatarFiles(directory));
+        app.use('/api/img-proxy', imageProxy);
+        app.use(serveFixture);
+
+        const fetchBuffer = egress.fetchBuffer;
+        // Use the production proxy up to its outbound image fetch. Everything stays on loopback.
+        egress.fetchBuffer = async (url) => {
+            assert.ok([source + 'avatar-ok.png', source + 'avatar-missing.png'].includes(url));
+            return url === source + 'avatar-ok.png'
+                ? { status: 200, headers: { 'content-type': 'image/png' }, body: image }
+                : { status: 404 };
+        };
+        try {
+            const server = await new Promise((resolve, reject) => {
+                const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+                listening.once('error', reject);
+            });
+            return {
+                base: 'http://127.0.0.1:' + server.address().port,
+                close: async () => {
+                    egress.fetchBuffer = fetchBuffer;
+                    await new Promise((resolve) => server.close(resolve));
+                    fs.rmSync(directory, { recursive: true, force: true });
+                },
+            };
+        } catch (error) {
+            egress.fetchBuffer = fetchBuffer;
+            throw error;
+        }
+    } catch (error) {
+        fs.rmSync(directory, { recursive: true, force: true });
+        throw error;
+    }
+}
 
 async function stubMediaAvatars(page) {
     const urls = [mediaFileAvatar, mediaObjectAvatar];
@@ -86,19 +128,45 @@ async function stubMediaAvatars(page) {
         console.log('rundown-avatar-chrome: skipped (no Chrome)');
         return;
     }
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const base = 'http://127.0.0.1:' + server.address().port;
+    const { base, close } = await fixture();
     let chrome;
     try {
+        for (const route of [diskAvatar, '/api/img-proxy?url=' + encodeURIComponent(source + 'avatar-ok.png')]) {
+            const response = await fetch(base + route);
+            assert.equal(response.status, 200, route);
+            assert.equal(response.headers.get('content-type'), 'image/png', route);
+            assert.equal(response.headers.get('x-content-type-options'), 'nosniff', route);
+            assert.equal(response.headers.get('content-disposition'), 'inline', route + ' displays the image inline');
+            await response.arrayBuffer();
+        }
         chrome = await browser.launch({ args: localChromeArgs });
         for (const width of [390, 1280]) {
             const context = await chrome.newContext();
             const page = await browser.openPage(chrome, context, { width, height: 900 });
             try {
                 await stubMediaAvatars(page);
-                for (const [theme, mode] of [['paper', 'light'], ['vibe', 'dark']]) {
+                const themes = BUILTIN_THEMES.filter(({ id }) => id === 'paper' || id === 'vibe');
+                assert.deepEqual(themes.map(({ id }) => id).sort(), ['paper', 'vibe'], 'both review themes are available');
+                for (const { id: theme, mode, variables } of themes) {
                     const label = width + 'px ' + theme;
                     await page.goto(base + '/rundown?ov-try=' + theme);
+                    const paint = await page.evaluate(`(() => {
+                        const root = document.documentElement;
+                        const sample = document.createElement('div');
+                        sample.style.backgroundColor = ${JSON.stringify(variables['--bg-primary'])};
+                        document.body.append(sample);
+                        const result = {
+                            id: root.getAttribute('data-ov-trying'),
+                            mode: root.dataset.themeMode,
+                            canvas: getComputedStyle(root).backgroundColor,
+                            expectedCanvas: getComputedStyle(sample).backgroundColor,
+                        };
+                        sample.remove();
+                        return result;
+                    })()`);
+                    assert.equal(paint.id, theme, label + ' applies the requested built-in theme');
+                    assert.equal(paint.mode, mode, label + ' uses the selected theme mode');
+                    assert.equal(paint.canvas, paint.expectedCanvas, label + ' paints the theme canvas');
                     const urls = await page.evaluate("Array.from(document.images, (image) => image.getAttribute('src'))");
                     assert.equal(urls.length >= 4, true, label + ' renders each picture');
                     assert.ok(urls.every((url) => url.startsWith('/api/img-proxy?')
@@ -110,7 +178,6 @@ async function stubMediaAvatars(page) {
                             const disk = ${JSON.stringify(diskAvatar)};
                             const loaded = (selector, src) => document.querySelector(selector + ' img[src="' + src + '"]')?.naturalWidth ?? 0;
                             return {
-                                mode: document.documentElement.dataset.themeMode,
                                 proxied: [...document.querySelectorAll('img[src^="/api/img-proxy?"]')].map((image) => image.naturalWidth),
                                 uploadViews: ['.rd-onair', '.rd-episode', '.rd-streamer-head', '.rd-trend-box', '.rd-topic-card'].map((view) => loaded(view, file)),
                                 diskUpload: loaded('.rd-trend-box', disk),
@@ -120,7 +187,6 @@ async function stubMediaAvatars(page) {
                                 fits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
                             };
                         })()`);
-                        assert.equal(got.mode, mode, label + ' uses the selected theme');
                         assert.deepEqual(got.uploadViews, [32, 32, 32, 32, 32], label + ' loads the saved upload on air, in cards and stacks, and on the profile');
                         assert.equal(got.diskUpload, 32, label + ' loads older Live avatars');
                         assert.deepEqual(got.proxied, [32, 32, 32, 32], label + ' loads all four Twitch avatars through the proxy');
@@ -156,6 +222,6 @@ async function stubMediaAvatars(page) {
         console.log('rundown-avatar-chrome: saved uploads and proxied avatars load, and failed images leave readable initials');
     } finally {
         if (chrome) await chrome.close();
-        server.close();
+        await close();
     }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

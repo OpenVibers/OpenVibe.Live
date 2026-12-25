@@ -37,11 +37,14 @@ const welcomedRelayUsers = new Set();
 const WELCOMED_MAX = 5000;
 // A relay viewer's !word on the channel's robot stage (12-10, Maticus's write-up: chat commands as inputs "in Kick/Twitch
 // chat through the relay"). OpenVibe.Bot plays it as a guest player named by platform and name, where the game lets
-// guests play. At most one a second per name; a stream's robot is looked up at most once a minute.
+// guests play. At most one a second per name; a stream's robot (its slot's, else the channel's) is looked up at most once
+// a minute, and forgotten when its slot's robot or its channel's is saved (forgetStageRobots), so the next word plays
+// the robot the stream shows now.
 const RELAY_WORD_MS = 1000;
 const relayWordAt = new Map();
 const STREAM_ROBOT_MS = 60 * 1000;
 const streamRobot = new Map();
+let streamRobotGen = 0;
 
 // Platform-specific colors for chat display
 const PLATFORM_COLORS = {
@@ -457,6 +460,20 @@ class ChatRelayService {
         return this._deliverToChat(delivery, bridge, username, prefixedUsername, color, extras, String(message || '')).catch(() => { /* logged in chat-reads / chat-client */ });
     }
 
+    /**
+     * A robot choice was saved: forget the cached robot of the streams it changes, so their next relayed !word plays
+     * the robot they show now (or none). { managedStreamId } — that slot's own choice: its streams only, never their
+     * siblings. { userId } — the channel's robot: that channel's streams that follow it, not the ones with their own
+     * choice.
+     */
+    forgetStageRobots({ managedStreamId = null, userId = null } = {}) {
+        streamRobotGen++;
+        for (const [streamId, hit] of streamRobot) {
+            if (managedStreamId != null && hit.msId != null && Number(hit.msId) === Number(managedStreamId)) streamRobot.delete(streamId);
+            else if (userId != null && hit.followsChannel && Number(hit.userId) === Number(userId)) streamRobot.delete(streamId);
+        }
+    }
+
     /** What follows a relayed line once it has an id: AI viewers hear it, PowerChat's overlay shows it. */
     /** A relayed `!word` on the stream's robot stage, as a guest player (see RELAY_WORD_MS). Null when it is not one. */
     async _relayStageWord(bridge, username, message) {
@@ -469,11 +486,20 @@ class ChatRelayService {
         if (relayWordAt.size > 5000) relayWordAt.delete(relayWordAt.keys().next().value);
         let hit = streamRobot.get(bridge.streamId);
         if (!hit || now - hit.at > STREAM_ROBOT_MS) {
+            const gen = streamRobotGen;
             const stream = await db.getStreamById(bridge.streamId);
             const channel = stream && stream.user_id ? await db.getChannelByUserId(stream.user_id) : null;
-            hit = { robotId: (channel && channel.bot_robot_id) || null, at: now };
-            streamRobot.set(bridge.streamId, hit);
-            if (streamRobot.size > 2000) streamRobot.delete(streamRobot.keys().next().value);
+            // The robot this stream's slot shows (12-12, robots per stream): its own, none, or the channel's. A word from
+            // a stream whose slot shows no robot, or another one, never plays the channel's robot's stage.
+            const slot = channel && stream.managed_stream_id ? await db.get('SELECT bot_attach FROM managed_streams WHERE id = ?', [stream.managed_stream_id]) : null;
+            const embed = require('../bot/embed');
+            hit = { robotId: channel ? embed.robotFor(channel, slot) : null, at: now, userId: stream ? stream.user_id : null,
+                msId: stream ? stream.managed_stream_id || null : null, followsChannel: embed.slotRobot(slot) === undefined };
+            // A save that landed while this lookup ran may have made it stale: it serves this word and is not kept.
+            if (gen === streamRobotGen) {
+                streamRobot.set(bridge.streamId, hit);
+                if (streamRobot.size > 2000) streamRobot.delete(streamRobot.keys().next().value);
+            }
         }
         if (!hit.robotId) return null;
         return require('../bot/bot-client').stageRelay(hit.robotId, { platform: bridge.platform, name: String(username).slice(0, 40) }, m[1].toLowerCase());

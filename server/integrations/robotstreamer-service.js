@@ -12,7 +12,7 @@ const viewerCredential = (token) => typeof token === 'string' && token
 const viewerSlot = (userId, slotId) => `${userId}:${slotId || 0}`;
 const sameRobot = (row, token, robotId) => !!row && row.token === token && String(row.robot_id) === String(robotId);
 const delivery = require('../chat/chat-delivery');
-const { authenticateWs } = require('../auth/auth');
+const { authenticateWs, wsTokenAllows } = require('../auth/auth');
 
 const API_HOST = 'api.robotstreamer.com';
 const API_PORT = 443;
@@ -865,7 +865,8 @@ class RobotStreamerService {
         const user = await authenticateWs(authToken);
         const stream = Number.isFinite(streamId) ? await db.getStreamById(streamId) : null;
 
-        if (!user || !stream || stream.user_id !== user.id) {
+        // Publishing is a stream write: an API token needs its `stream` scope (auth.wsTokenAllows).
+        if (!user || !wsTokenAllows(user, 'stream') || !stream || stream.user_id !== user.id) {
             socket.destroy();
             return true;
         }
