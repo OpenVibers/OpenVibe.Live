@@ -385,7 +385,8 @@ async function _channelMeta(username, page = 1, identity) {
     const handle = '@' + acct.username;
     const basePath = `/${handle}`;
     let ov = null;
-    try { ov = db.getStreamerOverview ? await require('../media-proxy/hidden-streams').overviewFor(acct.userId) : null; } catch { /* */ }
+    // The overview the streamer let show (hiddenStreams.overviewShown): none when they set it to hide, as the browser's page.
+    try { ov = db.getStreamerOverview ? await require('../media-proxy/hidden-streams').overviewShown(acct.userId) : null; } catch { /* withheld */ }
     let followers = 0;
     try { followers = (await require('../social/network-follows').followerCount(acct.userId)) || 0; } catch { /* */ }
     let live = [];
@@ -1572,6 +1573,9 @@ async function middleware(req, res, next) {
     // (invalidateRundown): only this server can drop its copy then, so no shared cache (Cloudflare, a proxy) is
     // allowed to keep one; the reader's own browser may, for the same few minutes.
     const rundownPage = p === '/rundown' || p.startsWith('/rundown/');
+    // A channel page read while its AI overview was hidden (invalidateChannels ran in between) is treated the same way.
+    const channelPage = p.startsWith('/@');
+    const gen = () => (rundownPage ? _rundownGeneration : channelPage ? _channelGeneration : 0);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
     // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
@@ -1619,13 +1623,13 @@ async function middleware(req, res, next) {
         // them: it is read again, once, and one still raced is sent to this reader alone and never kept.
         let meta, html, generation, train, raced = false;
         for (let attempt = 0; attempt < 2; attempt++) {
-            generation = _rundownGeneration;
+            generation = gen();
             meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
             if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
             train = _train(meta);
             html = render(p === '/' ? { ...meta, homeStats: null } : train === undefined ? meta : { ...meta, train }, p);
             if (!html) return next();
-            raced = rundownPage && generation !== _rundownGeneration;
+            raced = (rundownPage || channelPage) && generation !== gen();
             if (!raced) break;
         }
         if (raced) noStore = true;
@@ -1635,7 +1639,7 @@ async function middleware(req, res, next) {
         const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, train, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) };
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
             // Asked again as it is kept (send may wait): a withdrawal that landed after the read is not undone.
-            if (!noStore && ttl > 0 && !(rundownPage && _rundownGeneration !== entry.generation)) _cacheSet(key, entry);
+            if (!noStore && ttl > 0 && !((rundownPage || channelPage) && gen() !== entry.generation)) _cacheSet(key, entry);
             return;
         }
         // Only glossary metadata carries a hard deadline. If it expired during
@@ -1664,8 +1668,10 @@ async function sendChannelUnavailable(req, res, p) {
     return res.type('html').send(html);
 }
 
+let _channelGeneration = 0;   // counts invalidateChannels: a channel page read before one is not kept after it
 // _clearCache: for tests (the cache is keyed by path and page, so a query string does not pass it).
 function invalidateChannels() {
+    _channelGeneration++;
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
 // The Rundown's pages (/rundown, its topics, episodes and streamers): staff hid something or a streamer kept
