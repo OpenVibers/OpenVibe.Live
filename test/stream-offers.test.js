@@ -176,7 +176,12 @@ function hasOffer(registry) {
         }
         assert.deepEqual((await detail(GOOD, true)).playback, expected(GOOD));
         assert.deepEqual((await detail(GOOD)).endpoint, { roomId: 'stream-1601' }, 'old endpoint intact');
-        for (const id of [1602, 1603, 1604, 1605, 1606, 1607, 1608, 1609]) {
+        for (const id of [1602, 1603]) {   // a private or unlisted agent stream is its own page's to show, by its link or a ticket
+            const r = await fetch(`${localOrigin}/api/streams/${id}`);
+            assert.equal(r.status, 404, `/api/streams/${id}`);
+            assert.equal('stream' in await r.json(), false);
+        }
+        for (const id of [1604, 1605, 1606, 1607, 1608, 1609]) {
             const stream = await detail(id);
             assert.equal('playback' in stream, false, `no unconfirmed, restricted or unsupported offer for ${id}`);
             assert.equal('managed_stream_key' in stream, false, 'legacy key redaction is intact');
