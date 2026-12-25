@@ -75,7 +75,8 @@ async function _wsLoadManagedStreams() {
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;
         _wsState.channelKnown = !!ch;   // a failed read keeps {}: the AI card leaves out what it cannot know
-        _wsState.accountVis = { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' };
+        // Unknown after a failed read: the menus then say "Account default" without guessing Public.
+        _wsState.accountVis = ch ? { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' } : null;
     } catch {
         _wsState.managedStreams = [];
     }
@@ -84,9 +85,9 @@ async function _wsLoadManagedStreams() {
 const _WS_VIS_NAME = { public: 'Public', unlisted: 'Unlisted (link only)', private: 'Private' };
 /** A slot's visibility menu: "Account default (…)" first (the slot follows the account), then its own choices. */
 function _wsVisOptions(own, kind) {
-    const account = (_wsState.accountVis && _wsState.accountVis[kind]) || 'public';
+    const account = _wsState.accountVis && _WS_VIS_NAME[_wsState.accountVis[kind]];
     const mine = own || '';
-    return [['', `Account default (${_WS_VIS_NAME[account] || 'Public'})`], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
+    return [['', account ? `Account default (${account})` : 'Account default'], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
         .map(([v, label]) => `<option value="${v}" ${mine === v ? 'selected' : ''}>${esc(label)}</option>`).join('');
 }
 
@@ -1132,7 +1133,7 @@ function _glRecSummary(ms) {
     const openre = _wsState.openreRecording;
     if (openre?.protocol === 'jsmpeg' || openre?.supported === false) return 'JSMPEG: live only';
     if (openre) return { vod: 'VOD on OpenRe.Stream', clips: 'Clips only', none: 'Off on OpenRe.Stream' }[openre.mode] || 'Set on OpenRe.Stream';
-    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis && _wsState.accountVis.vod) || 'public'] || 'public';
+    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis ? _wsState.accountVis.vod || 'public' : '')] || 'follow your account';
     if (ms.slot_vod_recording_enabled === 0) return ms.slot_clip_recording_enabled === 0 ? 'Off' : 'Clips only';
     return `VODs ${vis}${ms.slot_clip_recording_enabled === 0 ? ' · no clips' : ' · clips on'}`;
 }

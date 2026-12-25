@@ -651,13 +651,13 @@
                     <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
                         <div class="form-group" style="flex:1 1 200px;margin:0">
                             <label for="dash-vod-visibility">New VODs</label>
-                            <select id="dash-vod-visibility" class="form-input"><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
+                            <select id="dash-vod-visibility" class="form-input" disabled><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
                         </div>
                         <div class="form-group" style="flex:1 1 200px;margin:0">
                             <label for="dash-clip-visibility">New clips</label>
-                            <select id="dash-clip-visibility" class="form-input"><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
+                            <select id="dash-clip-visibility" class="form-input" disabled><option value="public">Public</option><option value="unlisted">Unlisted (link only)</option><option value="private">Private</option></select>
                         </div>
-                        <button class="btn btn-primary btn-small" style="min-height:44px" onclick="saveRecordingVisibility()"><i class="fa-solid fa-floppy-disk"></i> Save for every slot</button>
+                        <button id="dash-recordings-save" class="btn btn-primary btn-small" style="min-height:44px" onclick="saveRecordingVisibility()" disabled><i class="fa-solid fa-floppy-disk"></i> Save for every slot</button>
                     </div>
                     <span id="dash-recordings-status" class="muted" style="display:block;margin-top:8px;font-size:0.82rem" role="status"></span>
                 </div>

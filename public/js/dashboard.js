@@ -1043,23 +1043,62 @@ function dashAiClipsGoPage(page) { dashAiClipsPage = page; loadDashAiClips(); }
 
 /* ── Recordings: the account's VOD and clip visibility, for every slot ───────
    channels.default_vod_visibility / default_clip_visibility; saving with apply_to_slots clears each slot's own choice
-   (managed_streams NULL = follow the account), so every slot follows. A slot can still pick its own under Go live. */
+   (managed_streams NULL = follow the account), so every slot follows. A slot can still pick its own under Go live.
+   The menus and Save stay off until the saved values are read (12-24): after a failed or timed-out read the menus
+   would show their Public default, and Save would have written that over every slot's own choice. */
+const _REC_VIS = ['public', 'unlisted', 'private'];
+let _recVisRead = 0;       // the newest read; an older one that answers late changes nothing
+let _recVisLoaded = false; // the menus show the saved values
+let _recVisSaving = false;
+function _recVisControls(on) {
+    for (const id of ['dash-vod-visibility', 'dash-clip-visibility', 'dash-recordings-save']) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !on;
+    }
+}
+/** The saved value from a channel row: null or missing on a real row means Public (the server reads it so); anything else is no answer. */
+function _recVisOf(ch, key) {
+    if (!ch || typeof ch !== 'object' || !(key in ch)) return null;
+    const v = ch[key];
+    if (v == null) return 'public';
+    return _REC_VIS.includes(v) ? v : null;
+}
 async function loadRecordingVisibility() {
     const vod = document.getElementById('dash-vod-visibility');
     const clip = document.getElementById('dash-clip-visibility');
+    const status = document.getElementById('dash-recordings-status');
     if (!vod || !clip) return;
+    const read = ++_recVisRead;
+    const me = typeof currentUser !== 'undefined' && currentUser ? currentUser.id : null;
+    _recVisLoaded = false;
+    _recVisControls(false);
+    let v = null, c = null;
     try {
         const data = await api('/streams/channel');
         const ch = (data && data.channel) || data || {};
-        vod.value = ch.default_vod_visibility || 'public';
-        clip.value = ch.default_clip_visibility || 'public';
-    } catch { /* keep Public */ }
+        v = _recVisOf(ch, 'default_vod_visibility');
+        c = _recVisOf(ch, 'default_clip_visibility');
+    } catch { /* said below */ }
+    const meNow = typeof currentUser !== 'undefined' && currentUser ? currentUser.id : null;
+    if (read !== _recVisRead || meNow !== me) return;
+    if (!v || !c) {
+        if (status) status.textContent = 'Could not load your recording settings, so Save is off. Reload the page to try again.';
+        return;
+    }
+    vod.value = v;
+    clip.value = c;
+    if (status) status.textContent = '';
+    _recVisLoaded = true;
+    _recVisControls(true);
 }
 async function saveRecordingVisibility() {
     const vod = document.getElementById('dash-vod-visibility');
     const clip = document.getElementById('dash-clip-visibility');
     const status = document.getElementById('dash-recordings-status');
-    if (!vod || !clip) return;
+    if (!vod || !clip || !_recVisLoaded || _recVisSaving) return;
+    const read = _recVisRead;
+    _recVisSaving = true;
+    _recVisControls(false);
     try {
         const out = await api('/streams/channel', { method: 'PUT', body: { default_vod_visibility: vod.value, default_clip_visibility: clip.value, apply_to_slots: 1 } });
         const n = Number(out && out.slots_following) || 0;
@@ -1068,6 +1107,10 @@ async function saveRecordingVisibility() {
         toast('Saved for every slot', 'success');
     } catch (e) {
         toast(e.message || 'Save failed', 'error');
+    } finally {
+        _recVisSaving = false;
+        // A read started while this saved owns the controls now.
+        if (read === _recVisRead && _recVisLoaded) _recVisControls(true);
     }
 }
 
