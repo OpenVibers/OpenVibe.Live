@@ -287,9 +287,21 @@ async function getLiveStreams() {
  * getListedStreams(). listedSql is the same rule for a query of its own: `alias` is the streams table's alias there.
  */
 async function getListedStreams() { return (await module.exports.getLiveStreams()).filter((s) => !s.unlisted); }
-const listedSql = (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND unl.unlisted))`;
+/**
+ * A slot whose sessions are on no list: an unlisted one, or an agent stream (migration 0027) that is not public. An
+ * agent slot without its agent_streams row reads as private: only a row that says 'public' lists it. `ms`: the
+ * managed_streams alias. agentHiddenSql is the agent half alone (false without a slot): getStreamById's agent_hidden.
+ */
+const agentHiddenSql = (ms) => `COALESCE(${ms}.kind = 'agent' AND COALESCE((SELECT av.visibility FROM agent_streams av WHERE av.managed_stream_id = ${ms}.id), 'private') <> 'public', false)`;
+const hiddenSlotSql = (ms) => `(${ms}.unlisted OR ${agentHiddenSql(ms)})`;
+const listedSql = (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND ${hiddenSlotSql('unl')}))`;
+/** Whether this slot's sessions are on no list (hiddenSlotSql): an unlisted slot, or a private or unlisted agent stream. */
+async function isSlotHidden(managedStreamId) {
+    const row = await get(`SELECT ${hiddenSlotSql('ms')} AS hidden FROM managed_streams ms WHERE ms.id = ?`, [managedStreamId]);
+    return !!(row && row.hidden);
+}
 async function isStreamUnlisted(streamId) {
-    return Boolean(await get('SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(ms.unlisted, false))', [streamId]));
+    return Boolean(await get(`SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(${hiddenSlotSql('ms')}, false))`, [streamId]));
 }
 /**
  * Whether an address's slot (`ref`: a number or a name) opens this unlisted slot (`{ id, slug }`). A slot with a name
@@ -375,7 +387,7 @@ async function getStreamById(id) {
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol,
-               (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted
+               (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted, ${agentHiddenSql('ms')} AS agent_hidden
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -494,7 +506,8 @@ async function getStreamsByUserId(userId, limit = 50) {
     return await all(`
         SELECT s.*, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title, ms.id AS managed_stream_ref_id, COALESCE(ms.unlisted, false) AS unlisted
+               ms.title AS managed_stream_title, ms.id AS managed_stream_ref_id, COALESCE(ms.unlisted, false) AS unlisted,
+               ${agentHiddenSql('ms')} AS agent_hidden
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -2101,7 +2114,8 @@ const pipNum = (v, lo, hi, dflt) => { const n = Number(v); return Number.isFinit
 /**
  * The PIPs of a slot, in its order, each with what a player needs: the source slot, its owner, and its live stream
  * (null while it is offline). A source marked NSFW never shows over a slot that is not, and another account's unlisted
- * slot never shows (picked before it was unlisted): its name and its stream are told to nobody.
+ * slot never shows (picked before it was unlisted), nor another account's private or unlisted agent stream (hiddenSlotSql):
+ * its name and its stream are told to nobody.
  */
 async function getPipsForManagedStream(managedStreamId) {
     try {
@@ -2113,7 +2127,7 @@ async function getPipsForManagedStream(managedStreamId) {
                    (SELECT s.protocol FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1 ORDER BY s.started_at DESC LIMIT 1) AS protocol
             FROM stream_pips p JOIN managed_streams m ON m.id = p.source_msid JOIN users u ON u.id = m.user_id
             WHERE p.managed_stream_id = ? AND (u.is_banned IS NULL OR u.is_banned = 0)
-              AND (m.user_id = ? OR NOT COALESCE(m.unlisted, false))
+              AND (m.user_id = ? OR NOT COALESCE(${hiddenSlotSql('m')}, false))
             ORDER BY p.position ASC, p.id ASC LIMIT ${MAX_PIPS}`, [managedStreamId, host.user_id]);
         return rows.filter((r) => !Number(r.is_nsfw) || Number(host.is_nsfw)).map((r) => ({
             id: Number(r.id),
@@ -2186,13 +2200,14 @@ async function isLivePipOfSameOwner(stream, userId) {
 
 /**
  * A person's slots, as PIP sources: id, title, slug, and whether each is live now. `own`: the person asks for their
- * own; anybody else gets no unlisted slot (migration 0078): its name is the only key to it, so it is told to nobody.
+ * own; anybody else gets no unlisted slot (migration 0078): its name is the only key to it, so it is told to nobody. Nor
+ * a private or unlisted agent stream (hiddenSlotSql): its title and whether it is live are its own page's.
  */
 async function getPipSourceSlots(userId, { own = false } = {}) {
     try {
         const rows = await all(`SELECT m.id, m.title, m.slug, m.is_nsfw,
                    EXISTS (SELECT 1 FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1) AS live
-            FROM managed_streams m WHERE m.user_id = ? AND (?::boolean OR NOT COALESCE(m.unlisted, false))
+            FROM managed_streams m WHERE m.user_id = ? AND (?::boolean OR NOT COALESCE(${hiddenSlotSql('m')}, false))
             ORDER BY m.sort_order ASC, m.id ASC LIMIT 50`, [userId, !!own]);
         return rows.map((r) => ({ id: Number(r.id), title: r.title || null, slug: r.slug || null, nsfw: !!Number(r.is_nsfw), live: !!r.live }));
     } catch { return []; }
@@ -2209,11 +2224,9 @@ async function getPipCandidateSlots(userId, excludeId = null) {
 
 async function deleteManagedStream(managedStreamId, userId) {
     // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
-    // (migration 0079): without the slot they would read as listed and come back onto the lists. So do an agent slot's
-    // that was not public: without the slot (and its agent_streams row, which goes with it) nothing says it was private.
-    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ms.unlisted
-            OR (ms.kind = 'agent' AND COALESCE((SELECT a.visibility FROM agent_streams a WHERE a.managed_stream_id = ms.id), 'private') <> 'public')
-            FROM managed_streams ms WHERE ms.id = ?), false),
+    // (migration 0079), and so do a private or unlisted agent stream's: without the slot they would read as listed and
+    // come back onto the lists.
+    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ${hiddenSlotSql('ms')} FROM managed_streams ms WHERE ms.id = ?), false),
         managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
     return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
 }
@@ -2365,14 +2378,14 @@ async function getRecentlyOnlineStreamers(limit = 20, offset = 0) {
                        'vod_thumbnail', NULL
                    ))::text
                    FROM managed_streams ms2
-                   WHERE ms2.user_id = u.id AND NOT ms2.unlisted
+                   WHERE ms2.user_id = u.id AND NOT ${hiddenSlotSql('ms2')}
                      AND EXISTS (SELECT 1 FROM streams sx WHERE sx.managed_stream_id = ms2.id AND (sx.ended_at IS NOT NULL OR sx.is_live = 1))
                ) AS managed_streams_json,
                -- The latest stream that never had a slot (the route lists it as the channel itself).
                (
                    SELECT json_build_object('stream_id', s3.id, 'title', s3.title, 'last_live_at', s3.ended_at)::text
                    FROM streams s3
-                   WHERE s3.user_id = u.id AND s3.managed_stream_id IS NULL AND (s3.ended_at IS NOT NULL OR s3.is_live = 1)
+                   WHERE s3.user_id = u.id AND s3.managed_stream_id IS NULL AND NOT s3.kept_unlisted AND (s3.ended_at IS NOT NULL OR s3.is_live = 1)
                    ORDER BY s3.id DESC LIMIT 1
                ) AS loose_stream_json
         FROM streams s
@@ -4944,7 +4957,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,

@@ -439,8 +439,9 @@ router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, r
         const stream = await db.getStreamById(streamId);
         if (!stream || !Number(stream.is_live)) return res.json({ stream_id: streamId, live: false, messages: [] });
         // An unlisted stream is only for those given its address, and the card features listed streams only: its
-        // number alone reads as an offline stream here (as the stream routes' unlistedStreamClosed refuses it).
-        if (stream.unlisted) return res.json({ stream_id: streamId, live: false, messages: [] });
+        // number alone reads as an offline stream here (as the stream routes' unlistedStreamClosed refuses it). So does a
+        // private or unlisted agent stream's (agent_hidden): its chat is for those its own page lets in.
+        if (stream.unlisted || stream.agent_hidden) return res.json({ stream_id: streamId, live: false, messages: [] });
         // The channel's admin force_nsfw is authoritative and is not on getStreamById's row: load it before
         // deciding, so a channel forced 18+ after go-live still never reaches Chat.
         const channel = stream.user_id != null ? await db.getChannelByUserId(stream.user_id) : null;
