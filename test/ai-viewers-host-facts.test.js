@@ -6,7 +6,7 @@
 //     enabled destination of the stream's slot, linked by the platform's sign-in, at the address the platform gave;
 //     never a hand-typed or edited address, another slot's channel, a key, an ingest address, or a cut-short link
 //   - the seeing default resolves 'periodic' for channels that never chose (the legacy vision_enabled column is NULL on
-//     a row that never set it, since migration 0083); a saved policy and a legacy opt-in are kept
+//     a row that never set it, since migration 0085); a saved policy and a legacy opt-in are kept
 //   - a periodic look never blocks or breaks the director pass; an addressed look's 12 s wait starts with the capture
 //     and logs success only when a frame was analyzed
 //   - a look is the viewers' spend: metered to the streamer as ai_viewers (their daily cap counts it), on their own key

@@ -1483,7 +1483,7 @@ async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0,
         [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms)]);
 }
 /**
- * Hold one run's ceiling in ai_usage before the run is sent (migration 0084): cost_usd = the ceiling, so every daily-cap
+ * Hold one run's ceiling in ai_usage before the run is sent (migration 0086): cost_usd = the ceiling, so every daily-cap
  * read counts it, across a restart too, until settleAiUsageHold puts the known cost in its place. → the row id.
  */
 async function holdAiUsage({ kind, owner_user_id = null, source = null, role = null, provider = null, run_key, cost_ceiling_usd }) {

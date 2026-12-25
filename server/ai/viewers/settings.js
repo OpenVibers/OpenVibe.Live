@@ -142,7 +142,7 @@ async function getSettings(userId, cfgRow = null) {
     if (row.hear_enabled == null && cfg.transcribe_enabled != null) s.hear_enabled = !!cfg.transcribe_enabled;
     // The legacy vision_enabled column: 1 is the old opt-in (a fresh frame when the streamer addresses chat) and 0 the
     // old Off, which stays Off (12-21: a stored 0 cannot be told apart from the column's old default, and the dashboard
-    // showed both as "Never", so neither may become a paid look). NULL, a row created since migration 0083 that never
+    // showed both as "Never", so neither may become a paid look). NULL, a row created since migration 0085 that never
     // set it, takes the default (admin's, else the built-in one). A saved vision_policy always wins.
     if (row.vision_policy == null && cfg.vision_enabled != null) s.vision_policy = Number(cfg.vision_enabled) === 1 ? 'when_addressed' : 'off';
     if (s.activity !== 'custom' && ACTIVITY_PRESETS[s.activity]) s.lines_per_min = Math.min(limits.maxLinesPerMin, ACTIVITY_PRESETS[s.activity]);
