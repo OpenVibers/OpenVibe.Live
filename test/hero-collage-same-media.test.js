@@ -16,6 +16,7 @@ const ctx = {
     startHeroRotation() {}, startHeroQuips() {}, startSloganCountdown() {}, renderHeroStats() {}, _cleanAudiences: (a) => a,
     renderHeroBackground() {}, renderHeroCollage() { drawn++; collageHasCards = true; },
     document: { querySelector: () => (collageHasCards ? {} : null) },
+    setTimeout() { return 0; }, clearTimeout() {},   // the AI moments' deadlines (none among these pictures)
 };
 vm.createContext(ctx);
 vm.runInContext(src.slice(start, end), ctx);
