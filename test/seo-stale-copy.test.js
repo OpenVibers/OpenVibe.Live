@@ -46,6 +46,10 @@
  *     during the wait;
  *   - recap-copy-not-sent: an after-show report's head is kept only a minute (it is built from a stream that may have
  *     gone private), so a stalled or failed render never sends its copy.
+ Merge of main's hidden AI overview on channel pages (invalidateChannels' generation guard, #1948):
+ *   - channel-late-render-after-hide: a stalled channel render that read the AI overview before the streamer hid it
+ *     and finishes after is not put back in the cache by the late refill, so the next visitor does not get the
+ *     hidden overview as a fresh page.
  *
  *   node test/seo-stale-copy.test.js
  */
@@ -498,6 +502,34 @@ const settle = () => new Promise((r) => setImmediate(r));
     assert.ok(r.timedOut || !r.body.includes('recap desk'), 'recap-copy-not-sent: a stalled render does not send the report\'s copy');
     releaseR();
     await settle();
+
+    // ::channel-late-render-after-hide: Carol's first channel page carries her AI overview (hiddenStreams.overviewShown). She
+    // hides it while a render is out: invalidateChannels drops the kept page, and main's generation guard (#1948) says
+    // a page read before the hide is never kept. The stall's late refill follows the same rule.
+    const hiddenStreams = require('../server/media-proxy/hidden-streams');
+    const realShown = hiddenStreams.overviewShown;
+    const shown = { overview: 'Carol is the desk wizard of the north.' };
+    hiddenStreams.overviewShown = async () => shown;
+    shift += 2 * MIN;
+    r = await get(port, '/@carol');
+    assert.ok(r.body.includes('desk wizard') && !r.body.includes('data-ov-stale'), 'channel hide: warm, with the overview');
+    shift += 6 * MIN;
+    const ovReads = [];
+    hiddenStreams.overviewShown = () => new Promise((resolve) => { ovReads.push(() => resolve(shown)); });
+    r = await get(port, '/@carol');
+    assert.ok(r.body.includes('desk wizard') && r.body.includes('data-ov-stale'), 'channel hide: the stalled render gets the copy');
+    pages.invalidateChannels();   // Carol hides her overview while the render is out
+    ovReads.shift()();
+    await settle();
+    assert.strictEqual(ovReads.length, 1, 'channel hide: a read raced by the hide is read again (main\'s rule)');
+    pages.invalidateChannels();   // and saves the other switch during the second read
+    ovReads.shift()();
+    await settle();
+    hiddenStreams.overviewShown = async () => null;
+    r = await get(port, '/@carol');
+    assert.ok(!r.body.includes('desk wizard') && !r.body.includes('data-ov-stale') && r.body.includes('Desk video 0'),
+        'channel-late-render-after-hide: the late render read before the hide is not kept');
+    hiddenStreams.overviewShown = realShown;
 
     server.close();
     Date.now = realNow;

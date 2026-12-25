@@ -385,7 +385,8 @@ async function _channelMeta(username, page = 1, identity) {
     const handle = '@' + acct.username;
     const basePath = `/${handle}`;
     let ov = null;
-    try { ov = db.getStreamerOverview ? await require('../media-proxy/hidden-streams').overviewFor(acct.userId) : null; } catch { /* */ }
+    // The overview the streamer let show (hiddenStreams.overviewShown): none when they set it to hide, as the browser's page.
+    try { ov = db.getStreamerOverview ? await require('../media-proxy/hidden-streams').overviewShown(acct.userId) : null; } catch { /* withheld */ }
     let followers = 0;
     try { followers = (await require('../social/network-follows').followerCount(acct.userId)) || 0; } catch { /* */ }
     let live = [];
@@ -408,7 +409,9 @@ async function _channelMeta(username, page = 1, identity) {
     const vodTotal = vr && Number.isFinite(Number(vr.total)) ? Number(vr.total) : null;
     const pages = vodTotal != null ? Math.max(1, Math.ceil(vodTotal / CHANNEL_PAGE_SIZE)) : null;
     const clips = ((cr && cr.clips) || []).filter((c) => _pub(c) && !isAiClip(c));
-    const aiClips = ((ar && ar.clips) || []).filter((c) => _pub(c) && isAiClip(c));
+    // An auto-clip follows the recording it was cut from as that recording is now (made private, shared, deleted: gone),
+    // as /moments does (content/feed.js). Media's answer waits at most LIST_WAIT_MS; no answer lists none of them.
+    const aiClips = await require('../media-proxy/recording-shown').aiClipsShown(((ar && ar.clips) || []).filter((c) => _pub(c) && isAiClip(c)), { waitMs: LIST_WAIT_MS, track });
     const taken = ((tr && tr.clips) || []).filter((c) => _pub(c) && !isAiClip(c));
     const pastes = ((pr && pr.pastes) || []).filter(_pub);
     // A page past the end has nothing on it: not a page to index, and its canonical is page 1.
@@ -1643,6 +1646,9 @@ async function middleware(req, res, next) {
     // (invalidateRundown): only this server can drop its copy then, so no shared cache (Cloudflare, a proxy) is
     // allowed to keep one; the reader's own browser may, for the same few minutes.
     const rundownPage = p === '/rundown' || p.startsWith('/rundown/');
+    // A channel page read while its AI overview was hidden (invalidateChannels ran in between) is treated the same way.
+    const channelPage = p.startsWith('/@');
+    const gen = () => (rundownPage ? _rundownGeneration : channelPage ? _channelGeneration : 0);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
     // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
@@ -1692,16 +1698,17 @@ async function middleware(req, res, next) {
             _cache.delete(key);
         }
         const stale = staleSettings ? _staleCopy(key, staleSettings) : null;
-        // Asked again as it is kept (send or the late refill may wait): a Rundown withdrawal that landed after the
-        // read is not undone, and a page read while one landed is never kept.
-        const keepable = (entry) => !noStore && entry.ttl > 0 && !entry.raced && !(rundownPage && _rundownGeneration !== entry.generation);
+        // Asked again as it is kept (send or the late refill may wait): a Rundown withdrawal or a channel's hidden AI
+        // overview (invalidateChannels) that landed after the read is not undone, and a page read while one landed is
+        // never kept.
+        const keepable = (entry) => !noStore && entry.ttl > 0 && !entry.raced && !((rundownPage || channelPage) && gen() !== entry.generation);
         const rendering = (async () => {
             const startedAt = Date.now();
             // A Rundown page whose words were withdrawn while it was read (invalidateRundown ran in between) may carry
             // them: it is read again, once, and one still raced is sent to this reader alone and never kept.
             let meta, html, generation, train, raced = false;
             for (let attempt = 0; attempt < 2; attempt++) {
-                generation = _rundownGeneration;
+                generation = gen();
                 meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
                 // Deleted, private or banned now: its copy is never sent again (a later stall or failure would). Only a
                 // signed-out render says so: a signed-in visitor's answers for their own account (another's channel is
@@ -1710,7 +1717,7 @@ async function middleware(req, res, next) {
                 train = _train(meta);
                 html = render(p === '/' ? { ...meta, homeStats: null } : train === undefined ? meta : { ...meta, train }, p);
                 if (!html) return { meta, entry: null };
-                raced = rundownPage && generation !== _rundownGeneration;
+                raced = (rundownPage || channelPage) && generation !== gen();
                 if (!raced) break;
             }
             const at = Date.now();
@@ -1780,8 +1787,10 @@ async function sendChannelUnavailable(req, res, p) {
     return res.type('html').send(html);
 }
 
+let _channelGeneration = 0;   // counts invalidateChannels: a channel page read before one is not kept after it
 // _clearCache: for tests (the cache is keyed by path and page, so a query string does not pass it).
 function invalidateChannels() {
+    _channelGeneration++;
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
 // The Rundown's pages (/rundown, its topics, episodes and streamers): staff hid something or a streamer kept
