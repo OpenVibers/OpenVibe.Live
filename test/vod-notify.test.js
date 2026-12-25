@@ -4,6 +4,8 @@
 //   - a public recording of a Live stream goes to its channel's chat and to global chat, as Live's /vod/<id> with its
 //     title and length, keyed so a second vod.ready posts nothing new;
 //   - not a word for a private recording, one that is not a stream's, or one under two minutes;
+//   - not a word for an unlisted slot's recording (asked again right before the line, a failed read counts as
+//     unlisted), nor for one shared with named people only, whatever its old visibility says;
 //   - an 18+ stream's recording goes to its channel only;
 //   - global chat hears a channel at most once in 30 minutes, and six recordings an hour in all;
 //   - a failed channel line does not stop the global one;
@@ -19,7 +21,14 @@ const streams = {
 };
 for (let i = 20; i < 30; i++) streams[i] = { id: i, user_id: 100 + i, title: `Stream ${i}`, is_nsfw: 0 };
 const users = { 1: { id: 1, username: 'maticus', display_name: 'Maticus' }, 2: { id: 2, username: 'night' } };
-const db = { getStreamById: async (id) => streams[id] || null, getUserById: async (id) => users[id] || null };
+// The unlisted slots' streams; a stream in `unlistedFails` has a read that throws.
+const unlistedIds = new Set();
+const unlistedFails = new Set();
+const db = {
+    getStreamById: async (id) => streams[id] || null,
+    getUserById: async (id) => users[id] || null,
+    isStreamUnlisted: async (id) => { if (unlistedFails.has(Number(id))) throw new Error('db down'); return unlistedIds.has(Number(id)); },
+};
 const readyVod = (id, extra = {}) => ({
     id: Number(id), status: 'ready', visibility: 'public', is_public: true, is_recording: false, duration_seconds: 600, ...extra,
 });
@@ -324,6 +333,43 @@ function recLookup(recId, firstVodId, key) {
                 parts: [{ seq: 1, vod_id: 990, duration_ms: 600_000 }, { seq: 2, vod_id: 991, duration_ms: 600_000 }] } });
         assert.deepStrictEqual([r.posted, r.why], [[], 'recording part lookup failed'], 'a part lookup error defers');
         assert.strictEqual(lookupSent.length, 0);
+    }
+
+    // ── An unlisted slot's recording, or one shared with named people only, is said nowhere ──
+    {
+        for (let i = 60; i < 66; i++) streams[i] = { id: i, user_id: 200 + i, title: `Quiet ${i}`, is_nsfw: 0, is_live: 0 };
+        const quietSent = [];
+        const quietVods = new Map();
+        const quiet = createVodNotify({ db, deliver: async (b) => { quietSent.push(b); return quietSent.length; },
+            recordingOf: async (id) => quietVods.get(Number(id)) || readyVod(id), partCountOf: async () => 1, now: () => t, log: { warn() {} } });
+
+        unlistedIds.add(60);
+        r = await quiet.announce({ id: 1060, stream_id: 60, visibility: 'public', title: 'Unlisted slot', duration_seconds: 900 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'unlisted'], 'an unlisted slot\'s public recording: no line');
+
+        unlistedFails.add(61);
+        r = await quiet.announce({ id: 1061, stream_id: 61, visibility: 'public', title: 'Read fails', duration_seconds: 900 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'unlisted'], 'a failed unlisted read counts as unlisted');
+
+        r = await quiet.announce({ id: 1062, stream_id: 62, visibility: 'public', is_public: true, audience: 'people', title: 'Named people', duration_seconds: 900 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'not public'], 'shared with named people: not public, whatever visibility says');
+
+        quietVods.set(1063, readyVod(1063, { audience: 'people' }));
+        r = await quiet.announce({ id: 1063, stream_id: 63, visibility: 'public', title: 'Shared since', duration_seconds: 900 });
+        assert.deepStrictEqual([r.posted, r.why], [[], 'card link not public'], 'Media\'s detail says named people: not public');
+
+        // Made unlisted while Media was being read: asked again right before the line goes.
+        {
+            const slow = createVodNotify({ db, deliver: async (b) => { quietSent.push(b); return quietSent.length; },
+                recordingOf: async (id) => { unlistedIds.add(64); return readyVod(id); }, partCountOf: async () => 1, now: () => t, log: { warn() {} } });
+            r = await slow.announce({ id: 1064, stream_id: 64, visibility: 'public', title: 'Hidden meanwhile', duration_seconds: 900 });
+            assert.deepStrictEqual([r.posted, r.why], [[], 'unlisted'], 'made unlisted during the Media reads: no line');
+        }
+        assert.strictEqual(quietSent.length, 0, 'not a line in channel or global chat');
+
+        // A listed, public one on the same notifier still goes out (the checks are not a blanket no).
+        r = await quiet.announce({ id: 1065, stream_id: 65, visibility: 'public', audience: 'public', title: 'Listed', duration_seconds: 900 });
+        assert.deepStrictEqual(r.posted, ['channel', 'global']);
     }
 
     assert.deepStrictEqual([length(125), length(3600), length(59)], ['2 min', '1h 00m', '1 min']);
