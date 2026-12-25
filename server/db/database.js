@@ -1482,6 +1482,21 @@ async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0,
     return await run('INSERT INTO ai_usage (kind, model, input_tokens, output_tokens, cached_tokens, cost_usd, owner_user_id, source, role, provider, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
         [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms)]);
 }
+/**
+ * Hold one run's ceiling in ai_usage before the run is sent (migration 0086): cost_usd = the ceiling, so every daily-cap
+ * read counts it, across a restart too, until settleAiUsageHold puts the known cost in its place. → the row id.
+ */
+async function holdAiUsage({ kind, owner_user_id = null, source = null, role = null, provider = null, run_key, cost_ceiling_usd }) {
+    const r = await run('INSERT INTO ai_usage (kind, model, cost_usd, owner_user_id, source, role, provider, run_key, cost_ceiling_usd) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+        [kind || null, cost_ceiling_usd, owner_user_id || null, source || null, role || null, provider || null, run_key, cost_ceiling_usd]);
+    return r.lastInsertRowid;
+}
+/** A held run's known cost replaces its ceiling (once). → true when the row was settled now. */
+async function settleAiUsageHold(id, { cost_usd = 0, model = null, input_tokens = 0, output_tokens = 0 } = {}) {
+    const r = await run('UPDATE ai_usage SET cost_usd = ?, model = ?, input_tokens = ?, output_tokens = ?, settled_at = ov_now() WHERE id = ? AND settled_at IS NULL',
+        [Number(cost_usd) || 0, model || null, input_tokens || 0, output_tokens || 0, id]);
+    return Boolean(r.changes);
+}
 async function getAiCostToday() {
     const r = await get("SELECT COALESCE(SUM(cost_usd)::float8,0) AS c FROM ai_usage WHERE created_at >= substr(ov_now(), 1, 10)");
     return r ? r.c : 0;
@@ -1666,7 +1681,7 @@ async function getTimelineByVod(vodId, { strict = false } = {}) {
     try {
         return await all(`SELECT kind, start_sec, end_sec, text, label, confidence
                     FROM stream_timeline_events WHERE vod_id = ? ORDER BY start_sec ASC LIMIT 20000`, [vodId]);
-    } catch (err) { if (strict) throw err; return []; }
+    } catch (e) { if (strict) throw e; return []; }   // strict: a failed read is not an empty timeline
 }
 
 /**
@@ -2564,9 +2579,15 @@ async function getHomePulse() {
             WHERE u.created_at >= datetime('now','-7 days') AND ${person} ORDER BY u.created_at DESC LIMIT 1`)),
         // Watch hours and the busiest hour count people, not AI: viewer_samples.viewers is the total (people + AI)
         // and ai_viewers its AI part, so the human part is viewers - ai_viewers (Task CO review).
-        safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS hours,
-                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS before
-            FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days')`)),
+        // Each five-minute slot counts once, its samples averaged, for the hours as for the coverage (W3-USAGE-02 review):
+        // a restart samples again inside a slot already sampled, and that repeat is the same five minutes, not five more,
+        // so two weeks alike never read "up 3%" because one had more restarts.
+        safe(() => get(`SELECT ROUND(SUM(v) FILTER (WHERE this) * 5 / 60.0, 1) AS hours,
+                ROUND(SUM(v) FILTER (WHERE NOT this) * 5 / 60.0, 1) AS before,
+                COUNT(*) FILTER (WHERE this) AS samples, COUNT(*) FILTER (WHERE NOT this) AS samples_before
+            FROM (SELECT floor(extract(epoch FROM ov_ts(sampled_at)) / 300) AS slot, sampled_at >= datetime('now','-7 days') AS this,
+                    AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0)) AS v
+                FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days') GROUP BY 1, 2) slots`)),
         safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0))::numeric, 1)::float8 AS viewers
             FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers - COALESCE(ai_viewers, 0) > 0
             GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 1`)),
@@ -2617,7 +2638,14 @@ async function getHomePulse() {
     ]);
     return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels,
         newPeople: newPeople && Number(newPeople.week) > 0 ? { count: Number(newPeople.week), before: Number(newPeople.before) || 0, newest: newestPerson || null } : null,
-        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours), before: Number(watched.before) || 0 } : null,
+        // The two weeks are compared only when the sampler covered each of them (W3-USAGE-02 review): an outage in either
+        // week is fewer samples, not fewer viewers, so a day missing would read as "down 14%" and two weeks of one
+        // sampled hour each would still compare. Otherwise before is null, never a guess; a fully sampled week with
+        // nobody watching is a measured zero and stays 0. This week's hours are the count only when it was covered
+        // (complete); a week the sampler missed part of is a floor, its missing slots unknown, not nobody watching.
+        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours),
+            before: sampledWeek(watched.samples) && sampledWeek(watched.samples_before) ? Number(watched.before) || 0 : null,
+            complete: sampledWeek(watched.samples) } : null,
         busiestHour: busiestHour && Number(busiestHour.viewers) > 0 ? { hour_utc: Number(busiestHour.hour), viewers: Number(busiestHour.viewers) } : null,
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,
@@ -2625,6 +2653,13 @@ async function getHomePulse() {
         mostFollowedNewChannel: newChannelStar && Number(newChannelStar.follows) > 0 ? { ...newChannelStar, follows: Number(newChannelStar.follows) } : null,
         newPeaks: peakCounts && Number(peakCounts.week) > 0 ? { count: Number(peakCounts.week), before: Number(peakCounts.before) || 0, best: peakBest || null } : null };
 }
+
+// The viewer sampler writes one row every five minutes, 2016 a week; a week with fewer than 98 % of them (about 40
+// minutes missing) is not covered well enough to compare with another (getHomePulse's watchedWeek). Coverage is the
+// distinct five-minute slots with a row, not the rows: a restart samples again at once, so 1,728 slots and 288
+// repeats are 2,016 rows but a week missing a day.
+const WEEK_SAMPLES = 7 * 24 * 12;
+const sampledWeek = (n) => Number(n) >= 0.98 * WEEK_SAMPLES;
 
 // Nearest active goal per streamer (for Recently Online cards) — one query.
 async function getActiveGoalsForUsers(userIds) {
@@ -3862,7 +3897,8 @@ async function upsertAiChatbotConfig(userId, fields) {
 // ── AI Chat Viewers 2.0: config + roster ─────────────────────
 const CHANNEL_AI_CONFIG_DEFAULTS = {
     enabled: 0, num_ambient_bots: 3, pacing_seconds: 45, persona: '',
-    transcribe_enabled: 0, vision_enabled: 0, use_shared_key: 1,
+    // vision_enabled: null = never chose (the seeing default applies); 0 is the legacy Off, 1 the legacy opt-in.
+    transcribe_enabled: 0, vision_enabled: null, use_shared_key: 1,
     daily_budget_cents: 20, byo_key: '', byo_base_url: '', byo_model: 'gpt-4o-mini',
     settings_json: '{}',
 };
@@ -5032,7 +5068,7 @@ module.exports = {
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
     setClipGenerationProof, setClipTranscriptWithProof,
     bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
-    cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
+    cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, holdAiUsage, settleAiUsageHold, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,
     addTimelineEvents, getTimeline, getTimelineSince, getTimelineMaxId, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
     upsertStreamerOverview, markStreamerOverviewRefused, clearStreamerOverview, getStreamerOverview, shapeStoredStreamerOverviewShorts, getAllStreamerOverviews, getStreamersNeedingOverview,

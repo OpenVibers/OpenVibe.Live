@@ -12,12 +12,16 @@
  *   get(date)       the stored card for that UTC day, or null
  *   tick()          the job: today's card, at most once every 30 minutes, only while there are new takes
  *   ssrHtml(card)   the server-rendered card (kit markup); the page's script draws the same card in the browser
+ *   markWithdrawn(t) before takes are deleted: each of their days owes a clean-up, kept until it is done
+ *   forgetTakes(t)  after: the page cache is emptied and a stored card or day summary written from a take that is gone
+ *                   is dropped (a clean one stays); retryPending() finishes what failed, at every check
  *
  * The job is due-based, not clock-based: the first three takes of the day make a card, then it is rewritten only
  * when at least REFRESH_MS has passed since the last one AND a take newer than the card's latest has arrived (or the
  * stored card is withheld because one of its takes is no longer public).
  * It starts nothing under LIVE_DRILL (a restore drill answers reads only).
  */
+const crypto = require('crypto');
 const db = require('../db/database');
 const day = require('./day');
 const drill = require('../drill');
@@ -32,6 +36,8 @@ const MAX_FETCH = 400;               // a very busy day is sampled, not read who
 const CARD_VERSION = 3;              // 2: the day's takes are listed for the model, and a card that denies them is dropped;
                                      // 3: the card lists every take it was written from (take_ids), and is served only while all are public
 const KEY = (date) => `rundown_today:${date}`;
+const PENDING = 'rundown_withdrawn:';        // app_state: a day whose summaries owe a clean-up (markWithdrawn)
+const PENDING_VOD = 'rundown_forget_vod:';   // app_state: a deleted VOD whose write-up could not be dropped (media-proxy/purge.js)
 
 const utcDay = (now = Date.now()) => new Date(now).toISOString().slice(0, 10);
 const clamp = (t, n) => {
@@ -247,11 +253,103 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
         : fallbackCard(date, sample, total, now, latest);
     if (!card) { console.log(`[Rundown] today: the AI answer for ${date} was filtered and the takes cannot make a card`); return null; }
     if (!text) console.log(`[Rundown] today: no usable AI answer for ${date}; wrote the card from its takes`);
-    try { await db.setSetting(KEY(date), JSON.stringify(card)); } catch { return null; }
+    // Bound to its takes: a take deleted or made private while the AI wrote leaves nothing stored (day.storeBound).
+    try {
+        if (!await day.storeBound(KEY(date), card, card.take_ids)) { console.log(`[Rundown] today: a take of ${date} went while its card was written; not stored`); return null; }
+    } catch { return null; }
     return card;
 }
 
+const daysOf = (takes) => [...new Set((Array.isArray(takes) ? takes : []).filter((t) => t && t.said_at)
+    .map((t) => String(t.said_at).slice(0, 10)))].filter(day.validDate);
+
+/**
+ * No cached Rundown page keeps a deleted take's words (server/seo/pages.js): the pages are dropped the way every other
+ * withdrawal drops them (read.forgetRenderedPages), again once a running transaction commits.
+ */
+function invalidatePages() {
+    try { require('./read').forgetRenderedPages(); } catch (err) { console.warn('[Rundown] could not empty the page cache:', err.message); }
+}
+
+/**
+ * Before takes are deleted (docs/rundown.md, Deleting): each UTC day they were said on is marked, durably, as owing a
+ * clean-up of its summaries. The mark goes only when that clean-up is done (settleDay), so a clean-up that fails, or a
+ * process that stops between the delete and it, is finished by retryPending at the next check. takes: [{ said_at }].
+ */
+async function markWithdrawn(takes) {
+    for (const date of daysOf(takes)) await db.setState(PENDING + date, `${Date.now()}:${crypto.randomUUID()}`);
+}
+
+/**
+ * A stored summary (key) whose takes (field) are not all still there is dropped; one that lists only takes that are
+ * still there is a clean one and stays. A summary that does not list its takes cannot say what it read: it goes.
+ * The drop is conditional on the value read, so a clean card a writer stored meanwhile is looked at again, not lost.
+ */
+async function dropStale(key, idsOf) {
+    for (let i = 0; i < 3; i++) {
+        const raw = await day.storedRaw(key);
+        if (raw == null) return { dropped: false, settled: true };
+        let value = null;
+        try { value = JSON.parse(raw); } catch { value = null; }
+        const ids = idsOf(value);
+        if (ids && (await day.sources(ids)).exist) return { dropped: false, settled: true };
+        if (await day.dropIfUnchanged(key, raw)) return { dropped: true, settled: true };
+    }
+    return { dropped: false, settled: false };
+}
+
+/** One day's clean-up: its Today card and its cited summary. The day's mark goes only if nothing changed meanwhile. */
+async function settleDay(date) {
+    const mark = await db.getState(PENDING + date);
+    const card = await dropStale(KEY(date), (v) => (v && Array.isArray(v.take_ids) ? v.take_ids : null));
+    const sum = await dropStale(day.summaryKey(date), day.summaryTakeIds);
+    if (card.settled && sum.settled && mark != null) await db.run('DELETE FROM app_state WHERE key = ? AND value = ?', [PENDING + date, mark]);
+    return card.dropped || sum.dropped;
+}
+
+/**
+ * After takes are deleted (call markWithdrawn first): the cached Rundown pages are emptied, and each of their days
+ * drops a stored card or cited summary written from a take that is gone. Nothing is written again here: today's card
+ * is rewritten at the next check from the takes that are left, and a past day keeps no card. takes: [{ id, said_at }].
+ * Returns the number of days whose summary went. It throws when the clean-up fails; the marks stay for retryPending.
+ */
+async function forgetTakes(takes) {
+    invalidatePages();
+    // Marked again now that the rows are gone: a check that ran between the first mark and the delete still saw the
+    // takes, found the day clean and took the mark, so a clean-up that fails below would otherwise leave nothing to retry.
+    await markWithdrawn(takes);
+    let cleared = 0;
+    for (const date of daysOf(takes)) if (await settleDay(date)) cleared++;
+    return cleared;
+}
+
+/**
+ * The clean-ups that did not finish: every marked day, and every deleted VOD whose write-up could not be dropped
+ * (media-proxy/purge.js). Run at every check, whether the Rundown or AI is on or not. Returns the days cleared.
+ */
+async function retryPending({ limit = 50 } = {}) {
+    let cleared = 0;
+    const vods = await db.all('SELECT key FROM app_state WHERE key >= ? AND key < ? ORDER BY key LIMIT ?', [PENDING_VOD, PENDING_VOD.slice(0, -1) + ';', limit]);
+    for (const { key } of vods) {
+        const id = Number(key.slice(PENDING_VOD.length));
+        try {
+            if (Number.isSafeInteger(id) && id > 0) await require('./desk').forgetVod(id);
+            await db.deleteState(key);
+        } catch (err) { console.warn(`[Rundown] deleted VOD ${id}: its write-up is dropped at the next check:`, err.message); }
+    }
+    const days = await db.all('SELECT key FROM app_state WHERE key >= ? AND key < ? ORDER BY key LIMIT ?', [PENDING, PENDING.slice(0, -1) + ';', limit]);
+    if (days.length) invalidatePages();
+    for (const { key } of days) {
+        const date = key.slice(PENDING.length);
+        if (!day.validDate(date)) { await db.deleteState(key); continue; }
+        try { if (await settleDay(date)) cleared++; } catch (err) { console.warn(`[Rundown] the summaries of ${date} are cleared at the next check:`, err.message); }
+    }
+    return cleared;
+}
+
 async function tick(now = Date.now()) {
+    // Deleted takes first: a clean-up that failed is finished before anything new is written.
+    try { await retryPending(); } catch (err) { console.warn('[Rundown] today: the clean-up retry failed:', err.message); }
     const date = utcDay(now);
     const card = await refresh(date, { now });
     // refresh() also returns the stored card when the day is not due; only a card written now is news.
@@ -283,6 +381,6 @@ function ssrHtml(card) {
 }
 
 module.exports = {
-    refresh, get, tick, start, stop, ssrHtml, isDue, sampleTakes, cardInput, cardText, fallbackCard, takesFor, utcDay,
-    REFRESH_MS, CHECK_MS, MIN_TAKES, MAX_TAKES, CARD_VERSION, KEY,
+    refresh, get, tick, start, stop, ssrHtml, markWithdrawn, forgetTakes, retryPending, invalidatePages, isDue, sampleTakes, cardInput, cardText, fallbackCard, takesFor, utcDay,
+    REFRESH_MS, CHECK_MS, MIN_TAKES, MAX_TAKES, CARD_VERSION, KEY, PENDING, PENDING_VOD,
 };
