@@ -140,9 +140,11 @@ let _activeChannelIsOwnerRank = false;
 /**
  * The category pill. A category the AI inferred from the stream (ai_category) says so, "Gaming ·
  * inferred" (roadmap 33.4); one the streamer chose is shown plain. Stream rows carry `category` as
- * the effective value (ai_category when there is one) and `ai_category` itself.
+ * the shown value (the streamer's pick, else the AI's read) and the server's `category_inferred`.
  */
-function _isInferredCategory(row) { return !!(row && row.ai_category && row.ai_category === row.category); }
+function _isInferredCategory(row) { return !!row && (row.category_inferred != null ? !!row.category_inferred : !!(row.ai_category && row.ai_category === row.category)); }
+/** The channel's own pill: the server's shown_category (pick first), else the old AI-first read. */
+function _channelCategory(ch) { return ch.shown_category !== undefined ? { value: ch.shown_category, inferred: !!ch.category_inferred } : { value: ch.ai_category || ch.category, inferred: !!ch.ai_category }; }
 function _setCategoryBadge(el, value, inferred) {
     if (!el) return;
     const device = { desktop: 'Streams from a computer', mobile: 'Streams from a phone', browser: 'Streams from a browser' }[String(value || '').toLowerCase()];
@@ -928,7 +930,11 @@ function toggleChannelChat(hide) {
     page.classList.toggle('chat-collapsed', next);
     if (was && !next) { page.classList.add('chat-revealing'); setTimeout(() => page.classList.remove('chat-revealing'), 400); }
     const re = document.getElementById('ch-chat-reopen');
-    if (re) re.hidden = !next;
+    if (re) {
+        re.hidden = !next;
+        re._ovSince = -1e9; re._ovUnread = 0;   // folded by hand: every message from now on is new (chat.js counts them)
+        if (typeof setUnreadBadge === 'function') setUnreadBadge(document.getElementById('ch-reopen-badge'), 0);
+    }
     try { localStorage.setItem('ov_ch_chat_hidden', next ? '1' : '0'); } catch { /* private mode */ }
     if (was !== next) window.dispatchEvent(new Event('resize'));   // the player and the diagrams re-measure
 }
@@ -936,6 +942,8 @@ function _restoreChannelChat() {
     let hidden = false;
     try { hidden = localStorage.getItem('ov_ch_chat_hidden') === '1'; } catch { /* */ }
     toggleChannelChat(hidden);
+    const re = document.getElementById('ch-chat-reopen');
+    if (re) re._ovSince = 0;   // folded since the page opened: the history coming in is not new
 }
 
 /** Fade the tab row's right edge while more tabs are hidden past it. */
@@ -1051,9 +1059,33 @@ function _channelRecordKey(username) {
     return sid ? 'by-subject/' + encodeURIComponent(sid) : username;
 }
 
+/** The slot this page's address names (/@name/slot): a read that says it also finds an unlisted stream. */
+function _slotAsk(lead) {
+    const m = /^\/@[^/]+\/([^/?#]+)/.exec(location.pathname);
+    return m ? `${lead}slot=${m[1]}` : '';
+}
+
 function _channelSlotAddress(username, slot) {
     const sid = _profileSubject(username);
     return channelPath(username, slot) + (sid ? '?ov_subject=' + encodeURIComponent(sid) : '');
+}
+
+// Public chat archive (OpenVibe.Chat /logs, plan-public-chat-1218 piece 5): the
+// channel's day page for today — the archive's day key is the UTC date, and day
+// pages carry previous/next links, so today is the right landing even on a
+// quiet day. Linked from both chat headers (live and offline); the fragment's
+// placeholder href (the /logs index) stands until a channel loads.
+// Both links are hidden in the fragment while Chat keeps those pages off (they answer 404); show them the day it opens them.
+function chatHistoryUrlFor(username, when = new Date()) {
+    const day = when.toISOString().slice(0, 10);
+    return `https://openvibe.chat/logs/@${encodeURIComponent(String(username || ''))}/${day}`;
+}
+function _applyChatHistoryLinks(username) {
+    const href = chatHistoryUrlFor(username);
+    for (const id of ['ch-chat-history-live', 'ch-chat-history-offline']) {
+        const el = document.getElementById(id);
+        if (el) el.href = href;
+    }
 }
 
 async function loadChannelPage(username, managedStreamRef = null, legacySessionId = null) {
@@ -1063,6 +1095,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
     try {
         const isNewChannel = currentChannelUsername !== username;
         currentChannelUsername = username;
+        _applyChatHistoryLinks(username);
         if (isNewChannel) {
             _channelReady(false);
             channelVodsPageByUser[username] = 1;
@@ -1097,7 +1130,11 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // further down (the live branch's name link and its URL fixes); a local of that name made every live channel
         // stop at "d is not a function" before its player started (11-19 to 11-20).
         const channelKey = _channelRecordKey(username);
-        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}`;
+        // The slot this visit is for, also when it is not a fresh visit (/@name to /@name/slot inside the site, and the
+        // polls' and the player's reloads, which pass no slot): an unlisted stream is there only for a read that names
+        // its slot. A fresh visit names it already (initialVodExtra), and its address stays the one the page's head asked.
+        const slotAsk = initialVodExtra ? '' : (managedStreamRef ? `&slot=${encodeURIComponent(managedStreamRef)}` : _slotAsk('&'));
+        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}${slotAsk}`;
         const earlyChannel = isNewChannel ? _takeEarly(channelApi) : null;
         const data = (earlyChannel && await earlyChannel) || await api(channelApi);
         if (currentChannelUsername !== username || channelKey !== _channelRecordKey(username)) return;
@@ -1236,8 +1273,9 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             if (_chUser) _chUser.textContent = '@' + ch.username;
             if (window.ChannelSocials) ChannelSocials.pills(document.getElementById('ch-socials-live'), ch.social_links || []);
             { const _ls0 = liveStreams[0], _liveCat = _ls0 && _ls0.category;
-              _setCategoryBadge(document.getElementById('ch-category-badge'), _liveCat || ch.ai_category || ch.category || 'Live',
-                  _liveCat ? _isInferredCategory(_ls0) : !!ch.ai_category); }
+              const _chCat = _channelCategory(ch);
+              _setCategoryBadge(document.getElementById('ch-category-badge'), _liveCat || _chCat.value || 'Live',
+                  _liveCat ? _isInferredCategory(_ls0) : !!_chCat.value && _chCat.inferred); }
             document.getElementById('ch-follower-count').textContent = `${ch.follower_count || 0} followers`;
             _loadGameBadge(ch.username);
             setupFollowBtn(document.getElementById('ch-btn-follow'));
@@ -1317,7 +1355,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             document.getElementById('ch-follower-count-offline').textContent = `${ch.follower_count || 0} followers`;
             _setWatchAlert(document.getElementById('ch-watch-offline'), ch.username);
             _loadGameBadge(ch.username);
-            _setCategoryBadge(document.getElementById('ch-category-badge-offline'), ch.ai_category || ch.category || 'Offline', !!ch.ai_category);
+            { const _chCat = _channelCategory(ch); _setCategoryBadge(document.getElementById('ch-category-badge-offline'), _chCat.value || 'Offline', !!_chCat.value && _chCat.inferred); }
             setupFollowBtn(document.getElementById('ch-btn-follow-offline'));
 
             // Customizable offline screen (image / video / custom HTML)
@@ -1729,6 +1767,9 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
         const title = s.title || `Stream ${idx + 1}`;
         const viewers = tabViewers(s);
         const ai = tabAi(s);
+        // Chat's live count is OpenVibe's people only (chat.js updateTabViewerCount): the rest of the number (restreams,
+        // counted AI viewers) rides on the tab so a chat update does not drop it.
+        const rest = Math.max(0, Number(viewers) - (Number(s.viewer_counts?.native ?? s.viewer_count) || 0));
         const uptime = formatUptime(s.started_at);
         const hasRs = !!rsRestream[s.id];
         const uptimeTag = uptime ? `<span class="live-tab-uptime"><i class="fa-solid fa-clock"></i> ${uptime}</span>` : '';
@@ -1737,19 +1778,19 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
         const badgeSpan = hasRs ? `<span class="live-tab-badges"><i class="fa-solid fa-robot" style="color:#4fc3f7;font-size:0.62rem" title="RobotStreamer"></i></span>` : '';
         return `${sep}<button class="live-tab ${isActive ? 'active' : ''}"
                     onclick="switchToLiveStream('${esc(currentUsername)}', ${s.id}, this)"
-                    data-stream-id="${s.id}" data-username="${esc(currentUsername)}"
+                    data-stream-id="${s.id}" data-username="${esc(currentUsername)}" data-rest="${rest}"
                     role="tab" aria-selected="${isActive}" tabindex="${isActive ? '0' : '-1'}"
                     title="${esc(title)} — ${viewers} viewer${viewers !== 1 ? 's' : ''}${ai > 0 ? ` · ${ai} AI` : ''}${uptime ? ' — Live for ' + uptime : ''}">
             <span class="live-tab-dot"></span>
             <span class="live-tab-title">${esc(title)}</span>
             ${badgeSpan}
-            <span class="live-tab-viewers"><i class="fa-solid fa-eye"></i> ${viewers}${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
+            <span class="live-tab-viewers"><i class="fa-solid fa-user-group"></i> <span class="live-tab-n">${viewers}</span>${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
             ${uptimeTag}
         </button>`;
     }).join('') +
     `<span class="live-tabs-summary" title="${totalViewers} viewers across ${filtered.length} streams">
         <i class="fa-solid fa-tower-broadcast"></i> <strong>${filtered.length}</strong> streams &middot;
-        <i class="fa-solid fa-eye"></i> <strong>${totalViewers}</strong> total
+        <i class="fa-solid fa-user-group"></i> <strong>${totalViewers}</strong> total
     </span>`;
 
     // Auto-scroll the active tab into view, but only when it actually changed. This render runs
@@ -2037,14 +2078,14 @@ function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = n
     if (liveStreams.length > 0) {
         const ovTotal = hsNative + hsAiCounted;
         const aiNote = hsAi <= 0 ? '' : hsAiCounted === hsAi ? ` · includes ${hsAi} AI viewer${hsAi === 1 ? '' : 's'}` : ` · ${hsAi} AI viewer${hsAi === 1 ? '' : 's'} not counted`;
-        html += `<span class="ch-restream-badge" style="color:var(--accent)" title="Watching live on OpenVibe.Live${aiNote}${streamCount > 1 ? ` (across ${streamCount} streams)` : ''}"><span class="ov-mark" data-size="14" data-static="1"></span> OV <i class="fa-solid fa-eye" style="font-size:0.75em"></i> ${ovTotal}${hsAi > 0 ? ` <small class="ch-ai-count">· ${hsAi} AI</small>` : ''}</span>`;
+        html += `<span class="ch-restream-badge" style="color:var(--accent)" title="Watching live on OpenVibe.Live${aiNote}${streamCount > 1 ? ` (across ${streamCount} streams)` : ''}"><span class="ov-mark" data-size="14" data-static="1"></span> OV <i class="fa-solid fa-user-group" style="font-size:0.75em"></i> ${ovTotal}${hsAi > 0 ? ` <small class="ch-ai-count">· ${hsAi} AI</small>` : ''}</span>`;
     }
 
     // RS restream badge — reflect the WATCHED slot's robot only (not the first slot's).
     const rsWatched = (watched && rsRestream[watched.id] && rsRestream[watched.id].active) ? rsRestream[watched.id] : null;
     if (rsWatched) {
         const rsViewers = rsWatched.viewer_count || 0;
-        const viewerStr = rsViewers > 0 ? ` · <i class="fa-solid fa-eye" style="font-size:0.75em"></i> ${rsViewers}` : '';
+        const viewerStr = rsViewers > 0 ? ` · <i class="fa-solid fa-user-group" style="font-size:0.75em"></i> ${rsViewers}` : '';
         if (rsWatched.robot_id) {
             const rsUrl = `https://robotstreamer.com/robot/${esc(rsWatched.robot_id)}`;
             html += `<a href="${rsUrl}" target="_blank" rel="noopener" class="ch-rs-badge" title="Also live on RobotStreamer${rsWatched.robot_name ? ': ' + esc(rsWatched.robot_name) : ''}${rsViewers ? ' (' + rsViewers + ' viewers)' : ''}"><i class="fa-solid fa-robot"></i> RS${viewerStr}</a>`;
@@ -2068,7 +2109,7 @@ function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = n
             const name = esc(link.name || link.platform);
             // Show viewer count: real count when available, 0 when live but no data, hidden when offline
             const vc = link.viewer_count != null ? link.viewer_count : (link.is_live ? 0 : null);
-            const viewerStr = vc != null ? ` · <i class="fa-solid fa-eye" style="font-size:0.75em"></i> ${vc}` : '';
+            const viewerStr = vc != null ? ` · <i class="fa-solid fa-user-group" style="font-size:0.75em"></i> ${vc}` : '';
             // YouTube: link straight to the live stream (channel/@handle + /live).
             let href = link.channel_url || '';
             if (link.platform === 'youtube' && href && !/\/live\/?$/.test(href) && !/[?&]v=/.test(href)) {
@@ -2125,7 +2166,7 @@ function switchToLiveStream(username, streamId, btn) {
     if (typeof destroyPlayer === 'function') destroyPlayer();
 
     // Fetch the full stream data (with endpoint info) from the /channel API
-    api(`/streams/channel/${_channelRecordKey(username)}`).then(data => {
+    api(`/streams/channel/${_channelRecordKey(username)}${_slotAsk('?')}`).then(data => {
         // A newer switch superseded this one — drop the stale result.
         if (myToken !== _streamSwitchToken) return;
         const streams = data.streams || [];
@@ -2888,7 +2929,7 @@ function _aiTimelineSessionHTML(s) {
     if (aiTitle && _vodHref) meta.push(`<a class="ai-tl-session-vodlink" href="${_vodHref}" onclick="return handleLinkClick(event, '${_vodHref}')"><i class="fa-solid fa-film"></i> ${esc(s.title || 'stream')}</a>`);
     if (dateStr) meta.push(`<i class="fa-solid fa-calendar-day"></i> ${dateStr}`);
     if (s.duration_seconds) meta.push(`<i class="fa-solid fa-hourglass-half"></i> ${_aiTimeFmt(s.duration_seconds)}`);
-    if (s.peak_viewers) meta.push(`<i class="fa-solid fa-eye"></i> ${s.peak_viewers} peak`);
+    if (s.peak_viewers) meta.push(`<i class="fa-solid fa-user-group"></i> ${s.peak_viewers} peak`);
     // Stash moments for lazy DOM build on expand — keeps thousands of moments OUT of the DOM.
     if (_aiTl && Array.isArray(s.memories)) { _aiTl.moments[s.id] = s.memories; _aiTl.vodBySid[s.id] = s.vod_id || null; }
     const momentsBtn = memCount
@@ -3351,6 +3392,8 @@ function _applyBotEmbed(botEmbed, username) {
                 onOpenPanel: () => _applyBotEmbed.choose('panel'),
                 // The stream's own shape, for the stage's taps over it (OpenVibe.Bot public/stage-view.js).
                 video: () => document.querySelector('#video-container video'),
+                // A JSMPEG stream's live picture is this canvas: the stage hears its drawn rect as it does a video's.
+                canvas: () => document.getElementById('video-canvas'),
                 // A game reaches the video's foot, under the player's bar: the stage keeps its sheets and chips above the bar.
                 safeBottom: () => {
                     if (!slot || !slot.classList || !slot.classList.contains('is-stage-game') || !player || !player.querySelector) return 0;
@@ -3864,7 +3907,9 @@ async function _fillBioTranslation() {
    `language` comes from /api/streams/channel/:username ({ code, name, flag, translate }).
    Non-English channels get a chip ("🇯🇵 Japanese stream · chat auto-translated") and,
    while live, a captions panel under the player fed by /api/chat-ai/live-captions. */
-let _chLang = null, _captionsTimer = null, _captionsAfter = 0;
+// _captionsRun names the panel's current run: a reply that comes back after the viewer left for another channel (or
+// the captions stopped, or the same channel started again) belongs to a run that is over and touches nothing.
+let _chLang = null, _captionsTimer = null, _captionsAfter = 0, _captionsRun = 0;
 function _applyChannelLanguage(language, ch, isLive) {
     _chLang = language || null;
     // One chip in the live info bar, one in the offline header — whichever is showing.
@@ -3898,11 +3943,19 @@ function _startCaptions(username, displayName, isLive) {
         </div>
         <div class="ch-captions-lines" id="ch-captions-lines"><div class="ch-captions-wait">Listening… lines land a few seconds behind live.</div></div>`;
     panel.style.display = 'none'; // revealed once the server says captions are available
+    const run = _captionsRun;
+    let asking = false;
     const tick = async () => {
+        if (run !== _captionsRun) return;
         const onPage = document.getElementById('page-channel')?.classList.contains('active');
         if (!onPage || currentChannelUsername !== username) { _stopCaptions(); return; }
+        if (asking) return;     // one question at a time: a slow reply and the next tick would both add its lines
+        asking = true;
         let d = null;
-        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { return; }
+        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { d = undefined; } finally { asking = false; }
+        // Checked again after the wait: the viewer may be on another channel by now, whose panel this is.
+        if (run !== _captionsRun || currentChannelUsername !== username || !document.getElementById('page-channel')?.classList.contains('active')) return;
+        if (d === undefined) return;
         if (!d || !d.available || !d.live) { panel.style.display = 'none'; return; }
         panel.style.display = '';
         const lines = d.lines || [];
@@ -3936,7 +3989,7 @@ function _startCaptions(username, displayName, isLive) {
     void tick();
     _captionsTimer = setInterval(tick, 6000);
 }
-function _stopCaptions() { if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
+function _stopCaptions() { _captionsRun++; if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
 function toggleCaptionsPanel() { document.getElementById('ch-captions')?.classList.toggle('collapsed'); }
 
 // An image-only panel link needs a name for screen readers: the panel's title, else where it goes.
@@ -4484,7 +4537,7 @@ function _renderOfflineScreen(ch, data) {
             <p class="ch-offline-state"><span class="ch-offline-dot" aria-hidden="true"></span>Offline${when}</p>
             <a class="ch-last-hero"${typeof ovViewAttr === 'function' ? ovViewAttr('vod', v.id) : ''} href="${href}" onclick="return handleLinkClick(event, '${href}')">
                 <span class="ch-last-hero-thumb">${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`).replace('loading="lazy"', 'fetchpriority="high"')}
-                    <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play"></i></span>
+                    <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play" class="ovg-solid"></i></span>
                     ${secs ? `<span class="ch-last-hero-dur">${esc(formatDuration(secs))}</span>` : ''}</span>
                 <span class="ch-last-hero-info">
                     <span class="ch-last-hero-label">${isLast ? 'the last stream' : 'latest recording'}</span>
@@ -4672,9 +4725,9 @@ function _offlineTopCard(kind, item) {
         <div class="off-top-info">
             <div class="off-top-title">${esc(item.title || label)}</div>
             <div class="off-top-meta">
-                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>${typeof ownWatchedHTML === 'function' ? ownWatchedHTML(kind, item, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''}
+                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>
                 <span class="off-top-dot">·</span>
-                <span>${timeAgo(item.created_at)}</span>
+                <span>${timeAgo(item.created_at)}</span>${typeof ownWatchedHTML === 'function' ? ownWatchedHTML(kind, item, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : ''), line: true }) : ''}
             </div>
         </div>
     </a>`;
@@ -4698,7 +4751,7 @@ function startStreamStatusPoll(stream) {
         try {
             // pollOnly=1 skips the heavy VOD/clip listing queries — the poll only needs
             // live status + viewer counts + restream info.
-            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1`);
+            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}`);
             const streams = data.streams || (data.stream ? [data.stream] : []);
             const liveStreams = streams.filter(s => s && s.is_live);
 
@@ -4773,7 +4826,7 @@ function startOfflineStatusPoll(username) {
         try {
             // Lightweight live-only endpoint — offline viewers only need to detect go-live,
             // not refetch VODs/clips/counts every 15s (the heavy channel endpoint).
-            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1` : `/streams/channel/${username}/live`);
+            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}` : `/streams/channel/${username}/live${_slotAsk('?')}`);
             const liveStreams = (data.streams || []).filter(s => s && s.is_live);
             if (liveStreams.length > 0) {
                 stopStreamStatusPoll();

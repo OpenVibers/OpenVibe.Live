@@ -46,9 +46,9 @@ async function slotIsOpenre(id) {
  * Live's publish handlers (RTMP, WHIP, browser broadcaster, JSMPEG) ask this before accepting a key.
  * A slot key is refused when its slot is on OpenRestream; a personal key (users.stream_key, no slot) is
  * refused when any of the user's slots is, because Live would attach it to the user's live rows and
- * push the user's destinations twice.
+ * push the user's destinations twice. `failClosed`: a lookup that throws refuses (the JSMPEG relay) instead of admitting.
  */
-async function refusesLiveIngest({ managedStream, user = null, protocol = 'rtmp' }) {
+async function refusesLiveIngest({ managedStream, user = null, protocol = 'rtmp', failClosed = false }) {
     try {
         if (!OPENRE_PROTOCOLS.has(protocol)) return false;
         if (!managedStream) {
@@ -60,7 +60,7 @@ async function refusesLiveIngest({ managedStream, user = null, protocol = 'rtmp'
         // (only visible to the owner through Regenerate on the Go Live page).
         return authorityOf(managedStream) === 'openre';
     } catch {
-        return false;
+        return failClosed;
     }
 }
 

@@ -7,14 +7,24 @@ const h = require('openvibe-shared/browser-harness');
 // production assets or long polls gate a local assertion (or touch a live service).
 const localChromeArgs = ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'];
 
-async function gotoReady(page, url, { timeout = 15000 } = {}) {
+async function gotoReady(page, url, { timeout = 15000, canonicalPath, mounted } = {}) {
     const target = new URL(url);
     assert.ok(target.protocol === 'http:' && target.hostname === '127.0.0.1', 'only a loopback HTTP fixture');
     page.state.doc = null;
     const result = await page.send('Page.navigate', { url });
     assert.ok(!result.errorText, result.errorText);
-    const ready = 'location.href === ' + JSON.stringify(url) + ' && (document.readyState === "complete" || ' +
-        'performance.getEntriesByType("navigation")[0]?.domContentLoadedEventEnd > 0)';
+    // A route may switch to its exact canonical URL with replaceState after the same document responds.
+    // Accept that only with an explicit mounted control, not an arbitrary redirect or a preloaded fragment.
+    const urls = [target.href];
+    if (canonicalPath) {
+        const canonical = new URL(canonicalPath, target);
+        assert.ok(canonical.origin === target.origin && mounted, 'a canonical fixture path requires a same-origin URL and a mounted control');
+        urls.push(canonical.href);
+    }
+    const ready = '(() => { const routes = ' + JSON.stringify(urls) + ', sel = ' + JSON.stringify(mounted || null) + ';' +
+        'const el = sel && document.querySelector(sel); return routes.includes(location.href) && ' +
+        '(document.readyState === "complete" || performance.getEntriesByType("navigation")[0]?.domContentLoadedEventEnd > 0) && ' +
+        '(!sel || !!el?.getClientRects().length && getComputedStyle(el).visibility === "visible"); })()';
     await h.eventually(async () => {
         assert.strictEqual(page.state.doc?.url, url, 'the requested fixture document responded');
         assert.strictEqual(page.state.doc?.status, 200, 'the real fixture page returned 200');
@@ -53,8 +63,8 @@ async function captureTimer(page, spec) {
                 return fn.apply(window, args);
             };
             // For phase-controlled fixtures keep a cancellable native handle,
-            // but let the test consume the matched production timeout explicitly.
-            const id = set(call, single && manual ? 0x7fffffff : ms);
+            // but let the test consume the matched production timer explicitly.
+            const id = set(call, manual ? 0x7fffffff : ms);
             active = { id, call };
             return id;
         };

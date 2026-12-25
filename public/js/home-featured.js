@@ -10,8 +10,9 @@
  * Playback by protocol, without the channel page's player (which is bound to that page's DOM):
  *   rtmp    → HTTP-FLV through flv.js, the same relay the channel uses as its backup
  *   jsmpeg  → the JSMPEG relay socket into a canvas
- *   webrtc  → live frames (the stream's thumbnail, refreshed) with a "tap to watch" note; a
- *             mediasoup viewer session is the channel page's job
+ *   webrtc  → the recording's live-edge HLS playlist from Media (preview_url, hls.js or the
+ *             phone's own HLS), a few seconds behind; live frames only when there is none
+ *             (a private or WebM recording). A mediasoup viewer session is the channel page's job.
  * Sound is never on by itself; the Unmute button asks the browser for it. Playback pauses when
  * the tab is hidden or the box scrolls away, and stops when the reader leaves the home page.
  *
@@ -29,7 +30,7 @@
     const CHAT_POLL_MS = 5000;
     const CHAT_LIMIT = 6;
 
-    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, gen: 0, request: null, retryTimer: 0, retries: 0, broken: false,
+    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, playback: null, request: null, retryTimer: 0, retries: 0, broken: false,
         chat: { id: null, timer: 0, ctrl: null, gen: 0, messages: [], emotes: null, emotesFor: null, loading: false, ready: false } };
     const $ = (sel) => st.el && st.el.querySelector(sel);
     const escText = (v) => (typeof esc === 'function' ? esc(String(v == null ? '' : v)) : String(v == null ? '' : v));
@@ -48,61 +49,330 @@
         if (off) stop(); else boot(true);
     }
 
-    function loadScript(src) {
+    // 12-22 review: a load its last waiter gives up on (a start deadline, a cancelled card) is retired: its element is
+    // removed and forgotten, and the next load asks for the script again under a URL of its own. A new element for the
+    // same URL would only rejoin the browser's request that is still open (Blink reuses a resource while it loads), so a
+    // request that hangs would hang every retry. A retired element that arrives late resolves nobody's start.
+    const retiredLoads = new Map();
+    function loadScript(src, signal) {
+        if (signal.aborted) return Promise.reject(signal.reason);
+        let script = document.querySelector(`script[data-hf-src="${src}"]`);
+        if (script?.dataset.loaded) return Promise.resolve();
+        if (!script) {
+            const retired = retiredLoads.get(src) || 0;
+            script = document.createElement('script');
+            script.src = retired ? `${src}?hf-retry=${retired}` : src;
+            script.async = true;
+            script.dataset.hfSrc = src;
+            script.hfWaiters = 0;
+            script.onload = () => { script.dataset.loaded = '1'; };
+            script.onerror = () => script.remove();
+            document.head.appendChild(script);
+        }
+        const el = script;
+        el.hfWaiters++;
         return new Promise((resolve, reject) => {
-            const have = document.querySelector(`script[data-hf-src="${src}"]`);
-            if (have) { if (have.dataset.loaded) resolve(); else { have.addEventListener('load', resolve); have.addEventListener('error', reject); } return; }
-            const s = document.createElement('script');
-            s.src = src; s.async = true; s.dataset.hfSrc = src;
-            s.onload = () => { s.dataset.loaded = '1'; resolve(); };
-            s.onerror = () => reject(new Error('script failed: ' + src));
-            document.head.appendChild(s);
+            let done = false;
+            const leave = () => {
+                if (done) return false;
+                done = true;
+                el.hfWaiters--;
+                return true;
+            };
+            el.addEventListener('load', () => { if (leave()) resolve(); }, { once: true, signal });
+            el.addEventListener('error', (e) => { if (leave()) reject(e); }, { once: true, signal });
+            signal.addEventListener('abort', () => {
+                if (!leave()) return;
+                if (!el.hfWaiters && !el.dataset.loaded && el.isConnected) {
+                    el.onload = el.onerror = null;
+                    el.remove();
+                    retiredLoads.set(src, (retiredLoads.get(src) || 0) + 1);
+                }
+                reject(signal.reason);
+            }, { once: true });
         });
+    }
+    // One start's own lifetime: it ends with the card's (signal) and when the start itself ends (its first-frame
+    // deadline, a failure, or success), so a script load still waiting for it is let go and retired.
+    function startScope(signal) {
+        const scope = new AbortController();
+        const end = () => scope.abort(signal.reason);
+        if (signal.aborted) end();
+        else signal.addEventListener('abort', end, { once: true, signal: scope.signal });
+        return scope;
+    }
+    // 12-22 review: a start is a picture and an accepted play(), in either order. A frame alone is not one: a play()
+    // still in flight can be refused, and a refusal that lands with the frame must fail the start, not be lost while the
+    // card promotes a paused frame with a sound control. A 'playing' event is an accepted play too.
+    function startGate(resolve) {
+        let framed = false;
+        let played = false;
+        return {
+            started: false,
+            framed() { framed = true; this.check(); },
+            played() { played = true; this.check(); },
+            check() { if (framed && played && !this.started) { this.started = true; resolve(); } },
+        };
     }
 
     // ── Players ────────────────────────────────────────────────────────────────
-    function destroyPlayer() {
-        const p = st.player;
+    // keepStill: a restart of the same card keeps its live frames on screen until the new player has a picture
+    // (startPlayer drops them then); everything else takes them down with the player.
+    function destroyPlayer(keepStill = false) {
+        st.playback?.abort();
+        st.playback = null;
+        clearTimeout(st.retryTimer);
+        st.retryTimer = 0;
+        st.broken = false;
+        let p = st.player;
         st.player = null;
+        st.unmuted = false;
+        syncSound();
+        if (keepStill && p?.frames && p.el.isConnected && !st.still) { st.still = p; p = null; }
+        if (!keepStill || !st.still?.el.isConnected) dropStill();
         if (!p) return;
         try { p.destroy(); } catch { /* */ }
     }
-    async function playFlv(url, media) {
-        if (typeof flvjs === 'undefined') await loadScript('/js/vendor/flv-1.6.2.min.js');
-        if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw new Error('flv unsupported');
-        const video = document.createElement('video');
-        video.muted = !st.unmuted; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
-        media.appendChild(video);
-        const player = flvjs.createPlayer({ type: 'flv', url, isLive: true }, { enableStashBuffer: false, stashInitialSize: 128, lazyLoad: false, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 20, autoCleanupMinBackwardDuration: 8 });
-        player.attachMediaElement(video);
-        player.load();
-        // A dropped network or a source that went quiet leaves the picture standing still: the
-        // player picks itself up (the owner's rule, 2026-10-31) instead of asking for a reload.
-        player.on('error', (errType, errDetail) => {
-            console.warn('[Featured] The live feed failed:', errType, errDetail);
-            scheduleRetry();
-        });
-        video.addEventListener('error', () => { console.warn('[Featured] The live video failed'); scheduleRetry(); });
-        video.play().catch(() => { /* muted autoplay is allowed; a refusal only means no sound */ });
+    function dropStill() {
+        const still = st.still;
+        st.still = null;
+        try { still?.destroy(); } catch { /* */ }
+    }
+    // 12-21 (plan 68): an OBS (RTMP) card follows the same first-frame contract as HLS. Its video stays hidden over the
+    // still until the relay delivers a picture; a relay that errors or sends nothing for 10 s is released and retried
+    // (startPlayer); and any cancellation (Next, Hide, page exit, a hidden tab, scrolled away) releases it at once, so a
+    // late frame can neither show a black box nor install a sound control.
+    // 12-22 review: the 10 s deadline covers the whole start, flv.js's script load included (a script that never
+    // arrives is a start that never arrives); a refused play() is a failed start, so the still stays the picture and
+    // the card retries instead of showing a paused frame with a sound control; and a decoder that throws while it is
+    // built or torn down still leaves no hidden video, network reader or listener behind.
+    const FLV_SRC = '/js/vendor/flv-1.6.2.min.js';
+    async function playFlv(url, media, signal) {
+        let video = null;
+        let player = null;
+        function destroy() {
+            const p = player;
+            player = null;
+            // Each step on its own: a step that throws (flv.js's unload on a half-open source) must not skip the rest.
+            for (const step of ['pause', 'unload', 'detachMediaElement', 'destroy']) {
+                try { p?.[step](); } catch { /* the next step still runs */ }
+            }
+            video?.remove();
+        }
+        let deadline;
+        const scope = startScope(signal);
+        try {
+            await new Promise((resolve, reject) => {
+                const gate = startGate(resolve);
+                // A dropped network or a source that went quiet leaves the picture standing still: the
+                // player picks itself up (the owner's rule, 2026-10-31) instead of asking for a reload. Before the start
+                // it is a failed start; after it (promoted, or about to be) the card's retry takes over.
+                const fail = (detail) => {
+                    if (signal.aborted) return;
+                    console.warn('[Featured] The live feed failed:', detail || 'video error');
+                    if (gate.started) scheduleRetry();
+                    else reject(new Error('flv: playback failed'));
+                };
+                const frameReady = () => {
+                    if (video.readyState >= 2 && video.videoWidth && video.videoHeight) gate.framed();
+                };
+                deadline = setTimeout(() => {
+                    const err = new Error('flv: no first frame');
+                    reject(err);
+                    scope.abort(err);
+                }, 10000);
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                async function attach() {
+                    if (typeof flvjs === 'undefined') await loadScript(FLV_SRC, scope.signal);
+                    // The script may finish after the card or its first-frame deadline is gone.
+                    if (scope.signal.aborted) return;
+                    if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw Object.assign(new Error('flv unsupported'), { permanent: true });
+                    video = document.createElement('video');
+                    video.muted = true; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
+                    video.className = 'hf-pending';
+                    media.appendChild(video);
+                    player = flvjs.createPlayer({ type: 'flv', url, isLive: true }, { enableStashBuffer: false, stashInitialSize: 128, lazyLoad: false, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 20, autoCleanupMinBackwardDuration: 8 });
+                    player.on('error', (errType, errDetail) => fail(`${errType} ${errDetail || ''}`.trim()));
+                    video.addEventListener('error', () => fail(), { signal });
+                    video.addEventListener('loadeddata', frameReady, { signal });
+                    video.addEventListener('canplay', frameReady, { signal });
+                    video.addEventListener('resize', frameReady, { signal });
+                    video.addEventListener('playing', () => gate.played(), { signal });
+                    player.attachMediaElement(video);
+                    player.load();
+                    // A refusal is a start that did not happen (an AbortError is only a pause or teardown cutting it
+                    // short: autoplay's 'playing', or the deadline, decides then).
+                    video.play().then(() => gate.played(), (err) => { if (err?.name !== 'AbortError') fail(`play refused: ${err?.name || err}`); });
+                }
+                attach().catch(reject);
+            });
+        } catch (err) {
+            destroy();
+            throw err;
+        } finally {
+            clearTimeout(deadline);
+            deadline = 0;
+            scope.abort();
+        }
+        video.classList.remove('hf-pending');
+        // 12-22 recheck: flv.js keeps appending while the video is paused (the card scrolled away, a hidden tab), and a
+        // plain play() went on from the pause, as far behind live as the pause lasted, for good (15 s away: 15.8 s
+        // behind). Back in view it jumps to just behind the newest media, as the channel page does.
+        function toLiveEdge() {
+            const b = video.buffered;
+            if (b.length && b.end(b.length - 1) - video.currentTime > 3) video.currentTime = b.end(b.length - 1) - 0.6;
+        }
         return {
             video,
             pause() { try { video.pause(); } catch { /* */ } },
-            resume() { video.play().catch(() => { }); },
+            resume() { try { toLiveEdge(); } catch { /* */ } video.play().catch(() => { }); },
             setMuted(m) { video.muted = m; if (!m) video.play().catch(() => { }); },
-            destroy() { try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch { /* */ } video.remove(); },
+            destroy,
         };
     }
-    async function playJsmpeg(endpoint, media) {
-        if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js');
+    // 12-20 (the owner: "how come some of these when it goes next don't let the stream autoplay video, it's showing
+    // thumbnail preview only while others show the actual video feed?"): a browser (WebRTC) stream has no FLV or JSMPEG
+    // relay, so it got frames. Media already serves its recording as an EVENT HLS playlist at the live edge (the same
+    // preview_url the hover previews play): play that, muted like the rest. A playlist that never answers (a private or
+    // WebM recording: Media says 404) throws here, and startPlayer shows the frames instead and tries again a few times.
+    const HLS_SRC = '/js/vendor/hls-1.7.4.min.js';
+    // 12-20 review: a card whose content labels this viewer blurs or hides (openvibe-shared ov-labels.js) plays no live
+    // media, only its frames, until they open it; opening it starts the player.
+    const gated = () => {
+        const card = st.el && st.el.querySelector('.hf');
+        if (!card || !card.hasAttribute('data-ov-labels')) return false;
+        const state = card.dataset.ovLabelsState;
+        if (card.hasAttribute('data-ov-gate') && card.dataset.ovGateState !== 'open') return true;
+        return state !== 'show' && state !== 'shown';
+    };
+    function watchGate() {
+        st.gateObs?.disconnect();
+        const card = st.el && st.el.querySelector('.hf');
+        // data-ov-labels-all: the streamer's own card is unmarked for them, and marked again if they sign out or switch.
+        // data-ov-labels alone: a tab still on the previous release's app.js, which loads this file after a deploy.
+        if (!card || !(card.hasAttribute('data-ov-labels-all') || card.hasAttribute('data-ov-labels')) || typeof MutationObserver === 'undefined') return;
+        let was = gated();
+        st.gateObs = new MutationObserver(() => {
+            const now = gated();
+            if (was !== now && st.current) startPlayer(st.current);
+            was = now;
+        });
+        st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels', 'data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
+    }
+    const playableHls = (s) => !!(s && typeof s.preview_url === 'string' && /^https:\/\/[^\s"'<>]+\.m3u8(\?[^\s"'<>]*)?$/.test(s.preview_url));
+    // 12-21 review: hls.js goes first and the browser's own HLS is the fallback, so a device that has both (Safari, iOS
+    // 17.1+) still plays when hls.js stalls or fails before its first frame. A failure that is not "this browser cannot play
+    // HLS at all" goes to startPlayer as a retryable one.
+    async function playHls(url, media, signal) {
+        let failure = Object.assign(new Error('hls unsupported'), { permanent: true });
+        for (const native of [false, true]) {
+            try {
+                return await attemptHls(url, media, signal, native);
+            } catch (err) {
+                if (signal.aborted) throw err;
+                if (!err?.permanent) failure = err;
+            }
+        }
+        throw failure;
+    }
+    async function attemptHls(url, media, signal, native) {
+        const video = document.createElement('video');
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        // Not drawn until its first frame: the still under it stays the picture (featured.css .hf-pending).
+        video.className = 'hf-pending';
+        let hls = null;
+        function destroy() {
+            hls?.destroy();
+            video.removeAttribute('src');
+            video.load();
+            video.remove();
+        }
+        function seekLiveEdge() {
+            const r = video.seekable;
+            if (r.length && r.end(r.length - 1) - video.currentTime > 12) video.currentTime = Math.max(0, r.end(r.length - 1) - 6);
+        }
+        const unsupported = () => Object.assign(new Error('hls unsupported'), { permanent: true });
+        let deadline;
+        const scope = startScope(signal);
+        try {
+            await new Promise((resolve, reject) => {
+                const gate = startGate(resolve);
+                const fail = () => {
+                    if (signal.aborted) return;
+                    if (gate.started) scheduleRetry();
+                    else reject(new Error('hls: playback failed'));
+                };
+                const frameReady = () => {
+                    if (video.readyState >= 2 && video.videoWidth && video.videoHeight) gate.framed();
+                };
+                deadline = setTimeout(() => {
+                    const err = new Error('hls: no first frame');
+                    reject(err);
+                    scope.abort(err);
+                }, 10000);
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                video.addEventListener('error', fail, { signal });
+                video.addEventListener('loadeddata', frameReady, { signal });
+                video.addEventListener('canplay', frameReady, { signal });
+                video.addEventListener('resize', frameReady, { signal });
+                video.addEventListener('playing', () => gate.played(), { signal });
+                async function attach() {
+                    if (native) {
+                        if (!video.canPlayType('application/vnd.apple.mpegurl')) throw unsupported();
+                        media.appendChild(video);
+                        video.addEventListener('loadedmetadata', seekLiveEdge, { once: true, signal });
+                        video.src = url;
+                    } else {
+                        if (typeof Hls === 'undefined') await loadScript(HLS_SRC, scope.signal).catch(() => {});
+                        // The script may finish after the card or its first-frame deadline is gone.
+                        if (scope.signal.aborted) return;
+                        if (typeof Hls === 'undefined' || !Hls.isSupported()) throw unsupported();
+                        media.appendChild(video);
+                        hls = new Hls({ maxBufferLength: 10, backBufferLength: 0, liveSyncDurationCount: 2, startLevel: 0, capLevelToPlayerSize: true });
+                        hls.on(Hls.Events.ERROR, (_e, data) => { if (data?.fatal) fail(); });
+                        hls.loadSource(url);
+                        hls.attachMedia(video);
+                    }
+                    video.play().then(() => gate.played(), fail);
+                }
+                attach().catch(reject);
+            });
+        } catch (err) {
+            destroy();
+            throw err;
+        } finally {
+            clearTimeout(deadline);
+            deadline = 0;
+            scope.abort();
+        }
+        video.classList.remove('hf-pending');
+        return {
+            video,
+            pause() { video.pause(); },
+            // 12-22 recheck: a resume after a pause starts at the live edge too (20 s away was 22 s behind, for good).
+            resume() { try { seekLiveEdge(); } catch { /* */ } video.play().catch(() => {}); },
+            setMuted(m) { video.muted = m; if (!m) video.play().catch(() => {}); },
+            destroy,
+        };
+    }
+    async function playJsmpeg(endpoint, media, signal) {
+        if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js', signal);
+        signal.throwIfAborted();
         const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
-        const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
+        const url = endpoint.wsUrl || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
         const canvas = document.createElement('canvas');
         media.appendChild(canvas);
-        const player = new JSMpeg.Player(url, { canvas, audio: st.unmuted, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
+        const player = new JSMpeg.Player(url, { canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
+        if (player.audioOut) player.audioOut.volume = 0;
         return {
             pause() { try { player.pause(); } catch { /* */ } },
             resume() { try { player.play(); } catch { /* */ } },
-            setMuted(m) { try { if (player.audioOut) player.audioOut.volume = m ? 0 : 1; if (!m && player.audioOut && player.audioOut.unlock) player.audioOut.unlock(); } catch { /* */ } },
+            setMuted: player.audioOut && (m => {
+                player.audioOut.volume = m ? 0 : 1;
+                if (!m) player.audioOut.unlock?.();
+            }),
             destroy() { try { player.destroy(); } catch { /* */ } canvas.remove(); },
         };
     }
@@ -119,8 +389,8 @@
             next.onload = () => { img.style.opacity = '0'; setTimeout(() => { img.src = src; img.style.opacity = '1'; }, 250); };
             next.src = src;
         };
-        st.frame = setInterval(tick, FRAME_MS);
-        return { pause() { }, resume() { }, setMuted() { }, destroy() { clearInterval(st.frame); st.frame = 0; img.remove(); } };
+        const timer = st.frame = setInterval(tick, FRAME_MS);
+        return { frames: true, el: img, pause() { }, resume() { }, destroy() { clearInterval(timer); if (st.frame === timer) st.frame = 0; img.remove(); } };
     }
 
     // ── Live chat preview ─────────────────────────────────────────────────────
@@ -416,6 +686,11 @@
         st.chat.messages = clean;
         st.chat.ready = true;
         repaintChatInk();
+        // 12-20: six lines in a bounded box: keep the newest at its bottom edge (an overflowing scroll box spills
+        // downward whatever the alignment), so the older lines are the ones that leave, through the fade at the top.
+        list.scrollTop = list.scrollHeight;
+        // 12-20 review: the tall fade only when older lines are cut off (a lone line is never dimmed)
+        list.classList.toggle('is-overflowing', list.scrollHeight > list.clientHeight + 1);
     }
     // The server chooses only the initial card. The local timer counts time spent watching this card.
     const ROTATE_MS = 14000;
@@ -584,19 +859,55 @@
         if (refreshDecoration && typeof homeDecorateNames === 'function') homeDecorateNames(st.el);
     }
 
+    // ── Two counts, two pictures (the owner, 12-22: "Why 2 view counters use same icon"; no tooltip under a finger) ──
+    // People and "watching" = right now, on every site it goes out to. The eye and "views" = opened on OpenVibe since
+    // it started; on a phone that one is only in the panel a tap on the first opens.
+    const streamViews = s => (typeof cardViews === 'function' ? cardViews(s) : null);
+    const viewsText = n => `${n.toLocaleString()} view${n === 1 ? '' : 's'}`;
+    function watchPlaces() {
+        const s = st.counted || {}, c = s.viewer_counts || {};
+        const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0), ai = Math.max(0, Number(s.ai_viewer_count) || 0);
+        const external = Math.max(0, Number(c.external ?? s.external_viewer_count) || 0);
+        const places = [{ key: 'openvibe', name: 'On OpenVibe', count: Math.max(0, Number(c.native ?? total - external - (s.ai_counted === false ? 0 : ai)) || 0) }];
+        if (external) places.push({ key: 'custom', name: 'Twitch, Kick and other sites', count: external });
+        if (ai) places.push({ key: 'ai', name: 'AI viewers', count: ai, counted: s.ai_counted !== false });
+        return places;
+    }
+    function watchExtra() {
+        const n = streamViews(st.counted || {});
+        return n == null ? null : { title: 'Since it started', rows: [{ name: 'Views on OpenVibe', icon: 'eye', state: 'idle', text: n.toLocaleString() }] };
+    }
+    function updateCounts(s) {
+        st.counted = s;
+        const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0), ai = Math.max(0, Number(s.ai_viewer_count) || 0);
+        const b = $('.hf-viewers');
+        if (b) {
+            b.innerHTML = `<i data-ov-icon="members" aria-hidden="true"></i> ${total.toLocaleString()} watching${ai > 0 ? ` <span class="hf-ai">· ${ai} AI</span>` : ''}`;
+            b.title = `Watching now${ai > 0 ? (s.ai_counted === false ? ` · ${ai} AI viewers not counted` : ` · includes ${ai} AI viewers`) : ''}`;
+            b.setAttribute('aria-label', `${total.toLocaleString()} watching now. Show where`);
+        }
+        const v = $('.hf-views'), n = streamViews(s);
+        if (v) {
+            v.hidden = n == null;
+            if (n != null) { v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${viewsText(n)}`; v.title = 'Opened on OpenVibe since it started'; }
+        }
+        if (window.OVViewerPlaces) OVViewerPlaces.update();
+    }
+    function toggleCounts(anchor) {
+        const open = () => { if (anchor.isConnected && window.OVViewerPlaces) OVViewerPlaces.toggle(anchor, watchPlaces, { below: true, extra: watchExtra }); };
+        if (window.OVViewerPlaces) open(); else if (window.ov) ov.load('viewerPlaces').then(open, () => {});
+    }
+
     // ── Render ─────────────────────────────────────────────────────────────────
+    const labelsAttr = s => typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
     function render(d) {
         const s = d.stream;
-        const viewers = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
-        const aiViewers = Math.max(0, Number(s.ai_viewer_count) || 0);
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
-        const canPlay = !constrained() && (s.protocol === 'rtmp' || s.protocol === 'jsmpeg');
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
-        const inferred = s.ai_category && s.ai_category === s.category;
-        const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
+        const inferred = s.category_inferred != null ? !!s.category_inferred : (s.ai_category && s.ai_category === s.category);
+        const labelAttr = st.labelAttr = labelsAttr(s);
         const viewAttr = typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : '';
-        const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
         st.lastData = d;
         st.el.innerHTML = `
@@ -606,12 +917,11 @@
                     <a class="hf-media-link"></a>
                     <div class="hf-top">
                         <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
-                        <span class="hf-viewers" title="Watching now${aiViewers > 0 ? (s.ai_counted === false ? ` · ${aiViewers} AI viewers not counted` : ` · includes ${aiViewers} AI viewers`) : ''}"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}${aiViewers > 0 ? ` <span class="hf-ai">· ${aiViewers} AI</span>` : ''}</span>
-                        ${viewsBadge}
-                        ${canPlay || !constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
+                        <button type="button" class="hf-viewers" aria-haspopup="dialog" aria-expanded="false"></button>
+                        ${!constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
                             <button type="button" class="hf-auto" hidden></button>
-                            ${canPlay ? `<button type="button" class="hf-sound" aria-pressed="${st.unmuted}" aria-label="${st.unmuted ? 'Mute' : 'Unmute'}" title="${st.unmuted ? 'Mute' : 'Unmute'}"><i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i></button>` : ''}
+                            <button type="button" class="hf-sound" hidden></button>
                             <button type="button" class="hf-hide" title="Hide the featured stream (bring it back from the Live Now header)" aria-label="Hide the featured stream"><i data-ov-icon="close" aria-hidden="true"></i></button>
                         </span>
                     </div>
@@ -633,6 +943,7 @@
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
                             <b class="hf-name"><span id="hf-featured-name"></span></b>
                             ${s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : ''}
+                            <span class="hf-views" hidden></span>
                             ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </a>
                         ${labelChips}
@@ -654,15 +965,16 @@
                 if (typeof handleLinkClick === 'function') handleLinkClick(event, event.currentTarget.getAttribute('href'));
             });
         }
+        updateCounts(s);
+        $('.hf-viewers').addEventListener('click', (event) => toggleCounts(event.currentTarget));
         $('.hf-hide').addEventListener('click', () => setOff(true));
         const sound = $('.hf-sound');
-        if (sound) sound.addEventListener('click', () => {
+        sound.addEventListener('click', () => {
+            if (!st.player?.setMuted) return;
             st.unmuted = !st.unmuted;
             st.rotLast = Date.now();
-            if (st.player) st.player.setMuted(!st.unmuted);
-            sound.setAttribute('aria-pressed', String(st.unmuted));
-            sound.setAttribute('aria-label', st.unmuted ? 'Mute' : 'Unmute'); sound.title = st.unmuted ? 'Mute' : 'Unmute';
-            sound.innerHTML = `<i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i>`;
+            st.player.setMuted(!st.unmuted);
+            syncSound();
         });
         $('.hf-next').addEventListener('click', () => { if (st.count > 1) void load('next'); });
         $('.hf-auto').addEventListener('click', () => {
@@ -673,49 +985,80 @@
         });
         armRotate(d);
         updateNowLine(d);
+        watchGate();
         startPlayer(s);
         startChat(s);
     }
 
+    function syncSound() {
+        const sound = $('.hf-sound');
+        if (!sound) return;
+        sound.hidden = !st.player?.setMuted;
+        if (sound.hidden) return;
+        const label = st.unmuted ? 'Mute' : 'Unmute';
+        sound.setAttribute('aria-pressed', String(st.unmuted));
+        sound.setAttribute('aria-label', label);
+        sound.title = label;
+        sound.innerHTML = `<i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i>`;
+    }
+
+    function canStart() {
+        return st.visible && !document.hidden && st.request?.leaving !== st.current;
+    }
+
+    function relayEndpoint(s) {
+        if (s.protocol === 'rtmp') return s.endpoint?.flvUrl;
+        if (s.protocol === 'jsmpeg') return s.endpoint;
+    }
+
     async function startPlayer(s) {
-        destroyPlayer();
+        destroyPlayer(true);
         const media = $('.hf-media');
-        if (!media) return;
-        const gen = ++st.gen;
-        let p = null;
+        if (!media || !canStart()) { dropStill(); return; }
+        st.playback = new AbortController();
+        const { signal } = st.playback;
+        let p;
         try {
-            if (constrained()) p = playFrames(s, media);
-            else if (s.protocol === 'rtmp' && s.endpoint && s.endpoint.flvUrl) p = await playFlv(s.endpoint.flvUrl, media);
-            else if (s.protocol === 'jsmpeg' && s.endpoint) p = await playJsmpeg(s.endpoint, media);
+            const relay = relayEndpoint(s);
+            if (constrained() || gated()) p = playFrames(s, media);
+            else if (relay && s.protocol === 'rtmp') p = await playFlv(relay, media, signal);
+            else if (relay) p = await playJsmpeg(relay, media, signal);
+            else if (playableHls(s)) p = await playHls(s.preview_url, media, signal);
             else p = playFrames(s, media);
-        } catch {
-            p = playFrames(s, media);
+        } catch (err) {
+            if (signal.aborted) return;
+            // 12-21 review: a failure before the first frame (a playlist not written yet, a dropped request) is retried
+            // like a failure during playback; only a browser that cannot play the kind at all keeps the frames for good.
+            // Any cancellation (destroyPlayer) clears the retry timer.
+            if (!err?.permanent && st.current === s) {
+                scheduleRetry();
+                if (st.player) return;
+            }
+            destroyPlayer();
+            st.player = playFrames(s, media);
+            return;
         }
-        if (gen !== st.gen) { try { p.destroy(); } catch { /* */ } return; }
+        if (signal.aborted) { p.destroy(); return; }
         st.player = p;
-        st.broken = false;
-        if (!st.visible || document.hidden) p.pause();
+        dropStill();
+        syncSound();
     }
 
     /**
      * The live feed failed (a dropped network, a source that went away): try again by ourselves,
-     * and fall back to the live frames when it keeps failing — a picture that stands still is
-     * better than a broken player, and the reader can always open the channel.
+     * showing live frames between attempts and keeping them after the last retry.
      */
     function scheduleRetry(delay = 4000) {
         if (st.retryTimer) return;
+        if (!st.current || !st.el || st.el.hidden) return;
+        destroyPlayer();
+        st.player = playFrames(st.current, $('.hf-media'));
         st.broken = true;
+        if (st.retries >= 4) return;
         st.retryTimer = setTimeout(() => {
             st.retryTimer = 0;
-            if (!st.current || !st.el || st.el.hidden) return;
+            if (!canStart()) return;
             st.retries++;
-            if (st.retries > 4) {
-                console.warn('[Featured] The live feed keeps failing — showing the live frames instead');
-                destroyPlayer();
-                st.player = playFrames(st.current, $('.hf-media'));
-                return;
-            }
-            console.warn(`[Featured] Trying the live feed again (${st.retries}/4)`);
             startPlayer(st.current);
         }, delay);
     }
@@ -724,23 +1067,21 @@
     function update(d) {
         const s = d.stream;
         st.lastData = { ...(st.lastData || {}), ...d };
-        syncRotateControls(d);
-        const v = $('.hf-viewers');
-        if (v) {
-            const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
-            const ai = Math.max(0, Number(s.ai_viewer_count) || 0);
-            v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${total.toLocaleString()}${ai > 0 ? ` <span class="hf-ai">· ${ai} AI</span>` : ''}`;
-            v.title = `Watching now${ai > 0 ? (s.ai_counted === false ? ` · ${ai} AI viewers not counted` : ` · includes ${ai} AI viewers`) : ''}`;
+        if (labelsAttr(s) !== st.labelAttr) {
+            // A previous reveal belongs to the previous set of labels.
+            st.current = s;
+            render(d);
+            return;
         }
-        const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';
-        if (viewsBadge) {
-            const badge = st.el.querySelector('.hf-top .stream-card-viewers');
-            if (badge) { if (badge.outerHTML !== viewsBadge) badge.outerHTML = viewsBadge; }
-            else {
-                const viewersEl = $('.hf-viewers');
-                if (viewersEl) viewersEl.insertAdjacentHTML('afterend', viewsBadge);
+        if (s.preview_url !== st.current.preview_url) {
+            st.current.preview_url = s.preview_url;
+            if (!relayEndpoint(s)) {
+                st.retries = 0;
+                startPlayer(st.current);
             }
         }
+        syncRotateControls(d);
+        updateCounts(s);
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
         updateIdentity(s);
         updateNowLine(d);
@@ -754,6 +1095,11 @@
         if (!st.el?.isConnected || isOff()) return;
         if (st.request && (reason !== 'next' || st.request.reason === 'next')) return;
         const request = st.request = { reason, el: st.el };
+        const leaveCurrent = () => {
+            request.leaving = st.current;
+            if (!st.player || st.retryTimer) destroyPlayer();
+        };
+        if (reason === 'next') leaveCurrent();
         const id = st.current?.id;
         const current = () => st.request === request && st.el === request.el && st.el.isConnected && !isOff();
         try {
@@ -764,6 +1110,7 @@
             if (id != null && String(id) === String(d.stream.id)) { update(d); return; }
             // An older server ignores ?current=. Do not interpret a different default pick as our stream ending.
             if (id != null && reason === 'refresh' && d.current_live !== false) return;
+            if (id != null && reason !== 'next') leaveCurrent();
             const media = $('.hf-media');
             if (media && !reducedMotion()) {
                 media.classList.add('is-switching');
@@ -774,7 +1121,6 @@
             const focused = document.activeElement;
             const actions = ['.hf-next', '.hf-auto', '.hf-watch', '.hf-sound', '.hf-hide', '.hf-media-link', '.hf-livechat', '.hf-head .hf-who'];
             const restore = st.el.contains(focused) && actions.find(sel => focused.matches(sel));
-            if (id != null && reason === 'refresh') st.unmuted = false; // the selected stream ended; never restart audio on its replacement
             st.current = d.stream;
             st.retries = 0;
             render(d);
@@ -786,7 +1132,12 @@
             if (!st.chat.timer && !st.chat.loading && chatActive()) scheduleChat(0);
             markGrid();
         } catch { /* The current stream stays visible on a transient network failure. */ }
-        finally { if (st.request === request) st.request = null; }
+        finally {
+            if (st.request === request) {
+                st.request = null;
+                if (request.leaving === st.current && st.current && !st.player && !st.playback) startPlayer(st.current);
+            }
+        }
     }
 
     function watchVisibility() {
@@ -794,7 +1145,13 @@
         if (!st.onVis) {
             st.onVis = () => {
                 st.rotLast = Date.now();
-                if (st.player) (document.hidden || !st.visible) ? st.player.pause() : st.player.resume();
+                if (document.hidden || !st.visible) {
+                    if (st.player) st.player.pause();
+                    else destroyPlayer(true);
+                } else if (st.current && canStart()) {
+                    if ((!st.player && !st.playback) || (st.broken && !st.retryTimer && st.retries < 4)) startPlayer(st.current);
+                    else st.player?.resume();
+                }
                 if (chatActive()) {
                     if (!st.chat.timer && !st.chat.loading) scheduleChat(0);
                 } else {
@@ -859,7 +1216,6 @@
         clearInterval(st.poll); st.poll = 0;
         stopRotate();
         st.request = null;
-        st.gen++;
         st.visibility?.abort();
         st.io?.disconnect();
         st.io = null;
@@ -867,7 +1223,7 @@
         st.hover = false;
         st.touchUntil = 0;
         st.keyboardPaused = false;
-        if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = 0; }
+        st.gateObs?.disconnect(); st.gateObs = null;
         stopChat();
         destroyPlayer();
         st.current = null;

@@ -8,8 +8,11 @@
    deliberately does not reuse stream-player.js's machinery, which is written around module-level singletons.
 
    The server sends every PIP with the stream (`pip_overlays`: source slot, its live stream or null, the streamer's
-   default place and sound). Only live ones are drawn; every 30 s the list is asked for again
-   (GET /api/streams/:id/pips), so one that goes live appears and one that ends goes.
+   default place and sound). Only live ones are drawn. The list is asked for again every 30 s
+   (GET /api/streams/:id/pips) AND at once when the page's live feed pushes news (M7-PIP, 12-20:
+   `stream-live`/`stream-ended` for a source slot, `pips-changed` when the streamer edits the list on Go Live),
+   so a source that ends and comes back as a new stream, and a list the streamer adds to, removes from or moves
+   while you watch, reach the page in seconds — including when the slot had no PIPs at all when the page opened.
 
    Anywhere (owner, 2026-11-11: "move it anywhere … on top of shit … more solid feeling and more responsive"): the move,
    tuck, size, keys and kept place are openvibe-shared/ov-float.js now (it is the same code, lifted). This file keeps
@@ -124,6 +127,7 @@
 
     /** This browser's copy, the streamer's place and the account are the engine's; Live keeps its own events and slots. */
     function saveGeom(o) {
+        o.savedThisPage = true;   // this page's own choice outranks every layer read later (account, polls)
         o.geom.at = Date.now();
         try { localStorage.setItem(LS_KEY(o.slot, o.pip.source_msid), JSON.stringify(o.geom)); } catch { /* */ }
         account.put(`${o.slot}:${o.pip.source_msid}`, o.geom);
@@ -175,6 +179,10 @@
     function setState(o, state) {
         if (!o.el || o.state === state) return;
         o.state = state;
+        if (!o.noteTimer) paintState(o, state);
+    }
+
+    function paintState(o, state, text) {
         o.el.dataset.state = state;
         o.el.classList.toggle('is-offline', state === 'offline');
         const s = o.el.querySelector('.ov-pip-state');
@@ -183,7 +191,7 @@
         const mark = s.querySelector('.ov-mark');
         if (mark) mark.setAttribute('data-state', state === 'offline' ? 'sleep' : 'busy');
         const t = s.querySelector('.ov-pip-state-t');
-        if (t && STATE_TEXT[state]) t.textContent = STATE_TEXT[state](label);
+        if (t) t.textContent = text ?? STATE_TEXT[state]?.(label) ?? '';
     }
 
     function build(o, container) {
@@ -200,7 +208,7 @@
                     ? `<a href="${escapeHtml(href)}" onclick="return handleLinkClick(event, '${escapeHtml(href)}')">${escapeHtml(label)}</a>` : escapeHtml(label)}</span>
                 <span class="ov-pip-actions">
                     <button type="button" class="is-extra" data-act="listen" aria-pressed="false" title="Listen to ${escapeHtml(label)} instead of the stream" aria-label="Listen to ${escapeHtml(label)} instead of the stream"><i class="fa-solid fa-headphones"></i></button>
-                    ${typeof document !== 'undefined' && document.pictureInPictureEnabled ? `<button type="button" class="is-extra" data-act="popout" title="Out of the browser: ${escapeHtml(label)} in its own window on top of everything" aria-label="Pop ${escapeHtml(label)} out of the browser"><i class="fa-solid fa-up-right-from-square"></i></button>` : ''}
+                    ${(() => { const native = typeof document !== 'undefined' && document.pictureInPictureEnabled; if (!native && !o.pip.username) return ''; return `<button type="button" class="is-extra" data-act="popout" title="${native ? `Out of the browser: ${escapeHtml(label)} in its own window on top of everything` : `Open ${escapeHtml(label)} in its own small window`}" aria-label="${native ? `Pop ${escapeHtml(label)} out of the browser` : `Open ${escapeHtml(label)} in a small player window`}"><i class="fa-solid fa-up-right-from-square"></i></button>`; })()}
                     <button type="button" data-act="mute"></button>
                     <button type="button" data-act="reset" title="Back to where the streamer put it" aria-label="Back to where the streamer put it"><i class="fa-solid fa-rotate-left"></i></button>
                     <button type="button" data-act="tuck" title="Tuck ${escapeHtml(label)} to the side" aria-label="Tuck ${escapeHtml(label)} to the side"><i class="fa-solid fa-angles-right"></i></button>
@@ -209,10 +217,11 @@
             <button type="button" class="ov-pip-tab" data-ov-float-tab title="Bring ${escapeHtml(label)} back" aria-label="Bring ${escapeHtml(label)} back"><span class="ov-pip-tab-l"><i class="fa-solid fa-chevron-left"></i></span><span class="ov-pip-tab-r"><i class="fa-solid fa-chevron-right"></i></span></button>
             <div class="ov-pip-resize" data-ov-float-resize title="Drag to resize" aria-hidden="true"></div>`;
         o.el = el;
+        o.label = label;
         o.container = container;
         el.tabIndex = 0;
         el.setAttribute('role', 'group');
-        el.setAttribute('aria-label', `${label}, picture-in-picture. Drag it anywhere; arrow keys move it, plus and minus size it, M mutes it, L listens to it instead of the stream, T tucks it aside, F floats it over the page, P pops it out of the browser.`);
+        el.setAttribute('aria-label', `${label}, picture-in-picture. Drag it anywhere; arrow keys move it, plus and minus size it, M mutes it, L listens to it instead of the stream, T tucks it aside, F floats it over the page${document.pictureInPictureEnabled || o.pip.username ? ', P pops it out of the browser' : ''}.`);
         muteButton(el.querySelector('[data-act="mute"]'), o.geom && typeof o.geom.muted === 'boolean' ? o.geom.muted : defaultsOf(o.pip).muted, label);
         watchShape(o, el.querySelector('.ov-pip-video'));
         setState(o, 'connecting');
@@ -267,6 +276,9 @@
         const set = (out) => {
             o.el.classList.toggle('is-popped', out);
             if (btn) btn.setAttribute('aria-pressed', String(out));
+            // The PiP window took the focus with it; handing it back when nothing holds it (focus fell to the
+            // body) makes the next P work at once — without stealing it from wherever the viewer clicked since.
+            if (!out && document.activeElement === document.body) { try { o.el.focus({ preventScroll: true }); } catch { /* */ } }
             if (!out && !reduced()) {
                 o.el.classList.remove('is-entering');
                 void o.el.offsetWidth;
@@ -285,7 +297,10 @@
             const k = e.key;
             if (k === 'm' || k === 'M') { e.preventDefault(); act(o, 'mute'); }
             else if (k === 'l' || k === 'L') { e.preventDefault(); act(o, 'listen'); }
-            else if ((k === 'p' || k === 'P') && document.pictureInPictureEnabled) { e.preventDefault(); act(o, 'popout'); }
+            else if (k === 'Home') { e.preventDefault(); act(o, 'reset'); }   // after the engine's own Home (attach-time defaults): re-place at the streamer's current defaults
+            // P only where a pop-out exists for this card (native API, or a named person's embed window):
+            // a legacy card neither advertises nor swallows the key (Live#1630 round 2).
+            else if ((k === 'p' || k === 'P') && (document.pictureInPictureEnabled || o.pip.username)) { e.preventDefault(); act(o, 'popout'); }
         });
     }
 
@@ -296,33 +311,140 @@
             const v = o.el.querySelector('.ov-pip-video');
             const main = mainVideo(o);
             o.listening = !o.listening;
-            if (o.listening) { o.mainWasMuted = main ? main.muted : null; if (main) main.muted = true; v.muted = false; v.play().catch(() => {}); }
-            else { if (main && o.mainWasMuted === false) main.muted = false; v.muted = o.geom.muted; }
+            if (o.listening) {
+                o.mainWasMuted = main ? main.muted : null;
+                if (main) main.muted = true;
+                o.listenMuted = v.muted = false;
+                v.play().catch(() => {});
+            } else {
+                if (main && o.mainWasMuted === false) main.muted = false;
+                v.muted = o.geom.muted;
+            }
+            muteButton(o.el.querySelector('[data-act="mute"]'), v.muted, o.pip.title || 'Picture-in-picture');
             o.el.querySelector('[data-act="listen"]')?.setAttribute('aria-pressed', String(!!o.listening));
             o.el.classList.toggle('is-listening', !!o.listening);
             return;
         }
         if (what === 'popout') {
             // The browser's own picture-in-picture: a window on top of everything, even outside the browser.
+            // Where the browser has none (Firefox), our own small player window does the same job (M7-PIP part 3).
             const v = o.el.querySelector('.ov-pip-video');
-            if (document.pictureInPictureElement === v) document.exitPictureInPicture().catch(() => {});
-            else if (v && document.pictureInPictureEnabled) v.requestPictureInPicture().catch((e) => console.warn('[PiP] pop out refused:', e.message));
+            if (document.pictureInPictureEnabled) {
+                if (document.pictureInPictureElement === v) document.exitPictureInPicture().catch(() => {});
+                else if (v) v.requestPictureInPicture().catch((e) => console.warn('[PiP] pop out refused:', e.message));
+            } else popWindow(o);
             return;
         }
         if (!o.float) return;
         if (what === 'tuck') o.float.tuck();
-        else if (what === 'reset') o.float.reset();
+        else if (what === 'reset') {
+            // Home / the reset button: the streamer's place NOW (their Go Live defaults may have moved since
+            // this box was drawn; the engine's attach-time defaults are stale), the viewer's own choices cleared.
+            const d = defaultsOf(o.pip);
+            o.mutedTouched = false;
+            o.float.set({ x: d.x, y: d.y, w: d.w, mode: d.mode, tuck: d.tuck, muted: d.muted });
+            o.geom = o.float.geom();
+            const v = o.el.querySelector('.ov-pip-video');
+            if (v && !o.listening) v.muted = d.muted;
+            // The button shows what the box sounds like now (#1630): under Listen that is Listen's sound.
+            muteButton(o.el.querySelector('[data-act="mute"]'), v ? v.muted : d.muted, o.pip.title || 'Picture-in-picture');
+            saveGeom(o);
+        }
         else if (what === 'float') { o.float.toggleMode(); }
         else if (what === 'mute') {
-            const geom = o.float.geom();
-            const muted = !geom.muted;
+            o.mutedTouched = true;   // the viewer's own sound choice: a later Go Live default must not override it
             const v = o.el.querySelector('.ov-pip-video');
+            const muted = !v.muted;
             v.muted = muted;
+            if (o.listening) o.listenMuted = muted;
             if (!muted) v.play().catch(() => {});
             muteButton(o.el.querySelector('[data-act="mute"]'), muted, o.pip.title || 'Picture-in-picture');
             o.float.set({ muted }, { save: true });
             o.geom = o.float.geom();
         }
+    }
+
+    /** True while this PIP's fallback pop-out window (below) is open: its session is stepped aside. */
+    const popOpen = (o) => !!(o.popWin && !o.popWin.closed);
+
+    /**
+     * Pop out where the browser has no picture-in-picture (M7-PIP part 3, the Firefox owner's ask): the
+     * stream's own small player window (/embed/<username>, about 480x270, opened from the click). While it
+     * is open the in-page box steps aside exactly as under the browser's own pop-out (wirePopout's is-popped)
+     * and its session is torn down, so the stream is never received twice; closing the window brings the box
+     * back where it was and reconnects it. A second pop-out asks the open window to come forward.
+     */
+    /** Show one line on the state pill for a few seconds, then hand the pill back to the session state. */
+    function note(o, text) {
+        if (!o.el) return;
+        clearTimeout(o.noteTimer);
+        o.el.classList.add('is-note');   // show the note even where the compact box hides its wait line
+        paintState(o, 'waiting', text);
+        o.noteTimer = setTimeout(() => clearNote(o), 3500);
+    }
+
+    function clearNote(o) {
+        if (!o.noteTimer) return;
+        clearTimeout(o.noteTimer);
+        o.noteTimer = null;
+        if (o.closed || !o.el) return;
+        o.el.classList.remove('is-note');
+        paintState(o, o.state);
+    }
+
+    function popWindow(o) {
+        if (popOpen(o)) { try { o.popWin.focus(); } catch { /* */ } return; }
+        const user = o.pip.username;
+        if (!user || !o.el) return;
+        // The managed slot survives camera restarts and renames. The session and slug also let an older
+        // embed recognize the original stream if the page and popup are served by different versions.
+        const qs = new URLSearchParams({ stream: o.pip.stream_id, source: o.pip.source_msid });
+        if (o.pip.slug) qs.set('slot', o.pip.slug);
+        if (!o.el.querySelector('.ov-pip-video').muted) qs.set('sound', '1');
+        const hadFocus = o.el.contains(document.activeElement);
+        const win = window.open(`/embed/${encodeURIComponent(user)}?${qs}`, `ov-pip-${o.pip.source_msid}`, 'popup=yes,width=480,height=270');
+        if (!win) {
+            console.warn('[PiP] pop-out window was blocked');
+            note(o, 'Pop-up blocked — allow pop-ups on this site, then try again');
+            return;
+        }
+        o.popWin = win;
+        o.popHadFocus = hadFocus;
+        o.popBusy = true;   // no in-page player until the close check claims the one restore
+        clearNote(o);
+        clearRetries(o);
+        teardown(o);
+        o.el.classList.add('is-popped');
+        const btn = o.el.querySelector('[data-act="popout"]');
+        if (btn) btn.setAttribute('aria-pressed', 'true');
+        clearInterval(o.popTimer);
+        o.popTimer = setInterval(() => {
+            if (o.popWin && !o.popWin.closed) return;
+            clearInterval(o.popTimer); o.popTimer = null; o.popWin = null;
+            o.popBusy = false;   // this tick claims the restore: any poll landing from here works on the restored session, never a second one
+            if (o.closed || !alive(o) || !o.el) return;
+            if (!o.pip.live || !o.pip.stream_id) {
+                host.overlays.delete(o.pip.source_msid);
+                close(o, false);
+                return;
+            }
+            o.el.classList.remove('is-popped');
+            if (btn) btn.setAttribute('aria-pressed', 'false');
+            if (!reduced()) {
+                o.el.classList.remove('is-entering');
+                void o.el.offsetWidth;
+                o.el.classList.add('is-entering');
+                setTimeout(() => o.el && o.el.classList.remove('is-entering'), 420);
+            }
+            connect(o);   // the one resumed session (connect() tears any stale one down first)
+            if (o.listening) { const m = mainVideo(o); if (m) m.muted = true; }   // Listen's main-mute, restored
+            // Leave another control (e.g. Chat) alone if the viewer went there while the popup was open.
+            const focused = document.activeElement;
+            if (o.popHadFocus && (focused === document.body || o.el.contains(focused))) {
+                try { o.el.focus({ preventScroll: true }); } catch { /* */ }
+            }
+            o.popHadFocus = false;
+        }, 500);
     }
 
     /** The stream's own video under the PIPs (the player's, not a PIP's). */
@@ -423,7 +545,19 @@
         o.flv = null;
     }
 
+    function clearRetries(o) {
+        clearTimeout(o.retryTimer);
+        o.retryTimer = 0;
+        o.retryLater = false;
+    }
+
     async function connect(o) {
+        // Stepped aside into its pop-out window: no reconnect from any queued retry, source change or
+        // visibility wake may run behind the window's back (review FIX on #1630). popBusy extends the hold
+        // across the close check itself (round 2): a poll landing between the window closing and that check
+        // must not start a player the restore then replaces — the check claims the one resumed session.
+        if (!alive(o) || !o.pip.live || !o.pip.stream_id || popOpen(o) || o.popBusy) return;
+        clearRetries(o); // a real connection consumes both a queued retry and one parked for visibility
         const videoEl = o.el.querySelector('.ov-pip-video');
         teardown(o);
         const session = o.session;
@@ -433,7 +567,8 @@
             if (o.pip.protocol === 'rtmp') await connectFlv(o, videoEl, session);
             else await connectWebrtc(o, videoEl, session);
             if (!alive(o, session)) return;
-            videoEl.muted = o.geom.muted;
+            // Listen starts audible, but a later manual mute must survive a reconnect or popup return.
+            videoEl.muted = o.listening ? o.listenMuted : o.geom.muted;
             videoEl.play().catch(() => {});
             o.tries = 0;
             // Live once a frame arrives (watchFrames); until then it says it is waiting for the picture.
@@ -448,6 +583,7 @@
     function dropped(o) {
         if (o.closed) return;
         setState(o, 'offline');
+        if (popOpen(o) || o.popBusy) return;   // stepped aside into its pop-out window; closing it reconnects (popWindow)
         if (o.retryTimer) return;
         const delay = BACKOFF[Math.min(o.tries || 0, BACKOFF.length - 1)];
         o.tries = (o.tries || 0) + 1;
@@ -466,7 +602,8 @@
         o.watch = setInterval(() => {
             if (o.closed) { clearInterval(o.watch); return; }
             if (document.hidden) return;
-            if (o.retryLater) { o.retryLater = false; connect(o); return; }
+            if (popOpen(o) || o.popBusy) return;   // in its pop-out window: no stall/retry reconnect behind its back
+            if (o.retryLater) { connect(o); return; }
             const idle = performance.now() - Math.max(o.lastFrame || 0, o.started || 0);
             if (o.state === 'live' && idle > STALL_MS) setState(o, 'waiting');
             else if (o.state === 'waiting' && idle > RETRY_MS && !o.retryTimer) connect(o);
@@ -478,8 +615,12 @@
         try { if (document.pictureInPictureElement && o.el && o.el.contains(document.pictureInPictureElement)) document.exitPictureInPicture().catch(() => {}); } catch { /* */ }
         o.closed = true;
         if (o.float) { try { o.float.destroy(); } catch { /* */ } o.float = null; }
+        clearInterval(o.popTimer); o.popTimer = null;
+        o.popBusy = false; o.popHadFocus = false;
+        try { o.popWin?.close(); } catch { /* */ } o.popWin = null;
+        clearTimeout(o.noteTimer);
         clearInterval(o.watch);
-        clearTimeout(o.retryTimer);
+        clearRetries(o);
         clearTimeout(o.landTimer);
         teardown(o);
         const el = o.el;
@@ -493,16 +634,51 @@
     /** Draw the live PIPs of `pips` and drop the rest; a PIP whose source restarted (a new stream) reconnects in place. */
     function sync(pips) {
         if (!host) return;
-        const live = (Array.isArray(pips) ? pips : []).filter((p) => p && p.live && p.stream_id && p.source_msid);
-        const keep = new Set(live.map((p) => p.source_msid));
+        // Every listed source slot, live or not (M7-PIP): the push handler matches a go-live/ended for a slot
+        // that is listed but offline — it has no box yet, so the overlays map alone would miss it. The set only
+        // ever grows (review FIX, 12-20): a slot removed from the list and later re-added must still match its
+        // go-live push — the re-read's list is the truth, a stray poll for a formerly listed slot is harmless.
+        if (!host.sources) host.sources = new Set();
+        for (const p of (Array.isArray(pips) ? pips : [])) { const n = p && Number(p.source_msid); if (Number.isFinite(n)) host.sources.add(n); }
+        const configured = new Map((Array.isArray(pips) ? pips : []).filter((p) => p?.source_msid).map((p) => [p.source_msid, p]));
         for (const [key, o] of host.overlays) {
-            if (!keep.has(key)) { close(o, true); host.overlays.delete(key); }
+            const pip = configured.get(key);
+            if (pip?.live && pip.stream_id) continue;
+            // A configured slot can go briefly offline during a restart. Its popup still follows that slot;
+            // removing the slot from the host's configuration is different and closes it immediately.
+            if (pip && o.popBusy) { o.pip = pip; continue; }
+            close(o, true);
+            host.overlays.delete(key);
         }
-        live.forEach((pip) => {
+        configured.forEach((pip) => {
+            if (!pip.live || !pip.stream_id) return;
             const cur = host.overlays.get(pip.source_msid);
             if (cur) {
-                if (cur.pip.stream_id !== pip.stream_id) { cur.pip = pip; cur.tries = 0; connect(cur); }
-                else if (cur.state === 'offline' && !cur.retryTimer) connect(cur);
+                // The list under this box may have changed (Go Live edit): take its new title and defaults
+                // either way, and reconnect in place only when the source restarted as a new stream (M7-PIP).
+                // A viewer who never placed this box themselves (no saved geom: saveGeom stamps `at`) follows
+                // the streamer's new place and sound default; their own placement and mute choice are theirs.
+                const restarted = cur.pip.stream_id !== pip.stream_id;
+                cur.pip = pip;
+                paintTitle(cur);
+                const nd = defaultsOf(pip);
+                if (cur.float && !(cur.geom && cur.geom.at)) {
+                    cur.float.set({ x: nd.x, y: nd.y, w: nd.w, mode: nd.mode, tuck: nd.tuck });
+                    cur.geom = cur.float.geom();
+                }
+                // Owner defaults reach only a viewer with no layer of their own: not while Listen owns the sound
+                // (main stays muted, the button stays pressed), not after their own mute tap, and not when saved
+                // settings exist (geom.at) — those are local/account settings, preserved separately below.
+                if (!cur.listening && !cur.mutedTouched && !(cur.geom && cur.geom.at) && cur.geom && cur.geom.muted !== nd.muted) {
+                    cur.geom.muted = nd.muted;
+                    if (cur.float) cur.float.set({ muted: nd.muted });   // the engine's geom stays the mute toggle's truth
+                    const v = cur.el && cur.el.querySelector('.ov-pip-video');
+                    if (v) v.muted = nd.muted;
+                    const mb = cur.el && cur.el.querySelector('[data-act="mute"]');
+                    if (mb) muteButton(mb, nd.muted, pip.title || 'Picture-in-picture');
+                }
+                if (restarted) { cur.tries = 0; connect(cur); }
+                else if (cur.state === 'offline' && !cur.retryTimer && !cur.retryLater) connect(cur);
                 return;
             }
             const o = { pip, slot: host.slot, hostId: host.streamId, gen: host.gen, geom: null, aspect: BASE, consumers: [], el: null, started: performance.now() };
@@ -513,14 +689,78 @@
         });
     }
 
-    async function poll() {
+    /** The label on an existing box (and its tooltip) after the streamer's list changed under it (M7-PIP). */
+    function paintTitle(o) {
+        const t = o.el && o.el.querySelector('.ov-pip-title');
+        if (!t) return;
+        const label = o.pip.title || 'Picture-in-picture';
+        const link = t.querySelector('a');
+        if (link) link.textContent = label;
+        else for (const n of t.childNodes) if (n.nodeType === 3 && n.textContent.trim()) { n.textContent = ` ${label}`; break; }
+        t.title = label;
+        // The buttons and the box itself carry the label too (screen-reader names, tooltips): a rename must
+        // reach them all, or they keep announcing the old source name (review FIX, 12-20).
+        const prev = o.label || '';
+        o.label = label;
+        if (prev && prev !== label && o.el) {
+            const swap = (el2, attr) => { const v2 = el2.getAttribute(attr); if (v2 && v2.includes(prev)) el2.setAttribute(attr, v2.split(prev).join(label)); };
+            swap(o.el, 'aria-label');
+            for (const b of o.el.querySelectorAll('[data-act], [data-ov-float-tab]')) { swap(b, 'title'); swap(b, 'aria-label'); }
+            const mb = o.el.querySelector('[data-act="mute"]');
+            const v = o.el.querySelector('.ov-pip-video');
+            if (mb && o.geom) muteButton(mb, v ? v.muted : o.geom.muted, label);
+        }
+    }
+
+    /**
+     * The account's saved place landing after the box was drawn (the setup race timed out at 900 ms): apply it
+     * over the streamer's defaults a poll may already have applied — unless this page already chose its own
+     * (a drag, a mute tap) or this browser's saved place exists (geom.at; the browser's copy wins). Keeping the
+     * saved `at` stops the next poll's default-follow from washing it away (review FIX, 12-20).
+     */
+    function retuneSaved(o) {
+        if (!o || o.savedThisPage || !o.float || !o.el || (o.geom && o.geom.at)) return;
+        const saved = pipStore.get(`${o.slot}:${o.pip.source_msid}`);
+        if (!saved) return;
+        const g = shapeGeom(saved, defaultsOf(o.pip));
+        o.float.set({ x: g.x, y: g.y, w: g.w, mode: g.mode, tuck: g.tuck });
+        if (!o.mutedTouched) {
+            o.float.set({ muted: g.muted });
+            const v = o.el.querySelector('.ov-pip-video');
+            if (v && !o.listening) v.muted = g.muted;
+            const mb = o.el.querySelector('[data-act="mute"]');
+            if (mb) muteButton(mb, v ? v.muted : g.muted, o.pip.title || 'Picture-in-picture');
+        }
+        o.geom = o.float.geom();
+        if (g.at) o.geom.at = g.at;
+    }
+
+    /** Re-read the list now (debounced): the push feed says something changed, or the page came back visible. */
+    function pollNow() {
         if (!host || document.hidden) return;
-        const myGen = host.gen;
+        clearTimeout(host.pollTimer);
+        host.pollTimer = setTimeout(() => { if (host) poll(true); }, 250);
+    }
+
+    // fresh: a push or a catch-up read, which revalidates (cache: 'no-cache'): the answer may sit in a cache for 15 s
+    // (public for a listed stream, private for an unlisted one, #1888), and a re-read must not get the copy it replaces.
+    async function poll(fresh) {
+        if (!host || document.hidden) return;
+        const h = host;
+        // Only an answer at least as new as the last applied one may apply (review FIX, 12-20, and #1630): a
+        // slow older response landing after a fresher one must not resurrect a PiP the streamer just removed,
+        // undo a source restart, or rewind a popped-out box's source.
+        const request = ++h.pollIssued;
         try {
-            const r = await fetch(`/api/streams/${encodeURIComponent(host.streamId)}/pips`, { credentials: 'same-origin' });
+            const r = await fetch(`/api/streams/${encodeURIComponent(h.streamId)}/pips${h.ref ? `?slot=${encodeURIComponent(h.ref)}` : ''}`, fresh === true ? { credentials: 'same-origin', cache: 'no-cache' } : { credentials: 'same-origin' });
             if (!r.ok) return;
             const d = await r.json();
-            if (host && host.gen === myGen) sync(d.pips);
+            if (host !== h || request < h.pollApplied) return;
+            h.pollApplied = request;
+            sync(d.pips);
+            // A push that arrived while this poll was in flight (or before the first one applied) may
+            // describe a newer state than this response: read once more instead of waiting out the poll.
+            if (h.dirtyPush) { h.dirtyPush = false; pollNow(); }
         } catch { /* the next poll tries again */ }
     }
 
@@ -536,22 +776,48 @@
         if (!container || !stream || !stream.id) return;
         const pips = Array.isArray(stream.pip_overlays) ? stream.pip_overlays
             : (stream.pip_overlay ? [Object.assign({ source_msid: stream.pip_overlay.source_msid || 0 }, stream.pip_overlay)] : []);
-        if (!pips.length) return;   // a slot with no PIPs never polls
-        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null };
+        // Always watch, even with no PIPs yet (M7-PIP): a streamer can add the first one on Go Live while this
+        // page is open, and a page that never polls never learns. One small request a poll (instant on push).
+        // ref: the slot's name, which the poll sends (a named unlisted stream's PIPs answer only a read that names it).
+        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, ref: stream.managed_stream_slug || '', container, overlays: new Map(), gen: ++gen, timer: null, pollTimer: null, pollIssued: 0, pollApplied: 0, dirtyPush: false, sources: new Set(pips.map((p) => p && Number(p.source_msid)).filter(Number.isFinite)) };
         host = h;
-        await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
-        if (host !== h) return;
-        sync(pips);
-        h.timer = setInterval(poll, POLL_MS);
-        h.onVis = () => { if (host === h && !document.hidden) for (const o of h.overlays.values()) if (o.retryLater) { o.retryLater = false; connect(o); } };
+        // Watch from the first instant (review FIX, 12-20): the push listeners and the poll timer go in BEFORE
+        // the account read below, so an edit landing during page setup triggers a re-read instead of being
+        // missed; the catch-up poll after setup settles whatever arrived meanwhile.
+        h.onPush = (e) => {
+            if (host !== h) return;
+            const mid = Number(e && e.detail && e.detail.managed_id);
+            if (!Number.isFinite(mid)) return;
+            if (mid === h.slot || h.overlays.has(mid) || (h.sources && h.sources.has(mid))) pollNow();
+            else if (!h.pollApplied) { h.dirtyPush = true; pollNow(); }   // first listing still pending: this push may be newer than it — re-read after it lands
+        };
+        window.addEventListener('openvibe:stream-live', h.onPush);
+        window.addEventListener('openvibe:stream-ended', h.onPush);
+        window.addEventListener('openvibe:pips-changed', h.onPush);
+        h.onVis = () => {
+            if (host !== h || document.hidden) return;
+            // connect() consumes a parked retry itself, and refuses while the box is popped out (#1630).
+            for (const o of h.overlays.values()) if (o.retryLater) connect(o);
+            pollNow();   // polls were skipped while hidden; catch up at once on return
+        };
         document.addEventListener('visibilitychange', h.onVis);
+        h.timer = setInterval(poll, POLL_MS);
+        if (pips.length) await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
+        account.load().then(() => { if (host === h) for (const o of h.overlays.values()) retuneSaved(o); }).catch(() => {});
+        if (host !== h) return;
+        if (!h.pollApplied) sync(pips);   // a poll that already applied fresher data during setup wins over this payload
+        pollNow();
     }
 
     function detach() {
         gen++;
         if (!host) return;
         clearInterval(host.timer);
+        clearTimeout(host.pollTimer);
         document.removeEventListener('visibilitychange', host.onVis);
+        window.removeEventListener('openvibe:stream-live', host.onPush);
+        window.removeEventListener('openvibe:stream-ended', host.onPush);
+        window.removeEventListener('openvibe:pips-changed', host.onPush);
         for (const o of host.overlays.values()) close(o, false);
         try { host.container.classList.remove('ov-pip-dock-hint'); } catch { /* */ }
         host = null;

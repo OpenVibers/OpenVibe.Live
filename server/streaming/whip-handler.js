@@ -614,7 +614,7 @@ async function autoCreateWhipSession(managedStream, user) {
             managed_stream_id: managedStream.id,
             title: managedStream.title || `${user.display_name || user.username}'s Stream`,
             description: managedStream.description || '',
-            category: managedStream.category || null,   // null → the AI classifies the stream from what it shows
+            category: require('./category').pickedCategory(managedStream),   // null (nothing picked) → the AI classifies the stream
             protocol: 'webrtc',
             is_nsfw: managedStream.is_nsfw || 0,
         });
@@ -626,7 +626,10 @@ async function autoCreateWhipSession(managedStream, user) {
         console.log(`[WHIP] Auto-created live session ${streamId} for WHIP slot ${managedStream.id} (user: ${user.username})`);
 
         // Fire-and-forget side effects
-        try { require('./live-events').announceGoLive(stream || { id: streamId }, user); } catch { /* */ }
+        const liveEvents = require('./live-events');
+        if (await require('./announce-gate').shouldAnnounceGoLive(stream || { id: streamId }, user)) {
+            try { liveEvents.announceGoLive(stream || { id: streamId }, user); } catch { /* */ }
+        }
         if (chatRelayService) {
             chatRelayService.startForStream(stream).catch(() => {});
         }

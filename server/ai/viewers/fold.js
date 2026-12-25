@@ -6,9 +6,31 @@
 'use strict';
 const db = require('../../db/database');
 const { viewerRun } = require('./ai-run');
+const pastStreams = require('./past-streams');
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
+function uniqueIds(...lists) {
+    const out = [];
+    for (const list of lists) for (const value of list || []) {
+        const id = Number(value);
+        if (Number.isSafeInteger(id) && id > 0 && !out.includes(id)) out.push(id);
+    }
+    return out;
+}
 
+/**
+ * A withdrawn memory was just cleared in the database: the worker's copies go too, whatever this fold returns (the
+ * engine refreshes its bots and its cached prompt prefix only after a fold that updated something). The bot's copy
+ * gets the cleared brain, and the cached prefix with its memory check is dropped, so the next prompt checks again.
+ */
+function forgetCopies(worker, bot = null, brain = null) {
+    if (!worker) return;
+    if (bot && Array.isArray(worker.bots)) {
+        const i = worker.bots.findIndex((b) => b && b.id === bot.id);
+        if (i >= 0) worker.bots[i] = { ...worker.bots[i], brain_json: JSON.stringify(brain || {}) };
+    }
+    worker.stable = null;
+}
 
 /**
  * @param {object} worker { userId, bots, botLines: Map<botId, string[]>, settings }
@@ -17,24 +39,92 @@ function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim(
 async function foldAll(worker, { provider = null, guard = null } = {}) {
     const allowed = async () => !guard || await guard();
     if (!await allowed()) return null;
-    const entries = [];
-    for (const bot of worker.bots) {
+    const botStates = new Map();
+    const candidates = [];
+    for (const bot of worker.bots || []) {
+        let brain = {}; try { brain = JSON.parse(bot.brain_json || '{}'); } catch { /* */ }
+        const state = {
+            bot,
+            brain,
+            memory: brain.memory || '',
+            priorIds: pastStreams.sourceIds(brain.past_stream_ids),
+            trustedMemory: '',
+        };
+        botStates.set(bot.id, state);
         const lines = worker.botLines.get(bot.id) || [];
         if (lines.length < 3) continue;
-        let brain = {}; try { brain = JSON.parse(bot.brain_json || '{}'); } catch { /* */ }
-        entries.push({ bot, lines: lines.slice(-20), memory: brain.memory || '' });
+        candidates.push({ bot, lines: lines.slice(-20), state });
+    }
+    if (!candidates.length) return null;
+    let channelMemory = '';
+    let channelProvenance = [];
+    let channelKnown = true;
+    try {
+        const cfgRow = await db.getChannelAiConfig(worker.userId);
+        const settings = JSON.parse((cfgRow && cfgRow.settings_json) || '{}') || {};
+        channelMemory = settings.channel_memory || '';
+        channelProvenance = pastStreams.sourceIds(settings.past_stream_ids);
+    } catch { channelKnown = false; }
+    // A stop/Kill during the settings read must not dispatch the provider-facing fold run.
+    if (!await allowed()) return null;
+    // Real public past streams (Rundown episodes/takes + ended streams' overviews) let each bot remember what
+    // this channel actually streamed before, across sessions. Only currently eligible sources enter the fold input.
+    const pastRows = await pastStreams.loadPastStreams(worker.userId, { excludeStreamId: worker.streamId || null });
+    const past = pastStreams.formatDigest(pastRows);
+    const currentIds = pastRows.map((r) => Number(r && r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
+    if (!await allowed()) return null;
+
+    // A persisted memory (bot or channel) can contain facts from a past-stream source that has since become
+    // private, deleted, hidden or opted out. Check every recorded source before sending or keeping that memory.
+    // Only a positive "withdrawn" answer clears it from the database. When a source cannot be settled now (Media
+    // down or slow), the memory is kept as it is but sits this fold out: it is not sent, and nothing replaces it.
+    const storedIds = new Set(channelProvenance);
+    for (const state of botStates.values()) for (const id of state.priorIds) storedIds.add(id);
+    let status = { eligible: new Set(), withdrawn: new Set(), unknown: new Set() };
+    if (storedIds.size) status = await pastStreams.sourceStatus(worker.userId, [...storedIds]);
+    if (!await allowed()) return null;
+    for (const state of botStates.values()) {
+        state.verdict = state.priorIds.length ? pastStreams.memoryStatus(state.priorIds, status) : 'eligible';
+        if (state.verdict === 'eligible') state.trustedMemory = state.memory;
+        if (state.verdict !== 'withdrawn') continue;
+        try {
+            await db.updateChannelAiBot(state.bot.id, { brain_json: { ...state.brain, memory: '', past_stream_ids: [] } });
+            state.brain = { ...state.brain, memory: '', past_stream_ids: [] };
+            state.memory = '';
+            state.priorIds = [];
+            forgetCopies(worker, state.bot, state.brain);
+        } catch { /* the prompt still gets no memory */ }
+    }
+    // An unsettled bot memory is not sent and no fold output overwrites it; that bot's lines wait for the next fold.
+    const entries = candidates.filter((e) => e.state.verdict !== 'unknown');
+    // The channel memory follows the same rule; when it cannot be settled, it is left out and left alone.
+    let writeChannel = channelKnown;
+    const channelVerdict = channelProvenance.length ? pastStreams.memoryStatus(channelProvenance, status) : 'eligible';
+    if (channelVerdict === 'withdrawn') {
+        try {
+            await db.mergeChannelAiConfigSettings(worker.userId, (current) => ({
+                ...current, channel_memory: '', past_stream_ids: [],
+            }));
+            forgetCopies(worker);
+        } catch { /* the prompt still gets no memory */ }
+        channelMemory = '';
+        channelProvenance = [];
+    } else if (channelVerdict === 'unknown') {
+        channelMemory = '';
+        writeChannel = false;
     }
     if (!entries.length) return null;
-    let channelMemory = '';
-    try { channelMemory = (JSON.parse((await db.getChannelAiConfig(worker.userId)).settings_json || '{}') || {}).channel_memory || ''; } catch { /* */ }
-    // A stop/Kill during the settings read must not dispatch the provider-facing fold run.
     if (!await allowed()) return null;
 
     // The fold instructions and schema are OpenVibe.AI's versioned template live.viewers.fold (WS-O task 2).
     const r = await viewerRun('live.viewers.fold', {
         channel_memory: clip(channelMemory, 2000),
-        personas: entries.slice(0, 30).map(e => ({ username: clip(e.bot.username, 80), memory: clip(e.memory, 2000), lines: e.lines.map(l => clip(l, 400)).slice(-20) })),
-    }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary', guard: allowed });
+        personas: entries.slice(0, 30).map(e => ({
+            username: clip(e.bot.username, 80),
+            memory: pastStreams.memoryWithHistory(e.state.trustedMemory, past),
+            lines: e.lines.map(l => clip(l, 400)).slice(-20),
+        })),
+    }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary', guard: allowed, carries: [] });
     if (!r || !await allowed()) return null;
     const out = r.output;
     if (!out || !Array.isArray(out.memories)) return null;
@@ -45,6 +135,8 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
         if (!await allowed()) return null;
         let brain = {}; try { brain = JSON.parse(e.bot.brain_json || '{}'); } catch { /* */ }
         brain.memory = clip(m.memory, 900);
+        // The new memory may retain valid older sources and was also shown the current past-stream line.
+        brain.past_stream_ids = uniqueIds(e.state.trustedMemory ? e.state.priorIds : [], currentIds);
         brain.timeline = (brain.timeline || []).slice(-8);
         brain.timeline.push({ n: e.bot.msg_count || 0, note: clip(e.lines[e.lines.length - 1], 80) });
         try {
@@ -54,14 +146,18 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
             updated++;
         } catch { /* */ }
     }
-    if (out.channel_memory && String(out.channel_memory).trim()) {
+    if (writeChannel && out.channel_memory && String(out.channel_memory).trim()) {
         if (!await allowed()) return null;
         try {
             if (!await allowed()) return null;
             await db.mergeChannelAiConfigSettings(worker.userId, async (current) => {
                 // The row lock may have waited while the owner stopped the viewers: recheck after the lock.
                 if (!await allowed()) return undefined;
-                return { ...current, channel_memory: clip(out.channel_memory, 600) };
+                return {
+                    ...current,
+                    channel_memory: clip(out.channel_memory, 600),
+                    past_stream_ids: uniqueIds(channelMemory ? channelProvenance : [], currentIds),
+                };
             });
         } catch { /* */ }
     }

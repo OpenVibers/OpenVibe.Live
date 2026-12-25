@@ -269,7 +269,9 @@ function updateRsRestreamSlotUI() {
     // Status + action buttons
     html += '<div class="bc-rs-status-row">';
     if (isLive) {
-        html += `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
+        html += rsNoSound(rsSrv)
+            ? `<span class="bc-rs-status bc-rs-connecting"><i class="fa-solid fa-volume-xmark"></i> Live on RobotStreamer, no sound</span>`
+            : `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
         html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="stopRsRestream()"><i class="fa-solid fa-stop"></i> Stop</button>`;
     } else if (isStarting) {
         html += `<span class="bc-rs-status bc-rs-connecting"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Connecting…</span>`;
@@ -1063,7 +1065,7 @@ async function buildBroadcastTabs(activeStreamId, excludeStreamId = null) {
                     data-stream-id="${s.id}" title="${title}">
             <span class="${dotClass}"></span>
             <span>${truncTitle}</span>
-            <span class="bc-tab-viewers" data-stream-id="${s.id}"><i class="fa-solid fa-eye"></i> ${vc}</span>
+            <span class="bc-tab-viewers" data-stream-id="${s.id}"><i class="fa-solid fa-user-group"></i> ${vc}</span>
             <span class="bc-tab-close" onclick="event.stopPropagation();endBroadcastTab(${s.id})" title="End stream"><i class="fa-solid fa-xmark"></i></span>
         </button>`;
     }).join('');
@@ -1318,6 +1320,8 @@ async function loadExistingStreams(excludeStreamId) {
         _bcLoadHealthSummary(healthStream ? healthStream.id : null).catch(() => {});
         window._bcMyLive = live;
         window._bcMyLoaded = true;
+        // Live on any slot from any device: the Go live AI card is for someone who has never streamed.
+        if (typeof _glAiIntroGone === 'function') _glAiIntroGone();
         _updateBroadcastTopTabs(live.length, live);
         // The slot row marks the live ones from this list (any device), so it redraws when the list changes.
         if (typeof _wsRenderSidebar === 'function') _wsRenderSidebar();
@@ -1454,7 +1458,7 @@ function _renderLiveStreamCard(s) {
     const via = { webrtc: 'from a browser', whip: 'from an app (WHIP)', rtmp: 'from OBS or an app (RTMP)', jsmpeg: 'from a command line' }[s.protocol] || '';
     return `<div class="bc-live-card">
         <div class="bc-live-card-top"><span class="bc-live-card-pill"><span class="bc-live-card-dot" aria-hidden="true"></span>Live${forTime ? ` · ${forTime}` : ''}</span>
-            <span class="bc-live-card-watch"><i class="fa-solid fa-eye" aria-hidden="true"></i> ${Number(s.total_viewer_count ?? s.viewer_count) || 0} watching${Number(s.ai_viewer_count) > 0 ? ` · ${Number(s.ai_viewer_count)} AI` : ''}</span></div>
+            <span class="bc-live-card-watch"><i class="fa-solid fa-user-group" aria-hidden="true"></i> ${Number(s.total_viewer_count ?? s.viewer_count) || 0} watching${Number(s.ai_viewer_count) > 0 ? ` · ${Number(s.ai_viewer_count)} AI` : ''}</span></div>
         <h3 class="bc-live-card-title">${esc(s.title || 'Untitled')}</h3>
         <p class="bc-live-card-sub">${via ? `Streaming ${esc(via)}` : 'Streaming'}${here ? ' · on this page' : ''}</p>
         <div class="bc-live-card-acts">
@@ -2088,8 +2092,8 @@ async function showJSMPEGInstructions(stream) {
         const ep = data.endpoint || {};
         const host = location.hostname;
         // An OpenRestream-ingested slot: OpenRestream's JSMPEG server (video and audio share it) and only a key hint.
-        const videoServer = ep.jsmpegUrl ? ep.jsmpegUrl.replace(/\/$/, '') : `http://${host}:${ep.videoPort || 9710}`;
-        const audioServer = ep.jsmpegUrl ? videoServer : `http://${host}:${ep.audioPort || 9711}`;
+        const videoServer = ep.jsmpegUrl ? ep.jsmpegUrl.replace(/\/$/, '') : ep.videoServer || `http://${host}:${ep.videoPort || 9710}`;
+        const audioServer = ep.jsmpegUrl ? videoServer : ep.audioServer || `http://${host}:${ep.audioPort || 9711}`;
         const key = data.stream_key || ep.streamKeyHint || 'N/A';
         const baseUrl = `${videoServer}/${key}/640/480/`;
         const audioUrl = `${audioServer}/${key}/`;
@@ -2561,6 +2565,45 @@ function _bcLightIsScreen(track) {
         return !!(st && st.displaySurface);
     } catch { return false; }
 }
+// Shared skips readings while hidden, muted or waiting for a decoded frame. A warning lasts
+// at most three sample intervals without fresh evidence. Losing the picture also retires pending grabs.
+function _bcLightEvidence(track, everyMs, onUnknown, preview) {
+    // Shared and the confirming read use one playback sink, even for a slot without an on-screen preview.
+    const usesPreview = preview?.srcObject?.getVideoTracks?.()[0] === track;
+    let timer, stopped = false;
+    const watch = {
+        video: usesPreview ? preview : _bcOpenFrameProbe(track),
+        reading: 0,
+        available: () => !document.hidden && track.readyState === 'live' && !track.muted && track.enabled !== false,
+        warned: false,
+        confirmed(state) {
+            clearTimeout(timer);
+            watch.warned = state === 'black' || state === 'dark';
+            if (watch.warned) timer = setTimeout(unknown, 3 * everyMs);
+        },
+        stop() {
+            stopped = true;
+            watch.reading++;
+            clearTimeout(timer);
+            document.removeEventListener('visibilitychange', visibility);
+            track.removeEventListener('mute', unknown);
+            track.removeEventListener('ended', unknown);
+            if (!usesPreview) _bcCloseFrameProbe(watch.video);
+        },
+    };
+    function unknown() {
+        if (stopped) return;
+        clearTimeout(timer);
+        watch.reading++;
+        watch.warned = false;
+        onUnknown();
+    }
+    function visibility() { if (document.hidden) unknown(); }
+    document.addEventListener('visibilitychange', visibility);
+    track.addEventListener('mute', unknown);
+    track.addEventListener('ended', unknown);
+    return watch;
+}
 function _watchBroadcastLight(ss) {
     if (!ss || !window.OVCapture || typeof OVCapture.light !== 'function') return;
     const stream = ss.localStream;
@@ -2572,14 +2615,20 @@ function _watchBroadcastLight(ss) {
     // 12-14 (the owner: "my gf's phone got so hot"): the watch read its own hidden copy of the camera, a second video
     // pipeline for the whole stream. When the studio's preview shows this camera, it reads that instead; and it reads
     // every 2.5 s (a full frame copied off the GPU each time), saying a change once it has held 5 s.
-    const source = _bcLightPreview(track) || stream;
+    const source = _bcLightPreview(track);
     if (ss._lightStream === stream && ss._lightTrack === track && ss._lightSource === source && track.readyState === 'live') return;
     _stopBroadcastLight(ss);
     ss._lightStream = stream;
     ss._lightTrack = track;
     ss._lightSource = source;
+    const screen = _bcLightIsScreen(track);
+    const watch = ss._lightWatch = _bcLightEvidence(track, BC_LIGHT_READ.everyMs, () => {
+        if (ss._lightState === 'black' || ss._lightState === 'dark') _bcReportLight(ss, 'ok', screen);
+    }, source);
     try {
-        ss._stopLight = OVCapture.light(source, async (d) => {
+        ss._stopLight = OVCapture.light(watch.video, async (d) => {
+            if (ss._lightWatch !== watch) return;
+            const reading = ++watch.reading;
             // 12-13: with its tab hidden the studio may not see its own picture (a page in the background can stop drawing
             // it), so it never says black then; and it says its light again every 15 s, so a server that missed a change
             // (a reconnect, a dropped message) hears it. Stream 3321 stayed "black" for its viewers over a picture.
@@ -2587,42 +2636,50 @@ function _watchBroadcastLight(ss) {
             // the switch held the stats) read the stopped track as black (12-14, reproduced headless after a reopen).
             const current = ss.localStream && ss.localStream.getVideoTracks()[0];
             if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) { if (ss._lightTrack === track) _stopBroadcastLight(ss); return; }
-            let state = document.hidden && d.state === 'black' ? 'ok' : d.state;
-            // A frame from the camera said fine a moment ago: the watch is not asked again for a minute (12-15: stream 3364
-            // checked and dropped the same "dark" every 5-10 s for an hour).
-            if ((state === 'black' || state === 'dark') && Date.now() < (ss._lightOkUntil || 0)) state = 'ok';
-            // Black or dark is checked against a frame taken from the camera itself before anyone is told (12-14: five of
-            // the owner's streams said "only black" a few minutes in while his studio showed the picture). The watch reads
-            // its own unseen video element, and an element that has no frame to give reads as black.
-            if ((state === 'black' || state === 'dark') && state !== ss._lightState) {
-                const seen = await _bcCameraLuma(track);
-                if (ss._lightTrack !== track) return;   // the camera changed meanwhile: the new watch speaks
-                // Where the browser can take a frame and did not, nothing is claimed: an unknown is never "black".
-                if (seen == null && typeof ImageCapture !== 'undefined') return;
-                if (seen != null && _bcLightOf(seen) === 'ok') {
-                    _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
-                    ss._lightOkUntil = Date.now() + 60000;
-                    _stopBroadcastLight(ss);   // a fresh watch on the next tick, with a new element
-                    return;
+            // Shared reports a held state. While a warning is up, even a coarse 'ok'
+            // needs a fresh frame to renew, change or clear it.
+            const wasDark = ss._lightState === 'dark';
+            const standing = watch.warned;
+            const darkQuietUntil = Math.max(ss._lightOkUntil || 0, ss._lightQuietUntil || 0);
+            const candidate = d.state === 'black' || (d.state === 'dark' && Date.now() >= darkQuietUntil);
+            let state = 'ok';
+            if (watch.available() && (standing || candidate)) {
+                const seen = await _bcCameraLuma(track, watch);
+                if (ss._lightWatch !== watch || watch.reading !== reading || track.readyState !== 'live'
+                    || ss.localStream?.getVideoTracks()[0] !== track) return;
+                if (seen == null || !watch.available()) {
+                    if (!standing) return;
+                } else {
+                    state = _bcLightOf(seen);
+                    if (state === 'ok') {
+                        if (wasDark) ss._lightQuietUntil = Date.now() + 600000;
+                        ss._lightOkUntil = Date.now() + 60000;
+                        if (candidate) _bcCamDiag(ss, 'light-false', { said: d.state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
+                        if (!standing && d.state === 'dark') { _stopBroadcastLight(ss); return; }
+                    } else {
+                        if (!standing && state === 'dark' && Date.now() < darkQuietUntil) state = 'ok';
+                        _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
+                    }
                 }
-                _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: seen == null ? null : Math.round(seen.mean), frame_p90: seen == null ? null : Math.round(seen.p90) });
-            } else if (state === 'ok' && ss._lightState && ss._lightState !== 'ok') {
-                _bcCamDiag(ss, 'light', { state, luma: d.luma });
             }
-            const now = Date.now();
-            // A screen share that is all black is said as a screen share, not as a camera (12-18): the studio's own note
-            // and the word the server passes to viewers both follow what this outgoing track is, not what the studio's
-            // screen-share switch happens to say.
-            const screen = _bcLightIsScreen(track);
-            const changed = state !== ss._lightState;
-            if (changed) {
-                ss._lightState = state;
-                if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
-            } else if (now - (ss._lightSentAt || 0) < 15000) return;
-            const ws = ss.signalingWs;
-            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state, screen })); ss._lightSentAt = now; } catch { /* the next tick */ } }
+            watch.confirmed(state);
+            _bcReportLight(ss, state, screen);
         }, BC_LIGHT_READ);
-    } catch { ss._stopLight = null; }
+    } catch { _stopBroadcastLight(ss); }
+}
+function _bcReportLight(ss, state, screen) {
+    const now = Date.now();
+    const changed = state !== ss._lightState;
+    // 12-20 (review of #1626): a note put away for a while comes back once its time is up if the picture is still black
+    if (!changed && (state === 'black' || state === 'dark') && ss === getActiveStreamState() && !document.getElementById('bc-light-note')) {
+        _showBroadcastLightNote(state, screen);
+    }
+    if (changed) {
+        ss._lightState = state;
+        if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
+    } else if (now - (ss._lightSentAt || 0) < 15000) return;
+    const ws = ss.signalingWs;
+    if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state, screen })); ss._lightSentAt = now; } catch { /* the next tick */ } }
 }
 /** The studio's own preview when it is on screen, playing and showing this camera: the light watch reads it. */
 function _bcLightPreview(track) {
@@ -2632,52 +2689,70 @@ function _bcLightPreview(track) {
     return pv;
 }
 
-/** How bright the camera's current frame is, taken from the track itself (ImageCapture): { mean, p90, p95 } on 0-255 (its
- *  average and how bright its brightest tenth and twentieth are), or null where the browser cannot say (no ImageCapture,
- *  as on iPhones; a frame that will not come within 1.5 s). */
-async function _bcCameraLuma(track) {
-    if (!track || track.readyState !== 'live') return null;
-    // 12-15: Firefox and Safari have no ImageCapture, so their warnings went out on the shared watch's average alone (the
-    // owner's laptop in Firefox: "very dark" over his face, averages 14-27). There the frame is read from the page's own
-    // video that shows this camera (a stream from this browser: the canvas can read it).
-    if (typeof ImageCapture === 'undefined') {
-        const v = Array.from(document.querySelectorAll('video')).find((x) => {
-            const so = x.srcObject;
-            return so && typeof so.getVideoTracks === 'function' && so.getVideoTracks().includes(track) && x.readyState >= 2 && x.videoWidth > 0;
+// A pixel read (including ImageCapture.grabFrame) can succeed on a frozen picture.
+// Only sample a newly presented frame from this watcher's playback sink.
+async function _bcCameraLuma(track, watch) {
+    const video = watch.video;
+    const showsTrack = () => track.readyState === 'live' && video?.srcObject?.getVideoTracks?.()[0] === track;
+    if (!showsTrack()) return null;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+        return new Promise((resolve) => {
+            const id = video.requestVideoFrameCallback(() => {
+                clearTimeout(timer);
+                resolve(showsTrack() ? _bcVideoLuma(video) : null);
+            });
+            const timer = setTimeout(() => { video.cancelVideoFrameCallback(id); resolve(null); }, 1500);
         });
-        return _bcVideoLuma(v);
     }
-    try {
-        const grab = new ImageCapture(track).grabFrame();
-        const bmp = await Promise.race([grab, new Promise((r) => setTimeout(() => r(null), 1500))]);
-        if (!bmp || !bmp.width) return null;
-        const c = document.createElement('canvas'); c.width = 32; c.height = 18;
-        const g = c.getContext('2d', { willReadFrequently: true });
-        g.drawImage(bmp, 0, 0, 32, 18);
-        try { bmp.close(); } catch { /* */ }
-        return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
-    } catch { return null; }
+    // Older playback sinks can prove progress by their displayed-frame count.
+    const quality = video.getVideoPlaybackQuality?.();
+    const count = quality && quality.totalVideoFrames - quality.droppedVideoFrames;
+    const advanced = Number.isFinite(watch.frames) && count > watch.frames;
+    watch.frames = count;
+    return advanced ? _bcVideoLuma(video) : null;
 }
 /** Read pixels from the same already-decoded frame used for the readiness check. */
 function _bcVideoLuma(video) {
     if (!_bcProbeHasFrame(video)) return null;
     try {
-        const c = document.createElement('canvas'); c.width = 32; c.height = 18;
+        const c = document.createElement('canvas'); c.width = 64; c.height = 36;
         const g = c.getContext('2d', { willReadFrequently: true });
-        g.drawImage(video, 0, 0, 32, 18);
-        return _bcLumaStats(g.getImageData(0, 0, 32, 18).data);
+        g.drawImage(video, 0, 0, 64, 36);
+        return _bcLumaStats(g.getImageData(0, 0, 64, 36).data);
     } catch { return null; }
 }
 
-/** A frame's pixels (RGBA) → { mean, p90, p95 } of their brightness, 0-255. */
-function _bcLumaStats(px) {
+/**
+ * A frame's pixels (RGBA, `width` to a row) → { mean, p90, p95, p99 } of their brightness, 0-255, and `lit`: how many
+ * pixels the largest group of touching pixels at 12 or more has. Something in the picture (a window, a loading bar, a
+ * line of text) lights neighbours together, while a sensor's noise lights single pixels.
+ */
+function _bcLumaStats(px, width = 64) {
     const v = [];
     for (let i = 0; i < px.length; i += 4) v.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
     if (!v.length) return null;
+    let lit = 0;
+    const seen = new Uint8Array(v.length);
+    for (let i = 0; i < v.length; i++) {
+        if (seen[i] || v[i] < 12) continue;
+        const group = [i];
+        seen[i] = 1;
+        for (let n = 0; n < group.length; n++) {
+            const x = group[n] % width;
+            for (const dx of [-1, 0, 1]) {
+                if (x + dx < 0 || x + dx >= width) continue;   // the next row's first pixel is no neighbour
+                for (const dy of [-width, 0, width]) {
+                    const at = group[n] + dx + dy;
+                    if (v[at] >= 12 && !seen[at]) { seen[at] = 1; group.push(at); }
+                }
+            }
+        }
+        lit = Math.max(lit, group.length);
+    }
     const mean = v.reduce((a, b) => a + b, 0) / v.length;
     v.sort((a, b) => a - b);
     const at = (q) => v[Math.min(v.length - 1, Math.floor(q * v.length))];
-    return { mean, p90: at(0.9), p95: at(0.95) };
+    return { mean, p90: at(0.9), p95: at(0.95), p99: at(0.99), lit };
 }
 /**
  * Black, very dark or fine (the same rule as OVCapture.light, openvibe-shared 4.441.0). 12-15, the owner on Go Live: "dark
@@ -2687,11 +2762,19 @@ function _bcLumaStats(px) {
  * whose brightest twentieth is still under 12 (a covered lens); very dark is an average under 20 whose brightest
  * twentieth is under 36 too: nothing in it, not even a face, is lit enough to see. A plain number is an average only.
  */
+// 12-20 (the owner, on "Your camera shows only black" over his dim but visible face, and "very dark" over a lit street at
+// night: "the black detection is bad and in the way … same with dark detection in general"). His studio's own readings
+// that evening (cam ev=light, production): "black" at an average of 7 with the brightest tenth at 10 while his face showed;
+// "dark" at averages 9-18 (brightest tenth 14-30), flipping dark/ok every 20-100 s through a whole night walk. So: black
+// is a covered lens or a dead camera (average under 4 and even the brightest hundredth under 8: a light anywhere in the
+// picture is not black), and very dark is a picture with almost nothing in it (average under 6, the brightest twentieth
+// under 12). A dim room, a face lit by a phone, a street at night: fine. 12-21: a lit window or a screen across a dark
+// room is smaller than a hundredth of the picture, so four lit pixels that touch, in any shape, are not black either.
 function _bcLightOf(v) {
-    const s = typeof v === 'number' ? { mean: v, p90: null, p95: null } : (v || {});
+    const s = typeof v === 'number' ? { mean: v, p95: null, p99: null } : (v || {});
     if (!Number.isFinite(s.mean)) return 'ok';
-    if (s.p95 != null ? s.p95 < 12 : s.mean < 6) return 'black';
-    if (s.mean < 20 && (s.p95 == null || s.p95 < 36)) return 'dark';
+    if (s.mean < 4 && Number.isFinite(s.p99) && s.p99 < 8 && !(s.lit >= 4)) return 'black';
+    if (s.mean < 6 && (s.p95 == null || s.p95 < 12)) return 'dark';
     return 'ok';
 }
 
@@ -2724,12 +2807,13 @@ function _bcCamDiag(ss, event, detail) {
 
 function _stopBroadcastLight(ss) {
     if (!ss) return;
+    ss._lightWatch?.stop();
     if (ss._stopLight) { try { ss._stopLight(); } catch { /* already stopped */ } }
     // A watcher that stops takes its black with it (12-13): the server and viewers never keep a claim nobody makes.
     const ws = ss.signalingWs;
     if (ss._lightState === 'black' && ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state: 'ok' })); } catch { /* gone */ } }
-    ss._stopLight = null; ss._lightStream = null; ss._lightTrack = null; ss._lightSource = null; ss._lightState = ''; ss._lightSentAt = 0;
-    _showBroadcastLightNote('ok');
+    ss._stopLight = null; ss._lightWatch = null; ss._lightStream = null; ss._lightTrack = null; ss._lightSource = null; ss._lightState = ''; ss._lightSentAt = 0;
+    if (ss === getActiveStreamState()) _showBroadcastLightNote('ok');
 }
 
 /** The studio's own words on its preview: what the camera shows and what to try. 'ok' takes them away. */
@@ -2750,9 +2834,18 @@ function _bcNotes(make) {
 }
 function _bcNotesTidy() { const box = _bcNotes(false); if (box && !box.children.length) box.remove(); }
 
+// 12-20 (the owner: "in the way … the interfaces need to be better thought out and not conflict with each other"): the
+// note was a wide banner across the top of the picture, under the Chat and Viewers tabs. Now it is a small chip at the
+// left under the studio's bar: it opens with its one-line tip when it first appears, folds to the chip after 6 s, opens
+// again on a tap, and × puts it away (dark: for the rest of this stream; black: for 2 minutes).
+const _bcLightPutAway = new Map();   // `${streamId}:${state}` -> until (ms)
 function _showBroadcastLightNote(state, screen) {
     let note = document.getElementById('bc-light-note');
-    if (state !== 'black' && state !== 'dark') { if (note) { note.remove(); _bcNotesTidy(); } return; }
+    const away = `${broadcastState.activeStreamId}:${state}`;
+    if ((state !== 'black' && state !== 'dark') || (_bcLightPutAway.get(away) || 0) > Date.now()) {
+        if (note) { clearTimeout(note._fold); note.remove(); _bcNotesTidy(); }
+        return;
+    }
     if (!note) {
         const box = _bcNotes(true);
         if (!box) return;
@@ -2760,20 +2853,43 @@ function _showBroadcastLightNote(state, screen) {
         note.id = 'bc-light-note';
         note.className = 'bc-light-note';
         note.setAttribute('role', 'status');
-        const icon = document.createElement('i'); icon.setAttribute('aria-hidden', 'true');
-        const words = document.createElement('span');
-        note.append(icon, words);
         box.prepend(note);
+        const chip = document.createElement('button');
+        chip.type = 'button'; chip.className = 'bc-light-chip';
+        const icon = document.createElement('i'); icon.setAttribute('aria-hidden', 'true');
+        const short = document.createElement('b'); short.className = 'bc-light-short';
+        chip.append(icon, short);
+        const more = document.createElement('span'); more.className = 'bc-light-more'; more.id = 'bc-light-more';
+        chip.setAttribute('aria-controls', 'bc-light-more');
+        const close = document.createElement('button');
+        close.type = 'button'; close.className = 'bc-light-x'; close.setAttribute('aria-label', 'Put this note away');
+        close.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+        chip.addEventListener('click', () => _bcLightOpen(note, !note.classList.contains('is-open')));
+        close.addEventListener('click', () => {
+            const st = note.dataset.state;
+            _bcLightPutAway.set(`${broadcastState.activeStreamId}:${st}`, Date.now() + (st === 'black' ? 120000 : 6 * 3600000));
+            clearTimeout(note._fold); note.remove(); _bcNotesTidy();
+        });
+        note.append(chip, close, more);
     }
+    const was = note.dataset.state;
     note.dataset.state = state;
-    note.querySelector('i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
-    note.querySelector('span').textContent = state === 'black'
-        ? (screen
-            ? 'Your screen share shows only black: viewers see nothing. Is the window you share dark, minimized or on another screen?'
-            : 'Your camera shows only black: viewers see nothing. Is the lens covered, or the light off? Try another camera.')
-        : (screen
-            ? 'Your screen share is very dark: viewers can hardly see it. Brighten the window you share.'
-            : 'Your picture is very dark: viewers can hardly see it. Turn a light on or face a window.');
+    note.querySelector('.bc-light-chip i').className = state === 'black' ? 'fa-solid fa-eye-slash' : 'fa-solid fa-moon';
+    note.querySelector('.bc-light-short').textContent = state === 'black'
+        ? (screen ? 'Screen share looks black' : 'Camera looks black')
+        : 'Very dark picture';
+    note.querySelector('.bc-light-more').textContent = state === 'black'
+        ? (screen ? 'Viewers see nothing. Is the window you share dark, minimized or on another screen?'
+            : 'Viewers see nothing. Is the lens covered or the light off? Try another camera.')
+        : (screen ? 'Viewers can hardly see it. Brighten the window you share.' : 'Viewers can hardly see you. A light or a window helps.');
+    if (was !== state) _bcLightOpen(note, true, 6000);
+}
+function _bcLightOpen(note, open, foldAfter = 8000) {
+    clearTimeout(note._fold);
+    note.classList.toggle('is-open', open);
+    const chip = note.querySelector('.bc-light-chip');
+    if (chip) chip.setAttribute('aria-expanded', String(open));
+    if (open) note._fold = setTimeout(() => _bcLightOpen(note, false), foldAfter);
 }
 
 /*
@@ -2952,7 +3068,7 @@ function startGlobalDisplayTimers() {
                     if (bitrateKbps >= 500 && fps >= 20) {
                         health = 'Good'; color = '#22c55e';
                     } else if (bitrateKbps >= 200 || fps >= 10) {
-                        health = 'Fair'; color = '#f59e0b';
+                        health = 'Weak'; color = '#f59e0b';   // 12-20: the same word as the studio's pill (it said Weak, this Fair)
                     } else if (bitrateKbps > 0 || fps > 0) {
                         health = 'Poor'; color = '#ef4444';
                     } else {
@@ -2970,7 +3086,7 @@ function startGlobalDisplayTimers() {
                 const ing = ss.ingestHealth && ss.ingestHealth.video;
                 healthEl.title = ing && ing.kbps != null ? `The server receives ${ing.kbps >= 1000 ? (ing.kbps / 1000).toFixed(1) + ' Mbps' : ing.kbps + ' kbps'} of video` : '';
                 const card = document.getElementById('bc-stats-overlay');
-                if (card) card.dataset.health = ({ Good: 'good', Fair: 'fair', Poor: 'poor', Offline: 'offline', 'No picture': 'poor' })[health] || 'checking';
+                if (card) card.dataset.health = ({ Good: 'good', Weak: 'fair', Fair: 'fair', Poor: 'poor', Offline: 'offline', 'No picture': 'poor' })[health] || 'checking';
             }
             _checkLowBitrate(ss, hasStats ? bitrateKbps : 0, connState);
         } finally {
@@ -3063,18 +3179,101 @@ function _bcRememberDevice(ss, device) {
 function _bcPostBroadcastEvent(ss, event) {
     if (!ss || !ss.streamData || !event) return;
     const sid = ss.streamData.id;
+    const rememberRejected = () => {
+        if (!Array.isArray(ss._bcRejectedEvents)) ss._bcRejectedEvents = [];
+        if (!ss._bcRejectedEvents.some((e) => e.kind === event.kind && e.timestamp === event.timestamp)) ss._bcRejectedEvents.push(event);
+        if (ss._bcRejectedEvents.length > 5) ss._bcRejectedEvents.shift();
+    };
     try {
-        fetch(`/api/streams/${sid}/broadcast-event`, {
+        const req = fetch(`/api/streams/${sid}/broadcast-event`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
             body: JSON.stringify(event),
             keepalive: true,
+        });
+        if (!req || typeof req.then !== 'function') return;
+        req.then((r) => {
+            if (!r || r.ok) return;
+            if (r.status === 409) rememberRejected();
         }).catch(() => {});
     } catch { /* a card never stops the stream */ }
+}
+function _bcRetryRejectedBroadcastEvent(ss) {
+    if (!ss || !ss.streamData || !Array.isArray(ss._bcRejectedEvents) || !ss._bcRejectedEvents.length || ss._bcRetryingEvent) return;
+    ss._bcRejectedRetries = (ss._bcRejectedRetries || 0) + 1;
+    if (ss._bcRejectedRetries > 20) { ss._bcRejectedEvents = []; ss._bcRejectedRetries = 0; return; }
+    const event = ss._bcRejectedEvents[0];
+    ss._bcRetryingEvent = true;
+    const clear = () => { if (ss._bcRetryingEvent === event) ss._bcRetryingEvent = false; };
+    ss._bcRetryingEvent = event;
+    try {
+        const req = fetch(`/api/streams/${ss.streamData.id}/broadcast-event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify(event),
+            keepalive: true,
+        });
+        if (!req || typeof req.then !== 'function') { clear(); return; }
+        req.then((r) => {
+            if (r && (r.ok || r.status !== 409)) {
+                ss._bcRejectedEvents.shift();
+                ss._bcRejectedRetries = 0;
+            }
+        }, () => {}).then(clear, clear);
+    } catch { clear(); /* a card never stops the stream */ }
+}
+function _bcRefreshDeviceBaseline(ss) {
+    if (!ss || !ss.streamData || !ss.streamData.id || ss._bcRefreshingDevice) return;
+    const sid = ss.streamData.id;
+    let req;
+    try {
+        req = fetch(`/api/streams/${sid}`, {
+            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+        });
+    } catch { return; }
+    if (!req || typeof req.then !== 'function') return;
+    ss._bcRefreshingDevice = req.then((r) => {
+        if (!r || !r.ok || typeof r.json !== 'function') return null;
+        return r.json();
+    }).then((data) => {
+        const row = data && (data.stream || data);
+        if (!row || !ss.streamData || Number(ss.streamData.id) !== Number(sid)) return;
+        if (row.broadcast_id != null) ss.streamData.broadcast_id = row.broadcast_id;
+        ss.streamData.broadcast_device = row.broadcast_device || null;
+        ss.streamData.broadcast_device_pending = Boolean(row.broadcast_device_pending);
+        if (!ss.streamData.broadcast_device_pending) {
+            ss._bcDevicePending = false;
+            try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
+        }
+    }).catch(() => {}).then(() => { ss._bcRefreshingDevice = null; });
+}
+function _bcOnStreamLive(detail) {
+    if (!detail || typeof broadcastState === 'undefined' || !broadcastState || !broadcastState.streams) return;
+    const streamId = Number(detail.stream_id);
+    if (!Number.isFinite(streamId) || streamId <= 0 || typeof broadcastState.streams.get !== 'function') return;
+    const ss = broadcastState.streams.get(streamId);
+    if (!ss || !ss.streamData) return;
+    if (ss._bcDevicePending || ss.streamData.broadcast_device_pending) {
+        _bcRefreshDeviceBaseline(ss);
+    } else {
+        try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
+    }
+    _bcRetryRejectedBroadcastEvent(ss);
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('openvibe:stream-live', (e) => {
+        try { _bcOnStreamLive(e && e.detail); } catch { /* the card is optional */ }
+    });
 }
 function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
     const E = window.OVBroadcastEvents;
     if (!E || !ss || !ss.streamData || typeof WebSocket === 'undefined' || !ss.signalingWs) return;
+    if (ss.streamData.broadcast_device_pending) {
+        ss._bcDevicePending = true;
+        _bcRefreshDeviceBaseline(ss);
+        return;
+    }
+    if (ss._bcDevicePending) ss._bcDevicePending = false;
     if (!ss._bcEvents) ss._bcEvents = E.create({ limitMs: 60000 });
     const obs = { device: E.deviceClass(navigator), orientation: _bcCurrentOrientation(ss), source: _bcCurrentSource(ss) };
     if (!ss._bcEvents.snapshot()) {
@@ -3087,6 +3286,7 @@ function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
     }
     const events = ss._bcEvents.observe(obs) || [];
     for (const ev of events) _bcPostBroadcastEvent(ss, ev);
+    _bcRetryRejectedBroadcastEvent(ss);
     if (obs.device) _bcRememberDevice(ss, obs.device);
 }
 
@@ -4441,7 +4641,9 @@ function rsDetailLine(rs) {
     const now = Date.now();
     if (rs.state === 'live') {
         bits.push(`live for ${fmtUptime(rs.uptime_ms || 0)}`);
-        if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
+        // 11-30: silence or a dead audio leg is not healthy because the video is (rs-audio-watch.js writes the note).
+        if (rsNoSound(rs) && rs.audio.note) bits.push(`<span class="bc-restream-warn">${esc(rs.audio.note)}</span>`);
+        else if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
         if (rs.rs) {
             if (rs.rs.rtt_ms != null) bits.push(`${rs.rs.rtt_ms} ms delay`);
             if (rs.rs.loss_pct != null && rs.rs.loss_pct >= 1) bits.push(`<span class="bc-restream-warn">${rs.rs.loss_pct}% loss</span>`);
@@ -4459,9 +4661,13 @@ function rsDetailLine(rs) {
     return bits.length ? `<div class="bc-restream-detail">${bits.join(' · ')}</div>` : '';
 }
 
+/** Live on RobotStreamer, but the server's audio watch says no sound gets there (silent, stalled or failing). */
+function rsNoSound(rs) { return !!(rs && rs.state === 'live' && rs.audio && rs.audio.ok === false); }
+
 /** Badge class/icon/text for a server-side RS passthrough state. */
 function rsBadgeFor(rs, clientFallback) {
     if (rs) {
+        if (rsNoSound(rs)) return { cls: 'bc-restream-status-starting', icon: 'fa-solid fa-volume-xmark', text: 'Live, no sound', active: true };
         if (rs.state === 'live') return { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
         if (rs.state === 'starting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Starting…', active: true };
         if (rs.state === 'restarting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Reconnecting…', active: true };
@@ -5976,7 +6182,7 @@ function updateBroadcastStatus(state) {
 
 function _updateTabViewerCount(streamId, count) {
     const badge = document.querySelector(`.bc-tab-viewers[data-stream-id="${streamId}"]`);
-    if (badge) badge.innerHTML = `<i class="fa-solid fa-eye"></i> ${count}`;
+    if (badge) badge.innerHTML = `<i class="fa-solid fa-user-group"></i> ${count}`;
 }
 
 /* ── Where people are watching: OpenVibe, RobotStreamer and each restream platform ──
@@ -6004,7 +6210,7 @@ function _stopViewerPlacesPoll() {
 async function _pollViewerPlaces() {
     if (!currentUser || document.hidden) return;
     try {
-        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1`);
+        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1&mine=1`);
         const live = (data.streams || []).filter((s) => s && s.is_live);
         // The streams this page sends; a stream from OBS (or another device) is not in it, and then all of yours count.
         const here = live.filter((s) => broadcastState.streams.has(s.id));
@@ -7585,6 +7791,10 @@ async function createBroadcastClip() {
     if (duration <= 0) { toast('End time must be after start time', 'error'); return null; }
     if (duration > 60) { toast('Clip cannot exceed 60 seconds', 'error'); return null; }
     if (_bcClipStart < 0) { toast('Invalid start time', 'error'); return null; }
+    // Who pressed Clip, taken before the request: its cut is followed, named and opened for this account only, also when the
+    // page's account changed before the answer came (ov-clip-jobs.js, clip-editor.js).
+    const by = currentUser?.id != null ? String(currentUser.id) : '';
+    const still = () => (currentUser?.id != null ? String(currentUser.id) : '') === by;
 
     // No title typed: the server names it after the stream for now, and the card below offers to name it (or the AI
     // does, from what was said and shown: server/ai/clip-title.js).
@@ -7611,17 +7821,17 @@ async function createBroadcastClip() {
         if (!res.ok) throw new Error(data.error || 'Failed to create clip');
 
         const made = data.clip || {};
-        const card = typed ? null : _offerClipName(made, duration);
+        const card = typed || !still() ? null : _offerClipName(made, duration, by);
         const name = () => (card && card.named) || typed;
         const said = (n) => (n ? `Clip "${n}"` : 'Your clip');
         // The server cuts it (Media's clip.cut job): say when it is ready, even after a reload.
         if (made.job_id && made.status === 'processing' && window.OVClipJobs) {
-            if (!card) toast(`${said(typed)} is saved — cutting it now…`, 'success');
+            if (!card && still()) toast(`${said(typed)} is saved — cutting it now…`, 'success');
             window.OVClipJobs.follow(made.id, made.job_id, {
                 onReady: () => toast(`${said(name())} is ready`, 'success'),
                 onFailed: (msg) => toast(`${said(name())} could not be cut: ${msg}`, 'error'),
-            });
-        } else if (!card) {
+            }, undefined, by);   // the cut is this account's: a reload under another does not follow it
+        } else if (!card && still()) {
             toast(`${said(typed)} is saved`, 'success');
         }
 
@@ -7646,11 +7856,11 @@ async function createBroadcastClip() {
 /**
  * Right after a clip is made without a title (the phone studio's Clip button, the panel's Create Clip with the name
  * left empty): a card at the top offers to name it. It never blocks the stream's controls: Skip, Escape or 20 seconds
- * untouched close it, and a clip left unnamed is named by the AI from what was said and shown. Returns the card's
- * state ({ named }) so later notices use the name.
+ * untouched close it, and a clip left unnamed is named by the AI from what was said and shown. The name is saved as `by`,
+ * the account that made the clip, or not at all. Returns the card's state ({ named }) so later notices use the name.
  */
 const CLIP_NAME_SECONDS = 20;
-function _offerClipName(clip, seconds) {
+function _offerClipName(clip, seconds, by) {
     const state = { named: '' };
     if (!clip || !clip.id) return state;
     document.getElementById('bc-clip-name')?.remove();
@@ -7701,7 +7911,7 @@ function _offerClipName(clip, seconds) {
         save.textContent = 'Saving…';
         try {
             const res = await fetch(`/api/clips/${encodeURIComponent(clip.id)}/title`, {
-                method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: name }),
+                method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-OV-Expected-Account': by }, body: JSON.stringify({ title: name }),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(data.error || 'Could not save the name');

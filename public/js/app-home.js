@@ -56,8 +56,8 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000, onFresh } = {}) {
-    const key = _swrKey(path);
+async function apiSWR(path, onData, { ttl = 120000, onFresh, isCurrent, cachePath = path } = {}) {
+    const key = _swrKey(cachePath);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
     if (cached && (cached.v !== _SWR_SCHEMA || typeof cached.at !== 'number' || !cached.d)) cached = null;
@@ -65,6 +65,7 @@ async function apiSWR(path, onData, { ttl = 120000, onFresh } = {}) {
     if (fresh) { try { onData(cached.d, true); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
     try {
         const live = await api(path);
+        if (isCurrent && !isCurrent()) return;
         const same = cached && JSON.stringify(cached.d) === JSON.stringify(live);
         try { localStorage.setItem(key, JSON.stringify({ v: _SWR_SCHEMA, at: Date.now(), d: live })); _swrTrim(); } catch { /* quota or private mode */ }
         if (!fresh || !same) onData(live, false);
@@ -150,22 +151,66 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
-const HERO_AUTHORED_QUIP = 'No investors. No suits. Just vibes.';
+// A picture asked for at its shown size that did not come: the whole one, once (Media answers 404 for what it cannot resize).
+function _wholeOnce(img, url) {
+    if (img.dataset.whole || ovImgW(url, 96) === url) return false;
+    img.dataset.whole = '1'; img.src = url; return true;
+}
 let _heroCopyPaused = false;
 
 function _setHeroAudience(copy, phrase) {
     if (!copy.audience.node || !copy.generated || !copy.authored) return;
-    // The authored span still reserves the first-paint height. The matching grid/visibility
-    // rules are in style.core.css as well as in the late full stylesheet.
+    // Both versions occupy the same slot from the first paint.
     copy.audience.node.textContent = phrase;
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
-    if (act && acts && acts.length && phrase) act.textContent = acts[Math.abs([...phrase].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)) % acts.length];
+    if (act) {
+        act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+        act.toggleAttribute('data-compact', OVHomeHeroCopy.compactActivity(act.textContent));
+    }
+    // The words between are drawn anew with every phrase: the line re-centres as a new line, and nothing already on
+    // screen moves (Chrome counted the old " for " as a layout shift).
+    for (const node of [...copy.generated.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.replaceWith(node.data);
     copy.authored.classList.toggle('is-standby', !!phrase);
-    copy.authored.closest('.hero-tagline')?.classList.add('is-ready');
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
     copy.generated.hidden = !phrase;
+    _fitHeroHeadline(copy);
+}
+
+// Shrink the visible line until it sits in two lines at the current column width and theme font. A long or localized
+// line stops at a readable size and wraps on: it's never cut.
+function _fitHeroHeadline(copy) {
+    const line = copy.generated?.hidden ? copy.authored : copy.generated;
+    if (!line?.clientWidth) return;
+    line.style.removeProperty('font-size');
+    line.style.alignSelf = 'center';   // its own height, not its place's
+    const floor = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05;
+    const style = getComputedStyle(line);
+    let size = parseFloat(style.fontSize);
+    while (size > floor && line.offsetHeight > 2.5 * parseFloat(style.lineHeight)) {   // a third line
+        size = Math.max(floor, size - 2);
+        line.style.fontSize = size + 'px';
+    }
+    line.style.removeProperty('align-self');
+}
+
+// Keep room for the tallest line of the whole batch, so that a rotation never moves what is below. An ordinary batch
+// needs no more than the two lines the styles keep free.
+function _reserveHeroCopy(copy) {
+    const boxes = [[copy.audience, copy.authored?.parentElement], [copy.quip, copy.quip.node]];
+    for (const [track, box] of boxes) {
+        // A page someone comes back to shows its last batch: its room stays until an answer brings another, or none.
+        if (!box || (!track.values.length && track.kept === track.values)) continue;
+        track.kept = track.values;
+        box.style.removeProperty('min-height');
+        if (!track.values.length) continue;
+        const shown = track.node.textContent;
+        const heights = track.values.map((value) => { track.show(value); return box.getBoundingClientRect().height; });
+        track.show(track.values.includes(shown) ? shown : track.values[track.index]);
+        const tallest = Math.max(...heights);
+        if (tallest > Math.min(...heights) + 1) box.style.minHeight = tallest + 'px';
+    }
 }
 
 function _stopHeroCopyTimers(copy) {
@@ -181,7 +226,8 @@ function _syncHeroCopy(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
     const motion = document.documentElement.dataset.ovMotion;
-    const calm = motion === 'reduced' || (!motion && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    // The device's own setting decides only for Auto: someone who chose Full gets Full.
+    const calm = motion === 'reduced' || (motion !== 'full' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     const stopped = _heroCopyPaused || motion === 'off';
     for (const track of copy.tracks) {
         if (!track.node) continue;
@@ -206,39 +252,50 @@ function _syncHeroCopy(view) {
                 // 12-19: the audience and its activity roll up into place like a slot; the quip rises a little
                 const roll = track === copy.audience;
                 const frames = roll
-                    ? [{ opacity: 0, transform: 'translateY(.42em)', filter: 'blur(5px)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
-                    : [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: track.opacity, transform: 'none' }];
+                    ? [{ opacity: .8, transform: 'translateY(.12em)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
+                    : [{ opacity: .8, transform: 'translateY(3px)' }, { opacity: track.opacity, transform: 'none' }];
                 const timing = { duration: roll ? 460 : 380, easing: 'cubic-bezier(.2,.8,.2,1)' };
                 track.animation = track.node.animate?.(frames, timing);
                 if (actNode && actNode.textContent !== actWas) actNode.animate?.(frames, { ...timing, delay: 40 });   // only a new word rolls
             }
         }, track.interval * (calm ? 2 : 1));
     }
+    if (copy.tracks.some(t => t.node && t.kept !== t.values)) _reserveHeroCopy(copy);
     if (copy.button) {
         copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
+        copy.button.firstElementChild.dataset.ovIcon = _heroCopyPaused ? 'play' : 'pause';
     }
 }
 
 function _mountHeroCopy(view) {
     const find = id => view.page.querySelector('#' + id);
-    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: [], index: 0 });
+    const none = [];
+    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: none, kept: none, index: 0 });
     const audience = track('hero-rotate', 3000, 1);
     const quip = track('hero-quip', 5000, .92);
     const copy = view.copy = {
         audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
+    const fit = () => { if (copy.authored) { _fitHeroHeadline(copy); _reserveHeroCopy(copy); } };
+    if (copy.authored) {
+        let width = 0;
+        copy.resize = new ResizeObserver(([box]) => {   // a new height is its own doing: only a new width is news
+            if (box.contentRect.width === width) return;
+            width = box.contentRect.width;
+            fit();
+        });
+        copy.resize.observe(copy.authored.parentElement);
+        document.fonts.ready.then(() => { if (_heroSlogansCurrent(view)) fit(); });
+    }
     audience.show = phrase => _setHeroAudience(copy, phrase);
     quip.show = phrase => { quip.node.textContent = phrase; };
     copy.sync = () => _syncHeroCopy(view);
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
-    window.addEventListener('ov:display', copy.sync);
-    // 12-19 (the owner: "hide and async … place a loader animation and effects instead of showing" the authored line
-    // first): the headline waits behind a shimmer for the AI line; after 4.5 s the authored line shows instead.
-    const line = copy.authored?.closest('.hero-tagline');
-    if (line && !line.classList.contains('is-ready')) setTimeout(() => line.classList.add('is-ready'), 4500);
+    copy.display = () => { copy.sync(); fit(); };   // a new text size or theme font needs its own room
+    window.addEventListener('ov:display', copy.display);
 }
 
 
@@ -318,6 +375,7 @@ function _baselineDeltaHTML(now, avg, peak, window = '24h', shownNow = now) {
  * the week before. "+66 7d" under a chip reading 66 said the same number twice.
  */
 function _heroWindowDeltaHTML(w, pw) {
+    if (w == null || pw == null) return '';
     w = Number(w); pw = Number(pw);
     if (!Number.isFinite(w) || !Number.isFinite(pw)) return '';
     const trend = _heroTrendHalf(w, pw);
@@ -327,7 +385,8 @@ function _heroWindowDeltaHTML(w, pw) {
 /** A running total's pair: what the last 7 days added, and how that compares with the 7 days before. */
 function _heroRecentDeltaHTML(rec, u = '') {
     if (!rec) return '';
-    const w = Number(rec.w), pw = Number(rec.pw);
+    const w = rec.w == null ? NaN : Number(rec.w);
+    const pw = rec.pw == null ? NaN : Number(rec.pw);
     if (!Number.isFinite(w)) return '';
     if (w === 0 && !Number.isFinite(pw)) return '';
     const prev = Number.isFinite(pw) ? `, against ${_fmtCount(pw)}${u} the seven days before` : '';
@@ -345,6 +404,7 @@ function _heroStatFmt(n) {
 function _heroCountUp(el, target) {
     const dur = 1100, start = performance.now();
     const step = (now) => {
+        if (Number(el.dataset.n) !== target) return;
         const t = Math.min(1, (now - start) / dur);
         el.textContent = _heroStatFmt(target * (1 - Math.pow(1 - t, 3)));
         if (t < 1) requestAnimationFrame(step); else el.textContent = _heroStatFmt(target);
@@ -354,11 +414,8 @@ function _heroCountUp(el, target) {
 function renderHeroStats(stats) {
     try { _renderHeroStats(stats); }
     catch (err) {
-        // A throw in here used to leave the hero showing a skeleton forever, with nothing in the
-        // console anyone would notice. Surface it and clear the placeholder instead.
+        // Keep the server-rendered stats if the enhancement fails.
         console.error('[hero] stat board failed to render', err);
-        const w = document.getElementById('hero-stats');
-        if (w) w.innerHTML = '';
     }
 }
 function _renderHeroStats(stats) {
@@ -502,11 +559,12 @@ function _renderHeroStats(stats) {
             recent: r.recent ? { d: r.recent.d, w: r.recent.w, m: r.recent.m, unit: r.unit || '' } : null,
             metric: r.metric || null,
         };
+        const unknown = (r.key === 'chatMessages' || r.key === 'weeklyActive') && !Number.isFinite(r.num);
         const clickable = !!r.metric;
         const aiNow = Number(r.ai) || 0;
         const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
         const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
-        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${r.num || 0}">0</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
+        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" ${unknown ? 'aria-label="Unavailable"' : `data-n="${r.num || 0}"`}>${unknown ? '—' : _heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${unknown ? '' : r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
     };
     // The full board is four groups and two dozen chips. Shown by default it pushed every live
     // stream on the site below the fold, and because it only arrives once the stats request lands
@@ -518,11 +576,9 @@ function _renderHeroStats(stats) {
     // Seven live numbers, three to a row. These are the ones that move — every other number on
     // the board is an all-time total that changes once an hour at best, so it lives under the
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
-    // 12-19 (the owner: "redesign and reorganize cards, make easier to see"): three groups of three
-    const HERO_STAT_GROUPS = [['Right now', ['liveNow', 'viewersNow', 'weeklyActive']], ['People', ['anons', 'users', 'streamers']], ['All time', ['liveSessions', 'chatMessages', 'hoursWatched']]];
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
+        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
         { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
         { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
@@ -531,12 +587,27 @@ function _renderHeroStats(stats) {
         { key: 'users', metric: 'users', icon: 'fa-user-group', num: stats.users, label: 'Accounts', title: 'People with an account on OpenVibe.Live', recent: R.users },
         { key: 'hoursWatched', metric: 'hoursWatched', icon: 'fa-couch', num: stats.hoursWatched, label: 'Watch hrs', title: 'Hours people have spent watching streams here', recent: R.hoursWatched, unit: 'h' },
     ];
+    // 12-20 (the owner: "now super ugly and too long and not showing all the cool stats it used to show … improve, add
+    // more stats, organize and think about layout better and improve both desktop and mobile"): one compact dashboard.
+    // "Right now" (live, watching, chatted this week and the 24-hour viewers line) sits beside a dense grid of twelve
+    // totals, each with its week, instead of nine tall tiles in three labelled rows; the full board stays one tap away.
+    const byKey = (k) => HEADLINE.find((x) => x.key === k);
+    const byLabel = (label) => groups.flatMap((g) => g.rows).find((r) => r && r.label === label);
+    const spark = now.find((r) => r.spark);
+    const GRID = [byKey('anons'), byKey('users'), byKey('streamers'), byLabel('Follows'), byKey('chatMessages'), byKey('hoursWatched'),
+        byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
+        // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
+        // that number exists; never a zero for a number nobody answered (12-20 review).
+        (Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
+            || (stats.coinsEarned != null && byLabel('Coins earned'))
+            || (stats.pointsEarned != null && byLabel('Points earned'))
+            || null].filter(Boolean);
     // Always starts collapsed. Persisting "expanded" meant every reload rendered and counted up
     // two dozen extra chips before the page had finished loading, for a view the reader asked for
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip">${HERO_STAT_GROUPS.map(([title, keys]) => `<section class="hero-stat-group" aria-label="${title}"><h3>${title}</h3><div class="hero-stat-row">${keys.map((k) => HEADLINE.find((x) => x.key === k)).filter(Boolean).map(chip).join('')}</div></section>`).join('')}</div>
+        <div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join('')}</div>${spark ? spark.html : ''}</section><section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
             <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
             <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
@@ -608,18 +679,17 @@ function _renderHeroStats(stats) {
         // several hundred pixels short of where the board actually settles, and the animation
         // finished with a jump. Write the final text first, measure, animate, then count up from
         // zero over the top of it.
-        const pending = full.hidden ? [...full.querySelectorAll('.hero-stat-num:not([data-counted])')] : [];
+        const pending = full.hidden ? [...full.querySelectorAll('.hero-stat-num[data-n]:not([data-counted])')] : [];
         pending.forEach(el => { el.textContent = _heroStatFmt(parseInt(el.dataset.n, 10) || 0); });
         swap();
         pending.forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
     });
-    wrap.querySelectorAll('.hero-stat-strip .hero-stat-num').forEach(el => {
+    wrap.querySelectorAll('.hero-stat-strip .hero-stat-num[data-n]').forEach(el => {
         el.setAttribute('data-counted', '1');
         if (window.OVNum) OVNum.mount(el, parseInt(el.dataset.n, 10) || 0);
-        else _heroCountUp(el, parseInt(el.dataset.n, 10) || 0);
     });
     _startHeroStatsLive();
-    if (open) full.querySelectorAll('.hero-stat-num').forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
+    if (open) full.querySelectorAll('.hero-stat-num[data-n]').forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
     _heroBindInteractions(wrap);
 }
 
@@ -636,6 +706,62 @@ function _renderHeroStats(stats) {
  * backs off when a request fails so a server having a bad minute does not get hammered.
  */
 let _heroStatsTimer = null, _heroStatsBackoff = 0;
+const HERO_CHAT_COUNT_KEYS = ['weeklyActive', 'chatMessages', 'prevWeeklyActive'];
+function _acceptHeroStatsResult(view, request) {
+    if (!_heroSlogansCurrent(view) || request <= view.statsApplied) return false;
+    view.statsApplied = request;
+    return true;
+}
+
+function _heroStatsObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function _rememberHeroChatStats(view, stats, latest) {
+    const outages = HERO_CHAT_COUNT_KEYS.filter(key => {
+        const value = stats[key];
+        return !Object.hasOwn(stats, key) || (value !== null && !Number.isFinite(value))
+            || (Array.isArray(stats.chatCountOutages) && stats.chatCountOutages.includes(key));
+    });
+    for (const key of HERO_CHAT_COUNT_KEYS) {
+        if (!outages.includes(key) && (latest || !Object.hasOwn(view.chatCounts, key))) {
+            view.chatCounts[key] = stats[key];
+        }
+    }
+    if (!outages.includes('chatMessages') && Object.hasOwn(stats.recent || {}, 'messages')
+        && (latest || view.recentMessages === undefined)) {
+        view.recentMessages = stats.recent.messages;
+    }
+    if (latest) view.chatCountOutages = outages;
+}
+
+function _setHeroStatDelta(wrap, key, html) {
+    wrap.querySelectorAll(`[data-stat="${key}"]`).forEach(chip => {
+        const pill = chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)');
+        if (!html) pill?.remove();
+        else if (!pill) chip.insertAdjacentHTML('beforeend', html);
+        else if (pill.outerHTML !== html) pill.outerHTML = html;
+    });
+}
+
+function _markHeroChatStatsStale(wrap, outages) {
+    const suffix = ' — last confirmed count';
+    wrap?.querySelectorAll('[data-stat="weeklyActive"], [data-stat="chatMessages"]').forEach(chip => {
+        const number = chip.querySelector('.hero-stat-num');
+        const mark = outages.includes(chip.getAttribute('data-stat')) && !!number && number.textContent !== '—';
+        if (mark === chip.hasAttribute('data-stat-stale')) return;
+        chip.toggleAttribute('data-stat-stale', mark);
+        const label = chip.getAttribute('aria-label');
+        if (mark) {
+            chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
+            chip.insertAdjacentHTML('beforeend', '<span class="hero-stat-delta is-flat hero-stat-stale-note" title="Last confirmed count">Stale</span>');
+            if (label) chip.setAttribute('aria-label', label + suffix);
+        } else {
+            chip.querySelector('.hero-stat-stale-note')?.remove();
+            if (label?.endsWith(suffix)) chip.setAttribute('aria-label', label.slice(0, -suffix.length));
+        }
+    });
+}
 function _startHeroStatsLive() {
     if (_heroStatsTimer) return;
     const BASE = 10000;
@@ -644,24 +770,36 @@ function _startHeroStatsLive() {
         const home = document.getElementById('page-home');
         // Nothing to update, or nobody looking at it: skip the request entirely.
         if (!wrap || !home || !home.classList.contains('active') || document.hidden) return schedule(BASE);
+        const view = _heroSloganView;
+        if (!view) return schedule(BASE);
+        const request = ++view.statsRequest;
+        const timer = _heroStatsTimer;
+        const next = (ms) => { if (_heroStatsTimer === timer) schedule(ms); };
         try {
-            const d = await api('/home/stats-live');
+            const d = await api('/home/stats-live?chat=fresh');
+            if (!_heroStatsObject(d)) throw new Error('Missing live stats');
+            if (!_acceptHeroStatsResult(view, request)) return next(BASE);
             _heroStatsBackoff = 0;
+            view.liveStats = d;
+            _rememberHeroChatStats(view, d, true);
+            const counts = { ...d, ...view.chatCounts };
+            const outages = view.chatCountOutages;
+
             // Deltas move too — refresh them in place rather than rebuilding the chip.
             const DELTA_FOR = {
-                users: d.recent?.users, anons: d.recent?.anons,
-                chatMessages: d.recent?.messages,
-                streamers: d.recent?.streamers,
-                liveSessions: d.recent?.sessions,
-                hoursWatched: d.recent?.hoursWatched,
+                users: counts.recent?.users, anons: counts.recent?.anons,
+                streamers: counts.recent?.streamers,
+                liveSessions: counts.recent?.sessions,
+                hoursWatched: counts.recent?.hoursWatched,
             };
-            // A seven-day figure's pill is only its comparison with the week before: rebuilt whole when it changes.
-            const WINDOWED = { weeklyActive: [d.weeklyActive, d.prevWeeklyActive] };
-            for (const [key, [w, pw]] of Object.entries(WINDOWED)) {
-                const html = _heroWindowDeltaHTML(w, pw);
-                if (!html) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
-            }
+            // Keep the same chip and focus in both views. One unknown window hides the comparison
+            // without hiding a verified count; a later complete pair can restore the pill.
+            const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
+                ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+            _setHeroStatDelta(wrap, 'weeklyActive', comparison);
+            const messageDelta = outages.includes('chatMessages') || !Number.isFinite(counts.chatMessages)
+                ? '' : _heroRecentDeltaHTML(view.recentMessages);
+            _setHeroStatDelta(wrap, 'chatMessages', messageDelta);
             // The two instantaneous readings are re-rendered whole: their pill is a percentage
             // against a moving baseline, not a running total, so patching one number isn't enough.
             const cc = d.concurrency || {};
@@ -675,18 +813,30 @@ function _startHeroStatsLive() {
                 });
             }
             for (const [key, rec] of Object.entries(DELTA_FOR)) {
+                if (outages.includes(key)) continue;
                 const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
                 if (!html) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
             }
-            for (const [key, value] of Object.entries(d || {})) {
-                if (key === 'recent') continue;
+            for (const [key, value] of Object.entries(counts)) {
+                if (key === 'recent' || key === 'chatCountOutages' || outages.includes(key)) continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
+                    if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
+                        delete el.dataset.n;
+                        delete el.dataset.shape;
+                        el.classList.remove('ovnum', 'is-up', 'is-down');
+                        el.setAttribute('aria-label', 'Unavailable');
+                        if (el.textContent !== '—') el.textContent = '—';
+                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
+                        return;
+                    }
+                    el.removeAttribute('aria-label');
                     if (Number(el.dataset.n) === Number(value)) return;
                     if (window.OVNum) OVNum.set(el, value); else el.textContent = _heroStatFmt(value);
                     el.dataset.n = String(value);
                 });
             }
+            _markHeroChatStatsStale(wrap, outages);
             // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
             // disclosure follow the same poll, not just the first render.
             const aiNow = Number(d.aiViewersNow) || 0;
@@ -704,10 +854,13 @@ function _startHeroStatsLive() {
                 }
                 chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
             });
-            schedule(BASE);
+            next(BASE);
         } catch {
+            if (!_acceptHeroStatsResult(view, request)) return next(BASE);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(wrap, view.chatCountOutages);
             _heroStatsBackoff = Math.min(6, _heroStatsBackoff + 1);
-            schedule(BASE * (1 + _heroStatsBackoff));
+            next(BASE * (1 + _heroStatsBackoff));
         }
     };
     const schedule = (ms) => { clearTimeout(_heroStatsTimer); _heroStatsTimer = setTimeout(tick, ms); };
@@ -786,17 +939,20 @@ function _heroFloatFill(el, item) {
     el.classList.remove('hero-float--live', 'hero-float--vod', 'hero-float--clip', 'hero-float--paste');
     el.classList.add('hero-float', 'hero-float--' + (item.kind || 'vod'));
 }
-function _heroCollagePositions(n) {
+// Cards stay out of the copy: the middle of the hero, and beside the headline (its top quarter) the whole text column.
+function _heroCollagePositions(n, width) {
+    const card = 18200 / width, column = Math.min(40, 38000 / width);   // the widest card and half the column, in %
     const pos = [];
     let guard = 0;
     while (pos.length < n && guard++ < 500) {
         const left = Math.random() * 90 + 2;
         const top = Math.random() * 80 + 2;
-        if (left > 25 && left < 75 && top > 20 && top < 78) continue; // keep the center clear for the copy
+        if (left > 25 && left < 75 && top > 20 && top < 78) continue;
+        if (top < 26 && left + card > 50 - column && left < 50 + column) continue;
         if (pos.some(p => Math.hypot(p.left - left, (p.top - top) * 0.65) < 13)) continue;
         pos.push({ left, top });
     }
-    while (pos.length < n) pos.push({ left: Math.random() * 88 + 3, top: Math.random() * 82 + 2 });
+    while (pos.length < n) pos.push({ left: Math.random() * 88 + 3, top: 80 + Math.random() * 6 });
     return pos;
 }
 // One AI moment frame at a time as the full-bleed hero background, cross-fading (Ken Burns)
@@ -850,7 +1006,7 @@ function renderHeroCollage(media) {
     const reduce = window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off');
     const w = window.innerWidth || 1200;
     const count = Math.min(media.length, w < 640 ? 5 : w < 1024 ? 8 : 12);
-    const positions = _heroCollagePositions(count);
+    const positions = _heroCollagePositions(count, w);
     const cards = [];
     for (let i = 0; i < count; i++) {
         const el = document.createElement('a');
@@ -915,17 +1071,6 @@ function _heroParallaxInit() {
 }
 
 // ── Hero data: stats + collage + AI slogans (falls back gracefully) ──
-function _cleanAudiences(arr) {
-    if (!Array.isArray(arr)) return [];
-    return arr.filter(s => typeof s === 'string')
-        .map(s => s
-            .replace(/^\s*(live\s*-?\s*)?streaming\s+for\s+/i, '')  // strip a baked-in "live streaming for"
-            .replace(/^\s*for\s+/i, '')
-            .replace(/[\s,.\-–—:]*(for\s+)?(live\s*-?\s*)?stream(ing|ers|s)?\s*$/i, '') // …or a trailing "live streaming"
-            .replace(/^["'‘’“”\-\s]+|["'‘’“”\s]+$/g, '')
-            .replace(/[.!,;:]+$/, ''))
-        .filter(s => s && s.length <= 60 && !/\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i.test(s));
-}
 let _heroSloganView = null;
 function _heroSlogansCurrent(view) {
     return _heroSloganView === view && view.page.classList.contains('active')
@@ -939,67 +1084,144 @@ function _stopHeroSlogans(view) {
     clearTimeout(view.overdue);
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
-    window.removeEventListener('ov:display', copy.sync);
+    copy.resize?.disconnect();
+    window.removeEventListener('ov:display', copy.display);
     copy.button?.removeEventListener('click', copy.toggle);
     if (copy.button) copy.button.hidden = true;
-    copy.audience.show('');
-    if (copy.quip.node) copy.quip.show(HERO_AUTHORED_QUIP);
-    _showSloganTimer(view.timer, false);
 }
-function _applyHeroSlogans(view, batch) {
-    if (!_heroSlogansCurrent(view) || batch?.ai !== true || !Number.isSafeInteger(batch.updated_at)
-        || batch.updated_at <= view.updatedAt || !Number.isSafeInteger(batch.next_at) || batch.next_at <= batch.updated_at) return false;
-    // The API also sends authored arrays on ai:false. Only a real, dated batch can replace either line.
-    const words = _cleanAudiences(batch.audiences);
-    // 12-19 (the owner: "make it so live streaming can be replaced with other terms that it automatically AI generates"):
-    // a batch may carry activities ("Live coding", "Robot racing" …), shown in place of "Live streaming" and moving on
-    // with each audience; without them the line keeps "Live streaming"
-    const acts = Array.isArray(batch.activities) ? batch.activities.filter((a) => typeof a === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} '&-]{1,30}$/u.test(a.trim())).map((a) => a.trim()) : [];
-    if (acts.length) view.activities = [...new Set(acts)];
-    const quips = Array.isArray(batch.quips) ? batch.quips.filter(q => typeof q === 'string' && q.trim() && q.length <= 120) : [];
-    if (!words.length && !quips.length) return false;
+function _applyHeroSlogans(view, input) {
+    if (!_heroSlogansCurrent(view)) return false;
+    const observed = input?.observed_at;
+    if (Number.isSafeInteger(observed) && observed < view.observedAt) return false;
+    const copy = view.copy;
+    const say = view.page.querySelector('#hero-say');
+    if (input?.state === 'disabled') {
+        if (Number.isSafeInteger(observed)) {
+            view.observedAt = observed;
+            if (copy.authored) copy.authored.dataset.heroObservedAt = String(observed);
+        }
+        if (view.withdrawn) return false;
+        view.withdrawn = true;
+        if (copy.authored) copy.authored.dataset.heroWithdrawn = 'true';
+        view.confirmed = false;
+        view.activities = [];
+        _stopHeroCopyTimers(copy);
+        for (const track of copy.tracks) {
+            track.next = null;
+            track.values = [];
+        }
+        copy.audience.show('');
+        if (copy.quip.node) copy.quip.show(copy.quip.node.dataset.authoredCopy);
+        say?.classList.remove('is-ai');
+        _syncHeroCopy(view);
+        startSloganCountdown(view, null);
+        return true;
+    }
+
+    const batch = OVHomeHeroCopy.parse(input);
+    if (!batch || batch.updated_at < view.updatedAt || (batch.updated_at === view.updatedAt && view.confirmed)
+        || (view.withdrawn && (!Number.isSafeInteger(observed) || observed <= view.observedAt))) return false;
+    view.withdrawn = false;
+    view.confirmed = true;
+    if (Number.isSafeInteger(observed)) view.observedAt = observed;
     view.updatedAt = batch.updated_at;
-    if (words.length) view.copy.audience.next = [...new Set(words)];
-    if (quips.length) view.copy.quip.next = [...new Set(quips)];
+    if (copy.authored) {
+        delete copy.authored.dataset.heroWithdrawn;
+        copy.authored.dataset.heroRevision = String(view.updatedAt);
+        copy.authored.dataset.heroObservedAt = String(view.observedAt);
+    }
+    view.activities = batch.activities;
+    for (const [track, values, fallback] of [
+        [copy.audience, batch.audiences, ''],
+        [copy.quip, batch.quips, copy.quip.node?.dataset.authoredCopy],
+    ]) {
+        if (!track.node) continue;
+        if (values.length) track.next = values;
+        else {
+            track.next = null;
+            track.values = [];
+            track.show(fallback);
+        }
+    }
     _syncHeroCopy(view);
     startSloganCountdown(view, batch.next_at);
-    _markHeroSay(view, batch);
+    say?.classList.toggle('is-ai', batch.quips.length > 0);
     return true;
 }
 
-// 12-19 (the owner, phone shot of the old hero: "You never finish improving"): the quip is a line from the AI in a card;
-// its thin bar is the time from this batch to the next, set once per batch (a CSS animation, no per-second writes),
-// resting at its place under Off.
-function _markHeroSay(view, batch) {
-    const say = view.page.querySelector('#hero-say');
-    if (!say) return;
-    say.classList.add('is-ai');
-    const bar = say.querySelector('.hero-say-bar');
-    if (!bar) return;
-    const span = batch.next_at - batch.updated_at, done = Math.min(Math.max(Date.now() - batch.updated_at, 0), span);
-    bar.style.setProperty('--p', (done / span).toFixed(4));
-    bar.style.animation = 'none';
-    void bar.offsetWidth;
-    bar.style.animation = `hero-say-bar ${span}ms linear -${done}ms both`;
-}
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
-    const view = _heroSloganView = { page, timer, updatedAt: 0, loading: true, clock: null, retry: null, overdue: null };
+    const view = _heroSloganView = {
+        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null,
+        chatCounts: {}, chatCountOutages: [], recentMessages: undefined,
+        loading: true, clock: null, retry: null, overdue: null,
+    };
     _mountHeroCopy(view);
+    view.updatedAt = Number(view.copy.authored?.dataset.heroRevision) || 0;
+    view.observedAt = Number(view.copy.authored?.dataset.heroObservedAt) || 0;
+    view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
-    startSloganCountdown(view, null);
-    // Cached stats/collage still paint immediately; never treat ordinary SWR bytes as a confirmed batch.
+    startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
+    // The cached collage can paint immediately. Stats from an earlier visit must
+    // not override this page's confirmed counts or turn unavailable into a number.
+    const request = ++view.statsRequest;
+    let receivedStats = false;
     try {
-        await apiSWR('/home/hero', (data) => { if (_heroSlogansCurrent(view)) _renderHeroData(data); }, {
+        await apiSWR('/home/hero?chat=fresh', (data, cached) => {
+            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments });
+        }, {
             ttl: 15 * 60 * 1000,
-            onFresh: (data) => _applyHeroSlogans(view, data?.slogans),
+            // The cached collage is compatible with earlier responses.
+            cachePath: '/home/hero',
+            // Even a byte-identical fresh response confirms the current counts.
+            onFresh: (data) => {
+                if (!_heroSlogansCurrent(view)) return;
+                receivedStats = _heroStatsObject(data?.stats);
+                let stats = null;
+                if (receivedStats) {
+                    const full = data.stats;
+                    const latest = _acceptHeroStatsResult(view, request);
+                    if (latest) view.liveStats = null;
+                    _rememberHeroChatStats(view, full, latest);
+
+                    // The full response builds the board. A delayed build may fill a field that
+                    // never had a confirmation, even when newer polls reported it as stale.
+                    const live = view.liveStats;
+                    stats = { ...full, ...live, recent: { ...full.recent, ...live?.recent } };
+                    const wrap = page.querySelector('#hero-stats');
+                    for (const key of HERO_CHAT_COUNT_KEYS) {
+                        if (Object.hasOwn(view.chatCounts, key)) {
+                            stats[key] = view.chatCounts[key];
+                        } else {
+                            const number = Number(wrap?.querySelector(`[data-stat="${key}"] .hero-stat-num`)?.dataset.n);
+                            stats[key] = Number.isFinite(number) ? number : null;
+                        }
+                    }
+                    const outages = view.chatCountOutages;
+                    if (outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')) stats.prevWeeklyActive = null;
+                    stats.recent.messages = outages.includes('chatMessages') ? null : view.recentMessages;
+                }
+                _renderHeroData({ ...data, stats });
+                if (stats) _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
+                _applyHeroSlogans(view, data?.slogans);
+            },
         });
     } catch { /* authored copy or a previously accepted batch stands */ }
-    finally { view.loading = false; }
+    finally {
+        view.loading = false;
+        // A cached collage can make apiSWR resolve even when the fresh request failed.
+        if (!receivedStats && _acceptHeroStatsResult(view, request)) {
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
+        }
+        // Recover the SSR counts through the live stats endpoint, even when the
+        // initial hero request failed and no cached stats were rendered.
+        if (_heroSlogansCurrent(view) && page.querySelector('#hero-stats .hero-stat-num')) _startHeroStatsLive();
+    }
 }
-// The hero is drawn from last visit's copy, then again when the fresh one lands (apiSWR). The collage places its cards
+// The collage can be drawn from last visit's data, then again when the fresh one lands (apiSWR). The collage places its cards
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';
@@ -1014,8 +1236,7 @@ function _renderHeroData(data) {
 }
 
 // Playful countdown and one bounded recovery loop for the current home view.
-const SLOGAN_OVERDUE_HIDE_MS = 10 * 60 * 1000;
-// Keep the first-paint slot the same size without announcing or drawing stale timer copy.
+// Hide stale timer copy and reclaim the space until there is a new countdown.
 function _showSloganTimer(el, visible) {
     if (!el) return;
     if (visible) {
@@ -1045,8 +1266,9 @@ function startSloganCountdown(view, nextAt) {
             if (view.updatedAt === previous) ensureRefreshPoll(Math.min(delay * 2, 300_000));
         }, delay);
     };
+    if (nextAt) el.dataset.nextAt = String(nextAt);
+    else delete el.dataset.nextAt;
     if (!nextAt) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
-    const pad = (n) => String(n).padStart(2, '0');
     const tick = () => {
         if (!_heroSlogansCurrent(view)) { _stopHeroSlogans(view); return; }
         const now = Date.now();
@@ -1054,31 +1276,29 @@ function startSloganCountdown(view, nextAt) {
         if (ms <= 0) {
             if (view.clock !== null) { clearInterval(view.clock); view.clock = null; }
             ensureRefreshPoll();
-            if (now - nextAt > SLOGAN_OVERDUE_HIDE_MS) {
+            if (now - nextAt > OVHomeHeroCopy.overdueHideMs) {
                 _showSloganTimer(el, false);
                 if (view.overdue !== null) { clearTimeout(view.overdue); view.overdue = null; }
                 return;
             }
             _showSloganTimer(el, true);
-            el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> brewing fresh slogans…`;
+            el.textContent = 'brewing fresh slogans…';
             if (view.overdue === null) {
-                view.overdue = setTimeout(tick, Math.max(1000, nextAt + SLOGAN_OVERDUE_HIDE_MS - now + 50));
+                view.overdue = setTimeout(tick, Math.max(1000, nextAt + OVHomeHeroCopy.overdueHideMs - now + 50));
             }
             return;
         }
         _showSloganTimer(el, true);
-        const s = Math.floor(ms / 1000) % 60, m = Math.floor(ms / 60000) % 60, h = Math.floor(ms / 3600000);
-        const clock = `${pad(h)}:${pad(m)}:${pad(s)}`;
-        // Rebuild the line once, then only touch the clock's text. Replacing the whole innerHTML every
-        // second re-created the icon element and was the largest remaining source of idle DOM churn
-        // on the home page (20 of 82 mutations in a 20s idle sample).
+        const clock = OVHomeHeroCopy.clock(ms);
+        // Keep one clock text node for the whole countdown.
         let b = el.querySelector('b[data-clock]');
-        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> new memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
+        if (!b) { el.innerHTML = `new memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
         if (b.firstChild && b.firstChild.nodeType === 3) { if (b.firstChild.data !== clock) b.firstChild.data = clock; }
         else b.textContent = clock;
     };
     tick();
     if (nextAt > Date.now()) view.clock = setInterval(tick, 1000);
+    ensureRefreshPoll();
 }
 
 // The "Streaming the way it should be" About block is collapsed by default — but expanded for
@@ -1422,7 +1642,8 @@ function _ovnetOpenMenu(line) {
     if (!menu) return;
     const bar = document.querySelector('.openvibe-navbar.ovnav-hide');
     if (bar) bar.classList.remove('ovnav-hide');
-    const still = document.documentElement.dataset.ovMotion === 'off' || (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const motion = document.documentElement.dataset.ovMotion;
+    const still = motion === 'off' || (motion !== 'full' && window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
     const press = () => {
         menu.classList.add('ovnet-point');
         setTimeout(() => { menu.classList.remove('ovnet-point'); }, 900);
@@ -1559,7 +1780,21 @@ function initHomeNetwork() {
     } catch { /* the built list stands */ }
 }
 
+// The apps row: in the page when the server drew "/"; fetched once for someone who came from another page of the site.
+async function _heroAppsRow() {
+    const place = document.getElementById('hero-apps');
+    if (!place || place.dataset.filled != null) return;
+    place.dataset.filled = '';
+    try {
+        const r = await fetch('/fragments/home-app-row.html');
+        if (!r.ok) throw new Error(String(r.status));
+        place.innerHTML = await r.text();   // our own server's markup, the same the page itself is sent with
+        window.OVAppRow?.mount(place.firstElementChild);
+    } catch { delete place.dataset.filled; }
+}
+
 async function loadHome() {
+    _heroAppsRow();
     initHomeNetwork();    // the OpenVibe network: every site, alive (no tabs: everything shows)
     demoteHomeIntroSections();
     void loadHomeChangelog();
@@ -1703,7 +1938,8 @@ function loadHomeFeedGlimpse() {
     if (state.scope === scope) return;
     state.scope = scope;
     let near = false, serial = 0, ownComments = null;
-    const wide = window.matchMedia('(min-width: 700px)');
+    // As many cards as fill whole rows of home.css's grid: 1 column (3), 2 or 3 columns (6), 4 columns from 1500 px (8).
+    const wide = window.matchMedia('(min-width: 700px)'), widest = window.matchMedia('(min-width: 1500px)');
     const live = () => !scope.disposed && list.isConnected && _homeIsActive();
     const wait = () => {
         section.hidden = false; list.classList.remove('is-ready');
@@ -1711,7 +1947,7 @@ function loadHomeFeedGlimpse() {
     };
     const mount = async () => {
         if (!near || !live()) return;
-        const id = ++serial, glimpse = wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        const id = ++serial, glimpse = widest.matches ? 8 : wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
         let entry = state.sizes.get(glimpse);
         if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
         if (!entry || list.firstElementChild !== entry.el) wait();
@@ -1753,6 +1989,7 @@ function loadHomeFeedGlimpse() {
         list.replaceChildren();
     });
     scope.listen(wide, 'change', mount);
+    scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
     wait();
     const start = () => { if (!near && live()) { near = true; void mount(); } };
@@ -1764,10 +2001,52 @@ function loadHomeFeedGlimpse() {
 }
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
+let _homePulseRequest = 0;
 async function loadHomePulse() {
-    try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
+    // 12-21 review: an older reply could land after a newer one and put back a name the newer one withheld, and a failed
+    // request after the kept copy expired left the last visit's credit up. Only the latest request may draw, and until it
+    // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
+    const request = ++_homePulseRequest;
+    const latest = () => request === _homePulseRequest;
+    const row = document.getElementById('home-moments-row');
+    homeMomentsWithhold(row);
+    try {
+        await apiSWR('/home/pulse', (pulse, cached) => {
+            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
+        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
+    } catch { /* keep the cached activity; the picks stay without a name */ }
 }
 function _renderHomePulse(p) {
+    /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
+     *  and the ink that reads on it: white or near-black, whichever keeps 4.5:1 on both ends of the face's gradient (the
+     *  colour, and the colour 22 % darker); a colour where neither does is darkened until white does (12-20 review: white
+     *  on a white profile colour was 1:1, on a drawn amber 1.8:1). */
+    function _faceTint(face, p) {
+        const hex = String((p && p.profile_color) || '');
+        let rgb;
+        if (/^#[0-9a-f]{6}$/i.test(hex)) rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+        else {
+            const name = String((p && (p.username || p.display_name || p.name)) || '');
+            let h = 0;
+            for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) % 360;
+            const sat = 0.62, li = 0.5, amp = sat * Math.min(li, 1 - li), k = (n) => (n + h / 30) % 12;
+            rgb = [0, 8, 4].map((n) => Math.round(255 * (li - amp * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1)))));
+        }
+        const lum = (c) => c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
+            .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const ratio = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const INK = 0.0056;   // #111
+        let white = 0, dark = 0;
+        for (let step = 0; step < 16; step++) {
+            const ends = [lum(rgb), lum(rgb.map((v) => v * 0.78))];
+            white = Math.min(...ends.map((L) => ratio(1, L)));
+            dark = Math.min(...ends.map((L) => ratio(L, INK)));
+            if (white >= 4.6 || dark >= 4.6) break;
+            rgb = rgb.map((v) => Math.round(v * 0.9));
+        }
+        face.style.setProperty('--face-tint', `rgb(${rgb.join(' ')})`);
+        face.classList.toggle('is-light', dark > white);
+    }
     if (!p) return;
 
     // The hero one-liner ("shipped 5m ago: …") is the network's shared view (openvibe-shared
@@ -1783,7 +2062,7 @@ function _renderHomePulse(p) {
         const number = Number(value);
         if (!Number.isFinite(number) || number <= 0) return;
         const card = document.createElement('a');
-        card.className = 'pulse-card pulse-fact-card' + (opts.compact ? ' is-compact' : '');
+        card.className = 'pulse-card pulse-fact-card';
         card.href = href;
         const k = document.createElement('span');
         k.className = 'pulse-kicker';
@@ -1805,13 +2084,41 @@ function _renderHomePulse(p) {
             face.classList.add('is-glyph');
         } else if (person.avatar_url) {
             const img = document.createElement('img');
-            img.src = person.avatar_url;
+            const avatar = String(person.avatar_url);
+            // Legacy Twitch pictures use the same image proxy as the home digest.
+            img.src = avatar.startsWith('https://static-cdn.jtvnw.net/')
+                ? `/api/img-proxy?url=${encodeURIComponent(avatar)}`
+                : ovImgW(avatar, 96);   // shown at 34 px: the whole 512 px picture was 80 KB, this is 4 (12-22)
             img.alt = '';
             img.loading = 'lazy';
-            img.onerror = () => { img.remove(); face.textContent = initial; };
+            // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
+            // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
+            // 12-22: the face keeps its colour until the picture is really there, shows the initial after a second, and asks
+            // once more after six; clocks run from the request (home-pulse-face-fallback-chrome.test.js says why).
+            const standIn = () => { if (!face.classList.contains('has-pic') && !face.querySelector('b')) { const b = document.createElement('b'); b.textContent = initial; face.prepend(b); } };
+            let late = 0, stuck = 0, started = false, seen = null, loaded = false;
+            const settle = () => { clearTimeout(late); clearTimeout(stuck); if (seen) seen.disconnect(); };
+            const shown = () => { loaded = true; settle(); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
+            const asked = () => {
+                if (started) return;
+                started = true;
+                late = setTimeout(standIn, 1000);
+                stuck = setTimeout(() => { if (img.isConnected && !loaded && !(img.complete && img.naturalWidth)) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
+            };
+            _faceTint(face, person);
+            img.onload = shown;
+            img.onerror = () => {
+                settle();
+                if (_wholeOnce(img, avatar)) { started = false; asked(); return; }
+                img.remove(); face.classList.remove('has-pic'); standIn();
+            };
             face.append(img);
-            face.classList.add('has-pic');
-        } else face.textContent = initial;
+            if (img.complete && img.naturalWidth) shown();
+            else if (typeof IntersectionObserver === 'function') {
+                seen = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) { seen.disconnect(); asked(); } });
+                seen.observe(img);
+            } else asked();
+        } else { face.textContent = initial; _faceTint(face, person); }
         const label = document.createElement('span');
         label.textContent = name;
         if (person.username && person.display_name && person.display_name.toLowerCase() !== person.username.toLowerCase()) label.title = '@' + person.username;
@@ -1826,7 +2133,7 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, ['viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -1836,7 +2143,7 @@ function _renderHomePulse(p) {
         const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
         const peak = Number(wrapped.peak_viewers) || 0;
         const ago = typeof timeAgo === 'function' ? timeAgo(wrapped.ended_at) : '';
-        add('JUST WRAPPED', wrapped, sec, ['live', ago ? `ended ${ago}` : '', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
+        add('JUST WRAPPED', wrapped, sec, [ago ? `ended ${ago}` : 'live', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
             '/@' + encodeURIComponent(wrapped.username), { big: h ? `${h} h ${m} m` : `${Math.max(1, m)} min` });
     }
     const day = p.streamsDay;
@@ -1889,7 +2196,7 @@ function _renderHomePulse(p) {
         at.setUTCHours(Number(peakHour.hour_utc), 0, 0, 0);
         const local = at.toLocaleTimeString([], { hour: 'numeric' });
         add('BUSIEST HOUR', { name: 'This week' }, Number(peakHour.viewers),
-            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, '/stats', { icon: 'clock', big: local });
+            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, 'https://openvibe.network/stats#h-live', { icon: 'clock', big: local });
     }
     const longest = p.longestStream;
     if (longest && longest.username && Number(longest.seconds) > 0) {
@@ -1901,7 +2208,7 @@ function _renderHomePulse(p) {
     }
     const days = p.mostDaysLive;
     if (days && days.username && Number(days.days) >= 2) {
-        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7`, compact: true });
+        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7` });
     }
     const rising = p.risingChannel;
     if (rising && rising.username && Number(rising.follows) > 0) {
@@ -1959,13 +2266,7 @@ function _renderHomePulse(p) {
     const momentsSection = document.getElementById('home-moments-section');
     if (momentsRow && momentsSection) {
         const ms = (p.moments || []).filter(m => m.thumbnail);
-        // The pulse is drawn twice (kept copy, then fresh): the same picks keep the row, and the cards it has loaded since.
-        const picks = ms.map((m) => m.href).join('|');
-        if (momentsRow.dataset.picks !== picks || !momentsRow.childElementCount) {
-            momentsRow.dataset.picks = picks;
-            momentsRow.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
-            homeMomentsStart(momentsRow, ms);
-        }
+        homeMomentsPicks(momentsRow, ms);
         momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail)') || ms.length ? '' : 'none';
         // Hidden scrollbar, snap, arrows, position bar (public/js/ov-rail.js). Idempotent.
         if (window.OVRail) OVRail.attach(momentsRow, { label: 'AI Moments' });
@@ -2016,14 +2317,48 @@ function homeMomentCard({ title, image, href, who, label }) {
     t.className = 'moment-title';
     t.textContent = title || 'AI Moment';
     o.appendChild(t);
-    if (who) {
-        const u = document.createElement('div');
+    a.appendChild(o);
+    homeMomentWho(a, who);
+    return a;
+}
+/** A card's credit line: set, renamed, or gone when nobody is known any more. */
+function homeMomentWho(card, who) {
+    const o = card.querySelector('.moment-overlay');
+    if (!o) return;
+    let u = o.querySelector('.moment-user');
+    if (!who) { if (u) u.remove(); return; }
+    if (!u) {
+        u = document.createElement('div');
         u.className = 'moment-user';
-        u.textContent = who;
         o.appendChild(u);
     }
-    a.appendChild(o);
-    return a;
+    if (u.textContent !== who) u.textContent = who;
+}
+/**
+ * The AI's picks at the head of the row. The pulse is drawn twice (kept copy, then fresh) and again on every warm visit:
+ * the same picks keep the row, the feed cards it has loaded since and the focus, but each pick's credit follows the
+ * fresh answer (12-21 review: a rename, an owner newly known, or an owner no longer known, kept the old line).
+ */
+function homeMomentsPicks(row, ms) {
+    const picks = ms.map((m) => m.href).join('|');
+    if (row.dataset.picks !== picks || !row.childElementCount) {
+        row.dataset.picks = picks;
+        row.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
+        homeMomentsStart(row, ms);
+        return;
+    }
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    ms.forEach((m, i) => {
+        const card = cards[i];
+        if (card && card.getAttribute('href') === m.href) homeMomentWho(card, m.display_name || m.username || '');
+    });
+}
+/** The AI picks keep their cards, nodes and focus, but lose their credit line until a fresh answer names them again. */
+function homeMomentsWithhold(row) {
+    if (!row || !row.dataset.picks) return;
+    const hrefs = row.dataset.picks.split('|');
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    hrefs.forEach((href, i) => { if (cards[i] && cards[i].getAttribute('href') === href) homeMomentWho(cards[i], ''); });
 }
 /** A feed item as a moment card's fields, or null (no picture, or already shown). */
 function _homeMomentFromFeed(i) {
@@ -2169,8 +2504,8 @@ function renderRecentlyOnline(containerId, streamers, append) {
         face.addEventListener('contextmenu', (e) => ovUserMenu(e));
         face.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ovUserMenu(e); } });
         if (s.avatar_url) {
-            const img = el('img'); img.src = s.avatar_url; img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
-            img.onerror = () => img.remove(); face.append(img);
+            const img = el('img'); img.src = ovImgW(s.avatar_url, 160); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
+            img.onerror = () => { if (!_wholeOnce(img, s.avatar_url)) img.remove(); }; face.append(img);
         }
         const who = el('span', 'recent-streamer-who');
         // Their name as they set it, wearing what they have equipped (12-15); the @handle on hover when it differs.
@@ -2424,8 +2759,9 @@ async function loadHomeClips(opts) {
             homeRailLoaded(rail, offset, clips.length, data.total);
             renderHomePagination('home-clips-pagination', rail);
         };
-        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail).
-        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0`, render, { ttl: 180000 });
+        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail). spread=recording: at
+        // most two clips of one recording in the first eight, the same order on every page (server/media-proxy/clip-spread.js).
+        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0&spread=recording`, render, { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -2603,7 +2939,7 @@ function _livePill(s) {
     const n = _liveWatching(s);
     const ai = _liveAi(s);
     const words = `Live, ${n} watching${ai > 0 ? ` · ${ai} AI` : ''}`;
-    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
+    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><i class="fa-solid fa-user-group" aria-hidden="true"></i><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
 }
 
 /**
@@ -3188,6 +3524,7 @@ function renderHomePagination(containerId, rail) {
 }
 
 /** Home "Recent Changes": Live's deployed changes grouped by day, drawn by the shared view. */
+const HOME_BUMP_TITLE = /^(?:openvibe-[a-z][a-z0-9-]* v\d+\.\d+\.\d+[0-9A-Za-z.+-]* \(was [^()]+\)|CI: pin the OpenVibe\.Shared security workflow at [0-9a-f]{7,40})(?: \(#\d+\))?$/;
 async function loadHomeChangelog() {
     const container = document.getElementById('home-changelog');
     if (!container) return;
@@ -3195,9 +3532,14 @@ async function loadHomeChangelog() {
     if (!shipped) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
     shipped.scan(document);   // the hero one-liner
     try {
-        const res = await fetch(`${shipped.API}?service=live&limit=15`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
-        const data = res.ok ? await res.json() : null;
-        const entries = data && Array.isArray(data.entries) ? data.entries : [];
+        const res = await fetch(`${shipped.API}?service=live&limit=40`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
+        if (!res.ok) throw new Error(`changelog ${res.status}`);   // a failed read is "not available", never "no changes"
+        const data = await res.json();
+        // Library bumps ("openvibe-sdk v0.243.0 (was v0.242.0)") are not news (the owner, 12-24): an entry the feed marks
+        // internal, or whose whole title is a pin bot's (server/chat/deploy-notice.js BUMP_TITLE, the chat line's rule),
+        // is left out. A title that goes on past the bump is a real change; /updates keeps every commit.
+        const bump = (e) => Boolean(e && (e.kind === 'internal' || HOME_BUMP_TITLE.test(String(e.subject || '').trim())));
+        const entries = (data && Array.isArray(data.entries) ? data.entries : []).filter((e) => !bump(e)).slice(0, 15);
         container.textContent = '';
         if (!entries.length) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">No recent changes.</p>'; return; }
         container.classList.add('ov-shipped-log');

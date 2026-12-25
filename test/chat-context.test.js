@@ -53,7 +53,7 @@ const network = http.createServer((req, res) => {
 // Chat's internal read API (roadmap T3 J4b): Live reads stats, queues, history and sounds through
 // these. The stub answers from Live's own tables (emulating Chat's copy) so the seeds apply, and
 // `readState.down` fails every read the way a Chat outage does.
-const readState = { down: false, soundAssetDown: false, relayOnly: [], msgById: 0, firstChatCalls: 0, firstChatsCalls: 0, dmBlocked: false, blockStateDown: false };
+const readState = { down: false, soundAssetDown: false, relayOnly: [], scopeReads: 0, scopeStatus: 200, scopeReply: null, firstChatCalls: 0, firstChatsCalls: 0, dmBlocked: false, blockStateDown: false };
 async function readReply(req, res, raw) {
     const url = String(req.url);
     const path = url.split('?')[0];
@@ -119,16 +119,30 @@ async function readReply(req, res, raw) {
         return ok({ first: !r });
     }
     if (path === '/internal/chat/messages') {
-        if (q.get('id') != null) readState.msgById++;
         const filters = ['channel_user_id', 'stream_id', 'user_id', 'anon_id', 'username', 'id'].filter((k) => q.get(k) != null);
         if (filters.length !== 1) { res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: 'Give exactly one filter' })); return true; }
         const col = filters[0];
-        const where = [`${col} = ?`, 'is_deleted = 0'];
+        const where = [`${col} = ?`, 'is_deleted = 0', 'is_filtered = 0', '(auto_delete_at IS NULL OR auto_delete_at > ov_now())'];
         const params = [param(col, q.get(col))];
         if (q.get('types')) { const types = q.get('types').split(','); where.push(`message_type IN (${types.map(() => '?').join(',')})`); params.push(...types); }
         const rows = await d2.all(`SELECT id, user_id, anon_id, username, message, message_type, is_global, stream_id, channel_user_id, source_platform, timestamp
             FROM chat_messages WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`, [...params, Number(q.get('limit') || 100)]);
         return ok({ messages: rows, max_id: rows.length ? Number(rows[0].id) : null });
+    }
+    if (path === '/internal/chat/moderation/message-scope') {
+        readState.scopeReads++;
+        const claims = jwt.decode(req.headers.authorization.slice('Bearer '.length));
+        assert.strictEqual(claims.sub, 'svc:live');
+        assert.ok(claims.cap.includes('chat.moderation.write'));
+        assert.ok(claims.aud.includes('openvibe.chat'));
+        if (readState.scopeStatus !== 200) {
+            res.statusCode = readState.scopeStatus;
+            res.end(JSON.stringify({ ok: false, error: 'scope unavailable' }));
+            return true;
+        }
+        if (readState.scopeReply) { res.end(JSON.stringify(readState.scopeReply)); return true; }
+        const row = await d2.get('SELECT id, stream_id, channel_user_id FROM chat_messages WHERE id = ? AND is_deleted = 0', [Number(q.get('id'))]);
+        return ok({ scope: row ? { id: Number(row.id), stream_id: row.stream_id == null ? null : Number(row.stream_id), channel_user_id: row.channel_user_id == null ? null : Number(row.channel_user_id) } : null });
     }
     if (path === '/internal/chat/moderation/pending-ip') {
         const rows = await d2.all("SELECT * FROM pending_ip_messages WHERE channel_id = ? AND status = 'pending' ORDER BY id LIMIT ?", [Number(q.get('channel_id')), Number(q.get('limit') || 50)]);
@@ -186,7 +200,13 @@ const chat = http.createServer((req, res) => {
         assert.ok(!String(req.url).startsWith('/internal/live/'), 'nothing goes over the old bridge');
         const im = String(req.url).match(/^\/internal\/chat\/(messages|events|moderation|invalidate)$/);
         if (im) {
-            ingressCalls.push({ family: im[1], body: JSON.parse(raw || '{}') });
+            const body = JSON.parse(raw || '{}');
+            ingressCalls.push({ family: im[1], body });
+            if (im[1] === 'moderation' && body.action === 'delete-message') {
+                const d2 = require('../server/db/database');
+                const changed = await d2.run('UPDATE chat_messages SET is_deleted = 1 WHERE id = ? AND is_deleted = 0', [body.id]);
+                return res.end(JSON.stringify({ ok: true, ids: changed.changes ? [body.id] : [] }));
+            }
             return res.end(JSON.stringify({ ok: true }));
         }
         if (req.url === '/internal/chat/presence') {
@@ -262,7 +282,7 @@ const waitFor = async (pred, what, ms = 3000) => {
             id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             stream_id INTEGER, channel_user_id INTEGER, user_id INTEGER, anon_id TEXT, username TEXT,
             message TEXT, message_type TEXT DEFAULT 'chat', is_global INTEGER DEFAULT 0,
-            is_deleted INTEGER DEFAULT 0, source_platform TEXT, metadata TEXT,
+            is_deleted INTEGER DEFAULT 0, is_filtered INTEGER DEFAULT 0, source_platform TEXT, metadata TEXT,
             timestamp DATETIME DEFAULT ov_now(), auto_delete_at DATETIME
         );
         CREATE TABLE IF NOT EXISTS stream_first_chats (
@@ -308,6 +328,8 @@ const waitFor = async (pred, what, ms = 3000) => {
     await db.createChannel({ user_id: streamer, title: 'Streamer TV' });
     const channel = await db.getChannelByUserId(streamer);
     const streamId = Number((await db.createStream({ user_id: streamer, channel_id: channel.id, title: 'Live now' })).lastInsertRowid);
+    const broadcastRoot = streamId - 1;
+    await d.prepare('UPDATE streams SET broadcast_id = ? WHERE id = ?').run(broadcastRoot, streamId);
     await d.prepare('INSERT INTO channel_moderators (channel_id, user_id, added_by) VALUES (?, ?, ?)').run(channel.id, mod, streamer);
     await d.prepare('INSERT INTO follows (follower_id, streamer_id) VALUES (?, ?)').run(viewer, streamer);
     await db.setSetting('tts_enabled', 'true');
@@ -384,11 +406,50 @@ const waitFor = async (pred, what, ms = 3000) => {
         // 4. Streams, channel policy (language; settings and moderator ids are Chat's now), follows, bans with version.
         const s = (await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body;
         assert.strictEqual(s.stream.user_id, streamer);
+        assert.strictEqual(Number(s.stream.broadcast_id), broadcastRoot, 'stream projection carries the durable broadcast chain id for Chat stream events');
         assert.strictEqual(s.owner.username, 'streamer');
         assert.strictEqual(s.channel.id, channel.id);
         assert.ok(!('stream_key' in s.stream));
+        const pageRows = (await call('GET', '/internal/chat-context/streams?after_id=0&limit=1000', { token: READ })).body.rows;
+        assert.strictEqual(Number(pageRows.find((r) => r.id === streamId).broadcast_id), broadcastRoot, 'paged stream projection also carries broadcast_id');
         const active = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
-        assert.ok(active.some((r) => r.id === streamId && r.is_live === 1));
+        assert.ok(active.some((r) => r.id === streamId && r.is_live === 1 && Number(r.broadcast_id) === broadcastRoot));
+        // Unlisted (OpenVibe.Live#1884): every stream is still answered (rooms, relays and read aloud need it), and each
+        // row says whether its slot is unlisted, so Chat's public places can leave it out. A stream on no slot is listed.
+        {
+            assert.strictEqual(s.stream.unlisted, 0, 'a stream on no slot is listed');
+            const hider = await mkUser('hider', 'streamer');
+            const slot = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (?, 'quiet', 'Quiet', 'sk_quiet') RETURNING id", [hider])).lastInsertRowid);
+            const hidden = Number((await db.createStream({ user_id: hider, managed_stream_id: slot, title: 'By link only' })).lastInsertRowid);
+            const read = async () => {
+                const one = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body;
+                const page = (await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0];
+                const live = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows.find((r) => r.id === hidden);
+                const ms = (await call('GET', `/internal/chat-context/managed-streams?after_id=${slot - 1}&limit=1`, { token: READ })).body.rows[0];
+                assert.ok(live, 'an unlisted stream stays in the live rows: its room and relays keep working');
+                assert.ok(!('stream_key' in ms), 'the slot projection carries no stream key');
+                return [one.stream.unlisted, one.managed_stream.unlisted, page.unlisted, live.unlisted, ms.unlisted];
+            };
+            assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'a listed slot reads 0 everywhere');
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]);
+            assert.deepStrictEqual(await read(), [1, 1, 1, 1, 1], 'the slot switched to unlisted reads 1 at once, on the stream it already runs too');
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body.stream.unlisted, 0, 'another slot is untouched');
+            await db.run('UPDATE managed_streams SET unlisted = false WHERE id = ?', [slot]);
+            assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'switched back, it is listed again');
+            await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [hidden]);
+            // The slot deleted while unlisted (migration 0079): its past session stays unlisted, it does not come back as
+            // listed; a listed slot deleted leaves its session listed.
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]);
+            const open = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (?, 'open', 'Open', 'sk_open') RETURNING id", [hider])).lastInsertRowid);
+            const shown = Number((await db.createStream({ user_id: hider, managed_stream_id: open, title: 'For all' })).lastInsertRowid);
+            await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [shown]);
+            await db.deleteManagedStream(slot, hider); await db.deleteManagedStream(open, hider);
+            const gone = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body;
+            assert.deepStrictEqual([gone.stream.managed_stream_id, gone.managed_stream], [null, null], 'the slot is gone');
+            assert.strictEqual(gone.stream.unlisted, 1, 'a deleted unlisted slot leaves its session unlisted');
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0].unlisted, 1);
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${shown}`, { token: READ })).body.stream.unlisted, 0, 'a deleted listed slot leaves its session listed');
+        }
         const policy = (await call('GET', `/internal/chat-context/channels/${channel.id}/policy`, { token: READ })).body;
         // OpenVibe.Chat owns channel_moderation_settings/channel_moderators (roadmap T3) and reads them
         // locally; Live answers only the channel row and the language it owns.
@@ -572,7 +633,6 @@ const waitFor = async (pred, what, ms = 3000) => {
             readState.down = true;
             chatReads._reset();
             await assert.rejects(chatReads.pendingIp(channel.id, { limit: 5 }), (e) => e.unavailable === true);
-            await assert.rejects(chatReads.messageById(m1), (e) => e.unavailable === true);
             readState.down = false;
             chatReads._reset();
 
@@ -636,9 +696,64 @@ const waitFor = async (pred, what, ms = 3000) => {
             const s120 = await d2.get("SELECT media_asset_id FROM channel_sounds WHERE command = 's120'");
             assert.ok(s120.media_asset_id, 'the paged sound was recorded as uploaded');
 
+            // Ordinary history hides filtered and expired lines. The mounted Live delete route
+            // uses only Chat's fresh scope and must still delete those from the correct stream/channel.
+            const scoped = async (stream, owner, filtered, expires) => Number((await d2.run(
+                'INSERT INTO chat_messages (stream_id, channel_user_id, user_id, username, message, is_filtered, auto_delete_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id',
+                [stream, owner, viewer, 'viewer', 'fixture scope only', filtered, expires])).lastInsertRowid);
+            const filtered = await scoped(streamId, streamer, 1, null);
+            const expired = await scoped(null, streamer, 0, '2000-01-01 00:00:00');
+            const outsider = await scoped(null, viewer, 1, null);
+            await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id) VALUES (?, 'network', ?)").run(streamer, String(streamer));
+            const streamerToken = jwt.sign({ sub: String(streamer), username: 'streamer', role: 'streamer' }, keys.privateKey, { algorithm: 'RS256', issuer: ISS, expiresIn: 300 });
+            const remove = (id) => call('POST', '/api/mod/delete-message', { token: streamerToken, body: { message_id: id } });
+            const client = require('../server/chat/chat-client');
+            const gone = async (id) => Number((await d2.get('SELECT is_deleted FROM chat_messages WHERE id = ?', [id])).is_deleted);
+            const writes = () => ingressCalls.filter(({ family }) => family === 'moderation').length;
+            const initialWriteCount = writes();
+            for (const id of [filtered, expired, outsider]) assert.deepStrictEqual((await client.readMessages({ id })).messages, []);
+            const denied = await remove(outsider);
+            assert.deepStrictEqual([denied.status, denied.body], [404, { error: 'Message not found' }],
+                'out-of-scope selection is refused before write');
+            assert.strictEqual(await gone(outsider), 0);
+            for (const code of [401, 403, 404, 503]) {
+                readState.scopeStatus = code;
+                assert.strictEqual((await remove(filtered)).status, 503, 'upstream ' + code + ' is not an absent row');
+                assert.strictEqual(await gone(filtered), 0);
+            }
+            readState.scopeStatus = 200;
+            for (const bad of [{ ok: true }, { ok: true, scope: { id: expired, stream_id: streamId, channel_user_id: streamer } }]) {
+                readState.scopeReply = bad;
+                assert.strictEqual((await remove(filtered)).status, 503, 'invalid scope cannot authorize a write');
+                assert.strictEqual(await gone(filtered), 0);
+            }
+            readState.scopeReply = null;
+            const missing = await remove(999999990);
+            assert.deepStrictEqual([missing.status, missing.body], [404, { error: 'Message not found' }]);
+            assert.strictEqual((await remove(filtered + 'a')).status, 400);
+            assert.strictEqual(writes(), initialWriteCount);
+            for (const id of [filtered, expired]) {
+                const deleted = await remove(String(id));
+                assert.strictEqual(deleted.status, 200, JSON.stringify(deleted.body));
+                assert.deepStrictEqual(deleted.body.ids, [id]);
+                assert.strictEqual(await gone(id), 1);
+                assert.deepStrictEqual((await client.readMessages({ id })).messages, []);
+                assert.strictEqual((await remove(id)).status, 404, 'a deleted row is not returned by a fresh scope read');
+                const audit = ingressCalls.find(({ body }) => body.action === 'log' && body.action_type === 'message_delete' && body.details?.message_id === id);
+                assert.ok(audit, 'audit keeps the message id');
+                assert.strictEqual(audit.body.target_user_id, undefined, 'Live does not receive the author in the scope lookup');
+            }
+
+            await d.prepare("DELETE FROM linked_accounts WHERE user_id = ? AND service = 'network' AND service_user_id = ?").run(streamer, String(streamer));
+
             // (4)(6) The console routes: a text-only search says 501 and usernames match exactly; a
             // Chat outage answers 503 from every queue route, never an empty page or a 404.
             const adminToken = jwt.sign({ sub: String(admin), username: 'admin2', role: 'admin' }, keys.privateKey, { algorithm: 'RS256', issuer: ISS, expiresIn: 300 });
+            const globalId = await scoped(null, null, 1, null);
+            const staffDeletion = await call('POST', '/api/mod/delete-message', { token: adminToken, body: { message_id: globalId } });
+            assert.deepStrictEqual([staffDeletion.status, staffDeletion.body.ids], [200, [globalId]],
+                'site staff can still delete a stored global message');
+            assert.strictEqual(await gone(globalId), 1);
             const modGet = (path) => call('GET', `/api/mod${path}`, { token: adminToken });
             const textOnly = await modGet('/chat/search?q=hello');
             assert.strictEqual(textOnly.status, 501);
@@ -667,14 +782,14 @@ const waitFor = async (pred, what, ms = 3000) => {
             // backoff: a ttl:0 / strict read always reaches Chat.
             readState.down = true;
             chatReads._reset();
-            await assert.rejects(chatReads.messageById(m1), (e) => e.unavailable === true, 'a live read 503s while Chat is down');
+            await assert.rejects(chatReads.moderationMessageScope(m1), (e) => e.unavailable === true, 'a live read 503s while Chat is down');
             readState.down = false;
-            assert.ok(await chatReads.messageById(m1), 'the next live read reaches Chat, not a cooling 503');
+            assert.ok(await chatReads.moderationMessageScope(m1), 'the next live read reaches Chat, not a cooling 503');
 
             // (2) A live (ttl 0) read never shares another read's in-flight request.
-            readState.msgById = 0;
-            await Promise.all([chatReads.messageById(m1), chatReads.messageById(m1)]);
-            assert.strictEqual(readState.msgById, 2, 'two concurrent ttl:0 reads both reach Chat');
+            readState.scopeReads = 0;
+            await Promise.all([chatReads.moderationMessageScope(m1), chatReads.moderationMessageScope(m1)]);
+            assert.strictEqual(readState.scopeReads, 2, 'two concurrent ttl:0 reads both reach Chat');
 
             // (3) A Chat failure is remembered through the same bounded setter as a good value.
             chatReads._reset();

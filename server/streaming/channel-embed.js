@@ -52,7 +52,7 @@ const LOADER_CSS = '.player-loader-shell{position:absolute;inset:0;display:grid;
     + '@media (prefers-reduced-motion:reduce){.player-loader-title{animation:none}}';
 function html(origins = FALLBACK_SITES) {
     const originData = escHtml(JSON.stringify(origins.filter((o) => o !== "'self'")));
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Live channel</title><style>*{box-sizing:border-box}${LOADER_CSS}html,body,#video-container{margin:0;width:100%;height:100%;background:#000;color:#fff;font:14px system-ui;overflow:hidden}#video-container{position:relative;display:grid;place-items:center}#video-canvas,#video-element{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}.video-placeholder{position:absolute;inset:0;z-index:1}.badge{position:absolute;top:10px;left:10px;background:#e11d48;border-radius:4px;padding:3px 7px;font-size:12px;font-weight:700;z-index:5}#offline{display:none;text-align:center;padding:24px}#offline img{width:64px;height:64px;border-radius:50%;object-fit:cover}#offline strong{display:block;margin-top:12px}#gate{display:none;position:absolute;inset:0;z-index:10;background:#111;place-content:center;text-align:center;padding:22px}#gate button{padding:10px 16px;min-height:44px}.player-internals{display:none!important}</style></head><body><main id="video-container" class="video-container" data-ov-embed-origins="${originData}"><div class="video-placeholder" style="display:none"></div><canvas id="video-canvas" style="display:none"></canvas><video id="video-element" playsinline muted autoplay style="display:none"></video><span id="live" class="badge" hidden>LIVE</span><div id="offline"></div><section id="gate"><h2>18+ content</h2><p>You must be 18 or older to view this stream.</p><button id="continue">I'm 18+ — Continue</button></section><div class="player-internals" aria-hidden="true"><button id="btn-play-pause"></button><button id="btn-volume" class="volume"></button><input id="volume-slider" type="range" value="75"><button id="btn-fullscreen"></button><button id="btn-clip"></button></div></main><script src="/js/dvr-time.js" defer></script><script src="/js/stream-player.js" defer></script><script src="/js/channel-embed.js" defer></script></body></html>`;
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Live channel</title><style>*{box-sizing:border-box}${LOADER_CSS}html,body,#video-container{margin:0;width:100%;height:100%;background:#000;color:#fff;font:14px system-ui;overflow:hidden}#video-container{position:relative;display:grid;place-items:center}#video-canvas,#video-element{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}.video-placeholder{position:absolute;inset:0;z-index:1}.badge{position:absolute;top:10px;left:10px;background:#e11d48;border-radius:4px;padding:3px 7px;font-size:12px;font-weight:700;z-index:5}.unmute-overlay{position:absolute;inset:0;z-index:2;cursor:pointer}.unmute-pill{position:absolute;left:12px;bottom:12px;z-index:3;display:flex;align-items:center;gap:6px;min-height:44px;padding:6px 12px;border:0;border-radius:999px;background:#242424;color:#fff;font:inherit;cursor:pointer}#offline{display:none;text-align:center;padding:24px}#offline img{width:64px;height:64px;border-radius:50%;object-fit:cover}#offline strong{display:block;margin-top:12px}#gate{display:none;position:absolute;inset:0;z-index:10;background:#111;place-content:center;text-align:center;padding:22px}#gate button{padding:10px 16px;min-height:44px}.player-internals{display:none!important}</style></head><body><main id="video-container" class="video-container" data-ov-embed-origins="${originData}"><div class="video-placeholder" style="display:none"></div><canvas id="video-canvas" style="display:none"></canvas><video id="video-element" playsinline muted autoplay style="display:none"></video><span id="live" class="badge" hidden>LIVE</span><div id="offline"></div><section id="gate"><h2>18+ content</h2><p>You must be 18 or older to view this stream.</p><button id="continue">I'm 18+ — Continue</button></section><div class="player-internals" aria-hidden="true"><button id="btn-play-pause"></button><button id="btn-volume" class="volume"></button><input id="volume-slider" type="range" value="75"><button id="btn-fullscreen"></button><button id="btn-clip"></button></div></main><script src="/js/dvr-time.js" defer></script><script src="/js/stream-player.js" defer></script><script src="/js/channel-embed.js" defer></script></body></html>`;
 }
 async function page(req, res) {
     const username = String(req.params.username || '').replace(/^@/, '');
@@ -63,7 +63,8 @@ async function page(req, res) {
     const origins = await frameSites();
     res.set('Content-Security-Policy', `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors ${origins.join(' ')}; base-uri 'none'; form-action 'none'`);
     applyStandaloneCsp(res, 'embed');
-    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html').send(html(origins));
+    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex');
+    res.type('html').send(await require('../auth/ai-training').signal(res, html(origins), channel.user_id || channel.id));
 }
 /**
  * A stream's popout (12-02, the owner: "a popout version of the stream … not include any of the chat or page javascript
@@ -75,10 +76,29 @@ async function page(req, res) {
  */
 const SLOT_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,39}$/;
 const VOLUME_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9v6h4l5 4V5L8 9z"/><path class="pv-wave" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/><path class="pv-x" d="M16 9l5 6M21 9l-5 6"/></svg>';
-function popoutHtml({ username, slot = null, title = '' }) {
+/**
+ * The popout as a clean overlay (plan 176, the owner 12-18: a documented transparent mode for an OBS or browser overlay,
+ * apart from the controls and from signing in). ?overlay=1 shows the picture alone on a clear ground: no black frame, no
+ * loading card, no "Tap for sound" pill, no notes over the picture and no offline line. ?controls=0 hides the volume
+ * control (keys still work); either works without the other. Neither reads a session, so a browser source that is not
+ * signed in gets the same page; the 18+ question still shows, since it is not ours to skip. Both are off by default and
+ * are classes on <html> from the server, so the first paint is already clean.
+ */
+function presentation(query) {
+    const q = query && typeof query === 'object' ? query : {};
+    const one = (v) => String(Array.isArray(v) ? v[0] : v == null ? '' : v);
+    return { overlay: one(q.overlay) === '1', controls: one(q.controls) !== '0' };
+}
+const OVERLAY_CSS = 'html.pv-overlay,.pv-overlay body,.pv-overlay #video-container{background:transparent}'
+    + '.pv-overlay .video-placeholder,.pv-overlay #offline,.pv-overlay .unmute-overlay,.pv-overlay .unmute-pill,.pv-overlay .camera-paused-note,'
+    + '.pv-overlay .dvr-reconnecting,.pv-overlay #reconnecting-indicator{display:none!important}'
+    + '.pv-bare .pv{display:none!important}.pv-bare body{cursor:none}';
+function popoutHtml({ username, slot = null, title = '', overlay = false, controls = true }) {
     const label = slot ? `${username}/${slot.slug || slot.id}` : username;
-    const cfg = escHtml(JSON.stringify({ username, slotId: slot ? slot.id : null, label: `@${label}` }));
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${escHtml(title || `@${label}`)} · OpenVibe Live</title>`
+    // slotRef: what the player's read names the slot by (its name, which an unlisted slot opens by; else its number).
+    const cfg = escHtml(JSON.stringify({ username, slotId: slot ? slot.id : null, slotRef: slot ? String(slot.slug || slot.id) : null, label: `@${label}` }));
+    const modes = [overlay && 'pv-overlay', !controls && 'pv-bare'].filter(Boolean).join(' ');
+    return `<!doctype html><html lang="en"${modes ? ` class="${modes}"` : ''}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${escHtml(title || `@${label}`)} · OpenVibe Live</title>`
         + '<style>*{box-sizing:border-box}' + LOADER_CSS + 'html,body,#video-container{margin:0;width:100%;height:100%;background:#000;color:#fff;font:14px system-ui,sans-serif;overflow:hidden}'
         + '#video-container{position:relative;display:grid;place-items:center}#video-canvas,#video-element{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}'
         + '.video-placeholder{position:absolute;inset:0;z-index:1}.player-internals{display:none!important}'
@@ -94,7 +114,7 @@ function popoutHtml({ username, slot = null, title = '' }) {
         + '.pv input{width:min(140px,28vw);accent-color:#fff;cursor:pointer}'
         + '.pv :focus-visible{outline:2px solid #fff;outline-offset:2px}'
         + '.pv-fill #video-canvas,.pv-fill #video-element{object-fit:cover}'
-        + 'html.pv-clear,.pv-clear body,.pv-clear #video-container{background:transparent}'
+        + 'html.pv-clear,.pv-clear body,.pv-clear #video-container{background:transparent}' + OVERLAY_CSS
         + '@media (prefers-reduced-motion:reduce){.pv{transition:none}}</style></head>'
         + `<body><main id="video-container" class="video-container" data-ov-popout="${cfg}"><div class="video-placeholder" style="display:none"></div>`
         + '<canvas id="video-canvas" style="display:none"></canvas><video id="video-element" playsinline autoplay style="display:none"></video>'
@@ -115,14 +135,16 @@ async function popout(req, res) {
     let slot = null;
     if (slotParam != null) {
         slot = /^\d+$/.test(slotParam)
-            ? await db.get('SELECT id, slug, title FROM managed_streams WHERE user_id = ? AND id = ?', [user.id, Number(slotParam)]).catch(() => null)
-            : await db.get('SELECT id, slug, title FROM managed_streams WHERE user_id = ? AND lower(slug) = lower(?)', [user.id, slotParam]).catch(() => null);
-        if (!slot) return res.sendStatus(404);
+            ? await db.get('SELECT id, slug, title, COALESCE(unlisted, false) AS unlisted FROM managed_streams WHERE user_id = ? AND id = ?', [user.id, Number(slotParam)]).catch(() => null)
+            : await db.get('SELECT id, slug, title, COALESCE(unlisted, false) AS unlisted FROM managed_streams WHERE user_id = ? AND lower(slug) = lower(?)', [user.id, slotParam]).catch(() => null);
+        // A named unlisted slot opens by its name only: by its number (it counts up) this page would tell the name.
+        if (!slot || (slot.unlisted && !db.unlistedSlotOpens(slot, slotParam))) return res.sendStatus(404);
     }
     res.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors *; base-uri 'none'; form-action 'none'");
     applyStandaloneCsp(res, 'popout');
-    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html')
-        .send(popoutHtml({ username: user.username, slot, title: slot ? slot.title : (user.display_name || user.username) }));
+    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex');
+    const body = popoutHtml({ username: user.username, slot, title: slot ? slot.title : (user.display_name || user.username), ...presentation(req.query) });
+    res.type('html').send(await require('../auth/ai-training').signal(res, body, user.id));
 }
 
-module.exports = { LOADER_CSS, page, popout, popoutHtml, frameSites, html, FALLBACK_SITES };
+module.exports = { LOADER_CSS, page, popout, popoutHtml, presentation, frameSites, html, FALLBACK_SITES };

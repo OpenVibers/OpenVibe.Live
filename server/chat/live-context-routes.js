@@ -12,8 +12,8 @@
  *   GET  /users/:id/follows                  → { streamer_ids }
  *   GET  /subscriber?user_id|subject&streamer_id → { subscriber } (an active channel subscription: sub-only chat)
  *   GET  /users/profile?username&viewer_id   → the /api/chat/user/:username/profile card
- *   GET  /streams?after_id&limit, /streams/active, /streams/:id
- *   GET  /managed-streams?after_id&limit, /channels?after_id&limit, /channels/by-user/:userId
+ *   GET  /streams?after_id&limit, /streams/active, /streams/:id (every stream; each row says unlisted 1/0)
+ *   GET  /managed-streams?after_id&limit (unlisted 1/0), /channels?after_id&limit, /channels/by-user/:userId
  *   GET  /channels/:id/policy                → { channel, settings, moderator_ids, language }
  *   GET  /channels/:id/approved-ip?ip        → { approved }
  *   GET  /bans?version                       → { version, bans } | { version, unchanged: true }
@@ -54,8 +54,13 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
     FROM users u
     LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
     LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
-const STREAM_SQL = 'SELECT id, user_id, channel_id, managed_stream_id, title, is_live, started_at, ended_at, created_at FROM streams';
-const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at FROM managed_streams';
+// broadcast_id joins resumed stream parts into one broadcast; Chat's event chain needs it.
+// unlisted (1/0, migration 0078) is the slot's switch, read fresh on every row, and kept on its sessions when an unlisted
+// slot is deleted (0079): the rooms, relays and read aloud keep every stream, and Chat's public places (the count, the
+// cards, the room list, its page, llms.txt) leave out a 1.
+const STREAM_SQL = `SELECT id, user_id, channel_id, managed_stream_id, broadcast_id, title, is_live, started_at, ended_at, created_at,
+        CASE WHEN ${db.listedSql('streams')} THEN 0 ELSE 1 END AS unlisted FROM streams`;
+const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at, CASE WHEN unlisted THEN 1 ELSE 0 END AS unlisted FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 
 /** The chat projection of a user row (no secrets: no email, password, stream key, balances). */

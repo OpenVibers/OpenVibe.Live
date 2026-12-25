@@ -25,7 +25,7 @@ path are deleted. Without Live's service credentials (development, tests) chat i
   operation; each carries one idempotency key reused on every retry. A Chat 4xx is logged and dropped; a 5xx
   or timeout is retried past Chat's five-minute delivery lease, then logged and dropped; neither is thrown.
 - `server/chat/chat-delivery.js` also carries the surface Live's remaining modules used on the old
-  chat server: the push names (`broadcastToStream`, `broadcastToChannelRoom`, `sendDm`, …) go to the
+  chat server: the push names (`broadcastToStream`, `broadcastToChannelRoom`, …) go to the
   same ingress; synchronous reads (`getTotalConnections`, viewer counts, slow modes, a connected user's
   IP, anon ids) come from Chat's presence snapshot, polled every 3 s by `init()`; Live's IP-approval and
   ban writes send Chat a cache hint; a push with no ingress target (`forwardToGlobal`,
@@ -224,8 +224,19 @@ overflow lines simply stay untranslated).
 
 Related surfaces: `GET /api/streams/channel/:username/bio-en` (bio in English),
 `GET /api/chat-ai/live-captions/:username` (English rendering of live speech — needs the AI
-timeline on and a multilingual whisper model, see `WHISPER_MODEL_MULTI`), and the home-page
+timeline on and a multilingual whisper model, see `WHISPER_MODEL_MULTI`; poll with `?after=<last id>`), and the home-page
 "Star of OpenVibe" spotlight (`GET /api/home/star`, `star_streamer` setting / `STAR_STREAMER` env).
+
+**Live captions in the viewer's language.** `GET /api/chat-ai/live-captions/:username?to=<lang>` adds
+`text_to` to each line in any language from the response's `languages` list (an unknown code, `auto` or a
+repeated `to` is a 400). A line already in that language reuses its words, `to=en` reuses the stored English,
+and the rest go through the same cached batch as chat auto-translate (`translateMany`, context `speech`), so a
+line is translated once for every viewer. A poll waits for the model up to `LIVE_CAPTION_DEADLINE_MS` (default
+4 s, under the panel's 6 s poll), then answers with `text_to: null` (never invented text; show the original). The
+model call goes on and fills the cache, and the next poll's `revised: [{ id, text_to }]` carries those late lines
+(the last 10 at or before `after`, read from the cache only): replace the line with that id. A batch whose answer
+has the wrong number of lines stays untranslated here instead of one model call per line, and a batch that
+produced nothing pauses model calls for that language for 5 s. Without `to`, the response is as before.
 
 
 ## Friendly global chat (2026-09-17)
@@ -258,6 +269,14 @@ the streamer's picture, who and what, the time, and Watch). Chat keeps each row'
 | A saved broadcast (`server/media-proxy/vod-notify.js`, on Media's vod.ready): `📼 <name> saved a broadcast: "<title>" (1h 02m) at …/vod/<id>`, metadata `vod_link` | Public recordings of two minutes or more | The same, never 18+; a channel at most once in 30 minutes, six an hour in all |
 
 The same person going live again within 15 minutes updates their card instead of adding another.
+
+A go-live card names its stream (the `first-<stream id>.jpg` picture, else the row's `stream_id`) and the page asks
+`GET /api/streams/states?ids=…` (24 at most, one read for every card on the page, history included) whether that
+broadcast is still on: the stream itself or a newer part of the same broadcast. Over, the card loses Watch, says
+"stream ended" and offers Replay to the public recording on OpenVibe.Video when there is one. Until the answer is settled (30 minutes
+after the end with a recording, three hours without) it is asked again every two minutes; a failed read, or one with
+no answer in six seconds, leaves Watch and is asked again.
+The streamer's name has its own line, so a narrow column cuts the picture, never the name.
 
 ## The overlay alert feed (2026-10-31)
 

@@ -6,6 +6,7 @@ const { maskKey, redactUrl } = require('../utils/redact');
  * Uses node-media-server for RTMP handling.
  */
 const EventEmitter = require('events');
+const { randomUUID } = require('node:crypto');
 const config = require('../config');
 const db = require('../db/database');
 const recorder = require('./recorder');
@@ -65,11 +66,22 @@ class RTMPServer extends EventEmitter {
         this.resumeGrace = createResumeGrace({
             graceMs: RTMP_RESUME_GRACE_MS,
             onExpire: async (info) => {
-                await db.endStream(info.streamId, 'ingest_ended', { atLastHeartbeat: true });
-                try { await db.computeAndCacheStreamAnalytics(info.streamId); } catch { /* best effort */ }
-                console.log(`[RTMP] Stream ended: ${maskKey(info.streamKey)} (stream ${info.streamId}; no reconnect within ${Math.round(RTMP_RESUME_GRACE_MS / 1000)} s)`);
+                await this._onResumeExpired(info);
             },
         });
+    }
+
+    // Grace expiry can fire while prePublish is awaiting reuse under the lifecycle lock. Wait for that decision:
+    // a stream the returning encoder took over must stay live; a rejected one still gets its scheduled cleanup.
+    async _onResumeExpired(info) {
+        if (info && info.reuseDecision) {
+            let reused = false;
+            try { reused = await info.reuseDecision; } catch { /* unknown: keep cleanup */ }
+            if (reused) return;
+        }
+        await db.endStream(info.streamId, 'ingest_ended', { atLastHeartbeat: true });
+        try { await db.computeAndCacheStreamAnalytics(info.streamId); } catch { /* best effort */ }
+        console.log(`[RTMP] Stream ended: ${maskKey(info.streamKey)} (stream ${info.streamId}; no reconnect within ${Math.round(RTMP_RESUME_GRACE_MS / 1000)} s)`);
     }
 
     // node-media-server 2.7.4 can construct its objects before the TCP bind succeeds. Check the listener.
@@ -193,32 +205,69 @@ class RTMPServer extends EventEmitter {
             const existingStreams = await db.getLiveStreamsByUserId(resolvedUser.id);
             const fed = new Set([...this.activeStreams.values()].map((info) => info.streamId));
             // The same key back within the grace: its stream, held for it (a blip, or OBS reconnecting).
-            const held = this.resumeGrace.take(streamKey);
-            const rtmpStream = (held && existingStreams.find(s => s.id === held.streamId))
-                || existingStreams.find(s => s.protocol === 'rtmp' && !fed.has(s.id)
-                    && (!managedStream || s.managed_stream_id === managedStream.id));
-            let streamId;
-            if (rtmpStream) {
-                streamId = rtmpStream.id;
-                // Carrying on a broadcast (held for this key, or already recorded before a Live restart) keeps its start;
-                // a stream the Go Live page made for this encoder starts now.
-                const resuming = (held && held.streamId === streamId) || await wasFed(streamId);
-                if (resuming) {
-                    await db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [streamId]);
-                    console.log(`[RTMP] Publisher back on stream ${streamId}: the same broadcast goes on`);
-                } else {
-                    await db.run('UPDATE streams SET is_live = 1, started_at = ov_now() WHERE id = ?', [streamId]);
-                }
-            } else {
-                // No pre-created RTMP stream — auto-create one (direct OBS connect without Go Live page)
-                await db.ensureChannel(resolvedUser.id);
-                const result = await db.createStream({
-                    user_id: resolvedUser.id,
-                    managed_stream_id: managedStream ? managedStream.id : null,
-                    title: `${resolvedUser.display_name}'s Stream`,
-                    protocol: 'rtmp',
+            // Do not consume the hold before reuse succeeds: a newer Go Live reservation on the slot may own the
+            // encoder now, and a superseded held stream must keep its scheduled cleanup if it is not reused.
+            const held = this.resumeGrace.held(streamKey);
+            let settleHeldReuse = null;
+            if (held) {
+                let finish;
+                const decision = new Promise((resolve) => { finish = resolve; });
+                held.reuseDecision = decision;
+                settleHeldReuse = (reused) => {
+                    if (!finish) return;
+                    const done = finish; finish = null;
+                    done(!!reused);
+                };
+            }
+            const candidates = existingStreams.filter(s => s.protocol === 'rtmp' && !fed.has(s.id)
+                && (!managedStream || s.managed_stream_id === managedStream.id));
+            if (held) {
+                const heldRow = existingStreams.find(s => s.id === held.streamId);
+                if (heldRow && !candidates.some(c => c.id === heldRow.id)) candidates.push(heldRow);
+                // A newer same-slot row (e.g. a Go Live reservation after rollback) owns the encoder before an old held
+                // part; for the account key, keep trying its own held stream before another slot's.
+                candidates.sort((a, b) => {
+                    if (a.managed_stream_id === b.managed_stream_id) return Number(b.id) - Number(a.id);
+                    if (a.id === held.streamId) return -1;
+                    if (b.id === held.streamId) return 1;
+                    return 0;
                 });
-                streamId = result.lastInsertRowid;
+            }
+            let rtmpStream = null, resuming = false, streamId;
+            try {
+                for (const candidate of candidates) {
+                    const isHeld = held && held.streamId === candidate.id;
+                    // Carrying on a broadcast (held for this key, or already recorded before a Live restart) keeps its start;
+                    // a stream the Go Live page made for this encoder starts now.
+                    const candidateResuming = isHeld || await wasFed(candidate.id);
+                    // wasFed can wait on Media. Recheck the row under the lifecycle lock before binding this publisher;
+                    // an intervening End or successor wins over this stale setup, then the next candidate may own it.
+                    if (await db.reuseRtmpStreamIfActive(candidate.id, resolvedUser.id, candidate.managed_stream_id, { resetStart: !candidateResuming })) {
+                        rtmpStream = candidate;
+                        resuming = candidateResuming;
+                        streamId = candidate.id;
+                        if (isHeld) this.resumeGrace.take(streamKey);
+                        break;
+                    }
+                }
+                if (rtmpStream) {
+                    if (resuming) console.log(`[RTMP] Publisher back on stream ${streamId}: the same broadcast goes on`);
+                } else if (candidates.length) {
+                    refuse();
+                    return;
+                } else {
+                    // No pre-created RTMP stream — auto-create one (direct OBS connect without Go Live page)
+                    await db.ensureChannel(resolvedUser.id);
+                    const result = await db.createStream({
+                        user_id: resolvedUser.id,
+                        managed_stream_id: managedStream ? managedStream.id : null,
+                        title: `${resolvedUser.display_name}'s Stream`,
+                        protocol: 'rtmp',
+                    });
+                    streamId = result.lastInsertRowid;
+                }
+            } finally {
+                if (settleHeldReuse) settleHeldReuse(!!rtmpStream && !!held && Number(rtmpStream.id) === Number(held.streamId));
             }
 
             // The stream is known: what the publisher has sent since it connected counts for it now, and the watch
@@ -258,6 +307,9 @@ class RTMPServer extends EventEmitter {
                 connectedAt: new Date().toISOString(),
                 heartbeatTimer,
                 recordingReady: publisher.recordingReady,
+                publicationCurrent: publisher.isCurrent,
+                publicationId: randomUUID(),
+                streamPath,
             });
             console.log(`[RTMP] Stream started: ${resolvedUser.username} (stream ${streamId})`);
 
@@ -274,7 +326,10 @@ class RTMPServer extends EventEmitter {
                 // First media announces a pre-existing OpenRestream reservation after native rollback.
                 // On reconnect after actual media, keep the usual repeat SSE so existing players recover.
                 if (!rtmpStream || rtmpStream.media_seen_at || !await db.isOpenreReservation(streamId)) {
-                    require('./live-events').announceGoLive(stream || { id: streamId }, resolvedUser);
+                    const liveEvents = require('./live-events');
+                    if (await require('./announce-gate').shouldAnnounceGoLive(stream || { id: streamId }, resolvedUser)) {
+                        liveEvents.announceGoLive(stream || { id: streamId }, resolvedUser);
+                    }
                 }
             } catch { /* optional notification */ }
         });
@@ -310,7 +365,11 @@ class RTMPServer extends EventEmitter {
             }
         });
 
-        this.nms.on('prePlay', () => {});
+        this.nms.on('prePlay', (id, streamPath, args) => {
+            if (args && Object.hasOwn(args, 'ov_ocr_publication') && !this.matchesCapturePlayback(streamPath, args.ov_ocr_publication)) {
+                this.nms.getSession(id)?.reject();
+            }
+        });
         this.nms.on('donePlay', () => {});
 
         // Bind the HTTP-FLV server to loopback. node-media-server 2.7.4 calls httpServer.listen(port)
@@ -340,12 +399,31 @@ class RTMPServer extends EventEmitter {
         console.log(`[RTMP] Server started on port ${config.rtmp.port} (HTTP-FLV on 127.0.0.1:${flvPort})`);
     }
 
+    // Used only by Live's loopback OCR sampler. Standard FLV players remain unchanged.
+    capturePublication(streamKey, streamId, userId) {
+        if (typeof streamKey !== 'string' || !/^[A-Za-z0-9_-]+$/.test(streamKey)) return null;
+        const info = this.activeStreams.get(streamKey);
+        if (!info || typeof info.publicationId !== 'string'
+            || String(info.streamId) !== String(streamId) || String(info.userId) !== String(userId)) return null;
+        const current = () => this.activeStreams.get(streamKey) === info
+            && info.streamPath === '/live/' + streamKey && info.publicationCurrent?.() === true;
+        return current() ? { id: info.publicationId, current } : null;
+    }
+
+    // NMS emits prePlay synchronously before choosing a publisher for the FLV request. The pin
+    // prevents a reconnect on the same key from substituting a different publisher after selection.
+    matchesCapturePlayback(streamPath, publicationId) {
+        const info = typeof streamPath === 'string' && streamPath.startsWith('/live/')
+            ? this.activeStreams.get(streamPath.slice('/live/'.length)) : null;
+        return typeof publicationId === 'string' && !!info && info.streamPath === streamPath
+            && info.publicationId === publicationId && info.publicationCurrent?.() === true;
+    }
+
     getActiveStreams() {
-        return Array.from(this.activeStreams.entries()).map(([key, info]) => ({
-            streamKey: key,
-            ...info,
-            heartbeatActive: !!info.heartbeatTimer,
-        }));
+        return Array.from(this.activeStreams.entries()).map(([key, info]) => {
+            const { publicationId, publicationCurrent, streamPath, ...visible } = info;
+            return { streamKey: key, ...visible, heartbeatActive: !!info.heartbeatTimer };
+        });
     }
 
     /**

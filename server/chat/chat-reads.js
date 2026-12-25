@@ -213,10 +213,10 @@ function homeSeriesPeek(metric, days) {
 }
 
 /** The busiest chatters of a room (or the site, when neither stream nor channel is given), newest window first. */
-function topChatters({ since, streamId, channelUserId, limit = 10 } = {}) {
-    const key = `top:${since || 0}:${streamId || 0}:${channelUserId || 0}:${limit}`;
+function topChatters({ since, until, streamId, channelUserId, limit = 10 } = {}) {
+    const key = `top:${since || 0}:${streamId || 0}:${channelUserId || 0}:${limit}${until != null ? `:${until}` : ''}`;
     return load(key, async () => {
-        const out = await client.readStats({ kind: 'channel-top', since, stream_id: streamId, channel_user_id: channelUserId, limit });
+        const out = await client.readStats({ kind: 'channel-top', since, ...(until != null ? { until } : {}), stream_id: streamId, channel_user_id: channelUserId, limit });
         if (!out || !Array.isArray(out.top_chatters)) throw unavailable('top chatters');
         return out.top_chatters;
     }, () => []);
@@ -265,6 +265,45 @@ function windowStats(o = {}) {
 function windowStatsPeek(o = {}) {
     const b = bucketWindow(o);
     return peek(windowKey(b), () => remoteWindowStats(b), () => localWindowStats(b));
+}
+
+/** Give home responses a short chance to confirm each count. Other readers may keep last-good values. */
+async function homeCounts(now = Date.now()) {
+    const week = bucketWindow({ since: now - 7 * DAY_MS });
+    const previous = bucketWindow({ since: now - 14 * DAY_MS, until: now - 7 * DAY_MS });
+    const reads = [
+        ['chatMessages', 'home:site', {}, 'messages'],
+        ['weeklyActive', 'home:' + windowKey(week), { since: week.since }, 'chatters'],
+        ['prevWeeklyActive', 'home:' + windowKey(previous), { since: previous.since, until: previous.until }, 'chatters'],
+    ];
+    const counts = Object.fromEntries(reads.map(([name]) => [name, null]));
+    const chatCountOutages = [];
+    if (!remote()) return { ...counts, chatCountOutages };
+    let timer;
+    try {
+        const pending = reads.map(([, key, query, field]) => load(key, async () => {
+            const result = await client.readStats({ kind: 'site', ...query });
+            if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, field)) {
+                throw unavailable(key);
+            }
+            const value = result[field];
+            if (value === null) return null;
+            if (!Number.isSafeInteger(value) || value < 0) throw unavailable(key);
+            return value;
+        }, () => null));
+        await Promise.race([
+            Promise.allSettled(pending),
+            new Promise(resolve => { timer = setTimeout(resolve, 250); }),
+        ]);
+        for (const [name, key] of reads) {
+            const confirmed = fresh(key);
+            if (confirmed) counts[name] = confirmed.value;
+            else chatCountOutages.push(name);
+        }
+        return { ...counts, chatCountOutages };
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 /** First-time chatters in [since, until), site-wide (12-16, the owner on Happening Now: first-time chatters):
@@ -380,14 +419,17 @@ function searchMessages({ query = '', userId = null, anonId = null, username = n
     }, () => ({ messages: [], total: 0 }), { strict: true });
 }
 
-/** One message by id (the moderation delete path checks the row it is about). Live, never cached. */
-function messageById(id) {
-    if (!(Number(id) > 0)) return Promise.resolve(null);
-    return load(`m:${id}`, async () => {
-        const out = await client.readMessages({ id: Number(id) });
-        if (!out || !Array.isArray(out.messages)) throw unavailable('message');
-        return out.messages[0] || null;
-    }, () => null, { ttl: 0, strict: true });
+/** Only Chat's stored deletion scope; never cache it or treat an upstream error as missing. */
+async function moderationMessageScope(id) {
+    const out = await client.readModerationMessageScope(id);
+    if (out?.ok !== true) throw unavailable('moderation message scope');
+    if (out.scope === null) return null;
+    const scope = out.scope;
+    const validScopeId = (value) => value === null || (Number.isSafeInteger(value) && value > 0);
+    if (!scope || scope.id !== id || !validScopeId(scope.stream_id) || !validScopeId(scope.channel_user_id)) {
+        throw unavailable('moderation message scope');
+    }
+    return { id: scope.id, stream_id: scope.stream_id, channel_user_id: scope.channel_user_id };
 }
 
 /** Newest `limit` messages of a channel, oldest→newest (the AI persona's chat delta reads the cache). */
@@ -401,6 +443,29 @@ function channelMessages(channelUserId, limit = 40) {
         return out.messages.slice().reverse();   // Chat answers newest-first; the caller wants oldest-first
     }, () => []);
 }
+/** A bounded sample of Chat's visible replay for exactly one stream's playable window. */
+async function streamMessagesInWindow(streamId, fromMs, toMs, limit = 8) {
+    const id = Number(streamId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !(toMs > fromMs)) return [];
+    const end = Math.min(toMs, fromMs + 60_000);
+    const timestamp = (value) => {
+        const t = String(value || '').replace(' ', 'T');
+        return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(t) ? t : t + 'Z');
+    };
+    try {
+        const out = await client.readClipReplay(id, fromMs, end);
+        if (!Array.isArray(out?.messages)) return [];
+        return out.messages.map((r) => ({ r, ts: timestamp(r?.timestamp), id: Number(r?.id) }))
+            .filter(({ r, ts, id: messageId }) => Number(r?.stream_id) === id && Number.isSafeInteger(messageId) && messageId > 0 &&
+                ts >= fromMs && ts < end && !Number(r.is_deleted) && !Number(r.is_filtered) &&
+                (r.auto_delete_at == null || timestamp(r.auto_delete_at) > Date.now()))
+            .sort((x, y) => x.ts - y.ts || x.id - y.id)
+            .slice(0, Math.min(8, Math.max(1, Number(limit) || 8))).map(({ r }) => r);
+    } catch { return []; }
+}
+
+/** The sync peek twin is not offered for windowed reads (paging is inherently async). */
+
 function channelMessagesPeek(channelUserId, limit = 40) {
     const id = Number(channelUserId) || 0;
     if (!id) return [];
@@ -768,9 +833,9 @@ function _size() { return cache.size; }
 function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); return cacheMax; }
 
 module.exports = {
-    siteStats, siteStatsPeek, topChatters, homeSeries, homeSeriesPeek,
+    siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
     windowStats, windowStatsPeek, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
-    messageById, channelMessages, channelMessagesPeek, userHistory, relayHistory, channelSamples, searchMessages,
+    moderationMessageScope, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,

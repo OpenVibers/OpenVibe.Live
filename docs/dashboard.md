@@ -42,6 +42,17 @@ preview with sample content; pick the look on the card, and the look is in the l
   bottom. Size it 1920 × 1080. The card's test buttons send yourself a sample (only you see it, nothing is charged).
 - **Starting, break and ending screens** (`/obs/scene/<starting|brb|ending>/<you>`): full-screen pages for when
   you're off camera, with a countdown on Starting soon. Size them 1920 × 1080.
+- **Your stream as a source** (`/@<you>/popout`, or `/@<you>/<slot>/popout` for one slot): just your picture and
+  sound, filling the source, for a scene that shows your stream over other things. Link options:
+  - `overlay=1`: a clean overlay. Only the picture shows, on a clear ground: no black frame, no loading card, no
+    "Tap for sound" note and no "offline" line. Nothing shows while you are offline.
+  - `controls=0`: no volume control, even when the mouse moves (the arrow keys and M still work). Use it with or
+    without `overlay=1`.
+  - `fit=cover` fills the frame by cropping; `bg=transparent` clears only the bars beside the picture; `muted=1`
+    starts with no sound.
+
+  No sign-in is needed, and none of these change your stream. An 18+ stream still asks once: answer it with
+  **Interact** in OBS.
 
 ## Vibe on stream
 
@@ -104,7 +115,9 @@ Upload custom channel emotes (PNG, GIF, WebP, AVIF, up to 256KB). Toggle emote s
 
 ## AI Moments from my streams
 
-On the **Home** tab, *Let OpenVibe's AI make Moments from my streams* (on by default) is the channel's switch for everything the AI derives from your streams and publishes: auto-clips, the frames it posts as AI notes (from VODs and "caught live") and the AI-written after-show report. Turned off, none of those jobs touch your channel and your after-show report is the stats-only one. Moments already made stay until you delete them. The stream's AI overview, captions and the AI chat bot are separate settings. A category the AI inferred for your stream is shown as "Gaming · inferred" on your channel and on VOD and clip pages.
+On the **Home** tab, *Let OpenVibe's AI make Moments from my streams* (on by default) is the channel's switch for everything the AI derives from your streams and publishes: auto-clips, the frames it posts as AI notes (from VODs and "caught live") and the AI-written after-show report. Turned off, none of those jobs touch your channel and your after-show report is the stats-only one. Moments already made stay until you delete them.
+
+**Remove what's already there**, under the switch, takes away the AI clips already cut from your own streams. It says how many first and asks once; clips people made stay. It runs on the server (`POST /api/clips/my-stream/ai-removal`; `GET` shows the run and, with `?count=1`, how many pressing would remove now), so you can reload or leave and come back to its count. Each clip goes the way a normal delete goes, through OpenVibe.Media: its files, its page and card, its search entry and its place in feeds. Every clip is checked again just before its delete, a second press while it runs gets the same run, and a clip that could not go (Media away for a moment, or a delete whose answer was lost) is counted, and pressing again tries it first. Only a channel's owner can use it, and only for their own channel. The AI's posted frames (notes on OpenVibe.Community) and its after-show recaps are not removed by it yet. The stream's AI overview, captions and the AI chat bot are separate settings. A category the AI inferred for your stream is shown as "Gaming · inferred" on your channel and on VOD and clip pages.
 
 ## Currency System
 

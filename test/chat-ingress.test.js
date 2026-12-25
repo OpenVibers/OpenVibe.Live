@@ -74,6 +74,11 @@ const chat = http.createServer((req, res) => {
             const rows = chatState.relayHidden.filter((r) => r.channel_id === channelId || r.channel_id == null);
             return res.end(JSON.stringify({ ok: true, relay_users: rows }));
         }
+        if (String(req.url).startsWith('/internal/chat/moderation/message-scope?')) {
+            const id = Number(new URL(req.url, 'http://x').searchParams.get('id'));
+            const row = chatState.messages.get(id);
+            return res.end(JSON.stringify({ ok: true, scope: row ? { id, stream_id: row.stream_id, channel_user_id: row.channel_user_id } : null }));
+        }
         const m = req.url.match(/^\/internal\/chat\/(messages|events|moderation|invalidate|presence)(?:\?|$)/);
         if (!m) { res.statusCode = 404; return res.end('{}'); }
         const family = m[1];
@@ -290,16 +295,15 @@ function assertSigned(c, what) {
         for (const k of synth) { saved[k] = tts[k]; tts[k] = (...a) => { touched.push(k); return saved[k](...a); }; }
         const n = calls.length;
         await delivery.broadcastToStream(streamId, { type: 'system', message: 'direct' });
-        await delivery.sendDm(viewer, { type: 'dm-notice' });
         await delivery.disconnectUser({ userId: viewer, streamId });
         await delivery.sendUserUpdate(viewer, { username: 'viewer', display_name: 'VIEWER', password_hash: 'never' });
         delivery.forwardToGlobal(streamId, { type: 'chat', message: 'no target' });
         await delivery.synthesizeAndBroadcastTTS(streamId, 'Bot', 'beep', null, null, 'aibot:bot', null, 'm1');
         for (const k of synth) tts[k] = saved[k];
         assert.deepStrictEqual(touched, [], 'no TTS synthesis in Live');
-        await waitFor(() => calls.length >= n + 4, 'direct pushes');
+        await waitFor(() => calls.length >= n + 3, 'direct pushes');
         const direct = calls.slice(n).map((c) => [c.family, (c.body.target && c.body.target.kind) || c.body.action || (c.body.user != null ? 'user' : null)]);
-        assert.deepStrictEqual(direct.sort(), [['events', 'stream'], ['events', 'user'], ['invalidate', 'user'], ['moderation', 'disconnect']].sort());
+        assert.deepStrictEqual(direct.sort(), [['events', 'stream'], ['invalidate', 'user'], ['moderation', 'disconnect']].sort());
         assert.ok(!JSON.stringify(calls.slice(n)).includes('never'), 'only the public account fields');
         // CHAT_AUTHORITY is ignored now (C-01): a leftover empty value still delivers to Chat.
         process.env.CHAT_AUTHORITY = '';
