@@ -415,7 +415,8 @@ router.get('/featured', async (req, res) => {
 // history is the source (the popout's source); server/home/featured-chat.js filters the stream's
 // visible lines and server/web/serializers.js allow-lists what leaves. Deleted, expired/moderated
 // and hidden relay lines never appear. An 18+ stream returns no chat lines at all (confirmation is
-// a device/viewer gate, not something this public route can verify). A signed-in viewer's Network
+// a device/viewer gate, not something this public route can verify), and an unlisted one reads as offline
+// (checked again after Chat answers). A signed-in viewer's Network
 // token is passed to Chat so its block filter applies; anonymous and API-token callers get the
 // anonymous room. Responses are per-viewer and never public-cached. Fail-soft: Chat away →
 // `available: false`, no lines. A known policy denial also returns `withheld: true` so a
@@ -437,12 +438,17 @@ router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, r
     try {
         const stream = await db.getStreamById(streamId);
         if (!stream || !Number(stream.is_live)) return res.json({ stream_id: streamId, live: false, messages: [] });
+        // An unlisted stream is only for those given its address, and the card features listed streams only: its
+        // number alone reads as an offline stream here (as the stream routes' unlistedStreamClosed refuses it).
+        if (stream.unlisted) return res.json({ stream_id: streamId, live: false, messages: [] });
         // The channel's admin force_nsfw is authoritative and is not on getStreamById's row: load it before
         // deciding, so a channel forced 18+ after go-live still never reaches Chat.
         const channel = stream.user_id != null ? await db.getChannelByUserId(stream.user_id) : null;
         if (_isAdultStream(stream, channel)) return res.json({ stream_id: streamId, live: true, available: false, withheld: true, messages: [] });
         const viewerToken = req.user ? require('../net/subject-assertion').personToken(req.headers) : null;
         const out = await featuredChat.recent(stream, { limit, viewerToken });
+        // Made unlisted while Chat answered: those lines are no longer this route's to give.
+        if (await db.isStreamUnlisted(streamId)) return res.json({ stream_id: streamId, live: false, messages: [] });
         res.json({ stream_id: streamId, live: true, ...out });
     } catch (err) {
         console.warn('[Home] Featured chat error:', err.message);

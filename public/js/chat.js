@@ -8016,24 +8016,44 @@ function toggleChatUsers(btn) {
 }
 
 /**
+ * Where a "who's here" row links and which picture it shows (plan 06 ID-02). Chat's list carries each person's
+ * subject; their username is the one they joined with, so after a rename /@old is someone else's, or nobody's.
+ * A known subject links /u/<subject> (the app's router looks it up in place, openChannelBySubject; a full load is sent
+ * on by the server's channelGuard) and swaps a picture addressed by the old name for the one by subject. No subject:
+ * the row stays as it was.
+ */
+function chatUserRowRefs(u) {
+    const subject = u && typeof u.subject === 'string' && OV_NAME_SUBJECT.test(u.subject) ? u.subject : null;
+    let avatar = (u && u.avatar_url) || null;
+    if (subject && avatar && /^https:\/\/openvibe\.network\/avatar\/(?!u\/)[^/?#]+(?:[?#].*)?$/.test(avatar)) {
+        avatar = `https://openvibe.network/avatar/u/${subject}?s=64`;
+    }
+    return { href: subject ? `/u/${subject}` : `/@${(u && u.username) || ''}`, avatar };
+}
+
+/**
  * Render the users list into all open panels, and hand it to the popout's own panel.
  */
 function renderChatUsersList(users) {
     if (!users) return;
+    // Every reader of the list (these panels, the popout's own, the @-mention suggestions) gets the picture by subject.
+    users = { ...users, logged: (Array.isArray(users.logged) ? users.logged : []).map((u) => ({ ...u, avatar_url: chatUserRowRefs(u).avatar })) };
     _chatUsersData = users;
-    const { logged = [], anonCount = 0 } = users;
+    const { logged, anonCount = 0 } = users;
     const total = logged.length + anonCount;
 
     // Build the shared list markup once, reused by on-page panels and the popout.
     let listHtml = '<div class="chat-users-list">';
     for (const u of logged) {
+        const ref = chatUserRowRefs(u);   // the link; u.avatar_url is already the picture by subject (above)
         const avatar = u.avatar_url
             // A picture that fails twice (the resized copy, then the original) becomes the plain avatar, never the
             // browser's broken-image mark (12-10, Maticus: Alfio's row showed one for days).
             ? `<img src="${esc(ovImgW(u.avatar_url, 64))}" data-full="${esc(u.avatar_url)}" class="chat-users-avatar" alt="" loading="lazy" onerror="${OV_IMG_RETRY}this.onerror=null;this.outerHTML='&lt;div class=&quot;chat-users-avatar chat-users-avatar-default&quot;&gt;&lt;i class=&quot;fa-solid fa-user&quot;&gt;&lt;/i&gt;&lt;/div&gt;'">`
             : `<div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user"></i></div>`;
         const badge = getBadgeHTML(u.role);
-        listHtml += `<div class="chat-users-row"><a href="/@${esc(u.username)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
+        // An in-app move for /u/<subject> too (the router resolves it): a page load would end a call or a browser broadcast.
+        listHtml += `<div class="chat-users-row"><a href="${esc(ref.href)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
     }
     if (anonCount > 0) {
         listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anonymous viewer${anonCount !== 1 ? 's' : ''}</span></div>`;

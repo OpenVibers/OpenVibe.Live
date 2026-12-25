@@ -72,7 +72,12 @@ POST /api/streams/agent/<ags_id>/view-ticket        { k? , renew? }
 The owner's session gets one. So does a person the sharing system allows (`openvibe-sdk/share`, service `live`, kind
 `agent-stream`) — the same sheet as everywhere else on the network. For an unlisted stream the secret is the link:
 `/@person/agents/<ags_id>?k=<22 chars>`, stored hashed, and `POST /api/streams/agent/<ags_id>/rotate-link` closes the old
-links. A view ticket lives ten minutes and renews itself while the page is open, at most four hours from the first mint.
+links. A view ticket lives ten minutes and renews itself while the page is open, at most four hours from the first mint
+(renewing with `renew=` or reading the stream with `?vt=` continues the same chain).
+
+Rotating the link or changing the visibility stops every guest's ticket at once (a link or share ticket: renewing it
+answers `403`, reading with it `404`, a WHEP offer `401`, the socket `4003`). The owner's tickets, their page's and the
+embed's they minted, keep renewing.
 
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.

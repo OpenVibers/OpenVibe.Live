@@ -1103,9 +1103,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             if (liveStream) fd.append('visibility', await db.resolveStreamClipVisibility(liveStream));
             fd.append('video', new Blob([req.file.buffer], { type: req.file.mimetype || 'video/webm' }), req.file.originalname || 'clip.webm');
             const clip = await media.request('POST', '/clips', { body: fd, timeoutMs: 120000 });
-            noteClip(req.user.id);
-            await _notifyStreamerOfClip(parsedStreamId, req.user, sanitizedTitle, clip?.id);
-            return res.status(201).json({ clip });
+            return await sendMadeClip(req, res, clip, parsedStreamId, sanitizedTitle);
         }
 
         // ── Stream-time clip (the go-live studio's clip panel): start/end in seconds since the stream started ──
@@ -1136,9 +1134,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
                 stream_id: stream.id,
                 visibility: await db.resolveStreamClipVisibility(stream),
             });
-            noteClip(req.user.id);
-            await _notifyStreamerOfClip(stream.id, req.user, sanitizedTitle, clip?.id);
-            return res.status(201).json({ clip, vod_id: place.vodId, part: place.part });
+            return await sendMadeClip(req, res, clip, stream.id, sanitizedTitle, { vod_id: place.vodId, part: place.part });
         }
 
         // ── LIVE clip — cut server-side from the stream's active Media recording ──
@@ -1181,9 +1177,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
                 stream_id: parsedStreamId,
                 visibility: await db.resolveStreamClipVisibility(stream),
             });
-            noteClip(req.user.id);
-            await _notifyStreamerOfClip(parsedStreamId, req.user, sanitizedTitle, clip?.id);
-            return res.status(201).json({ clip });
+            return await sendMadeClip(req, res, clip, parsedStreamId, sanitizedTitle);
         }
 
         // ── VOD clip (server-side cut in Media) ──
@@ -1217,13 +1211,27 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             // the clip on the recording, across a join too (docs/recordings.md).
             ...(['1', 'true', true, 1].includes(req.body && req.body.recording_time) ? { recording_time: 1 } : {}),
         });
-        noteClip(req.user.id);
-        await _notifyStreamerOfClip(effStreamId, req.user, sanitizedTitle, clip?.id);
-        res.status(201).json({ clip });
+        await sendMadeClip(req, res, clip, effStreamId, sanitizedTitle);
     } catch (err) {
         mediaErr(res, err, 'Failed to create clip');
     }
 });
+
+/**
+ * The answer to a clip Media took. Media answers 201 with a clip it made at once, and 202 { id, status: 'processing',
+ * job_id } with one it still has to make: a cut, or over a recording whose parts are not prepared yet `pending: true`
+ * (it waits for them, then makes it: OpenVibe.Media docs/recordings.md §4). Live used to answer 201 { clip } either way,
+ * so the clip maker opened a clip that was not there. Now a clip Media still has to make is 202, with `job_id` and
+ * `pending` beside it, and the page follows that job (public/js/ov-clip-jobs.js) until the clip is ready or failed.
+ * A repeat Media found already made (`deduplicated`) is the same clip: its streamer is not told about it again.
+ */
+async function sendMadeClip(req, res, clip, streamId, title, extra = {}) {
+    noteClip(req.user.id);
+    if (!(clip && clip.deduplicated)) await _notifyStreamerOfClip(streamId, req.user, title, clip?.id);
+    const jobId = clip && typeof clip.job_id === 'string' && clip.job_id ? clip.job_id : null;
+    if (jobId && clip.status === 'processing') return res.status(202).json({ clip, ...extra, job_id: jobId, pending: clip.pending === true });
+    return res.status(201).json({ clip, ...extra });
+}
 
 /**
  * Where a window of stream time (seconds since the stream started) was recorded: the part recording its end, and the
