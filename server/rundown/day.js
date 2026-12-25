@@ -148,8 +148,14 @@ async function summary(date, takes) {
     const key = summaryKey(date);
     let cached = null;
     try { cached = parseJson(await db.getSetting(key), null); } catch { /* cache is best effort */ }
-    // Served only while every take it was written from is still public (sources above).
-    if (cached && (ended || Date.now() - Number(cached.generated_at) < 3600000) && summaryTakeIds(cached)
+    // The stored summary is one for everyone, so it may cite only takes every visitor can see now. One written before
+    // it was built from the guest view, or citing a take since made non-public, hidden or deleted, is written again.
+    // It is also served only while every take it was written from is still public (sources above), so one that does not
+    // list them (source_ids, written before they were listed) is written again too.
+    const visible = new Set(takes.map((t) => t.id));
+    const cites = (s) => s && Array.isArray(s.take_ids) && s.take_ids.length > 0 && s.take_ids.every((id) => visible.has(Number(id)));
+    const fits = cached && Array.isArray(cached.sentences) && cached.sentences.every(cites);
+    if (fits && (ended || Date.now() - Number(cached.generated_at) < 3600000) && summaryTakeIds(cached)
         && await sourcesPublic(summaryTakeIds(cached))) return cached;
     const enabled = await db.getSetting('ai_rundown_day_summary_enabled');
     if (!['true', '1'].includes(String(enabled))) return { status: 'disabled', sentences: [] };
@@ -177,6 +183,11 @@ async function summary(date, takes) {
         if (!clean || explicit.isExplicit(clean)) return null;
         return { text: clean, take_ids };
     }).filter(Boolean).slice(0, 5);
+    // A take made non-public, hidden or deleted while the AI wrote: its sentences are not kept.
+    let still;
+    try { still = new Set((await dayData(date, { viewer: null, offset: 0, limit: 100 })).all.map((t) => t.id)); }
+    catch { return { status: 'unavailable', sentences: [] }; }
+    for (let i = sentences.length - 1; i >= 0; i--) if (sentences[i].take_ids.some((id) => !still.has(id))) sentences.splice(i, 1);
     const channelByTake = new Map(takes.map((t) => [t.id, t.channel.id]));
     for (const sentence of sentences) sentence.channel_ids = [...new Set(sentence.take_ids.map((id) => channelByTake.get(id)).filter((id) => id != null))];
     // source_ids: every take the model read, so a delete can tell whether this summary used one (today.js forgetTakes).
@@ -191,10 +202,10 @@ async function getDay(date, opts = {}) {
     const offset = Math.max(0, parseInt(opts.offset, 10) || 0);
     const limit = Math.max(1, Math.min(100, parseInt(opts.limit, 10) || 50));
     const { all, total } = await dayData(date, { ...opts, offset, limit });
-    // The summary is stored once for everyone, so it is written from the public takes only: a signed-in streamer's own
-    // private takes are in their timeline, never in the shared summary.
-    const signedIn = Boolean(opts.viewer && opts.viewer.userId);
-    const summaryRows = offset === 0 && limit >= 100 && !signedIn ? all : (await dayData(date, { offset: 0, limit: 100 })).all;
+    // The summary is stored once per day and every visitor reads it, so it is written from what a guest sees, never
+    // from a signed-in streamer's own private or limited takes (audit 12-24).
+    const guest = !(opts.viewer && opts.viewer.userId);
+    const summaryRows = guest && offset === 0 && limit >= 100 ? all : (await dayData(date, { viewer: null, offset: 0, limit: 100 })).all;
     const summaryData = await summary(date, summaryRows);
     return { date, summary: summaryData, timeline: { items: all, total, offset, limit, next_offset: offset + all.length < total ? offset + all.length : null } };
 }
