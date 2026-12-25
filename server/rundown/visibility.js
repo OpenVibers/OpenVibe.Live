@@ -105,14 +105,34 @@ async function memberSubjects(streamId) {
     } catch { return []; }
 }
 
+/**
+ * What the agent stream decides (migration 0027), when the stream is a session of one: its page opens a public one to
+ * everybody, an unlisted one only with its link's secret and a private one only to its owner and whom the sharing
+ * system lets in (agent-streams/service.js mayView). None of that travels with a stream number, so anything but public
+ * is Only me here. An agent slot with no agent_streams row reads as private (database.js agentHiddenSql). Any other
+ * stream: Everyone, so the episode's and the recording's own audiences decide. A failed read: null (callers fail closed).
+ */
+async function agentAudience(streamId) {
+    try {
+        const row = await db.get(`SELECT ms.kind, av.visibility FROM streams s
+            LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+            LEFT JOIN agent_streams av ON av.managed_stream_id = ms.id WHERE s.id = ?`, [Number(streamId)]);
+        if (!row || row.kind !== 'agent') return DEFAULT_AUDIENCE;
+        return row.visibility === 'public' ? 'public' : 'private';
+    } catch { return null; }
+}
+
 /** What the episode page says: the effective audience and where it came from. */
 async function effective(streamId) {
     const own = await ownAudience(streamId);
     const vod = await vodAudience(streamId);
-    // A failed local lookup is NOT Everyone (06:42): unknown own/vod visibility
+    const agent = await agentAudience(streamId);
+    // A failed local lookup is NOT Everyone (06:42): unknown own/vod/agent visibility
     // fails closed to private until a read succeeds.
-    if (own == null || vod == null) return { audience: 'private', members: [], following_vod: false, vod: vod || 'private', member_count: 0 };
-    const audience = stricter(own, vod);
+    if (own == null || vod == null || agent == null) return { audience: 'private', members: [], following_vod: false, vod: vod || 'private', member_count: 0 };
+    const recorded = stricter(own, vod);
+    const audience = stricter(recorded, agent);
+    if (audience !== recorded) return { own, vod, agent, audience, members: [], following_vod: false, following_agent: true, member_count: 0 };
     let members = [];
     if (audience === 'people') {
         const ownList = own === 'people' ? await memberSubjects(streamId) : null;
@@ -121,7 +141,7 @@ async function effective(streamId) {
         // the people on both lists. The effective audience is never wider than either list.
         members = ownList && vodList ? ownList.filter((id) => vodList.includes(id)) : (vodList || ownList || []);
     }
-    return { own, vod, audience, members, following_vod: audience !== own, member_count: members.length };
+    return { own, vod, agent, audience, members, following_vod: audience !== own, member_count: members.length };
 }
 
 /**
@@ -385,6 +405,6 @@ function forget(streamId) { _rechecked.delete(Number(streamId)); }
 module.exports = {
     AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL,
     stricter, mediaAudience, mediaWord, label,
-    ownAudience, vodAudience, vodMembers, memberSubjects, effective,
+    ownAudience, vodAudience, agentAudience, vodMembers, memberSubjects, effective,
     noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, recheck, narrow, forget,
 };

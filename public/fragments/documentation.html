@@ -1001,8 +1001,9 @@ curl -s https://openvibe.media/live/@Goosely/chat-insight.json | jq ".chat_insig
 <table class="doc-table" tabindex="0">
 <thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td>GET</td><td>/api/analytics/channel/:username</td><td>Opt</td><td>Public channel summary (<code>?days</code> &le; 365, no revenue)</td></tr>
-<tr><td>GET</td><td>/api/analytics/stream/:id</td><td>No</td><td>Single-stream analytics + viewer/chat chart</td></tr>
+<tr><td>GET</td><td>/api/analytics/channel/:username</td><td>Opt</td><td>Public channel summary (<code>?days</code> &le; 365, no revenue; unlisted streams only for the streamer)</td></tr>
+<tr><td>GET</td><td>/api/analytics/channel/:username/streams</td><td>Opt</td><td>Stream history (<code>?page</code>, <code>?limit</code> &le; 50; unlisted streams only for the streamer)</td></tr>
+<tr><td>GET</td><td>/api/analytics/stream/:id</td><td>Opt</td><td>Single-stream analytics + viewer/chat chart (an unlisted stream: the streamer, or <code>?slot=</code> its slot's name)</td></tr>
 <tr><td>GET</td><td>/api/analytics/channel/:username/dashboard</td><td>Owner</td><td>Detailed dashboard (watch minutes, coins, top chatters)</td></tr>
 </tbody>
 </table>

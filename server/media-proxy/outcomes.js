@@ -58,6 +58,14 @@ function vodIdOf(data) {
     return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
+/** The VOD or clip (Live's id, not Media's object id) an object event is about, for Search; null for anything else. */
+function searchRefOf(data) {
+    const m = /^legacy:[^:]+:(vod|clip):(\d+)$/.exec(String((data && data.legacy_ref) || ''));
+    if (m) return { kind: m[1], id: Number(m[2]) };
+    const id = String((data && data.kind) || '') === 'vod' ? vodIdOf(data) : null;
+    return id ? { kind: 'vod', id } : null;
+}
+
 function dedupeKey(eventId, subject) {
     return `media:${subject.type}:${subject.id}:${eventId}`;
 }
@@ -258,6 +266,11 @@ async function handle({ event, data, eventId, subject = null }) {
     // A VOD or clip that became ready (or failed) changes what OpenVibe.Search should hold for its page.
     const kind = /^(vod|clip)\.(ready|failed)$/.exec(String(event));
     if (kind && data && data.id != null) { try { require('../events/search-media-documents').touchLater(kind[1], data.id); } catch { /* search is optional */ } }
+    // So does one whose visibility or share audience moved on Media (made private or unlisted, or shared with named
+    // people on its share sheet): Media stores those as private, so its public listing drops the item and only the
+    // daily refresh would find it again. touch() reads it from Media and sends the tombstone (or the document) now.
+    const moved = event === 'object.visibility_changed' ? searchRefOf(data) : null;
+    if (moved) { try { require('../events/search-media-documents').touchLater(moved.kind, moved.id); } catch { /* search is optional */ } }
     return { applied: true, duplicate: false, outcome: out.result };
 }
 
