@@ -2353,6 +2353,8 @@ async function _glPreviewStart(key) {
         _glPv.failed = key;
         const failedBox = document.getElementById('gl-preview');
         if (failedBox) failedBox.dataset.state = 'failed';
+        // Preview was waiting for this camera: it did not open, so the button comes back now (the note says why).
+        if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
         const note = document.getElementById('gl-pv-note');
         if (note) note.textContent = err && err.name === 'NotReadableError' ? 'Another app is using the camera. Close it, then try again.'
             : 'The camera did not open. Choose another camera or turn it on again.';
@@ -2733,6 +2735,20 @@ function _glTestType(audioOnly) {
 
 function _glTestLabel(text) { const l = document.getElementById('gl-test-label'); if (l) l.textContent = text; }
 
+/* Preview (or the recorded test) pressed before the camera was on turns it on (the press is the person's own) and opens
+   once the card has the picture. 12-12 new-account walk at 390: a phone with no camera kept "Turning on the camera…"
+   while the card already said there was none. Now a turn-on that failed (no camera, a refusal, no camera API here)
+   gives the button back at once, and the card's fix box says why; one that worked but brought no picture, after 8 s. */
+function _glTurnOnThen(what) {
+    const ask = {};
+    _glT.pending = what;
+    _glT.ask = ask;
+    _glTestLabel('Turning on the camera…');
+    const giveBack = () => { if (_glT.ask === ask && _glT.pending) { _glT.pending = false; _glTestLabel('Preview'); } };
+    Promise.resolve().then(() => requestMediaPermissions())
+        .then((on) => { if (on === false) giveBack(); else setTimeout(giveBack, 8000); }, giveBack);
+}
+
 /* ── Preview (12-15, the owner: "The preview and test features suck … it shows a cropped and not full preview and doesn't
    show you how the stream will look nor loads the streams controls and layout, instead its within this page itself …
    redo that make it nicer and more elegant and less confusing"). One button on every screen, full screen: what viewers
@@ -2749,15 +2765,12 @@ function _glPreviewOpen() {
         // Pressed before the camera was on: this press turns it on, and the preview opens once the card has the picture.
         const perm = document.getElementById('bc-perm-btn');
         if (!_glPreviewOff() && perm && perm.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT.pending) {
-            _glT.pending = 'preview';
-            _glTestLabel('Turning on the camera…');
-            Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
-                if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
-            }, 8000));
+            _glTurnOnThen('preview');
             return;
         }
         const note = document.getElementById('gl-pv-note');
-        if (note) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to see how viewers see you.' : 'Allow the camera and microphone below to see how viewers see you.';
+        // A camera that was allowed but did not open keeps its own words (which camera, another app), not "Allow … below".
+        if (note && !(_glPv.failed && note.textContent)) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to see how viewers see you.' : 'Allow the camera and microphone below to see how viewers see you.';
         return;
     }
     _glViewerPreview(stream);
@@ -2995,14 +3008,10 @@ function _glTestPrivately() {
         // starts once the preview shows. If the camera cannot open, the card's fix box says why and the label comes back.
         const perm = document.getElementById('bc-perm-btn');
         if (!_glPreviewOff() && perm && perm.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT.pending) {
-            _glT.pending = true;
-            _glTestLabel('Turning on the camera…');
-            Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
-                if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
-            }, 8000));
+            _glTurnOnThen(true);
             return;
         }
-        if (note) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to record a test.' : 'Allow the camera and microphone below, then record a test.';
+        if (note && !(_glPv.failed && note.textContent)) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to record a test.' : 'Allow the camera and microphone below, then record a test.';
         return;
     }
     const audioOnly = !stream.getVideoTracks().length;
@@ -4885,14 +4894,17 @@ function _wsRenderRestreamList(container) {
 
 /** Clear a destination's failure cooldown and immediately retry the restream. */
 async function _wsRetryRestreamDest(id) {
+    let answer = null;
     try {
         // POST /start clears the cooldown server-side and bypasses the circuit breaker for this try.
-        await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
+        answer = await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
         toast('Retrying restream…', 'success');
     } catch (err) {
         // A failed request may not even have reached the server. Never promise a queued retry.
         toast(err?.message || 'Could not start the restream. Try again or check the destination settings.', 'error');
     }
+    // The Go Live panel shows nothing read before this Start (broadcast.js).
+    if (typeof _restreamIntentFence === 'function') _restreamIntentFence(answer, id);
     try { await _wsLoadRestreamDests(_wsState.selectedId); } catch { /* */ }
 }
 

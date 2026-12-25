@@ -357,24 +357,92 @@
             destroy,
         };
     }
+    // 12-22 (plan 68): JSMpeg reopened a closed relay socket by itself every 5 s and never said so, and an open socket can
+    // bring no picture: either way the card stayed a black canvas, with an Unmute that had no sound, for good. Like
+    // attemptHls, the canvas is now not drawn until its first decoded frame (the still stays the picture), JSMpeg's own
+    // reconnect is off, and a closed socket (noticed within 2 s) or 10 s without a new frame is a failure: before the first
+    // frame startPlayer retries over the still, after it scheduleRetry does. Time paused (hidden tab, scrolled away) is
+    // not counted.
+    const RELAY_TICK_MS = 2000;
+    const RELAY_QUIET_TICKS = 5;
+    const JSMPEG_SRC = '/js/jsmpeg.min.js';
     async function playJsmpeg(endpoint, media, signal) {
-        if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js', signal);
+        // 12-23 (#1754 review): the player script's load has the same 10 s as the first frame (as flv.js's has): a request
+        // that never answered left the card with no picture, no still and no retry, for good. Past it startPlayer
+        // shows the stills and retries, and the retry asks for the script under a URL of its own (loadScript).
+        if (typeof JSMpeg === 'undefined') {
+            const scope = startScope(signal);
+            const deadline = setTimeout(() => scope.abort(new Error('jsmpeg: the player script did not arrive')), RELAY_TICK_MS * RELAY_QUIET_TICKS);
+            try {
+                await loadScript(JSMPEG_SRC, scope.signal);
+            } finally {
+                clearTimeout(deadline);
+                scope.abort();
+            }
+        }
         signal.throwIfAborted();
-        const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
-        const url = endpoint.wsUrl || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
+        const url = endpoint.wsUrl || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${relayPort(endpoint)}`;
         const canvas = document.createElement('canvas');
-        media.appendChild(canvas);
-        const player = new JSMpeg.Player(url, { canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
-        if (player.audioOut) player.audioOut.volume = 0;
-        return {
-            pause() { try { player.pause(); } catch { /* */ } },
-            resume() { try { player.play(); } catch { /* */ } },
-            setMuted: player.audioOut && (m => {
-                player.audioOut.volume = m ? 0 : 1;
-                if (!m) player.audioOut.unlock?.();
-            }),
-            destroy() { try { player.destroy(); } catch { /* */ } canvas.remove(); },
+        canvas.className = 'hf-pending';
+        let player = null;
+        let frames = 0;
+        let seen = 0;
+        let quiet = 0;
+        let watch = 0;
+        let paused = false;
+        let playing = false;
+        let done = false;
+        let fail = () => {};
+        function destroy() {
+            done = true;
+            clearTimeout(watch);
+            watch = 0;
+            try { player?.destroy(); } catch { /* */ }
+            canvas.remove();
+        }
+        function tick() {
+            watch = 0;
+            if (done || signal.aborted) return;
+            if (Number(player?.source?.socket?.readyState) > 1) { fail('the relay socket closed'); return; }
+            if (frames !== seen || paused) { seen = frames; quiet = 0; }
+            else if (++quiet >= RELAY_QUIET_TICKS) { fail(playing ? 'the relay stopped sending a picture' : 'no first frame from the relay'); return; }
+            watch = setTimeout(tick, RELAY_TICK_MS);
+        }
+        const handle = {
+            pause() { paused = true; try { player.pause(); } catch { /* */ } },
+            resume() { paused = false; quiet = 0; try { player.play(); } catch { /* */ } },
+            setMuted: null,
+            destroy,
         };
+        try {
+            await new Promise((resolve, reject) => {
+                fail = (why) => reject(new Error('jsmpeg: ' + why));
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                media.appendChild(canvas);
+                player = new JSMpeg.Player(url, {
+                    canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024, reconnectInterval: 0,
+                    onVideoDecode: () => { if (done || signal.aborted) return; frames++; resolve(); },
+                });
+                if (player.audioOut) player.audioOut.volume = 0;
+                watch = setTimeout(tick, RELAY_TICK_MS);
+            });
+        } catch (err) {
+            destroy();
+            throw err;
+        }
+        playing = true;
+        fail = (why) => {
+            if (done || signal.aborted) return;
+            console.warn('[Featured] The live relay failed:', why);
+            if (st.player === handle) scheduleRetry();
+            else destroy();
+        };
+        canvas.classList.remove('hf-pending');
+        if (player.audioOut) handle.setMuted = (m) => {
+            player.audioOut.volume = m ? 0 : 1;
+            if (!m) player.audioOut.unlock?.();
+        };
+        return handle;
     }
     function playFrames(stream, media) {
         const img = document.createElement('img');
@@ -1006,9 +1074,17 @@
         return st.visible && !document.hidden && st.request?.leaving !== st.current;
     }
 
+    // 12-23 (#1754 review): a JSMPEG endpoint names its relay (an address or a port). One without (the relay has no channel
+    // for the stream; an older server still sends { videoPort: null }) is no relay: guessing port 9710 opened another
+    // stream's picture under this card's title.
+    const relayPort = (e) => Number(e && (e.videoPort || e.video_port || e.wsPort)) || 0;
     function relayEndpoint(s) {
         if (s.protocol === 'rtmp') return s.endpoint?.flvUrl;
-        if (s.protocol === 'jsmpeg') return s.endpoint;
+        if (s.protocol === 'jsmpeg' && (s.endpoint?.wsUrl || relayPort(s.endpoint))) return s.endpoint;
+    }
+    function relayKey(s) {
+        const e = relayEndpoint(s);
+        return e && typeof e === 'object' ? `${e.wsUrl || ''} ${relayPort(e)}` : String(e || '');
     }
 
     async function startPlayer(s) {
@@ -1073,12 +1149,20 @@
             render(d);
             return;
         }
+        // 12-23 (#1754 review): the relay the poll names is the stream's now (a JSMPEG channel made after the card loaded,
+        // or made again on other ports); the card and its retries open that one, not the address it first got.
+        const relayMoved = relayKey(s) !== relayKey(st.current);
+        if (relayMoved) st.current.endpoint = s.endpoint;
         if (s.preview_url !== st.current.preview_url) {
             st.current.preview_url = s.preview_url;
-            if (!relayEndpoint(s)) {
+            if (!relayEndpoint(s) && !relayMoved) {
                 st.retries = 0;
                 startPlayer(st.current);
             }
+        }
+        if (relayMoved) {
+            st.retries = 0;
+            startPlayer(st.current);
         }
         syncRotateControls(d);
         updateCounts(s);

@@ -924,6 +924,8 @@ app.use('/api/auth', authRoutes);
 // The signed-in person's picture-in-picture layout, in their Network account (server/me/routes.js); 404 until the
 // pinned contracts carry live.layout, so the browser's own copy keeps working.
 app.use('/api/me', require('./me/routes').createLayoutRouter());
+// The Overlays tab's cards, arranged by the person and kept in their Network account (LIVE_ARRANGE_OVERLAYS, off: 404).
+app.use('/api/me/arrange', require('./me/arrange').createArrangeRouter());
 app.use('/api/me/elements', require('./elements/routes').ownerRouter);   // the streamer's element library (Elements, stage 1)
 app.use('/api/bench-stream', require('./bench-stream/routes'));
 // Channel ↔ OpenVibe.Bot robot binding (LIVE_BOT_EMBED, off by default: the route answers 404).
