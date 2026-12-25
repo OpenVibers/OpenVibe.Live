@@ -132,15 +132,21 @@ async function pickActiveTimes(src, duration, count, avoid = [], minGap = 20) {
 
 // Extract a frame at each timestamp, vision-analyze it, and (optionally) store a stream
 // memory. Returns [{t, description, tags}]. This is the shared frame→memory pipeline.
-async function captureFrameMemories(src, times, { streamId = null, userId = null, offsetBase = 0, store = true } = {}) {
+// see(): what Media says the item is now (frame-visibility.js), asked before each frame is taken and again right before
+// it is sent. Anything but 'public' stops the pass: the frames not sent yet stay here, and out.withheld says why.
+async function captureFrameMemories(src, times, { streamId = null, userId = null, offsetBase = 0, store = true, see = null } = {}) {
     const ai = require('./ai-analysis');
     const out = [];
+    if (typeof see !== 'function') { out.withheld = 'unknown'; return out; }
+    const still = async () => { const s = await see().catch(() => 'unknown'); if (s !== 'public') out.withheld = s; return s === 'public'; };
     for (const t of times) {
+        if (!await still()) break;
         const fp = await _extractFrame(src, t);
         if (!fp) continue;
         let r = null;
-        try { r = await ai.analyzeStreamFrame(fp); } catch { /* */ }
+        try { r = await ai.analyzeStreamFrame(fp, { guard: still }); } catch { /* */ }
         try { fs.unlinkSync(fp); } catch { /* */ }
+        if (out.withheld) break;
         if (r && r.description) {
             out.push({ t, description: r.description, tags: r.tags });
             if (store && streamId) {
@@ -344,18 +350,20 @@ async function analyzeMedia(src, { streamId = null, userId = null, numFrames = n
     // Lazy require (avoids a load-time circular dep with ai-analysis, which pulls us in).
     const ai = require('./ai-analysis');
     const duration = await _ffprobeDuration(src);
+    const vis = require('./frame-visibility');
+    const see = ref && (ref.kind === 'vod' || ref.kind === 'clip') && ref.id != null ? () => vis.itemNow(ref.kind, ref.id) : null;
     let frames = [];
     // An audio-only recording has no frame to take (Media#240/R4): skip frame extraction entirely instead of asking
     // ffmpeg for pictures that do not exist on every retry. The transcript is the whole analysis.
     if (audioOnly) frames = [];
     else if (duration <= 2) {
         // Tiny media — one frame.
-        const one = await captureFrameMemories(src, [1], { streamId, userId, offsetBase, store: storeMemories });
+        const one = await captureFrameMemories(src, [1], { streamId, userId, offsetBase, store: storeMemories, see });
         frames = one;
     } else {
         // Guaranteed start/end (+mid for >5min) plus active-moment fills, cost-scaled.
         const times = await pickFrameTimes(src, duration, { maxFrames: numFrames });
-        frames = await captureFrameMemories(src, times, { streamId, userId, offsetBase, store: storeMemories });
+        frames = await captureFrameMemories(src, times, { streamId, userId, offsetBase, store: storeMemories, see });
     }
 
     const { text: transcript, segments, ok: transcriptOk } = await _transcribeSpan(src, duration, { userId, ref });
@@ -367,7 +375,8 @@ async function analyzeMedia(src, { streamId = null, userId = null, numFrames = n
         overview = o && o.overview ? String(o.overview).slice(0, 2000) : null;
     }
     // transcriptOk: speech-to-text heard the media (an empty transcript then means no speech, not a failure).
-    return { overview: overview || null, transcript: transcript || '', segments: segments || [], transcriptOk: !!transcriptOk, frames, duration };
+    // withheld: 'hidden' (the words only were used) or 'unknown' (the caller asks again later), when frames were held back.
+    return { overview: overview || null, transcript: transcript || '', segments: segments || [], transcriptOk: !!transcriptOk, frames, duration, withheld: frames.withheld || null };
 }
 
 /**

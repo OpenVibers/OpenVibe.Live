@@ -11,6 +11,11 @@ const { createCaptionSessions, wavBuffer, sanitizeCue, makeCueRateLimiter } = re
 
 const tick = (ms) => new Promise((r) => setTimeout(r, ms || 30));
 const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kHz
+// The decoder is reached only after the session's language is known (an awaited lookup), so a blocked
+// runner's gate exists only once the event loop has turned: wait for it by turns, never by a clock.
+const turn = () => new Promise((r) => setImmediate(r));
+const untilGate = async (gates) => { for (let i = 0; i < 50 && !gates.length; i++) await turn(); return gates.length > 0; };
+const settle = async () => { for (let i = 0; i < 20; i++) await turn(); };
 
 (async () => {
     // WAV header sanity (the runner reads real WAV files).
@@ -76,14 +81,13 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
         windowOf();            // starts running (blocked)
         windowOf(); windowOf(); windowOf(); windowOf();   // four more pile up behind it
         const st = sessions.stats('s2');
-        assert.ok(st.dropped >= 1, `oldest queued windows dropped (${st.dropped})`);
-        assert.ok(st.queued <= 2, `at most 2 waiting (${st.queued})`);
-        let guard = 0;
-        while (gates.length && guard++ < 20) { gates.shift()(); await tick(25); }
-        await tick();
+        assert.deepEqual([st.dropped, st.queued, st.running], [2, 2, true], 'the two oldest waiting windows dropped, two wait behind the running one');
+        let released = 0;
+        while (await untilGate(gates)) { gates.shift()(); released++; }
         const done = sessions.stats('s2');
-        assert.strictEqual(done.windowsDone, 1 + done.queued + (gates.length ? 1 : 0) > 0 ? done.windowsDone : -1, 'ran some windows');
-        assert.strictEqual(cues.length, done.windowsDone, 'every completed window produced its cue');
+        assert.strictEqual(released, 3, 'the running window and the two waiting ones each reached the decoder');
+        assert.deepEqual([done.windowsDone, done.dropped, done.queued, done.running], [3, 2, 0, false], 'three decoded, two dropped, nothing left');
+        assert.strictEqual(cues.length, 3, 'every completed window produced its cue');
         assert.strictEqual(done.dropped + done.windowsDone, 5, 'every window accounted for: done or dropped');
         sessions.end('s2');
     }
@@ -125,10 +129,12 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
         const oldCues = [];
         const newCues = [];
         const seg = (seq, t0) => ({ seq, t0_ms: t0, pcm16: Buffer.alloc(10240, 7) });
-        for (let i = 0; i < 7; i++) sessions.feed('s9', seg(i + 1, i * 320), (c) => oldCues.push(c));   // window queued, runner blocked
+        for (let i = 0; i < 7; i++) sessions.feed('s9', seg(i + 1, i * 320), (c) => oldCues.push(c));   // window queued
+        assert.ok(await untilGate(gates), 'the old window is in the runner, blocked');
         sessions.end('s9');                                                                            // flush queued behind it
         for (let i = 0; i < 7; i++) sessions.feed('s9', seg(i + 1, i * 320), (c) => newCues.push(c));   // the restart
-        for (let round = 0; round < 8 && gates.length; round++) { while (gates.length) gates.shift()(); await tick(40); }
+        while (await untilGate(gates)) gates.shift()();
+        await settle();
         assert.strictEqual(oldCues.length, 0, 'the ended session delivers no late cue after the restart');
         assert.strictEqual(newCues.length, 1, 'the restarted session delivers its own cue');
         assert.strictEqual(new Set(files).size, files.length, 'every session wrote its own temp file (no shared path)');
@@ -146,8 +152,10 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
         const cues = [];
         const seg = (seq, t0) => ({ seq, t0_ms: t0, pcm16: Buffer.alloc(10240, 7) });
         for (let i = 0; i < 7; i++) sessions.feed('s10', seg(i + 1, i * 320), (c) => cues.push(c));
+        assert.ok(await untilGate(gates), 'the window is in the runner, blocked');
         sessions.end('s10', { discard: true });
-        for (let round = 0; round < 8 && gates.length; round++) { while (gates.length) gates.shift()(); await tick(40); }
+        while (await untilGate(gates)) gates.shift()();
+        await settle();
         assert.strictEqual(cues.length, 0, 'discarded work on replacement delivers no cue');
     }
 

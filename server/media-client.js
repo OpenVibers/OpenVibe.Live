@@ -206,7 +206,8 @@ async function viewLiveNow({ timeoutMs = 4000 } = {}) {
  * New vs returning people, network-wide (12-16, the owner: returning viewers): Media's aggregate people=1 at
  * scope=creator without an id, which only a service or an admin may read, asked with Live's service token.
  * `offsetDays` moves the window back (the period before). Under Media's privacy floor (fewer than 5 people) or
- * on any failure there is no split to show, so this answers null, never a partial or zero dressed as a count.
+ * on any failure there is no split to show, so this answers null, never a partial or zero dressed as a count; a
+ * new or returning count Media left out is null.
  * → { total, new, returning } | null
  */
 async function viewNetworkPeople({ days = 7, offsetDays = 0, timeoutMs = 4000 } = {}) {
@@ -220,8 +221,11 @@ async function viewNetworkPeople({ days = 7, offsetDays = 0, timeoutMs = 4000 } 
         if (!res.ok) return null;
         const body = await res.json().catch(() => null);
         const people = body && body.people;
-        if (!people || people.hidden || !Number.isFinite(Number(people.total))) return null;
-        return { total: Number(people.total), new: Number(people.new) || 0, returning: Number(people.returning) || 0 };
+        // Number(null) is 0: each count is Media's only when it is a non-negative number, else null (no answer), never a
+        // zero (W3-USAGE-02 review: a missing returning count the week before read as "none last week").
+        const count = (v) => (v == null || v === '' || typeof v === 'boolean' || !Number.isFinite(Number(v)) || Number(v) < 0 ? null : Number(v));
+        if (!people || people.hidden || count(people.total) == null) return null;
+        return { total: count(people.total), new: count(people.new), returning: count(people.returning) };
     } catch { return null; } finally { clearTimeout(timer); }
 }
 

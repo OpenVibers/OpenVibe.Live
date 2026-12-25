@@ -122,6 +122,34 @@ const stale = () => [L('ana', 'boss dungeon fight is huge'), L('bo', 'boss dunge
                 assert.deepEqual(w.scheduler.lastPass, { checked: 3, dropped: 2 }, 'two repeats and one new line');
                 assert.equal(engine._cadenceMs(w), 80000, 'two of three not new is still a low novelty pass');
             }
+
+            // Main's refusal wait (refusal.js, #1715) still holds: the cadence is the longer of the
+            // novelty backoff and the wait after AI refused a run; neither shortens the other.
+            {
+                const { createRefusalBackoff } = require('../server/ai/viewers/refusal');
+                let t = 5_000_000;
+                const { w } = rig({ noveltyBackoff: true, recentLines: [], bots, mode: 'normal', lastRealInputAt: Date.now() });
+                w.settings = { ...w.settings, max_words: 18, director_interval_sec: 20, idle_interval_sec: 60 };
+                w.refusal = createRefusalBackoff({ now: () => t });
+                await engine._acceptPlan(w, plan(stale()), bots, []);
+                await engine._acceptPlan(w, plan(stale()), bots, []);
+                assert.equal(w.scheduler.intervalFactor(), 4);
+                assert.equal(engine._cadenceMs(w), 80000, 'no refusal: the novelty backoff alone');
+                w.refusal.refused(w.refusal.begin(), { retryAfterMs: 120000 });
+                assert.equal(engine._cadenceMs(w), 120000, 'a longer refusal wait wins over the 4x backoff');
+                t += 60000;
+                assert.equal(engine._cadenceMs(w), 80000, 'a refusal wait shorter than the backoff does not shorten it');
+                w.noveltyBackoff = false;
+                assert.equal(engine._cadenceMs(w), 60000, 'switch off: the refusal wait alone');
+            }
+
+            // A worker whose scheduler has no backoff (main's engine test stubs): factor 1, nothing throws.
+            {
+                const w = { settings: { director_interval_sec: 20, idle_interval_sec: 60 }, mode: 'normal', lastRealInputAt: Date.now(), noveltyBackoff: true,
+                    scheduler: { botShare: () => 0, pending: () => 0, linesLastMinute: () => 0, enqueue() {} } };
+                assert.equal(engine._noveltyFactor(w), 1);
+                assert.equal(engine._cadenceMs(w), 20000, 'no backoff in the scheduler: the normal interval');
+            }
         } finally { poster.log = realLog; db.getSetting = realGet; }
     }
     console.log('ai-viewers-novelty-backoff: ok');
