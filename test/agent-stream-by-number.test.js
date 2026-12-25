@@ -1,11 +1,12 @@
 'use strict';
-// An agent stream's session read by its number (GET /api/streams/<id>, /pips, /health, /history) answers whom its own
-// page answers (agent-streams/service.js mayWatch), on the real schema and the real routes:
-//   - private: 404 with nothing of it, signed out and to another account; its owner still gets it;
-//   - unlisted: only with its link's secret (?k=), as on its page; public: everybody;
+// An agent stream's session read by its number (GET /api/streams/<id>, /pips, /health, /history), on the real schema and
+// the real routes. A private or unlisted one opens to its streamer and staff only (streaming/routes.js
+// unlistedStreamClosed, #1928); its own page (/agent/ags_…) is where a link secret, a share or a view ticket opens it:
+//   - private: 404 with nothing of it, signed out and to another account; its owner and staff still get it;
+//   - unlisted: the number opens it to nobody else, its link's secret (?k=) neither; public: everybody;
 //   - an agent slot without its agent_streams row is its owner's only;
 //   - made private while the answer was being put together: checked again, 404;
-//   - who may read it cannot be told (the lookup fails): 503, never the stream;
+//   - its gate cannot be read: 503, never the stream;
 //   - the same for its analytics (GET /api/analytics/stream/<id>, which told anybody the title);
 //   - a normal stream is unchanged;
 //   - setVisibility forgets the kept hidden-streams answer and sends Search the channel's document at once.
@@ -88,26 +89,30 @@ async function check(name, fn) {
 
     try {
         quiet('agent stream by its number');
-        await check('private: signed out and another account get 404 with no title; staff too, as on its page', async () => {
+        await check('private: signed out and another account get 404 with no title', async () => {
             await refused(sid, null);
             await refused(sid, bob);
-            await refused(sid, staff);
         });
-        await check('private: its owner still gets it', async () => { await answered(sid, ann); });
+        await check('private: its owner and staff still get it', async () => { await answered(sid, ann); await answered(sid, staff); });
 
         let secret;
-        await check('unlisted: only with its link\'s secret, as on its page', async () => {
+        await check('unlisted: its number opens it to its streamer and staff only, its link\'s secret to nobody', async () => {
             const next = await service.setVisibility(await service.getByPublicId(agent.public_id), 'unlisted');
             secret = next.unlisted_secret;
             assert.ok(secret);
             await refused(sid, null);
             await refused(sid, bob, '?k=wrong');
-            await answered(sid, null, `?k=${encodeURIComponent(secret)}`);
+            await refused(sid, null, `?k=${encodeURIComponent(secret)}`);
+            await refused(sid, bob, `?k=${encodeURIComponent(secret)}`);
             await answered(sid, ann);
+            await answered(sid, staff);
         });
-        await check('public: everybody', async () => {
+        await check('public: everybody, and its PIPs are cached privately only', async () => {
             await service.setVisibility(await service.getByPublicId(agent.public_id), 'public');
             await answered(sid, null);
+            const r = await fetch(`http://127.0.0.1:${server.address().port}/api/streams/${sid}/pips`);
+            assert.strictEqual(r.status, 200);
+            assert.strictEqual(r.headers.get('cache-control'), 'private, max-age=15');
         });
         await check('made private while the answer was put together: 404, no title', async () => {
             media.viewCounts = async () => { await service.setVisibility(await service.getByPublicId(agent.public_id), 'private'); return {}; };
@@ -126,23 +131,26 @@ async function check(name, fn) {
             assert.strictEqual(r.status, 404);
             assert.ok(!r.text.includes(TITLE));
         });
-        await check('setVisibility forgets the kept hidden streams and tells Search at once', async () => {
+        await check('setVisibility forgets the kept hidden streams and tells Search at once, once', async () => {
             forgot.length = 0; told.length = 0;
             await service.setVisibility(await service.getByPublicId(agent.public_id), 'unlisted');
             assert.deepStrictEqual(forgot, [ann]);
             assert.deepStrictEqual(told, [ann]);
             await service.setVisibility(await service.getByPublicId(agent.public_id), 'private');
         });
-        await check('who may read it cannot be told: 503, never the stream', async () => {
+        await check('its gate cannot be read: 503, never the stream', async () => {
+            await service.setVisibility(await service.getByPublicId(agent.public_id), 'public');
             const get = db.get;
-            db.get = async (sql, params) => { if (/JOIN agent_streams a/.test(sql)) throw new Error('database away'); return get(sql, params); };
+            // The routes' gate read (STREAM_GATE_SQL): /pips and /health read it first, GET /:id again before it answers.
+            db.get = async (sql, params) => { if (/AS agent_hidden, ms\.kind AS managed_stream_kind/.test(sql)) throw new Error('database away'); return get(sql, params); };
             try {
-                for (const p of reads(sid)) {
+                for (const p of [`/streams/${sid}`, `/streams/${sid}/pips`, `/streams/${sid}/health`]) {
                     const r = await call(p);
                     assert.strictEqual(r.status, 503, p);
-                    assert.ok(!r.text.includes(TITLE));
+                    assert.ok(!r.text.includes(TITLE), p);
                 }
             } finally { db.get = get; }
+            await service.setVisibility(await service.getByPublicId(agent.public_id), 'private');
         });
         await check('an agent slot without its agent_streams row is its owner\'s only', async () => {
             const ms = Number((await db.run(`INSERT INTO managed_streams (user_id, slug, title, protocol, kind, created_at, updated_at)

@@ -418,23 +418,24 @@ async function setVisibility(row, visibility) {
         expireGuestViews: true,
     });
     await sharing.setAudience(row, visibility);
+    // Who may see its sessions changed (database.js hiddenSlotSql): the public pages' 60 s answer goes now, and Search
+    // hears it now. Its scan keys on streams, follows, users and channels moving, never on this row, so a document
+    // that said "live" with the title stayed until the daily refresh (as streaming/unlisted.js does for a slot).
+    require('../media-proxy/hidden-streams').forget(row.user_id);
+    try { await require('../events/search-documents').publish(row.user_id); } catch (e) { console.warn('[AgentStream] search:', e.message); }
+    // Made private or unlisted on air: the sites that heard "started" while it was public hear "ended" now, though it
+    // goes on (as streaming/unlisted.js does for a slot); a start never told is told no end (stream-events envelopeFor).
+    if (row.visibility === 'public' && visibility !== 'public') {
+        for (const s of await db.all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1', [row.managed_stream_id])) {
+            try { await require('../events/stream-events').leave(s.id); } catch (e) { console.warn('[AgentStream] leave event:', e.message); }
+        }
+    }
     syncChatRoom(next);
     // What was recorded goes private with the stream; a stream made public never widens its recording (plan 319).
     // Written down before Media is asked, and a slow Media never holds the owner's answer (./recording-privacy).
     if (visibility !== 'public') await require('./recording-privacy').narrowSoon(next);
-    // After the narrowing was asked for: the kept hidden-streams answer it forgets is read again from Media.
-    await visibilityTold(row);
     if (secret) next.unlisted_secret = secret;
     return next;
-}
-
-/**
- * Who may see the stream changed: the person's kept hidden-streams answer (60 s) goes, so the next public reader asks
- * again, and Search gets the channel's document now rather than at its next scan. Neither failing undoes the switch.
- */
-async function visibilityTold(row) {
-    try { require('../media-proxy/hidden-streams').forget(row.user_id); } catch (e) { console.warn('[AgentStream] hidden streams:', e.message); }
-    try { await require('../events/search-documents').publish(row.user_id); } catch (e) { console.warn('[AgentStream] search:', e.message); }
 }
 
 /**
@@ -530,28 +531,14 @@ async function mayView(row, { viewer = null, secret = null } = {}) {
 /**
  * The one rule for who may see an agent stream: its owner, a view ticket for it (`ticket`, the raw `wvt_`), or mayView
  * (public; the unlisted link's secret; the sharing system for a private one). Its page (GET /api/streams/agent/:id)
- * and its session's number (closedByNumber) both ask it, so a number never shows what the page refuses.
+ * and its watch reads (routes.js watchable) both ask it. A session read by its number opens less: a private or
+ * unlisted one to its streamer and staff only (streaming/routes.js unlistedStreamClosed).
  */
 async function mayWatch(row, { viewer = null, secret = null, ticket = null } = {}) {
     if (!row) return false;
     if (viewer && Number(viewer.id) === Number(row.user_id)) return true;
     if (typeof ticket === 'string' && await require('./tickets').findViewById(ticket, row.managed_stream_id)) return true;
     return await mayView(row, { viewer, secret });
-}
-
-/**
- * A `streams` row read by its number (GET /api/streams/:id, /pips, /health, /history): true when this reader may not
- * have it because it is an agent session its page would refuse them. Only the stream's own address opens a private or
- * unlisted one: `?k=` (the link's secret) or `?vt=` (a view ticket), as on the page. A slot of kind 'agent' without
- * its agent_streams row is its owner's only. `stream` needs user_id, managed_stream_id and managed_stream_kind. A
- * lookup that fails throws: the caller answers no stream, never the stream.
- */
-async function closedByNumber(stream, { viewer = null, query = {} } = {}) {
-    if (!stream || !stream.managed_stream_id) return false;
-    const row = await getByManagedStreamId(stream.managed_stream_id);
-    if (!row) return stream.managed_stream_kind === 'agent' && !(viewer && Number(viewer.id) === Number(stream.user_id));
-    const text = (v) => (typeof v === 'string' ? v.slice(0, 200) : null);
-    return !await mayWatch(row, { viewer, secret: text(query.k), ticket: text(query.vt) });
 }
 
 /** The unlisted link's secret matches (constant time). */
@@ -569,5 +556,5 @@ module.exports = {
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
     create, update, markPublishing, end, pendingBotStops, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
-    mayView, mayWatch, closedByNumber, syncChatRoom, closeChatRoom,
+    mayView, mayWatch, syncChatRoom, closeChatRoom,
 };

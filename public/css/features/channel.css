@@ -1478,6 +1478,9 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 .ch-social-livethumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .ch-social-livethumb span { position: absolute; right: 8px; bottom: 8px; font-size: .75rem; font-weight: 800; padding: 2px 7px; border-radius: 5px; background: rgba(0,0,0,.72); color: #fff; }
 .ch-social-livetitle { margin: 0; font-size: 0.82rem; font-weight: 700; }
+/* A live card with no cover (none yet, or it failed to load): the viewer count on its own line (channel-socials.js fill). */
+.ch-social-livemeta { margin: 0; font-size: .75rem; font-weight: 800; color: var(--text-secondary); }
+.ch-social-livemeta i { color: var(--sc); }
 .ch-social-items { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .ch-social-items a { display: flex; gap: 8px; align-items: flex-start; padding: 7px 8px; border-radius: 9px; background: var(--bg-secondary); color: var(--text-secondary); text-decoration: none; font-size: 0.8rem; line-height: 1.4; }
 .ch-social-items a:hover { color: var(--text-primary); }
