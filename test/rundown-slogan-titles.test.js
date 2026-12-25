@@ -30,7 +30,7 @@ const insights = require('../server/chat/insight-client');
         return Number((await db.run("INSERT INTO rundown_topics (slug, title, kind, first_seen_at, last_seen_at) VALUES (?, ?, 'tech', ?, ?) RETURNING id", [slug, title, now, now])).lastInsertRowid);
     };
     const take = async ({ topicId, title, own = 'public', vod = 'public', authority = { exists: true, visibility: 'public' },
-        date = now, status = 'live', noVod = false } = {}) => {
+        date = now, status = 'live', noVod = false, episode = null } = {}) => {
         const streamId = Number((await db.createStream({ user_id: user, title: 'Fixture stream', category: 'Other', protocol: 'rtmp' })).lastInsertRowid);
         if (own) await share.register(streamId, SUB, own);
         if (vod) await visibility.noteVodVisibility(streamId, vod);
@@ -38,6 +38,7 @@ const insights = require('../server/chat/insight-client');
         if (vodId) canonicalProof.set(streamId + ':' + vodId, authority);
         await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, score, vod_id, said_at, status)
                        VALUES (?, ?, ?, 0, 30, ?, 'Synthetic transcript', 4, ?, ?, ?)`, [streamId, user, topicId, title, vodId, date, status]);
+        if (episode) await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Fixture episode', ?, ?)", [streamId, user, date, episode]);
         return { streamId, vodId };
     };
 
@@ -72,6 +73,8 @@ const insights = require('../server/chat/insight-client');
         ['unpublished recording', { noVod: true }], ['withdrawn recording', { authority: { exists: true, visibility: 'private' } }],
         ['missing recording', { authority: { exists: false, visibility: null } }], ['authority unavailable', { authority: null }],
         ['hidden take', { status: 'hidden' }], ['old take', { date: '2020-01-01 00:00:00' }],
+        // Staff hid the episode, but this take of it is still 'live' (KEPT, server/rundown/read.js).
+        ['hidden episode', { episode: 'hidden' }],
     ]) await take({ topicId: await topic(label), title: 'Excluded fixture ' + label, ...change });
     const titles = await read.sloganTakeTitles();
     assert.equal(titles.length, 2);

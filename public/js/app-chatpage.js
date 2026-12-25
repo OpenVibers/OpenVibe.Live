@@ -65,7 +65,13 @@ function _chatAppReload() {
     if (!_chatApp?.host.isConnected) return;
     // Another account (or signing out): start a fresh handshake with its own readiness timeout.
     _chatAppUnmount();
-    if (!_chatAppMount()) _loadLiveChatPage();
+    if (!_chatAppMount() && _chatPageShown()) _loadLiveChatPage();
+}
+
+// Live's own chat joins Global and draws into the page in front. Started while the person is on a channel, it took over
+// that channel's chat box (12-22 recheck): away from /chat it waits, and loadChatPage starts it on the way back.
+function _chatPageShown() {
+    return !!document.getElementById('page-chat')?.classList.contains('active');
 }
 
 function _chatAppUnmount() {
@@ -142,7 +148,7 @@ function _chatAppFallback(state, why) {
     _chatAppFailed = true;
     _chatAppUnmount();
     console.info('[chat] OpenVibe.Chat frame:', why, '- Live chat instead');
-    _loadLiveChatPage();
+    if (_chatPageShown()) _loadLiveChatPage();
 }
 
 function _loadLiveChatPage() {

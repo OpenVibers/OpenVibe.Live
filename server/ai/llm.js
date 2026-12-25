@@ -45,7 +45,24 @@ async function withinBudget({ reserve = 0, pace = false } = {}) {
         const hours = d.getUTCHours() + d.getUTCMinutes() / 60 + d.getUTCSeconds() / 3600 + d.getUTCMilliseconds() / 3600000;
         limit = Math.min(limit, cap * Math.min(1, (hours + 1) / 24));
     }
-    try { return await db.getAiCostToday() < limit; } catch { return true; }
+    // Today's use that cannot be read is not "within budget" (12-24): AI waits until it can be read again.
+    try {
+        const used = Number(await db.getAiCostToday());
+        return Number.isFinite(used) && used < limit;
+    } catch { return false; }
+}
+
+/** For the admin: the day's cap beside today's use, and one plain line saying both (no cap, or a use that cannot be read). */
+async function budgetToday() {
+    const cap = await num('ai_max_cost_usd_per_day', 0);
+    const capUsd = cap > 0 ? cap : null;
+    let used = null;
+    try { const n = Number(await db.getAiCostToday()); used = Number.isFinite(n) ? n : null; } catch { used = null; }
+    const usd = (n) => `$${n.toFixed(2)}`;
+    let words;
+    if (used == null) words = capUsd ? `Today's use could not be read, so AI waits (cap ${usd(capUsd)} a day)` : "Today's use could not be read (no daily cap set)";
+    else words = capUsd ? `${usd(used)} of ${usd(capUsd)} used today` : `${usd(used)} used today, no daily cap set`;
+    return { cap_usd: capUsd, used_today_usd: used, words };
 }
 async function bulkWithinBudget() {
     // Through module.exports so a test stub of withinBudget still gates bulk work.
@@ -203,4 +220,4 @@ aiService.setRecorder(async (r, m) => await db.recordAiUsage({
     service_tier: r.service_tier || null,
 }));
 
-module.exports = { complete, testProvider, toVisionJpeg, parseJsonLoose, isEnabled, withinBudget, bulkWithinBudget, BULK_RESERVE, ROLES };
+module.exports = { complete, testProvider, toVisionJpeg, parseJsonLoose, isEnabled, withinBudget, bulkWithinBudget, budgetToday, BULK_RESERVE, ROLES };

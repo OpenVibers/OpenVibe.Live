@@ -9,6 +9,18 @@ const assert = require('assert');
 const http = require('http');
 const crypto = require('crypto');
 const { serviceAuth } = require('openvibe-contracts');
+const fs = require('fs');
+const path = require('path');
+
+// The migration that adds ai_usage.service_tier has a number no other migration has (main took 0077 meanwhile;
+// openvibe-sdk's migrator refuses a duplicate at startup), and it only adds the column.
+{
+    const files = fs.readdirSync(path.join(__dirname, '..', 'migrations')).filter((f) => /^\d{4}_.+\.sql$/.test(f));
+    const tier = files.filter((f) => /ADD COLUMN IF NOT EXISTS service_tier\b/.test(fs.readFileSync(path.join(__dirname, '..', 'migrations', f), 'utf8')));
+    assert.deepStrictEqual(tier, ['0085_ai_usage_service_tier.sql'], 'one migration adds service_tier, numbered after main\'s');
+    assert.deepStrictEqual(files.filter((f) => f.slice(0, 4) === tier[0].slice(0, 4)), tier, 'no other migration shares its number');
+    assert.match(fs.readFileSync(path.join(__dirname, '..', 'migrations', tier[0]), 'utf8'), /^-- phase: expand\n/, 'an expand migration');
+}
 
 process.env.OV_OAUTH_CLIENT_ID = 'live';
 process.env.OV_OAUTH_CLIENT_SECRET = 'live-secret';

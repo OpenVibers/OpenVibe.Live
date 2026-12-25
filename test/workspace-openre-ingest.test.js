@@ -43,6 +43,8 @@ assert.ok(cli.includes('https://ingest.openre.stream/whip/ork_key'), 'the CLI WH
 // Recording, a slot on Live's own ingest: Live's switches, and nothing of OpenRestream's.
 const ms = { id: 708, slot_vod_recording_enabled: 1, slot_clip_recording_enabled: 1 };
 assert.strictEqual(_wsRenderOpenreRecording(ms), '', 'a slot on Live\'s own ingest keeps Live\'s switches');
+assert.strictEqual(_glRecSummary(ms), 'VODs follow your account · clips on', 'an account setting not read yet is not called public');
+_wsState.accountVis = { vod: 'public', clip: 'public' };
 assert.strictEqual(_glRecSummary(ms), 'VODs public · clips on');
 
 // Recording, a slot OpenRestream ingests: what OpenRestream will really do, whatever Live's switches say.

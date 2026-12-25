@@ -2,7 +2,7 @@
 /**
  * Batch against ordinary: what completed runs really cost, before anyone claims a saving (plan 237).
  *
- * Every metered run keeps the tier OpenVibe.AI says it really ran on (ai_usage.service_tier, migration 0077): 'batch'
+ * Every metered run keeps the tier OpenVibe.AI says it really ran on (ai_usage.service_tier, migration 0085): 'batch'
  * for an answer from a provider's own batch API, 'standard' for the ordinary path, and so on. What a caller asked
  * for decides nothing: a batch that AI re-routed, or that expired and fell back, ran ordinary and counts as ordinary.
  * A row that names no tier (metered before this release, or by an AI that did not say) is counted as neither, only

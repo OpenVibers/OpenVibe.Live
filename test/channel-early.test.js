@@ -59,7 +59,9 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
         assert.ok(vods > 0 && clips > 0, 'app-channel.js page sizes');
         assert.ok(CHANNEL_EARLY.includes(`'?vodLimit=${vods}&vodOffset=0&clipLimit=${clips}&clipOffset=0'`), 'the channel path with the same sizes');
         assert.match(appChannel, /const channelKey = _channelRecordKey\(username\);/);
-        assert.match(appChannel, /const channelApi = `\/streams\/channel\/\$\{channelKey\}\?vodLimit=\$\{CHANNEL_VODS_PAGE_SIZE\}&vodOffset=\$\{channelVodOffset\}&clipLimit=\$\{CHANNEL_CLIPS_PAGE_SIZE\}&clipOffset=\$\{channelClipOffset\}\$\{initialVodExtra\}`;/);
+        assert.match(appChannel, /const channelApi = `\/streams\/channel\/\$\{channelKey\}\?vodLimit=\$\{CHANNEL_VODS_PAGE_SIZE\}&vodOffset=\$\{channelVodOffset\}&clipLimit=\$\{CHANNEL_CLIPS_PAGE_SIZE\}&clipOffset=\$\{channelClipOffset\}\$\{initialVodExtra\}\$\{slotAsk\}`;/);
+        // The slot is added only when this is not a fresh visit's ask (the head asked that one without it).
+        assert.match(appChannel, /const slotAsk = initialVodExtra \? '' : /);
         assert.match(appChannel, /const popularPath = `\/streams\/channel\/\$\{encodeURIComponent\(username\)\}\/popular`;/);
         assert.match(appChannel, /const earlyChannel = isNewChannel \? _takeEarly\(channelApi\) : null;/);
     });
@@ -133,7 +135,7 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
         assert.strictEqual(r.sockets.length, 1);
         const w = r.sockets[0];
         assert.strictEqual(w.url, 'wss://openvibe.live/ws/broadcast?streamId=3301&role=viewer&token=', 'signed out: the player\'s own address');
-        assert.match(player, /const wsUrl = openreSignal \|\| `\$\{protocol\}:\/\/\$\{host\}\$\{portSuffix\}\/ws\/broadcast\?streamId=\$\{streamRef\.id\}&role=viewer&token=\$\{token\}`;/, 'the address the player builds');
+        assert.match(player, /const wsUrl = (?:offeredUrl \|\| )?openreSignal \|\| `\$\{protocol\}:\/\/\$\{host\}\$\{portSuffix\}\/ws\/broadcast\?streamId=\$\{streamRef\.id\}&role=viewer&token=\$\{token\}`;/, 'the address the player builds');
         assert.strictEqual(r.early.ws.ws, w);
         // The media library starts loading with it: the very file the player imports, so the player finds it evaluated.
         const lib = /import\('(\/js\/vendor\/mediasoup-client-[0-9.]+\.min\.js)'\)/.exec(player);
@@ -203,7 +205,7 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
             assert.ok(!ctx.window.__ovEarly.ws, `${why}: gone`);
         });
         // The session counts the head's ask as its own and skips the broadcaster-ready it answered.
-        assert.match(player, /const early = _takeEarlySocket\(wsUrl\);\s*const ws = _guardSocket\(early \? early\.ws : new WebSocket\(wsUrl\)\);/);
+        assert.match(player, /const early = (?:handed \|\| )?_takeEarlySocket\(wsUrl\);\s*const ws = _guardSocket\(early \? early\.ws : new WebSocket\(wsUrl\)\);/);
         assert.match(player, /if \(early\.watchAt\) \{ player\.watchSent = true; player\._watchSentAt = \{ ws, at: early\.watchAt \}; \}/);
         assert.match(player, /early\.buf\.splice\(0\)\) \{\s*if \(m\.answered\) continue;/);
     });
