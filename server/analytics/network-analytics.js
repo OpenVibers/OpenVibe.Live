@@ -8,6 +8,8 @@
  *   summaryFor(userId, days) → the shape of db.getChannelAnalyticsSummary (plus source: 'network'), or null when
  *   Network is not the source, the channel has no Network subject, or Network did not answer (the caller then
  *   uses Live's own tables). all_time stays Live's (every stream it ever ran).
+ *   `listedOnly`: the public read. Network's figures only when every stream they cover is a listed one of this channel
+ *   in Live now (a slot can be made unlisted after its streams ended); else null, and the caller reads Live's listed rows.
  */
 const db = require('../db/database');
 
@@ -19,7 +21,7 @@ const enabled = () => process.env.ANALYTICS_SOURCE === 'network';
 /** The larger of Network's figure and Live's stored one (Chat's), or null when neither knows. */
 const most = (a, b) => (a == null && b == null ? null : Math.max(Number(a) || 0, Number(b) || 0));
 
-async function summaryFor(userId, days, { fetchImpl = globalThis.fetch } = {}) {
+async function summaryFor(userId, days, { fetchImpl = globalThis.fetch, listedOnly = false } = {}) {
     if (!enabled()) return null;
     const r0 = await db.getDb().prepare("SELECT subject_id FROM linked_accounts WHERE service = 'network' AND user_id = ?").get(userId);
     const subject = r0 && SUBJECT_RE.test(String(r0.subject_id || '')) ? r0.subject_id : null;
@@ -34,6 +36,12 @@ async function summaryFor(userId, days, { fetchImpl = globalThis.fetch } = {}) {
         body = await res.json();
     } catch { stats.fallback++; return null; }
     if (!body || !body.full || !Array.isArray(body.streams)) { stats.fallback++; return null; }
+    if (listedOnly) {
+        const ids = [...new Set(body.streams.map((s) => Number(s.stream_id)))];
+        if (!ids.every((id) => Number.isSafeInteger(id) && id > 0)) { stats.fallback++; return null; }
+        const shown = ids.length ? await db.all(`SELECT s.id FROM streams s WHERE s.user_id = ? AND s.id = ANY(?) AND ${db.listedSql('s')}`, [userId, ids]) : [];
+        if (shown.length !== ids.length) { stats.fallback++; return null; }
+    }
     const local = new Map();
     // 12-13: the chat figures too. Network's come from live.stream.ended, sent before Chat's totals are back (Live writes
     // them a moment later, setStreamAnalyticsChatTotals), so every stream there had 0 messages; Live's stored ones are Chat's.
@@ -50,7 +58,7 @@ async function summaryFor(userId, days, { fetchImpl = globalThis.fetch } = {}) {
     });
     const sum = (k) => streams.reduce((n, s) => n + (Number(s[k]) || 0), 0);
     const t = body.totals || {};
-    const base = await db.getChannelAnalyticsSummary(userId, days);   // all_time and follower count stay Live's
+    const base = await db.getChannelAnalyticsSummary(userId, days, { listedOnly });   // all_time and follower count stay Live's
     stats.network++;
     return {
         ...base,

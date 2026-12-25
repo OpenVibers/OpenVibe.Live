@@ -3258,7 +3258,10 @@ async function _pollDvrParts(streamId) {
         && (dvrState.epoch === undefined || dvrState.epoch === epoch)
         && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     let h = null;
-    try { h = await api(`/streams/${streamId}/history`); } catch { return; }
+    // The slot's name (?slot=): a named unlisted stream's history answers only a read that names it.
+    const sd = typeof currentStreamData !== 'undefined' ? currentStreamData : null;
+    const ask = sd && Number(sd.id) === Number(streamId) && sd.managed_stream_slug ? `?slot=${encodeURIComponent(sd.managed_stream_slug)}` : '';
+    try { h = await api(`/streams/${streamId}/history${ask}`); } catch { return; }
     if (!alive()) return;
     const parts = Array.isArray(h && h.parts) ? h.parts.filter((p) => Number.isFinite(p.at)) : [];
     // The server's stream start (its verified wall clock) and elapsed clock; never the browser's start estimate.
@@ -4781,6 +4784,27 @@ async function _clientLiveClip(by) {
     }
 }
 
+/**
+ * Where a rewound viewer is watching, in stream seconds: the Clip button clips up to there. null while live (the live
+ * edge); 'unknown' when rewound but the playing part's place in the stream is not known (the recording part without its
+ * start in the history, or an earlier part the stream no longer reports): never another part's time or the part's own.
+ */
+function _clipPlayhead() {
+    if (!dvrState.active || dvrState.isLive) return null;
+    const video = document.getElementById('video-element');
+    const local = video ? Number(video.currentTime) : NaN;
+    if (!Number.isFinite(local) || local < 0) return 'unknown';
+    const playing = dvrState.playingPart;
+    let base = null;
+    if (playing) {
+        const known = _dvrModel().all.find((p) => OVDvrTime.samePart(p.ref, playing));
+        base = known ? known.at : null;
+    } else base = dvrState.activeAt;
+    if (base == null || !Number.isFinite(Number(base))) return 'unknown';
+    const at = Number(base) + local;
+    return at >= 0 ? Math.round(at * 10) / 10 : 'unknown';
+}
+
 // Server cuts the clip from its own live recording — no client encoding/upload.
 // Returns 'ok' | 'no_recording' | 'handled'. Shows escalating progress while the cut is
 // slow, and auto-retries once when the recording is just spinning back up (e.g. after a
@@ -4794,12 +4818,13 @@ async function _serverLiveClipAttempt(isRetry, by) {
     };
     const clearSlow = () => { clearTimeout(slow1); clearTimeout(slow2); };
     startProgress(isRetry ? 'Retrying clip…' : 'Creating clip…');
+    const playhead = _clipPlayhead();
     try {
         const token = localStorage.getItem('token');
         const resp = await fetch('/api/vods/clips', {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream' }),
+            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream', ...(playhead != null ? { playhead } : {}) }),
         });
         const data = await resp.json().catch(() => ({}));
         clearSlow();
@@ -4818,11 +4843,16 @@ async function _serverLiveClipAttempt(isRetry, by) {
         const clip = data.clip || {};
         const clipId = clip.id;
         const dedup = data.deduplicated || clip.deduplicated;
-        if (dedup) toast('That moment is already clipped — opening it', 'info');
-        if (clipId && clip.job_id && clip.status === 'processing' && !dedup && window.OVClipJobs) {
-            toast('Clip created — cutting it on the server…', 'success');
-            _followClipCut(clipId, clip.job_id, by);
+        // 202: Media still has to make it (a cut, or `pending`: it waits for the recording's parts). Follow that job, also
+        // for a repeat of a clip still being made, rather than open the editor on a clip that is not there yet.
+        const jobId = data.job_id || (clip.status === 'processing' ? clip.job_id : null);
+        const pending = data.pending === true || clip.pending === true;
+        if (clipId && jobId && window.OVClipJobs) {
+            if (pending) toast(dedup ? 'That moment is already clipped. It is still waiting for the recording.' : 'Clip saved. It waits for the recording to be ready, which can take a while. We will tell you when it is done.', 'info');
+            else toast(dedup ? 'That moment is already clipped — still cutting it…' : 'Clip created — cutting it on the server…', 'success');
+            _followClipCut(clipId, jobId, by, pending);
         } else {
+            if (dedup) toast('That moment is already clipped — opening it', 'info');
             if (!dedup) toast('Clip created! — Trim & title it', 'success');
             if (clipId) openClipTrimEditor(clipId, by);
         }
@@ -4846,7 +4876,7 @@ const _clipCutHandlers = {
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
-function _followClipCut(clipId, jobId, by) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by); }
+function _followClipCut(clipId, jobId, by, pending) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by, { pending: !!pending }); }
 // A trim saved in the clip editor is cut again on the server: its outcome is a toast only (the editor is done), also
 // when a reload resumes it (ov-clip-jobs.js keeps its kind, 'trim').
 const _clipTrimHandlers = {
@@ -5277,8 +5307,11 @@ async function _streamHealthRows() {
     if (!sid) return [];
     if (!_statsHealth || _statsHealth.id !== sid || Date.now() - _statsHealth.at > 10000) {
         _statsHealth = { id: sid, at: Date.now(), data: _statsHealth && _statsHealth.id === sid ? _statsHealth.data : null };
+        // The slot's name (?slot=): a named unlisted stream's health answers only a read that names it.
+        const sd = typeof currentStreamData !== 'undefined' ? currentStreamData : null;
+        const ask = sd && Number(sd.id) === Number(sid) && sd.managed_stream_slug ? `?slot=${encodeURIComponent(sd.managed_stream_slug)}` : '';
         try {
-            const r = await fetch(`/api/streams/${encodeURIComponent(sid)}/health`, { credentials: 'same-origin' });
+            const r = await fetch(`/api/streams/${encodeURIComponent(sid)}/health${ask}`, { credentials: 'same-origin' });
             if (r.ok) _statsHealth.data = await r.json();
         } catch { /* the last answer stands */ }
     }

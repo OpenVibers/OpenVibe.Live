@@ -208,6 +208,8 @@ async function check(name, fn) {
     const chan = await db.getChannelByUserId(1);
     const moderation = require('../server/chat/moderation-client');
     moderation.getChannelModeration = async () => ({ settings: {}, moderator_ids: [] });
+    // The owner runs every robot here: whether they may bind one is bot-embed-binding.test.js's.
+    require('../server/bot/may-bind').refusal = async () => null;
 
     const express = require('express');
     const app = express();

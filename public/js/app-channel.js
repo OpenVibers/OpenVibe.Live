@@ -140,9 +140,11 @@ let _activeChannelIsOwnerRank = false;
 /**
  * The category pill. A category the AI inferred from the stream (ai_category) says so, "Gaming ·
  * inferred" (roadmap 33.4); one the streamer chose is shown plain. Stream rows carry `category` as
- * the effective value (ai_category when there is one) and `ai_category` itself.
+ * the shown value (the streamer's pick, else the AI's read) and the server's `category_inferred`.
  */
-function _isInferredCategory(row) { return !!(row && row.ai_category && row.ai_category === row.category); }
+function _isInferredCategory(row) { return !!row && (row.category_inferred != null ? !!row.category_inferred : !!(row.ai_category && row.ai_category === row.category)); }
+/** The channel's own pill: the server's shown_category (pick first), else the old AI-first read. */
+function _channelCategory(ch) { return ch.shown_category !== undefined ? { value: ch.shown_category, inferred: !!ch.category_inferred } : { value: ch.ai_category || ch.category, inferred: !!ch.ai_category }; }
 function _setCategoryBadge(el, value, inferred) {
     if (!el) return;
     const device = { desktop: 'Streams from a computer', mobile: 'Streams from a phone', browser: 'Streams from a browser' }[String(value || '').toLowerCase()];
@@ -1057,6 +1059,12 @@ function _channelRecordKey(username) {
     return sid ? 'by-subject/' + encodeURIComponent(sid) : username;
 }
 
+/** The slot this page's address names (/@name/slot): a read that says it also finds an unlisted stream. */
+function _slotAsk(lead) {
+    const m = /^\/@[^/]+\/([^/?#]+)/.exec(location.pathname);
+    return m ? `${lead}slot=${m[1]}` : '';
+}
+
 function _channelSlotAddress(username, slot) {
     const sid = _profileSubject(username);
     return channelPath(username, slot) + (sid ? '?ov_subject=' + encodeURIComponent(sid) : '');
@@ -1122,7 +1130,11 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // further down (the live branch's name link and its URL fixes); a local of that name made every live channel
         // stop at "d is not a function" before its player started (11-19 to 11-20).
         const channelKey = _channelRecordKey(username);
-        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}`;
+        // The slot this visit is for, also when it is not a fresh visit (/@name to /@name/slot inside the site, and the
+        // polls' and the player's reloads, which pass no slot): an unlisted stream is there only for a read that names
+        // its slot. A fresh visit names it already (initialVodExtra), and its address stays the one the page's head asked.
+        const slotAsk = initialVodExtra ? '' : (managedStreamRef ? `&slot=${encodeURIComponent(managedStreamRef)}` : _slotAsk('&'));
+        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}${slotAsk}`;
         const earlyChannel = isNewChannel ? _takeEarly(channelApi) : null;
         const data = (earlyChannel && await earlyChannel) || await api(channelApi);
         if (currentChannelUsername !== username || channelKey !== _channelRecordKey(username)) return;
@@ -1261,8 +1273,9 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             if (_chUser) _chUser.textContent = '@' + ch.username;
             if (window.ChannelSocials) ChannelSocials.pills(document.getElementById('ch-socials-live'), ch.social_links || []);
             { const _ls0 = liveStreams[0], _liveCat = _ls0 && _ls0.category;
-              _setCategoryBadge(document.getElementById('ch-category-badge'), _liveCat || ch.ai_category || ch.category || 'Live',
-                  _liveCat ? _isInferredCategory(_ls0) : !!ch.ai_category); }
+              const _chCat = _channelCategory(ch);
+              _setCategoryBadge(document.getElementById('ch-category-badge'), _liveCat || _chCat.value || 'Live',
+                  _liveCat ? _isInferredCategory(_ls0) : !!_chCat.value && _chCat.inferred); }
             document.getElementById('ch-follower-count').textContent = `${ch.follower_count || 0} followers`;
             _loadGameBadge(ch.username);
             setupFollowBtn(document.getElementById('ch-btn-follow'));
@@ -1342,7 +1355,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             document.getElementById('ch-follower-count-offline').textContent = `${ch.follower_count || 0} followers`;
             _setWatchAlert(document.getElementById('ch-watch-offline'), ch.username);
             _loadGameBadge(ch.username);
-            _setCategoryBadge(document.getElementById('ch-category-badge-offline'), ch.ai_category || ch.category || 'Offline', !!ch.ai_category);
+            { const _chCat = _channelCategory(ch); _setCategoryBadge(document.getElementById('ch-category-badge-offline'), _chCat.value || 'Offline', !!_chCat.value && _chCat.inferred); }
             setupFollowBtn(document.getElementById('ch-btn-follow-offline'));
 
             // Customizable offline screen (image / video / custom HTML)
@@ -2153,7 +2166,7 @@ function switchToLiveStream(username, streamId, btn) {
     if (typeof destroyPlayer === 'function') destroyPlayer();
 
     // Fetch the full stream data (with endpoint info) from the /channel API
-    api(`/streams/channel/${_channelRecordKey(username)}`).then(data => {
+    api(`/streams/channel/${_channelRecordKey(username)}${_slotAsk('?')}`).then(data => {
         // A newer switch superseded this one — drop the stale result.
         if (myToken !== _streamSwitchToken) return;
         const streams = data.streams || [];
@@ -3894,7 +3907,9 @@ async function _fillBioTranslation() {
    `language` comes from /api/streams/channel/:username ({ code, name, flag, translate }).
    Non-English channels get a chip ("🇯🇵 Japanese stream · chat auto-translated") and,
    while live, a captions panel under the player fed by /api/chat-ai/live-captions. */
-let _chLang = null, _captionsTimer = null, _captionsAfter = 0;
+// _captionsRun names the panel's current run: a reply that comes back after the viewer left for another channel (or
+// the captions stopped, or the same channel started again) belongs to a run that is over and touches nothing.
+let _chLang = null, _captionsTimer = null, _captionsAfter = 0, _captionsRun = 0;
 function _applyChannelLanguage(language, ch, isLive) {
     _chLang = language || null;
     // One chip in the live info bar, one in the offline header — whichever is showing.
@@ -3928,11 +3943,19 @@ function _startCaptions(username, displayName, isLive) {
         </div>
         <div class="ch-captions-lines" id="ch-captions-lines"><div class="ch-captions-wait">Listening… lines land a few seconds behind live.</div></div>`;
     panel.style.display = 'none'; // revealed once the server says captions are available
+    const run = _captionsRun;
+    let asking = false;
     const tick = async () => {
+        if (run !== _captionsRun) return;
         const onPage = document.getElementById('page-channel')?.classList.contains('active');
         if (!onPage || currentChannelUsername !== username) { _stopCaptions(); return; }
+        if (asking) return;     // one question at a time: a slow reply and the next tick would both add its lines
+        asking = true;
         let d = null;
-        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { return; }
+        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { d = undefined; } finally { asking = false; }
+        // Checked again after the wait: the viewer may be on another channel by now, whose panel this is.
+        if (run !== _captionsRun || currentChannelUsername !== username || !document.getElementById('page-channel')?.classList.contains('active')) return;
+        if (d === undefined) return;
         if (!d || !d.available || !d.live) { panel.style.display = 'none'; return; }
         panel.style.display = '';
         const lines = d.lines || [];
@@ -3966,7 +3989,7 @@ function _startCaptions(username, displayName, isLive) {
     void tick();
     _captionsTimer = setInterval(tick, 6000);
 }
-function _stopCaptions() { if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
+function _stopCaptions() { _captionsRun++; if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
 function toggleCaptionsPanel() { document.getElementById('ch-captions')?.classList.toggle('collapsed'); }
 
 // An image-only panel link needs a name for screen readers: the panel's title, else where it goes.
@@ -4130,22 +4153,57 @@ function _mediaShortError(err) {
 }
 
 // ── Queue management (streamer + channel mods) ───────────────
+// "Remove & refund" and "Skip & refund" give the viewer back what they paid before the request
+// leaves the queue (the server's plain remove and skip do not refund). A refund that did not
+// happen (the wallet did not answer, money writes are frozen) stops there: the request stays put
+// and the button can be pressed again, instead of the request going with nothing given back.
+let _mediaBusy = false;   // one queue action at a time from this page
+async function _mediaRefundFirst(id) {
+    const r = await api(`/media/queue/${id}/refund`, { method: 'POST', body: { channelUsername: currentChannelUsername } });
+    const req = (r && r.request) || {};
+    const paid = Number(req.cost) > 0 && req.currency !== 'free';
+    if (paid && !Number(req.refunded)) throw { message: 'The refund did not go through, so the request stays. Try again in a moment.' };
+    return req;
+}
 async function _mediaQueueAction(id, action) {
+    if (_mediaBusy) return;
+    _mediaBusy = true;
     const body = { channelUsername: currentChannelUsername };
     const status = document.getElementById('ch-media-status');
     try {
         if (action === 'play')        await api(`/media/queue/${id}/play`, { method: 'POST', body });
-        else if (action === 'remove') await api(`/media/queue/${id}`, { method: 'DELETE', body });
+        else if (action === 'remove') {
+            const req = await _mediaRefundFirst(id);
+            // Still in the queue (or started meanwhile): take it out. One that already ended keeps its status.
+            if (req.status === 'pending' || req.status === 'playing') await api(`/media/queue/${id}`, { method: 'DELETE', body });
+        }
         else                          await api(`/media/queue/${id}/move`, { method: 'POST', body: { ...body, direction: action } });
         loadChannelMedia(currentChannelUsername);
     } catch (err) { if (status) { status.className = 'ch-media-status err'; status.textContent = err.message || 'Action failed'; } }
+    finally { _mediaBusy = false; }
 }
 async function _mediaAdvance(status_) {
+    if (_mediaBusy) return;
+    _mediaBusy = true;
+    const body = { channelUsername: currentChannelUsername };
     const status = document.getElementById('ch-media-status');
     try {
-        await api('/media/advance', { method: 'POST', body: { channelUsername: currentChannelUsername, status: status_ } });
+        if (status_ === 'skipped') {
+            const np = _mediaState && _mediaState.now_playing;
+            if (np && np.id) {
+                const req = await _mediaRefundFirst(np.id);
+                // Skip the one that was refunded, by its id: if it ended meanwhile, whatever plays now is left alone.
+                if (req.status === 'playing') {
+                    await api(`/media/queue/${np.id}/skip`, { method: 'POST', body });
+                    await api('/media/start', { method: 'POST', body });
+                }
+            }
+        } else {
+            await api('/media/advance', { method: 'POST', body: { ...body, status: status_ } });
+        }
         loadChannelMedia(currentChannelUsername);
     } catch (err) { if (status) { status.className = 'ch-media-status err'; status.textContent = err.message || 'Failed to advance'; } }
+    finally { _mediaBusy = false; }
 }
 
 // ── Quote → confirm → charge ─────────────────────────────────
@@ -4728,7 +4786,7 @@ function startStreamStatusPoll(stream) {
         try {
             // pollOnly=1 skips the heavy VOD/clip listing queries — the poll only needs
             // live status + viewer counts + restream info.
-            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1`);
+            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}`);
             const streams = data.streams || (data.stream ? [data.stream] : []);
             const liveStreams = streams.filter(s => s && s.is_live);
 
@@ -4803,7 +4861,7 @@ function startOfflineStatusPoll(username) {
         try {
             // Lightweight live-only endpoint — offline viewers only need to detect go-live,
             // not refetch VODs/clips/counts every 15s (the heavy channel endpoint).
-            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1` : `/streams/channel/${username}/live`);
+            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}` : `/streams/channel/${username}/live${_slotAsk('?')}`);
             const liveStreams = (data.streams || []).filter(s => s && s.is_live);
             if (liveStreams.length > 0) {
                 stopStreamStatusPoll();
