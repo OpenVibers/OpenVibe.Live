@@ -144,7 +144,7 @@ async function captureFrameMemories(src, times, { streamId = null, userId = null
         const fp = await _extractFrame(src, t);
         if (!fp) continue;
         let r = null;
-        try { r = await ai.analyzeStreamFrame(fp, { guard: still }); } catch { /* */ }
+        try { r = await ai.analyzeStreamFrame(fp, null, { guard: still }); } catch { /* */ }
         try { fs.unlinkSync(fp); } catch { /* */ }
         if (out.withheld) break;
         if (r && r.description) {
