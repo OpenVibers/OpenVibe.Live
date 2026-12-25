@@ -175,6 +175,26 @@ function pictureStreamId(filename) {
     return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
+// `cache` is the route's rule (pictureAccess above): a picture that is not public is never cached, live cover or not.
+async function liveFrameOnly(filename, res, cache) {
+    res.set('Cache-Control', cache('no-cache'));
+    const named = /^stream-(\d{1,12})-\d+\.jpg$/.exec(filename);
+    if (!named) return res.status(404).json({ error: 'No live frame' });
+    const id = Number(named[1]);
+    try {
+        const stream = await db.getStreamById(id);
+        if (!stream || !Number(stream.is_live)) return res.status(404).json({ error: 'Not live' });
+        const current = await liveThumbs.getStreamThumbnailState(id);
+        const own = new RegExp(`^/api/thumbnails/stream-${id}-\\d+\\.jpg$`);
+        if (!current.exists || !own.test(current.thumbUrl || '')) return res.status(404).json({ error: 'No live frame' });
+        if (path.basename(current.thumbUrl) !== filename) return res.redirect(302, `${current.thumbUrl}?live=1`);
+        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(current.filePath).size, 'Cache-Control': cache('private, max-age=30') });
+        return pipeline(fs.createReadStream(current.filePath), res, () => {});
+    } catch {
+        return res.status(404).json({ error: 'No live frame' });
+    }
+}
+
 // ── Serve a thumbnail ────────────────────────────────────────
 // Live thumbnails come from local disk; everything else 302s to openvibe.media.
 router.get('/:filename', async (req, res) => {
@@ -196,6 +216,12 @@ router.get('/:filename', async (req, res) => {
     const cache = (value) => (access === 'public' ? value : 'private, no-store');
     // Checked again after a slow wait (Media, up to 1.5 s): made private or unlisted meanwhile, no picture.
     const stillShown = async () => { try { return !!await pictureAccess(req, sid); } catch { return false; } };
+    // ?live=1: a live cover (the Kick card's fallback, server/social/preview.js kickFallbackThumbnail) asks for the
+    // stream's live frame and nothing else (review, 12-21). It is served while the stream is live, an older name
+    // follows the rotation to the current frame, and everything else is a 404 the card handles: never the recording's
+    // or the owner's picture the plain name falls back to below, which would turn an ended live cover into an archive.
+    // It runs after the access gate above, so an unlisted or non-public agent stream's frame is its streamer's and staff's only.
+    if (req.query.live === '1') return await liveFrameOnly(filename, res, cache);
     // stream-<id>-live.jpg: whatever that stream's live thumbnail is now (each capture gets a new
     // file name). The broadcaster's RTMP/JSMPEG preview polls it (public/js/broadcast.js
     // startRtmpPreview). Never cached; 404 when there is none, so the preview stays hidden rather
