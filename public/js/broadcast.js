@@ -7824,13 +7824,16 @@ async function createBroadcastClip() {
         const card = typed || !still() ? null : _offerClipName(made, duration, by);
         const name = () => (card && card.named) || typed;
         const said = (n) => (n ? `Clip "${n}"` : 'Your clip');
-        // The server cuts it (Media's clip.cut job): say when it is ready, even after a reload.
-        if (made.job_id && made.status === 'processing' && window.OVClipJobs) {
-            if (!card && still()) toast(`${said(typed)} is saved — cutting it now…`, 'success');
-            window.OVClipJobs.follow(made.id, made.job_id, {
+        // The server still makes it (202: Media's clip.cut job; `pending`: it waits for the recording's parts first): say
+        // when it is ready, even after a reload.
+        const jobId = data.job_id || (made.status === 'processing' ? made.job_id : null);
+        const pending = data.pending === true || made.pending === true;
+        if (made.id && jobId && window.OVClipJobs) {
+            if (!card && still()) toast(pending ? `${said(typed)} is saved. It waits for the recording to be ready, which can take a while.` : `${said(typed)} is saved — cutting it now…`, pending ? 'info' : 'success');
+            window.OVClipJobs.follow(made.id, jobId, {
                 onReady: () => toast(`${said(name())} is ready`, 'success'),
                 onFailed: (msg) => toast(`${said(name())} could not be cut: ${msg}`, 'error'),
-            }, undefined, by);   // the cut is this account's: a reload under another does not follow it
+            }, undefined, by, { pending });   // the cut is this account's: a reload under another does not follow it
         } else if (!card && still()) {
             toast(`${said(typed)} is saved`, 'success');
         }
