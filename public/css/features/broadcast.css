@@ -3920,11 +3920,20 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 
 /* The preview's overlays never collide (12-11, the owner circled them: "shitty design"): the device chips stack at the
    bottom left, the round controls sit at the bottom right. */
-.gl-preview .gl-pv-chips { right: auto; bottom: 10px; left: 10px; max-width: calc(100% - 210px); flex-direction: column; flex-wrap: nowrap; align-items: flex-start; gap: 4px; }
+.gl-preview .gl-pv-chips { right: auto; bottom: calc(10px + var(--gl-pv-lift, 0px)); left: 10px; max-width: calc(100% - 210px); flex-direction: column; flex-wrap: nowrap; align-items: flex-start; gap: 4px; }
 .gl-preview .gl-pv-chip { max-width: 100%; }
-.gl-preview .gl-pv-controls { left: auto; right: 8px; bottom: 8px; transform: none; gap: 4px; }
+.gl-preview .gl-pv-controls { left: auto; right: 8px; bottom: calc(8px + var(--gl-pv-lift, 0px)); transform: none; gap: 4px; }
 .gl-preview .gl-pv-controls button { width: 40px; height: 40px; }
 @container (max-width: 360px) { .gl-preview .gl-pv-chips { max-width: calc(100% - 190px); } }
+/* On a touch screen Flip, Lens, Mic and More are 44 px to tap (12-23, plan 70: they were 40), and the chips keep clear of
+   the wider row: beside it, or above it where the card is narrow. --gl-pv-lift (broadcast-workspace.js _glPreviewLift)
+   raises both above a Go Live bar or an app bar fixed over the preview's foot. */
+@media (pointer: coarse) {
+    .gl-preview .gl-pv-controls button { width: 44px; height: 44px; }
+    .gl-preview .gl-pv-chips { max-width: calc(100% - 222px); }
+    @container (max-width: 360px) { .gl-preview .gl-pv-chips { bottom: calc(64px + var(--gl-pv-lift, 0px)); max-width: calc(100% - 20px); } }
+}
+.gl-preview .gl-pv-chips[data-crowded] { visibility: hidden; }
 
 /* What viewers will get: one line, the explanation only where there is room. */
 .gl-card .bc-preflight { margin: 8px 0 0; padding: 8px 12px; border-style: solid; border-radius: 12px; }

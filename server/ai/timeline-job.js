@@ -39,26 +39,42 @@ const MAX_SEGMENTS_PER_TICK = 6;
 let _busy = false;
 const _known = new Set();   // stream ids we have started capture for
 const _drains = new Map();  // stream id → the promise draining its segments (one chain per stream)
+const _forgetHeld = new Set();   // streams whose drain was running when hearing went off: what it holds at its end goes
 
 /** Drain one stream's segments in order, unless a drain for that stream is already running. */
 function _drain(stream, segs) {
     if (_drains.has(stream.id) || !segs.length) return;
     const p = (async () => {
         for (const seg of segs) await _processSegment(stream, seg).catch(() => {});
-    })().finally(() => { _drains.delete(stream.id); });
+    })().finally(() => {
+        _drains.delete(stream.id);
+        if (_forgetHeld.delete(stream.id)) require('./live-pieces').live().drop(stream.id);
+    });
     _drains.set(stream.id, p);
+}
+/**
+ * Hearing turned off: every stream's held sound is forgotten now. A drain started before (it runs beside the ticks)
+ * still decodes the segments it had, as a tick's batch always did, but the sound it holds when it ends is forgotten
+ * too, so nothing spooled before Off is decoded after hearing comes back.
+ */
+function _hearingOff() {
+    require('./live-pieces').live().dropAll();
+    for (const id of _drains.keys()) _forgetHeld.add(id);
 }
 /** Resolves once every drain running now has finished (shutdown and tests). */
 async function drained() {
     while (_drains.size) await Promise.all([..._drains.values()]);
 }
 
+/** The admin's switch; throws when the setting cannot be read. */
+async function _timelineSetting() {
+    const v = db.getSetting && await db.getSetting('ai_timeline_enabled');
+    if (v === undefined || v === null || v === '') return false;   // default OFF
+    return String(v) === 'true' || String(v) === '1';
+}
+
 async function timelineEnabled() {
-    try {
-        const v = db.getSetting && await db.getSetting('ai_timeline_enabled');
-        if (v === undefined || v === null || v === '') return false;   // default OFF
-        return String(v) === 'true' || String(v) === '1';
-    } catch { return false; }
+    try { return await _timelineSetting(); } catch { return false; }
 }
 
 /** Transcribe one spooled segment and write its speech + sound rows. */
@@ -67,7 +83,7 @@ async function _processSegment(stream, seg) {
     let events = [];
     // Is any sound reaching us? (server/streaming/audio-health.js, 12-11: a stream ran 22 minutes in digital silence and
     // nobody was told.) The peak of this segment, before the transcriber reads it; never fails the segment.
-    try { require('../streaming/audio-health').noteSegment(stream, seg); } catch { /* measured next time */ }
+    if (!seg.finish) { try { require('../streaming/audio-health').noteSegment(stream, seg); } catch { /* measured next time */ } }
 
     // ── Speech ────────────────────────────────────────────────────────────────
     // offsetSec shifts whisper's file-relative timestamps into absolute stream time,
@@ -79,8 +95,12 @@ async function _processSegment(stream, seg) {
     let language = 'en';
     try { language = await require('../i18n/translate').channelLanguage(stream.user_id); } catch { language = 'en'; }
     const effLang = (language !== 'en' && transcribe.multilingualModel && transcribe.multilingualModel()) ? language : 'en';
+    // LIVE_ASR_CUT=silence (live-pieces.js): pieces cut at a pause instead of the 10 s segments as they are.
+    const pieces = require('./live-pieces');
     try {
-        tx = await transcribe.transcribeWavDetailed(seg.path, {
+        if (seg.finish) tx = await pieces.live().finish(stream.id, { language: effLang });
+        else if (pieces.enabled() && transcribe.engineFor(effLang) === 'parakeet') tx = await pieces.live().take(stream.id, seg, { language: effLang });
+        else tx = await transcribe.transcribeWavDetailed(seg.path, {
             offsetSec: seg.offsetSec,
             timeoutMs: 180000,
             live: true,     // must keep up with the segment rate; see MODEL_LIVE
@@ -120,7 +140,7 @@ async function _processSegment(stream, seg) {
     // still complete, so this must never be able to fail the segment.
     try {
         const sounds = require('./audio-events');
-        if (sounds.available()) {
+        if (!seg.finish && sounds.available()) {
             const cat = require('../streaming/category').shownCategory(stream).category;   // the streamer's pick first
             const detected = await sounds.detect(seg.path, { offsetSec: seg.offsetSec, category: cat });
             for (const d of (detected || [])) {
@@ -149,14 +169,19 @@ async function _processSegment(stream, seg) {
     if (events.length) {
         // Only this live writer has the capture run's real observation time. Recovered/ended
         // spool tails and unanchored segments are not fresh auto-title evidence.
+        let written;
         if (titleSources.enabled() && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && Number.isSafeInteger(seg.endedAtMs) &&
             seg.endedAtMs > 0 && events.some((e) => e.kind === 'sound')) {
-            await db.addTimelineEvents(events, { onCommitted: (rows) => titleSources.sounds({
+            written = await db.addTimelineEvents(events, { onCommitted: (rows) => titleSources.sounds({
                 streamId: stream.id, observedAtMs: seg.endedAtMs, rows,
             }) });
-        } else await db.addTimelineEvents(events);
+        } else written = await db.addTimelineEvents(events);
+        // addTimelineEvents answers 0 when its transaction rolled back (database.js): that is a failed write, not an
+        // empty one. Thrown, the segment stays on disk and a stream's held last lines stay held, and the next tick
+        // writes them again.
+        if (!written) throw new Error('timeline write failed');
     }
-    audio.discardSegment(stream.id, seg.name);
+    if (!seg.finish) audio.discardSegment(stream.id, seg.name);
     // Vibe on stream: the streamer's call word in these phrases wakes Vibe (clip the moment, or answer in chat). Off
     // unless the streamer turned it on; never holds up the timeline.
     if (events.some((e) => e.kind === 'speech')) require('./vibe-voice').onSpeech(stream, events).catch(() => {});
@@ -168,7 +193,9 @@ async function _processSegment(stream, seg) {
         // How far behind live this transcript landed, measured from the END of the audio
         // it covers. This is the number to watch when tuning AI_HEAR_SEGMENT_SEC / POLL_MS.
         const lag = seg.endedAtMs ? `${Math.round((Date.now() - seg.endedAtMs) / 1000)}s behind live` : 'lag unknown';
-        console.log(`[AI-Timeline] stream ${stream.id} +${seg.offsetSec}s (${lag}): ${spoken} speech, ${heard} sound` +
+        const st = pieces.live().stats(stream.id);
+        const measured = st ? `; speech to words p50 ${st.p50Ms == null ? '-' : (st.p50Ms / 1000).toFixed(1)}s p95 ${st.p95Ms == null ? '-' : (st.p95Ms / 1000).toFixed(1)}s, pieces ${st.sent} sent ${st.cached} cached ${st.silent} silent ${st.failed} failed` : '';
+        console.log(`[AI-Timeline] stream ${stream.id} +${seg.offsetSec}s (${lag}${measured}): ${spoken} speech, ${heard} sound` +
             (preview ? ` — ${JSON.stringify(String(preview.text).slice(0, 80))}` : ''));
     }
     return events.length;
@@ -181,8 +208,14 @@ async function tick() {
         // Parked no-sound settles drain every tick, even idle (05:27): the last
         // stream ending must not strand a failed resolve with no trigger left.
         try { require('../streaming/audio-health').drainPendingSettles(); } catch { /* next tick */ }
-        if (!await timelineEnabled()) return;
-        if (!ai.transcriptionEnabled || !await ai.transcriptionEnabled()) return;
+        // Hearing turned off: sound a stream's pieces still hold is forgotten, never decoded later. A setting that could
+        // not be read is not "off": nothing is decoded this tick, and the held sound waits for the next one. A readiness
+        // check that throws still fails the tick, as it always has (the finally below frees the next one), and forgets
+        // nothing either.
+        let timeline;
+        try { timeline = await _timelineSetting(); } catch { return; }
+        const hearing = timeline && !!ai.transcriptionEnabled && await ai.transcriptionEnabled();
+        if (!hearing) { _hearingOff(); return; }
 
         try {
             let live = [];
@@ -213,10 +246,21 @@ async function tick() {
                     _known.delete(id);
                     try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
                     audio.purgeSpool(id);
+                    // Its held sound goes too: relisted, the same stream's capture numbers its segments from 0 again,
+                    // and pieces kept by the old numbers would answer fresh sound with old lines, or with none.
+                    require('./live-pieces').live().drop(id);
                     continue;
                 }
                 const leftovers = audio.pendingSegments(id, { includeLast: true });
                 if (!leftovers.length) {
+                    // Sound held for the next pause (LIVE_ASR_CUT=silence) is decoded now that nothing follows it. Its
+                    // lines not written (the database failed), the spool stays and the next tick writes them again.
+                    const held = require('./live-pieces').live();
+                    if (held.has(id)) {
+                        const written = await _processSegment({ id, user_id: null }, { name: null, finish: true, offsetSec: 0, endedAtMs: null }).then(() => true, () => false);
+                        if (!written) continue;
+                        held.drop(id);
+                    }
                     _known.delete(id);
                     // The stream is over: settle its keyed no-sound alert (M28) and forget
                     // its health state. Settle BEFORE retiring the spool (06:26): the

@@ -151,6 +151,20 @@ async function getSettings(userId, cfgRow = null) {
     return s;
 }
 
+/**
+ * The channel memory a channel's saved settings resolve to, read the way getSettings resolves it: the channel's own
+ * key when the row has one (an explicitly cleared '' stays empty: the fold clears a withdrawn memory that way),
+ * else the admin's site-wide default. → { memory, own } (own: the memory is the row's, so its past_stream_ids apply)
+ */
+async function savedChannelMemory(row) {
+    const r = _parseJson(row);
+    if (Object.prototype.hasOwnProperty.call(r, 'channel_memory')) {
+        return { memory: coerce('channel_memory', r.channel_memory) || '', own: true };
+    }
+    const admin = sanitize(await adminDefaults());
+    return { memory: admin.channel_memory || '', own: false };
+}
+
 /** Whether a channel counts its AI viewers in the public viewer number (default: counted). */
 async function countAiViewers(userId) {
     if (userId == null) return true;
@@ -199,4 +213,4 @@ function isQuietNow(s, at = new Date()) {
     return from <= to ? (cur >= from && cur < to) : (cur >= from || cur < to);
 }
 
-module.exports = { SCHEMA, ACTIVITY_PRESETS, getSettings, updateSettings, countAiViewers, sanitize, describe, adminLimits, isQuietNow };
+module.exports = { SCHEMA, ACTIVITY_PRESETS, getSettings, updateSettings, countAiViewers, savedChannelMemory, sanitize, describe, adminLimits, isQuietNow };
