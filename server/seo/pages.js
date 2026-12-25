@@ -20,9 +20,28 @@ const kit = require('openvibe-shared/kit');
 const glyphs = require('openvibe-shared/glyphs');
 const { esc } = seo;
 const { setRobotsHeader } = require('../web/robots-header');
+const aiTraining = require('../auth/ai-training');
+// A page about one person (a channel, its sections, a stream report) carries who they are on Network, so their AI
+// training switch is asked on every request, the kept page included (server/auth/ai-training.js).
+const _owner = (subject) => (aiTraining.enabled() ? { trainSubject: subject ?? null } : {});
+/** The page's `train` now: undefined for a page about nobody, or while the switch is off here. */
+const _train = (m) => (m && Object.prototype.hasOwnProperty.call(m, 'trainSubject') ? aiTraining.trainNow(m.trainSubject) : undefined);
 const db = require('../db/database');
 const media = require('../media-client');
 let config = null; try { config = require('../config'); } catch { /* */ }
+// Registry terms in public prose (plan-link-graph-1218 piece 5): openvibe-shared's server-side linker reads Network's
+// /api/v1/terms in the background and holds every rule; this site only says which pages are public prose, the page's
+// own subject and its opt-out. Made on first use, so nothing starts at load (and never a read in a restore drill).
+let _termsLinker = null;
+function _terms() {
+    if (!_termsLinker) {
+        _termsLinker = require('openvibe-shared/ov-terms-linker').createLinker({
+            url: (config && config.openvibeToolsInternalUrl) || process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000',
+            site: 'live', drill: () => require('../drill').enabled,
+        });
+    }
+    return _termsLinker;
+}
 
 // ── Short-cached Media content (VODs/clips/pastes live in OpenVibe.Media now) ──
 const _mc = new Map(); // key → { v, at }
@@ -70,7 +89,7 @@ const _feedPage = async (feed, page = 1) => await _cached(`feed:${feed}:${page}`
     };
 });
 const _feedList = async (feed) => (await _feedPage(feed, 1)).items;
-const { isPrivate } = require('../media-proxy/access');
+const lookups = require('../media-proxy/lookups');
 const pageStatus = require('../web/page-status');
 const { videoUrl, VIDEO_BASE } = require('../web/video-url');
 
@@ -129,6 +148,9 @@ async function _pasteGet(slug) {
 // most LIST_WAIT_MS, and a page rendered without one is cached briefly so it fills in soon.
 const LIST_WAIT_MS = 1500;
 const SHORT_CACHE_MS = 30_000;
+// How long the home page waits for the hero build that draws its stat board, counted from the request's arrival
+// (an object so a test can shorten it).
+const HOME_BOARD_WAIT = { ms: 250 };
 const _TIMED_OUT = Symbol('timed out');
 function _within(promise, ms) {
     let timer;
@@ -141,7 +163,9 @@ async function _listWithin(key, fn, track) {
     if (r === _TIMED_OUT || r == null) { if (track) track.partial = true; return null; }
     return r;
 }
-const _pub = (row) => row && !isPrivate(row) && Number(row.is_public) !== 0 && row.is_public !== false;
+// Listed for everyone: Media's lists hold rows shared only with named people or by link while their visibility column
+// still says public, so the current audience decides too (lookups.isPublic, as feeds.js and content/feed.js ask).
+const _pub = (row) => !!row && lookups.isPublic(row);
 
 // Pastes live on openvibe.community: /p/<slug> is a redirect there (server/web/paste-handover.js,
 // mounted before this middleware), and every paste link Live renders, here and in the SPA (which
@@ -205,8 +229,8 @@ async function _pageMeta(routePath, { page = 1, query = null, identity = null } 
     if (p === '/') return await _homeMeta();
     if (p === '/glossary') return _glossaryMeta(await require('./glossary').get());
     // List pages (content sourced from OpenVibe.Media, canonical URLs stay on openvibe.live)
-    if (p === '/vods') return await _listMeta('vods', 'VODs', 'Watch recorded streams free on OpenVibe.Live: broadcasts kept as VODs to rewatch online, with AI overviews, searchable transcripts and clips. No account needed to watch.', async () => (await _vodList(30) || []).map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: v.display_name || v.username, meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short })));
-    if (p === '/clips') return await _listMeta('clips', 'Clips', 'Watch free clips from live streams on OpenVibe.Live: the best moments viewers clipped, linked to their source recording when there is one. No account needed.', async () => (await _clipList(30) || []).map(c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: c.display_name || c.username || c.streamer_username, meta: _fmtDur(c.duration_seconds || c.duration), desc: c.ai_overview_short })));
+    if (p === '/vods') return await _listMeta('vods', 'VODs', 'Watch recorded streams free on OpenVibe.Live: broadcasts kept as VODs to rewatch online, with AI overviews, searchable transcripts and clips. No account needed to watch.', async () => (await _vodList(30) || []).filter(_pub).map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: v.display_name || v.username, meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short })));
+    if (p === '/clips') return await _listMeta('clips', 'Clips', 'Watch free clips from live streams on OpenVibe.Live: the best moments viewers clipped, linked to their source recording when there is one. No account needed.', async () => (await _clipList(30) || []).filter(_pub).map(c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: c.display_name || c.username || c.streamer_username, meta: _fmtDur(c.duration_seconds || c.duration), desc: c.ai_overview_short })));
     if (p === '/content') return await _listMeta('content', 'Content', 'Watch VODs, clips and pastes from OpenVibe.Live streams online free: recorded broadcasts, the moments viewers clipped, and code, notes and screenshots people shared.', async () => await _feedPage('content', page), { page });
     if (p === '/moments') return await _listMeta('moments', 'AI Moments', 'AI Moments on OpenVibe.Live: free AI-picked highlights from live streams — auto-clips when chat erupted, standout frames and AI after-show recaps. All labelled AI-generated.', async () => await _feedPage('moments', page), { page });
     if (p === '/pastes') return await _listMeta('pastes', 'Pastes', 'Free code, text and screenshot pastes on OpenVibe.Live: a Pastebin built into the streaming network, with AI summaries. Share a paste, get a link.', async () => (await _pasteList(30) || []).map(x => ({ url: pasteHref(x.slug), name: x.title || 'Paste', by: x.username || 'anon', meta: x.type === 'screenshot' ? 'image' : (x.language || 'text'), desc: x.ai_summary })));
@@ -296,19 +320,39 @@ async function _channelSectionMeta(username, section, page, identity) {
     return {
         title: `${name} — ${title}, page ${page} | ${SITE_NAME}`, description: `Browse ${name}'s ${title.toLowerCase()} on ${SITE_NAME}.`,
         canonicalPath, robots: page > 1 && !rows.length ? 'noindex,follow' : 'index,follow',
-        jsonLd: ld, snapshot, standalone: true, cacheTtlMs: CHANNEL_CACHE_MS,
+        jsonLd: ld, snapshot, standalone: true, cacheTtlMs: CHANNEL_CACHE_MS, ..._owner(acct.subject),
         feeds: channelFeedLinks(acct.username, section, name),
     };
 }
 const CHANNEL_MAX_PAGE = 500;
 const CHANNEL_CACHE_MS = 60_000;   // the page says who is live, so it is kept a minute, not five
 
-/** The account behind /@<name>: its channel row, or just the account when it has none yet. */
+// The account is the one read a channel page, its twin and its feeds cannot do without: when the database has not
+// answered it in ACCOUNT_WAIT_MS, or answered with an error, they answer 503 "try again" at once instead of holding the
+// request or saying "not found" (plan 79 OPS-06). A failed read is never "no account" and never "not banned". A late
+// answer is dropped; nothing is cached from it.
+const ACCOUNT_WAIT_MS = 1500;
+class ChannelAccountTimeout extends Error {
+    constructor(cause) {
+        super(cause ? 'channel account lookup failed' : 'channel account lookup timed out', cause ? { cause } : undefined);
+        this.name = 'ChannelAccountTimeout'; this.status = 503;
+    }
+}
+function _accountWithin(read) {
+    let timer;
+    const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new ChannelAccountTimeout()), ACCOUNT_WAIT_MS); });
+    const answer = Promise.resolve().then(read).catch((err) => { throw new ChannelAccountTimeout(err); });
+    return Promise.race([answer, late]).finally(() => clearTimeout(timer));
+}
+
+/** The account behind /@<name>: its channel row, or just the account when it has none yet. Throws ChannelAccountTimeout. */
 async function _channelAccount(username, identity) {
-    let ch = null;
-    try { ch = identity ? await db.getPublicChannelByUserId(identity.userId) : await db.getChannelByUsername(username); } catch { ch = null; }
-    let user = null;
-    try { user = await db.getUserById(identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id); } catch { user = null; }
+    const { ch, user } = await _accountWithin(async () => {
+        const ch = await (identity ? db.getPublicChannelByUserId(identity.userId) : db.getChannelByUsername(username)) || null;
+        const id = identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id;
+        const user = id == null ? null : await db.getUserById(id) || null;
+        return { ch, user };
+    });
     if (identity && (!user || user.username.toLowerCase() !== username.toLowerCase()
         || (ch && (ch.user_id !== identity.userId || ch.username.toLowerCase() !== username.toLowerCase())))) return null;
     if (!ch && !user) return null;
@@ -324,6 +368,9 @@ async function _channelAccount(username, identity) {
         bio: (ch && ch.bio) || (user && user.bio) || '',
         banned: !!(user && (user.is_banned === 1 || user.is_banned === true)),
         followLinks,
+        // Its owner on Network, for the AI training switch (only read while LIVE_AI_TRAINING_SIGNALS is on). That read
+        // waits at most ACCOUNT_WAIT_MS too: one that does not answer in time counts as failed, so the page says no.
+        ...(aiTraining.enabled() ? { subject: identity ? identity.subject : await _accountWithin(() => aiTraining.subjectOf(ch ? ch.user_id : user.id)).catch(() => null) } : {}),
         // The streamer's offline picture (channels.offline_screen_*, uploaded as /data/offline/<name>.webp): an offline
         // channel page's largest paint, preloaded with the page (2026-11-19).
         offlineImage: ch && ch.offline_screen_type === 'image' && /^\/data\/offline\/[A-Za-z0-9._-]{1,120}$/.test(String(ch.offline_screen_url || '')) ? ch.offline_screen_url : null,
@@ -338,11 +385,12 @@ async function _channelMeta(username, page = 1, identity) {
     const handle = '@' + acct.username;
     const basePath = `/${handle}`;
     let ov = null;
-    try { ov = db.getStreamerOverview ? await db.getStreamerOverview(acct.userId) : null; } catch { /* */ }
+    // The overview the streamer let show (hiddenStreams.overviewShown): none when they set it to hide, as the browser's page.
+    try { ov = db.getStreamerOverview ? await require('../media-proxy/hidden-streams').overviewShown(acct.userId) : null; } catch { /* withheld */ }
     let followers = 0;
     try { followers = (await require('../social/network-follows').followerCount(acct.userId)) || 0; } catch { /* */ }
     let live = [];
-    try { live = acct.banned ? [] : (await db.getLiveStreamsByUserId(acct.userId) || []); } catch { live = []; }
+    try { live = acct.banned ? [] : await db.getChannelLiveStreams(acct.userId); } catch { live = []; }
     const bio = clean(acct.bio || '', 300);
     const aiShort = clean((ov && (ov.overview_short || ov.overview)) || '', 220);
 
@@ -361,13 +409,21 @@ async function _channelMeta(username, page = 1, identity) {
     const vodTotal = vr && Number.isFinite(Number(vr.total)) ? Number(vr.total) : null;
     const pages = vodTotal != null ? Math.max(1, Math.ceil(vodTotal / CHANNEL_PAGE_SIZE)) : null;
     const clips = ((cr && cr.clips) || []).filter((c) => _pub(c) && !isAiClip(c));
-    const aiClips = ((ar && ar.clips) || []).filter((c) => _pub(c) && isAiClip(c));
+    // An auto-clip follows the recording it was cut from as that recording is now (made private, shared, deleted: gone),
+    // as /moments does (content/feed.js). Media's answer waits at most LIST_WAIT_MS; no answer lists none of them.
+    const aiClips = await require('../media-proxy/recording-shown').aiClipsShown(((ar && ar.clips) || []).filter((c) => _pub(c) && isAiClip(c)), { waitMs: LIST_WAIT_MS, track });
     const taken = ((tr && tr.clips) || []).filter((c) => _pub(c) && !isAiClip(c));
     const pastes = ((pr && pr.pastes) || []).filter(_pub);
     // A page past the end has nothing on it: not a page to index, and its canonical is page 1.
     const pastEnd = page > 1 && !track.partial && (!vods.length || (pages != null && page > pages));
     const canonicalPath = page > 1 && !pastEnd ? `${basePath}?page=${page}` : basePath;
     const pageLabel = page > 1 ? ` — videos, page ${page}` : '';
+    // The bio is the channel's public prose, linked never to the channel itself. Live has no per-channel switch for term
+    // links: a page opts out by being noindex (suspended, past the end), and is then left byte for byte. A registry that
+    // has not answered yet (or is down) leaves the bio plain and adds no mentions.
+    const noindex = !!(acct.banned || pastEnd);
+    const linkedBio = _terms().link(esc(bio), { noindex, self: [abs(basePath)] });
+    const bioMentions = _terms().jsonLd(linkedBio.mentions);
 
     const about = clean(bio || aiShort || `${name} (${handle}) streams live on ${SITE_NAME}. Watch their live streams, VODs and clips.`, 200);
     const avatar = acct.avatarUrl ? abs(acct.avatarUrl) : null;
@@ -382,7 +438,8 @@ async function _channelMeta(username, page = 1, identity) {
         description: about,
         interactionStatistic: followers ? { '@type': 'InteractionCounter', interactionType: 'https://schema.org/FollowAction', userInteractionCount: followers } : undefined,
     };
-    const profile = { ...seo.jsonLd.webPage({ type: 'ProfilePage', name: `${name} (${handle})`, url: abs(canonicalPath) }), mainEntity: person };
+    const profile = { ...seo.jsonLd.webPage({ type: 'ProfilePage', name: `${name} (${handle})`, url: abs(canonicalPath) }), mainEntity: person,
+        ...(bioMentions.length ? { mentions: bioMentions } : {}) };
     const ld = [profile];
     const liveStart = liveNow && isoDate(liveNow.started_at);
     if (page === 1 && liveNow && liveStart && !acct.banned) {
@@ -412,12 +469,12 @@ async function _channelMeta(username, page = 1, identity) {
     let body = `<article><h1>${esc(`${name} (${handle})`)}</h1>`;
     const facts = [followers ? `${followers} follower${followers === 1 ? '' : 's'} on ${SITE_NAME}` : null];
     if (live.length) {
-        const category = clean(live[0].ai_category || live[0].category || '', 40);
+        const category = clean(require('../streaming/category').shownCategory(live[0]).category || '', 40);
         facts.push(`Live now: ${clean(live[0].title || 'streaming', 100)}${category ? ` · ${category}` : ''}`);
     }
     if (facts.filter(Boolean).length) body += `<p class="byline">${esc(facts.filter(Boolean).join(' · '))}</p>`;
     if (acct.banned) body += '<p>This account is suspended.</p>';
-    if (bio) body += `<p>${esc(bio)}</p>`;
+    if (bio) body += `<p>${linkedBio.html}</p>`;
     if (page === 1 && ov && ov.overview && String(ov.overview).trim()) {
         body += `<section><h2>AI overview</h2><p class="ai-disclosure">Written by OpenVibe's AI from ${esc(name)}'s past streams.</p><p>${esc(clean(ov.overview, 1200))}</p></section>`;
     }
@@ -448,7 +505,7 @@ async function _channelMeta(username, page = 1, identity) {
     return {
         title: `${name} (${handle})${pageLabel} — ${SITE_NAME}`, description: desc,
         canonicalPath, image, ogType: 'profile',
-        robots: acct.banned || pastEnd ? 'noindex,follow' : 'index,follow',
+        robots: noindex ? 'noindex,follow' : 'index,follow',
         jsonLd: ld, snapshot: body, askText,
         // A live channel's player library starts downloading with the page, not after the stream's data has come back
         // and the player has started (2026-11-19: a live picture took 8-10 s at p75; the library was the last step).
@@ -474,6 +531,7 @@ async function _channelMeta(username, page = 1, identity) {
             pastes: Number(pr?.total) || pastes.length,
         } : null,
         channelUsername: acct.username,
+        ..._owner(acct.subject),
         cacheTtlMs: track.partial ? SHORT_CACHE_MS : CHANNEL_CACHE_MS,
     };
 }
@@ -608,13 +666,19 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
     return null;
 }
 
+// A head built from a stream's words is kept no longer than hidden-streams.js keeps its answer.
+const HIDDEN_CHECK_MS = 60_000;
+
 // After-show report: /recap/:streamId
 // The AI-written report is an AI Moment: labelled, attributed to no person (the streamer did not
 // write it), noindex,follow and canonical to the stream's VOD when there is one. A template report
 // (stats only, no model) is not AI writing and keeps its own indexable page; it has no Person
 // author either, since the streamer did not write that one.
 async function _recapMeta(streamId) {
-    let r; try { r = await require('../recap/recap').getRecap(streamId); } catch { r = null; }
+    // A report a stranger may not read tells nothing in the page head either (recap.shownToEveryone).
+    const recap = require('../recap/recap');
+    // Asked of the stored report the page would show (exact), so a broadcast that resumes past it does not approve it.
+    let r; try { r = await recap.getRecap(streamId); if (r && !(r.stream && await recap.shownToEveryone(r.stream.id, { exact: true }))) r = null; } catch { r = null; }
     if (!r) return null;
     const ai = r.ai === true || Number(r.ai) === 1;
     const name = r.streamer.display_name || r.streamer.username;
@@ -638,7 +702,8 @@ async function _recapMeta(streamId) {
     return {
         title: `${title} — ${ai ? 'AI recap of ' : ''}${name}'s stream${ai ? '' : ' report'} | ${SITE_NAME}`, description: desc,
         canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article',
-        robots: ai ? AI_ROBOTS : 'index,follow',
+        robots: ai ? AI_ROBOTS : 'index,follow', cacheTtlMs: HIDDEN_CHECK_MS,
+        ...(aiTraining.enabled() ? _owner(await aiTraining.subjectOf(r.streamer.id)) : {}),
         jsonLd: [article, _breadcrumb([{ name: 'Home', url: '/' }, { name, url: `/@${r.streamer.username}` }, { name: ai ? 'AI recap' : 'Report', url: selfPath }])],
         snapshot,
     };
@@ -684,7 +749,7 @@ async function _homeMeta() {
     };
     // Pull the actual live content so the source has real, crawlable text. The home page is the owner's clean
     // page (L1): a stream labelled 18+ is never listed here, whatever a viewer's prefs say.
-    const liveRead = settle((async () => require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12))());
+    const liveRead = settle((async () => require('../streaming/media-seen').withMedia(await db.getListedStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12))());
     // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
     // The viewer count is its own bounded read: when it stalls the stored sum stays and the stats still render.
     const statsRead = settle((async () => ({ ...await db.getHomeStats() }))());
@@ -692,7 +757,7 @@ async function _homeMeta() {
     const heroRead = settle(require('../home/routes').heroMomentPicks());
     let [live, homeStats, viewersNow, vods, clips, pastes] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12))]);
     const liveKnown = Array.isArray(live);
-    live = live || []; vods = vods || []; clips = clips || []; pastes = pastes || [];
+    live = live || []; vods = (vods || []).filter(_pub); clips = (clips || []).filter(_pub); pastes = pastes || [];
     if (homeStats && viewersNow != null) homeStats.viewersNow = viewersNow;
     // The second round, all at once under one bound: the archive counts (they need the stats) and the names of the
     // channels behind the VODs and clips. Reads here used to follow one another (5.76 s against a 4 s budget).
@@ -932,7 +997,7 @@ async function _pasteMeta(slug) {
 const _vodOfStream = async (streamId) => await _cached(`vs:${streamId}`, async () => {
     const r = await media.listVods({ stream_id: streamId, limit: 3 }, { whole: true });
     const rows = (r && r.vods) || [];
-    return rows.filter((v) => v && !isPrivate(v) && Number(v.is_public) !== 0)
+    return rows.filter(_pub)
         .sort((a, b) => (Number(b.duration_seconds ?? b.duration) || 0) - (Number(a.duration_seconds ?? a.duration) || 0))[0] || null;
 });
 
@@ -952,8 +1017,12 @@ async function _aiPasteMeta(p, slug) {
     // The source: the VOD link the job recorded, else the VOD of the stream it was caught on.
     let source = null;
     const link = typeof meta.vod_link === 'string' ? meta.vod_link.match(VOD_MOMENT_RE) : null;
-    if (link) source = await _sourceMoment(link[1], link[2]);
-    else if (streamId) {
+    // A note from a stream or a recording strangers may not watch tells nothing (media-proxy/hidden-streams.js).
+    if (streamId && await require('../media-proxy/hidden-streams').isHidden(streamId).catch(() => true)) return null;
+    if (link) {
+        source = await _sourceMoment(link[1], link[2]);
+        if (!source) return null;   // its recording is not everyone's (or Media cannot say)
+    } else if (streamId) {
         let v = null;
         try { v = await _vodOfStream(Number(streamId)); } catch { v = null; }
         if (v) source = await _sourceMoment(v.id, meta.offset);
@@ -984,7 +1053,7 @@ async function _aiPasteMeta(p, slug) {
     });
     return {
         title: `${title} — AI note from ${from} | ${SITE_NAME}`, description: desc,
-        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS,
+        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS, cacheTtlMs: HIDDEN_CHECK_MS,
         jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'AI Moments', url: '/moments' }, { name: title, url: selfPath }])],
         snapshot,
     };
@@ -1065,6 +1134,7 @@ function _headBlock(meta) {
         alternates: canonical.startsWith(`${baseUrl()}/`) || canonical === baseUrl() ? [{ hreflang: 'en', href: canonical }, { hreflang: 'x-default', href: canonical }] : [],
         image: abs(meta.image || DEFAULT_OG_IMAGE), type: meta.ogType || 'website', siteName: SITE_NAME,
         robots: meta.robots || 'index,follow', jsonLd: meta.jsonLd && meta.jsonLd.length ? oneGraph(meta.jsonLd) : [],
+        ...(meta.train !== undefined ? { train: meta.train } : {}),
     });
     // og:url is the page itself: a shared AI clip previews as that clip, while its canonical names the source.
     if (meta.ogUrlPath) tags = tags.replace(`<meta property="og:url" content="${esc(canonical)}">`, `<meta property="og:url" content="${esc(abs(meta.ogUrlPath))}">`);
@@ -1141,6 +1211,94 @@ function _summary(meta) {
     return seo.pageSummary({ title: meta.title, summary: meta.description, url: abs(meta.ogUrlPath || meta.canonicalPath || '/') }).html;
 }
 
+// The home stat board as the browser draws it (public/js/app-home.js, _renderHeroStats): "Right now" with its 24-hour
+// viewers line beside the grid of totals, each with its week. The server drew the older three-row board, so every load
+// redrew it in another shape and grew it about 100 px once the browser took over. Numbers and pills match app-home.js;
+// test/home-hero-first-paint.test.js compares the two boards. Charts and tooltips come with the browser's board.
+const _statCount = (n) => { n = Number(n) || 0; return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : String(n); };
+function _statFmt(n) {
+    n = Math.max(0, Math.round(Number(n) || 0));
+    if (n >= 1000000) return (n / 1000000).toFixed(n >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M';
+    return n >= 100000 ? Math.round(n / 1000) + 'k' : n.toLocaleString('en-US');
+}
+const _half = (cls, html) => ({ cls, html });
+const _pair = (tip, left, right) => `<span class="hero-stat-delta hero-stat-pair" title="${esc(tip)}">${[left, right].filter(Boolean).map((h) => `<span class="hsp ${h.cls}">${h.html}</span>`).join('')}</span>`;
+function _trendHalf(w, pw) {
+    w = Number(w); pw = Number(pw);
+    if (!Number.isFinite(w) || !Number.isFinite(pw)) return null;
+    if (pw === 0) return w > 0 ? _half('is-new', 'new') : null;
+    const pct = Math.round(((w - pw) / pw) * 100);
+    return pct === 0 ? _half('is-flat', '<i></i>0%') : _half(pct > 0 ? 'is-up' : 'is-down', `<i></i>${Math.abs(pct)}%`);
+}
+function _baselinePill(now, avg, peak, shownNow = now) {
+    const n = Number(now) || 0, a = Number(avg);
+    const shown = Number.isFinite(Number(shownNow)) ? Number(shownNow) : n;
+    const fmtAvg = (v) => (v < 10 ? String(Math.round(v * 10) / 10) : _statCount(Math.round(v)));
+    const words = `${_statCount(shown)} right now${shown !== n ? ` (${_statCount(n)} with all AI viewers)` : ''}`;
+    if (!Number.isFinite(a) || a <= 0) {
+        return _pair(n > 0 ? `${words} — nothing recorded in the last 24h` : 'Nothing in the last 24h', _half('is-flat', '24 h'), _half(n > 0 ? 'is-up' : 'is-flat', n > 0 ? 'first' : 'quiet'));
+    }
+    const tip = [words, `${fmtAvg(a)} on average over the last 24h`, ...(Number.isFinite(Number(peak)) ? [`peak ${_statCount(Math.round(peak))}`] : [])].join(' · ');
+    const left = _half('is-flat', `avg ${fmtAvg(a)}`);
+    if (n === 0) return _pair(tip, left, _half('is-flat', 'quiet'));
+    const pct = Math.round(((n - a) / a) * 100);
+    return _pair(tip, left, _half(pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : 'is-flat', `<i></i>${Math.abs(pct)}%`));
+}
+function _windowPill(w, pw) {
+    if (w == null || pw == null || !Number.isFinite(Number(w)) || !Number.isFinite(Number(pw))) return '';
+    const trend = _trendHalf(w, pw);
+    return trend ? _pair(`${_statCount(w)} in the last 7 days, against ${_statCount(pw)} the seven days before`, _half('is-flat', '7 days'), trend) : '';
+}
+function _recentPill(rec, u = '') {
+    const w = rec?.w == null ? NaN : Number(rec.w), pw = rec?.pw == null ? NaN : Number(rec.pw);
+    if (!Number.isFinite(w) || (w === 0 && !Number.isFinite(pw))) return '';
+    const prev = Number.isFinite(pw) ? `, against ${_statCount(pw)}${u} the seven days before` : '';
+    const amount = w === 0 ? '0' : `${w > 0 ? '+' : '-'}${_statCount(Math.abs(w))}${u}`;
+    return _pair(`${_statCount(Math.abs(w))}${u} in the last 7 days${prev}`, _half(w === 0 ? 'is-flat' : w > 0 ? 'is-up' : 'is-down', `<b>${amount}</b>`), _trendHalf(w, pw));
+}
+function _homeStatBoard(stats) {
+    const R = stats.recent || {}, CC = stats.concurrency || {};
+    // A known number has the line box of the counter the browser mounts on it (ov-odometer.js, 1.25em), so nothing moves.
+    const cell = ({ key, icon, num, label, cls = '', pill, ai }) => {
+        const chat = key === 'chatMessages' || key === 'weeklyActive';
+        const unknown = chat && !Number.isFinite(num);
+        // A known Chat count carries its number, so the browser can keep it as the last confirmed count during an outage.
+        const count = unknown ? ' aria-label="Unavailable"' : `${chat ? ` data-n="${Math.max(0, Math.round(num))}"` : ''} style="line-height:1.25em"`;
+        const aiSpan = ai == null ? '' : ` <span class="hero-stat-ai" data-ai="${ai}"${ai > 0 ? '' : ' hidden'}>· ${ai} AI</span>`;
+        return `<div class="hero-stat ${cls}"${key ? ` data-stat="${key}"` : ''}><i class="fa-solid ${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${count}>${unknown ? '—' : _statFmt(num)}</span><span class="hero-stat-label">${label}${aiSpan}</span></div>${unknown ? '' : pill}</div>`;
+    };
+    const total = (key, icon, label, num, rec, unit = '') => cell({ key, icon, num, label, pill: _recentPill(rec, unit) });
+    const live = (n) => (n > 0 ? 'hero-stat--live' : '');
+    const ai = Number(stats.aiViewersNow) || 0;
+    const now = [
+        cell({ key: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', cls: live(stats.liveNow), pill: _baselinePill(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) }),
+        cell({ key: 'viewersNow', icon: 'fa-user-group', num: stats.viewersNow, label: 'Watching', cls: live(stats.viewersNow), ai, pill: _baselinePill(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, stats.viewersNow) }),
+        cell({ key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', pill: _windowPill(stats.weeklyActive, stats.prevWeeklyActive) }),
+    ];
+    const trend = Array.isArray(stats.viewerTrend) ? stats.viewerTrend : [];
+    let spark = '';
+    if (trend.length >= 2 && trend.some((t) => (t.viewers || 0) > 0)) {
+        const max = Math.max(...trend.map((t) => t.viewers || 0), 1);
+        const aiNow = Math.max(0, Number(trend[trend.length - 1].ai_viewers) || 0);
+        const W = 220, H = 34;
+        const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
+        spark = `<div class="hero-stat hero-stat--spark"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="M0,${H} L${xy.map((p) => p.join(',')).join(' L')} L${W},${H} Z" class="hero-spark-area"/><polyline points="${xy.map((p) => p.join(',')).join(' ')}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`;
+    }
+    // The economy cell: tips once there are any, else the coins the wallet reported, else channel points.
+    const economy = Number(stats.vibesTipped) > 0 ? total('', 'fa-hand-holding-dollar', 'Vibes tipped', stats.vibesTipped, R.vibes)
+        : stats.coinsEarned != null ? total('', 'fa-circle-dollar-to-slot', 'Coins earned', stats.coinsEarned, R.coinsEarned)
+            : stats.pointsEarned != null ? total('', 'fa-coins', 'Points earned', stats.pointsEarned, R.points) : '';
+    const grid = [
+        total('anons', 'fa-user-plus', 'Visitors', stats.anons, R.anons), total('users', 'fa-user-group', 'Accounts', stats.users, R.users),
+        total('streamers', 'fa-satellite-dish', 'Streamers', stats.streamers, R.streamers), total('', 'fa-heart', 'Follows', stats.follows, R.follows),
+        total('chatMessages', 'fa-comments', 'Messages', stats.chatMessages, R.messages), total('hoursWatched', 'fa-couch', 'Watch hrs', stats.hoursWatched, R.hoursWatched, 'h'),
+        total('liveSessions', 'fa-tower-broadcast', 'Streams', stats.liveSessions, R.sessions), total('', 'fa-film', 'VODs', stats.vods, R.vods),
+        total('', 'fa-scissors', 'Clips', stats.clips, R.clips), total('', 'fa-brain', 'AI moments', stats.aiMemories, R.aiMoments),
+        total('', 'fa-clock', 'Hours archived', stats.streamHours, R.hours, 'h'), economy,
+    ];
+    return `<div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${now.join('')}</div>${spark}</section><section class="hsd-grid" aria-label="People and all time">${grid.join('')}</section></div>`;
+}
+
 function _homeHero(html, batch, stats) {
     if (batch?.state === 'disabled') {
         html = html.replace('id="hero-tagline-static"', `id="hero-tagline-static" data-hero-observed-at="${batch.observed_at}" data-hero-withdrawn="true"`);
@@ -1151,9 +1309,11 @@ function _homeHero(html, batch, stats) {
         const audience = batch.audiences[0];
         const quip = batch.quips[0];
         if (audience) {
+            const activity = homeCopy.activity(batch.activities, audience);
+            const compact = homeCopy.compactActivity(activity) ? ' data-compact' : '';
             html = html.replace('id="hero-tagline-static"', 'id="hero-tagline-static" class="is-standby" aria-hidden="true"')
                 .replace('id="hero-tagline-generated" hidden', 'id="hero-tagline-generated"')
-                .replace('id="hero-activity">Live streaming<', () => `id="hero-activity">${esc(homeCopy.activity(batch.activities, audience))}<`)
+                .replace('id="hero-activity">Live streaming<', () => `id="hero-activity"${compact}>${esc(activity)}<`)
                 .replace('<span class="hero-rotate" id="hero-rotate"></span>', () =>
                     `<span class="hero-rotate" id="hero-rotate">${esc(audience)}</span>`);
         }
@@ -1175,20 +1335,8 @@ function _homeHero(html, batch, stats) {
         }
     }
     if (stats) {
-        const groups = [
-            ['Right now', [['liveNow', 'Live', 'circle-dot'], ['viewersNow', 'Watching', 'eye'], ['weeklyActive', 'Chatted', 'fire']]],
-            ['People', [['anons', 'Visitors', 'user-plus'], ['users', 'Accounts', 'user-group'], ['streamers', 'Streamers', 'satellite-dish']]],
-            ['All time', [['liveSessions', 'Streams', 'tower-broadcast'], ['chatMessages', 'Messages', 'comments'], ['hoursWatched', 'Watch hrs', 'couch']]],
-        ];
-        const strip = groups.map(([title, fields]) => `<section class="hero-stat-group" aria-label="${title}"><h3>${title}</h3><div class="hero-stat-row">${fields.map(([key, label, icon]) => {
-            const unknown = (key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(stats[key]);
-            const num = Math.max(0, Math.round(Number(stats[key]) || 0));
-            const formatted = unknown ? '—' : num >= 1000000 ? (num / 1000000).toFixed(num >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M'
-                : num >= 100000 ? Math.round(num / 1000) + 'k' : num.toLocaleString('en-US');
-            return `<div class="hero-stat" data-stat="${key}"><i class="fa-solid fa-${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${unknown ? ' aria-label="Unavailable"' : ''}>${formatted}</span><span class="hero-stat-label">${label}</span></div></div>`;
-        }).join('')}</div></section>`).join('');
         html = html.replace('<div class="hero-stats" id="hero-stats" aria-label="Site stats"></div>',
-            `<div class="hero-stats" id="hero-stats" aria-label="Site stats"><div class="hero-stat-strip">${strip}</div></div>`);
+            `<div class="hero-stats" id="hero-stats" aria-label="Site stats">${_homeStatBoard(stats)}</div>`);
     }
     return html;
 }
@@ -1280,9 +1428,10 @@ function render(meta, urlPath) {
  * the home page must not claim to be it:
  *   404 → "Page not found", robots noindex, no canonical, no og:url, no structured data, and a
  *         not-found body for readers without JavaScript;
+ *   503 → the same, titled "Try again in a moment", with a link back to `retryUrl` (sendChannelUnavailable);
  *   200 → the home canonical and og:url dropped (a channel slot, /@user/<slot>, names /@user).
  */
-async function shellHtml(urlPath, status) {
+async function shellHtml(urlPath, status, retryUrl = null) {
     let html = _base();
     if (!html) return null;
     const p = String(urlPath || '/');
@@ -1296,7 +1445,7 @@ async function shellHtml(urlPath, status) {
         .replace(/\s*<link\s+rel=["']canonical["'][^>]*>/ig, '')
         .replace(/\s*<meta\s+property=["']og:url["'][^>]*>/ig, '')
         .replace(/\s*<meta\s+name=["']twitter:url["'][^>]*>/ig, '');
-    if (status === 404) {
+    if (status === 404 || status === 503) {
         head = head
             .replace(/\s*<title>[\s\S]*?<\/title>/i, '')
             .replace(/\s*<meta\s+name=["']description["'][^>]*>/ig, '')
@@ -1304,14 +1453,22 @@ async function shellHtml(urlPath, status) {
             .replace(/\s*<meta\s+property=["']og:[^"']*["'][^>]*>/ig, '')
             .replace(/\s*<meta\s+name=["']twitter:[^"']*["'][^>]*>/ig, '')
             .replace(/\s*<script type="application\/ld\+json">[\s\S]*?<\/script>/ig, '');
+        if (status === 503) {
+            // The channel's account did not load in time (ChannelAccountTimeout): the navigation and a way to try again.
+            head += `\n    <title>Try again in a moment — ${SITE_NAME}</title>\n    <meta name="robots" content="noindex">\n    ${NOJS_STYLE}\n`;
+            return _prerender(head + rest, `<h1>Try again in a moment</h1><p>This page could not be loaded just now.</p><p><a href="${esc(retryUrl || p)}">Try again</a> · <a href="/">Go to the home page</a></p>`);
+        }
         head += `\n    <title>Page not found — ${SITE_NAME}</title>\n    <meta name="description" content="There is nothing at this address on ${SITE_NAME}.">\n    <meta name="robots" content="noindex">\n    ${NOJS_STYLE}\n`;
         return _prerender(head + rest, `<h1>Page not found</h1><p>There is nothing at this address on ${SITE_NAME}. It may have been deleted or made private, or the link may be mistyped.</p><p><a href="/">Go to the home page</a></p>`);
     }
     const slot = p.match(/^\/@([A-Za-z0-9_]{3,24})\/[^/]+\/?$/);
     if (slot) {
-        let user = null;
-        try { user = await db.getUserByUsername(slot[1]); } catch { user = null; }
+        // At most ACCOUNT_WAIT_MS: a stalled database costs the slot page its canonical, never a held request.
+        const user = await _accountWithin(() => db.getUserByUsername(slot[1])).catch(() => null);
         if (user) head += `\n    <link rel="canonical" href="${esc(abs(`/@${user.username}`))}">\n`;
+        // A stream slot is its channel's page: it says no to AI training when the channel's owner did (sendShell adds the
+        // header). Its owner's read waits at most ACCOUNT_WAIT_MS as well; one that runs out says no.
+        if (user && aiTraining.enabled() && aiTraining.trainNow(await _accountWithin(() => aiTraining.subjectOf(user.id)).catch(() => null)) !== true) head = require('openvibe-shared/agent-layer').noTrainingMeta(head);
     }
     return head + rest;
 }
@@ -1411,15 +1568,31 @@ async function middleware(req, res, next) {
     const key = keyQuery ? p + '?' + keyQuery : p;
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
-    const noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
+    let noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
+    // A Rundown page stops being Everyone's the moment a hide, an opt-out or a stricter audience lands
+    // (invalidateRundown): only this server can drop its copy then, so no shared cache (Cloudflare, a proxy) is
+    // allowed to keep one; the reader's own browser may, for the same few minutes.
+    const rundownPage = p === '/rundown' || p.startsWith('/rundown/');
+    // A channel page read while its AI overview was hidden (invalidateChannels ran in between) is treated the same way.
+    const channelPage = p.startsWith('/@');
+    const gen = () => (rundownPage ? _rundownGeneration : channelPage ? _channelGeneration : 0);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
-    const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
+    // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
+    // build (just after a restart) is not waited for: the page's own stats draw the board until it is ready. The wait
+    // ends HOME_BOARD_WAIT.ms after the request arrived, but a build that lands later, while the page is still being
+    // rendered, still draws the board: the deadline used to throw it away and draw the page's stats.
+    let homeBuilt = null;
+    const homeBuild = homeCopy ? Promise.resolve().then(() => require('../home/routes').heroPayload()).then((built) => { homeBuilt = built; return built; }, () => null) : null;
+    const homeBoard = homeCopy ? _within(homeBuild, HOME_BOARD_WAIT.ms) : null;
+    const send = async ({ html, ttl, homeStats, train, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
         if (homeCopy) {
-            const batch = await homeCopy;
-            const stats = homeStats ? { ...homeStats, ...await homeCounts } : null;
+            const [batch, waited] = await Promise.all([homeCopy, homeBoard]);
+            const board = homeBuilt || waited;
+            const built = board?.payload?.stats || homeStats;
+            const stats = built ? { ...built, ...await homeCounts } : null;
             html = _homeHero(html, batch, stats);
         }
         const csp = assets.cspReportOnly(html);
@@ -1429,7 +1602,8 @@ async function middleware(req, res, next) {
         if (now >= registryExpiresAt) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        if (train !== undefined && train !== true) require('openvibe-shared/agent-layer').noTraining(res);
+        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : `${rundownPage ? 'private' : 'public'}, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
         res.set('Link', link);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', csp);
@@ -1442,19 +1616,30 @@ async function middleware(req, res, next) {
         _base();
         const cached = noStore ? null : _cacheGet(key);
         if (cached) {
-            if (!cached.html.includes('"isLiveBroadcast":true') && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
+            if (!cached.html.includes('"isLiveBroadcast":true') && _train(cached) === cached.train && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
         }
-        const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
-        if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
-        const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
-        if (!html) return next();
+        // A Rundown page whose words were withdrawn while it was read (invalidateRundown ran in between) may carry
+        // them: it is read again, once, and one still raced is sent to this reader alone and never kept.
+        let meta, html, generation, train, raced = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            generation = gen();
+            meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
+            if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
+            train = _train(meta);
+            html = render(p === '/' ? { ...meta, homeStats: null } : train === undefined ? meta : { ...meta, train }, p);
+            if (!html) return next();
+            raced = (rundownPage || channelPage) && generation !== gen();
+            if (!raced) break;
+        }
+        if (raced) noStore = true;
         const at = Date.now();
         const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
         const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt };
+        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, train, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) };
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
-            if (!noStore && ttl > 0) _cacheSet(key, entry);
+            // Asked again as it is kept (send may wait): a withdrawal that landed after the read is not undone.
+            if (!noStore && ttl > 0 && !((rundownPage || channelPage) && gen() !== entry.generation)) _cacheSet(key, entry);
             return;
         }
         // Only glossary metadata carries a hard deadline. If it expired during
@@ -1463,13 +1648,37 @@ async function middleware(req, res, next) {
         if (!fallback) return next();
         await send({ html: fallback, at, ttl: 0 });
     } catch (e) {
+        if (e instanceof ChannelAccountTimeout) return await sendChannelUnavailable(req, res, p);
         console.warn('[SEO] render failed for', p, '-', e.message);
         return next();
     }
 }
 
+/** 503 for a channel whose account did not load in time: the shell with the navigation and "Try again", never cached. */
+async function sendChannelUnavailable(req, res, p) {
+    console.warn('[SEO] channel account lookup timed out for', p);
+    let html = null;
+    // "Try again" reloads this address (its ?section= and ?page=), never one on another host (//… or /\…).
+    const here = String(req.originalUrl || '');
+    try { html = await shellHtml(p, 503, /^\/(?![/\\])/.test(here) ? here : p); } catch { html = null; }
+    res.status(503).set('Retry-After', '30').set('Cache-Control', 'no-store');
+    if (!html) return res.type('text/plain').send('This page could not be loaded just now. Try again in a moment.');
+    setRobotsHeader(res, html);
+    res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
+    return res.type('html').send(html);
+}
+
+let _channelGeneration = 0;   // counts invalidateChannels: a channel page read before one is not kept after it
 // _clearCache: for tests (the cache is keyed by path and page, so a query string does not pass it).
 function invalidateChannels() {
+    _channelGeneration++;
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+// The Rundown's pages (/rundown, its topics, episodes and streamers): staff hid something or a streamer kept
+// themself out (server/rundown/read.js), so a kept page may still carry the words in its description.
+let _rundownGeneration = 0;   // counts withdrawals: a render that started before one is not kept after it
+function invalidateRundown() {
+    _rundownGeneration++;
+    for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
+}
+module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

@@ -64,6 +64,13 @@
         const more = (data.more || []).length ? `<div class="recap-section"><h3><i class="fa-solid fa-clock-rotate-left"></i> More nights from ${esc(u.display_name)}</h3><div class="recap-more">${data.more.map(m => `<a class="recap-more-item" ${go(`/recap/${m.stream_id}`)}><span class="recap-grade-mini" style="--g:${(GRADE[m.grade] || GRADE.B).color}">${esc(m.grade)}</span><span class="recap-more-title">${esc(m.headline || m.title)}</span><span class="recap-more-meta">${esc(timeAgo(m.ended_at))} · ${dur(m.duration_seconds)} · peak ${n(m.peak_viewers)}</span></a>`).join('')}</div></div>` : '';
         const shareUrl = `${location.origin}/recap/${id}`;
         const shareText = `${w.headline || s.title} — ${u.display_name}'s stream report on OpenVibe.Live`;
+        // Ask your agent (openvibe-shared kit.askAgent, plan 122): one chip beside Share. The navbar opens the reader's Vibe
+        // in the Dock with these words in its box, unsent, and keeps the agent they picked; signed out, it asks them to
+        // sign in. Only what the page shows goes in: the headline, whose stream, its address. No kit, no chip.
+        const K = window.OpenVibeKit;
+        const ask = K && typeof K.askAgent === 'function'
+            ? K.askAgent({ text: `About the after-show report “${w.headline || s.title}” on ${u.display_name || u.username}'s stream (${shareUrl}): `, small: false })
+            : '';
         root.innerHTML = `
             <article class="recap" style="--g:${g.color}">
                 <header class="recap-head">
@@ -83,6 +90,7 @@
                 ${vod}
                 <div class="recap-share">
                     ${shareButtonHtml({ url: shareUrl, title: w.headline || s.title, text: shareText, image: (r.vod && r.vod.thumbnail_url) || '' })}
+                    ${ask}
                     <a class="btn btn-outline" ${go(path)}><i class="fa-solid fa-user"></i> ${esc(u.display_name)}'s channel</a>
                     ${owner ? `<button type="button" class="btn btn-outline" id="recap-regen"><i class="fa-solid fa-rotate"></i> Rewrite report</button>` : ''}
                 </div>

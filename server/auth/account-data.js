@@ -16,7 +16,8 @@
  * Kept, as ADR-012 and ADR-033 say:
  *   - money and ledgers (payment orders, subscriptions, transactions, coin and channel-point logs), with the donation
  *     message cleared while Live is the ledger;
- *   - moderation records (bans, moderation actions), and staff bookkeeping.
+ *   - moderation records (bans, moderation actions), and staff bookkeeping;
+ *   - the channel's push record for OpenVibe.Search (search_doc_pushes), so the channel's removal is still sent.
  * The user row stays as a tombstone (username released, email, password and profile cleared, deleted_at), so the
  * kept rows point at nobody.
  *
@@ -36,8 +37,10 @@ const FROZEN = new Set(['vods', 'clips', 'pastes', 'paste_likes', 'paste_comment
 // Money history is OpenVibe.Billing's (Live's own ledger went in migration 0016): what stays here is points and
 // moderation records.
 // transcript_flags (flagged speech, migration 0043) is a moderation record, kept like bans.
+// search_doc_pushes (the channel's revision in OpenVibe.Search, no profile in it) stays so that
+// server/events/search-documents.js still finds the channel and sends Search its removal, once.
 const RETAIN = new Set(['coin_transactions', 'channel_points_log', 'bans', 'transcript_flags',
-    'token_revocations', 'verification_keys', 'subject_merges', 'account_data_events']);
+    'token_revocations', 'verification_keys', 'subject_merges', 'account_data_events', 'search_doc_pushes']);
 // Rows the schema keeps without the person (SET NULL) that are theirs to erase all the same: sign-in IPs.
 const OVERRIDE_DELETE = new Set(['ip_log.user_id']);
 // Copies of the person's name kept beside a person column: cleared wherever the row stays.
@@ -106,6 +109,18 @@ const liveUserOf = async (d, subject) => {
 
 // ── Export ─────────────────────────────────────────────────────
 
+// Rows a moderator is on (bans.banned_by, approved_ips.approved_by) also hold the other person's address. Those columns
+// go to the person the row is about (its user_id) and to nobody else: approved_ips has no user_id, so never.
+// (ip_log reaches a person only by its user_id, so it already holds only their own addresses.)
+const ADDRESS_COLS = new Map([['bans', ['ip_address', 'anon_id']], ['approved_ips', ['ip_address']]]);
+function ownAddressOnly(table, row, userId) {
+    const cols = ADDRESS_COLS.get(table);
+    if (!cols || (row.user_id != null && String(row.user_id) === String(userId))) return row;
+    const out = { ...row };
+    for (const c of cols) delete out[c];
+    return out;
+}
+
 /** Live's part for one person → network.account-export-part@1 (without the subject). */
 async function exportPart(d, userId) {
     if (!userId) return { files: [], note: 'No Live account.' };
@@ -125,7 +140,7 @@ async function exportPart(d, userId) {
         const where = cols.map((c) => `${q(c.col)} = ?`).join(' OR ');
         const rows = await d.prepare(`SELECT ${keep.map(q).join(', ')} FROM ${q(t)} WHERE ${where} ORDER BY ctid DESC LIMIT ${ROW_LIMIT + 1}`).all(...cols.map(() => userId));
         if (!rows.length) continue;
-        const content = rows.slice(0, ROW_LIMIT);
+        const content = rows.slice(0, ROW_LIMIT).map((r) => ownAddressOnly(t, r, userId));
         const size = JSON.stringify(content).length;
         if (bytes + size > PART_BUDGET) { truncated.push(`${t}.json`); continue; }
         bytes += size;
@@ -194,7 +209,9 @@ async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
             const set = { username: `deleted-${uid}`, email: null, password_hash: null, display_name: null, avatar_url: null, bio: null, stream_key: null,
                 profile_color: null, theme_id: null, avatar_paste_id: null, ban_reason: null, deleted_at: now };
             const keys = Object.keys(set).filter((k) => usersCols.includes(k));
-            await d.prepare(`UPDATE users SET ${keys.map((k) => `${q(k)} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => set[k]), uid);
+            // updated_at: the search scan (server/events/search-documents.js) sees the change within minutes.
+            const touch = usersCols.includes('updated_at') ? ', updated_at = ov_now()' : '';
+            await d.prepare(`UPDATE users SET ${keys.map((k) => `${q(k)} = ?`).join(', ')}${touch} WHERE id = ?`).run(...keys.map((k) => set[k]), uid);
             bump(erased, 'accounts', 1);
         }
     });

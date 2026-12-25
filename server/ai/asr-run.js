@@ -12,8 +12,12 @@
  * { ok: false } and the caller decodes locally as before; after a failure the next five minutes stay local, so a
  * Run outage costs one segment's wait, not every segment's.
  *
- *   createAsrRun({ env, fetchImpl, tokens, now, sleep }) → { configured(), decode(wavPath, { timeoutMs }) }
- *   decode → { ok: true, stderr, ms, job } | { ok: false, error }
+ * The same sound is never worked out twice (plan-captions-1223 §3): an answer is kept 7 days under the sound's sha256,
+ * the node's function and version, the language and the options, and a decode of the same piece (a retry, a restart)
+ * gets it back with no job. Only a finished job's answer is kept: a failure is never remembered as an answer.
+ *
+ *   createAsrRun({ env, fetchImpl, tokens, now, sleep, cache }) → { configured(), decode(wavPath, { timeoutMs, language }) }
+ *   decode → { ok: true, stderr, ms, job, cached } | { ok: false, error }
  */
 const fs = require('fs');
 const crypto = require('crypto');
@@ -24,6 +28,11 @@ const MAX_WAV = 360 * 1024;             // the node's function takes at most thi
 const POLL_MS = 250;
 const COOL_MS = 5 * 60 * 1000;
 const DONE = new Set(['succeeded', 'failed', 'cancelled', 'expired']);
+const ARTIFACT = { name: 'openvibe-asr', version: '1.0.0' };
+const THREADS = 4;
+const CACHE_SEC = 7 * 24 * 3600;
+// parakeet-cli's per-token lines are all transcribe.js reads; the model's load log is not worth keeping 7 days.
+const keepTokens = (stderr) => String(stderr).split('\n').filter((l) => /\bt0=\s*-?\d+\s+t1=/.test(l)).join('\n');
 
 function drill() { try { return require('../drill').enabled; } catch { return false; } }
 
@@ -51,8 +60,9 @@ function defaultTokens(env) {
     });
 }
 
-function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens = undefined, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = console } = {}) {
+function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens = undefined, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = console, cache = null } = {}) {
     let client = tokens;
+    const answers = cache || require('openvibe-sdk/cache').createCache({ namespace: 'live-asr', ttlSec: CACHE_SEC, memoryMax: 2000, log });
     let coolUntil = 0;
     let lastNote = '';
 
@@ -69,7 +79,7 @@ function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens 
         return { ok: false, error };
     };
 
-    async function decode(wavPath, { timeoutMs = 15000 } = {}) {
+    async function decode(wavPath, { timeoutMs = 15000, language = 'en' } = {}) {
         const s = settingsOf(env);
         if (!s || drill()) return { ok: false, error: 'not configured' };
         if (now() < coolUntil) return { ok: false, error: 'cooling down after a failure' };
@@ -78,6 +88,10 @@ function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens 
         let wav;
         try { wav = fs.readFileSync(wavPath); } catch (e) { return { ok: false, error: `cannot read the segment: ${e.code || e.message}` }; }
         if (!wav.length || wav.length > MAX_WAV) return { ok: false, error: `the segment is ${wav.length} bytes, over ${MAX_WAV}` };
+        const sha = crypto.createHash('sha256').update(wav).digest('hex');
+        const key = `${sha}:${ARTIFACT.name}@${ARTIFACT.version}:${String(language || 'en').toLowerCase()}:threads=${THREADS}`;
+        const hit = await answers.get(key);
+        if (hit && typeof hit.stderr === 'string') return { ok: true, stderr: hit.stderr, ms: 0, job: hit.job || null, cached: true };
         const deadline = now() + timeoutMs;
         const call = async (method, path, body) => {
             const headers = { Accept: 'application/json', Authorization: `Bearer ${await tc.getToken()}`, 'X-OV-Subject': s.subject, 'X-OV-Project': s.project };
@@ -90,12 +104,12 @@ function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens 
         const t0 = now();
         try {
             const body = {
-                class: 'linux', artifact: { name: 'openvibe-asr', version: '1.0.0' },
-                args: { audio_b64: wav.toString('base64'), threads: 4 }, egress: 'none',
+                class: 'linux', artifact: ARTIFACT,
+                args: { audio_b64: wav.toString('base64'), threads: THREADS }, egress: 'none',
                 requirements: { kind: 'live.asr', mobility: 'job', latency_class: 'interactive', objective: 'balanced', trust: ['first-party', 'user-owned'] },
                 limits: { wall_ms: 60000, cpu_ms: 240000, mem_bytes: 2 * 1024 * 1024 * 1024 },
                 ttl_ms: 30000,
-                idempotency_key: `live-asr:${crypto.createHash('sha256').update(wav).digest('hex').slice(0, 32)}`,
+                idempotency_key: `live-asr:${sha.slice(0, 32)}`,
             };
             const sub = await call('POST', '/api/v1/jobs', body);
             const id = sub.doc && (sub.doc.id || (sub.doc.job && sub.doc.job.id));
@@ -111,7 +125,8 @@ function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens 
                     return fail(`the job ended ${j.state}${j.error && j.error.code ? ` (${j.error.code})` : ''}${result && result.code ? `, exit ${result.code}` : ''}`);
                 }
                 lastNote = '';
-                return { ok: true, stderr: result.stderr, ms: now() - t0, job: id };
+                await answers.set(key, { stderr: keepTokens(result.stderr), job: id });
+                return { ok: true, stderr: result.stderr, ms: now() - t0, job: id, cached: false };
             }
         } catch (e) {
             return fail(e && e.name === 'TimeoutError' ? 'Run did not answer in time' : `Run unreachable: ${(e && e.message) || e}`);
