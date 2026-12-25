@@ -138,6 +138,105 @@ const vod = (id, extra = {}) => ({ id, app_id: 'live', user_id: 1, stream_id: 1,
     const row = await d.prepare("SELECT deleted, revision FROM search_media_pushes WHERE kind = 'vod' AND media_id = 912").get();
     assert.deepStrictEqual(row, { deleted: 0, revision: 3 }, 'made public again: sent at the next revision');
 
+    // 12-24: shared with named people only. Media keeps visibility 'public' and lists it; the audience decides.
+    assert.deepStrictEqual(await docs.documentFor('vod', vod(920, { stream_id: s1, audience: 'people' })), { deleted: true }, 'named people only: no document');
+    assert.strictEqual((await docs.documentFor('vod', vod(920, { stream_id: s1, audience: 'public' }))).deleted, false, 'audience public: still a document');
+    const before = index().length;
+    const gone = (kind, id) => index().slice(before).filter((e) => e.event_type === 'live.index_document.deleted' && e.subject.type === kind && e.subject.id === String(id));
+    items.vod.set(912, vod(912, { stream_id: s1, audience: 'people' }));
+    items.vod.set(921, vod(921, { stream_id: s1, audience: 'people', title: 'Never public' }));
+    await docs.scan();
+    await docs.touch('vod', 912);
+    await docs.refresh();
+    await outbox.flush();
+    assert.strictEqual(gone('vod', 912).length, 1, 'already indexed: one tombstone, by the 5-minute scan');
+    valid(gone('vod', 912)[0]);
+    assert.deepStrictEqual(gone('vod', 912)[0].payload, { type: 'vod', id: '912', revision: 4 });
+    assert.ok(!index().slice(before).some((e) => e.event_type === 'live.index_document.upserted'), 'nothing shared with named people is sent');
+    assert.strictEqual(await d.prepare("SELECT 1 FROM search_media_pushes WHERE kind = 'vod' AND media_id = 921").get(), undefined, 'never indexed: nothing sent at all');
+    // A clip, through the daily refresh and through touch().
+    items.clip.set(3109, { id: 3109, app_id: 'live', vod_id: null, stream_id: s1, channel_user_id: 1, user_id: 2, title: 'The fix', status: 'ready', visibility: 'public', is_public: true, auto_generated: false, duration_seconds: 20, created_at: '2026-09-25 02:00:00' });
+    items.clip.set(3110, { ...items.clip.get(3109), id: 3110 });
+    assert.strictEqual(await docs.touch('clip', 3109), 'sent');
+    assert.strictEqual(await docs.touch('clip', 3110), 'sent');
+    items.clip.get(3109).audience = 'people';
+    items.clip.get(3110).audience = 'private';
+    await docs.refresh();
+    assert.strictEqual(await docs.touch('clip', 3109), 'unchanged', 'the refresh sent it already');
+    await outbox.flush();
+    assert.strictEqual(gone('clip', 3109).length, 1, 'clip shared with named people: one tombstone');
+    assert.strictEqual(gone('clip', 3110).length, 1, 'clip with a private audience: one tombstone');
+
+    // 12-25: shared with named people on Media's own share sheet (openvibe.video, MediaHub). Media stores `people` as
+    // visibility 'private', so its public listing drops the item and the 5-minute scan never sees it again; what Live
+    // hears is media.object.visibility_changed, and that is where Search must follow, not a day later.
+    const outcomes = require('../server/media-proxy/outcomes');
+    const later = [];
+    const realLater = docs.touchLater;
+    docs.touchLater = (kind, ids) => { later.push([kind, ids]); };
+    items.vod.set(930, vod(930, { stream_id: s1, title: 'Shared later' }));
+    items.clip.set(3111, { ...items.clip.get(3109), id: 3111, audience: 'public' });
+    assert.strictEqual(await docs.touch('vod', 930), 'sent');
+    assert.strictEqual(await docs.touch('clip', 3111), 'sent');
+    items.vod.set(930, vod(930, { stream_id: s1, title: 'Shared later', visibility: 'private', is_public: false, audience: 'people' }));
+    items.clip.set(3111, { ...items.clip.get(3111), visibility: 'private', is_public: false, audience: 'people' });
+    await docs.scan();
+    assert.strictEqual((await d.prepare("SELECT deleted FROM search_media_pushes WHERE kind = 'vod' AND media_id = 930").get()).deleted, 0, 'the scan alone cannot see it');
+    const shared = (eventId, objectId, ref) => outcomes.handle({ event: 'object.visibility_changed', eventId, subject: { type: 'object', id: String(objectId) },
+        data: { object_id: objectId, app_id: 'live', kind: ref.split(':')[2], legacy_ref: ref, visibility: 'private', previous_visibility: 'public', audience: 'people', members: ['usr_a'] } });
+    assert.strictEqual((await shared('evt_01HQZX9K3M5N7P8R9T0V1W2SE1', 55001, 'legacy:live:vod:930')).applied, true);
+    assert.strictEqual((await shared('evt_01HQZX9K3M5N7P8R9T0V1W2SE2', 55002, 'legacy:live:clip:3111')).applied, true);
+    assert.strictEqual((await shared('evt_01HQZX9K3M5N7P8R9T0V1W2SE1', 55001, 'legacy:live:vod:930')).duplicate, true, 'a redelivery is not applied again');
+    assert.deepStrictEqual(later, [['vod', 930], ['clip', 3111]], 'Media\'s visibility change re-checks the VOD and the clip, once each (their Live ids, not the object id)');
+    // Another object (a stream, a picture) changes nothing in Search.
+    await outcomes.handle({ event: 'object.visibility_changed', eventId: 'evt_01HQZX9K3M5N7P8R9T0V1W2SE3', data: { object_id: 55003, app_id: 'live', kind: 'image', legacy_ref: 'legacy:live:image:7', visibility: 'private' } });
+    assert.strictEqual(later.length, 2, 'not a VOD or a clip: no touch');
+    docs.touchLater = realLater;
+    for (const [kind, id] of later) await docs.touch(kind, id);
+    await outbox.flush();
+    assert.strictEqual(gone('vod', 930).length, 1, 'the VOD shared with named people: one tombstone');
+    assert.strictEqual(gone('clip', 3111).length, 1, 'the clip shared with named people: one tombstone');
+
+    // A listing read just before the change: the refresh's page still says public, the event's touch has already sent
+    // the tombstone. The stale row must not bring the document back (Media's listing drops the item from then on, so
+    // nothing would remove it again until the next daily refresh).
+    items.vod.set(931, vod(931, { stream_id: s1, title: 'Listed, then shared' }));
+    assert.strictEqual(await docs.touch('vod', 931), 'sent');
+    const realList = media.listVods;
+    media.listVods = async (q) => {
+        const page = await realList.call(media, q);
+        items.vod.set(931, vod(931, { stream_id: s1, title: 'Listed, then shared', visibility: 'private', is_public: false, audience: 'people' }));
+        assert.strictEqual(await docs.touch('vod', 931), 'tombstone', 'the event\'s touch, while the page was on its way');
+        return { ...page, vods: page.vods.map((v) => ({ ...v })) };
+    };
+    await docs.refresh();
+    media.listVods = realList;
+    await outbox.flush();
+    assert.strictEqual((await d.prepare("SELECT deleted FROM search_media_pushes WHERE kind = 'vod' AND media_id = 931").get()).deleted, 1, 'a stale listing does not revive a tombstone');
+    assert.ok(!index().slice(before).some((e) => e.event_type === 'live.index_document.upserted' && e.subject.id === '931' && e.subject.revision > 1), 'no document for it after the tombstone');
+    // Made public again for real: the next listing brings it back, once.
+    items.vod.set(931, vod(931, { stream_id: s1, title: 'Listed, then shared', audience: 'public' }));
+    await docs.scan();
+    assert.strictEqual((await d.prepare("SELECT deleted FROM search_media_pushes WHERE kind = 'vod' AND media_id = 931").get()).deleted, 0, 'public again: sent');
+    // Media down while it checks: nothing is revived on an unanswered read.
+    items.vod.set(931, vod(931, { stream_id: s1, visibility: 'private', is_public: false, audience: 'people' }));
+    assert.strictEqual(await docs.touch('vod', 931), 'tombstone');
+    const realGetVod = media.getVod;
+    media.getVod = async () => { throw Object.assign(new Error('Media answered 503'), { status: 503 }); };
+    assert.strictEqual(await docs.publish('vod', 931, vod(931, { stream_id: s1 }), { media }), 'skipped', 'a revival Media cannot confirm is not sent');
+    media.getVod = realGetVod;
+    assert.strictEqual((await d.prepare("SELECT deleted FROM search_media_pushes WHERE kind = 'vod' AND media_id = 931").get()).deleted, 1);
+
+    // Two sends of one item at once (the event's touch beside the scan): each takes its own revision, and the last one
+    // sent is what the table keeps.
+    items.vod.set(932, vod(932, { stream_id: s1, title: 'Twice' }));
+    assert.strictEqual(await docs.touch('vod', 932), 'sent');
+    await Promise.all([docs.publish('vod', 932, vod(932, { stream_id: s1, title: 'Twice, A' })), docs.publish('vod', 932, vod(932, { stream_id: s1, title: 'Twice, B' }))]);
+    await outbox.flush();
+    const revs = index().filter((e) => e.subject.type === 'vod' && e.subject.id === '932').map((e) => e.subject.revision);
+    assert.deepStrictEqual(revs, [...new Set(revs)], `one revision per send (${revs})`);
+    assert.strictEqual((await d.prepare("SELECT revision FROM search_media_pushes WHERE kind = 'vod' AND media_id = 932").get()).revision, Math.max(...revs), 'the table keeps the last revision sent');
+
     outbox.stop && outbox.stop();
     stub.close();
     quiet('search media documents: all checks passed');

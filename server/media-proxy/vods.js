@@ -99,6 +99,21 @@ function vodNotFound(res) {
 }
 
 /**
+ * Is this stream an agent stream its owner keeps to themselves (private or unlisted) and this caller is not that owner?
+ * Only the owner clips such a stream: a clip is kept by its maker at any visibility (access.ownerIds), so it would
+ * outlast a share or a link that is taken back. A slot marked agent without its agent row counts as not public. A
+ * failed read throws, so the clip is refused, never made.
+ */
+async function agentStreamClosedTo(user, stream) {
+    if (!stream || !stream.managed_stream_id) return false;
+    const slot = await db.get(
+        'SELECT ms.kind, ms.user_id, a.visibility FROM managed_streams ms LEFT JOIN agent_streams a ON a.managed_stream_id = ms.id WHERE ms.id = ?',
+        [stream.managed_stream_id]);
+    if (!slot || slot.kind !== 'agent' || slot.visibility === 'public') return false;
+    return !user || Number(slot.user_id) !== Number(user.id);
+}
+
+/**
  * Load a VOD with the app's authority and apply Live's visibility rule (./access). Resolves to
  * the row, or null after answering: 404 for missing or hidden, 502 when Media is unreachable.
  */
@@ -450,6 +465,9 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
             const out = await media.listClips({ user_id: req.user.id, include_private: 1, limit: 1000 });
             for (const c of (out?.clips || [])) {
                 if (!tooOld(c)) continue;
+                // A clip of another channel is under that channel's rules here too, as it is one by one (clips.js).
+                const { deleteRight, visibilityRight } = require('./clips').rights;
+                if (await (action === 'delete' ? deleteRight : visibilityRight)(req.user, c) !== 'yes') continue;
                 if (action === 'delete') { if (await media.deleteClip(c.id).then(() => true, () => false)) await purge.afterDelete('clip', c.id); }
                 else await media.updateClip(c.id, { visibility: action }).catch(() => {});
                 clipCount++;
@@ -557,6 +575,27 @@ async function privateStreamClips(req, vod) {
     } catch { return []; }
 }
 
+/**
+ * The after-show report's grade and headline on a recording's page. The report is written from every part of the
+ * broadcast, so a public part's page shows it only when strangers may read the whole report (recap.shownToEveryone: a
+ * private part hides it); the streamer sees their own, never through a shared cache. Asked on every answer, not kept
+ * with the context below, since a part may go private after the context was kept (2026-12-23 review).
+ */
+async function contextRecap(req, data) {
+    const sid = data && data.stream && data.stream.id;
+    if (!sid) return { recap: null, own: false };
+    try {
+        const recaps = require('../recap/recap');
+        const r = await recaps.getRecap(sid);
+        if (!r || !r.write) return { recap: null, own: false };
+        const view = { stream_id: sid, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null };
+        // Asked of the stored report itself (exact): the same chain read decides, and a superseded one is not shown.
+        if (await recaps.shownToEveryone(r.stream && r.stream.id != null ? r.stream.id : sid, { exact: true })) return { recap: view, own: false };
+        const owner = r.streamer && r.streamer.id != null ? r.streamer.id : (data.streamer && data.streamer.id);
+        return req.user && req.user.id != null && Number(req.user.id) === Number(owner) ? { recap: view, own: true } : { recap: null, own: false };
+    } catch { return { recap: null, own: false }; }
+}
+
 router.get('/:id/context', optionalAuth, async (req, res) => {
     try {
         if (!/^\d+$/.test(req.params.id)) return res.status(404).json({ error: 'VOD not found' });
@@ -576,9 +615,10 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
         const hit = _ctxCache.get(id);
         if (hit && Date.now() - hit.at < 120000) {
             const priv = await privateStreamClips(req, vod);
-            // An answer with someone's private clips in it is theirs alone: never a shareable cache entry.
-            res.set('Cache-Control', priv.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
-            return res.json(priv.length ? { ...hit.data, clips: (hit.data.clips || []).concat(priv) } : hit.data);
+            const rc = await contextRecap(req, hit.data);
+            // An answer with someone's private clips or report in it is theirs alone: never a shareable cache entry.
+            res.set('Cache-Control', rc.own || priv.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
+            return res.json({ ...hit.data, clips: priv.length ? (hit.data.clips || []).concat(priv) : hit.data.clips, recap: rc.recap });
         }
         const stream = vod.stream_id ? await db.getStreamById(vod.stream_id) : null;
         const streamer = await db.getUserById(vod.user_id || (stream && stream.user_id));
@@ -615,18 +655,17 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
         // The recording's private clips: Media's public list has none of them, and the streamer (or staff)
         // must still find them on the recording's page. They never go into the shared cache below.
         const privateClips = await privateStreamClips(req, vod);
-        let recap = null;
-        try { const r = stream ? await require('../recap/recap').getRecap(stream.id) : null; if (r) recap = { stream_id: stream.id, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null }; } catch { recap = null; }
         const data = {
             vod: { id: vod.id, title: vod.title, thumbnail_url: vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null, duration_seconds: vod.duration_seconds || vod.duration || 0, view_count: viewTotal(vod), created_at: vod.created_at, visibility: vod.visibility || 'public', is_recording: !!vod.is_recording },
-            stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: stream.ai_category || stream.category || null, protocol: stream.protocol, is_live: !!stream.is_live } : null,
+            stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: require('../streaming/category').shownCategory(stream).category, protocol: stream.protocol, is_live: !!stream.is_live } : null,
             streamer: streamer ? { id: streamer.id, username: streamer.username, display_name: streamer.display_name || streamer.username, avatar_url: streamer.avatar_url || null, profile_color: streamer.profile_color || null } : null,
-            stats, clips, recap,
+            stats, clips,
         };
         _ctxCache.set(id, { at: Date.now(), data });
         if (_ctxCache.size > 500) { const k = _ctxCache.keys().next().value; _ctxCache.delete(k); }
-        res.set('Cache-Control', privateClips.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
-        res.json(privateClips.length ? { ...data, clips: (data.clips || []).concat(privateClips) } : data);
+        const rc = await contextRecap(req, data);
+        res.set('Cache-Control', rc.own || privateClips.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
+        res.json({ ...data, clips: privateClips.length ? (data.clips || []).concat(privateClips) : data.clips, recap: rc.recap });
     } catch (err) {
         console.error('[VODs] context error:', err.message);
         res.status(500).json({ error: 'Failed to load context' });
@@ -699,8 +738,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
             if (stream) {
                 vod.stream_started_at = stream.started_at;
                 vod.stream_ended_at = stream.ended_at;
-                vod.stream_category = stream.ai_category || stream.category;
-                vod.stream_category_inferred = !!stream.ai_category;   // shown as "inferred" (roadmap 33.4)
+                const cat = require('../streaming/category').shownCategory(stream);   // the streamer's pick first
+                vod.stream_category = cat.category;
+                vod.stream_category_inferred = cat.inferred;   // shown as "inferred" (roadmap 33.4)
                 vod.stream_peak_viewers = stream.peak_viewers;
             }
         }
@@ -872,31 +912,33 @@ async function streamPastesOf(streamId, ownerId) {
 async function relatedOf(vod, viewerId = null) {
     let ownerId = Number(vod.user_id) || null;
     if (!ownerId && vod.stream_id) { const s = await db.getStreamById(vod.stream_id).catch(() => null); ownerId = s ? Number(s.user_id) : null; }
-    const clips = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
+    // Made from this recording: the lookup also brings the stream's clips from its other parts, and those stay with them. A clip
+    // that names no recording is this one's only when the stream has no other.
+    const found = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
+    const alone = vod.stream_id ? await onlyRecording(vod) : true;
+    const clips = found.filter((c) => (c.vod_id == null ? alone : Number(c.vod_id) === Number(vod.id)));
     const theirs = (c) => !(c.auto_generated === true || Number(c.auto_generated) === 1) && !(ownerId && Number(c.user_id) === ownerId);
     const mine = clips.filter((c) => !theirs(c));
     let moments = 0;
-    if (vod.stream_id) {
-        // Another recording of the same stream keeps them: they are the stream's, not this part's.
-        let parts = [];
-        try { const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, limit: 5 }, { timeoutMs: 8000 }); parts = Array.isArray(r) ? r : ((r && (r.vods || r.items)) || []); } catch { parts = [vod]; }
-        if (!parts.some((p) => p && Number(p.id) !== Number(vod.id))) {
-            const n = await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ?', [vod.stream_id]).catch(() => null);
-            moments = Number(n && n.n) || 0;
-        }
+    // Another recording of the same stream keeps them: they are the stream's, not this part's (also when nobody can say).
+    if (vod.stream_id && alone) {
+        const n = await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ?', [vod.stream_id]).catch(() => null);
+        moments = Number(n && n.n) || 0;
     }
     let ai = false;
     try { ai = !!(await db.get('SELECT 1 AS x FROM vod_ai_state WHERE vod_id = ? LIMIT 1', [vod.id])); } catch { /* */ }
     // The stream's pastes go with the stream's last recording only, and only when its streamer deletes it.
-    const pastes = vod.stream_id && ownerId && Number(viewerId) === ownerId && await onlyRecording(vod)
+    const pastes = vod.stream_id && ownerId && Number(viewerId) === ownerId && alone
         ? await streamPastesOf(vod.stream_id, ownerId) : [];
     return { mine, others: clips.length - mine.length, moments, ai, pastes, ownerId };
 }
+/** Whether Media says this is the stream's one recording: later parts and one still being made are asked for too, and an
+ *  answer that does not name this recording proves nothing. */
 async function onlyRecording(vod) {
     try {
-        const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, limit: 5 }, { timeoutMs: 8000 });
-        const parts = Array.isArray(r) ? r : ((r && (r.vods || r.items)) || []);
-        return !parts.some((p) => p && Number(p.id) !== Number(vod.id));
+        const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, include_parts: 1, include_recording: 1, limit: 5 }, { timeoutMs: 8000 });
+        const parts = (Array.isArray(r) ? r : ((r && (r.vods || r.items)) || [])).filter(Boolean);
+        return parts.length > 0 && parts.every((p) => Number(p.id) === Number(vod.id));
     } catch { return false; }
 }
 
@@ -1057,6 +1099,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         // POST /clips — an inherited-behavior extension beyond the documented JSON body.
         if (req.file) {
             const liveStream = parsedStreamId ? await db.getStreamById(parsedStreamId) : null;
+            if (await agentStreamClosedTo(req.user, liveStream)) return vodNotFound(res);
             // An uploaded blob is filed under the stream's channel and notifies the streamer, so it has
             // to be a clip of a stream that is actually live right now. Any stream id used to work,
             // which let anyone post arbitrary video onto someone else's clips page.
@@ -1076,9 +1119,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             if (liveStream) fd.append('visibility', await db.resolveStreamClipVisibility(liveStream));
             fd.append('video', new Blob([req.file.buffer], { type: req.file.mimetype || 'video/webm' }), req.file.originalname || 'clip.webm');
             const clip = await media.request('POST', '/clips', { body: fd, timeoutMs: 120000 });
-            noteClip(req.user.id);
-            await _notifyStreamerOfClip(parsedStreamId, req.user, sanitizedTitle, clip?.id);
-            return res.status(201).json({ clip });
+            return await sendMadeClip(req, res, clip, parsedStreamId, sanitizedTitle);
         }
 
         // ── Stream-time clip (the go-live studio's clip panel): start/end in seconds since the stream started ──
@@ -1094,6 +1135,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             if (endTime - startTime > maxClipDuration) return res.status(400).json({ error: `Clips are limited to ${maxClipDuration} seconds` });
             const stream = await db.getStreamById(parsedStreamId);
             if (!stream) return res.status(404).json({ error: 'Stream not found' });
+            if (await agentStreamClosedTo(req.user, stream)) return vodNotFound(res);
             if (!await db.isStreamClipRecordingEnabled(stream)) return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
             const place = await clipPlace(stream, startTime, endTime);
             if (!place) return res.status(409).json({ error: 'This stream was not being recorded at that moment, so it cannot be clipped.', no_recording: true });
@@ -1109,15 +1151,14 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
                 stream_id: stream.id,
                 visibility: await db.resolveStreamClipVisibility(stream),
             });
-            noteClip(req.user.id);
-            await _notifyStreamerOfClip(stream.id, req.user, sanitizedTitle, clip?.id);
-            return res.status(201).json({ clip, vod_id: place.vodId, part: place.part });
+            return await sendMadeClip(req, res, clip, stream.id, sanitizedTitle, { vod_id: place.vodId, part: place.part });
         }
 
         // ── LIVE clip — cut server-side from the stream's active Media recording ──
         if (isLiveClip && parsedStreamId && !parsedVodId) {
             const stream = await db.getStreamById(parsedStreamId);
             if (!stream) return res.status(404).json({ error: 'Stream not found' });
+            if (await agentStreamClosedTo(req.user, stream)) return vodNotFound(res);
             if (!await db.isStreamClipRecordingEnabled(stream)) return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
             const rec = recorder.getActiveRecording(parsedStreamId);
             if (!rec || !rec.vodId) {
@@ -1144,6 +1185,10 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             clipEnd = Math.min(clipEnd, safeEdge);
             const liveStart = Math.max(0, clipEnd - dur);
             if (clipEnd - liveStart < 1) return res.status(400).json({ error: 'Not enough recorded footage yet — try again in a moment.', no_recording: true });
+            // The active recording is clipped only by someone who may see it, as the stream-time and VOD clips are.
+            let vod;
+            try { vod = await media.getVod(rec.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
+            if (!vod || !await access.canView(req.user, vod)) return vodNotFound(res);
 
             const clip = await media.createClip({
                 vod_id: rec.vodId,
@@ -1154,9 +1199,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
                 stream_id: parsedStreamId,
                 visibility: await db.resolveStreamClipVisibility(stream),
             });
-            noteClip(req.user.id);
-            await _notifyStreamerOfClip(parsedStreamId, req.user, sanitizedTitle, clip?.id);
-            return res.status(201).json({ clip });
+            return await sendMadeClip(req, res, clip, parsedStreamId, sanitizedTitle);
         }
 
         // ── VOD clip (server-side cut in Media) ──
@@ -1173,8 +1216,12 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         if (!vod) return res.status(404).json({ error: 'VOD not found or file missing' });
         // Clipping someone else's private VOD: the same answer as a missing one.
         if (!await access.canView(req.user, vod)) return vodNotFound(res);
-        const effStreamId = parsedStreamId || vod.stream_id || null;
+        // A recording of a stream is that stream's: who may clip it, the clip's visibility and whose clip it is all come
+        // from the stream that recorded it. The caller's stream_id used to win, so any other (or a made-up) id clipped a
+        // private agent stream's recording past the owner-only rule. It counts only for a VOD with no stream.
+        const effStreamId = vod.stream_id || parsedStreamId || null;
         const effStream = effStreamId ? await db.getStreamById(effStreamId) : null;
+        if (await agentStreamClosedTo(req.user, effStream)) return vodNotFound(res);
         if (effStream && !await db.isStreamClipRecordingEnabled(effStream)) {
             return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
         }
@@ -1190,13 +1237,27 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             // the clip on the recording, across a join too (docs/recordings.md).
             ...(['1', 'true', true, 1].includes(req.body && req.body.recording_time) ? { recording_time: 1 } : {}),
         });
-        noteClip(req.user.id);
-        await _notifyStreamerOfClip(effStreamId, req.user, sanitizedTitle, clip?.id);
-        res.status(201).json({ clip });
+        await sendMadeClip(req, res, clip, effStreamId, sanitizedTitle);
     } catch (err) {
         mediaErr(res, err, 'Failed to create clip');
     }
 });
+
+/**
+ * The answer to a clip Media took. Media answers 201 with a clip it made at once, and 202 { id, status: 'processing',
+ * job_id } with one it still has to make: a cut, or over a recording whose parts are not prepared yet `pending: true`
+ * (it waits for them, then makes it: OpenVibe.Media docs/recordings.md §4). Live used to answer 201 { clip } either way,
+ * so the clip maker opened a clip that was not there. Now a clip Media still has to make is 202, with `job_id` and
+ * `pending` beside it, and the page follows that job (public/js/ov-clip-jobs.js) until the clip is ready or failed.
+ * A repeat Media found already made (`deduplicated`) is the same clip: its streamer is not told about it again.
+ */
+async function sendMadeClip(req, res, clip, streamId, title, extra = {}) {
+    noteClip(req.user.id);
+    if (!(clip && clip.deduplicated)) await _notifyStreamerOfClip(streamId, req.user, title, clip?.id);
+    const jobId = clip && typeof clip.job_id === 'string' && clip.job_id ? clip.job_id : null;
+    if (jobId && clip.status === 'processing') return res.status(202).json({ clip, ...extra, job_id: jobId, pending: clip.pending === true });
+    return res.status(201).json({ clip, ...extra });
+}
 
 /**
  * Where a window of stream time (seconds since the stream started) was recorded: the part recording its end, and the

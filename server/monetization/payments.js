@@ -23,16 +23,46 @@ const PROVIDERS_FRESH_MS = 60_000;
 const PROVIDERS_MAX_STALE_MS = 10 * 60_000;
 // Live's provider names → Billing's adapters.
 const BILLING_NAME = { paypal: 'paypal', stripe: 'stripe', crypto: 'nowpayments' };
-let _providers = { at: 0, value: null, pending: null };
-async function billingProviders() {
+let _providers = { at: 0, value: null, rates: null, pending: null };
+// Billing's word on whether money is taken at all (the owner, 2026-12-22: not until OpenVibe is what it is meant to be):
+// null only while Billing says `payments.open: true`, else the words every selling screen shows. The last word stands as
+// long as the provider answer above; before the first one, and after it runs out, nobody can say, so nothing is sold.
+const UNKNOWN = { title: 'We can’t check payments right now', message: 'Our billing isn’t answering, so nothing is for sale. Try again in a few minutes.', note: '', unknown: true };
+let _closed = UNKNOWN;
+let _bitsPerUsd = null;    // what a dollar costs in Vibes when a balance pays (Billing's rates)
+let _subPriceUsd = null;   // a creator's membership when they set no price: Billing's own number
+/** null when Billing says payments are open; { title, message, note } while they are closed; UNKNOWN when it does not say. */
+function closedWords(rates) {
+    const p = rates && rates.payments;
+    if (p && p.open === true) return null;
+    if (!p || p.open !== false) return UNKNOWN;
+    const text = (v) => String(v || '').slice(0, 600);
+    return { title: text(p.title) || 'Not for sale right now', message: text(p.message) || 'We are not taking payments right now.', note: text(p.note) };
+}
+async function billingRates() {
     const age = Date.now() - _providers.at;
-    if (_providers.value && age < PROVIDERS_FRESH_MS) return _providers.value;
+    if (_providers.value && age < PROVIDERS_FRESH_MS) return _providers.rates;
     _providers.pending ||= billing.api.rates()
-        .then((r) => { _providers = { at: Date.now(), value: (r && r.providers) || {}, pending: null }; })
-        .catch(() => { _providers.pending = null; });
+        .then((r) => { _providers = { at: Date.now(), value: (r && r.providers) || {}, rates: r || {}, pending: null }; _closed = closedWords(r); _subPriceUsd = Number(r && r.subscription && r.subscription.price_cents) / 100 || null; _bitsPerUsd = Number(r && r.bits_per_usd) || null; })
+        .catch(() => { _providers.pending = null; _providers.failed = true; });
     await _providers.pending;
-    if (_providers.value && Date.now() - _providers.at < PROVIDERS_MAX_STALE_MS) return _providers.value;
-    return {};
+    if (_providers.value && Date.now() - _providers.at < PROVIDERS_MAX_STALE_MS) return _providers.rates;
+    return null;
+}
+async function billingProviders() { const r = await billingRates(); return r ? (r.providers || {}) : {}; }
+
+/** Billing's site-route fee on a subscription (the percent it adds to a site-routed PowerChat checkout), or null. */
+async function billingSiteFeePct() {
+    const r = await billingRates();
+    const pct = r && r.subscription ? Number(r.subscription.site_route_fee_pct) : NaN;
+    return Number.isFinite(pct) && pct >= 0 ? pct : null;
+}
+
+/** The closed words for a screen: null while things can be bought (Billing said so, within the times above). */
+async function closed() {
+    await billingProviders();
+    if (!_providers.value || Date.now() - _providers.at >= PROVIDERS_MAX_STALE_MS) return UNKNOWN;
+    return _closed || (_providers.failed ? UNKNOWN : null);   // an "open" Billing could not repeat just now is not a yes
 }
 
 /** Card, PayPal and crypto rails Live offers: master switch, the provider's switch, and Billing holds its keys. */
@@ -47,19 +77,25 @@ async function offered() {
 /** Public provider availability + pricing for the client. */
 async function publicConfig() {
     const hb = require('./vibes');
-    const powerchatAvailable = await (async () => { try { return await require('../integrations/powerchat-checkout').isAvailable(); } catch { return false; } })();
+    const closedNow = await closed();
+    // PowerChat takes the money for Billing's intents, so it closes with everything else.
+    const powerchatAvailable = !closedNow && await (async () => { try { return await require('../integrations/powerchat-checkout').isAvailable(); } catch { return false; } })();
     return {
         // "Something can be bought here": the card/PayPal master switch OR PowerChat.
         // (The old flag hid the subscribe modal entirely whenever the master switch was
         // off — even for streamers with PowerChat fully set up.)
-        enabled: await isEnabled() || powerchatAvailable,
+        enabled: !closedNow && (await isEnabled() || powerchatAvailable),
+        // Billing's own answer: { open: true }, or closed with the words to show in place of what sells (`unknown` when
+        // Billing is not answering: not the same thing to tell a person as closed on purpose).
+        payments: closedNow ? { open: false, ...closedNow } : { open: true },
         paymentsMaster: await isEnabled(),
         subSiteRouteFeePct: await n('sub_site_route_fee_pct', 10),
         // Bit-style: 100 bucks = $1 cashout. Buy packages carry a per-buck premium.
         cashoutBucksPerUsd: hb.CASHOUT_BUCKS_PER_USD,
         packages: hb.BUCKS_PACKAGES,
         minPurchaseBucks: await n('bucks_min_purchase_bucks', 100),
-        subPriceUsd: await n('sub_price_usd', 4.99),
+        subPriceUsd: _subPriceUsd || await n('sub_price_usd', 5),
+        vibesPerUsd: _bitsPerUsd || await n('bucks_per_usd', 100),   // a membership paid from a balance costs price × this, rounded
         providers: {
             ...await offered(),
             // PowerChat tips as a money entry point. Deliberately INDEPENDENT of the
@@ -75,8 +111,8 @@ async function publicConfig() {
 }
 
 module.exports = {
-    isEnabled, publicConfig, offered,
-    _resetProviders() { _providers = { at: 0, value: null, pending: null }; },
+    isEnabled, publicConfig, offered, closed, closedWords, billingSiteFeePct,
+    _resetProviders() { _providers = { at: 0, value: null, rates: null, pending: null }; _closed = UNKNOWN; },
     // settings accessors (for routes)
     _get: s, _bool: b, _num: n,
 };

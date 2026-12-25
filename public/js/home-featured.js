@@ -215,10 +215,17 @@
             scope.abort();
         }
         video.classList.remove('hf-pending');
+        // 12-22 recheck: flv.js keeps appending while the video is paused (the card scrolled away, a hidden tab), and a
+        // plain play() went on from the pause, as far behind live as the pause lasted, for good (15 s away: 15.8 s
+        // behind). Back in view it jumps to just behind the newest media, as the channel page does.
+        function toLiveEdge() {
+            const b = video.buffered;
+            if (b.length && b.end(b.length - 1) - video.currentTime > 3) video.currentTime = b.end(b.length - 1) - 0.6;
+        }
         return {
             video,
             pause() { try { video.pause(); } catch { /* */ } },
-            resume() { video.play().catch(() => { }); },
+            resume() { try { toLiveEdge(); } catch { /* */ } video.play().catch(() => { }); },
             setMuted(m) { video.muted = m; if (!m) video.play().catch(() => { }); },
             destroy,
         };
@@ -241,14 +248,16 @@
     function watchGate() {
         st.gateObs?.disconnect();
         const card = st.el && st.el.querySelector('.hf');
-        if (!card || !card.hasAttribute('data-ov-labels') || typeof MutationObserver === 'undefined') return;
+        // data-ov-labels-all: the streamer's own card is unmarked for them, and marked again if they sign out or switch.
+        // data-ov-labels alone: a tab still on the previous release's app.js, which loads this file after a deploy.
+        if (!card || !(card.hasAttribute('data-ov-labels-all') || card.hasAttribute('data-ov-labels')) || typeof MutationObserver === 'undefined') return;
         let was = gated();
         st.gateObs = new MutationObserver(() => {
             const now = gated();
             if (was !== now && st.current) startPlayer(st.current);
             was = now;
         });
-        st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
+        st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels', 'data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
     }
     const playableHls = (s) => !!(s && typeof s.preview_url === 'string' && /^https:\/\/[^\s"'<>]+\.m3u8(\?[^\s"'<>]*)?$/.test(s.preview_url));
     // 12-21 review: hls.js goes first and the browser's own HLS is the fallback, so a device that has both (Safari, iOS
@@ -342,7 +351,8 @@
         return {
             video,
             pause() { video.pause(); },
-            resume() { video.play().catch(() => {}); },
+            // 12-22 recheck: a resume after a pause starts at the live edge too (20 s away was 22 s behind, for good).
+            resume() { try { seekLiveEdge(); } catch { /* */ } video.play().catch(() => {}); },
             setMuted(m) { video.muted = m; if (!m) video.play().catch(() => {}); },
             destroy,
         };
@@ -351,7 +361,7 @@
         if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js', signal);
         signal.throwIfAborted();
         const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
-        const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
+        const url = endpoint.wsUrl || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
         const canvas = document.createElement('canvas');
         media.appendChild(canvas);
         const player = new JSMpeg.Player(url, { canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
@@ -895,7 +905,7 @@
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
-        const inferred = s.ai_category && s.ai_category === s.category;
+        const inferred = s.category_inferred != null ? !!s.category_inferred : (s.ai_category && s.ai_category === s.category);
         const labelAttr = st.labelAttr = labelsAttr(s);
         const viewAttr = typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';

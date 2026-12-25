@@ -161,7 +161,68 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
         // OpenVibe's own avatar (a generated SVG, which the proxy refuses with 415) stays direct: its host is in img-src.
         assert.strictEqual(forPage({ title: 'iZoR_One', image: 'https://openvibe.network/avatar/iZoR_One?s=160' }).image, 'https://openvibe.network/avatar/iZoR_One?s=160');
         assert.strictEqual(forPage({ title: 'x', image: 'https://openvibe.network.evil.example/a.png' }).image.slice(0, 15), '/api/img-proxy?', 'only the exact hosts');
-        assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'social', 'routes.js'), 'utf8'), /res\.json\(forPage\(p\)\)/);
+        assert.match(require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'social', 'routes.js'), 'utf8'), /forPage\(p\)/);
+    });
+    await check('kick live with no Kick thumbnail: the fallback needs the live session running this very destination, the full sensitive gate, a live-only own URL', async () => {
+        const { kickFallbackThumbnail, forPage: fp } = require('../server/social/preview');
+        // Rule 3 at the adapter: Kick says live with a null thumbnail (a restream it has not snapshotted) - the card is still live.
+        const realFetchText = egress.fetchText;
+        egress.fetchText = async (url) => String(url).includes('kick.com/api/v2/channels/alex')
+            ? { status: 200, url, headers: {}, text: JSON.stringify({ user: { username: 'alex', profile_pic: 'https://kick.example/a.jpg' }, followers_count: 10, livestream: { is_live: true, session_title: 'Hi there', viewer_count: 5, thumbnail: null } }) }
+            : { status: 503, url, headers: {}, text: '' };
+        try {
+            const k = await preview(cleanLink({ kind: 'kick', handle: 'alex' }));
+            assert.deepStrictEqual([k.live.live, k.live.title, k.live.viewers, k.live.thumbnail], [true, 'Hi there', 5, null], 'live without a picture until the fallback fills it');
+        } finally { egress.fetchText = realFetchText; }
+        const dest = { id: 3, user_id: 9, platform: 'kick', channel_url: 'https://kick.com/alex', server_url: 'rtmps://ingest.kick.example/app', stream_key: 'sk_test' };
+        // One row of routes.js KICK_COVER_SQL: a live stream joined to an enabled Kick destination of its own slot.
+        const row = (o = {}) => ({ id: 7, user_id: 9, managed_stream_id: 1, is_live: 1, is_nsfw: 0, managed_nsfw: 0, content_labels: null, managed_labels: null, owner_banned: 0, channel_force_nsfw: 0, unlisted: false, slot_kind: 'normal', agent_visibility: null, agent_curtain_up: 0, thumbnail_url: '/api/thumbnails/stream-7-123.jpg',
+            dest_id: 3, dest_platform: 'kick', dest_enabled: 1, dest_user_id: 9, dest_channel_url: dest.channel_url, dest_server_url: dest.server_url, dest_key_sha256: require('crypto').createHash('sha256').update(dest.stream_key).digest('hex'), ...o });
+        const sessions = (o = {}, snap = {}) => new Map([['7:3', { key: '7:3', streamId: 7, destId: 3, status: 'live', destination: { ...dest, ...snap }, ...o }]]);
+        const url = 'https://kick.com/alex';
+        const fb = (rows, s = sessions(), u = url) => kickFallbackThumbnail({ url: u, rows, sessions: s });
+        const COVER = '/api/thumbnails/stream-7-123.jpg?live=1';
+        // Rule 1: the current live session of this stream to this destination, running the row as it stands.
+        assert.strictEqual(fb([row()]), COVER, 'live session of this stream to this destination: its own frame, live-only');
+        assert.strictEqual(fb([row({ dest_channel_url: 'https://kick.com/alex/' })], sessions({}, { channel_url: 'https://kick.com/alex/' })), COVER, 'trailing slash is the same channel');
+        assert.strictEqual(fb([row()], new Map()), null, 'unstarted, failed or stopped: no session, no cover');
+        assert.strictEqual(fb([row()], sessions({ status: 'starting' })), null, 'not yet live-acked');
+        assert.strictEqual(fb([row()], sessions({ streamId: 8 })), null, 'a session that is not this stream\'s');
+        assert.strictEqual(fb([row()], sessions({}, { stream_key: 'sk_old' })), null, 're-keyed since the session started');
+        assert.strictEqual(fb([row()], sessions({}, { server_url: 'rtmps://elsewhere.example/app' })), null, 'another server since the session started');
+        assert.strictEqual(fb([row()], sessions({}, { channel_url: 'https://kick.com/other' })), null, 'the session runs another channel');
+        assert.strictEqual(fb([row()], sessions({}, { user_id: 3 })), null, 'a session for someone else');
+        assert.strictEqual(fb([row({ dest_channel_url: 'https://kick.com/other' })], sessions({}, { channel_url: 'https://kick.com/other' })), null, 'output to another Kick channel than the card\'s');
+        assert.strictEqual(fb([row({ dest_enabled: 0 })]), null, 'disabled destination');
+        assert.strictEqual(fb([row({ dest_id: null })]), null, 'no destination of its slot joined');
+        assert.strictEqual(fb([row({ is_live: 0 })]), null, 'offline stream');
+        assert.strictEqual(fb([row({ id: 8, thumbnail_url: '/api/thumbnails/stream-8-9.jpg' }), row()]), COVER, 'the stream the session actually carries wins, whichever row comes first');
+        // Rule 2: the full live-card gate.
+        assert.strictEqual(fb([row({ owner_banned: 1 })]), null, 'banned owner');
+        assert.strictEqual(fb([row({ channel_force_nsfw: 1 })]), null, 'channel force-nsfw');
+        assert.strictEqual(fb([row({ is_nsfw: 1 })]), null, 'nsfw stream');
+        assert.strictEqual(fb([row({ managed_nsfw: 1 })]), null, 'nsfw slot');
+        assert.strictEqual(fb([row({ content_labels: '{"labels":["18+"]}' })]), null, 'chosen 18+');
+        assert.strictEqual(fb([row({ managed_labels: { labels: ['nudity'] } })]), null, 'chosen nudity on the slot');
+        assert.strictEqual(fb([row({ content_labels: '{"labels":[],"suggested":["18+","nudity"]}' })]), COVER, 'merely suggested labels never gate');
+        assert.strictEqual(fb([row({ agent_visibility: 'private' })]), null, 'private agent stream');
+        assert.strictEqual(fb([row({ agent_visibility: 'unlisted' })]), null, 'unlisted agent stream');
+        assert.strictEqual(fb([row({ agent_visibility: 'public', agent_curtain_up: 1 })]), null, 'curtained agent stream');
+        assert.strictEqual(fb([row({ agent_visibility: 'public' })]), COVER, 'a public agent stream may show its cover');
+        // Main's picture rule (#1931): a stream whose pictures only its streamer and staff may see gives a public card none.
+        assert.strictEqual(fb([row({ unlisted: true })]), null, 'unlisted slot (or a session kept unlisted)');
+        assert.strictEqual(fb([row({ unlisted: undefined })]), null, 'unknown listing: no cover');
+        assert.strictEqual(fb([row({ slot_kind: 'agent' })]), null, 'agent slot with no agent row reads as private');
+        assert.strictEqual(fb([row({ slot_kind: 'agent', agent_visibility: 'public' })]), COVER, 'agent slot, public row: cover');
+        // Rule 3: missing or malformed picture -> no picture at all.
+        assert.strictEqual(fb([row({ thumbnail_url: null })]), null);
+        assert.strictEqual(fb([row({ thumbnail_url: 'https://evil.example/x.jpg' })]), null, 'never an arbitrary URL');
+        assert.strictEqual(fb([row({ thumbnail_url: '/api/thumbnails/stream-8-123.jpg' })]), null, 'not this stream capture');
+        assert.strictEqual(fb([]), null);
+        assert.strictEqual(fb([row()], sessions(), ''), null);
+        assert.strictEqual(fb([row()], null), null, 'no session map readable');
+        // forPage must not see our own path (the route applies the cover after it; test/social-kick-cover.test.js runs the route).
+        assert.strictEqual(fp({ live: { live: true, thumbnail: '/api/thumbnails/stream-7-123.jpg' } }).live.thumbnail, null, 'forPage must not see our own thumbnail');
     });
     console.log(`social-links: ${passed} checks passed`);
 })().catch((err) => { console.error(err); process.exit(1); });
