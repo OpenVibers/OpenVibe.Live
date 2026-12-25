@@ -625,18 +625,19 @@ function _rundownKey(query) {
     return parts.join('&');
 }
 /**
- * An episode's share image (og:image): its own finished picture (rundown_pictures, 1200×630, docs/rundown.md), as the
- * card in a chat or a feed. The Rundown's generic card stays when there is none yet, when it was refused, when the
- * stream or its channel is NSFW (the cards never show those either, read.js thumbnailsFor), when that check cannot be
- * made, or when the stored address is not a web address.
+ * An episode's share image (og:image): the picture its cards show (rundown_pictures, 1200×630, docs/rundown.md), as
+ * the card in a chat or a feed. That is read.js's rule (EPISODE_COLS picture_url): the stored picture, kept through a
+ * remake until the new one replaces it, none when the words were refused. The Rundown's generic card stays when there
+ * is none yet, when it was refused, when the stream or its channel is NSFW (the cards never show those either), when
+ * that check cannot be made, or when the stored address is not a web address.
  *
  * _pictureNow reads all of that in one query. A kept head that carries a picture asks it again on every hit
- * (`recheck`): a stream or channel marked NSFW, a remake or a refused upgrade takes the picture down at once, not when
- * the five minutes run out. Throws when it cannot be read; the callers read that as "no picture".
+ * (`recheck`): a stream or channel marked NSFW, a refused remake or a new picture replacing it changes the head at
+ * once, not when the five minutes run out. Throws when it cannot be read; the callers read that as "no picture".
  */
 async function _pictureNow(streamId) {
     const row = await db.get(`SELECT p.media_url, s.is_nsfw, COALESCE(c.force_nsfw, 0) AS channel_force_nsfw FROM streams s
-        LEFT JOIN channels c ON c.user_id = s.user_id LEFT JOIN rundown_pictures p ON p.stream_id = s.id AND p.status = 'done' WHERE s.id = ?`, [streamId]);
+        LEFT JOIN channels c ON c.user_id = s.user_id LEFT JOIN rundown_pictures p ON p.stream_id = s.id AND p.media_url IS NOT NULL AND p.status <> 'refused' WHERE s.id = ?`, [streamId]);
     if (!row || !row.media_url || Number(row.is_nsfw) || Number(row.channel_force_nsfw)) return null;
     const url = media.publicUrl(String(row.media_url));
     return url && /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : null;

@@ -3,12 +3,14 @@
  * The share image (og:image) of /rundown/e/:id is the episode's own picture (server/seo/pages.js _episodePicture):
  *   a finished picture is the og:image and twitter:image, made absolute when Media stored a relative address
  *   no picture yet, one still pending or refused: the Rundown's generic card, as before
+ *   a remake in progress (pending, the last file still stored): that last picture, as main's cards show it (#1783)
  *   an NSFW stream, or a channel forced NSFW: the generic card (the cards never show those pictures either)
  *   the NSFW check failing: the generic card, never the picture
  *   a stored address that is not a web address: the generic card
  *   an episode a stranger may not open has no head at all, picture or not
  *   a kept head (the five-minute page cache) loses the picture at once when the stream or its channel is marked NSFW
- *   (the admin routes), when the owner remakes it, or when that check fails: never on the next five minutes
+ *   (the admin routes), when the owner's remake refuses the words, or when that check fails: never on the next five
+ *   minutes; a remake keeps the last picture until the new one is done, which then replaces it at once
  * Merge of main's last good copy (LIVE_SEO_STALE, #1748) and stalled upstreams (#1749):
  *   - a stale copy whose picture was taken down since is never sent when the render fails; one whose picture still
  *     stands is, as main sends any Rundown page's copy;
@@ -53,6 +55,9 @@ const episode = async (uid, { nsfw = false, picture = null, status = 'done', tit
     return id;
 };
 const meta = async (id) => pages._pageMeta(`/rundown/e/${id}`);
+// pages.js _pictureNow's own query, and only it: main's episode read (read.js EPISODE_COLS) also names rundown_pictures
+// and force_nsfw, so a fault put on those words would break the episode read instead of the picture check.
+const pictureCheck = (sql) => /^SELECT p\.media_url, s\.is_nsfw\b/.test(String(sql));
 const ogImage = (html) => (html.match(/<meta property="og:image" content="([^"]*)"/) || [])[1];
 
 const goose = await mk('goosely');
@@ -86,6 +91,12 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
     for (const id of [none, pending, refused]) assert.strictEqual((await meta(id)).image, GENERIC, `episode ${id} without a finished picture keeps the generic card`);
     console.log('  ✓ no finished picture keeps the generic card');
 }
+// Main's rule (#1783, read.js): a remake goes back to pending but keeps its stored file, shown until the new one is done.
+{
+    const remaking = await episode(goose, { picture: 'https://openvibe.media/f/rundown-rm.jpg', status: 'pending' });
+    assert.strictEqual((await meta(remaking)).image, 'https://openvibe.media/f/rundown-rm.jpg', 'a remake in progress keeps the last picture as the share image, as the cards do');
+    console.log('  ✓ a remake in progress keeps the last picture');
+}
 // NSFW stream, forced NSFW channel: the generic card.
 {
     const nsfw = await episode(goose, { nsfw: true, picture: 'https://openvibe.media/f/rundown-n.jpg' });
@@ -105,7 +116,7 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
 {
     const id = await episode(goose, { picture: 'https://openvibe.media/f/rundown-f.jpg' });
     const get = db.get;
-    db.get = async (sql, params) => (/force_nsfw/.test(sql) ? Promise.reject(new Error('db down')) : get.call(db, sql, params));
+    db.get = async (sql, params) => (pictureCheck(sql) ? Promise.reject(new Error('db down')) : get.call(db, sql, params));
     try {
         const m = await meta(id);
         assert.ok(m, 'the head is still there');
@@ -163,17 +174,28 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
         assert.strictEqual((await handler('put', '/channels/:id/force-nsfw')({ id: String(channelId) }, { force: true })).status, 200);
         assert.strictEqual(await served(chanEp), GENERIC, 'a channel forced NSFW after the head was kept loses the picture at once');
 
-        // The owner remakes the picture (it was wrong): the old one is not the share image while the new one is made.
+        // The owner remakes the picture: main's rule (#1783) keeps the last one shown until the new one is done, which
+        // then replaces it on the kept head at once.
+        const pictures = require('../server/rundown/pictures');
         const remade = await episode(goose, { picture: 'https://openvibe.media/f/rundown-r.jpg' });
         assert.strictEqual(await served(remade), 'https://openvibe.media/f/rundown-r.jpg', 'kept with its picture');
-        assert.strictEqual((await require('../server/rundown/pictures').remake(remade)).status, 'pending');
-        assert.strictEqual(await served(remade), GENERIC, 'a remade picture is not the share image of the kept head');
+        assert.strictEqual((await pictures.remake(remade)).status, 'pending');
+        assert.strictEqual(await served(remade), 'https://openvibe.media/f/rundown-r.jpg', 'a remake in progress keeps the last picture, as the cards do');
+        await db.run("UPDATE rundown_pictures SET status = 'done', media_url = 'https://openvibe.media/f/rundown-r2.jpg' WHERE stream_id = ?", [remade]);
+        assert.strictEqual(await served(remade), 'https://openvibe.media/f/rundown-r2.jpg', 'the new picture replaces the kept one at once');
+
+        // A remake that judges the words unpicturable (refused) takes the picture down at once.
+        const refusedNow = await episode(goose, { picture: 'https://openvibe.media/f/rundown-rf.jpg' });
+        assert.strictEqual(await served(refusedNow), 'https://openvibe.media/f/rundown-rf.jpg', 'kept with its picture');
+        await db.run("UPDATE rundown_episodes SET title = 'Porn night', logline = 'A night of porn.' WHERE stream_id = ?", [refusedNow]);
+        assert.strictEqual((await pictures.remake(refusedNow)).status, 'refused', 'the remake refuses the explicit words');
+        assert.strictEqual(await served(refusedNow), GENERIC, 'a refused remake is not the share image of the kept head');
 
         // The check failing on a kept head is not read as "still shown".
         const failing = await episode(goose, { picture: 'https://openvibe.media/f/rundown-ff.jpg' });
         assert.strictEqual(await served(failing), 'https://openvibe.media/f/rundown-ff.jpg', 'kept with its picture');
         const get = db.get;
-        db.get = async (sql, params) => (/rundown_pictures/.test(sql) && /force_nsfw/.test(sql) ? Promise.reject(new Error('db down')) : get.call(db, sql, params));
+        db.get = async (sql, params) => (pictureCheck(sql) ? Promise.reject(new Error('db down')) : get.call(db, sql, params));
         try {
             assert.strictEqual(await served(failing), GENERIC, 'a failed check on a kept head keeps the generic card');
         } finally { db.get = get; }
@@ -231,7 +253,7 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
         const get0 = db.get;
         db.get = async (sql, params) => {
             const row = await get0.call(db, sql, params);
-            if (/rundown_pictures/.test(sql) && /force_nsfw/.test(sql)) setImmediate(() => release());
+            if (pictureCheck(sql)) setImmediate(() => release());
             return row;
         };
         try { r = await page(late); } finally { db.get = get0; release(); }
@@ -242,7 +264,7 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
         const stalled = await episode(goose, { picture: 'https://openvibe.media/f/rundown-s3.jpg' });
         assert.strictEqual((await page(stalled)).image, 'https://openvibe.media/f/rundown-s3.jpg', 'kept with its picture');
         const get = db.get;
-        db.get = (sql, params) => (/rundown_pictures/.test(sql) && /force_nsfw/.test(sql) ? new Promise(() => {}) : get.call(db, sql, params));
+        db.get = (sql, params) => (pictureCheck(sql) ? new Promise(() => {}) : get.call(db, sql, params));
         try {
             r = await page(stalled);
             assert.strictEqual(r.image, GENERIC, 'a stalled check on a kept head gives the generic card, not a held page');
