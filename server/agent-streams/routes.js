@@ -187,10 +187,9 @@ function viewVia(row, isOwner, previous) {
 const clipClosedTo = (row, viewer) => service.clipClosedTo(row, viewer);
 
 async function watchable(req, row) {
-    if (req.viewer && Number(req.viewer.id) === Number(row.user_id)) return true;
-    if (typeof req.query.vt === 'string' && await tickets.findViewById(req.query.vt, row.managed_stream_id)) return true;
-    return await service.mayView(row, {
+    return await service.mayWatch(row, {
         viewer: req.viewer,
+        ticket: typeof req.query.vt === 'string' ? req.query.vt : null,
         secret: (req.body && typeof req.body.k === 'string') ? req.body.k : (typeof req.query.k === 'string' ? req.query.k : null),
     });
 }
@@ -368,7 +367,8 @@ router.get('/:id', auth.viewer, async (req, res) => {
         const isOwner = !!(req.viewer && Number(req.viewer.id) === Number(row.user_id));
         const secret = typeof req.query.k === 'string' ? req.query.k : null;
         const presented = typeof req.query.vt === 'string' ? await tickets.findViewById(req.query.vt, row.managed_stream_id) : null;
-        const allowed = isOwner || presented || await service.mayView(row, { viewer: req.viewer, secret });
+        // The same rule as the session's number (service.mayWatch; the ticket was looked up above for its chain).
+        const allowed = !!presented || await service.mayWatch(row, { viewer: req.viewer, secret });
         if (!allowed) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
 
         const stream = service.publicView(row);

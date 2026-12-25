@@ -74,13 +74,15 @@ function _shuffle(arr) {
 }
 
 // ── Short-cached Media content pools (avoid hammering openvibe.media per request) ──
+// Media's public list still carries a recording shared with named people only (visibility 'public', share.v1
+// audience 'people'): lookups.isPublic, the rule every public list uses, leaves it out here and in Discover.
 let _mediaPool = { vods: [], clips: [], pastes: [], at: 0 };
 const MEDIA_POOL_TTL_MS = 30_000;
 async function _mediaContent() {
     if (Date.now() - _mediaPool.at < MEDIA_POOL_TTL_MS) return _mediaPool;
     const [vods, clips, pastes] = await Promise.all([
-        media.listVods({ limit: 12 }, { whole: true }).then(r => (r?.vods || (Array.isArray(r) ? r : [])).map((v) => takeViews(v))).catch(() => _mediaPool.vods),
-        media.listClips({ limit: 12 }).then(r => (r?.clips || (Array.isArray(r) ? r : [])).map((c) => takeViews(c))).catch(() => _mediaPool.clips),
+        media.listVods({ limit: 12 }, { whole: true }).then(r => (r?.vods || (Array.isArray(r) ? r : [])).filter((row) => lookups.isPublic(row)).map((v) => takeViews(v))).catch(() => _mediaPool.vods),
+        media.listClips({ limit: 12 }).then(r => (r?.clips || (Array.isArray(r) ? r : [])).filter((row) => lookups.isPublic(row)).map((c) => takeViews(c))).catch(() => _mediaPool.clips),
         require('../pastes-client').listPastes({ limit: 12, visibility: 'public' }).then(r => r?.pastes || (Array.isArray(r) ? r : [])).catch(() => _mediaPool.pastes),
     ]);
     _mediaPool = { vods, clips, pastes, at: Date.now() };
@@ -928,7 +930,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
         let clips = [];
         try {
             const co = await media.listClips({ order: 'views', limit: 40 });
-            const all = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => (c.status === 'ready' || !c.status) && (c.visibility == null || c.visibility === 'public') && (c.channel_user_id || c.user_id) !== exclude);
+            const all = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => (c.status === 'ready' || !c.status) && lookups.isPublic(c) && (c.channel_user_id || c.user_id) !== exclude);
             const weekAgo = Date.now() - 7 * 86400000;
             const fresh = all.filter(c => Date.parse(String(c.created_at || '').replace(' ', 'T') + 'Z') >= weekAgo);
             clips = (fresh.length >= 4 ? fresh : all).slice(0, 8).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), username: c.streamer_username || c.channel_username || c.username || null, display_name: c.streamer_display_name || c.channel_display_name || c.display_name || null, created_at: c.created_at, fresh: fresh.length >= 4 }));

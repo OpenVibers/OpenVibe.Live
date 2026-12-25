@@ -4784,6 +4784,27 @@ async function _clientLiveClip(by) {
     }
 }
 
+/**
+ * Where a rewound viewer is watching, in stream seconds: the Clip button clips up to there. null while live (the live
+ * edge); 'unknown' when rewound but the playing part's place in the stream is not known (the recording part without its
+ * start in the history, or an earlier part the stream no longer reports): never another part's time or the part's own.
+ */
+function _clipPlayhead() {
+    if (!dvrState.active || dvrState.isLive) return null;
+    const video = document.getElementById('video-element');
+    const local = video ? Number(video.currentTime) : NaN;
+    if (!Number.isFinite(local) || local < 0) return 'unknown';
+    const playing = dvrState.playingPart;
+    let base = null;
+    if (playing) {
+        const known = _dvrModel().all.find((p) => OVDvrTime.samePart(p.ref, playing));
+        base = known ? known.at : null;
+    } else base = dvrState.activeAt;
+    if (base == null || !Number.isFinite(Number(base))) return 'unknown';
+    const at = Number(base) + local;
+    return at >= 0 ? Math.round(at * 10) / 10 : 'unknown';
+}
+
 // Server cuts the clip from its own live recording — no client encoding/upload.
 // Returns 'ok' | 'no_recording' | 'handled'. Shows escalating progress while the cut is
 // slow, and auto-retries once when the recording is just spinning back up (e.g. after a
@@ -4797,12 +4818,13 @@ async function _serverLiveClipAttempt(isRetry, by) {
     };
     const clearSlow = () => { clearTimeout(slow1); clearTimeout(slow2); };
     startProgress(isRetry ? 'Retrying clip…' : 'Creating clip…');
+    const playhead = _clipPlayhead();
     try {
         const token = localStorage.getItem('token');
         const resp = await fetch('/api/vods/clips', {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream' }),
+            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream', ...(playhead != null ? { playhead } : {}) }),
         });
         const data = await resp.json().catch(() => ({}));
         clearSlow();

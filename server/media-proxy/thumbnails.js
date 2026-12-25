@@ -160,8 +160,7 @@ router.get('/generate/clip/:id', _generateRedirect('clip'));
 async function pictureAccess(req, streamId) {
     const s = await db.getStreamPictureGate(streamId);
     if (!s) return null;
-    const agent = s.slot_kind === 'agent' || s.agent_visibility != null;
-    if (!s.unlisted && !(agent && s.agent_visibility !== 'public')) return 'public';
+    if (db.picturePublic(s)) return 'public';
     // Signed in only when it matters: optionalAuth reads the request and always calls next().
     if (!req.user) await new Promise((resolve) => optionalAuth(req, {}, resolve));
     const u = req.user;
