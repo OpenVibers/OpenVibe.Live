@@ -574,6 +574,6 @@ assert.ok(/audio-health'\)\.noteSegment\(stream, seg\)/.test(read('server/ai/tim
 assert.ok(/audio-health'\)\.streamEnded\(id\)/.test(read('server/ai/timeline-job.js')), 'the timeline job settles the alert when a stream ends');
 assert.ok(/upsertNotification/.test(read('server/streaming/audio-health.js')) && /resolveNotification/.test(read('server/streaming/audio-health.js')), 'audio-health sends through the keyed notify helpers');
 assert.ok(/data-ch-action="stats"/.test(read('public/fragments/channel.html')), 'Stream stats in the ⋯ menu (the gauge steps aside on a phone)');
-assert.ok(/\/health`/.test(read('public/js/stream-player.js')));
+assert.ok(/\/health\$\{ask\}`/.test(read('public/js/stream-player.js')));
 console.log('audio health: silence measured, the streamer told once, the state shown');
 })().catch((e) => { console.error(e); process.exit(1); });

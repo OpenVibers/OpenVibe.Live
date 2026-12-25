@@ -50,8 +50,10 @@ async function subjectForLiveUser(liveUserId) {
  * One call to Community's paste API. body: plain object (JSON) or FormData. act: { liveUserId } to act
  * as a person, { origin: 'ai', sourceRef } for derived pastes, { staff: true } when Live has already
  * decided the caller is staff (X-OV-Staff; needs community.paste.moderate), {} for Live itself.
+ * guard: the caller's last check, awaited after the service token and the subject lookup, right before each attempt
+ * leaves (the first and the 401 retry); when it refuses or throws nothing is sent and the call answers null.
  */
-async function request(method, path, { query, body, act = {}, ip, timeoutMs = 20000, retried = false } = {}) {
+async function request(method, path, { query, body, act = {}, ip, timeoutMs = 20000, retried = false, guard = null } = {}) {
     const qs = query ? `?${new URLSearchParams(Object.entries(query).filter(([, v]) => v != null && v !== '').map(([k, v]) => [k, String(v)]))}` : '';
     const headers = { Accept: 'application/json', ...(await principal.serviceHeaders(AUDIENCE)) };
     if (act.liveUserId != null) {
@@ -68,17 +70,22 @@ async function request(method, path, { query, body, act = {}, ip, timeoutMs = 20
     let payload;
     if (body instanceof FormData) payload = body;
     else if (body !== undefined) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
+    if (guard) {
+        let ok = false;
+        try { ok = !!await guard(); } catch { ok = false; }
+        if (!ok) return null;
+    }
     const res = await fetch(`${COMMUNITY_URL}/api/pastes${path}${qs}`, { method, headers, body: payload, signal: AbortSignal.timeout(timeoutMs) });
     const out = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {             // token rotated/expired under us: fetch a fresh one once
         principal.invalidate(AUDIENCE);
-        return await request(method, path, { query, body, act, ip, timeoutMs, retried: true });
+        return await request(method, path, { query, body, act, ip, timeoutMs, retried: true, guard });
     }
     if (!res.ok) throw new CommunityApiError(res.status, out);
     return out;
 }
 
-/** createPaste: user_id -> acting person; opts.origin 'ai' -> ownerless. */
+/** createPaste: user_id -> acting person; opts.origin 'ai' -> ownerless; opts.guard: see request() (null when it refuses). */
 async function createPaste({ screenshot, user_id, ...fields } = {}, opts = {}) {
     const act = opts.origin === 'ai'
         ? { origin: 'ai', sourceRef: fields.stream_id ? { service: 'live', type: 'stream', id: String(fields.stream_id) } : undefined }
@@ -88,9 +95,9 @@ async function createPaste({ screenshot, user_id, ...fields } = {}, opts = {}) {
         const fd = new FormData();
         for (const [k, v] of Object.entries(fields)) if (v != null) fd.append(k, String(v));
         fd.append('screenshot', new Blob([screenshot.buffer], { type: screenshot.contentType || 'image/png' }), screenshot.filename || 'screenshot.png');
-        return await request('POST', '', { body: fd, act, timeoutMs: 60000 });
+        return await request('POST', '', { body: fd, act, timeoutMs: 60000, guard: opts.guard || null });
     }
-    return await request('POST', '', { body: fields, act });
+    return await request('POST', '', { body: fields, act, guard: opts.guard || null });
 }
 
 async function getPaste(slug) {

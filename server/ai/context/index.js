@@ -25,6 +25,7 @@ const db = require('../../db/database');
 const chatReads = require('../../chat/chat-reads');
 const insightClient = require('../../chat/insight-client');
 const soundCaptions = require('../sound-captions');
+const localOnly = require('../viewers/local-only');
 
 function clip(str, n) { return (str == null ? '' : String(str)).replace(/\s+/g, ' ').trim().slice(0, n); }
 function clipWords(str, n) { const t = clip(str, n * 8); return t.length > n ? t.slice(0, n).replace(/\s+\S*$/, '') + '…' : t; }
@@ -64,13 +65,71 @@ async function streamerBlock(userId) {
     } catch { /* */ }
     return parts.join('\n');
 }
-function sessionBlock(stream) {
+// 12-19 (the owner: the AI viewers must be much better than ailala, a chat bot that answered "wtf is this platform" and
+// "what's your kick" for newcomers): the host answers such questions from facts only: what the site is, the streamer's
+// page here, and their own channels elsewhere for THIS stream. A channel is offered only when it is verified and whole:
+//   - a destination of this stream's slot (a legacy session: the unbound ones), enabled, on Twitch, Kick or YouTube;
+//   - linked by the platform's own sign-in (connection_id → the streamer's platform_connections row), with the same
+//     address the platform gave at sign-in: a hand-typed or later-edited address is the streamer's claim, not a fact;
+//   - an https address on that platform's own host with a channel path, no credentials, port, query or fragment;
+//     never cut short (a link too long is left out, not truncated). Never a stream key or an ingest address.
+const CHANNEL_HOSTS = {
+    twitch: { hosts: ['twitch.tv', 'www.twitch.tv'], path: /^\/[A-Za-z0-9_]{1,25}$/ },
+    kick: { hosts: ['kick.com', 'www.kick.com'], path: /^\/[A-Za-z0-9_-]{1,40}$/ },
+    youtube: { hosts: ['youtube.com', 'www.youtube.com'], path: /^\/(?:@[A-Za-z0-9._%-]{1,150}|channel\/UC[A-Za-z0-9_-]{22})$/ },
+};
+const MAX_LINK = 200;
+/** The public channel address for a platform, whole, or null when it is not one. */
+function publicChannelUrl(platform, raw) {
+    const rule = CHANNEL_HOSTS[platform];
+    const text = String(raw == null ? '' : raw);
+    if (!rule || !text || text.length > MAX_LINK || /[\s?#]/.test(text)) return null;
+    let u;
+    try { u = new URL(text); } catch { return null; }
+    if (u.protocol !== 'https:' || u.username || u.password || u.port || u.search || u.hash) return null;
+    const host = u.hostname.toLowerCase();
+    const pathname = u.pathname.replace(/\/$/, '');
+    if (!rule.hosts.includes(host) || !rule.path.test(pathname)) return null;
+    return `https://${host}${pathname}`;
+}
+async function verifiedChannels(userId, stream) {
+    if (!stream || stream.id == null || Number(stream.user_id) !== Number(userId)) return [];
+    const dests = await db.getRestreamDestinationsForSlot(userId, stream.managed_stream_id || null) || [];
+    const urls = [];
+    for (const d of dests) {
+        if (!d || !Number(d.enabled) || !CHANNEL_HOSTS[d.platform] || d.connection_id == null) continue;
+        const conn = await db.getPlatformConnection(userId, d.platform);
+        if (!conn || Number(conn.id) !== Number(d.connection_id) || Number(conn.user_id) !== Number(userId)) continue;
+        if (String(d.channel_url || '') !== String(conn.channel_url || '')) continue;
+        const url = publicChannelUrl(d.platform, conn.channel_url);
+        if (url && !urls.includes(url)) urls.push(url);
+    }
+    return urls.slice(0, 6);
+}
+async function factsBlock(userId, stream) {
+    const parts = ['About this site: OpenVibe.Live, a free and open live-streaming site where anyone can go live straight from the browser, nothing to install.'];
+    try {
+        const u = await db.getUserById(userId);
+        if (u && u.username) parts.push(`The streamer's page here: https://openvibe.live/@${encodeURIComponent(u.username)}`);
+    } catch { /* */ }
+    try {
+        const urls = await verifiedChannels(userId, stream);
+        if (urls.length) parts.push(`The streamer's own channels on other sites, linked to this stream: ${urls.join(' · ')}`);
+    } catch { /* */ }
+    return `Facts the host may share when asked (never invent any other link, name or fact):\n${parts.join('\n')}`;
+}
+// senses false: "Nothing leaves this computer" rests hearing and seeing (viewers/local-only.js). The session's AI title,
+// overview and inferred category are the site's rollup of its frame descriptions and speech (stream-memory-job seeds
+// the overview with the latest frame description), so only the streamer's own title and pick stay.
+function sessionBlock(stream, { senses = true } = {}) {
     if (!stream) return '';
     const parts = [];
-    const title = stream.ai_title || stream.title;
-    const cat = stream.ai_category || stream.category;
-    if (title) parts.push(`Stream title: "${clip(title, 140)}"${cat ? ` (category: ${clip(cat, 40)}${stream.ai_category ? ', judged from the stream itself' : ', self-selected'})` : ''}`);
-    if (stream.ai_overview) parts.push(`What this session has been about so far: ${clip(stream.ai_overview, 500)}`);
+    const title = (senses && stream.ai_title) || stream.title;
+    const shown = require('../../streaming/category').shownCategory(stream);   // the streamer's pick first
+    const cat = senses || !shown.inferred ? shown.category : null;
+    const inferred = shown.inferred;
+    if (title) parts.push(`Stream title: "${clip(title, 140)}"${cat ? ` (category: ${clip(cat, 40)}${inferred ? ', judged from the stream itself' : ', self-selected'})` : ''}`);
+    if (senses && stream.ai_overview) parts.push(`What this session has been about so far: ${clip(stream.ai_overview, 500)}`);
     return parts.join('\n');
 }
 function rosterBlock(bots, settings, allowedMemories = null) {
@@ -91,12 +150,31 @@ function rosterBlock(bots, settings, allowedMemories = null) {
 }
 
 /**
+ * The channel memory as saved now, read for every prompt (one row), not the worker's copy: the fold clears a withdrawn
+ * one (and its sources) only in the database, and saves a newer one there, so the worker's copy would bring the old
+ * one back. A channel without its own key inherits the admin's site-wide default (as getSettings resolves it); an
+ * explicitly cleared one stays empty. An unreadable row sends no channel memory.
+ * → { ok, memory, ids } (ids: the past-stream sources the memory was built from; the site default has none)
+ */
+async function savedChannel(userId) {
+    const ps = require('../viewers/past-streams');
+    try {
+        const cfg = await db.getChannelAiConfig(userId);
+        const raw = JSON.parse((cfg && cfg.settings_json) || '{}') || {};
+        const saved = await require('../viewers/settings').savedChannelMemory(raw);
+        const memory = saved.memory || '';
+        return { ok: true, memory, ids: memory && saved.own ? ps.sourceIds(raw.past_stream_ids) : [] };
+    } catch { return { ok: false, memory: '', ids: [] }; }
+}
+
+/**
  * Stored memories that cite past-stream sources (brain_json.past_stream_ids, settings_json.past_stream_ids) must
  * stop contributing as soon as a source is withdrawn (deleted write-up, hidden/out episode, private audience,
  * opt-out), and a source that cannot be settled keeps its memory out of the prompt too. A local check (no Media
- * call); the fold re-verifies fresh with Media. → { allowedBots: Set(bot id) | null, channelAllowed, settled }
+ * call); the fold re-verifies fresh with Media. `channel` is savedChannel's answer.
+ * → { allowedBots: Set(bot id) | null, channelAllowed, channelMemory, settled }
  */
-async function trustedMemories(userId, bots, settings) {
+async function trustedMemories(userId, bots, channel) {
     const ps = require('../viewers/past-streams');
     const botIds = new Map();
     const wanted = new Set();
@@ -106,31 +184,28 @@ async function trustedMemories(userId, bots, settings) {
         botIds.set(b.id, ids);
         for (const id of ids) wanted.add(id);
     }
-    let channelIds = [];
-    let settled = true;
-    if (settings && settings.channel_memory) {
-        try {
-            const cfg = await db.getChannelAiConfig(userId);
-            const raw = JSON.parse((cfg && cfg.settings_json) || '{}') || {};
-            channelIds = ps.sourceIds(raw.past_stream_ids);
-            for (const id of channelIds) wanted.add(id);
-        } catch { channelIds = []; settled = false; }
-    }
-    if (!wanted.size) return { allowedBots: null, channelAllowed: true, settled };
+    const settled = Boolean(channel && channel.ok);
+    const channelMemory = settled ? channel.memory : '';
+    const channelIds = settled ? channel.ids : [];
+    for (const id of channelIds) wanted.add(id);
+    if (!wanted.size) return { allowedBots: null, channelAllowed: true, channelMemory, settled };
     let status;
     try { status = await ps.sourceStatus(userId, [...wanted], { localOnly: true }); } catch { status = null; }
     if (!status) status = { eligible: new Set(), withdrawn: new Set(), unknown: new Set(wanted) };
-    if (status.unknown.size) settled = false;
     const allowedBots = new Set();
     for (const [id, ids] of botIds) if (ps.memoryStatus(ids, status) === 'eligible') allowedBots.add(id);
-    return { allowedBots, channelAllowed: !channelIds.length || ps.memoryStatus(channelIds, status) === 'eligible', settled };
+    const channelAllowed = !channelIds.length || ps.memoryStatus(channelIds, status) === 'eligible';
+    return { allowedBots, channelAllowed, channelMemory: channelAllowed ? channelMemory : '', settled: settled && !status.unknown.size };
 }
 
 /** How long the memory check above is reused with the cached prefix (a withdrawal reaches live prompts within it). */
 const MEMORY_CHECK_MS = 60 * 1000;
-/** What the memory check depends on: the channel, its memory, and each bot's id and recorded sources. */
-function memoryCheckKey(userId, bots, settings) {
-    const parts = [String(userId), hash(String((settings && settings.channel_memory) || ''))];
+/**
+ * What the memory check depends on: the channel, its saved memory and that memory's sources (read fresh for every
+ * prompt, so a cleared, replaced or newly inherited memory is a new key at once), and each bot's id and recorded sources.
+ */
+function memoryCheckKey(userId, bots, channel) {
+    const parts = [String(userId), channel && channel.ok ? `${hash(channel.memory)}:${JSON.stringify(channel.ids)}` : 'unread'];
     for (const b of bots || []) {
         let brain = {}; try { brain = JSON.parse(b.brain_json || '{}'); } catch { /* */ }
         parts.push(`${b.id}:${JSON.stringify(brain.past_stream_ids == null ? null : brain.past_stream_ids)}`);
@@ -142,11 +217,12 @@ function memoryCheckKey(userId, bots, settings) {
  * same, for at most MEMORY_CHECK_MS (and never longer than the prefix itself); cleared with the prefix. An unsettled
  * answer (a failed read) is not reused.
  */
-async function memoriesFor(userId, bots, settings, cacheHolder, maxAgeMs) {
-    const key = memoryCheckKey(userId, bots, settings);
+async function memoriesFor(userId, bots, cacheHolder, maxAgeMs) {
+    const channel = await savedChannel(userId);
+    const key = memoryCheckKey(userId, bots, channel);
     const prev = cacheHolder && cacheHolder.stable && cacheHolder.stable.memories;
     if (prev && prev.key === key && Date.now() - prev.at < Math.min(maxAgeMs, MEMORY_CHECK_MS)) return prev;
-    const value = await trustedMemories(userId, bots, settings);
+    const value = await trustedMemories(userId, bots, channel);
     return { key, at: Date.now(), value, cacheable: value.settled };
 }
 function rulesBlock(settings) {
@@ -174,12 +250,19 @@ async function runningBitsBlock(userId) {
  * Cached on `cacheHolder.stable` until its inputs' hash changes or maxAgeMs elapses.
  */
 async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null, maxAgeMs = 10 * 60 * 1000 }) {
-    const checked = await memoriesFor(userId, bots, settings, cacheHolder, maxAgeMs);
+    const checked = await memoriesFor(userId, bots, cacheHolder, maxAgeMs);
     const memories = checked.value;
-    const safeSettings = memories.channelAllowed ? settings : { ...settings, channel_memory: '' };
+    const safeSettings = { ...settings, channel_memory: memories.channelAllowed ? (memories.channelMemory || '') : '' };
+    // The session's AI title, overview and inferred category are a rollup of frame descriptions and speech: they enter
+    // only while both senses are in use (a sense set to off/Never is not named as sent) and allowed now.
+    const senses = !stream || (localOnly.inUse('hear', settings) && localOnly.inUse('see', settings)
+        && await localOnly.allowsNow(stream.user_id, 'hear') && await localOnly.allowsNow(stream.user_id, 'see'));
+    const session = sessionBlock(stream, { senses });
+    const rollup = senses && !!stream && session !== sessionBlock(stream, { senses: false });
     const text = [
         await streamerBlock(userId),
-        sessionBlock(stream),
+        session,
+        await factsBlock(userId, stream),
         `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings, memories.allowedBots)}`,
         rulesBlock(safeSettings),
         await runningBitsBlock(userId),
@@ -188,9 +271,10 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const keep = checked.cacheable === false ? null : checked;
     if (cacheHolder && cacheHolder.stable && cacheHolder.stable.hash === h && Date.now() - cacheHolder.stable.at < maxAgeMs) {
         cacheHolder.stable.memories = keep;
+        cacheHolder.stable.carries = rollup ? ['hear', 'see'] : [];
         return cacheHolder.stable;
     }
-    const out = { text, hash: h, at: Date.now(), memories: keep };
+    const out = { text, hash: h, at: Date.now(), memories: keep, carries: rollup ? ['hear', 'see'] : [] };
     if (cacheHolder) cacheHolder.stable = out;
     return out;
 }
@@ -201,8 +285,11 @@ function streamOffsetSec(stream) {
     return started ? Math.max(0, Math.round((Date.now() - started) / 1000)) : 0;
 }
 
+// The site's speech to text and vision are not the streamer's computer: with "Nothing leaves this computer" on, their
+// words and pictures stay out of the context (viewers/local-only.js), checked on the config read now.
 async function heardBlock(stream, settings) {
     if (!settings.hear_enabled || !stream) return { text: '', ageMs: null, count: 0, sounds: [] };
+    if (!await localOnly.allowsNow(stream.user_id, 'hear')) return { text: '', ageMs: null, count: 0, sounds: [], resting: true };
     const off = streamOffsetSec(stream);
     const from = Math.max(0, off - (settings.hear_window_sec || 90));
     let rows = [];
@@ -222,8 +309,12 @@ async function heardBlock(stream, settings) {
     return { text, ageMs, count: speech.length, sounds: uniqSounds, latestSound: heardSounds.length ? heardSounds[heardSounds.length - 1] : null };
 }
 
-async function seenBlock(stream) {
+// settings: the channel's AI viewer settings; with vision_policy 'off' ("Never") no frame description enters, so the
+// panel's words (local-only.describe) can leave pictures unnamed. Without settings (wantFreshFrame) only the switch applies.
+async function seenBlock(stream, settings = null) {
     if (!stream) return { text: '', ageMs: null, memoryId: null, tags: [] };
+    if (settings && !localOnly.inUse('see', settings)) return { text: '', ageMs: null, memoryId: null, tags: [], off: true };
+    if (!await localOnly.allowsNow(stream.user_id, 'see')) return { text: '', ageMs: null, memoryId: null, tags: [], resting: true };
     let m = null;
     try { m = await db.getLatestStreamMemory(stream.id); } catch { m = null; }
     if (!m) return { text: '', ageMs: null, memoryId: null, tags: [] };
@@ -307,7 +398,7 @@ function viewerCountOf(stream) {
  */
 async function volatileTail({ userId, stream, settings, sinceChatId = 0, botNames = new Set(), intents = [], mode = 'normal', linesAllowed = 3, botShare = null }) {
     const heard = await heardBlock(stream, settings);
-    const seen = await seenBlock(stream);
+    const seen = await seenBlock(stream, settings);
     const chat = await chatDelta(userId, sinceChatId, { botNames });
     const mood = moodBlock();
     const threads = await threadsBlock(userId, settings.max_open_threads || 3);
@@ -324,7 +415,7 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     const parts = [];
     parts.push(`Now: ${mmss(streamOffsetSec(stream))} into the stream${vc != null ? `, ${vc} viewers` : ''}${stream && stream.title ? `, title "${clip(stream.title, 100)}"` : ''}.`);
     if (heard.text) parts.push(`Heard on stream (last ${settings.hear_window_sec || 90}s, latest speech ${ago(heard.ageMs)}):\n${heard.text}`);
-    else if (settings.hear_enabled) parts.push('Heard on stream: (no speech in the last window)');
+    else if (settings.hear_enabled && !heard.resting) parts.push('Heard on stream: (no speech in the last window)');
     if (heard.sounds.length) parts.push(`Sounds detected: ${heard.sounds.join(', ')}`);
     if (seen.text) parts.push(`On screen (${ago(seen.ageMs)}): ${seen.text}${seen.tags.length ? ` [${seen.tags.join(', ')}]` : ''}`);
     if (mood) parts.push(`Site-wide chat mood: ${mood}`);
@@ -340,24 +431,41 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
         delta: { newChat: chat.lines.filter(l => !l.isBot).length, newChatAll: chat.lines.length, speechLines: heard.count, memoryId: seen.memoryId, latestSound: heard.latestSound },
         sources: { heardAgeMs: heard.ageMs, seenAgeMs: seen.ageMs, seenMemoryId: seen.memoryId, chatLines: chat.lines.length, people: people.length, threads: threads.rows.length, mood: !!mood },
         chatLines: chat.lines, threads: threads.rows,
+        // The senses whose text is in this tail: the run's "Nothing leaves this computer" fence refuses it once on.
+        carries: carriedBy(heard, seen),
     };
+}
+
+/** The senses a heardBlock / seenBlock pair put in a prompt (ai-run.js refuses them once the switch is on). */
+function carriedBy(heard, seen) {
+    const out = [];
+    if (heard && (heard.text || (heard.sounds && heard.sounds.length) || heard.latestSound)) out.push('hear');
+    if (seen && seen.text) out.push('see');
+    return out;
 }
 
 /**
  * Ask the stream-memory pipeline for a fresh frame analysis if the latest one is older
  * than maxAgeSec. The result is stored in stream_memories for everyone (never a private
- * throwaway vision call). Returns true if a capture was started.
+ * throwaway vision call). Returns true only when a new analysis was stored (12-19: it used to
+ * say true for any started capture, so a disabled pipeline or a frame-less stream logged
+ * "fresh frame analyzed"). `meter` names who pays for the vision run this call starts
+ * (the AI viewers: their owner's budget or own key); a capture already in flight is shared.
  */
-async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = {}) {
+async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, meter = null } = {}) {
     if (!stream) return false;
     const seen = await seenBlock(stream);
-    if (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000) return false;
+    if (seen.resting || (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000)) return false;
     try {
         const job = require('../stream-memory-job');
         if (typeof job.captureMemoryNow !== 'function') return false;
-        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers' });
-        return true;
+        // The switch and vision Never, read now and again right before each send of the capture (the switch turned on,
+        // or Never chosen, while the frame is grabbed stops it before the site's vision sees it).
+        // (Named senseStill, not guard: the contracts check reads guard('<id>') as a service capability.)
+        const senseStill = (key) => localOnly.senseNow(stream.user_id, key);
+        if (!await senseStill('see')) return false;
+        return (await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', meter, guard: senseStill })) === true;
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, publicChannelUrl, volatileTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
