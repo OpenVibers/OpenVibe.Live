@@ -65,7 +65,7 @@ async function read(userId) {
         if (row.replay_removed_at || !open.has(Number(row.vod_id))) narrow(Number(row.id), 'private');
     }
     for (const row of await db.all('SELECT id FROM streams WHERE user_id = ? AND is_live = 1', [userId])) { hidden.delete(Number(row.id)); audiences.delete(Number(row.id)); }
-    for (const row of await db.all('SELECT s.id FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ? AND (s.kept_unlisted OR COALESCE(ms.unlisted, false))', [userId])) hidden.add(Number(row.id));
+    for (const row of await db.all(`SELECT s.id FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ? AND (s.kept_unlisted OR COALESCE(${db.hiddenSlotSql('ms')}, false))`, [userId])) hidden.add(Number(row.id));
     return { hidden, audiences };
 }
 

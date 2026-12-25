@@ -68,6 +68,13 @@ async function envelopeFor(kind, streamId, { leaving = false } = {}) {
     // An unlisted stream (migration 0078) is no public fact: neither its start nor its end is told. `leaving` is the
     // switch pressed on air: the sites that heard "started" hear "ended" now, though the stream goes on.
     if (s.unlisted && !leaving) return null;
+    // A private or unlisted agent stream (migration 0027) is no public fact either. Its end is told only to close a
+    // start that was told while it was public.
+    if (s.managed_kind === 'agent' && s.agent_visibility !== 'public' && !leaving) {
+        if (kind !== 'ended') return null;
+        const told = await db.getDb().prepare('SELECT 1 FROM stream_dataset_eligibility WHERE stream_id = ?').get(s.id);
+        if (!told) return null;
+    }
     if (leaving && !s.ended_at) s.ended_at = new Date().toISOString();
     const subjectId = await identity.subjectOf(s.user_id);
     const eligibleNow = datasetEligible(s, subjectId);

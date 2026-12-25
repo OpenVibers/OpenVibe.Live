@@ -287,9 +287,15 @@ async function getLiveStreams() {
  * getListedStreams(). listedSql is the same rule for a query of its own: `alias` is the streams table's alias there.
  */
 async function getListedStreams() { return (await module.exports.getLiveStreams()).filter((s) => !s.unlisted); }
-const listedSql = (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND unl.unlisted))`;
+/**
+ * A slot whose sessions are on no list: an unlisted one, or an agent stream (migration 0027) that is not public. An
+ * agent slot without its agent_streams row reads as private: only a row that says 'public' lists it. `ms`: the
+ * managed_streams alias.
+ */
+const hiddenSlotSql = (ms) => `(${ms}.unlisted OR (${ms}.kind = 'agent' AND COALESCE((SELECT av.visibility FROM agent_streams av WHERE av.managed_stream_id = ${ms}.id), 'private') <> 'public'))`;
+const listedSql = (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND ${hiddenSlotSql('unl')}))`;
 async function isStreamUnlisted(streamId) {
-    return Boolean(await get('SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(ms.unlisted, false))', [streamId]));
+    return Boolean(await get(`SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(${hiddenSlotSql('ms')}, false))`, [streamId]));
 }
 /**
  * Whether an address's slot (`ref`: a number or a name) opens this unlisted slot (`{ id, slug }`). A slot with a name
@@ -2195,8 +2201,9 @@ async function getPipCandidateSlots(userId, excludeId = null) {
 
 async function deleteManagedStream(managedStreamId, userId) {
     // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
-    // (migration 0079): without the slot they would read as listed and come back onto the lists.
-    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ms.unlisted FROM managed_streams ms WHERE ms.id = ?), false),
+    // (migration 0079), and so do a private or unlisted agent stream's: without the slot they would read as listed and
+    // come back onto the lists.
+    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ${hiddenSlotSql('ms')} FROM managed_streams ms WHERE ms.id = ?), false),
         managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
     return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
 }
@@ -4928,7 +4935,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
