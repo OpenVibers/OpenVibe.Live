@@ -7,7 +7,9 @@
  *
  * Previews fetch only links a channel shows (addressed by channel and position), never a URL from the query, so
  * this cannot be used to make the server fetch arbitrary addresses. Answers are cached on the server and for
- * five minutes in browsers and at the edge.
+ * five minutes in browsers and at the edge — except OpenVibe profile previews, which are no-store
+ * everywhere (review #1624 (2)): a profile can go private at any moment and its inventory must stop
+ * showing at once (Network's authoritative route is no-store too).
  */
 const express = require('express');
 const db = require('../db/database');
@@ -75,7 +77,8 @@ router.get('/preview/:username/:index', async (req, res) => {
         // An ended or rotated cover must not linger: fallback answers are private and short-lived, never the five-minute
         // public preview cache. A live Kick card still without a picture is kept 30 s too, so an open card that asks
         // again (channel-socials.js) gets the cover once the restream is up, not five minutes later.
-        res.set('Cache-Control', fallbackApplied ? 'private, max-age=30' : kickLive && !page.live.thumbnail ? 'public, max-age=30' : 'public, max-age=300');
+        // OpenVibe profile previews are no-store (review #1624 (2)): a profile can go private at any moment.
+        res.set('Cache-Control', link.kind === 'openvibe' ? 'no-store' : fallbackApplied ? 'private, max-age=30' : kickLive && !page.live.thumbnail ? 'public, max-age=30' : 'public, max-age=300');
         res.json(page);
     } catch (err) {
         console.error('[Social] preview error:', err.message);

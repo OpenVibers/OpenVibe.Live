@@ -373,12 +373,23 @@ async function getRecentStreams(limit = 20) {
  * kind and agent_streams.visibility of its slot. null: no such stream.
  */
 async function getStreamPictureGate(streamId) {
-    return await get(`SELECT s.id, s.user_id, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
             COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
         FROM streams s
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
         WHERE s.id = ?`, [streamId]);
+}
+
+/**
+ * Whether a getStreamPictureGate row is a stream anyone may find, so its pictures go to anybody: not unlisted, and not an
+ * agent slot's whose agent_streams.visibility is not 'public' (no row reads as private). No row (gone, or a lookup that
+ * failed) is not public. The one rule for /api/thumbnails, GET /api/streams/:id and the recording's live-picture fallback.
+ */
+function picturePublic(s) {
+    if (!s) return false;
+    const agent = s.slot_kind === 'agent' || s.agent_visibility != null;
+    return !s.unlisted && !(agent && s.agent_visibility !== 'public');
 }
 
 async function getStreamById(id) {
@@ -4248,10 +4259,48 @@ async function updateMediaRequest(id, fields = {}) {
     return await run(`UPDATE media_requests SET ${sets.join(', ')} WHERE id = ?`, vals);
 }
 
+// Ending a request is one statement that carries its own status condition: a call that read the request a moment
+// ago cannot relabel it after another call ended it (played → skipped would make it refundable). → the ended row, or
+// null when it was no longer pending or playing.
+async function endOpenMediaRequest(streamerId, id, endedAt) {
+    const r = await run(`UPDATE media_requests SET status = CASE WHEN status = 'playing' THEN 'skipped' ELSE 'removed' END,
+        ended_at = ?, playback_position = 0 WHERE streamer_id = ? AND id = ? AND status IN ('pending', 'playing') RETURNING *`, [endedAt, streamerId, id]);
+    return (r && r.rows && r.rows[0]) || null;
+}
+
+async function finishPlayingMediaRequest(id, status, endedAt) {
+    const r = await run(`UPDATE media_requests SET status = ?, ended_at = ?, playback_position = 0 WHERE id = ? AND status = 'playing' RETURNING *`,
+        [status, endedAt, id]);
+    return (r && r.rows && r.rows[0]) || null;
+}
+
 async function renormalizePendingMediaRequestPositions(streamerId) {
     const rows = await all(`SELECT id FROM media_requests WHERE streamer_id = ? AND status = 'pending' ORDER BY queue_position ASC, requested_at ASC, id ASC`, [streamerId]);
     await getDb().tx(async () => {
         for (const [idx, row] of rows.entries()) await run('UPDATE media_requests SET queue_position = ? WHERE id = ?', [idx + 1, row.id]);
+    });
+}
+
+// Starting a channel's next media request runs under one advisory transaction lock per streamer, so two starts that
+// arrive together (two /media/start presses, a skip beside the player's auto-advance) see each other: the first marks a
+// request playing, the second finds it and gets that same request back instead of starting the next one too.
+// → { request, started }: started is true only for the call that moved a pending request to playing.
+async function claimNextMediaRequest(streamerId) {
+    return await getDb().tx(async () => {
+        await get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`live.media-queue:streamer:${Number(streamerId)}`]);
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const active = await getActiveMediaRequestByStreamer(streamerId);
+            if (active) return { request: active, started: false };
+            const next = await getNextPendingMediaRequest(streamerId);
+            if (!next) return { request: null, started: false };
+            // Only a row that is still pending: one removed a moment ago is passed over for the one after it.
+            const res = await run(`UPDATE media_requests SET status = 'playing', started_at = ? WHERE id = ? AND status = 'pending'`,
+                [new Date().toISOString(), next.id]);
+            if (!res.changes) continue;
+            await renormalizePendingMediaRequestPositions(streamerId);
+            return { request: await getMediaRequestById(next.id), started: true };
+        }
+        return { request: (await getActiveMediaRequestByStreamer(streamerId)) || null, started: false };
     });
 }
 
@@ -4948,7 +4997,7 @@ module.exports = {
     // Managed Streams
     createManagedStream, getManagedStreamById, getManagedStreamsByUserId,
     getManagedStreamBySlug, getManagedStreamByStreamKey, getManagedStreamByIdOrSlug,
-    updateManagedStream, deleteManagedStream, followAccountVisibility, getStreamPictureGate,
+    updateManagedStream, deleteManagedStream, followAccountVisibility, getStreamPictureGate, picturePublic,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
     getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart, reuseRtmpStreamIfActive,
@@ -5015,8 +5064,9 @@ module.exports = {
     getActiveMediaRequestByStreamer, getNextPendingMediaRequest,
     getPendingMediaRequestsByStreamer, getRecentMediaRequestsByStreamer,
     countPendingMediaRequestsForUser, getMediaRequestMaxQueuePosition,
-    findActiveMediaRequestByCanonicalUrl, updateMediaRequest,
+    findActiveMediaRequestByCanonicalUrl, updateMediaRequest, endOpenMediaRequest, finishPlayingMediaRequest,
     renormalizePendingMediaRequestPositions,
+    claimNextMediaRequest,
     // Bans
     isUserBanned, isIpBanned, getIpBan, invalidateIpBanCache, forgiveBan,
     getAiChatbotConfig, upsertAiChatbotConfig,

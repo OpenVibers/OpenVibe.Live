@@ -1077,6 +1077,19 @@ router.post('/upload', requireAuth, (req, res) => streamedUpload(req, res, async
 //  CLIP CREATION (/api/vods/clips — also see media-proxy/clips.js)
 // ══════════════════════════════════════════════════════════════
 
+/**
+ * An agent stream's recording or live session (Agent streams, docs/agent-streams.md): on a private or unlisted one only
+ * its owner clips, here as on POST /api/streams/agent/:id/clips. agentStreamClosedTo asks it of the stream when the
+ * request arrives; this asks again of every agent stream behind the session, the recording or the slot right before
+ * Media is asked (the reads in between can be slow, and the owner may close the stream meanwhile), with the same
+ * missing-VOD answer. A failed read throws (no clip).
+ */
+async function agentClipRefused(req, res, ids) {
+    if (!await require('../agent-streams/service').clipClosedFor(req.user, ids)) return false;
+    vodNotFound(res);
+    return true;
+}
+
 router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) => {
     try {
         const { vod_id, stream_id, title } = req.body;
@@ -1118,6 +1131,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             if (Number.isFinite(endTime)) fd.append('end_s', String(endTime));
             if (liveStream) fd.append('visibility', await db.resolveStreamClipVisibility(liveStream));
             fd.append('video', new Blob([req.file.buffer], { type: req.file.mimetype || 'video/webm' }), req.file.originalname || 'clip.webm');
+            if (await agentClipRefused(req, res, { streamIds: [parsedStreamId] })) return;
             const clip = await media.request('POST', '/clips', { body: fd, timeoutMs: 120000 });
             return await sendMadeClip(req, res, clip, parsedStreamId, sanitizedTitle);
         }
@@ -1142,6 +1156,8 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             let vod;
             try { vod = await media.getVod(place.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
             if (!vod || !await access.canView(req.user, vod)) return vodNotFound(res);
+            const visibility = await db.resolveStreamClipVisibility(stream);
+            if (await agentClipRefused(req, res, { streamIds: [stream.id, vod.stream_id], vodIds: [place.vodId], managedStreamIds: [vod.managed_stream_id] })) return;
             const clip = await media.createClip({
                 vod_id: place.vodId,
                 start_s: place.start,
@@ -1149,7 +1165,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
                 title: defaultClipTitle(sanitizedTitle, stream.title),
                 user_id: req.user.id,
                 stream_id: stream.id,
-                visibility: await db.resolveStreamClipVisibility(stream),
+                visibility,
             });
             return await sendMadeClip(req, res, clip, stream.id, sanitizedTitle, { vod_id: place.vodId, part: place.part });
         }
@@ -1160,6 +1176,13 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             if (!stream) return res.status(404).json({ error: 'Stream not found' });
             if (await agentStreamClosedTo(req.user, stream)) return vodNotFound(res);
             if (!await db.isStreamClipRecordingEnabled(stream)) return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
+            // A viewer who rewound: the last stretch up to where they are watching, not the live edge.
+            const playhead = Number.parseFloat(req.body.playhead);
+            if (playheadClips() && Number.isFinite(playhead) && playhead >= 0) return await rewoundClip(req, res, stream, playhead, sanitizedTitle);
+            // Rewound, but the player could not tell where ('unknown'): not the live edge in its place.
+            if (playheadClips() && req.body.playhead != null && req.body.playhead !== '') {
+                return res.status(409).json({ error: 'Where you are watching could not be found. Go back to that moment and clip again.', playhead_unknown: true });
+            }
             const rec = recorder.getActiveRecording(parsedStreamId);
             if (!rec || !rec.vodId) {
                 let starting = false;
@@ -1189,7 +1212,8 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             let vod;
             try { vod = await media.getVod(rec.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
             if (!vod || !await access.canView(req.user, vod)) return vodNotFound(res);
-
+            const visibility = await db.resolveStreamClipVisibility(stream);
+            if (await agentClipRefused(req, res, { streamIds: [parsedStreamId], vodIds: [rec.vodId], managedStreamIds: [vod.managed_stream_id] })) return;
             const clip = await media.createClip({
                 vod_id: rec.vodId,
                 start_s: liveStart,
@@ -1197,7 +1221,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
                 title: defaultClipTitle(sanitizedTitle, stream.title),
                 user_id: req.user.id,
                 stream_id: parsedStreamId,
-                visibility: await db.resolveStreamClipVisibility(stream),
+                visibility,
             });
             return await sendMadeClip(req, res, clip, parsedStreamId, sanitizedTitle);
         }
@@ -1225,6 +1249,26 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         if (effStream && !await db.isStreamClipRecordingEnabled(effStream)) {
             return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
         }
+        // Times in the whole recording: Media places the clip on the recording's first VOD over every part the window
+        // covers and takes its visibility as sent. Only a caller who may see each of those VODs, and never more visible
+        // than the most hidden (the rewound Clip button's rule, playheadPlace).
+        const recordingTime = ['1', 'true', true, 1].includes(req.body && req.body.recording_time);
+        let recordingFloor = null;
+        let recordingVods = [];
+        if (recordingTime && vod.stream_id) {
+            let joined;
+            try { joined = await joinedRecording(vod.stream_id); } catch (err) { return mediaErr(res, err, 'Media service unavailable'); }
+            if (joined && joined.parts.some((p) => p.vod_id === Number(vod.id))) {
+                const covered = coveredParts(joined.parts, startTime, endTime);
+                if (covered.length) {
+                    recordingVods = [joined.rec.vod_id, ...covered.map((p) => p.vod_id)];
+                    try { recordingFloor = await recordingScope(req.user, recordingVods); } catch (err) { return mediaErr(res, err, 'Media service unavailable'); }
+                    if (!recordingFloor) return vodNotFound(res);
+                }
+            }
+        }
+        const visibility = effStream ? await db.resolveStreamClipVisibility(effStream) : 'public';
+        if (await agentClipRefused(req, res, { streamIds: [parsedStreamId, vod.stream_id], vodIds: [vod.id, ...recordingVods], managedStreamIds: [vod.managed_stream_id] })) return;
         const clip = await media.createClip({
             vod_id: parsedVodId,
             start_s: startTime,
@@ -1232,16 +1276,142 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             title: defaultClipTitle(sanitizedTitle, effStream?.title || vod.title),
             user_id: req.user.id,
             stream_id: effStreamId || undefined,
-            visibility: effStream ? await db.resolveStreamClipVisibility(effStream) : 'public',
+            visibility: recordingFloor ? lowerVisibility(visibility, recordingFloor) : visibility,
             // Times in the whole video of a stream recorded in parts (its watch page plays them as one): Media places
             // the clip on the recording, across a join too (docs/recordings.md).
-            ...(['1', 'true', true, 1].includes(req.body && req.body.recording_time) ? { recording_time: 1 } : {}),
+            ...(recordingTime ? { recording_time: 1 } : {}),
         });
         await sendMadeClip(req, res, clip, effStreamId, sanitizedTitle);
     } catch (err) {
         mediaErr(res, err, 'Failed to create clip');
     }
 });
+
+/** Rewound-playhead clips (plan 48, MEDIA-04): off unless LIVE_DVR_PLAYHEAD_CLIPS=1; off, the Clip button takes the live edge. */
+const playheadClips = () => process.env.LIVE_DVR_PLAYHEAD_CLIPS === '1';
+
+/**
+ * A rewound viewer's Clip: the last `duration` seconds up to the playhead (stream seconds), never the live edge it used to
+ * take. A window inside one part is that part's clip in its own time. A window that reaches back across a reconnect goes
+ * to the stream's joined recording in recording time (Media docs/recordings.md §4), so it crosses the join and stays in
+ * the recording's scope. A join Media has not prepared yet is Media's to wait for: it answers a processing clip with
+ * `pending: true` and its job, passed on as 202 (sendMadeClip), never a shorter or live clip in its place. Media refusing
+ * (409, e.g. a part with no verified copy) stays an error, as on every other way a clip is made.
+ */
+async function rewoundClip(req, res, stream, playhead, title) {
+    const history = require('../streaming/stream-history');
+    const maxDur = await db.getSetting('max_clip_duration') || 60;
+    let dur = parseFloat(req.body.duration);
+    if (!Number.isFinite(dur) || dur < 1) dur = 30;
+    dur = Math.min(dur, maxDur);
+    const now = history.streamSeconds(stream);
+    if (now == null) return res.status(409).json({ error: 'This stream has no start time, so that moment cannot be found.' });
+    const end = Math.min(playhead, Math.max(0, now - 1.5));   // never past flushed footage
+    const start = Math.max(0, end - dur);
+    if (end - start < 1) return res.status(400).json({ error: 'Not enough of the stream before that moment to clip.' });
+    const place = await playheadPlace(stream, start, end, req.user);
+    if (!place) return res.status(409).json({ error: 'This stream was not being recorded at that moment, so it cannot be clipped.' });
+    let vod;
+    try { vod = await media.getVod(place.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
+    if (!vod || !await access.canView(req.user, vod)) return vodNotFound(res);
+    // On the joined recording Media takes the visibility as sent (it caps only a part's own clip): never more visible
+    // than the most hidden part the window covers.
+    const visibility = lowerVisibility(await db.resolveStreamClipVisibility(stream), place.visibility || 'public');
+    // A closed agent stream is clipped by its owner only, asked again right before Media is (as every other clip way).
+    if (await agentClipRefused(req, res, { streamIds: [stream.id, vod.stream_id], vodIds: [place.vodId, ...(place.vodIds || [])], managedStreamIds: [vod.managed_stream_id] })) return;
+    const clip = await media.createClip({
+        vod_id: place.vodId,
+        start_s: place.start,
+        end_s: place.end,
+        title: defaultClipTitle(title, stream.title),
+        user_id: req.user.id,
+        stream_id: stream.id,
+        visibility,
+        ...(place.recording ? { recording_time: 1 } : {}),
+    });
+    return await sendMadeClip(req, res, clip, stream.id, title,
+        { vod_id: place.vodId, part: place.part, playhead: end, ...(place.recording ? { recording_time: true } : {}) });
+}
+
+const VISIBILITY_RANK = { private: 0, unlisted: 1, public: 2 };
+/** A Media row's visibility (legacy rows: is_public), unknown → private. */
+const visibilityOf = (row) => (VISIBILITY_RANK[row && row.visibility] != null ? row.visibility
+    : (row && row.is_public && row.is_public !== '0' ? 'public' : 'private'));
+/** The more hidden of two visibilities. */
+const lowerVisibility = (a, b) => {
+    const x = VISIBILITY_RANK[a] != null ? a : 'private';
+    const y = VISIBILITY_RANK[b] != null ? b : 'private';
+    return VISIBILITY_RANK[x] <= VISIBILITY_RANK[y] ? x : y;
+};
+
+/** A Media "not found" (the object is gone): every other failure is Media's, never "none". */
+const isMissing = (err) => !!(err && err.name === 'MediaApiError' && err.status === 404);
+
+/**
+ * The joined recording may carry a window only when the caller may see every VOD it covers (each part, and the
+ * recording's own VOD): a clip over a part they could not open by itself would show its seconds. → the most hidden
+ * visibility among them, or null (one hidden from the caller, or gone). Media failing to answer throws: never read as
+ * hidden or as none.
+ */
+async function recordingScope(user, vodIds) {
+    const ids = [...new Set(vodIds.map(Number).filter((n) => n > 0))];
+    if (!ids.length) return null;
+    let floor = 'public';
+    for (const id of ids) {
+        let vod = null;
+        try { vod = await media.getVod(id); } catch (err) { if (isMissing(err)) return null; throw err; }
+        if (!vod || !await access.canView(user, vod)) return null;
+        floor = lowerVisibility(floor, visibilityOf(vod));
+    }
+    return floor;
+}
+
+/** The parts a window of recording time covers; a part whose place Media did not give counts as covered. */
+const coveredParts = (parts, from, to) => parts.filter((p) => !Number.isFinite(p.start_sec) || !Number.isFinite(p.duration_sec)
+    || (p.start_sec < to && p.start_sec + p.duration_sec > from));
+
+/** The stream's joined Media recording and its parts, or null when Media has none (404). Any other failure throws. */
+async function joinedRecording(streamId) {
+    const recordings = require('../streaming/recordings');
+    let rec;
+    try { rec = await media.getRecording(recordings.keyOf(streamId)); } catch (err) { if (isMissing(err)) return null; throw err; }
+    if (!rec || !Array.isArray(rec.parts)) return null;
+    return { rec, parts: await recordings.presentParts(rec) };
+}
+
+/**
+ * Where a rewound window goes: the part holding its end (clipPlace) when the window fits in it; when it began in an
+ * earlier part, the stream's joined Media recording in recording time. With no joined recording yet, or a start that
+ * fell in the gap between parts, the part alone holds everything recorded in the window. A window that ends at, or less
+ * than a second after, a part's start (the part holding its end recorded under a second of it) is still clipped: on the
+ * joined recording, else from the part before, which recorded the rest.
+ */
+async function playheadPlace(stream, start, end, user) {
+    let place = await clipPlace(stream, start, end);
+    if (place && place.end - place.start >= end - start - 0.15) return place;
+    const recordings = require('../streaming/recordings');
+    const joined = await joinedRecording(stream.id);
+    const rec = joined && joined.rec;
+    const parts = joined ? joined.parts : [];
+    if (rec && Number(rec.vod_id) > 0 && parts.length >= 2) {
+        const from = recordings.toRecordingTime(parts, start);
+        const to = recordings.toRecordingTime(parts, end);
+        const covered = from != null && to != null ? coveredParts(parts, from, to) : [];
+        const vodIds = [rec.vod_id, ...covered.map((p) => p.vod_id)];
+        const visibility = to - from >= 1 && covered.length ? await recordingScope(user, vodIds) : null;
+        if (visibility) {
+            const r = (n) => Math.round(n * 10) / 10;
+            return { vodId: Number(rec.vod_id), part: null, start: r(from), end: r(to), recording: true, visibility, vodIds };
+        }
+    }
+    if (!place) {
+        // The part holding the end recorded under a second of the window: what the part before it recorded.
+        const history = require('../streaming/stream-history');
+        const holding = await history.partAt(stream.id, end);
+        if (holding && holding.at > start) place = await clipPlace(stream, start, holding.at - 0.001);
+    }
+    return place;
+}
 
 /**
  * The answer to a clip Media took. Media answers 201 with a clip it made at once, and 202 { id, status: 'processing',

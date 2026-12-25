@@ -250,7 +250,7 @@
                     recording.hidden = false;
                 } else recording.hidden = true;
             }
-            renderHighlights(stream, !!data.can_manage);
+            renderHighlights(stream, !!data.can_clip);
             chaptersFor = stream.id;
         } catch { section.hidden = true; }
     }
@@ -262,8 +262,8 @@
     }
 
     // A private or unlisted stream is clipped by its owner only (the server refuses anyone else): guests see no Clip it.
-    function renderHighlights(stream, isOwner) {
-        const mayClip = isOwner || stream.visibility === 'public';
+    // The server says whether this viewer may (can_clip, the rule of the clip route itself).
+    function renderHighlights(stream, mayClip) {
         const wrap = $('agent-highlights');
         const list = $('agent-highlight-list');
         if (!wrap || !list) return;
