@@ -5,6 +5,7 @@
 
      VodDelete.ask(vodId, { title })  → Promise<{ with: ['clips', 'moments', 'pastes'] } | null>   null: kept
      VodDelete.said(answer)           → the toast's words for DELETE /api/vods/:id's answer
+     VodDelete.checks(preview)        → [{ kind: 'fact' | 'warn' | 'block', text }]: Media's preview of the delete, in words
      VodDelete.copies(deletion)       → [{ label, said, tone }]: one line per stored copy Media reported (plan 16)
      VodDelete.after(answer, { noun }) → Promise: when Media is still deleting a stored copy (retrying, in progress,
                                         not done), the sheet opens again and lists each copy: gone, or still going and why
@@ -13,11 +14,35 @@
    offers what may go too, counted by GET /api/vods/:id/related: the clips the streamer and the AI made from it, and the
    stream's AI moments, and the streamer's pastes from the stream (screenshots and notes on OpenVibe.Community). Clips
    other people made stay theirs, and it says so. A phone gets it as a sheet from the bottom.
+
+   Plan 16: with LIVE_VOD_DELETE_PREVIEW=1 the same answer carries Media's own preview (`preview`): the sheet then names the
+   owner and the exact UTC time the video was made, says it cannot be undone, and warns of a hold that blocks the delete
+   (Delete is then off), a recording the delete would stop, and clips that would stop playing or could not finish.
 */
 (function () {
     'use strict';
     function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
     const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+    /** Media's preview (GET /api/vods/:id/related → preview) as the sheet's lines; none without one. */
+    function checks(p) {
+        if (!p || typeof p !== 'object') return [];
+        const out = [];
+        const who = p.owner && p.owner.username ? `@${p.owner.username}` : (p.owner && p.owner.id ? `account ${p.owner.id}` : 'unknown');
+        const iso = typeof p.created_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(p.created_at) ? p.created_at : '';
+        const when = iso ? `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC` : 'unknown';
+        out.push({ kind: 'fact', text: `Owner: ${who} · Made: ${when}` });
+        out.push({ kind: 'warn', text: 'This can’t be undone.' });
+        if (p.held || p.can_delete === false) out.push({ kind: 'block', text: 'It’s on hold, so it can’t be deleted now.' });
+        if (p.stops_on_delete === true) out.push({ kind: 'warn', text: 'It’s still recording: deleting stops the recording.' });
+        else if (p.stops_on_delete === null && p.recording && p.recording !== 'none') out.push({ kind: 'warn', text: 'It may still be recording: deleting would stop it.' });
+        const c = p.clips || {};
+        const stops = Number(c.stops_playing) || 0;
+        if (stops) out.push({ kind: 'warn', text: `${plural(stops, 'clip', 'clips')} will stop playing: ${stops === 1 ? 'it plays' : 'they play'} from this video.` });
+        const unfinished = Number(c.cannot_finish) || 0;
+        if (unfinished) out.push({ kind: 'warn', text: `${plural(unfinished, 'clip', 'clips')} still being made can’t finish.` });
+        return out;
+    }
 
     function ask(vodId, opts = {}) {
         return new Promise((resolve) => {
@@ -27,6 +52,8 @@
             const h = el('h2', 'vod-del-h', `Delete ${opts.title ? `“${opts.title}”` : 'this video'}?`);
             h.id = 'vod-del-h';
             const lead = el('p', 'vod-del-lead', 'It goes from your channel and OpenVibe.Video for good.');
+            const facts = el('ul', 'vod-del-checks');
+            facts.hidden = true;
             const goes = el('p', 'vod-del-goes', 'Goes with it: its comments, its AI notes, transcript and chapters, and what the Rundown wrote from it.');
             const also = el('fieldset', 'vod-del-also');
             also.append(el('legend', 'vod-del-legend', 'Also delete'));
@@ -56,7 +83,7 @@
             const go = el('button', 'btn btn-danger', 'Delete');
             go.type = 'submit';
             actions.append(cancel, go);
-            form.append(h, lead, goes, also, keep, copy, actions);
+            form.append(h, lead, facts, goes, also, keep, copy, actions);
             dlg.append(form);
             document.body.append(dlg);
             const boxes = [];
@@ -96,6 +123,9 @@
                 if (done) return;
                 wait.remove();
                 if (r && r.title && !opts.title) h.textContent = `Delete “${r.title}”?`;
+                for (const line of checks(r && r.preview)) facts.append(el('li', `vod-del-check is-${line.kind}`, line.text));
+                facts.hidden = !facts.children.length;
+                if (r && r.preview && (r.preview.held || r.preview.can_delete === false)) go.disabled = true;   // Media would refuse it (409)
                 const yours = r && r.clips ? Number(r.clips.yours) || 0 : 0;
                 if (yours) add('clips', `${plural(yours, 'clip', 'clips')} made from it`, 'Yours and the AI’s: each one goes from your channel and OpenVibe.Video too.');
                 const moments = r ? Number(r.moments) || 0 : 0;
@@ -182,5 +212,5 @@
         });
     }
 
-    window.VodDelete = { ask, said, copies, after };
+    window.VodDelete = { ask, said, checks, copies, after };
 })();

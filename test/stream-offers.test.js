@@ -83,6 +83,13 @@ function hasOffer(registry) {
 
     assert.deepEqual(await endpointFor({ id: 20, protocol: 'rtmp' }, {}), { flvUrl: '/api/streams/rtmp-proxy/20.flv' });
     assert.equal(await endpointFor({ id: 21, protocol: 'jsmpeg' }, { key: 'publisher-fixture', jsmpegRelay: { getChannelInfo: () => null } }), null);
+    // The player opened wss://<the page's host>:9710, which a CDN in front of the site never passes on: nobody could watch.
+    const relayed = (jsmpegPublicUrl, videoPort = 9712) => endpointFor({ id: 21, protocol: 'jsmpeg' }, { key: 'publisher-fixture', jsmpegPublicUrl,
+        jsmpegRelay: { getChannelInfo: () => ({ videoPort, audioPort: 9713, viewers: 2 }) } });
+    assert.deepEqual(await relayed('https://ingest.example.test/'), { videoPort: 9712, audioPort: 9713, viewers: 2, wsUrl: 'wss://ingest.example.test:9712' });
+    assert.equal((await relayed('http://localhost:3000')).wsUrl, 'ws://localhost:9712');
+    for (const bad of [undefined, 'not a url', 'ftp://ingest.example.test']) assert.equal('wsUrl' in await relayed(bad), false, `no address from ${bad}: the page builds its own, as before`);
+    assert.equal('wsUrl' in await relayed('https://ingest.example.test', null), false);
 
     process.env.BASE_URL = BASE.baseUrl;
     process.env.LIVE_NETWORK_HANDLES = '0';
@@ -169,7 +176,12 @@ function hasOffer(registry) {
         }
         assert.deepEqual((await detail(GOOD, true)).playback, expected(GOOD));
         assert.deepEqual((await detail(GOOD)).endpoint, { roomId: 'stream-1601' }, 'old endpoint intact');
-        for (const id of [1602, 1603, 1604, 1605, 1606, 1607, 1608, 1609]) {
+        for (const id of [1602, 1603]) {   // a private or unlisted agent stream is its own page's to show, by its link or a ticket
+            const r = await fetch(`${localOrigin}/api/streams/${id}`);
+            assert.equal(r.status, 404, `/api/streams/${id}`);
+            assert.equal('stream' in await r.json(), false);
+        }
+        for (const id of [1604, 1605, 1606, 1607, 1608, 1609]) {
             const stream = await detail(id);
             assert.equal('playback' in stream, false, `no unconfirmed, restricted or unsupported offer for ${id}`);
             assert.equal('managed_stream_key' in stream, false, 'legacy key redaction is intact');
@@ -178,7 +190,7 @@ function hasOffer(registry) {
         mirrorAvailable = false;
         assert.equal('playback' in await detail(1604), false, 'unavailable mirror does not synthesize a public local offer');
         assert.deepEqual((await detail(1605)).endpoint, { flvUrl: '/api/streams/rtmp-proxy/1605.flv' });
-        assert.deepEqual((await detail(1606)).endpoint, { videoPort: 9711, audioPort: 9712, viewers: 0 });
+        assert.deepEqual((await detail(1606)).endpoint, { videoPort: 9711, audioPort: 9712, viewers: 0, wsUrl: `wss://${new URL(BASE.baseUrl).hostname}:9711` });
         producers = false;
         assert.equal('playback' in await detail(GOOD), false, 'no active producer');
         producers = true;

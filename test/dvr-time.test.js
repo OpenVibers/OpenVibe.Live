@@ -224,4 +224,116 @@ assert.strictEqual(T.playlist(text + '#EXT-X-ENDLIST\n').ended, true);
 assert.deepStrictEqual(T.playlist(''), { total: 0, segments: 0, ended: false });
 assert.deepStrictEqual(T.playlist('#EXTINF:abc,\nx.m4s\n#EXTINF:,\ny.m4s\n#EXTINF:-2,\nz.m4s\n'), { total: 0, segments: 0, ended: false });
 
+// ── The display edge (#1623; the 12-20 phone note, L6): where the bar ends. It is the raw edge plus an offset: between
+// re-anchors it moves exactly as the raw edge does, a re-anchor's correction is taken up by the offset and given back at
+// EDGE_SLEW s per second, an offset beyond EDGE_RESET is adopted at once. Decisions read the raw edge.
+{
+    const key = '3:3413';
+    const T0 = 1e12;                                          // the page's clock at the first read (ms)
+    const running = (base, at, t) => base + Math.max(0, (t - at) / 1000);   // stream-player's _dvrLiveEdge
+    const close = (a, b, what) => assert.ok(Math.abs(a - b) < 1e-6, what + ': ' + a + ' vs ' + b);
+
+    // 1. A clock that stands still (dvr-seek-chrome.test.js freezes it: serverNowAt = Infinity) keeps the bar still,
+    //    however much real time passes. The wall-clock tracker added the real time anyway: the bar outgrew the stream.
+    {
+        const edge = T.edgeTracker();
+        for (let s = 0; s <= 120; s++) {
+            const r = edge(600, { key, server: true, now: Infinity, t: T0 + s * 1000 });
+            assert.strictEqual(r.smooth, 600, 'a frozen clock does not grow the bar (read ' + s + ')');
+            assert.strictEqual(r.raw, 600);
+        }
+    }
+
+    // 2. Elapsed growth: a read a second, a poll every 20 s whose answer agrees with the running clock, for ten minutes.
+    //    The bar's end is the raw edge at every read: no growth is lost, so nothing builds up into a false reset.
+    {
+        const edge = T.edgeTracker();
+        let base = 600; let at = T0;
+        for (let s = 0; s <= 600; s++) {
+            const t = T0 + s * 1000;
+            if (s > 0 && s % 20 === 0) { base = running(base, at, t); at = t; }
+            const raw = running(base, at, t);
+            close(edge(raw, { key, server: true, now: at, t }).smooth, raw, 'growth passes through (second ' + s + ')');
+        }
+    }
+
+    // 3. Positive and negative corrections, each on its own: the poll that brings one does not move the bar; then the bar
+    //    moves 1 ± EDGE_SLEW s a second (never backward, never a jump) until it meets the raw edge, and stays on it.
+    for (const corr of [25, -25, 8, -8]) {
+        const edge = T.edgeTracker();
+        let base = 600; let at = T0; let prev = null;
+        const meets = 10 + Math.abs(corr) / T.EDGE_SLEW;
+        for (let s = 0; s <= 900; s++) {
+            const t = T0 + s * 1000;
+            if (s === 10) { base = running(base, at, t) + corr; at = t; }        // the correcting poll
+            else if (s > 10 && s % 20 === 10) { base = running(base, at, t); at = t; }   // later polls agree
+            const raw = running(base, at, t);
+            const r = edge(raw, { key, server: true, now: at, t });
+            assert.strictEqual(r.raw, raw, 'the raw edge is never smoothed');
+            if (prev != null) {
+                const step = r.smooth - prev;
+                assert.ok(step >= 1 - T.EDGE_SLEW - 1e-9 && step <= 1 + T.EDGE_SLEW + 1e-9, `correction ${corr}: a second moves the bar ${step} s (second ${s})`);
+            }
+            if (s === 10) close(r.smooth, raw - corr + Math.sign(corr) * T.EDGE_SLEW, `correction ${corr}: the poll itself does not move the bar`);
+            if (s >= 10 && s < meets - 1) assert.ok(Math.abs(r.smooth - raw) > 0.04, `correction ${corr}: still being given back (second ${s})`);
+            if (s >= meets + 1) close(r.smooth, raw, `correction ${corr}: the bar is back on the raw edge (second ${s})`);
+            prev = r.smooth;
+        }
+    }
+
+    // 4. The review's paused thumb (45.45% → 13.64%) and a recording that went backward: half an hour of 20-second polls
+    //    that each disagree by up to 3 s. A paused moment's place on the bar only ever drifts as slowly as the bar grows,
+    //    and the bar never resets, because the offset stays small.
+    {
+        const edge = T.edgeTracker();
+        const jitter = [3, -2, 1, -3, 2, 0, -1, 3, -3, 2];
+        let base = 600; let at = T0; let prevFrac = null; let maxOff = 0;
+        for (let s = 0; s <= 1800; s++) {
+            const t = T0 + s * 1000;
+            if (s > 0 && s % 20 === 0) { base = running(base, at, t) + jitter[(s / 20) % jitter.length]; at = t; }
+            const raw = running(base, at, t);
+            const r = edge(raw, { key, server: true, now: at, t });
+            maxOff = Math.max(maxOff, Math.abs(r.smooth - raw));
+            const frac = T.model({ parts: [], recordingStart: 0, recorded: 600, liveEdge: raw, displayEdge: r.smooth }).fraction(300);
+            if (prevFrac != null) assert.ok(frac <= prevFrac + 1e-12 && prevFrac - frac < 0.003, `the paused thumb steps ${(prevFrac - frac) * 100}% (second ${s})`);
+            prevFrac = frac;
+        }
+        assert.ok(maxOff < 10, 'the offset stays small: ' + maxOff);
+    }
+
+    // 5. A genuine reset: a correction beyond EDGE_RESET (a restarted clock, another recording's) is adopted at once, either way.
+    for (const jump of [300, -300, T.EDGE_RESET + 1]) {
+        const edge = T.edgeTracker();
+        edge(600, { key, server: true, now: T0, t: T0 });
+        const r = edge(600 + 5 + jump, { key, server: true, now: T0 + 5000, t: T0 + 5000 });
+        assert.strictEqual(r.smooth, 600 + 5 + jump, `a ${jump} s discontinuity is adopted`);
+    }
+
+    // 6. Re-anchors that are not polls follow the same rule: the first server clock after the uptime's is given in, not
+    //    snapped; another part key carries the bar; a key with a far clock is a reset. (A new session drops the tracker:
+    //    destroyDVR, player-dvr-parts.test.js.)
+    {
+        const edge = T.edgeTracker();
+        assert.strictEqual(edge(100, { key: 'k', server: false, now: 0, t: T0 }).smooth, 100);
+        assert.strictEqual(edge(100.25, { key: 'k', server: false, now: 0, t: T0 + 250 }).smooth, 100.25, 'the uptime\'s clock passes through');
+        const adopted = edge(90, { key: 'k', server: true, now: T0 + 500, t: T0 + 500 });
+        assert.strictEqual(adopted.raw, 90);
+        close(adopted.smooth, 100.5 - 0.25 * T.EDGE_SLEW, 'the first server clock is given in, not snapped');
+        const carried = edge(90.25, { key: 'k2', server: true, now: T0 + 500, t: T0 + 750 });
+        close(carried.smooth, adopted.smooth + 0.25 - 0.25 * T.EDGE_SLEW, 'another part key carries the bar by its growth');
+        assert.strictEqual(edge(5, { key: 'k3', server: true, now: T0 + 1000, t: T0 + 1000 }).smooth, 5, 'a far clock under a new key is a reset');
+        assert.deepStrictEqual(edge(null, { key: 'k3', t: T0 + 2000 }), { raw: 5, smooth: 5 }, 'no reading: the last edge stands');
+    }
+
+    // 7. One ruler: preview (fraction) and commit (streamSec) are inverses on the display total; decisions read raw.
+    const m = T.model({ parts: [], recordingStart: 0, recorded: 600, liveEdge: 605, displayEdge: 601 });
+    assert.strictEqual(m.live, 605, 'model live edge is the raw one');
+    assert.strictEqual(m.streamSec(1), 601, 'seek mapping rides the display total (the one ruler)');
+    assert.strictEqual(m.fraction(300), 300 / 601);
+    assert.strictEqual(m.streamSec(m.fraction(300)), 300, 'previewed second == committed second');
+    assert.strictEqual(m.resolve(605).toLive, true, 'go-live classification reads the raw edge (gap 5s <= slack)');
+    assert.strictEqual(m.gap, 5);
+    assert.strictEqual(T.model({ parts: [], recordingStart: 0, recorded: 600, liveEdge: 700, displayEdge: 550 }).total, 600, 'the bar never ends before the newest playable moment');
+}
+
 console.log('dvr time: the bar shows what can be watched, a part with nothing to play stays on it, the part not in the recording is not landable, a seek lands where it was aimed — all checks passed');

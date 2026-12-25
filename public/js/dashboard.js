@@ -11,10 +11,10 @@ let activeStreams = [];
    (so the dashboard paints instantly and only does the work you look at). Other
    modules (e.g. moderation) register their loader on window._dashTabLoaders. */
 const _DASH_TAB_CARDS = {
-    home:       ['dash-card-profile', 'dash-card-schedule', 'dash-card-ai-derivation', 'dash-card-offline'],
+    home:       ['dash-card-profile', 'dash-card-views-share', 'dash-card-schedule', 'dash-card-ai-derivation', 'dash-card-offline'],
     chatai:     ['dash-card-vibe', 'dash-aibot-card', 'dash-bench-stream', 'dash-card-chatlogs'],
     // 12-16 (the owner: "their own overlays tab"): everything you add to OBS or a phone app as a browser source.
-    overlays:   ['dash-card-ovl-guide', 'dash-card-overlay', 'dash-card-viewers', 'dash-card-alerts', 'dash-card-scenes'],
+    overlays:   ['dash-card-ovl-guide', 'dash-card-overlay', 'dash-card-viewers', 'dash-card-alerts', 'dash-card-stream-source', 'dash-card-scenes'],
     moderation: [],  // injected by dashboard-moderation.js into #dash-grid-moderation
     controls:   ['dash-card-elements', 'dash-card-bot-embed', 'dash-card-tokens'],
     money:      ['dash-card-bucks', 'dash-card-goals', 'dash-card-tips-page', 'dash-powerchat-card'],
@@ -79,6 +79,8 @@ function switchDashContentTab(sub, btn) {
 window.switchDashContentTab = switchDashContentTab;
 
 function switchDashTab(tab, btn) {
+    // The Arrange editor belongs to the Overlays tab: leaving it closes the editor (asking first about unsaved moves).
+    if (tab !== 'overlays' && !dashArrangeLeaveTab()) return;
     // The tab is in the address (/dashboard/money), so a refresh or a shared link opens it again; Home is /dashboard.
     if (location.pathname.startsWith('/dashboard')) {
         const want = tab === 'home' ? '/dashboard' : '/dashboard/' + tab;
@@ -102,9 +104,380 @@ window.switchDashTab = switchDashTab;
 
 // Per-tab loaders (guarded so a missing fn never breaks the tab).
 function _call(name) { try { if (typeof window[name] === 'function') window[name](); } catch (e) { console.warn('[dash]', name, e); } }
-window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
+window._dashTabLoaders.home = () => { _call('loadDashViewsCard'); _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadAiRemovalStatus'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
 window._dashTabLoaders.chatai = () => { _call('loadAiViewers'); loadDashVibe(); };
-window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); };
+window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); dashArrangeInit(); };
+
+/* ── Arrange the Overlays tab (server/me/arrange.js, LIVE_ARRANGE_OVERLAYS; off, the read is 404 and nothing shows) ──
+   The person orders and hides the tab's cards in openvibe-shared's Arrange editor; Save keeps it in their Network
+   account for this device class, Reset to default clears it.
+   - One column: no card covers another (the catalog's never_covers). Arrow Up and Down move a card one place in the
+     order, and a drag moves it in the order the same way (_dashArrangeMoveTo for both), never onto a grid cell over
+     its neighbour. The cards' DOM order is the order shown, so reading order and Tab follow what the person sees.
+   - What the sheet offers is what the tab draws after Done: hidden, the order, the opacity, the label and the height.
+   - The editor belongs to this tab and this person: another tab asks first, another page or another account closes it.
+   - Save and Reset reach Network in the order they were pressed: one queue here, and each write carries this browser
+     tab's writer id and a number that grows with each press, so Live sends them on in that order and refuses an older
+     one that arrives late (server/me/arrange.js), even one sent before a reload. The tab draws the last one pressed; a
+     write whose outcome is not known (no answer, a 5xx) stays pending, is tried again, and after a reload is sent again
+     from this tab's sessionStorage with its own number. Only a refusal (a 4xx) drops it.
+   - Save or Reset acknowledges only the layout it sent: a change made while it was on its way is still unsaved. */
+const _DASH_ARRANGE_PARTS = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', stream: 'dash-card-stream-source', scenes: 'dash-card-scenes' };
+const _DASH_ARRANGE_CELL = 64;   // the catalog's cell_px: a card's height in cells, drawn as a minimum height
+const _dashArrangeDevice = () => (matchMedia('(max-width: 640px)').matches ? 'phone' : matchMedia('(max-width: 1024px)').matches ? 'tablet' : 'computer');
+const _dashArrangeEntry = (layout, part) => (layout && Array.isArray(layout.parts) ? layout.parts.find((p) => p && p.id === part) : null) || null;
+/** The parts top to bottom as the layout places them; the catalog's order breaks a tie and places a part it leaves out. */
+function _dashArrangeOrder(layout) {
+    const key = (part) => { const e = _dashArrangeEntry(layout, part); return e && e.place && Number.isFinite(e.place.y) ? e.place.y * 100 + (e.place.x || 0) : Infinity; };
+    return Object.keys(_DASH_ARRANGE_PARTS).map((part, i) => ({ part, i, k: key(part) })).sort((a, b) => (a.k - b.k) || (a.i - b.i)).map((x) => x.part);
+}
+/** Puts the cards in the grid in the layout's order (the DOM order, so reading and Tab order are the order shown). */
+function _dashArrangeSort(layout) {
+    const grid = document.getElementById('dash-grid-overlays');
+    if (!grid) return;
+    const want = _dashArrangeOrder(layout).map((part) => document.getElementById(_DASH_ARRANGE_PARTS[part])).filter((el) => el && el.parentElement === grid);
+    const have = [...grid.children].filter((el) => want.includes(el));
+    if (want.every((el, i) => have[i] === el)) return;   // already in order: nothing moves (a drag keeps its pointer)
+    const focused = document.activeElement;
+    for (const el of want) grid.appendChild(el);
+    if (focused && focused !== document.activeElement && grid.contains(focused)) focused.focus();
+}
+/** The tab outside the editor: the layout's order, hidden cards, opacity, label and height (null: the tab as authored). */
+function _dashArrangeApply(layout) {
+    _dashArrangeSort(layout);
+    for (const [part, id] of Object.entries(_DASH_ARRANGE_PARTS)) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const e = _dashArrangeEntry(layout, part);
+        const style = (e && e.style) || {};
+        el.style.order = '';
+        el.hidden = !!(e && e.visible === false);
+        el.style.opacity = typeof style.opacity === 'number' && style.opacity < 1 ? String(style.opacity) : '';
+        el.style.minHeight = e && e.place && Number.isInteger(e.place.h) && e.place.h > 0 ? `${e.place.h * _DASH_ARRANGE_CELL}px` : '';
+        if (style.label === false) el.dataset.arrangeLabel = 'off'; else delete el.dataset.arrangeLabel;
+    }
+}
+/**
+ * `part` to place `k` (from 0) among the visible cards, restacked so no card covers another: { layout, at, of, from },
+ * null when it is there already. The arrow keys and a drag both move a card with this, so they give the same layout.
+ */
+function _dashArrangeMoveTo(layout, part, k) {
+    const parts = (layout.parts || []).map((p) => ({ ...p, place: { ...p.place } }));
+    const seq = _dashArrangeOrder({ parts }).map((id) => parts.find((p) => p.id === id)).filter(Boolean);
+    const me = seq.find((p) => p.id === part);
+    if (!me || me.visible === false) return null;
+    const shown = seq.filter((p) => p.visible !== false);
+    const from = shown.indexOf(me);
+    const others = shown.filter((p) => p !== me);
+    const to = Math.max(0, Math.min(others.length, k));
+    if (to === from) return null;
+    seq.splice(seq.indexOf(me), 1);
+    // Up: just before the card it passes; down: just after it (a hidden card between them stays where it was).
+    if (to < from) seq.splice(seq.indexOf(others[to]), 0, me);
+    else seq.splice(seq.indexOf(others[to - 1]) + 1, 0, me);
+    let y = 0;
+    for (const p of seq) { p.place = { x: 0, y, w: p.place.w, h: p.place.h }; y += p.place.h; }
+    return { layout: { ...layout, parts }, at: to + 1, of: shown.length, from: from + 1 };
+}
+/** `part` one place up (-1) or down (1) among the visible cards (the arrow keys): as _dashArrangeMoveTo, or null at an end. */
+function _dashArrangeMove(layout, part, dir) {
+    const shown = _dashArrangeOrder(layout).filter((id) => { const e = _dashArrangeEntry(layout, id); return e && e.visible !== false; });
+    const at = shown.indexOf(part);
+    if (at < 0 || at + dir < 0 || at + dir >= shown.length) return null;
+    return _dashArrangeMoveTo(layout, part, at + dir);
+}
+
+let _dashArr = null;   // this person's arranging: { user, device, path, catalog, confirmed, intent, queue, editor, … }
+const _dashArrShown = (s) => (s.intent ? s.intent.layout : s.confirmed);
+const _dashArrPendingKey = (s) => `ov-arrange-pending:${s.user}:${s.device}`;
+const _DASH_ARR_WRITER = /^[A-Za-z0-9_-]{8,64}$/;
+const _dashArrStamped = (v) => !!v && _DASH_ARR_WRITER.test(String(v.writer)) && Number.isSafeInteger(v.seq) && v.seq > 0;
+function _dashArrPending(s, intent) {
+    try {
+        if (intent === undefined) { const v = JSON.parse(sessionStorage.getItem(_dashArrPendingKey(s)) || 'null'); return v && 'layout' in v ? v : null; }
+        if (intent) sessionStorage.setItem(_dashArrPendingKey(s), JSON.stringify({ layout: intent.layout, writer: intent.writer, seq: intent.seq }));
+        else sessionStorage.removeItem(_dashArrPendingKey(s));
+    } catch { /* storage blocked: the queue still keeps the order */ }
+    return null;
+}
+/**
+ * This browser tab's name for its writes, kept across reloads, and a number larger than any it gave before (the clock,
+ * or one more): server/me/arrange.js sends one tab's writes on in that order and refuses an older one that comes late.
+ */
+let _dashArrWriter = null, _dashArrSeq = 0;
+function _dashArrStamp() {
+    let writer = _dashArrWriter, last = _dashArrSeq;
+    try {
+        writer = writer || sessionStorage.getItem('ov-arrange-writer');
+        last = Math.max(last, Number(sessionStorage.getItem('ov-arrange-seq')) || 0);
+    } catch { /* storage blocked: this page's own order still holds */ }
+    if (!_DASH_ARR_WRITER.test(String(writer || ''))) {
+        writer = ((window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `${Math.random()}${Math.random()}`).replace(/[^A-Za-z0-9]/g, '').slice(0, 32);
+    }
+    const seq = Math.max(Date.now(), last + 1);
+    _dashArrWriter = writer; _dashArrSeq = seq;
+    try { sessionStorage.setItem('ov-arrange-writer', writer); sessionStorage.setItem('ov-arrange-seq', String(seq)); } catch { /* as above */ }
+    return { writer, seq };
+}
+/** Tried again after these waits when the outcome is not known; then it stays pending for the next visit. */
+const _DASH_ARR_RETRY_MS = [1000, 3000, 10000];
+/**
+ * No answer, a timeout, a 5xx or too many writes: Network may or may not have it. Signed out, or this browser signed in
+ * as someone else in another tab (Live refuses it as another account's): it waits for this person to sign in again.
+ */
+const _dashArrOtherAccount = (err) => !!(err && err.status === 409 && err.data && err.data.other_account);
+const _dashArrUnknown = (err) => !err || !err.status || err.status === 401 || err.status === 408 || err.status === 429 || err.status >= 500 || _dashArrOtherAccount(err);
+/**
+ * One Save (a layout) or Reset (null), queued behind the ones pressed before it; the tab draws the last one pressed.
+ * Resolves { ok: true } once Network has it, or { superseded: true } when a newer press took its place before an unknown
+ * outcome could be tried again; rejects when it was refused (it is dropped) or is still unknown (it stays pending).
+ */
+function _dashArrWrite(s, layout, stamp) {
+    const intent = { layout, ...(_dashArrStamped(stamp) ? { writer: stamp.writer, seq: stamp.seq } : _dashArrStamp()) };
+    s.intent = intent;
+    _dashArrPending(s, intent);
+    if (s.wake) s.wake();   // an older write waiting to try again gives way to this one now
+    // `user`: the account this page is signed in as. The session is the browser's, shared with its other tabs, so Live
+    // refuses this write if it now carries someone else's (server/me/arrange.js): it is never kept in their account.
+    const order = { writer: intent.writer, seq: intent.seq, user: s.user };
+    const once = () => {
+        // Another account signed in on this page: this person's write is not sent as them (it stays pending for them).
+        if (s.gone) throw { message: 'You signed out; sign in again to keep this.' };
+        return layout ? api(s.path, { method: 'PUT', body: { layout, ...order }, keepalive: true })
+            : api(s.path.replace('?', '/reset?'), { method: 'POST', body: order, keepalive: true });
+    };
+    const send = async () => {
+        for (let i = 0; ; i++) {
+            try { await once(); return { ok: true }; } catch (err) {
+                if (s.gone || !_dashArrUnknown(err) || (err && err.status === 401) || _dashArrOtherAccount(err) || i >= _DASH_ARR_RETRY_MS.length) throw err;
+                if (s.intent !== intent) return { superseded: true };
+                await new Promise((resolve) => { s.wake = resolve; setTimeout(resolve, _DASH_ARR_RETRY_MS[i]); });
+                s.wake = null;
+                if (s.gone) throw err;
+                if (s.intent !== intent) return { superseded: true };
+            }
+        }
+    };
+    const done = s.queue.then(send).then((r) => {
+        if (r.superseded) return r;
+        s.confirmed = layout;
+        if (s.intent === intent) { s.intent = null; _dashArrPending(s, null); }
+        return r;
+    }, (err) => {
+        // Refused (a 4xx): dropped, and the tab goes back to what Network has. Not known: it stays shown and pending.
+        if (s.intent === intent && !s.gone && !_dashArrUnknown(err)) {
+            s.intent = null; _dashArrPending(s, null);
+            if (!s.editor && _dashArr === s) _dashArrangeApply(_dashArrShown(s));
+        }
+        throw err;
+    });
+    s.queue = done.catch(() => {});
+    return done;
+}
+/** The editor shows something Network has not acknowledged (only what a Save or Reset sent is acknowledged). */
+const _dashArrUnsaved = (s) => !!(s && s.editor && s.saved !== JSON.stringify(s.editor.layout()));
+/** Closes the editor. Unless forced (another page, another account), unsaved changes ask first; false: it stays open. */
+function _dashArrClose(s, { force = false } = {}) {
+    if (!s || !s.editor) return true;
+    if (force) { s.editor.destroy(); return true; }
+    if (_dashArrUnsaved(s) && !window.confirm('Leave without saving your arrangement?')) return false;
+    s.leaveOk = true;   // asked once, or nothing is unsaved: the editor's own question would be the same one
+    try { s.editor.close(); } finally { s.leaveOk = false; }
+    return !s.editor;
+}
+/** Leaving the Overlays tab for another: false when the person chose to stay in the editor. */
+function dashArrangeLeaveTab() { return _dashArrClose(_dashArr); }
+function _dashArrTeardown() {
+    const s = _dashArr;
+    if (!s) return;
+    _dashArr = null;
+    s.gone = true;
+    _dashArrClose(s, { force: true });
+    if (s.bar) s.bar.remove();
+    _dashArrangeApply(null);
+}
+document.addEventListener('ov:page', (e) => { if (_dashArr && e.detail && e.detail.page !== 'dashboard') _dashArrClose(_dashArr, { force: true }); });
+window.addEventListener('openvibe-auth-changed', (e) => {
+    const user = e && e.detail && e.detail.user;
+    if (!_dashArr || (user && user.id === _dashArr.user)) return;
+    _dashArrTeardown();
+    const panel = document.getElementById('dash-panel-overlays');
+    if (user && panel && panel.classList.contains('active')) dashArrangeInit();
+});
+
+async function dashArrangeInit() {
+    const panel = document.getElementById('dash-panel-overlays');
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.id) || null;
+    if (!panel || !user) return;
+    if (_dashArr && _dashArr.user === user) return;
+    _dashArrTeardown();
+    const device = _dashArrangeDevice();
+    const s = { user, device, path: `/me/arrange/live.overlays?device=${device}`, catalog: null, confirmed: null, intent: null,
+        queue: Promise.resolve(), editor: null, bar: null, saved: null, steps: [], gone: false, leaveOk: false, wake: null };
+    _dashArr = s;
+    let read;
+    try { read = await api(s.path); } catch { if (_dashArr === s) _dashArr = null; return; }   // off (404), signed out or Network away: the tab as it is
+    if (_dashArr !== s) return;   // another account while it was read
+    s.catalog = read.catalog;
+    s.confirmed = read.layout || null;
+    const pending = _dashArrPending(s);
+    // A Save or Reset a reload cut off: sent again with its own number, so a newer press still wins over it.
+    if (pending) _dashArrWrite(s, pending.layout, pending).catch(() => {});
+    _dashArrangeApply(_dashArrShown(s));
+    s.bar = document.createElement('div');
+    s.bar.className = 'dash-arrange';
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'btn btn-outline dash-arrange-btn'; btn.textContent = 'Arrange';
+    btn.setAttribute('aria-label', 'Arrange this tab: move or hide its cards');
+    s.bar.appendChild(btn);
+    panel.insertBefore(s.bar, panel.firstChild);
+    btn.addEventListener('click', () => _dashArrOpen(s, btn));
+}
+
+async function _dashArrOpen(s, btn) {
+    if (s.editor || s.opening) return;
+    s.opening = true;
+    try {
+        if (!window.OVArrange) {
+            await new Promise((resolve) => { const sc = document.createElement('script'); sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-arrange.js') : '/shared/ov-arrange.js'; sc.onload = sc.onerror = resolve; document.head.appendChild(sc); });
+            if (!window.OVArrange) { toast('Could not open Arrange. Try again.', 'error'); return; }
+        }
+    } finally { s.opening = false; }
+    // Still this person, on this page and this tab (the script took a moment)?
+    const page = document.getElementById('page-dashboard'), panel = document.getElementById('dash-panel-overlays');
+    if (_dashArr !== s || (page && !page.classList.contains('active')) || !panel || !panel.classList.contains('active')) return;
+    const grid = document.getElementById('dash-grid-overlays');
+    for (const [part, id] of Object.entries(_DASH_ARRANGE_PARTS)) {
+        const el = document.getElementById(id);
+        if (el) { el.dataset.ovPart = part; el.style.order = ''; el.style.opacity = ''; el.style.minHeight = ''; el.hidden = false; delete el.dataset.arrangeLabel; }
+    }
+    btn.disabled = true;
+    s.steps = [];
+    let observer = null, bar = null, gesture = null;
+    const buttons = () => ({ undo: bar && bar.querySelector('[data-undo]'), save: bar && bar.querySelector('[data-save]'), done: bar && bar.querySelector('[data-done]'), status: bar && bar.querySelector('[data-status]') });
+    const say = (text) => { const st = buttons().status; if (st) { st.textContent = text; st.dataset.tone = 'ok'; } };
+    const now = () => JSON.stringify(s.editor.layout());
+    const ownUndo = () => s.steps.length > 0 && s.steps[s.steps.length - 1].after === now();
+    const nameOf = (part) => (s.catalog.parts.find((p) => p.id === part) || {}).name || part;
+    /** A move of ours (the arrow keys or a drag): one Undo step, and Save offered. */
+    const moved = (before, part, m) => {
+        s.steps.push({ before: JSON.stringify(before), after: now() });
+        const b = buttons(); if (b.undo) b.undo.disabled = false; if (b.save) b.save.disabled = false;
+        _dashArrangeSort(s.editor.layout());
+        say(`${nameOf(part)} moved ${m.at < m.from ? 'up' : 'down'}: ${m.at} of ${m.of}.`);
+    };
+    // Arrow Up / Down: one place in the order (the editor's own step would put the card over its neighbour).
+    const onKey = (e) => {
+        if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+        const el = e.target && e.target.closest && e.target.closest('[data-ov-part]');
+        if (!el || !grid.contains(el) || !s.editor) return;
+        e.preventDefault(); e.stopPropagation();
+        const before = s.editor.layout();
+        const m = _dashArrangeMove(before, el.dataset.ovPart, e.key === 'ArrowUp' ? -1 : 1);
+        if (!m) { say(`${nameOf(el.dataset.ovPart)} is already ${e.key === 'ArrowUp' ? 'first' : 'last'}.`); return; }
+        s.editor.apply(m.layout);
+        moved(before, el.dataset.ovPart, m);
+    };
+    // A drag moves the card in the order as the arrow keys do: it goes to the place among the other shown cards that
+    // the pointer is over (past a card's middle), restacked. The editor's own drag would set a grid cell over its
+    // neighbour (refused, or a layout the arrows never make), so once the pointer moves the editor's gesture is
+    // cancelled (no long press, no grid move); a press that does not move stays the editor's (select, long press).
+    // While it moves, the grid's rows show the order and the DOM is sorted only when it ends: moving the dragged card
+    // in the DOM would cost it the pointer capture (no pointerup: the move would end unannounced, with no Undo step).
+    const onDown = (e) => {
+        if (!s.editor || !e.isTrusted || (e.button != null && e.button !== 0)) return;
+        const el = e.target && e.target.closest && e.target.closest('[data-ov-part]');
+        if (!el || !grid.contains(el) || el.hidden) return;
+        gesture = { el, part: el.dataset.ovPart, id: e.pointerId, x: e.clientX, y: e.clientY, before: null, last: null };
+    };
+    const onMove = (e) => {
+        if (!gesture || e.pointerId !== gesture.id || !s.editor) return;
+        e.stopPropagation();   // the editor's drag never sees it
+        if (!gesture.before) {
+            if (Math.abs(e.clientX - gesture.x) + Math.abs(e.clientY - gesture.y) < 3) return;
+            gesture.before = s.editor.layout();
+            gesture.el.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId: e.pointerId }));
+            gesture.el.setAttribute('data-ov-dragging', 'true');
+        }
+        const others = [...grid.children].filter((c) => c !== gesture.el && c.dataset.ovPart && !c.hidden);
+        const k = others.filter((c) => { const r = c.getBoundingClientRect(); return r.top + r.height / 2 < e.clientY; }).length;
+        const m = _dashArrangeMoveTo(s.editor.layout(), gesture.part, k);
+        if (m) s.editor.apply(m.layout);
+    };
+    const onUp = (e) => {
+        if (!gesture || e.pointerId !== gesture.id || !e.isTrusted) return;
+        const g = gesture;
+        gesture = null;
+        if (!g.before || !s.editor) return;
+        g.el.removeAttribute('data-ov-dragging');
+        if (now() === JSON.stringify(g.before)) { _dashArrangeSort(s.editor.layout()); return; }
+        const shownBefore = _dashArrangeOrder(g.before).filter((id) => { const x = _dashArrangeEntry(g.before, id); return x && x.visible !== false; });
+        const shownNow = _dashArrangeOrder(s.editor.layout()).filter((id) => shownBefore.includes(id));
+        moved(g.before, g.part, { from: shownBefore.indexOf(g.part) + 1, at: shownNow.indexOf(g.part) + 1, of: shownNow.length });
+        g.el.focus();
+    };
+    const onUndo = (e) => {
+        if (!ownUndo()) return;   // the editor's own step is the newer one: its Undo takes it
+        e.stopImmediatePropagation(); e.preventDefault();
+        s.editor.apply(JSON.parse(s.steps.pop().before));
+        _dashArrangeSort(s.editor.layout());
+        say('Undone.');
+    };
+    const afterUndo = () => { const b = buttons(); if (b.undo && ownUndo()) b.undo.disabled = false; };
+    // Done asks once about anything unsaved, the editor's changes or these moves, then closes.
+    const onDone = (e) => { e.stopImmediatePropagation(); e.preventDefault(); _dashArrClose(s); };
+    /**
+     * Save and Reset acknowledge only the layout they sent. The editor marks everything saved when its call resolves,
+     * so a change made while the write was on its way is offered to Save again here, once the editor has done that.
+     */
+    const acked = (sent, r) => {
+        if (!r.ok) return { ok: false, reasons: ['a newer change took its place'] };
+        if (s.editor) s.saved = sent;
+        setTimeout(() => {
+            if (!_dashArrUnsaved(s)) return;
+            const b = buttons(); if (b.save) b.save.disabled = false;
+            say('Saved what you had when you pressed it. Your newer change is not saved yet.');
+        });
+        return { ok: true };
+    };
+    const notYet = (err) => (_dashArrUnknown(err) && !s.gone
+        ? { ok: false, reasons: [`not known yet (${(err && err.message) || 'no answer'}); it is sent again when you come back`] }
+        : { ok: false, reasons: [(err && err.message) || 'try again.'] });
+    s.editor = window.OVArrange.open({
+        surface: grid, catalog: s.catalog, layout: _dashArrShown(s), device: s.device,
+        confirm: (msg) => s.leaveOk || window.confirm(msg),
+        onSave: async (layout) => { const sent = JSON.stringify(layout); try { return acked(sent, await _dashArrWrite(s, layout)); } catch (err) { return notYet(err); } },
+        onReset: async () => { const sent = now(); try { return acked(sent, await _dashArrWrite(s, null)); } catch (err) { return notYet(err); } },
+        onClose: () => {
+            grid.removeEventListener('keydown', onKey, true);
+            grid.removeEventListener('pointerdown', onDown, true);
+            window.removeEventListener('pointermove', onMove, true);
+            window.removeEventListener('pointerup', onUp, true);
+            window.removeEventListener('pointercancel', onUp, true);
+            window.removeEventListener('lostpointercapture', onUp, true);
+            gesture = null;
+            if (observer) observer.disconnect();
+            s.editor = null; s.saved = null; s.steps = [];
+            btn.disabled = false;
+            if (_dashArr === s) _dashArrangeApply(_dashArrShown(s));
+            if (_dashArr === s && panel.classList.contains('active')) btn.focus();
+        },
+    });
+    s.saved = now();   // what the editor opened with is what Network has (or is on its way there)
+    bar = document.querySelector('.ov-arrange-bar');
+    grid.addEventListener('keydown', onKey, true);
+    grid.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onUp, true);
+    window.addEventListener('lostpointercapture', onUp, true);   // the gesture ends even if its pointerup never comes
+    const b = buttons();
+    if (b.undo) { b.undo.addEventListener('click', onUndo, true); b.undo.addEventListener('click', afterUndo); }
+    if (b.done) b.done.addEventListener('click', onDone, true);
+    // Any other change the editor makes (Undo, Reset, a hidden card, a resize) keeps the DOM in the order shown.
+    observer = new MutationObserver(() => { if (s.editor && !(gesture && gesture.before)) _dashArrangeSort(s.editor.layout()); });
+    for (const id of Object.values(_DASH_ARRANGE_PARTS)) { const el = document.getElementById(id); if (el) observer.observe(el, { attributes: true, attributeFilter: ['style', 'hidden'] }); }
+}
 
 /* ── Vibe on stream (server/ai/vibe-voice.js, /api/vibe/settings) ─────────────────── */
 async function loadDashVibe() {
@@ -283,6 +656,51 @@ async function loadDashSchedule() {
     }
 }
 
+/* The share card (plan card 56): Report's rounded card for the creator's last 30 days, from GET /api/v1/views/card
+   (LIVE_DASHBOARD_SHARE_CARD, off: { card: null } and the card stays hidden). Only rounded words arrive ("12K+",
+   "Under 10"). A late answer paints nothing: another load began, the account changed, or the dashboard was left.
+   DOM nodes only; the Share button is the kit's, opened by the shared sheet, and sends Report's signed-out page. */
+let _dashViewsCardRun = 0;
+function _dashViewsCardHide() {
+    _dashViewsCardRun++;
+    const card = document.getElementById('dash-card-views-share');
+    if (card) card.hidden = true;
+}
+window.addEventListener('openvibe-auth-changed', _dashViewsCardHide);
+async function loadDashViewsCard() {
+    _dashViewsCardHide();
+    const run = _dashViewsCardRun;
+    const card = document.getElementById('dash-card-views-share');
+    const me = currentUser && currentUser.id;
+    if (!card || me == null) return;
+    let data = null;
+    try { data = await api('/v1/views/card'); } catch { data = null; }
+    if (run !== _dashViewsCardRun || !card.isConnected || !currentUser || currentUser.id !== me) return;
+    const c = data && data.card;
+    if (!c || !Array.isArray(c.figures) || !c.figures.length || !c.share) return;
+    const text = (v) => String(v == null ? '' : v);
+    document.getElementById('dash-vcard-who').textContent = text(c.who);
+    document.getElementById('dash-vcard-period').textContent = text(c.period);
+    const dl = document.getElementById('dash-vcard-figures');
+    dl.replaceChildren(...c.figures.map((f) => {
+        const row = document.createElement('div');
+        const dt = document.createElement('dt');
+        const dd = document.createElement('dd');
+        dt.textContent = text(f.label);
+        dd.textContent = text(f.value);
+        row.append(dt, dd);
+        return row;
+    }));
+    const actions = document.getElementById('dash-vcard-actions');
+    const report = document.getElementById('dash-vcard-report');
+    if (/^https:\/\/openvibe\.report\//.test(text(c.report_url))) report.href = c.report_url;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = shareButtonHtml({ url: text(c.share.url), title: text(c.share.title), text: text(c.share.text) });
+    actions.querySelectorAll('[data-ov-share-sheet]').forEach((b) => b.remove());
+    actions.prepend(tpl.content);
+    card.hidden = false;
+}
+
 async function loadDashboard() {
     if (!currentUser) {
         toast('Login required', 'error');
@@ -343,6 +761,12 @@ function dashOverlayUrl(kind) {
         if (field('dash-ovl-bg')?.checked) q.set('bg', '0b0f17b3');
         if (off('dash-ovl-shadow')) q.set('shadow', '0');
         return `${window.location.origin}/overlay/chat/${user}${q.toString() ? `?${q}` : ''}`;
+    }
+    if (kind === 'stream') {
+        // Your stream as a source (plan 176): the popout's modes, each off unless switched on (server/streaming/channel-embed.js presentation()).
+        if (field('dash-ovl-sclean')?.checked) q.set('overlay', '1');
+        if (field('dash-ovl-sbare')?.checked) q.set('controls', '0');
+        return `${window.location.origin}/@${user}/popout${q.toString() ? `?${q}` : ''}`;
     }
     if (kind === 'alerts') {
         // The alerts' defaults (public/obs/alerts.html): the Vibe theme, at the top.
@@ -411,7 +835,10 @@ function updateDashOverlays() {
     const viewers = document.getElementById('dash-obs-viewers-url');
     if (viewers) viewers.value = viewersUrl;
     setPreview(document.querySelector('.dash-ovl[data-ovl="viewers"]'), viewersUrl);
+    const stream = document.getElementById('dash-obs-stream-url');
+    if (stream) stream.value = dashOverlayUrl('stream');
 }
+const DASH_OVL_COPIED = { chat: 'Chat overlay link copied', viewers: 'Viewer count link copied', alerts: 'Alerts link copied', stream: 'Stream link copied' };
 
 // The guide's app picker: the steps for the app you use, remembered on this device.
 function initDashOverlayGuide() {
@@ -448,7 +875,7 @@ function initDashOverlays() {
             if (e.target.closest('[data-ovl-copy]')) {
                 const url = dashOverlayUrl(kind);
                 if (!url) return toast('Sign in to get your link', 'error');
-                copyWords(url, kind === 'chat' ? 'Chat overlay link copied' : 'Viewer count link copied');
+                copyWords(url, DASH_OVL_COPIED[kind] || 'Link copied');
             } else if (e.target.closest('[data-ovl-open]')) {
                 const url = dashOverlayUrl(kind);
                 if (url) window.open(url, '_blank', 'noopener');
@@ -612,8 +1039,9 @@ function showEndpointInfo(stream) {
 
     let info = '';
     if (proto === 'jsmpeg') {
-            const vp = stream.endpoint?.videoPort || stream.endpoint?.video_port || 9710;
-        info = `Protocol: JSMPEG\n\nFFmpeg command:\nffmpeg -i <source> \\\n  -f mpegts \\\n  -codec:v mpeg1video -b:v 800k -r 24 \\\n  -codec:a mp2 -ar 44100 -ac 1 -b:a 64k \\\n  http://${host}:${vp}/stream_key`;
+        const vp = stream.endpoint?.videoPort || stream.endpoint?.video_port || 9710;
+        const server = stream.endpoint?.wsUrl ? stream.endpoint.wsUrl.replace(/^ws/, 'http') : `http://${host}:${vp}`;
+        info = `Protocol: JSMPEG\n\nFFmpeg command:\nffmpeg -i <source> \\\n  -f mpegts \\\n  -codec:v mpeg1video -b:v 800k -r 24 \\\n  -codec:a mp2 -ar 44100 -ac 1 -b:a 64k \\\n  ${server}/stream_key`;
     } else if (proto === 'webrtc') {
         info = `Protocol: WebRTC\n\nUse the browser "Start Broadcasting" feature.\nYour webcam/screen will be shared via Mediasoup SFU.`;
     } else if (proto === 'rtmp') {
@@ -998,23 +1426,62 @@ function dashAiClipsGoPage(page) { dashAiClipsPage = page; loadDashAiClips(); }
 
 /* ── Recordings: the account's VOD and clip visibility, for every slot ───────
    channels.default_vod_visibility / default_clip_visibility; saving with apply_to_slots clears each slot's own choice
-   (managed_streams NULL = follow the account), so every slot follows. A slot can still pick its own under Go live. */
+   (managed_streams NULL = follow the account), so every slot follows. A slot can still pick its own under Go live.
+   The menus and Save stay off until the saved values are read (12-24): after a failed or timed-out read the menus
+   would show their Public default, and Save would have written that over every slot's own choice. */
+const _REC_VIS = ['public', 'unlisted', 'private'];
+let _recVisRead = 0;       // the newest read; an older one that answers late changes nothing
+let _recVisLoaded = false; // the menus show the saved values
+let _recVisSaving = false;
+function _recVisControls(on) {
+    for (const id of ['dash-vod-visibility', 'dash-clip-visibility', 'dash-recordings-save']) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !on;
+    }
+}
+/** The saved value from a channel row: null or missing on a real row means Public (the server reads it so); anything else is no answer. */
+function _recVisOf(ch, key) {
+    if (!ch || typeof ch !== 'object' || !(key in ch)) return null;
+    const v = ch[key];
+    if (v == null) return 'public';
+    return _REC_VIS.includes(v) ? v : null;
+}
 async function loadRecordingVisibility() {
     const vod = document.getElementById('dash-vod-visibility');
     const clip = document.getElementById('dash-clip-visibility');
+    const status = document.getElementById('dash-recordings-status');
     if (!vod || !clip) return;
+    const read = ++_recVisRead;
+    const me = typeof currentUser !== 'undefined' && currentUser ? currentUser.id : null;
+    _recVisLoaded = false;
+    _recVisControls(false);
+    let v = null, c = null;
     try {
         const data = await api('/streams/channel');
         const ch = (data && data.channel) || data || {};
-        vod.value = ch.default_vod_visibility || 'public';
-        clip.value = ch.default_clip_visibility || 'public';
-    } catch { /* keep Public */ }
+        v = _recVisOf(ch, 'default_vod_visibility');
+        c = _recVisOf(ch, 'default_clip_visibility');
+    } catch { /* said below */ }
+    const meNow = typeof currentUser !== 'undefined' && currentUser ? currentUser.id : null;
+    if (read !== _recVisRead || meNow !== me) return;
+    if (!v || !c) {
+        if (status) status.textContent = 'Could not load your recording settings, so Save is off. Reload the page to try again.';
+        return;
+    }
+    vod.value = v;
+    clip.value = c;
+    if (status) status.textContent = '';
+    _recVisLoaded = true;
+    _recVisControls(true);
 }
 async function saveRecordingVisibility() {
     const vod = document.getElementById('dash-vod-visibility');
     const clip = document.getElementById('dash-clip-visibility');
     const status = document.getElementById('dash-recordings-status');
-    if (!vod || !clip) return;
+    if (!vod || !clip || !_recVisLoaded || _recVisSaving) return;
+    const read = _recVisRead;
+    _recVisSaving = true;
+    _recVisControls(false);
     try {
         const out = await api('/streams/channel', { method: 'PUT', body: { default_vod_visibility: vod.value, default_clip_visibility: clip.value, apply_to_slots: 1 } });
         const n = Number(out && out.slots_following) || 0;
@@ -1023,6 +1490,10 @@ async function saveRecordingVisibility() {
         toast('Saved for every slot', 'success');
     } catch (e) {
         toast(e.message || 'Save failed', 'error');
+    } finally {
+        _recVisSaving = false;
+        // A read started while this saved owns the controls now.
+        if (read === _recVisRead && _recVisLoaded) _recVisControls(true);
     }
 }
 
@@ -1051,6 +1522,64 @@ async function saveAiDerivationSetting(box) {
     }
 }
 
+/* "Remove what's already there": the AI clips of my streams, through OpenVibe.Media like a normal delete
+   (/api/clips/my-stream/ai-removal). It says how many and asks once; the run goes on on the server, and coming back
+   (a reload, another tab) shows its count again. Clips a person made stay. */
+let _aiRemovalTimer = null;
+function _aiRemovalShow(run) {
+    const status = document.getElementById('dash-ai-remove-status');
+    const btn = document.getElementById('dash-ai-remove');
+    if (!status || !btn) return false;
+    const n = (k) => Number(run && run[k]) || 0;
+    const clips = (x) => `${x} AI clip${x === 1 ? '' : 's'}`;
+    const running = !!run && run.state === 'running';
+    btn.disabled = running;
+    if (!run) status.textContent = '';
+    else if (running) status.textContent = run.total == null ? 'Finding the AI clips…' : `Removing… ${n('removed') + n('kept') + n('failed')} of ${run.total}`;
+    else if (run.state === 'failed') status.textContent = `${n('removed') ? `Removed ${clips(n('removed'))}. ` : ''}${run.error || 'Stopped.'}`;
+    else status.textContent = `Removed ${clips(n('removed'))}.${n('failed') ? ` ${n('failed')} could not be removed just now: press again to try them again.` : ''}`;
+    return running;
+}
+async function loadAiRemovalStatus() {
+    clearTimeout(_aiRemovalTimer);
+    const me = currentUser && currentUser.id;
+    try {
+        const data = await api('/clips/my-stream/ai-removal');
+        if (!currentUser || currentUser.id !== me) return;
+        if (_aiRemovalShow(data && data.run)) { _aiRemovalTimer = setTimeout(loadAiRemovalStatus, 1500); return; }
+        if (data && data.run) {
+            loadDashAiMomentsCount();
+            if (document.getElementById('dash-ai-clips')?.childElementCount) loadDashAiClips();
+        }
+    } catch {
+        // A channel-less account, or the status could not be read: no status line, and the button stays usable.
+        const btn = document.getElementById('dash-ai-remove');
+        if (btn) btn.disabled = false;
+    }
+}
+async function removeAiClipsAlreadyMade(btn) {
+    if (!currentUser || btn.disabled) return;
+    const me = currentUser.id;
+    let following = false;   // the status line owns the button from here on
+    btn.disabled = true;
+    try {
+        const data = await api('/clips/my-stream/ai-removal?count=1');
+        if (data.run && data.run.state === 'running') { following = true; loadAiRemovalStatus(); return; }
+        const n = Number(data.count) || 0;
+        if (!n) { toast('There are no AI clips of your streams to remove', 'info'); return; }
+        if (!confirm(`Remove ${n} AI clip${n === 1 ? '' : 's'} cut from your streams? They go for good, with their pages. Clips people made stay.`)) return;
+        if (!currentUser || currentUser.id !== me) return;
+        const out = await api('/clips/my-stream/ai-removal', { method: 'POST', headers: { 'X-OV-Expected-Account': String(me) } });
+        following = true;
+        _aiRemovalShow(out && out.run);
+        loadAiRemovalStatus();
+    } catch (e) {
+        toast(e.message || 'Could not remove the AI clips', 'error');
+    } finally {
+        if (!following) btn.disabled = false;
+    }
+}
+
 /* ── Bot robot on the channel page (roadmap T15 R9) ──────────────────────────
    The card shows only when the channel JSON carries bot_embed (LIVE_BOT_EMBED on). Saving PUTs
    /api/streams/channel/<me>/bot; an empty id unbinds. */
@@ -1058,7 +1587,8 @@ async function loadBotEmbedSetting() {
     const card = document.getElementById('dash-card-bot-embed');
     if (!card || !currentUser) return;
     try {
-        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1`);
+        // mine=1: the streamer's own read, so a slot they made unlisted is in it too (migration 0078).
+        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1&mine=1`);
         const be = data && data.bot_embed;
         if (!be || !be.enabled) { card.style.display = 'none'; return; }
         document.getElementById('dash-bot-robot-id').value = be.robot_id || '';
@@ -1271,6 +1801,36 @@ const DASH_TOKEN_PRESET_FALLBACKS = Object.freeze([
     },
 ]);
 
+// Scopes no longer offered (server/auth/routes.js RETIRED_TOKEN_SCOPE_DEFINITIONS): an older token that has one still
+// works, and the list says what that scope does today.
+const DASH_TOKEN_RETIRED_SCOPE_FALLBACKS = Object.freeze([
+    { id: 'control', description: 'Retired on 2026-10-13, when robots moved to OpenVibe.Bot. It lets a token read, nothing more. To drive a robot, use OpenVibe.Bot\'s own API.', docs_url: 'https://openvibe.bot/docs' },
+    { id: 'vibe_coding_publish', description: 'Retired on 2026-10-24, when vibe coding feeds moved to OpenVibe.Chat. It lets a token read, nothing more.', docs_url: 'https://openvibe.chat/feeds' },
+]);
+let dashTokenRetiredScopes = DASH_TOKEN_RETIRED_SCOPE_FALLBACKS;
+
+function normalizeDashTokenRetiredScopes(definitions) {
+    const source = Array.isArray(definitions) && definitions.length ? definitions : DASH_TOKEN_RETIRED_SCOPE_FALLBACKS;
+    return source.map((definition) => ({
+        id: String(definition?.id || '').trim(),
+        description: String(definition?.description || '').trim(),
+        docs_url: /^https:\/\//.test(String(definition?.docs_url || '')) ? String(definition.docs_url) : '',
+    })).filter((definition) => definition.id);
+}
+
+// One token's scopes as the list shows them ("control (retired), read"), and the notes for the retired ones it holds.
+function dashTokenScopeSummary(scopes) {
+    const list = Array.isArray(scopes) ? scopes : [];
+    const retired = list.map((scope) => (dashTokenRetiredScopes || []).find((entry) => entry.id === scope)).filter(Boolean);
+    const text = list.map((scope) => retired.some((entry) => entry.id === scope) ? `${scope} (retired)` : scope).join(', ') || 'None';
+    return { text, retired };
+}
+
+function renderDashTokenRetiredNotes(retired) {
+    if (!retired.length) return '';
+    return retired.map((entry) => `<p class="muted" style="font-size:0.78rem;margin:8px 0 0"><strong>${esc(entry.id)}</strong>: ${esc(entry.description)}${entry.docs_url ? ` <a href="${esc(entry.docs_url)}" target="_blank" rel="noopener">${entry.id === 'control' ? 'OpenVibe.Bot API' : 'Read more'}</a>` : ''}</p>`).join('');
+}
+
 let dashTokenScopeDefinitions = DASH_TOKEN_SCOPE_FALLBACKS.map((definition) => ({ ...definition }));
 let dashTokenPresets = DASH_TOKEN_PRESET_FALLBACKS.map((preset) => ({ ...preset, scopes: [...preset.scopes] }));
 
@@ -1372,6 +1932,7 @@ async function loadDashTokens() {
         const data = await api('/auth/tokens');
         dashTokenScopeDefinitions = normalizeDashTokenScopeDefinitions(data.scope_definitions);
         dashTokenPresets = normalizeDashTokenPresets(data.token_presets);
+        dashTokenRetiredScopes = normalizeDashTokenRetiredScopes(data.retired_scopes);
         const tokens = Array.isArray(data.tokens) ? data.tokens : [];
         const maxActiveTokens = Number.isInteger(data.max_active_tokens)
             ? data.max_active_tokens
@@ -1393,8 +1954,11 @@ async function loadDashTokens() {
             list.innerHTML = '<p class="muted" style="font-size:0.82rem">No API tokens yet. Create one to connect bots or integrations.</p>';
             return;
         }
+        const retiredHeld = new Map();
         list.innerHTML = `<div style="display:flex;flex-direction:column;gap:6px">${tokens.map(t => {
-            const scopes = (t.scopes || []).join(', ') || 'None';
+            const scopeInfo = dashTokenScopeSummary(t.scopes);
+            if (t.is_active) scopeInfo.retired.forEach((entry) => retiredHeld.set(entry.id, entry));
+            const scopes = scopeInfo.text;
             const created = t.created_at ? new Date(t.created_at).toLocaleDateString() : 'Unknown';
             const lastUsed = t.last_used_at ? new Date(t.last_used_at).toLocaleDateString() : 'Never';
             const expires = t.expires_at ? new Date(t.expires_at).toLocaleDateString() : 'Never';
@@ -1407,7 +1971,7 @@ async function loadDashTokens() {
                 </div>
                 ${t.is_active ? `<button class="btn btn-small btn-danger" onclick="revokeDashToken(${t.id})" title="Revoke"><i class="fa-solid fa-ban"></i></button>` : ''}
             </div>`;
-        }).join('')}</div>`;
+        }).join('')}</div>${renderDashTokenRetiredNotes([...retiredHeld.values()])}`;
     } catch (e) {
         if (summary) summary.textContent = 'Failed to load tokens';
         if (createButton) {

@@ -70,6 +70,7 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
     const calls = { switched: [], toasts: [] };
     const ticks = [];
     const els = {};
+    const active = { localStream: stream, streamData: { title: 'Test' } };
     const g = {
         window: { matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {}, innerHeight: 900 },
         document: {
@@ -81,7 +82,8 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         setInterval: (fn) => { ticks.push(fn); return 1; },
         navigator: {}, location: { origin: 'https://openvibe.live' },
         broadcastState: { activeStreamId: 7, settings: { screenShare } },
-        getActiveStreamState: () => ({ localStream: stream, streamData: { title: 'Test' } }),
+        // One state per stream, as broadcast.js keeps it (the studio's Mic and Camera switches live on it).
+        getActiveStreamState: () => active,
         toast: (msg, kind) => calls.toasts.push([kind || 'info', msg]),
         _enumerateBroadcastVideoInputs: async () => cameras,
         _switchActiveCamera: async (id) => { calls.switched.push(id); },
@@ -93,6 +95,68 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
     // eslint-disable-next-line no-new-func
     new Function(...Object.keys(g), studioSrc)(...Object.values(g));
     return { api: g.window.bcStudio, calls, tick: () => ticks.forEach((f) => f()), els, g };
+}
+
+/**
+ * The studio mounted with its captions panel, the real caption engines (live-captions.js) and a fake browser
+ * recogniser: elements are found by id and their listeners can be fired, so the Captions button is pressed for real.
+ */
+function loadStudioWithCaptions() {
+    const els = {};
+    const vm = require('vm');
+    function node(tag) {
+        const kids = [];
+        const attrs = {};
+        const listeners = {};
+        const n = {
+            tagName: String(tag).toUpperCase(), style: { setProperty() {}, removeProperty() {} }, dataset: {}, hidden: false, children: kids,
+            className: '', textContent: '', value: '', disabled: false, offsetHeight: 0,
+            classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, toggle(c, on) { if (on === undefined ? !this._s.has(c) : on) this._s.add(c); else this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+            setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') els[v] = n; }, getAttribute(k) { return attrs[k]; }, removeAttribute(k) { delete attrs[k]; },
+            addEventListener(t, f) { (listeners[t] = listeners[t] || []).push(f); }, removeEventListener() {},
+            press(t = 'click') { return Promise.all((listeners[t] || []).map((f) => f({ target: n, currentTarget: n, preventDefault() {}, stopPropagation() {} }))); },
+            append(...x) { kids.push(...x); }, prepend(...x) { kids.unshift(...x); }, replaceChildren(...x) { kids.splice(0, kids.length, ...x); },
+            querySelector() { return node('div'); }, querySelectorAll() { return []; }, remove() {}, before() {}, after() {}, focus() {},
+            play: async () => {}, closest() { return null; }, contains() { return false; },
+            getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0 }),
+        };
+        return n;
+    }
+    const page = node('section');
+    page.classList.add('active');
+    els['page-broadcast'] = page;
+    els['bc-browser-broadcast'] = node('div');
+    const audio = track('audio');
+    const stream = { getAudioTracks: () => [audio], getVideoTracks: () => [], getTracks: () => [audio] };
+    const sent = [];
+    const recognisers = [];
+    function FakeRecognition() { this.stopped = false; this.start = () => {}; this.stop = () => { this.stopped = true; }; recognisers.push(this); }
+    const ticks = [];
+    const win = {
+        matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {}, removeEventListener() {}, innerHeight: 900,
+        __bcCaptionsEnabled: true, webkitSpeechRecognition: FakeRecognition,
+        OVLiveCaptionsSendCue: (id, cue) => { sent.push(cue.text); return true; },
+    };
+    const capCtx = vm.createContext({ window: win, console, Date, Math, JSON, Float32Array, Int16Array, ArrayBuffer, Uint8Array, Error, Promise, Map, Set, setTimeout, clearTimeout });
+    vm.runInContext(read('public/js/live-captions.js'), capCtx);
+    const g = {
+        window: win,
+        document: {
+            getElementById: (id) => els[id] || null, createElement: node, createComment: () => node('#comment'),
+            querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, activeElement: null, hidden: false,
+            body: node('body'),
+        },
+        setInterval: (fn) => { ticks.push(fn); return 1; }, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+        navigator: { language: 'en-US' }, location: { origin: 'https://openvibe.live' }, localStorage: { getItem: () => null, setItem() {} },
+        broadcastState: { activeStreamId: 7, settings: {} },
+        getActiveStreamState: () => ({ localStream: stream, streamData: { title: 'Test' } }),
+        toast() {}, _enumerateBroadcastVideoInputs: async () => [], _switchActiveCamera: async () => {},
+    };
+    // eslint-disable-next-line no-new-func
+    new Function(...Object.keys(g), studioSrc)(...Object.values(g));
+    ticks.forEach((f) => f());   // mounts the studio and its captions panel
+    const say = (rec, words) => rec.onresult({ resultIndex: 0, results: [Object.assign([{ transcript: words }], { isFinal: true })] });
+    return { api: win.bcStudio, els, audio, sent, recognisers, say, state: g.broadcastState, tick: () => ticks.forEach((f) => f()) };
 }
 
 (async () => {
@@ -317,6 +381,67 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         assert.ok(toggle.includes('bound.session = session;'), 'the bound session is recorded at createSession');
         assert.ok(toggle.includes('gen0 !== studioMountGen') && toggle.indexOf('session.stop()') > toggle.indexOf('gen0 !== studioMountGen'), 'a start finishing after unmount is stopped, never assigned (04:46)');
         assert.ok(/function unmount\(\) \{\s*studioMountGen\+\+;/.test(studioSrc), 'unmount bumps the mount generation first');
+    });
+
+    await check('the caption preview says the language of its words (plan 67)', async () => {
+        // eslint-disable-next-line no-new-func
+        const captionPreviewLang = new Function(`${extract(studioSrc, 'captionPreviewLang')}; return captionPreviewLang;`)();
+        assert.strictEqual(captionPreviewLang({ text: 'hola', engine: 'server', lang: 'es' }), 'es', 'a server cue in Spanish');
+        assert.strictEqual(captionPreviewLang({ text: 'olá', lang: 'PT-BR' }), 'pt-br', 'a region tag, lower-cased');
+        for (const cue of [{ text: 'hi' }, { text: 'hi', lang: 'english' }, { text: 'hi', lang: 'en-"><b' }, { text: 'hi', lang: 7 }, null]) {
+            assert.strictEqual(captionPreviewLang(cue), '', `no or a junk language is unknown, not a guess (${JSON.stringify(cue)})`);
+        }
+        // Wiring: each painted line sets its own language next to its words, behind the same session guard.
+        const toggle = extract(studioSrc, 'toggleCaptions');
+        assert.ok(toggle.includes('{ pv.textContent = cue.text; pv.lang = captionPreviewLang(cue); }'), 'the preview sets lang with every line it paints');
+    });
+
+    await check('muted means no captions: browser voices stop and nothing muted reaches viewers (12-23)', async () => {
+        // Mute disables the stream's track, but browser voices listen to the default mic, not that track: before
+        // this, words said while muted were still recognised (by the browser maker) and sent to viewers as captions.
+        const s = loadStudioWithCaptions();
+        const btn = s.els['bcs-cap-toggle'];
+        assert.ok(btn && s.els['bcs-cap-engine'], 'the captions panel is mounted');
+        s.els['bcs-cap-engine'].value = 'webspeech';
+        await btn.press();
+        assert.ok(s.api._state.captionsSession, 'browser-voice captions are on');
+        const rec = s.recognisers[0];
+        s.say(rec, 'before mute');
+        s.api.toggleMic();
+        assert.strictEqual(s.audio.enabled, false, 'Mute disabled the track');
+        assert.strictEqual(s.api._state.captionsSession, null, 'Mute stops the captions session');
+        assert.strictEqual(rec.stopped, true, 'and the browser recogniser stops listening');
+        s.say(rec, 'muted words');
+        s.tick();
+        assert.deepStrictEqual(s.sent, ['before mute'], 'no word said while muted is sent to viewers');
+        assert.ok(/muted/.test(s.els['bcs-cap-note'].textContent), 'the note says why captions stopped');
+
+        // While muted, Turn captions on refuses: no recogniser is made.
+        await btn.press();
+        assert.strictEqual(s.recognisers.length, 1, 'no recogniser starts while muted');
+        assert.strictEqual(s.api._state.captionsSession, null, 'no session while muted');
+        assert.ok(/muted/.test(s.els['bcs-cap-note'].textContent), 'the note says to unmute first');
+
+        // Muted while starting, with another slot shown by the time it finishes (so no repaint stops it): the
+        // started session is stopped, never kept.
+        s.api.toggleMic();
+        const pressed = btn.press();
+        s.api.toggleMic();
+        s.state.activeStreamId = 8;
+        await pressed;
+        s.state.activeStreamId = 7;
+        assert.strictEqual(s.recognisers.length, 2, 'the start began before Mute');
+        assert.strictEqual(s.recognisers[1].stopped, true, 'a start that finishes muted stops its recogniser');
+        assert.strictEqual(s.api._state.captionsSession, null, 'and is never assigned');
+
+        // Each send checks again: a cue landing while the mic is off (before any tick) is not sent.
+        s.api.toggleMic();
+        await btn.press();
+        const rec3 = s.recognisers[2];
+        assert.ok(s.api._state.captionsSession && !rec3.stopped, 'captions on again after unmuting');
+        s.api._state.micOff = true;
+        s.say(rec3, 'between mute and the next tick');
+        assert.deepStrictEqual(s.sent, ['before mute'], 'the send itself refuses while muted');
     });
 
     if (failures) { console.log(`\n${failures} failed`); process.exit(1); }
