@@ -70,6 +70,7 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
     const calls = { switched: [], toasts: [] };
     const ticks = [];
     const els = {};
+    const active = { localStream: stream, streamData: { title: 'Test' } };
     const g = {
         window: { matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {}, innerHeight: 900 },
         document: {
@@ -81,7 +82,8 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         setInterval: (fn) => { ticks.push(fn); return 1; },
         navigator: {}, location: { origin: 'https://openvibe.live' },
         broadcastState: { activeStreamId: 7, settings: { screenShare } },
-        getActiveStreamState: () => ({ localStream: stream, streamData: { title: 'Test' } }),
+        // One state per stream, as broadcast.js keeps it (the studio's Mic and Camera switches live on it).
+        getActiveStreamState: () => active,
         toast: (msg, kind) => calls.toasts.push([kind || 'info', msg]),
         _enumerateBroadcastVideoInputs: async () => cameras,
         _switchActiveCamera: async (id) => { calls.switched.push(id); },
@@ -317,6 +319,19 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         assert.ok(toggle.includes('bound.session = session;'), 'the bound session is recorded at createSession');
         assert.ok(toggle.includes('gen0 !== studioMountGen') && toggle.indexOf('session.stop()') > toggle.indexOf('gen0 !== studioMountGen'), 'a start finishing after unmount is stopped, never assigned (04:46)');
         assert.ok(/function unmount\(\) \{\s*studioMountGen\+\+;/.test(studioSrc), 'unmount bumps the mount generation first');
+    });
+
+    await check('the caption preview says the language of its words (plan 67)', async () => {
+        // eslint-disable-next-line no-new-func
+        const captionPreviewLang = new Function(`${extract(studioSrc, 'captionPreviewLang')}; return captionPreviewLang;`)();
+        assert.strictEqual(captionPreviewLang({ text: 'hola', engine: 'server', lang: 'es' }), 'es', 'a server cue in Spanish');
+        assert.strictEqual(captionPreviewLang({ text: 'olá', lang: 'PT-BR' }), 'pt-br', 'a region tag, lower-cased');
+        for (const cue of [{ text: 'hi' }, { text: 'hi', lang: 'english' }, { text: 'hi', lang: 'en-"><b' }, { text: 'hi', lang: 7 }, null]) {
+            assert.strictEqual(captionPreviewLang(cue), '', `no or a junk language is unknown, not a guess (${JSON.stringify(cue)})`);
+        }
+        // Wiring: each painted line sets its own language next to its words, behind the same session guard.
+        const toggle = extract(studioSrc, 'toggleCaptions');
+        assert.ok(toggle.includes('{ pv.textContent = cue.text; pv.lang = captionPreviewLang(cue); }'), 'the preview sets lang with every line it paints');
     });
 
     if (failures) { console.log(`\n${failures} failed`); process.exit(1); }

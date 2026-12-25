@@ -4,9 +4,7 @@
 
 let player = null;
 let playerType = null;
-// Bumped on every destroyPlayer(); WebRTC session closures capture the value at
-// setup and bail if it changes, so a torn-down stream can't reconnect/clobber the
-// player that replaced it (fixes "stuck loading" on fast stream switches).
+// _playerGen guard
 let _playerGen = 0;
 
 // mediasoup-client for SFU viewer consumption
@@ -713,7 +711,10 @@ let dvrState = {
     earlier: [],         // every part before the recording one: [{ vodId, at, end, src, hls, playable }] (at/end: stream
                          // seconds; end: null or playable: false → nothing to play it with, it stays on the bar)
     activeAt: null,      // where the recording part starts, in stream seconds (null: no history, the bar is that part)
+    activeVod: null,     // the recording part's VOD id, as the same history gave it with activeAt
+    hlsVod: null, fileVod: null,   // the VOD each of hlsUrl and vodFile was set for
     playingPart: null,   // the earlier part playing while rewound, or null for the recording part
+    playingFrom: null,   // what the rewound video was given: { src, vodId, t } (the source, its VOD, the seek's own time)
     partEnds: {},        // a finished part's end, read from its own recording's length, by VOD id (the history may not carry it)
     recorded: null,      // seconds of the recording part its DVR playlist really has (null: not measured yet)
     serverNow: null,     // the stream's elapsed time as the server told it (history now_sec), and when it said so
@@ -1316,7 +1317,7 @@ function initPlayer(stream) {
             initJSMPEG(endpoint, stream);
             break;
         case 'webrtc':
-            initWebRTC(stream);
+            window.OVLiveStreamOffers?.start(stream) || initWebRTC(stream);
             break;
         case 'rtmp':
             initHLS(endpoint, stream);
@@ -1339,7 +1340,8 @@ function initJSMPEG(endpoint, stream) {
     const host = window.location.hostname;
     const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
     const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = `${wsProtocol}://${host}:${port}`;
+    // The server names the relay's own host (a CDN in front of the site does not pass its ports).
+    const wsUrl = endpoint.wsUrl || `${wsProtocol}://${host}:${port}`;
     const bufferProfile = getJsmpegBufferProfile();
 
     _setPlayerStatus({
@@ -1546,7 +1548,7 @@ function _attachJsmpegLife(jp) {
 }
 
 /* ── WebRTC (Browser Broadcast via Signaling Relay) ───────────── */
-async function initWebRTC(stream) {
+async function initWebRTC(stream, options = {}) {
     const video = document.getElementById('video-element');
     const placeholder = document.querySelector('.video-placeholder');
     streamRef = stream; // set module-level ref for clip recording
@@ -1594,13 +1596,13 @@ async function initWebRTC(stream) {
         // viewer signaling: the same sfu-viewer-* messages, and Live's token never travels there.
         const openreSignal = stream.endpoint && /^wss:\/\/[a-z0-9.-]+(:\d+)?\/w\/ses_[0-9A-Z]{26}$/.test(String(stream.endpoint.signalingUrl || ''))
             ? stream.endpoint.signalingUrl : null;
-        const wsUrl = openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
+        const offeredUrl = typeof options.signalingUrl === 'string' ? options.signalingUrl : null;
+        const wsUrl = offeredUrl || openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
 
-        // The page's head may have opened this very socket already (_takeEarlySocket): the session takes it, with what
-        // the server said meanwhile (below, once the handlers are on).
-        const early = _takeEarlySocket(wsUrl);
+        const handed = offeredUrl && options.socket?.ws && options.socket.url === wsUrl ? options.socket : null;
+        const early = handed || _takeEarlySocket(wsUrl);
         const ws = _guardSocket(early ? early.ws : new WebSocket(wsUrl));
-        player = { ws, video, myPeerId: null, watchSent: false, _wsUrl: wsUrl, _serverIceServers: null, _viewerRestarts: 0 };
+        player = { ws, video, myPeerId: null, watchSent: false, _wsUrl: wsUrl, _offeredUrl: offeredUrl, _serverIceServers: null, _viewerRestarts: 0 };
         const _myGen = _playerGen; // this session's generation; stale once destroyPlayer bumps it
         let _broadcasterDisconnectTimer = null;
         let _viewerReconnectTimer = null;
@@ -2483,10 +2485,11 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     try { player?._viewerHealth?.stop(); } catch { /* */ }
                     try { if (player?.ws) player.ws.close(); } catch { /* */ }
                     try { if (player?._sfuRecvTransport) player._sfuRecvTransport.close(); } catch { /* */ }
+                    const offeredUrl = player?._offeredUrl || null;
                     player = null;
                     _playerGen++;          // the old session's callbacks must not act any more
                     _sfuViewerSetupInProgress = false;
-                    if (stream) initWebRTC(stream);
+                    if (stream) initWebRTC(stream, offeredUrl ? { signalingUrl: offeredUrl } : undefined);
                 },
             }));
             if (!health) return;
@@ -3137,6 +3140,7 @@ async function initDVR(stream) {
     dvrState.epoch = (Number(dvrState.epoch) || 0) + 1;
     dvrState.playerGen = typeof _playerGen === 'number' ? _playerGen : null;
     dvrState.streamId = streamId;
+    try { if (localStorage.getItem('ov_dvr_landing') === '1') loadExternalScriptOnce('/js/dvr-landing.js').catch(() => {}); } catch { /* */ }
     // The stream start is a server fact, never the browser clock: when the stream object has none, ?t=<ISO> and the
     // share link wait for the stream history's verified started_at (see _pollDvrParts).
     let startedAt = stream.started_at;
@@ -3182,6 +3186,7 @@ async function pollDVR(streamId) {
             dvrState.vodId = vod.id;
             if (vod.file_path) {
                 dvrState.vodFile = `/api/vods/${Number(vod.id)}/file`;
+                dvrState.fileVod = vod.id;
             }
 
             // Fetch live-info for seekable status and duration
@@ -3193,6 +3198,7 @@ async function pollDVR(streamId) {
                 const hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
                 if (hlsUrl !== dvrState.hlsUrl) dvrState.recorded = null;   // another recording part: its playlist starts again
                 dvrState.hlsUrl = hlsUrl;
+                dvrState.hlsVod = vod.id;
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
                 if (!alive()) return;
@@ -3249,7 +3255,10 @@ async function _pollDvrParts(streamId) {
         && (dvrState.epoch === undefined || dvrState.epoch === epoch)
         && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     let h = null;
-    try { h = await api(`/streams/${streamId}/history`); } catch { return; }
+    // The slot's name (?slot=): a named unlisted stream's history answers only a read that names it.
+    const sd = typeof currentStreamData !== 'undefined' ? currentStreamData : null;
+    const ask = sd && Number(sd.id) === Number(streamId) && sd.managed_stream_slug ? `?slot=${encodeURIComponent(sd.managed_stream_slug)}` : '';
+    try { h = await api(`/streams/${streamId}/history${ask}`); } catch { return; }
     if (!alive()) return;
     const parts = Array.isArray(h && h.parts) ? h.parts.filter((p) => Number.isFinite(p.at)) : [];
     // The server's stream start (its verified wall clock) and elapsed clock; never the browser's start estimate.
@@ -3273,6 +3282,7 @@ async function _pollDvrParts(streamId) {
     if (h && Number.isFinite(h.now_sec)) { dvrState.serverNow = h.now_sec; dvrState.serverNowAt = Date.now(); }
     const rec = parts.find((p) => p.recording) || null;
     dvrState.activeAt = rec ? rec.at : null;
+    dvrState.activeVod = rec ? rec.vod_id : null;
     const before = rec ? parts.filter((p) => !p.recording && p.at < rec.at) : [];
     const earlier = await Promise.all(before.map(async (p) => {
         const src = typeof p.src === 'string' && /^https:\/\//.test(p.src) ? p.src : null;
@@ -3340,19 +3350,27 @@ async function _probeDvrPlaylist() {
     } catch { /* the last measurement stands */ }
 }
 
-/** The stream's live edge in stream seconds: the server's clock when the history gave it, else the uptime's. */
-function _dvrLiveEdge() {
-    if (dvrState.serverNow != null) return dvrState.serverNow + Math.max(0, (Date.now() - dvrState.serverNowAt) / 1000);
-    return getLiveStreamElapsedSeconds();
+/** The stream's raw live edge in stream seconds: the server's clock when the history gave it, else the uptime's. */
+function _dvrLiveEdge(now = Date.now()) {
+    return dvrState.serverNow != null
+        ? dvrState.serverNow + Math.max(0, (now - dvrState.serverNowAt) / 1000)
+        : getLiveStreamElapsedSeconds();
 }
 
-/** The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the live edge. */
+/**
+ * The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the raw live edge
+ * (every decision), and the display edge the bar is drawn and pressed on (#1623: a poll's re-anchor does not jump it).
+ */
 function _dvrModel() {
+    const now = Date.now();
+    const raw = _dvrLiveEdge(now);
+    const edge = (dvrState._edgeTracker ||= OVDvrTime.edgeTracker());
     return OVDvrTime.model({
         parts: dvrState.earlier,
         recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0,
         recorded: _dvrRecorded(),
-        liveEdge: _dvrLiveEdge(),
+        liveEdge: raw,
+        displayEdge: edge(raw, { key: `${dvrState.epoch}:${dvrState.streamId}`, server: dvrState.serverNow != null, now: dvrState.serverNowAt, t: now }).smooth,
     });
 }
 
@@ -3399,6 +3417,10 @@ function _dvrGo(m, r) {
     }
     switchToDVR(r.local, r.partRef || null);
 }
+
+/** Where each seek's first frame lands (MEDIA-04): /js/dvr-landing.js, loaded only with localStorage ov_dvr_landing=1. */
+function _dvrArmLanding(video, part, local) { if (typeof OVDvrLanding === 'object') OVDvrLanding.arm(video, part, local); }
+function _dvrCancelLanding() { if (typeof OVDvrLanding === 'object') OVDvrLanding.cancel(); }
 
 /** Seek to a point of the bar (seconds from its start): the recording part, the earlier part that holds it, or live. */
 function _dvrSeekBar(barTime) {
@@ -3584,7 +3606,7 @@ function _dvrNudge(video, delta) {
     const playing = dvrState.playingPart || null;
     const r = m.resolve(m.at(playing, video.currentTime) + delta);
     if (r.toLive) return jumpToLive();
-    if (OVDvrTime.samePart(r.partRef, playing)) { video.currentTime = r.local; updateDVRUI(); return; }
+    if (OVDvrTime.samePart(r.partRef, playing)) { _dvrArmLanding(video, playing, r.local); video.currentTime = r.local; updateDVRUI(); return; }
     _dvrGo(m, r);
 }
 
@@ -4098,12 +4120,16 @@ function switchToDVR(targetTime, part = null) {
 
     // Ensure the video element is visible (JSMPEG normally hides it)
     video.style.display = 'block';
+    // A JSMPEG stream reveals its canvas, never the <video> (_revealPlayerSurface): without this the recording played
+    // unseen (opacity 0, blurred) in a box scaled 1.03, and the stage measured that box, not the one live is drawn in.
+    if (playerType === 'jsmpeg') video.classList.add('is-revealed');
 
     // Let go of the live picture when leaving it, and only then: setting srcObject again while the recording's own
     // source plays closes hls.js's MediaSource, which starts over, and goes back to where it was before the click when
     // its first segment arrives before the element is ready. The click is lost.
     if (leavingLive) video.srcObject = null;
     dvrState.playingPart = part;
+    _dvrArmLanding(video, part, targetTime);
     if (part) {
         if (part.hls) _playDvrHls(video, targetTime, part.src);
         else _playDvrFile(video, targetTime, part.src);
@@ -4126,12 +4152,19 @@ function _dvrPartEnded() {
     _dvrSeekBar(at - _dvrSpan().start + 0.01);
 }
 
+/** Record the source the rewound video is given and its VOD (the part's, or the recording's as paired with that URL). */
+function _dvrGave(src, t) {
+    const p = dvrState.playingPart;
+    dvrState.playingFrom = { src, t, vodId: p ? p.vodId : src === dvrState.hlsUrl ? dvrState.hlsVod : dvrState.fileVod };
+}
+
 /** The recording's HTTP file (Media serves a seekable copy of it while it records). */
 function _playDvrFile(video, targetTime, src = null) {
     const file = src || dvrState.vodFile;
     if (!file) return;
     _destroyDvrHls();
     dvrState.dvrSrc = file;
+    _dvrGave(file, targetTime);
     video.src = src ? src : `${file}?t=${Date.now()}`;
     if (src) video.addEventListener('ended', _dvrPartEnded, { once: true });
     video.addEventListener('loadedmetadata', function _seekOnLoad() {
@@ -4149,6 +4182,7 @@ function _playDvrFile(video, targetTime, src = null) {
  */
 function _playDvrHls(video, targetTime, src = null) {
     const url = src || dvrState.hlsUrl;
+    _dvrGave(url, targetTime);
     if ((dvrState.dvrHls || dvrState.dvrNative) && dvrState.dvrSrc === url) { video.currentTime = targetTime; video.play().catch(() => {}); return; }
     _destroyDvrHls();
     dvrState.dvrSrc = url;
@@ -4204,6 +4238,7 @@ function jumpToLive() {
 
     const liveBtn = document.getElementById('dvr-live-btn');
     _destroyDvrHls();   // the recording's playlist lets go of the video element first
+    _dvrCancelLanding();   // live is not a seek: nothing to measure
 
     if (playerType === 'webrtc') {
         // Restore WebRTC MediaStream
@@ -4218,6 +4253,7 @@ function jumpToLive() {
         video.removeAttribute('src');
         video.srcObject = null;
         video.style.display = 'none';
+        video.classList.remove('is-revealed');   // the canvas is the picture again (switchToDVR revealed the video)
         if (canvas) canvas.style.display = 'block';
         if (player && player.play) player.play();
     } else if (playerType === 'hls') {
@@ -4257,6 +4293,7 @@ function jumpToLive() {
     dvrState.isLive = true;
     if (playerType === 'jsmpeg') _clipSourceWatch?.resume();
     dvrState.playingPart = null;
+    dvrState.playingFrom = null;
 
     // Reset live button
     if (liveBtn) {
@@ -4282,14 +4319,18 @@ function destroyDVR() {
     if (dvrState.pollTimer) { clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; }
     if (dvrState.updateTimer) { clearInterval(dvrState.updateTimer); dvrState.updateTimer = null; }
     _destroyDvrHls();
+    _dvrCancelLanding();
+    dvrState.landing = null;   // the last seek's first shown frame (public/js/dvr-landing.js)
     dvrState.hlsUrl = null;
     dvrState.earlier = [];
     dvrState.partEnds = {};
     dvrState.activeAt = null;
     dvrState.playingPart = null;
+    dvrState.playingFrom = dvrState.activeVod = dvrState.hlsVod = dvrState.fileVod = null;
     dvrState.recorded = null;
     dvrState.serverNow = null;
     dvrState.serverNowAt = 0;
+    dvrState._edgeTracker = null;   // a new session, its own edge (#1623)
     dvrState.seekSeq = 0;
     dvrState.active = false;
     dvrState.isLive = true;
@@ -4484,7 +4525,7 @@ function setupVideoControls() {
                 case 'ArrowLeft':
                     e.preventDefault();
                     // First rewind: 10 s before the live edge; then 5 s more each time, into an earlier part when it gets there
-                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.total - 10));
+                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.live - m.start - 10));
                     else _dvrNudge(video, -5);
                     break;
                 case 'ArrowRight':
@@ -4666,10 +4707,12 @@ async function createLiveClip() {
     if (!streamRef || !streamRef.id) { toast('No stream selected', 'error'); return; }
     liveClipRequestInFlight = true;
     setClipButtonBusy(true);
+    // Who pressed Clip: its editor, now or when its cut is ready, opens for this account only (clip-editor.js).
+    const by = typeof currentUser !== 'undefined' && currentUser && currentUser.id != null ? String(currentUser.id) : '';
     try {
         // Prefer server clips even if server_clip is stale; use the buffer only when no recording exists.
-        const result = await _serverLiveClipAttempt(false);
-        if (result === 'no_recording') await _clientLiveClip();
+        const result = await _serverLiveClipAttempt(false, by);
+        if (result === 'no_recording') await _clientLiveClip(by);
     } catch (err) {
         toast('Failed to create clip: ' + (err.message || 'error'), 'error');
     } finally {
@@ -4680,7 +4723,7 @@ async function createLiveClip() {
 
 // Fallback: assemble a clip from the browser's rolling MediaRecorder buffer and upload it.
 // Used only when the server has no recording for this stream. Caller owns busy/in-flight state.
-async function _clientLiveClip() {
+async function _clientLiveClip(by) {
     // Use current cycle if it has enough data, otherwise fall back to previous
     let header = clipHeaderChunk;
     let chunks = clipChunks;
@@ -4774,18 +4817,39 @@ async function _clientLiveClip() {
 
         // Let the user trim and title the clip (only the final cut is stored)
         if (clipId) {
-            openClipTrimEditor(clipId);
+            openClipTrimEditor(clipId, by);
         }
     } catch (err) {
         toast('Failed to create clip: ' + err.message, 'error');
     }
 }
 
+/**
+ * Where a rewound viewer is watching, in stream seconds: the Clip button clips up to there. null while live (the live
+ * edge); 'unknown' when rewound but the playing part's place in the stream is not known (the recording part without its
+ * start in the history, or an earlier part the stream no longer reports): never another part's time or the part's own.
+ */
+function _clipPlayhead() {
+    if (!dvrState.active || dvrState.isLive) return null;
+    const video = document.getElementById('video-element');
+    const local = video ? Number(video.currentTime) : NaN;
+    if (!Number.isFinite(local) || local < 0) return 'unknown';
+    const playing = dvrState.playingPart;
+    let base = null;
+    if (playing) {
+        const known = _dvrModel().all.find((p) => OVDvrTime.samePart(p.ref, playing));
+        base = known ? known.at : null;
+    } else base = dvrState.activeAt;
+    if (base == null || !Number.isFinite(Number(base))) return 'unknown';
+    const at = Number(base) + local;
+    return at >= 0 ? Math.round(at * 10) / 10 : 'unknown';
+}
+
 // Server cuts the clip from its own live recording — no client encoding/upload.
 // Returns 'ok' | 'no_recording' | 'handled'. Shows escalating progress while the cut is
 // slow, and auto-retries once when the recording is just spinning back up (e.g. after a
 // server restart). Caller owns busy/in-flight state.
-async function _serverLiveClipAttempt(isRetry) {
+async function _serverLiveClipAttempt(isRetry, by) {
     let slow1, slow2;
     const startProgress = (label) => {
         toast(label, 'info');
@@ -4794,12 +4858,13 @@ async function _serverLiveClipAttempt(isRetry) {
     };
     const clearSlow = () => { clearTimeout(slow1); clearTimeout(slow2); };
     startProgress(isRetry ? 'Retrying clip…' : 'Creating clip…');
+    const playhead = _clipPlayhead();
     try {
         const token = localStorage.getItem('token');
         const resp = await fetch('/api/vods/clips', {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream' }),
+            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream', ...(playhead != null ? { playhead } : {}) }),
         });
         const data = await resp.json().catch(() => ({}));
         clearSlow();
@@ -4808,7 +4873,7 @@ async function _serverLiveClipAttempt(isRetry) {
             if (data.recording_starting && !isRetry) {
                 toast('Recording is warming up — retrying in a few seconds…', 'info');
                 await new Promise(r => setTimeout(r, 5000));
-                return _serverLiveClipAttempt(true);
+                return _serverLiveClipAttempt(true, by);
             }
             if (data.no_recording) return 'no_recording'; // caller falls back to the browser buffer
             if (resp.status === 429) { toast(data.error || 'You are clipping too fast — wait a moment', 'warning'); return 'handled'; }
@@ -4818,13 +4883,18 @@ async function _serverLiveClipAttempt(isRetry) {
         const clip = data.clip || {};
         const clipId = clip.id;
         const dedup = data.deduplicated || clip.deduplicated;
-        if (dedup) toast('That moment is already clipped — opening it', 'info');
-        if (clipId && clip.job_id && clip.status === 'processing' && !dedup && window.OVClipJobs) {
-            toast('Clip created — cutting it on the server…', 'success');
-            _followClipCut(clipId, clip.job_id);
+        // 202: Media still has to make it (a cut, or `pending`: it waits for the recording's parts). Follow that job, also
+        // for a repeat of a clip still being made, rather than open the editor on a clip that is not there yet.
+        const jobId = data.job_id || (clip.status === 'processing' ? clip.job_id : null);
+        const pending = data.pending === true || clip.pending === true;
+        if (clipId && jobId && window.OVClipJobs) {
+            if (pending) toast(dedup ? 'That moment is already clipped. It is still waiting for the recording.' : 'Clip saved. It waits for the recording to be ready, which can take a while. We will tell you when it is done.', 'info');
+            else toast(dedup ? 'That moment is already clipped — still cutting it…' : 'Clip created — cutting it on the server…', 'success');
+            _followClipCut(clipId, jobId, by, pending);
         } else {
+            if (dedup) toast('That moment is already clipped — opening it', 'info');
             if (!dedup) toast('Clip created! — Trim & title it', 'success');
-            if (clipId) openClipTrimEditor(clipId);
+            if (clipId) openClipTrimEditor(clipId, by);
         }
         return 'ok';
     } catch (err) {
@@ -4835,13 +4905,18 @@ async function _serverLiveClipAttempt(isRetry) {
 }
 
 // A clip the server cuts (Media's clip.cut job, WS-G task 3): follow the job, then open the trim editor.
-// A reload reattaches: ov-clip-jobs.js keeps the pending cut and initPlayer resumes it.
+// A reload reattaches: ov-clip-jobs.js keeps the pending cut and who started it, and initPlayer resumes it; one kept
+// without its starter (from before 12-22) says it is ready but opens no editor (it is in the starter's clips).
 const _clipCutHandlers = {
-    onReady: (clip) => { toast('Your clip is ready — Trim & title it', 'success'); openClipTrimEditor(clip.id); },
+    onReady: (clip, cut) => {
+        if (!cut?.account) return toast('Your clip is ready', 'success');
+        toast('Your clip is ready — Trim & title it', 'success');
+        openClipTrimEditor(clip.id, cut.account);
+    },
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
-function _followClipCut(clipId, jobId) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers); }
+function _followClipCut(clipId, jobId, by, pending) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by, { pending: !!pending }); }
 // A trim saved in the clip editor is cut again on the server: its outcome is a toast only (the editor is done), also
 // when a reload resumes it (ov-clip-jobs.js keeps its kind, 'trim').
 const _clipTrimHandlers = {
@@ -4850,221 +4925,8 @@ const _clipTrimHandlers = {
     onRetry: (job) => _clipCutHandlers.onRetry(job),
 };
 
-/**
- * Show a modal prompt for the user to title their clip after creation.
- * @param {number} clipId - The newly created clip's ID
- */
-function promptClipTitle(clipId) {
-    // Exit fullscreen first — the browser top layer hides body-appended overlays
-    const showOverlay = () => {
-        const overlay = document.createElement('div');
-        overlay.id = 'clip-title-overlay';
-        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:10000;display:flex;align-items:center;justify-content:center;';
-        _buildClipTitleModal(overlay, clipId);
-    };
-    if (document.fullscreenElement) {
-        document.exitFullscreen().then(showOverlay).catch(showOverlay);
-    } else {
-        showOverlay();
-    }
-}
-
-function _buildClipTitleModal(overlay, clipId) {
-    const modal = document.createElement('div');
-    modal.style.cssText = 'background:var(--bg-card);border:1px solid var(--border, #333);border-radius:12px;padding:24px;max-width:400px;width:90%;text-align:center;';
-    modal.innerHTML = `
-        <h3 style="margin:0 0 8px 0"><i class="fa-solid fa-scissors"></i> Name Your Clip</h3>
-        <p style="margin:0 0 16px 0;opacity:0.7;font-size:0.9rem">Say what happened, or skip it and the AI names it from what was said and shown.</p>
-        <input type="text" id="live-clip-title-input" class="form-input" placeholder="What happened?" aria-label="Clip name"
-               maxlength="200" style="width:100%;box-sizing:border-box;margin-bottom:16px;font-size:1rem;padding:10px 12px">
-        <div style="display:flex;gap:8px;justify-content:center">
-            <button id="live-clip-title-save" class="btn btn-primary" style="flex:1">
-                <i class="fa-solid fa-check"></i> Save Title
-            </button>
-            <button id="live-clip-title-skip" class="btn" style="flex:0.6;opacity:0.7">
-                Skip
-            </button>
-        </div>
-    `;
-    overlay.appendChild(modal);
-    document.body.appendChild(overlay);
-
-    const input = document.getElementById('live-clip-title-input');
-    input.focus();
-
-    const saveTitle = async () => {
-        const title = input.value.trim();
-        if (!title) return skip();   // nothing typed: the AI names it (server/ai/clip-title.js)
-        try {
-            const token = localStorage.getItem('token');
-            const resp = await fetch(`/api/clips/${clipId}/title`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                body: JSON.stringify({ title }),
-            });
-            if (!resp.ok) throw new Error('Failed to save');
-            toast('Clip titled!', 'success');
-        } catch (err) {
-            toast('Failed to save title: ' + err.message, 'error');
-        }
-        overlay.remove();
-    };
-
-    const skip = () => { overlay.remove(); toast('Skipped: the AI will name it', 'info'); };
-
-    document.getElementById('live-clip-title-save').onclick = saveTitle;
-    document.getElementById('live-clip-title-skip').onclick = skip;
-    input.onkeydown = (e) => { if (e.key === 'Enter') saveTitle(); if (e.key === 'Escape') skip(); };
-    overlay.onclick = (e) => { if (e.target === overlay) skip(); };
-}
-
-// Preview/trim reuses the clip ID; Media stores only the final cut. No preview or source means title-only.
-async function openClipTrimEditor(clipId) {
-    let clip;
-    try {
-        const token = localStorage.getItem('token');
-        const resp = await fetch(`/api/clips/${clipId}`, token ? { headers: { 'Authorization': `Bearer ${token}` } } : undefined);
-        const data = await resp.json().catch(() => ({}));
-        clip = data.clip;
-    } catch { /* */ }
-    if (!clip || !clip.file_path || !clip.vod_id || !(clip.duration_seconds > 0)) {
-        // Can't preview or trim — fall back to the simple title prompt.
-        return promptClipTitle(clipId);
-    }
-    const dur = Number(clip.duration_seconds);
-
-    const show = () => _buildClipTrimModal(clipId, dur, clip.title || '');
-    if (document.fullscreenElement) document.exitFullscreen().then(show).catch(show);
-    else show();
-}
-
-function _buildClipTrimModal(clipId, dur, defaultTitle) {
-    const fmt = (s) => {
-        s = Math.max(0, s);
-        const m = Math.floor(s / 60);
-        const sec = (s % 60).toFixed(1).padStart(4, '0');
-        return `${m}:${sec}`;
-    };
-
-    let startT = 0, endT = dur;
-
-    const overlay = document.createElement('div');
-    overlay.id = 'clip-trim-overlay';
-    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.78);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
-    const modal = document.createElement('div');
-    modal.style.cssText = 'background:var(--bg-card);border:1px solid var(--border,#333);border-radius:14px;padding:22px;max-width:600px;width:100%;box-sizing:border-box;max-height:92vh;overflow:auto;';
-    modal.innerHTML = `
-        <h3 style="margin:0 0 4px 0"><i class="fa-solid fa-scissors"></i> Trim &amp; Name Your Clip</h3>
-        <p style="margin:0 0 14px 0;opacity:0.7;font-size:0.88rem">Drag the handles to trim the start and end. Only the final cut is saved.</p>
-        <div style="position:relative;background:#000;border-radius:10px;overflow:hidden;margin-bottom:14px">
-            <video id="clip-trim-video" src="/api/clips/${Number(clipId)}/file" muted playsinline autoplay
-                   style="width:100%;max-height:46vh;display:block;background:#000"></video>
-        </div>
-        <div style="margin-bottom:10px">
-            <div id="clip-trim-track" style="position:relative;height:8px;border-radius:6px;background:var(--border,#333);margin:6px 2px 4px">
-                <div id="clip-trim-region" style="position:absolute;top:0;bottom:0;left:0;right:0;background:var(--accent,#8b5cf6);border-radius:6px;opacity:0.65"></div>
-            </div>
-            <div style="display:flex;justify-content:space-between;font-size:0.8rem;opacity:0.85;margin-bottom:8px">
-                <span>Start: <strong id="clip-trim-start-lbl">0:00.0</strong></span>
-                <span>Length: <strong id="clip-trim-len-lbl">${fmt(dur)}</strong></span>
-                <span>End: <strong id="clip-trim-end-lbl">${fmt(dur)}</strong></span>
-            </div>
-            <label style="display:block;font-size:0.78rem;opacity:0.7;margin:2px 0">Start</label>
-            <input type="range" id="clip-trim-start" min="0" max="${dur}" step="0.1" value="0" style="width:100%">
-            <label style="display:block;font-size:0.78rem;opacity:0.7;margin:6px 0 2px">End</label>
-            <input type="range" id="clip-trim-end" min="0" max="${dur}" step="0.1" value="${dur}" style="width:100%">
-        </div>
-        <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
-               maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
-        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
-            <button id="clip-trim-skip" class="btn" style="opacity:0.7">Skip</button>
-            <button id="clip-trim-save" class="btn btn-primary"><i class="fa-solid fa-check"></i> Save Clip</button>
-        </div>
-    `;
-    overlay.appendChild(modal);
-    document.body.appendChild(overlay);
-
-    const video = modal.querySelector('#clip-trim-video');
-    const startSl = modal.querySelector('#clip-trim-start');
-    const endSl = modal.querySelector('#clip-trim-end');
-    const region = modal.querySelector('#clip-trim-region');
-    const startLbl = modal.querySelector('#clip-trim-start-lbl');
-    const endLbl = modal.querySelector('#clip-trim-end-lbl');
-    const lenLbl = modal.querySelector('#clip-trim-len-lbl');
-    const titleInput = modal.querySelector('#clip-trim-title');
-    const saveBtn = modal.querySelector('#clip-trim-save');
-    const skipBtn = modal.querySelector('#clip-trim-skip');
-    // A default name (a Clip button's, or "Clip: <stream title>") stays out of the box: empty means the AI names it.
-    if (defaultTitle && !/^(clip from stream|untitled clip|clip: .*)$/i.test(defaultTitle.trim())) titleInput.value = defaultTitle;
-
-    const MIN_LEN = 1;
-    const refresh = () => {
-        startLbl.textContent = fmt(startT);
-        endLbl.textContent = fmt(endT);
-        lenLbl.textContent = fmt(endT - startT);
-        region.style.left = (dur > 0 ? (startT / dur) * 100 : 0) + '%';
-        region.style.right = (dur > 0 ? (1 - endT / dur) * 100 : 0) + '%';
-    };
-    refresh();
-
-    startSl.addEventListener('input', () => {
-        startT = parseFloat(startSl.value);
-        if (startT > endT - MIN_LEN) { startT = Math.max(0, endT - MIN_LEN); startSl.value = startT; }
-        try { video.currentTime = startT; } catch { /* */ }
-        refresh();
-    });
-    endSl.addEventListener('input', () => {
-        endT = parseFloat(endSl.value);
-        if (endT < startT + MIN_LEN) { endT = Math.min(dur, startT + MIN_LEN); endSl.value = endT; }
-        try { video.currentTime = Math.max(startT, endT - 0.15); } catch { /* */ }
-        refresh();
-    });
-
-    // Loop playback within the selected [start, end] window.
-    video.addEventListener('timeupdate', () => {
-        if (video.currentTime >= endT - 0.04 || video.currentTime < startT - 0.4) {
-            try { video.currentTime = startT; } catch { /* */ }
-        }
-    });
-    video.play().catch(() => {});
-
-    const close = () => { try { video.pause(); } catch {} overlay.remove(); };
-
-    const doSave = async () => {
-        // Enter in the title field also saves: a second press while the first save runs would trim the narrowed clip again.
-        if (saveBtn.disabled) return;
-        const title = titleInput.value.trim();
-        saveBtn.disabled = true;
-        saveBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Saving...';
-        try {
-            const token = localStorage.getItem('token');
-            const resp = await fetch(`/api/clips/${clipId}/trim`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                body: JSON.stringify({ start: startT, end: endT, title }),
-            });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok) throw new Error(data.error || 'Failed to save');
-            close();
-            // A trim is cut again on the server: follow that cut like the first one.
-            if (data.job_id && window.OVClipJobs) {
-                toast('Saving your trimmed clip…', 'info');
-                window.OVClipJobs.follow(clipId, data.job_id, _clipTrimHandlers, 'trim');
-            } else {
-                toast(data.unchanged ? 'Clip saved!' : 'Clip trimmed & saved!', 'success');
-            }
-        } catch (err) {
-            toast('Failed to save clip: ' + (err.message || 'error'), 'error');
-            saveBtn.disabled = false;
-            saveBtn.innerHTML = '<i class="fa-solid fa-check"></i> Save Clip';
-        }
-    };
-
-    saveBtn.onclick = doSave;
-    skipBtn.onclick = close;
-    titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') close(); };
-    overlay.onclick = (e) => { if (e.target === overlay) close(); };
-}
+// The clip editor (openClipTrimEditor: trim, name, Save, Skip, Delete) is public/js/clip-editor.js, loaded with the
+// player on the site's pages; the embed and the popout, which cannot clip, do not carry it.
 
 /** Whether this browser lets a page set a media element's volume (an iPhone's Safari does not: only mute). */
 function _volumeSettable() {
@@ -5210,10 +5072,24 @@ function _renderLiveCaption(msg) {
         if (!player._ovCaptions) return;
     }
     const span = (+msg.t1_ms || 0) - (+msg.t0_ms || 0);
-    try { player._ovCaptions.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 }); } catch { /* captions never break playback */ }
+    // The words' language (what the server decoded in) on each cue's own card, so a screen reader voices it in
+    // that language: the renderer repaints its cards untagged, so each paint is tagged from the cue it shows.
+    // No valid tag, or one text in two languages, is lang="" (unknown), never a neighbour's tag.
+    const lang = typeof msg.lang === 'string' && /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(msg.lang) ? msg.lang.toLowerCase() : '';
+    try {
+        const cap = player._ovCaptions;
+        cap.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 });
+        const cues = cap.cues();
+        cues[cues.length - 1].lang = lang;
+        const lines = cap.element.querySelector('.ovc-lines');
+        const tag = () => { for (const card of lines.children) { let l; for (const c of cap.cues()) if (c.text === card.textContent) l = l === undefined || l === c.lang ? c.lang : ''; card.lang = l || ''; } };
+        if (!cap._ovLang) (cap._ovLang = new MutationObserver(tag)).observe(lines, { childList: true });
+        tag();
+    } catch { /* captions never break playback */ }
 }
 
 function destroyPlayer() {
+    try { window.OVLiveStreamOffers?.stop(); } catch {}
     if (player && player._ovCaptions) { try { player._ovCaptions.destroy(); } catch { /* already gone */ } if (player) player._ovCaptions = null; }
     _ovViewsStop();
     { const ovV = document.getElementById('video-element'); if (ovV) ovV.removeAttribute('data-ov-view'); }
@@ -5485,8 +5361,11 @@ async function _streamHealthRows() {
     if (!sid) return [];
     if (!_statsHealth || _statsHealth.id !== sid || Date.now() - _statsHealth.at > 10000) {
         _statsHealth = { id: sid, at: Date.now(), data: _statsHealth && _statsHealth.id === sid ? _statsHealth.data : null };
+        // The slot's name (?slot=): a named unlisted stream's health answers only a read that names it.
+        const sd = typeof currentStreamData !== 'undefined' ? currentStreamData : null;
+        const ask = sd && Number(sd.id) === Number(sid) && sd.managed_stream_slug ? `?slot=${encodeURIComponent(sd.managed_stream_slug)}` : '';
         try {
-            const r = await fetch(`/api/streams/${encodeURIComponent(sid)}/health`, { credentials: 'same-origin' });
+            const r = await fetch(`/api/streams/${encodeURIComponent(sid)}/health${ask}`, { credentials: 'same-origin' });
             if (r.ok) _statsHealth.data = await r.json();
         } catch { /* the last answer stands */ }
     }

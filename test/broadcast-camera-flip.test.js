@@ -194,7 +194,7 @@ function fakeStream(tracks) {
             _bcCamDiag: () => {}, _stopBroadcastLight: () => order.push('light watch stopped'),
         };
         vm.createContext(ctx);
-        vm.runInContext([extract(bc, '_holdVodInput'), extract(bc, '_bcWaitTrackFrames'), extract(bc, '_switchActiveCamera'), extract(bc, '_switchActiveCameraNow')].join('\n'), ctx);
+        vm.runInContext([extract(bc, '_holdVodInput'), extract(bc, '_bcWaitTrackFrames'), extract(bc, '_switchActiveCamera'), extract(bc, '_switchActiveCameraNow'), extract(bc, '_bcHoldSwitches')].join('\n'), ctx);
         await ctx._switchActiveCamera('back');
 
         const v = asked[0].video;

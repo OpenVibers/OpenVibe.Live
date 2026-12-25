@@ -129,7 +129,7 @@ const track = { kind: 'video' };
         };
         vm.createContext(ctx);
         const consts = ['VOD_ASK_TRIES', 'VOD_ASK_EVERY_MS', 'VOD_WATCH_EVERY_MS'].map((n) => new RegExp(`const ${n} = [^;]+;`).exec(bc)[0]).join('\n');
-        vm.runInContext(`${consts}\n${extract(bc, 'startVodRecording')}\n${extract(bc, '_vodAskServer')}`, ctx);
+        vm.runInContext(`${consts}\n${extract(bc, 'startVodRecording')}\n${extract(bc, '_vodAskServer')}\n${extract(bc, '_bcHoldSwitches')}`, ctx);
         ctx.startVodRecording(7);
         ctx.startVodRecording(7);   // a second start while asking (a media recovery) waits for the answer
         for (let i = 0; i < 10 && answers.length; i++) {

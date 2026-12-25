@@ -14,6 +14,7 @@
 'use strict';
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
+const { categorySql } = require('../streaming/category');
 
 const ROTATE_MS = 24 * 60 * 60 * 1000;      // a new star every day
 const CHECK_MS = 30 * 60 * 1000;            // how often the job looks at the clock
@@ -43,7 +44,7 @@ async function candidates() {
                (SELECT COUNT(*) FROM follows f WHERE f.streamer_id = u.id) AS followers,
                (SELECT COUNT(*) FROM rundown_segments r WHERE r.user_id = u.id AND r.status = 'live' AND r.said_at >= datetime('now', ?)) AS takes,
                (SELECT COALESCE(so.overview_short, so.overview) FROM streamer_overviews so WHERE so.user_id = u.id) AS overview,
-               (SELECT ch.ai_category FROM channels ch WHERE ch.user_id = u.id) AS category
+               (SELECT ${categorySql('ch')} FROM channels ch WHERE ch.user_id = u.id) AS category
         FROM users u JOIN streams s ON s.user_id = u.id
         WHERE s.started_at >= datetime('now', ?) AND COALESCE(u.is_banned, 0) = 0
         GROUP BY u.id

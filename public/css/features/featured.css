@@ -15,9 +15,9 @@
 .hf-media img.hf-frame { object-fit: cover; transition: opacity var(--ov-dur-4, 0.5s); }
 .hf-media.is-switching video, .hf-media.is-switching canvas, .hf-media.is-switching img.hf-frame { opacity: 0; }
 .hf-media video, .hf-media canvas { transition: opacity var(--ov-dur-3, 0.4s); }
-/* An HLS preview waiting for its first frame is not drawn (its black box would cover the live still); it appears in the same
-   task the still is taken away (home-featured.js attemptHls/startPlayer). */
-.hf-media video.hf-pending { visibility: hidden; }
+/* An HLS or JSMPEG preview waiting for its first frame is not drawn (its black box would cover the live still); it appears in the same
+   task the still is taken away (home-featured.js attemptHls/playJsmpeg/startPlayer). */
+.hf-media video.hf-pending, .hf-media canvas.hf-pending { visibility: hidden; }
 .hf-poster { position: absolute; inset: 0; background-size: cover; background-position: center; filter: blur(14px) saturate(1.2); transform: scale(1.1); opacity: 0.55; }
 /* What rides on the picture: the top row (live, watching, frames, then sound and hide at the end) and the caption. */
 .hf-top { position: absolute; top: 10px; left: 10px; right: 10px; z-index: 2; display: flex; align-items: flex-start; flex-wrap: wrap; gap: 6px; pointer-events: none; }

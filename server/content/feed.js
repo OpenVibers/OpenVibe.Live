@@ -21,7 +21,9 @@ const { viewTotal } = require('../media-proxy/views-shape');
  *
  * Privacy: public items only. Media lists without include_private (is_public = 1), Community lists
  * for an anonymous service call (public, not burn-after-read), and each row is checked again here
- * (lookups.isPublic) before it is shown. Items of banned accounts are left out.
+ * (lookups.isPublic) before it is shown. Items of banned accounts are left out. What the AI made from a recording
+ * (Moments) also follows that recording as it is now (media-proxy/recording-shown.js): once the recording is
+ * private, link-only, people-only or gone, or Media cannot say, its auto-clips, frames and recaps leave the feed.
  *
  * Paging: `cursor` carries each source's offset (and, for Top, the window's start, so a window
  * does not slide while someone scrolls). A page fetches the next `limit + SLACK` rows of every
@@ -39,6 +41,8 @@ const db = require('../db/database');
 const media = require('../media-client');
 const pastesClient = require('../pastes-client');
 const lookups = require('../media-proxy/lookups');
+const shownNow = require('../media-proxy/recording-shown');
+const hiddenStreams = require('../media-proxy/hidden-streams');
 const { videoUrl } = require('../web/video-url');
 const { publicFeedItem } = require('../web/serializers');
 
@@ -147,6 +151,7 @@ async function clipItem(c, { ai }) {
     if (!lookups.isPublic(c)) return null;
     if (c.status && c.status !== 'ready') return null;
     if (!!c.auto_generated !== ai) return null;   // an upstream that ignored the filter never mixes the feeds
+    if (ai && !await shownNow.vodShown(c.vod_id)) return null;
     const channelOwner = await userById(c.channel_user_id != null ? c.channel_user_id : c.user_id);
     const creator = await userById(c.user_id);
     if (banned(channelOwner) || banned(creator)) return null;
@@ -174,6 +179,7 @@ async function pasteItem(p, { ai }) {
     if (!p || p.visibility !== 'public' || p.burn_after_read) return null;
     if ((p.origin === 'ai') !== ai) return null;
     const meta = parseJson(p.metadata) || {};
+    if (ai && !await aiPasteShown(p, meta)) return null;
     let channel = null;
     if (ai) {
         // AI pastes have no author; they belong to the stream they came from.
@@ -210,9 +216,23 @@ async function pasteItem(p, { ai }) {
     };
 }
 
+/** An AI frame from a recording follows that recording; one caught live follows every recorded part of its stream. */
+async function aiPasteShown(p, meta) {
+    const link = typeof meta.vod_link === 'string' ? meta.vod_link.match(/^\/vod\/(\d+)/) : null;
+    const ids = [meta.vod_id, link && link[1]].filter((id) => id != null && id !== '');
+    const sid = p.stream_id != null ? p.stream_id : meta.stream_id;
+    // A frame named by its recording also leaves with a stream strangers may not watch (media-proxy/hidden-streams.js).
+    if (ids.length) return (await shownNow.vodsShown(ids)).size === new Set(ids.map(Number)).size && !(sid != null && await hiddenStreams.isHidden(sid).catch(() => true));
+    return await shownNow.streamShown(sid);
+}
+
 async function recapItem(r) {
     const j = parseJson(r.json);
     if (!j || !j.write || !j.stream) return null;
+    // The write-up and its frame come from the stream's recording: shown while all of it is public.
+    if (!await shownNow.streamShown(r.stream_id, j.vod && j.vod.id != null ? [j.vod.id] : [])) return null;
+    // And every part of the broadcast, and the report's own Rundown audience, as the recap pages decide it.
+    if (!await require('../recap/recap').shownToEveryone(r.stream_id, { exact: true })) return null;
     const owner = await userById(r.user_id);
     if (!owner || banned(owner)) return null;
     return {
@@ -449,6 +469,6 @@ async function page(feed, query = {}) {
     };
 }
 
-function _reset() { _pages.clear(); _users.clear(); }
+function _reset() { _pages.clear(); _users.clear(); shownNow._reset(); }
 
 module.exports = { page, parseQuery, FeedError, FEEDS, WINDOWS, SOURCES, DEADLINE_MS, _reset, _items: { vodItem, clipItem, pasteItem, recapItem } };
