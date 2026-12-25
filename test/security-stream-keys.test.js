@@ -101,6 +101,10 @@ const SEED = `(async () => {
     return { ids: { owner, fan, peer, mod, admin, channel: ch.id, slot, slot2, live, ended }, out };
 })()`;
 
+// A request that gets no full answer in this long is one the walk names (a cold first render of the
+// home page takes over a second on its own, and four walks run at once).
+const TIMEOUT_MS = 10000;
+
 function hits(text, needles) {
     return Object.entries(needles).filter(([, v]) => v && String(text).includes(v)).map(([k]) => k);
 }
@@ -170,31 +174,35 @@ function hits(text, needles) {
         namespace: ['live.site_settings'], kind: ['user'], idOrSlug: ['default'], metric: ['viewers'], name: ['whip'],
         ip: ['127.0.0.1'], commentId: [1],
     };
-    const values = (n) => byName[n] || numeric;
-    const paths = crawl.getPaths(srv, values, {
-        query: `q=keyowner&username=keyowner&user_id=${ids.owner}&stream_id=${ids.live}&managed_stream_id=${ids.slot}`,
-        // The pages (SPA fallback + server-rendered SEO), which the route list shows only as '*'.
-        extra: ['/', '/@keyowner', '/@keyowner/main', '/@keyowner/relay', `/stream/${ids.live}`, `/recap/${ids.live}`, '/dashboard',
-            '/broadcast', '/broadcast/main', '/search?q=keyowner', '/content', '/moments', '/sitemap.xml', '/llms.txt', '/robots.txt',
-            `/overlay/chat/keyowner/${ids.slot}`, '/obs/chat/keyowner', `/popout/${ids.live}`, '/kiosk'],
-    });
-
-    console.log(`stream keys: ${paths.length} GET paths from ${srv.routes.length} routes, as ${Object.keys(people).length} people who are not the owner`);
+    const params = (n) => byName[n] || numeric;
+    // The pages (SPA fallback + server-rendered SEO), which the route list shows only as '*'.
+    const pageList = ['/', '/@keyowner', '/@keyowner/main', '/@keyowner/relay', `/stream/${ids.live}`, `/recap/${ids.live}`, '/dashboard',
+        '/broadcast', '/broadcast/main', '/search', '/content', '/moments', '/sitemap.xml', '/llms.txt', '/robots.txt',
+        `/overlay/chat/keyowner/${ids.slot}`, '/obs/chat/keyowner', `/popout/${ids.live}`, '/kiosk'];
+    const query = `q=keyowner&username=keyowner&user_id=${ids.owner}&stream_id=${ids.live}&managed_stream_id=${ids.slot}`;
+    const identities = Object.fromEntries(Object.entries(people).map(([who, headers]) => [who, { headers }]));
+    // Everyone else's own key is a secret to each person too, except their own.
     const own = { viewer: 'fan', 'another streamer': 'peer', 'global mod': 'mod', admin: 'admin' };
-    const logs = crawl.captureLogs();
-    let result;
-    try {
-        // Everyone else's own key is a secret to each person too, except their own.
-        result = await crawl.crawlAll(srv, paths, people, (who) => Object.fromEntries(Object.entries(K).filter(([k]) => k !== own[who])));
-    } finally { logs.stop(); }
-    const { found, answered } = result;
-    console.log(`  (answers: ${JSON.stringify(result.statuses)}; held open past the timeout: ${result.timedOut.join(', ') || 'none'})`);
+    const secrets = (who) => Object.fromEntries(Object.entries(K).filter(([k]) => k !== own[who]));
+    const site = crawl.pages(srv, pageList);
+    const runs = [];
+    for (const app of [srv.app, site]) {
+        for (const q of ['', query]) runs.push({ app, identities, secrets, fixtures: { params, query: q }, writes: false, timeoutMs: TIMEOUT_MS });
+    }
 
-    await check('the crawl reached the server (most requests answered)', () => {
-        assert.ok(answered > paths.length * 4, `${answered} answers for ${paths.length * 5} requests`);
+    const logs = crawl.captureLogs();
+    let reports;
+    try { reports = await crawl.walk(srv, runs); } finally { logs.stop(); }
+    const result = crawl.findings(reports);
+    console.log(`stream keys: ${result.cells} requests (${reports[0].routes.length} GET routes and ${pageList.length} pages, with and without a query) as ${Object.keys(people).length} people who are not the owner`);
+    console.log(`  (answers: ${JSON.stringify(result.statuses)})`);
+
+    await check('every route and page was asked as every person, and every answer was read in full', () => {
+        for (const r of reports) assert.deepStrictEqual(r.identities, Object.keys(people));
+        assert.deepStrictEqual(result.unanswered, []);
     });
     await check('no GET route or page shows the owner\'s credentials (or anyone else\'s) to anonymous, a viewer, another streamer, a mod or an admin', () => {
-        assert.deepStrictEqual(found, []);
+        assert.deepStrictEqual(result.leaks, []);
     });
     await check('no log line written while serving those requests contains a credential', () => {
         const bad = logs.lines.filter((l) => hits(l, K).length).map((l) => `${hits(l, K).join(',')}: ${l.slice(0, 200)}`);

@@ -65,6 +65,11 @@ process.env.NODE_ENV = 'test';
         db.get = async (sql) => { statements.push(sql); return null; };
         assert.strictEqual(await auth.resolveNetworkUserReadOnly({ sub: '999', subject_id: subject }), null,
             'an unlinked person is not created by a read');
+        // A link read that fails is not "signed out": it throws, so the ban page answers "try again" (main's rule,
+        // test/banned-page-stalled-db.test.js); optionalAuthReadOnly catches it and leaves the request anonymous.
+        db.get = async () => { throw new Error('connection refused'); };
+        await assert.rejects(auth.resolveNetworkUserReadOnly({ sub: '100', subject_id: subject }), /connection refused/,
+            'a failed link read throws instead of answering null');
         assert.strictEqual(writes, 0);
     } finally {
         db.get = original.get; db.getUserById = original.getUserById; db.run = original.run;

@@ -127,16 +127,14 @@ async function resolveNetworkUserReadOnly(decoded) {
     const id = String(decoded.sub ?? decoded.id ?? '');
     const sid = decoded.subject_id;
     if (!id || (decoded.id != null && String(decoded.id) !== id) || (sid != null && !SUBJECT_RE.test(String(sid)))) return null;
-    let row;
-    try {
-        // Check conflicts against both the stored subject and the incoming token subject: a legacy link with a
-        // null subject must not let a token claim a subject another linked account already holds.
-        row = await db.get(`SELECT l.user_id, l.subject_id,
-            EXISTS(SELECT 1 FROM linked_accounts other WHERE other.service = 'network'
-            AND other.id != l.id AND (other.user_id = l.user_id OR other.subject_id = l.subject_id
-            OR other.subject_id = ?)) AS ambiguous
-            FROM linked_accounts l WHERE l.service = 'network' AND l.service_user_id = ?`, [sid || null, id]);
-    } catch { return null; }
+    // Check conflicts against both the stored subject and the incoming token subject: a legacy link with a
+    // null subject must not let a token claim a subject another linked account already holds. A failed read throws
+    // (like resolveNetworkUser): the ban page answers "try again" for it, never "signed out".
+    const row = await db.get(`SELECT l.user_id, l.subject_id,
+        EXISTS(SELECT 1 FROM linked_accounts other WHERE other.service = 'network'
+        AND other.id != l.id AND (other.user_id = l.user_id OR other.subject_id = l.subject_id
+        OR other.subject_id = ?)) AS ambiguous
+        FROM linked_accounts l WHERE l.service = 'network' AND l.service_user_id = ?`, [sid || null, id]);
     if (!row || row.ambiguous || (row.subject_id && sid && row.subject_id !== sid)) return null;
     const user = await db.getUserById(row.user_id);
     // Preserve the banned row: each caller enforces its own rule (/banned needs the row to set the cookie;
@@ -472,6 +470,16 @@ async function authenticateWs(token) {
 }
 
 /**
+ * A socket write (publishing a picture) by a user from authenticateWs: a person's sign-in may, an hbt_ API token only
+ * with the scope of that area, as apiTokenAllows asks of a REST write. Without this an old control-only token, or a
+ * chat bot's `chat, read` token, could take over its owner's live picture.
+ */
+function wsTokenAllows(user, scope) {
+    if (!user || user._authSource !== 'api_token') return true;
+    return Array.isArray(user.scopes) && user.scopes.includes(scope);
+}
+
+/**
  * Reload the openvibe.network public key (e.g., after key rotation)
  */
 function reloadNetworkKey() {
@@ -480,6 +488,7 @@ function reloadNetworkKey() {
 
 module.exports = {
     apiTokenAllows,
+    wsTokenAllows,
     verifyToken,
     verifyTokenWithReason,
     getNetworkIssuer,

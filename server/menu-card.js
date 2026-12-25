@@ -6,7 +6,7 @@
 // nobody live the card is still published, with no items, and Network skips it. The file is public and CORS *,
 // cached for 30 seconds (the card's ttl) so the home page's polling never hits the streams table.
 //
-// Only what GET /api/streams already shows anonymously is read: getLiveStreams() rows, with the 18+ channels
+// Only what GET /api/streams already shows anonymously is read: getListedStreams() rows, with the 18+ channels
 // the home page leaves out, capped at the schema's six items. No ingest key, channel ZIP or owner field is
 // copied into the card — the items are built field by field. An entry carries the stream's own thumbnail when
 // there is one (https on openvibe.live or an openvibe.* host); a stream without a picture gets no image.
@@ -82,7 +82,7 @@ function cardFrom(rows, at = Date.now()) {
  * database; the running server uses the defaults.
  */
 function createMenuCard({ load = async () => {
-    const rows = require('./streaming/media-seen').withMedia(await db.getLiveStreams());
+    const rows = require('./streaming/media-seen').withMedia(await db.getListedStreams());
     await require('./streaming/viewer-totals').attach(rows).catch(() => {});
     return rows;
 }, now = Date.now } = {}) {

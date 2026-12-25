@@ -11,7 +11,7 @@ let activeStreams = [];
    (so the dashboard paints instantly and only does the work you look at). Other
    modules (e.g. moderation) register their loader on window._dashTabLoaders. */
 const _DASH_TAB_CARDS = {
-    home:       ['dash-card-profile', 'dash-card-schedule', 'dash-card-ai-derivation', 'dash-card-offline'],
+    home:       ['dash-card-profile', 'dash-card-views-share', 'dash-card-schedule', 'dash-card-ai-derivation', 'dash-card-offline'],
     chatai:     ['dash-card-vibe', 'dash-aibot-card', 'dash-bench-stream', 'dash-card-chatlogs'],
     // 12-16 (the owner: "their own overlays tab"): everything you add to OBS or a phone app as a browser source.
     overlays:   ['dash-card-ovl-guide', 'dash-card-overlay', 'dash-card-viewers', 'dash-card-alerts', 'dash-card-scenes'],
@@ -102,7 +102,7 @@ window.switchDashTab = switchDashTab;
 
 // Per-tab loaders (guarded so a missing fn never breaks the tab).
 function _call(name) { try { if (typeof window[name] === 'function') window[name](); } catch (e) { console.warn('[dash]', name, e); } }
-window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
+window._dashTabLoaders.home = () => { _call('loadDashViewsCard'); _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadAiRemovalStatus'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
 window._dashTabLoaders.chatai = () => { _call('loadAiViewers'); loadDashVibe(); };
 window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); };
 
@@ -281,6 +281,51 @@ async function loadDashSchedule() {
         if (e.status === 'live') { const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'Live'; li.append(b); }
         list.append(li);
     }
+}
+
+/* The share card (plan card 56): Report's rounded card for the creator's last 30 days, from GET /api/v1/views/card
+   (LIVE_DASHBOARD_SHARE_CARD, off: { card: null } and the card stays hidden). Only rounded words arrive ("12K+",
+   "Under 10"). A late answer paints nothing: another load began, the account changed, or the dashboard was left.
+   DOM nodes only; the Share button is the kit's, opened by the shared sheet, and sends Report's signed-out page. */
+let _dashViewsCardRun = 0;
+function _dashViewsCardHide() {
+    _dashViewsCardRun++;
+    const card = document.getElementById('dash-card-views-share');
+    if (card) card.hidden = true;
+}
+window.addEventListener('openvibe-auth-changed', _dashViewsCardHide);
+async function loadDashViewsCard() {
+    _dashViewsCardHide();
+    const run = _dashViewsCardRun;
+    const card = document.getElementById('dash-card-views-share');
+    const me = currentUser && currentUser.id;
+    if (!card || me == null) return;
+    let data = null;
+    try { data = await api('/v1/views/card'); } catch { data = null; }
+    if (run !== _dashViewsCardRun || !card.isConnected || !currentUser || currentUser.id !== me) return;
+    const c = data && data.card;
+    if (!c || !Array.isArray(c.figures) || !c.figures.length || !c.share) return;
+    const text = (v) => String(v == null ? '' : v);
+    document.getElementById('dash-vcard-who').textContent = text(c.who);
+    document.getElementById('dash-vcard-period').textContent = text(c.period);
+    const dl = document.getElementById('dash-vcard-figures');
+    dl.replaceChildren(...c.figures.map((f) => {
+        const row = document.createElement('div');
+        const dt = document.createElement('dt');
+        const dd = document.createElement('dd');
+        dt.textContent = text(f.label);
+        dd.textContent = text(f.value);
+        row.append(dt, dd);
+        return row;
+    }));
+    const actions = document.getElementById('dash-vcard-actions');
+    const report = document.getElementById('dash-vcard-report');
+    if (/^https:\/\/openvibe\.report\//.test(text(c.report_url))) report.href = c.report_url;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = shareButtonHtml({ url: text(c.share.url), title: text(c.share.title), text: text(c.share.text) });
+    actions.querySelectorAll('[data-ov-share-sheet]').forEach((b) => b.remove());
+    actions.prepend(tpl.content);
+    card.hidden = false;
 }
 
 async function loadDashboard() {
@@ -612,8 +657,9 @@ function showEndpointInfo(stream) {
 
     let info = '';
     if (proto === 'jsmpeg') {
-            const vp = stream.endpoint?.videoPort || stream.endpoint?.video_port || 9710;
-        info = `Protocol: JSMPEG\n\nFFmpeg command:\nffmpeg -i <source> \\\n  -f mpegts \\\n  -codec:v mpeg1video -b:v 800k -r 24 \\\n  -codec:a mp2 -ar 44100 -ac 1 -b:a 64k \\\n  http://${host}:${vp}/stream_key`;
+        const vp = stream.endpoint?.videoPort || stream.endpoint?.video_port || 9710;
+        const server = stream.endpoint?.wsUrl ? stream.endpoint.wsUrl.replace(/^ws/, 'http') : `http://${host}:${vp}`;
+        info = `Protocol: JSMPEG\n\nFFmpeg command:\nffmpeg -i <source> \\\n  -f mpegts \\\n  -codec:v mpeg1video -b:v 800k -r 24 \\\n  -codec:a mp2 -ar 44100 -ac 1 -b:a 64k \\\n  ${server}/stream_key`;
     } else if (proto === 'webrtc') {
         info = `Protocol: WebRTC\n\nUse the browser "Start Broadcasting" feature.\nYour webcam/screen will be shared via Mediasoup SFU.`;
     } else if (proto === 'rtmp') {
@@ -997,23 +1043,62 @@ function dashAiClipsGoPage(page) { dashAiClipsPage = page; loadDashAiClips(); }
 
 /* ── Recordings: the account's VOD and clip visibility, for every slot ───────
    channels.default_vod_visibility / default_clip_visibility; saving with apply_to_slots clears each slot's own choice
-   (managed_streams NULL = follow the account), so every slot follows. A slot can still pick its own under Go live. */
+   (managed_streams NULL = follow the account), so every slot follows. A slot can still pick its own under Go live.
+   The menus and Save stay off until the saved values are read (12-24): after a failed or timed-out read the menus
+   would show their Public default, and Save would have written that over every slot's own choice. */
+const _REC_VIS = ['public', 'unlisted', 'private'];
+let _recVisRead = 0;       // the newest read; an older one that answers late changes nothing
+let _recVisLoaded = false; // the menus show the saved values
+let _recVisSaving = false;
+function _recVisControls(on) {
+    for (const id of ['dash-vod-visibility', 'dash-clip-visibility', 'dash-recordings-save']) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !on;
+    }
+}
+/** The saved value from a channel row: null or missing on a real row means Public (the server reads it so); anything else is no answer. */
+function _recVisOf(ch, key) {
+    if (!ch || typeof ch !== 'object' || !(key in ch)) return null;
+    const v = ch[key];
+    if (v == null) return 'public';
+    return _REC_VIS.includes(v) ? v : null;
+}
 async function loadRecordingVisibility() {
     const vod = document.getElementById('dash-vod-visibility');
     const clip = document.getElementById('dash-clip-visibility');
+    const status = document.getElementById('dash-recordings-status');
     if (!vod || !clip) return;
+    const read = ++_recVisRead;
+    const me = typeof currentUser !== 'undefined' && currentUser ? currentUser.id : null;
+    _recVisLoaded = false;
+    _recVisControls(false);
+    let v = null, c = null;
     try {
         const data = await api('/streams/channel');
         const ch = (data && data.channel) || data || {};
-        vod.value = ch.default_vod_visibility || 'public';
-        clip.value = ch.default_clip_visibility || 'public';
-    } catch { /* keep Public */ }
+        v = _recVisOf(ch, 'default_vod_visibility');
+        c = _recVisOf(ch, 'default_clip_visibility');
+    } catch { /* said below */ }
+    const meNow = typeof currentUser !== 'undefined' && currentUser ? currentUser.id : null;
+    if (read !== _recVisRead || meNow !== me) return;
+    if (!v || !c) {
+        if (status) status.textContent = 'Could not load your recording settings, so Save is off. Reload the page to try again.';
+        return;
+    }
+    vod.value = v;
+    clip.value = c;
+    if (status) status.textContent = '';
+    _recVisLoaded = true;
+    _recVisControls(true);
 }
 async function saveRecordingVisibility() {
     const vod = document.getElementById('dash-vod-visibility');
     const clip = document.getElementById('dash-clip-visibility');
     const status = document.getElementById('dash-recordings-status');
-    if (!vod || !clip) return;
+    if (!vod || !clip || !_recVisLoaded || _recVisSaving) return;
+    const read = _recVisRead;
+    _recVisSaving = true;
+    _recVisControls(false);
     try {
         const out = await api('/streams/channel', { method: 'PUT', body: { default_vod_visibility: vod.value, default_clip_visibility: clip.value, apply_to_slots: 1 } });
         const n = Number(out && out.slots_following) || 0;
@@ -1022,6 +1107,10 @@ async function saveRecordingVisibility() {
         toast('Saved for every slot', 'success');
     } catch (e) {
         toast(e.message || 'Save failed', 'error');
+    } finally {
+        _recVisSaving = false;
+        // A read started while this saved owns the controls now.
+        if (read === _recVisRead && _recVisLoaded) _recVisControls(true);
     }
 }
 
@@ -1050,6 +1139,64 @@ async function saveAiDerivationSetting(box) {
     }
 }
 
+/* "Remove what's already there": the AI clips of my streams, through OpenVibe.Media like a normal delete
+   (/api/clips/my-stream/ai-removal). It says how many and asks once; the run goes on on the server, and coming back
+   (a reload, another tab) shows its count again. Clips a person made stay. */
+let _aiRemovalTimer = null;
+function _aiRemovalShow(run) {
+    const status = document.getElementById('dash-ai-remove-status');
+    const btn = document.getElementById('dash-ai-remove');
+    if (!status || !btn) return false;
+    const n = (k) => Number(run && run[k]) || 0;
+    const clips = (x) => `${x} AI clip${x === 1 ? '' : 's'}`;
+    const running = !!run && run.state === 'running';
+    btn.disabled = running;
+    if (!run) status.textContent = '';
+    else if (running) status.textContent = run.total == null ? 'Finding the AI clips…' : `Removing… ${n('removed') + n('kept') + n('failed')} of ${run.total}`;
+    else if (run.state === 'failed') status.textContent = `${n('removed') ? `Removed ${clips(n('removed'))}. ` : ''}${run.error || 'Stopped.'}`;
+    else status.textContent = `Removed ${clips(n('removed'))}.${n('failed') ? ` ${n('failed')} could not be removed just now: press again to try them again.` : ''}`;
+    return running;
+}
+async function loadAiRemovalStatus() {
+    clearTimeout(_aiRemovalTimer);
+    const me = currentUser && currentUser.id;
+    try {
+        const data = await api('/clips/my-stream/ai-removal');
+        if (!currentUser || currentUser.id !== me) return;
+        if (_aiRemovalShow(data && data.run)) { _aiRemovalTimer = setTimeout(loadAiRemovalStatus, 1500); return; }
+        if (data && data.run) {
+            loadDashAiMomentsCount();
+            if (document.getElementById('dash-ai-clips')?.childElementCount) loadDashAiClips();
+        }
+    } catch {
+        // A channel-less account, or the status could not be read: no status line, and the button stays usable.
+        const btn = document.getElementById('dash-ai-remove');
+        if (btn) btn.disabled = false;
+    }
+}
+async function removeAiClipsAlreadyMade(btn) {
+    if (!currentUser || btn.disabled) return;
+    const me = currentUser.id;
+    let following = false;   // the status line owns the button from here on
+    btn.disabled = true;
+    try {
+        const data = await api('/clips/my-stream/ai-removal?count=1');
+        if (data.run && data.run.state === 'running') { following = true; loadAiRemovalStatus(); return; }
+        const n = Number(data.count) || 0;
+        if (!n) { toast('There are no AI clips of your streams to remove', 'info'); return; }
+        if (!confirm(`Remove ${n} AI clip${n === 1 ? '' : 's'} cut from your streams? They go for good, with their pages. Clips people made stay.`)) return;
+        if (!currentUser || currentUser.id !== me) return;
+        const out = await api('/clips/my-stream/ai-removal', { method: 'POST', headers: { 'X-OV-Expected-Account': String(me) } });
+        following = true;
+        _aiRemovalShow(out && out.run);
+        loadAiRemovalStatus();
+    } catch (e) {
+        toast(e.message || 'Could not remove the AI clips', 'error');
+    } finally {
+        if (!following) btn.disabled = false;
+    }
+}
+
 /* ── Bot robot on the channel page (roadmap T15 R9) ──────────────────────────
    The card shows only when the channel JSON carries bot_embed (LIVE_BOT_EMBED on). Saving PUTs
    /api/streams/channel/<me>/bot; an empty id unbinds. */
@@ -1057,7 +1204,8 @@ async function loadBotEmbedSetting() {
     const card = document.getElementById('dash-card-bot-embed');
     if (!card || !currentUser) return;
     try {
-        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1`);
+        // mine=1: the streamer's own read, so a slot they made unlisted is in it too (migration 0078).
+        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1&mine=1`);
         const be = data && data.bot_embed;
         if (!be || !be.enabled) { card.style.display = 'none'; return; }
         document.getElementById('dash-bot-robot-id').value = be.robot_id || '';
@@ -1270,6 +1418,36 @@ const DASH_TOKEN_PRESET_FALLBACKS = Object.freeze([
     },
 ]);
 
+// Scopes no longer offered (server/auth/routes.js RETIRED_TOKEN_SCOPE_DEFINITIONS): an older token that has one still
+// works, and the list says what that scope does today.
+const DASH_TOKEN_RETIRED_SCOPE_FALLBACKS = Object.freeze([
+    { id: 'control', description: 'Retired on 2026-10-13, when robots moved to OpenVibe.Bot. It lets a token read, nothing more. To drive a robot, use OpenVibe.Bot\'s own API.', docs_url: 'https://openvibe.bot/docs' },
+    { id: 'vibe_coding_publish', description: 'Retired on 2026-10-24, when vibe coding feeds moved to OpenVibe.Chat. It lets a token read, nothing more.', docs_url: 'https://openvibe.chat/feeds' },
+]);
+let dashTokenRetiredScopes = DASH_TOKEN_RETIRED_SCOPE_FALLBACKS;
+
+function normalizeDashTokenRetiredScopes(definitions) {
+    const source = Array.isArray(definitions) && definitions.length ? definitions : DASH_TOKEN_RETIRED_SCOPE_FALLBACKS;
+    return source.map((definition) => ({
+        id: String(definition?.id || '').trim(),
+        description: String(definition?.description || '').trim(),
+        docs_url: /^https:\/\//.test(String(definition?.docs_url || '')) ? String(definition.docs_url) : '',
+    })).filter((definition) => definition.id);
+}
+
+// One token's scopes as the list shows them ("control (retired), read"), and the notes for the retired ones it holds.
+function dashTokenScopeSummary(scopes) {
+    const list = Array.isArray(scopes) ? scopes : [];
+    const retired = list.map((scope) => (dashTokenRetiredScopes || []).find((entry) => entry.id === scope)).filter(Boolean);
+    const text = list.map((scope) => retired.some((entry) => entry.id === scope) ? `${scope} (retired)` : scope).join(', ') || 'None';
+    return { text, retired };
+}
+
+function renderDashTokenRetiredNotes(retired) {
+    if (!retired.length) return '';
+    return retired.map((entry) => `<p class="muted" style="font-size:0.78rem;margin:8px 0 0"><strong>${esc(entry.id)}</strong>: ${esc(entry.description)}${entry.docs_url ? ` <a href="${esc(entry.docs_url)}" target="_blank" rel="noopener">${entry.id === 'control' ? 'OpenVibe.Bot API' : 'Read more'}</a>` : ''}</p>`).join('');
+}
+
 let dashTokenScopeDefinitions = DASH_TOKEN_SCOPE_FALLBACKS.map((definition) => ({ ...definition }));
 let dashTokenPresets = DASH_TOKEN_PRESET_FALLBACKS.map((preset) => ({ ...preset, scopes: [...preset.scopes] }));
 
@@ -1371,6 +1549,7 @@ async function loadDashTokens() {
         const data = await api('/auth/tokens');
         dashTokenScopeDefinitions = normalizeDashTokenScopeDefinitions(data.scope_definitions);
         dashTokenPresets = normalizeDashTokenPresets(data.token_presets);
+        dashTokenRetiredScopes = normalizeDashTokenRetiredScopes(data.retired_scopes);
         const tokens = Array.isArray(data.tokens) ? data.tokens : [];
         const maxActiveTokens = Number.isInteger(data.max_active_tokens)
             ? data.max_active_tokens
@@ -1392,8 +1571,11 @@ async function loadDashTokens() {
             list.innerHTML = '<p class="muted" style="font-size:0.82rem">No API tokens yet. Create one to connect bots or integrations.</p>';
             return;
         }
+        const retiredHeld = new Map();
         list.innerHTML = `<div style="display:flex;flex-direction:column;gap:6px">${tokens.map(t => {
-            const scopes = (t.scopes || []).join(', ') || 'None';
+            const scopeInfo = dashTokenScopeSummary(t.scopes);
+            if (t.is_active) scopeInfo.retired.forEach((entry) => retiredHeld.set(entry.id, entry));
+            const scopes = scopeInfo.text;
             const created = t.created_at ? new Date(t.created_at).toLocaleDateString() : 'Unknown';
             const lastUsed = t.last_used_at ? new Date(t.last_used_at).toLocaleDateString() : 'Never';
             const expires = t.expires_at ? new Date(t.expires_at).toLocaleDateString() : 'Never';
@@ -1406,7 +1588,7 @@ async function loadDashTokens() {
                 </div>
                 ${t.is_active ? `<button class="btn btn-small btn-danger" onclick="revokeDashToken(${t.id})" title="Revoke"><i class="fa-solid fa-ban"></i></button>` : ''}
             </div>`;
-        }).join('')}</div>`;
+        }).join('')}</div>${renderDashTokenRetiredNotes([...retiredHeld.values()])}`;
     } catch (e) {
         if (summary) summary.textContent = 'Failed to load tokens';
         if (createButton) {
