@@ -117,7 +117,7 @@ the feed; until it exists (or when it is refused) the stream's own thumbnail is 
   cap, a daily allowance (the next UTC day; AI's `image.daily_cap` too), any other spent allowance or rate limit (its
   `Retry-After`, or 15 minutes; AI's windowed `429 quota.exceeded` is one of these, not the month's cap), another
   picture's ask still open under the cap (two minutes) and work still running.
-- **One key per piece of work** (migration `0082`). Each new ask gets a new `Idempotency-Key`; the row keeps it only
+- **One key per piece of work** (migration `0083`). Each new ask gets a new `Idempotency-Key`; the row keeps it only
   while that work is not over. Work whose end is not known is in flight: a run still running after its wait, a poll
   that failed, a request that timed out or whose connection broke after it was made, a gateway's 5xx without AI's own
   code, a 2xx that cannot be read, an exception after the ask went out. Only an answer that says what happened, or a

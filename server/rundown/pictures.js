@@ -129,7 +129,7 @@ async function settings() {
  * What the month has spent so far, in USD (rundown_picture_charges): what AI measured, plus every ask still open and
  * every one that ended or was given up on without a reported cost, each at its ceiling (AI-ROUTE-02, C2/C3). What the
  * previous release added to a done row's cost during a deploy (docs/deploy.md, N-1: it books no charge) still counts:
- * this release adds to a row's cost exactly what it measures (settle()), and 0083 booked every cost before it, so the
+ * this release adds to a row's cost exactly what it measures (settle()), and 0084 booked every cost before it, so the
  * row's cost over its stream's measured charges is what nothing booked. Any charge on the stream does not hide it.
  */
 async function spend(month = new Date().toISOString().slice(0, 7)) {
