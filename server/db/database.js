@@ -373,12 +373,23 @@ async function getRecentStreams(limit = 20) {
  * kind and agent_streams.visibility of its slot. null: no such stream.
  */
 async function getStreamPictureGate(streamId) {
-    return await get(`SELECT s.id, s.user_id, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
             COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
         FROM streams s
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
         WHERE s.id = ?`, [streamId]);
+}
+
+/**
+ * Whether a getStreamPictureGate row is a stream anyone may find, so its pictures go to anybody: not unlisted, and not an
+ * agent slot's whose agent_streams.visibility is not 'public' (no row reads as private). No row (gone, or a lookup that
+ * failed) is not public. The one rule for /api/thumbnails, GET /api/streams/:id and the recording's live-picture fallback.
+ */
+function picturePublic(s) {
+    if (!s) return false;
+    const agent = s.slot_kind === 'agent' || s.agent_visibility != null;
+    return !s.unlisted && !(agent && s.agent_visibility !== 'public');
 }
 
 async function getStreamById(id) {
@@ -4948,7 +4959,7 @@ module.exports = {
     // Managed Streams
     createManagedStream, getManagedStreamById, getManagedStreamsByUserId,
     getManagedStreamBySlug, getManagedStreamByStreamKey, getManagedStreamByIdOrSlug,
-    updateManagedStream, deleteManagedStream, followAccountVisibility, getStreamPictureGate,
+    updateManagedStream, deleteManagedStream, followAccountVisibility, getStreamPictureGate, picturePublic,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
     getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart, reuseRtmpStreamIfActive,
