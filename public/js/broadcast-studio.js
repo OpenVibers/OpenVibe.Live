@@ -704,6 +704,7 @@
     // Web Speech is offered only with its note on screen, and pressing "Turn captions on" while it
     // shows is the opt-in for that engine — it never starts by itself. ──
     const CAPTIONS_KEY = 'ov_bc_captions';
+    const CAPTIONS_MUTED_NOTE = 'Your mic is muted. Unmute it to turn captions on.';
     function captionsApi() { return window.OpenVibeLiveCaptions || null; }
     // ONE options builder for the picker and for start (Review 4): the server engine tests
     // available only WITH a transport, so testing it without one disabled the fallback in
@@ -795,6 +796,9 @@
         const btn = $('bcs-cap-toggle');
         if (!api) { if (note) note.textContent = 'Captions are not available on this page.'; return; }
         if (!captionsEnabled()) { if (note) note.textContent = 'Captions are not enabled on this server.'; return; }
+        // Muted means nobody gets your words (12-23): browser voices listen to the default mic, not
+        // the muted track, so captions never start while the mic is off.
+        if (st.micOff) { if (note) note.textContent = CAPTIONS_MUTED_NOTE; return; }
         const cfg = captionsOptions();
         const engineId = ($('bcs-cap-engine') || {}).value || '';
         const entry = api.engineList(api.detectCapabilities(), cfg).find((e) => e.id === engineId);
@@ -828,8 +832,9 @@
                     // current when the cue lands.
                     // Fenced after unmount (05:16): a cue landing when the studio is
                     // gone (or this session was stopped/replaced) never sends.
+                    // Never while muted (12-23): checked again at each send, not only when Mute is pressed.
                     if (cue && cue.final && cue.engine !== 'server' && typeof window.OVLiveCaptionsSendCue === 'function'
-                        && bound.session && st.captionsSession === bound.session) {
+                        && bound.session && st.captionsSession === bound.session && !st.micOff) {
                         window.OVLiveCaptionsSendCue(sessionStreamId, cue);
                     }
                     const stats = $('bcs-cap-stats');
@@ -845,6 +850,14 @@
             await session.start();
             if (gen0 !== studioMountGen) {   // unmounted while starting (04:46): stop, never assign
                 try { session.stop(); } catch { /* already gone */ }
+                return;
+            }
+            if (st.micOff) {   // muted while it started (12-23): stop, never assign
+                try { session.stop(); } catch { /* already gone */ }
+                if (activeId() === sessionStreamId) {
+                    if (note) note.textContent = CAPTIONS_MUTED_NOTE;
+                    if (btn) btn.textContent = 'Turn captions on';
+                }
                 return;
             }
             st.captionsSession = session;
@@ -1028,6 +1041,7 @@
         set('captions', { on: !!st.captionsSession, hidden: !captionsEnabled(), label: st.captionsSession ? 'Captions on' : 'Captions' });
         if (st.captionsSession && !captionsEnabled()) stopCaptions('Captions stopped: they are not enabled on this server.');
         if (st.captionsSession && !localStream()) stopCaptions('Captions stopped: the microphone stream ended.');
+        if (st.captionsSession && st.micOff) stopCaptions('Captions stopped: your mic is muted. Turn them on again after you unmute.');
 
         const flags = [];
         // No microphone at all (a robot's phone streams without one): said for a few seconds when it starts, then the Mic
