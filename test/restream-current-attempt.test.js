@@ -117,6 +117,25 @@ const session = (streamId, destId) => ({
     assert.equal(manager.getStreamStatus(901)[0].status, 'error', 'a platform read after the confirmation still flags an offline platform');
     p5.status = 'stopped'; clearTimeout(p5.stableTimer); manager.sessions.clear(); manager._viewerCountCache.clear();
 
+    // The same when the answer lands well after the confirmation: the read is dated when the platform was asked,
+    // not when its answer arrived (the viewer-count evidence path stores it through setViewerCount).
+    const p5late = session(901, 5);
+    manager.sessions.set(p5late.key, p5late);
+    manager._spawnFFmpeg(p5late, ['-i', 'in.sdp', 'rtmp://ingest.example/app/key']);
+    const realNow = Date.now;
+    manager._fetchTwitchViewerCount = async () => {
+        const asked = realNow();
+        progress(p5late.process);
+        p5late.liveAt = asked + 1;                    // confirmed while the request was out
+        Date.now = () => asked + 5000;                // the answer lands five seconds later
+        return { count: 0, platformLive: false };
+    };
+    try {
+        await manager._pollViewerCounts();
+        assert.equal(manager.getStreamStatus(901)[0].status, 'live', 'a slow "offline" answer asked before the confirmation does not downgrade it');
+    } finally { Date.now = realNow; }
+    p5late.status = 'stopped'; clearTimeout(p5late.stableTimer); manager.sessions.clear(); manager._viewerCountCache.clear();
+
     // ── Route: each stream's slot, the server's clock and the read's place in the server's order ──
     manager.sessions.set('901:5', { key: '901:5', streamId: 901, destId: 5, destination: { platform: 'twitch' }, status: 'live', attempt: 7, restartAttempts: 0 });
     const app = express(); app.use(express.json()); app.use('/api/restream', router);
