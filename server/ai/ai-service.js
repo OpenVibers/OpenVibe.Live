@@ -83,6 +83,9 @@ function reportedCost(v) {
  *   that any other run (another stream, another feature) may have overwritten meanwhile:
  *     { cancelled: true }                                      the guard stopped it; nothing was sent
  *     { problem: { status, code, retry_after_seconds } }       AI refused or could not be reached
+ *   track (a run's POST only): { sent, status } — whether the request may have reached AI, and the HTTP status it got
+ *   back, so a payer can tell a run that cannot have been billed (never sent, or refused with a 4xx) from one whose
+ *   cost is unknown. A failed request counts as sent unless no connection was ever made (mayHaveSent, AI-ROUTE-02).
  *   why (AI-ROUTE-02): keeps the status and AI's own code and words when the answer is null, whatever they say, and
  *   whether the request reached AI: { status, code, detail, retry_after_seconds, sent, uncertain }.
  *   `uncertain`: the request reached AI (or may have) and its outcome is not known: no answer came back, a gateway
@@ -95,6 +98,7 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
     const runNotFound = !!hooks?.runNotFound;
     const outcome = hooks?.outcome || null;
     const why = hooks?.why || null;
+    const track = hooks?.track || null;
     const note = (o) => { if (outcome) Object.assign(outcome, o); };
     const explain = (o) => { if (why) Object.assign(why, { status: 0, code: '', detail: '', retry_after_seconds: null, sent: false, uncertain: false }, o); };
     const stopped = () => { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); };
@@ -119,6 +123,7 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
     catch { stopped(); unsent(); return null; }
     let res;
     dispatched();
+    if (track) { track.sent = true; track.status = null; }
     try {
         res = await fetch(`${baseUrl()}${path}`, {
             method,
@@ -133,9 +138,11 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
         // connection that was never made sent nothing (mayHaveSent).
         const timedOut = !!e && (e.name === 'TimeoutError' || e.name === 'AbortError');
         const sent = timedOut || mayHaveSent(e);
+        if (track) track.sent = sent;
         explain({ code: timedOut ? 'ai.timeout' : sent ? 'ai.connection_lost' : 'ai.unreachable', detail: String(e && e.message || e).slice(0, 300), sent, uncertain: sent });
         return null;
     }
+    if (track) track.status = res.status;
     const json = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
         try { if (guard && !await guard()) { stopped(); refused(401); return null; } }
@@ -178,7 +185,9 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
 
 /**
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
- * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs, options, explain }
+ * opts: { target, attribution, idempotencyKey, maxCostUsd, waitMs (default 60s), timeoutMs, options, explain }
+ * maxCostUsd: the most the run may cost (its max_cost_usd, a plain decimal in whole nano-USD, rounded down), for a
+ * payer that holds a ceiling per run (viewers/budget.js reserveLook).
  * options are the run's own options, e.g. { latency: 'batch', deadline_hours } (with waitMs 0 the queued run comes
  * back at once; the caller keeps its id and collects the answer later with getRun).
  *
@@ -190,6 +199,11 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
  * Only an answer that says what happened (AI's own code, a 4xx) or a connection never made is not in flight. A run
  * still queued or running at the deadline comes back as it is, as before.
  */
+function _plainUsd(v) {
+    const n = Number(v);
+    if (v == null || !Number.isFinite(n) || n < 0) return undefined;
+    return (Math.floor(n * 1e9 + 1e-6) / 1e9).toFixed(9);
+}
 async function run(workflow, input, opts = {}) { return await _run(workflow, input, opts, null); }
 
 /**
@@ -203,18 +217,19 @@ async function runOutcome(workflow, input, opts = {}) {
     return { run: r, cancelled: !!outcome.cancelled, problem: outcome.problem || null };
 }
 
-async function _run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false, onDispatch = null, onUnsent = null, onAdmissionRefused = null } = {}, outcome = null) {
+async function _run(workflow, input, { target, attribution, idempotencyKey, maxCostUsd = null, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false, track = null, onDispatch = null, onUnsent = null, onAdmissionRefused = null } = {}, outcome = null) {
     if (!enabled()) { if (outcome) outcome.cancelled = true; try { onUnsent?.(); } catch { /* */ } return null; }
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
     const why = explain ? {} : null;
     const created = await _fetchJson('POST', `/api/v1/runs?wait=${wait}`, {
         workflow, input, target: target || undefined, attribution: attribution || undefined, idempotency_key: idempotencyKey || undefined,
+        max_cost_usd: _plainUsd(maxCostUsd),
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
         options: options || undefined,
-    }, wait + 15000, false, guard, { outcome, why, onDispatch, onUnsent, onAdmissionRefused });
+    }, wait + 15000, false, guard, { outcome, why, track, onDispatch, onUnsent, onAdmissionRefused });
     let r = created && created.run;
     if (!r) {
         if (outcome && !outcome.cancelled && !outcome.problem) outcome.problem = { status: 0, code: 'run.missing', retry_after_seconds: null };
@@ -302,16 +317,51 @@ function usable(r) {
 // llm.js installs the recorder so this module stays free of the database.
 let _recorder = null;
 function setRecorder(fn) { _recorder = typeof fn === 'function' ? fn : null; }
-/** Records the run (best-effort: never throws, never rejects); await it so the row is there before the caller goes on. */
+/**
+ * Records the run (best-effort: never throws, never rejects); await it so the row is there before the caller goes on.
+ * → true when a row was written. A succeeded, real run is recorded; with m.paidFailures (a payer under a Live cap: the
+ * AI viewers' looks) a finished run that failed, was cancelled or answered from the stub is recorded too when it
+ * still cost money (12-21: its known cost was dropped, so the caps never counted it). With m.held the row already
+ * exists (the run's held ceiling) and its payer puts the known cost on it.
+ */
 async function meter(r, m) {
-    if (!_recorder || !m || !r || r.status !== 'succeeded' || r.synthetic) return;
-    try { await _recorder(r, m); } catch { /* metering is best-effort */ }
+    // A run whose ceiling was held in ai_usage before it was sent (m.held, viewers/budget.js) is settled on that row by
+    // its payer, never written twice.
+    if (m && m.held === true && r) return true;
+    if (!_recorder || !m || !r) return false;
+    const real = r.status === 'succeeded' && !r.synthetic;
+    if (!real && !(m.paidFailures === true && TERMINAL.has(r.status) && _costOf(r) > 0)) return false;
+    try { await _recorder(r, m); return true; } catch { return false; /* metering is best-effort */ }
+}
+function _costOf(r) { const c = Number(r && r.usage && r.usage.cost_usd); return Number.isFinite(c) && c > 0 ? c : 0; }
+
+/**
+ * What a run is known to have cost, once structured() is done with it: { known: true, cost } when the run finished
+ * (its cost is its usage, and any cost above zero is in ai_usage) or could not have been billed (never sent, or refused
+ * with a 4xx before it ran); { known: false } when it was sent and Live never learned its end (no answer, a timeout, a
+ * 5xx, still running when the wait ran out), or a cost could not be recorded.
+ */
+function _settleOf(r, track, recorded) {
+    if (r && TERMINAL.has(r.status)) {
+        const cost = _costOf(r);
+        return cost > 0 && !recorded ? { known: false } : { known: true, cost };
+    }
+    if (!track.sent) return { known: true, cost: 0 };
+    const st = Number(track.status);
+    if (!r && st >= 400 && st < 500) return { known: true, cost: 0 };
+    return { known: false };
 }
 
-/** opts: run() options plus meter: { kind, role, ownerUserId, source } for Live's ai_usage row. */
+/**
+ * opts: run() options plus meter: { kind, role, ownerUserId, source, paidFailures } for Live's ai_usage row, and
+ * onSettled(run, { known, cost }), told once the row is written what the run is known to have cost (a payer reconciles
+ * its hold with it: viewers/budget.js reserveLook).
+ */
 async function structured(workflow, input, opts = {}) {
-    const r = await run(workflow, input, { ...opts, attribution: opts.attribution || ownerRef(opts.meter && opts.meter.ownerUserId) });
-    await meter(r, opts.meter);
+    const track = { sent: false, status: null };
+    const r = await run(workflow, input, { ...opts, track, attribution: opts.attribution || ownerRef(opts.meter && opts.meter.ownerUserId) });
+    const recorded = await meter(r, opts.meter);
+    if (typeof opts.onSettled === 'function') { try { opts.onSettled(r, _settleOf(r, track, recorded)); } catch { /* the caller's bookkeeping */ } }
     // The hard floor refused the input: the same input is refused again, so the caller may remember it (onRefused).
     const rule = refusalRule(r);
     if (rule && typeof opts.onRefused === 'function') {

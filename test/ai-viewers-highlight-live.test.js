@@ -2001,7 +2001,6 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 await deny('ended stream', () => { fx.state.stream = { ...fx.state.stream, is_live: 0, ended_at: '2026-12-20 11:00:00' }; });
                 await deny('broadcast change', () => { fx.state.stream = { ...fx.state.stream, started_at: '2026-12-20 10:30:00' }; });
                 await deny('budget silent', () => { fx.state.budget = { active: true, mode: 'silent', reason: 'over_daily_cap' }; });
-                await deny('budget replies_only', () => { fx.state.budget = { active: true, mode: 'replies_only', reason: null }; });
                 await deny('budget inactive', () => { fx.state.budget = { active: false, mode: 'normal', reason: 'shared_ai_disabled' }; });
                 await deny('budget read error', () => { fx.state.budgetError = true; });
                 await deny('budget tally error', () => {
@@ -2012,6 +2011,14 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 reset();
                 fx.state.budget = { active: true, mode: 'economy', reason: null };
                 assert.strictEqual(await guard(), true, 'economy budget still allows the guard');
+                // main #1612: an addressed look runs in any budget mode but silent; a periodic look only in normal/economy.
+                for (const mode of ['replies_only', 'streamer_only']) {
+                    reset();
+                    fx.state.budget = { active: true, mode, reason: null };
+                    assert.strictEqual(await guard(), true, `an addressed look's guard allows ${mode}`);
+                    const periodicGuard = fx.engine._visionGuard(w, null, { allowFfmpeg: true, addressed: false });
+                    assert.strictEqual(await periodicGuard(), false, `a periodic look's guard refuses ${mode}`);
+                }
                 reset();
                 fx.state.budget = { active: true, mode: 'normal', reason: 'over_daily_cap' };
                 assert.strictEqual(await guard(), false, 'a cap reason blocks the guard');
@@ -2741,28 +2748,28 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             });
             const ruled = async () => allowed;
             try {
-                const frame = await analysis.analyzeStreamFrame('frame', { guard: ruled });
+                const frame = await analysis.analyzeStreamFrame('frame', null, { guard: ruled });
                 assert.ok(frame && frame.description === 'A desk');
                 assert.strictEqual(structuredCalls.length, 1);
                 assert.strictEqual(typeof structuredCalls[0].opts.guard, 'function');
 
                 allowed = true; revokeInStructured = true; structuredCalls.length = 0;
-                assert.strictEqual(await analysis.analyzeStreamFrame('frame', { guard: ruled }), null, 'post-analysis revocation discards the result');
+                assert.strictEqual(await analysis.analyzeStreamFrame('frame', null, { guard: ruled }), null, 'post-analysis revocation discards the result');
                 revokeInStructured = false;
 
                 allowed = true; budgetOk = true; revokeBudgetInImage = true; structuredCalls.length = 0;
-                assert.strictEqual(await analysis.analyzeStreamFrame('frame', { guard: ruled }), null, 'budget exhausted during image conversion blocks dispatch');
+                assert.strictEqual(await analysis.analyzeStreamFrame('frame', null, { guard: ruled }), null, 'budget exhausted during image conversion blocks dispatch');
                 assert.strictEqual(structuredCalls.length, 0);
                 revokeBudgetInImage = false;
 
                 allowed = true; budgetOk = true; structuredCalls.length = 0;
-                const sum = await analysis.summarizeStreamMemories([{ description: 'A desk' }], null, { guard: ruled });
+                const sum = await analysis.summarizeStreamMemories([{ description: 'A desk' }], null, null, { guard: ruled });
                 assert.ok(sum && sum.overview === 'Overview');
                 assert.strictEqual(structuredCalls.length, 1);
                 assert.strictEqual(typeof structuredCalls[0].opts.guard, 'function');
 
                 allowed = true; revokeInStructured = true; structuredCalls.length = 0;
-                assert.strictEqual(await analysis.summarizeStreamMemories([{ description: 'A desk' }], null, { guard: ruled }), null, 'post-summary revocation discards the result');
+                assert.strictEqual(await analysis.summarizeStreamMemories([{ description: 'A desk' }], null, null, { guard: ruled }), null, 'post-summary revocation discards the result');
                 revokeInStructured = false;
             } finally {
                 for (const fn of restoreAll.reverse()) fn();
