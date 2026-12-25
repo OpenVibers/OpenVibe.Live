@@ -537,13 +537,9 @@ class MediaQueue {
         const active = await db.getActiveMediaRequestByStreamer(streamerId);
         if (!active) return null;
 
-        await db.updateMediaRequest(active.id, {
-            status,
-            ended_at: new Date().toISOString(),
-            playback_position: 0,
-        });
-
-        const ended = await db.getMediaRequestById(active.id);
+        // Only while it still plays: a skip or a second advance that ended it meanwhile keeps its label and end time.
+        const ended = await db.finishPlayingMediaRequest(active.id, status, new Date().toISOString());
+        if (!ended) return null;
         await db.renormalizePendingMediaRequestPositions(streamerId);
         this.broadcastQueueUpdate(streamerId);
         return ended;
@@ -555,21 +551,17 @@ class MediaQueue {
     }
 
     async skip(streamerId, requestId) {
-        const request = await db.getMediaRequestByStreamerAndId(streamerId, requestId);
-        if (!request) throw new Error('Request not found');
-        // Only a queued or playing request leaves the queue. One that already ended keeps its status and end time:
-        // the second of two Skip & refund presses at once used to turn the skipped request into "removed".
-        if (request.status !== 'pending' && request.status !== 'playing') return request;
-
-        const nextStatus = request.status === 'playing' ? 'skipped' : 'removed';
-        await db.updateMediaRequest(request.id, {
-            status: nextStatus,
-            ended_at: new Date().toISOString(),
-            playback_position: 0,
-        });
+        // Only a queued or playing request leaves the queue, decided in the write itself. One that already ended keeps
+        // its status and end time, also when another skip or an advance ended it between our read and our write.
+        const ended = await db.endOpenMediaRequest(streamerId, requestId, new Date().toISOString());
+        if (!ended) {
+            const request = await db.getMediaRequestByStreamerAndId(streamerId, requestId);
+            if (!request) throw new Error('Request not found');
+            return request;
+        }
         await db.renormalizePendingMediaRequestPositions(streamerId);
         this.broadcastQueueUpdate(streamerId);
-        return await db.getMediaRequestById(request.id);
+        return ended;
     }
 
     /**
