@@ -1077,6 +1077,19 @@ router.post('/upload', requireAuth, (req, res) => streamedUpload(req, res, async
 //  CLIP CREATION (/api/vods/clips — also see media-proxy/clips.js)
 // ══════════════════════════════════════════════════════════════
 
+/**
+ * An agent stream's recording or live session (Agent streams, docs/agent-streams.md): on a private or unlisted one only
+ * its owner clips, here as on POST /api/streams/agent/:id/clips. agentStreamClosedTo asks it of the stream when the
+ * request arrives; this asks again of every agent stream behind the session, the recording or the slot right before
+ * Media is asked (the reads in between can be slow, and the owner may close the stream meanwhile), with the same
+ * missing-VOD answer. A failed read throws (no clip).
+ */
+async function agentClipRefused(req, res, ids) {
+    if (!await require('../agent-streams/service').clipClosedFor(req.user, ids)) return false;
+    vodNotFound(res);
+    return true;
+}
+
 router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) => {
     try {
         const { vod_id, stream_id, title } = req.body;
@@ -1118,6 +1131,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             if (Number.isFinite(endTime)) fd.append('end_s', String(endTime));
             if (liveStream) fd.append('visibility', await db.resolveStreamClipVisibility(liveStream));
             fd.append('video', new Blob([req.file.buffer], { type: req.file.mimetype || 'video/webm' }), req.file.originalname || 'clip.webm');
+            if (await agentClipRefused(req, res, { streamIds: [parsedStreamId] })) return;
             const clip = await media.request('POST', '/clips', { body: fd, timeoutMs: 120000 });
             return await sendMadeClip(req, res, clip, parsedStreamId, sanitizedTitle);
         }
@@ -1142,6 +1156,8 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             let vod;
             try { vod = await media.getVod(place.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
             if (!vod || !await access.canView(req.user, vod)) return vodNotFound(res);
+            const visibility = await db.resolveStreamClipVisibility(stream);
+            if (await agentClipRefused(req, res, { streamIds: [stream.id, vod.stream_id], vodIds: [place.vodId], managedStreamIds: [vod.managed_stream_id] })) return;
             const clip = await media.createClip({
                 vod_id: place.vodId,
                 start_s: place.start,
@@ -1149,7 +1165,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
                 title: defaultClipTitle(sanitizedTitle, stream.title),
                 user_id: req.user.id,
                 stream_id: stream.id,
-                visibility: await db.resolveStreamClipVisibility(stream),
+                visibility,
             });
             return await sendMadeClip(req, res, clip, stream.id, sanitizedTitle, { vod_id: place.vodId, part: place.part });
         }
@@ -1189,7 +1205,8 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             let vod;
             try { vod = await media.getVod(rec.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
             if (!vod || !await access.canView(req.user, vod)) return vodNotFound(res);
-
+            const visibility = await db.resolveStreamClipVisibility(stream);
+            if (await agentClipRefused(req, res, { streamIds: [parsedStreamId], vodIds: [rec.vodId], managedStreamIds: [vod.managed_stream_id] })) return;
             const clip = await media.createClip({
                 vod_id: rec.vodId,
                 start_s: liveStart,
@@ -1197,7 +1214,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
                 title: defaultClipTitle(sanitizedTitle, stream.title),
                 user_id: req.user.id,
                 stream_id: parsedStreamId,
-                visibility: await db.resolveStreamClipVisibility(stream),
+                visibility,
             });
             return await sendMadeClip(req, res, clip, parsedStreamId, sanitizedTitle);
         }
@@ -1225,6 +1242,8 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         if (effStream && !await db.isStreamClipRecordingEnabled(effStream)) {
             return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
         }
+        const visibility = effStream ? await db.resolveStreamClipVisibility(effStream) : 'public';
+        if (await agentClipRefused(req, res, { streamIds: [parsedStreamId, vod.stream_id], vodIds: [vod.id], managedStreamIds: [vod.managed_stream_id] })) return;
         const clip = await media.createClip({
             vod_id: parsedVodId,
             start_s: startTime,
@@ -1232,7 +1251,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             title: defaultClipTitle(sanitizedTitle, effStream?.title || vod.title),
             user_id: req.user.id,
             stream_id: effStreamId || undefined,
-            visibility: effStream ? await db.resolveStreamClipVisibility(effStream) : 'public',
+            visibility,
             // Times in the whole video of a stream recorded in parts (its watch page plays them as one): Media places
             // the clip on the recording, across a join too (docs/recordings.md).
             ...(['1', 'true', true, 1].includes(req.body && req.body.recording_time) ? { recording_time: 1 } : {}),

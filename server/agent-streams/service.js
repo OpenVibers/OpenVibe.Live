@@ -528,6 +528,38 @@ async function mayView(row, { viewer = null, secret = null } = {}) {
     return await sharing.canView(shareRef(row.public_id), { subject: { type: 'user', id: subject } });
 }
 
+/**
+ * A clip stays its maker's after a share or a link is taken back, so on a private or unlisted stream only its owner
+ * makes one (the rule of media-proxy/vods.js agentStreamClosedTo). On a public stream anyone who may watch does.
+ */
+function clipClosedTo(row, viewer) {
+    if (!row || row.visibility === 'public') return false;
+    return !viewer || Number(viewer.id) !== Number(row.user_id);
+}
+
+/**
+ * The same rule for a clip asked of a recording or a live session rather than of the agent stream (the general clip
+ * route, POST /api/vods/clips): whether any agent stream behind these session ids, recording ids or slot ids is closed
+ * to this viewer. Media's own visibility of an agent stream's recording follows the channel's default, so it does not
+ * decide this. Read fresh each time; a failed read throws (never "no agent stream").
+ */
+async function clipClosedFor(viewer, { streamIds = [], vodIds = [], managedStreamIds = [] } = {}) {
+    const slots = new Set(managedStreamIds.filter((x) => x != null && x !== '').map(Number));
+    for (const sid of new Set(streamIds.filter((x) => x != null && x !== '').map(Number))) {
+        if (!Number.isFinite(sid)) continue;
+        const s = await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [sid]);
+        if (s && s.managed_stream_id) slots.add(Number(s.managed_stream_id));
+    }
+    for (const vid of new Set(vodIds.filter((x) => x != null && x !== '').map(String))) {
+        for (const r of await db.all('SELECT managed_stream_id FROM agent_streams WHERE vod_id = ?', [vid])) slots.add(Number(r.managed_stream_id));
+    }
+    for (const slot of slots) {
+        if (!Number.isFinite(slot)) continue;
+        if (clipClosedTo(await getByManagedStreamId(slot), viewer)) return true;
+    }
+    return false;
+}
+
 /** The unlisted link's secret matches (constant time). */
 function secureEqual(a, b) {
     const x = Buffer.from(String(a || ''));
@@ -543,5 +575,5 @@ module.exports = {
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
     create, update, markPublishing, end, pendingBotStops, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
-    mayView, syncChatRoom, closeChatRoom,
+    mayView, clipClosedTo, clipClosedFor, syncChatRoom, closeChatRoom,
 };
