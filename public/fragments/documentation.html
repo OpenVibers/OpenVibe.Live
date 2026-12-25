@@ -641,11 +641,14 @@ while True:
 <tbody>
 <tr><td><code>!forward</code> / <code>!backward</code></td><td>a short drive pulse forward or back</td></tr>
 <tr><td><code>!left</code> / <code>!right</code></td><td>a short turn</td></tr>
-<tr><td><code>!headup</code> / <code>!headdown</code>, <code>!liftup</code> / <code>!liftdown</code></td><td>the head or lift, on robots that have one (Cozmo)</td></tr>
+<tr><td><code>!headup</code> / <code>!lookup</code>, <code>!headdown</code> / <code>!lookdown</code>, <code>!lookleft</code> / <code>!lookright</code></td><td>the camera looks up, down, left or right, as far as its owner lets it turn</td></tr>
+<tr><td><code>!lookcenter</code> / <code>!lookcentre</code> / <code>!headcenter</code> / <code>!headcentre</code></td><td>the camera looks straight ahead</td></tr>
+<tr><td><code>!liftup</code> / <code>!liftdown</code></td><td>the lift, on robots that have one (Cozmo)</td></tr>
 <tr><td><code>!say &lt;text&gt;</code></td><td>speech, on robots that speak</td></tr>
 </tbody>
 </table>
 <p>Each command goes to OpenVibe.Bot as the viewer who typed it, so the robot's rules decide: signed-in viewers only, the owner's access policy and turn queue, per-person cooldowns, and nothing while Stop is latched. A refusal is answered in chat ("It is not your turn at the robot yet").</p>
+<p>The camera words other than <code>!headup</code> / <code>!headdown</code> work like any other <code>!word</code>: a sound of the same name on the channel plays instead, the robot's stage gets them first, a robot with no head presses its button of that name, and a refusal of one is not said in chat. A look counts only once the robot confirms it, and a newer camera word replaces an older one still on its way.</p>
 
 <h3>Building for robots</h3>
 <p>Drivers, robot profiles, the device protocol, the REST API with the same gate, and a simulated rover to try it all are on OpenVibe.Bot: <a href="https://openvibe.bot/docs" target="_blank" rel="noopener">Build for OpenVibe.Bot</a> · <a href="https://openvibe.bot/try" target="_blank" rel="noopener">try the panel</a> · <a href="https://openvibe.bot/models" target="_blank" rel="noopener">supported models</a>.</p>

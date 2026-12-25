@@ -175,17 +175,20 @@ async function recountTopic(topicId) {
  * Its segments and their reactions; the episode of each stream those segments came from (an episode is written from
  * them), with its reactions; each topic they were filed under is recounted, and its page, written from takes that are
  * gone, is cleared so the desk writes it again from what is left (two takes or more) or leaves it empty. The stream's
- * progress stays, so the desk does not read the deleted recording again. → { segments, episodes, topics }
+ * progress stays, so the desk does not read the deleted recording again. A day summary written from those takes goes
+ * too (today.js forgetTakes). → { segments, episodes, topics }
  */
 async function forgetVod(vodId) {
     const id = Number(vodId);
     const none = { segments: 0, episodes: 0, topics: 0 };
     if (!Number.isSafeInteger(id) || id <= 0) return none;
-    const segs = await db.all('SELECT id, stream_id, topic_id FROM rundown_segments WHERE vod_id = ?', [id]);
+    const segs = await db.all('SELECT id, stream_id, topic_id, said_at FROM rundown_segments WHERE vod_id = ?', [id]);
     const segIds = segs.map((s) => Number(s.id));
     const streams = [...new Set(segs.map((s) => Number(s.stream_id)))];
     const episodes = (await db.all('SELECT stream_id FROM rundown_episodes WHERE vod_id = ? OR stream_id = ANY(?)', [id, streams])).map((e) => Number(e.stream_id));
     if (!segIds.length && !episodes.length) return none;
+    // Their days owe a clean-up of their summaries before the rows go (today.js markWithdrawn), kept until it is done.
+    if (segs.length) await require('./today').markWithdrawn(segs);
     if (segIds.length) {
         await db.run("DELETE FROM rundown_reactions WHERE item_type = 'segment' AND item_id = ANY(?)", [segIds]);
         await db.run('DELETE FROM rundown_segments WHERE id = ANY(?)', [segIds]);
@@ -206,6 +209,9 @@ async function forgetVod(vodId) {
         // With its record of the takes it was written from, so the takes left are uncovered and the topic is due.
         await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [topicId]);
     }
+    // A clean-up that fails leaves its marks for the next check (today.js retryPending); the write-up itself is gone.
+    try { await require('./today').forgetTakes(segs); }
+    catch (err) { console.warn(`[Rundown] the day summaries of deleted VOD ${id} are cleared at the next check:`, err.message); }
     // The Rundown pages rendered for anonymous readers go too: none keeps the deleted recording's words.
     require('./read').forgetRenderedPages();
     return { segments: segIds.length, episodes: episodes.length, topics: topics.length };
