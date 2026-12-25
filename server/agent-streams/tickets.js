@@ -63,15 +63,39 @@ async function currentExpiry(managedStreamId) {
 /**
  * Mint a view ticket for this stream. `via` is who let the caller in. A chain of renewals may last four hours from its
  * first mint: `renewsUntil` carries that ceiling forward, a new ticket starts it.
+ *
+ * A guest's ticket (`via` link or share) also names `stream`, the row the caller was let in by: it is minted only while
+ * the stream still has that visibility and that link (the row is share-locked for the insert), so a link rotated or a
+ * stream made private while the request was on its way gets no ticket (null). The owner's tickets need no row.
  */
-async function issueView(managedStreamId, { subject = null, via = 'owner', renewsUntil = null } = {}) {
+async function issueView(managedStreamId, { subject = null, via = 'owner', renewsUntil = null, stream = null } = {}) {
     const raw = token('wvt_');
     const now = Date.now();
     const ceiling = renewsUntil ? new Date(renewsUntil) : new Date(now + VIEW_RENEW_WINDOW_MS);
     const expires = new Date(Math.min(now + VIEW_TICKET_TTL_MS, ceiling.getTime()));
-    await db.run('INSERT INTO agent_view_tickets (managed_stream_id, token_hash, subject, via, expires_at, renews_until) VALUES (?, ?, ?, ?, ?, ?)',
-        [managedStreamId, sha256(raw), subject, via, expires, ceiling]);
+    const values = [managedStreamId, sha256(raw), subject, via, expires, ceiling];
+    if (via === 'owner') {
+        await db.run('INSERT INTO agent_view_tickets (managed_stream_id, token_hash, subject, via, expires_at, renews_until) VALUES (?, ?, ?, ?, ?, ?)', values);
+    } else {
+        if (!stream || !stream.visibility) throw new Error('a guest view ticket needs the stream it was allowed by');
+        const made = await db.run(`INSERT INTO agent_view_tickets (managed_stream_id, token_hash, subject, via, expires_at, renews_until)
+            SELECT ?::bigint, ?::text, ?::text, ?::text, ?::timestamptz, ?::timestamptz FROM (
+                SELECT 1 FROM agent_streams WHERE managed_stream_id = ? AND visibility = ?
+                    AND unlisted_secret_hash IS NOT DISTINCT FROM ?::text FOR SHARE) AS unchanged`,
+        [...values, managedStreamId, stream.visibility, stream.unlisted_secret_hash || null]);
+        if (!made || !made.changes) return null;
+    }
     return { ticket: raw, expires_at: expires.toISOString() };
+}
+
+/**
+ * The stream's link was rotated or its visibility changed: every guest's ticket (link or share) stops at once, so no
+ * page, socket or WHEP offer can use or renew it. The owner's tickets (their page, their embed) keep going. Called in
+ * the same transaction as the row's change.
+ */
+async function expireGuestViews(managedStreamId) {
+    return await db.run(`UPDATE agent_view_tickets SET expires_at = now()
+        WHERE managed_stream_id = ? AND via <> 'owner' AND expires_at > now()`, [managedStreamId]);
 }
 
 /** The live view ticket this raw value names, for this stream, or null. */
@@ -91,5 +115,5 @@ async function prune() {
 module.exports = {
     PUBLISH_TICKET_TTL_MS, VIEW_TICKET_TTL_MS,
     issuePublish, findPublish, bindSession, revokeAll, currentExpiry,
-    issueView, findViewById, prune,
+    issueView, expireGuestViews, findViewById, prune,
 };

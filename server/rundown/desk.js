@@ -719,14 +719,13 @@ async function startBatch(kind, itemId, work, userId) {
     const key = `rundown:${kind}:${itemId}:${hash}:${attempt}`;
     const aiService = require('../ai/ai-service');
     _calls.push(Date.now());
-    const outcome = {};
-    const r = await aiService.run(workflow, work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, attribution: aiService.ownerRef(userId), outcome,
+    const { run: r, problem } = await aiService.runOutcome(workflow, work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, attribution: aiService.ownerRef(userId),
         options: { latency: 'batch', deadline_hours: BATCH_DEADLINE_H }, guard: () => kept(itemId, work.ctx) });
     if (!r) {
         // A take hidden, kept out or deleted, or for a topic page no longer Everyone (the guard said no, or it happened
         // while AI refused): nothing more is sent, by this pass or by the ordinary call.
         if (!await kept(itemId, work.ctx)) { _unanswered.delete(key); return { called: true, failed: true }; }
-        const refused = outcome.status >= 400 && outcome.status < 500;
+        const refused = !!problem && problem.status >= 400 && problem.status < 500;   // AI answered with a 4xx: nothing was made
         const lost = (_unanswered.get(key) || 0) + 1;
         if (refused || lost >= MAX_FAILS) { _unanswered.delete(key); return null; }
         _unanswered.set(key, lost);

@@ -1130,7 +1130,11 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // further down (the live branch's name link and its URL fixes); a local of that name made every live channel
         // stop at "d is not a function" before its player started (11-19 to 11-20).
         const channelKey = _channelRecordKey(username);
-        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}`;
+        // The slot this visit is for, also when it is not a fresh visit (/@name to /@name/slot inside the site, and the
+        // polls' and the player's reloads, which pass no slot): an unlisted stream is there only for a read that names
+        // its slot. A fresh visit names it already (initialVodExtra), and its address stays the one the page's head asked.
+        const slotAsk = initialVodExtra ? '' : (managedStreamRef ? `&slot=${encodeURIComponent(managedStreamRef)}` : _slotAsk('&'));
+        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}${slotAsk}`;
         const earlyChannel = isNewChannel ? _takeEarly(channelApi) : null;
         const data = (earlyChannel && await earlyChannel) || await api(channelApi);
         if (currentChannelUsername !== username || channelKey !== _channelRecordKey(username)) return;
@@ -1166,7 +1170,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         const clips = data.clips || [];
         const clipsOfStreams = data.clipsOfStreams || [];
         // About's "Latest videos" / "Popular clips" rows reuse what this load already fetched.
-        _aboutRecent = { username, vods: vods.slice(0, 8), clips: clipsOfStreams.slice().sort((a, b) => (cardViews(b) || 0) - (cardViews(a) || 0)).slice(0, 8) };
+        _aboutRecent = { username, vods: _groupAboutVods(vods).slice(0, 8), clips: clipsOfStreams.slice().sort((a, b) => (cardViews(b) || 0) - (cardViews(a) || 0)).slice(0, 8) };
         _renderAboutRecent();
         const managedStreams = data.managed_streams || [];
         const liveStreams = streams.filter(s => s && s.is_live);
@@ -3828,6 +3832,77 @@ function _aboutAiOverviewHTML() {
 // "Latest videos" and "Popular clips" rows at the end of About: something to watch on every channel, and no screen of
 // empty space under a one-line bio. Filled from the channel load (_aboutRecent), re-rendered with About.
 let _aboutRecent = { username: null, vods: [], clips: [] };
+// One stream recorded as several parts ("Not Supreme (Part 5)") is one item here, its parts inside it
+// (12-20, the owner: "don't separate VODs visually"): parts share the stream id (the recorder rolls by
+// stream, server/streaming/recorder.js); older rows without one group by their base title.
+function _vodPartInfo(it) {
+    const title = String(it && it.title || '');
+    const m = /\s*\(Part (\d+)\)\s*$/i.exec(title);
+    return { base: m ? title.slice(0, m.index).trim() : title, part: m ? Number(m[1]) : 1 };
+}
+function _groupAboutVods(vods) {
+    // Verified identity only (review FIX Live#1625): a joined recording groups by its recording id
+    // (server-attached recording_parts carry every part row), raw parts by the stream the recorder
+    // rolled them under. A display title is never identity — unidentified rows stay separate
+    // singles. Inside a group, chronology decides order and cover: restarted part numbering must
+    // not resurrect an older part first or onto the cover.
+    const groups = []; const byKey = new Map();
+    const groupFor = (key) => {
+        let g = byKey.get(key);
+        if (!g) { g = { key, base: '', parts: [], partCount: 1, summaryDuration: null, firstVodId: null, partial: false }; byKey.set(key, g); groups.push(g); }
+        return g;
+    };
+    const seqOf = (it) => (it.recording && it.recording.seq != null) ? Number(it.recording.seq) : _vodPartInfo(it).part;
+    for (const it of vods || []) {
+        if (!it) continue;
+        const rec = it.recording || null;
+        const rid = rec && rec.recording_id != null ? rec.recording_id : (rec && rec.id != null ? rec.id : null);
+        const g = groupFor(rid != null ? `r:${rid}` : it.stream_id != null ? `s:${it.stream_id}` : `u:${it.id}`);
+        if (rec && Number(rec.parts) > 1) {
+            g.partCount = Number(rec.parts);
+            if (Number(rec.duration_ms) > 0) g.summaryDuration = Math.round(Number(rec.duration_ms) / 1000);
+        }
+        if (rec && rec.first_vod_id != null && Number.isFinite(Number(rec.first_vod_id))) g.firstVodId = Number(rec.first_vod_id);
+        if (it.recording_parts_partial || (rec && rec.partial)) g.partial = true;
+        const rows = Array.isArray(it.recording_parts) && it.recording_parts.length ? it.recording_parts : [it];
+        for (const row of rows) {
+            if (row && !g.parts.some((pp) => String(pp.it.id) === String(row.id))) g.parts.push({ it: row, part: seqOf(row) });
+        }
+    }
+    for (const g of groups) {
+        g.parts.sort((a, b) => String(a.it.created_at || '').localeCompare(String(b.it.created_at || '')) || a.part - b.part || String(a.it.id).localeCompare(String(b.it.id)));
+        g.latest = g.parts[g.parts.length - 1].it;
+        g.first = (g.firstVodId != null ? g.parts.find((pp) => Number(pp.it.id) === g.firstVodId) : null)?.it || g.parts[0].it;
+        if (g.partCount > g.parts.length) g.partial = true;
+        g.base = _vodPartInfo(g.first).base;
+        g.totalDuration = g.summaryDuration != null ? g.summaryDuration
+            : g.parts.reduce((n, pp) => n + (Number(pp.it.part_duration_seconds != null ? pp.it.part_duration_seconds : pp.it.duration_seconds) || 0), 0);
+        g.views = g.parts.reduce((n, pp) => n + (Number(cardViews(pp.it)) || 0), 0);
+    }
+    groups.sort((a, b) => String(b.latest.created_at || '').localeCompare(String(a.latest.created_at || '')));
+    return groups;
+}
+function _aboutGroupCard(g) {
+    const it = g.latest;
+    const cover = g.first || g.latest;
+    const href = videoHref('vod', cover.id);
+    const gen = `/api/thumbnails/generate/vod/${cover.id}`;
+    const parts = g.parts.map((p) => {
+        const phref = videoHref('vod', p.it.id);
+        const pd = p.it.part_duration_seconds != null ? p.it.part_duration_seconds : p.it.duration_seconds;
+        return `<a class="ch-about-part" href="${phref}" onclick="return handleLinkClick(event, '${phref}')">
+            <span class="ch-about-part-n">Part ${p.part}</span><span>${timeAgo(p.it.created_at)}</span>${pd ? `<span class="ch-about-part-d">${formatDuration(pd)}</span>` : ''}
+        </a>`;
+    }).join('');
+    return `<div class="ch-about-card ch-about-group">
+        <a class="ch-about-card-thumbwrap" href="${href}" onclick="return handleLinkClick(event, '${href}')"${ovViewAttr('vod', cover.id)}>
+            <span class="ch-about-card-thumb">${thumbImg(cover.thumbnail_url, 'fa-video', cover.title, gen)}${g.totalDuration ? `<span class="ch-about-card-dur">${formatDuration(g.totalDuration)}</span>` : ''}</span>
+        </a>
+        <span class="ch-about-card-title">${esc(g.base || 'Stream')}</span>
+        <span class="ch-about-card-meta">${g.partCount > g.parts.length ? g.partCount : g.parts.length} parts${g.partial && g.parts.length < g.partCount ? ` (${g.parts.length} of ${g.partCount} shown)` : ''} · ${ovNumber(g.views)} view${g.views === 1 ? '' : 's'}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', it, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''} · ${timeAgo(it.created_at)}</span>
+        <div class="ch-about-parts">${parts}</div>
+    </div>`;
+}
 function _aboutRowCard(kind, it) {
     const isVod = kind === 'vod';
     const href = isVod ? `${videoHref('vod', it.id)}` : `${videoHref('clip', it.id)}`;
@@ -3850,7 +3925,7 @@ function _renderAboutRecent() {
     if (!r || r.username !== currentChannelUsername) { host.innerHTML = ''; return; }
     const row = (title, icon, tab, kind, items) => items.length ? `<section class="ch-about-sec">
         <h3 class="ch-about-h ch-sub-h"><i class="fa-solid ${icon} ch-sec-ic" aria-hidden="true"></i>${title}<button type="button" class="ch-about-more" onclick="switchChannelTab('${tab}', document.querySelector('.ch-tab[data-tab=${tab}]'), true)">See all <i class="fa-solid fa-arrow-right"></i></button></h3>
-        <div class="ch-about-row">${items.map((it) => _aboutRowCard(kind, it)).join('')}</div>
+        <div class="ch-about-row">${(kind === 'vod' ? items.map((g) => ((g.parts.length === 1 && !(g.partCount > 1)) ? _aboutRowCard('vod', g.parts[0].it) : _aboutGroupCard(g))) : items.map((it) => _aboutRowCard(kind, it))).join('')}</div>
     </section>` : '';
     host.innerHTML = row('Latest videos', 'fa-video', 'videos', 'vod', r.vods) + row('Popular clips', 'fa-scissors', 'clips', 'clip', r.clips);
     if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(host);
@@ -3903,7 +3978,9 @@ async function _fillBioTranslation() {
    `language` comes from /api/streams/channel/:username ({ code, name, flag, translate }).
    Non-English channels get a chip ("🇯🇵 Japanese stream · chat auto-translated") and,
    while live, a captions panel under the player fed by /api/chat-ai/live-captions. */
-let _chLang = null, _captionsTimer = null, _captionsAfter = 0;
+// _captionsRun names the panel's current run: a reply that comes back after the viewer left for another channel (or
+// the captions stopped, or the same channel started again) belongs to a run that is over and touches nothing.
+let _chLang = null, _captionsTimer = null, _captionsAfter = 0, _captionsRun = 0;
 function _applyChannelLanguage(language, ch, isLive) {
     _chLang = language || null;
     // One chip in the live info bar, one in the offline header — whichever is showing.
@@ -3937,11 +4014,19 @@ function _startCaptions(username, displayName, isLive) {
         </div>
         <div class="ch-captions-lines" id="ch-captions-lines"><div class="ch-captions-wait">Listening… lines land a few seconds behind live.</div></div>`;
     panel.style.display = 'none'; // revealed once the server says captions are available
+    const run = _captionsRun;
+    let asking = false;
     const tick = async () => {
+        if (run !== _captionsRun) return;
         const onPage = document.getElementById('page-channel')?.classList.contains('active');
         if (!onPage || currentChannelUsername !== username) { _stopCaptions(); return; }
+        if (asking) return;     // one question at a time: a slow reply and the next tick would both add its lines
+        asking = true;
         let d = null;
-        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { return; }
+        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { d = undefined; } finally { asking = false; }
+        // Checked again after the wait: the viewer may be on another channel by now, whose panel this is.
+        if (run !== _captionsRun || currentChannelUsername !== username || !document.getElementById('page-channel')?.classList.contains('active')) return;
+        if (d === undefined) return;
         if (!d || !d.available || !d.live) { panel.style.display = 'none'; return; }
         panel.style.display = '';
         const lines = d.lines || [];
@@ -3975,7 +4060,7 @@ function _startCaptions(username, displayName, isLive) {
     void tick();
     _captionsTimer = setInterval(tick, 6000);
 }
-function _stopCaptions() { if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
+function _stopCaptions() { _captionsRun++; if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
 function toggleCaptionsPanel() { document.getElementById('ch-captions')?.classList.toggle('collapsed'); }
 
 // An image-only panel link needs a name for screen readers: the panel's title, else where it goes.
@@ -4139,22 +4224,57 @@ function _mediaShortError(err) {
 }
 
 // ── Queue management (streamer + channel mods) ───────────────
+// "Remove & refund" and "Skip & refund" give the viewer back what they paid before the request
+// leaves the queue (the server's plain remove and skip do not refund). A refund that did not
+// happen (the wallet did not answer, money writes are frozen) stops there: the request stays put
+// and the button can be pressed again, instead of the request going with nothing given back.
+let _mediaBusy = false;   // one queue action at a time from this page
+async function _mediaRefundFirst(id) {
+    const r = await api(`/media/queue/${id}/refund`, { method: 'POST', body: { channelUsername: currentChannelUsername } });
+    const req = (r && r.request) || {};
+    const paid = Number(req.cost) > 0 && req.currency !== 'free';
+    if (paid && !Number(req.refunded)) throw { message: 'The refund did not go through, so the request stays. Try again in a moment.' };
+    return req;
+}
 async function _mediaQueueAction(id, action) {
+    if (_mediaBusy) return;
+    _mediaBusy = true;
     const body = { channelUsername: currentChannelUsername };
     const status = document.getElementById('ch-media-status');
     try {
         if (action === 'play')        await api(`/media/queue/${id}/play`, { method: 'POST', body });
-        else if (action === 'remove') await api(`/media/queue/${id}`, { method: 'DELETE', body });
+        else if (action === 'remove') {
+            const req = await _mediaRefundFirst(id);
+            // Still in the queue (or started meanwhile): take it out. One that already ended keeps its status.
+            if (req.status === 'pending' || req.status === 'playing') await api(`/media/queue/${id}`, { method: 'DELETE', body });
+        }
         else                          await api(`/media/queue/${id}/move`, { method: 'POST', body: { ...body, direction: action } });
         loadChannelMedia(currentChannelUsername);
     } catch (err) { if (status) { status.className = 'ch-media-status err'; status.textContent = err.message || 'Action failed'; } }
+    finally { _mediaBusy = false; }
 }
 async function _mediaAdvance(status_) {
+    if (_mediaBusy) return;
+    _mediaBusy = true;
+    const body = { channelUsername: currentChannelUsername };
     const status = document.getElementById('ch-media-status');
     try {
-        await api('/media/advance', { method: 'POST', body: { channelUsername: currentChannelUsername, status: status_ } });
+        if (status_ === 'skipped') {
+            const np = _mediaState && _mediaState.now_playing;
+            if (np && np.id) {
+                const req = await _mediaRefundFirst(np.id);
+                // Skip the one that was refunded, by its id: if it ended meanwhile, whatever plays now is left alone.
+                if (req.status === 'playing') {
+                    await api(`/media/queue/${np.id}/skip`, { method: 'POST', body });
+                    await api('/media/start', { method: 'POST', body });
+                }
+            }
+        } else {
+            await api('/media/advance', { method: 'POST', body: { ...body, status: status_ } });
+        }
         loadChannelMedia(currentChannelUsername);
     } catch (err) { if (status) { status.className = 'ch-media-status err'; status.textContent = err.message || 'Failed to advance'; } }
+    finally { _mediaBusy = false; }
 }
 
 // ── Quote → confirm → charge ─────────────────────────────────

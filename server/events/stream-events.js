@@ -58,7 +58,7 @@ function datasetEligible(s, subjectId) {
 async function envelopeFor(kind, streamId, { leaving = false } = {}) {
     const s = await db.getDb().prepare(`SELECT s.id, s.user_id, s.title, s.category, s.protocol, s.is_nsfw, s.started_at, s.ended_at,
             s.duration_seconds, s.managed_stream_id, s.content_labels, u.username, u.display_name, u.is_banned, u.is_test, u.deleted_at,
-            ms.kind AS managed_kind, COALESCE(ms.unlisted, false) AS unlisted, a.visibility AS agent_visibility, ch.force_nsfw AS channel_force_nsfw, ch.is_nsfw AS channel_nsfw
+            ms.kind AS managed_kind, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted, a.visibility AS agent_visibility, ch.force_nsfw AS channel_force_nsfw, ch.is_nsfw AS channel_nsfw
         FROM streams s JOIN users u ON u.id = s.user_id
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
@@ -68,6 +68,16 @@ async function envelopeFor(kind, streamId, { leaving = false } = {}) {
     // An unlisted stream (migration 0078) is no public fact: neither its start nor its end is told. `leaving` is the
     // switch pressed on air: the sites that heard "started" hear "ended" now, though the stream goes on.
     if (s.unlisted && !leaving) return null;
+    // A private or unlisted agent stream (migration 0027) is no public fact either. Its end is told only to close a
+    // start that was told while it was public. So is the end `leaving` tells: a start never told (an unlisted or a
+    // private agent stream's, whose slot is then made unlisted) gets no "ended" either. The row is written with every
+    // start told (below), so its absence is "never told".
+    const hiddenAgent = s.managed_kind === 'agent' && s.agent_visibility !== 'public';
+    if (hiddenAgent && kind !== 'ended') return null;
+    if (hiddenAgent || leaving) {
+        const told = await db.getDb().prepare('SELECT 1 FROM stream_dataset_eligibility WHERE stream_id = ?').get(s.id);
+        if (!told) return null;
+    }
     if (leaving && !s.ended_at) s.ended_at = new Date().toISOString();
     const subjectId = await identity.subjectOf(s.user_id);
     const eligibleNow = datasetEligible(s, subjectId);

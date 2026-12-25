@@ -59,6 +59,8 @@ require('../server/recap/recap').getRecap = async (id) => (Number(id) === 77 ? {
     stream: { id: 77, title: 'Build night', ended_at: '2026-12-01 20:00:00', duration_seconds: 3600 },
     write: { headline: 'Build night', summary: 'A table got built.', grade: 'A' },
 } : null);
+// The report is everyone's (its Rundown audience is Everyone and Media hides no part of it): a stranger may read its head.
+require('../server/recap/recap').shownToEveryone = async (id) => Number(id) === 77;
 
 // ── The app, mounted as server/index.js mounts it ──
 const express = require('express');
@@ -216,6 +218,20 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         network.delayMs = 0;
         assert.strictEqual(network.asked.filter((s) => s === MANY).length - before, 1, 'one check for five loads');
         saysNothing(await get('/@davey'), 'owner on at revision 0');
+
+        // Right after a start everybody is asked for in one go: a channel's first visitor, often a crawler, reads the
+        // person's own answer (12-24: the first look said no for people who never did).
+        aiTraining._reset();
+        pages._clearCache();
+        saysNo(await get('/@davey'), 'without the warm start the first look says no');
+        await settle();
+        aiTraining._reset();
+        const calls = network.asked.length;
+        assert.ok(await aiTraining.warm(db) >= 1, 'somebody said yes');
+        assert.ok(network.asked.length > calls);
+        pages._clearCache();
+        saysNothing(await get('/@davey'), 'the first look after a warm start');
+        saysNo(await get('/@alice'), 'and who said no is still no');
 
         // The home page is about nobody: nothing changes there.
         saysNothing(await get('/'), 'the home page');
