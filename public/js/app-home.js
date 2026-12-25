@@ -2162,7 +2162,9 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
+    // A total is the count only when every place reported (viewer-totals.js complete); anything else, the totals read
+    // failing included, is a floor.
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [p.liveNow.viewer_count_complete !== true ? 'at least this many watching' : Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2181,7 +2183,15 @@ function _renderHomePulse(p) {
     }
     if (p.chatDay) add('CHAT TODAY', { name: 'Stream chat' }, p.chatDay.messages, `messages from ${plural(Number(p.chatDay.chatters) || 0, 'person', 'people')}`, '/chat', { icon: 'chat' });
     if (p.topStreamer) add('TOP STREAMER THIS WEEK', p.topStreamer, p.topStreamer.hours, 'hours streamed · peak ' + Number(p.topStreamer.peak_viewers || 0) + ' viewers', '/@' + encodeURIComponent(p.topStreamer.username));
-    if (p.busiestChat) add('BUSIEST CHAT', p.busiestChat, p.busiestChat.messages_per_minute, 'messages a minute · ' + p.busiestChat.window, '/@' + encodeURIComponent(p.busiestChat.username));
+    // The last hour's card is the hour's actual count, never a rate rounded to a whole minute (40 messages is not "1 a
+    // minute"); a stored pulse from before `messages` has no count to show for its hour, so it has no card.
+    const chatty = p.busiestChat;
+    if (chatty && chatty.window === 'last hour') {
+        const n = Number(chatty.messages);
+        if (Number.isSafeInteger(n) && n > 0) add('BUSIEST CHAT', chatty, n, `${n === 1 ? 'message' : 'messages'} in the last hour`, '/@' + encodeURIComponent(chatty.username));
+    } else if (chatty && Number(chatty.messages_per_minute) > 0) {
+        add('BUSIEST CHAT', chatty, chatty.messages_per_minute, 'messages a minute · ' + chatty.window, '/@' + encodeURIComponent(chatty.username));
+    }
     if (p.topFan) add('TOP FANS THIS WEEK', p.topFan, p.topFan.points, 'channel points earned', '/@' + encodeURIComponent(p.topFan.username));
     const fresh = p.newChannels;
     if (fresh && fresh.newest && fresh.newest.username) {
@@ -2199,9 +2209,13 @@ function _renderHomePulse(p) {
     }
     // 12-16 (the owner: "maybe add new user stats … and more cool metrics to this"): the week's people and watching,
     // each beside the week before where there is one.
+    // A week is compared with the one before only when both are known: before null (the server could not tell) shows
+    // no comparison, and a known zero before says so instead of a made-up percentage. A pulse without priorsVerified
+    // (a stored or cached one from before it) may carry an unknown as 0, so none of its weeks is compared.
     const versus = (now, before) => {
-        const a = Number(now) || 0, b = Number(before) || 0;
-        if (!b) return '';
+        if (p.priorsVerified !== true || before == null || before === '' || !Number.isFinite(Number(before))) return '';
+        const a = Number(now) || 0, b = Number(before);
+        if (!b) return a > 0 ? 'none last week' : '';
         const pct = Math.round(((a - b) / b) * 100);
         return pct === 0 ? 'same as last week' : `${pct > 0 ? 'up' : 'down'} ${Math.abs(pct)}% on last week`;
     };
@@ -2215,7 +2229,8 @@ function _renderHomePulse(p) {
     const watchedWeek = p.watchedWeek;
     if (watchedWeek && Number(watchedWeek.hours) > 0) {
         add('WATCHED THIS WEEK', { name: 'Viewers' }, Number(watchedWeek.hours),
-            ['hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
+            // Hours the sampler did not fully cover are a floor (watchedWeek.complete), as LIVE NOW's partial total is.
+            [watchedWeek.complete === true ? 'hours of live watched' : 'at least this many hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
             { icon: 'eye', big: new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(Number(watchedWeek.hours)) });
     }
     const peakHour = p.busiestHour;

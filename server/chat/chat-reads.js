@@ -257,6 +257,27 @@ function windowStats(o = {}) {
     return load(windowKey(b), async () => await remoteWindowStats(b), () => localWindowStats(b))
         .then((v) => v || safeLocal(() => localWindowStats(b), { messages: 0, chatters: 0 }));
 }
+/** A count Chat answered: a non-negative whole number, zero included; null, missing or anything else is no answer. */
+const chatCount = (v) => {
+    const n = v == null || v === '' || typeof v === 'boolean' ? NaN : Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+};
+async function remoteKnownWindowStats(o) {
+    const out = await client.readStats({ kind: 'site', since: o.since, until: o.until, stream_id: o.streamId, channel_user_id: o.channelUserId });
+    const messages = chatCount(out && out.messages);
+    if (messages == null) throw unavailable('window stats');
+    return { messages, chatters: chatCount(out.chatters) };
+}
+/**
+ * The window's counts only when Chat itself answered them (W3-USAGE-02 review), else null: outside chat mode, a
+ * failure with no last good answer, or an answer without a messages count. windowStats above answers zero for all
+ * of those, which a caller that shows the count cannot tell from a quiet window. Cached apart from windowStats so a
+ * zero it filled in is never read back here as Chat's.
+ */
+function knownWindowStats(o = {}) {
+    const b = bucketWindow(o);
+    return load('known' + windowKey(b), async () => await remoteKnownWindowStats(b), () => null);
+}
 /**
  * The same, for a caller that cannot await (the home-stats snapshot, the digest). Answers the last
  * good value, else null — never a synchronous local scan, so the hero never presents a local
@@ -312,8 +333,10 @@ async function homeCounts(now = Date.now()) {
  *  mode there is no local record to ask, so it is null there too. Cached like the window stats above. */
 async function remoteFirstChats({ since, until } = {}) {
     const out = await client.readFirstChats({ since, until });
-    if (!out || !Number.isFinite(Number(out.firsts))) throw unavailable('first-chats');
-    return { firsts: Number(out.firsts) || 0 };
+    // Number(null) is 0: a null or missing count is no answer, never a zero (W3-USAGE-02 review).
+    const firsts = chatCount(out && out.firsts);
+    if (firsts == null) throw unavailable('first-chats');
+    return { firsts };
 }
 /** Distinct first-time chatters over [since, until) (async), or null when Chat does not answer. */
 function firstChats(o = {}) {
@@ -915,7 +938,7 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 
 module.exports = {
     siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
-    windowStats, windowStatsPeek, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
+    windowStats, windowStatsPeek, knownWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
     moderationMessageScope, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
