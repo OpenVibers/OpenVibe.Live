@@ -122,6 +122,7 @@ router.get('/stream/:id', optionalAuth, async (req, res) => {
 
         const stream = await db.getStreamById(streamId);
         if (!stream || unlistedClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+        const agentSession = stream.managed_stream_kind === 'agent';
 
         // Get or compute analytics
         let analytics = await db.getStreamAnalytics(streamId);
@@ -139,6 +140,8 @@ router.get('/stream/:id', optionalAuth, async (req, res) => {
         if (!seesAll(req, stream.user_id) && unlistedClosed(req, (await db.getStreamById(streamId)) || { unlisted: true })) {
             return res.status(404).json({ error: 'Stream not found' });
         }
+        // An agent session's answer is this reader's only: it may be made private in the next second.
+        if (agentSession) res.set('Cache-Control', 'private, no-store');
 
         res.json({
             stream: {
