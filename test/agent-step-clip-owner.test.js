@@ -11,6 +11,7 @@
  *   - the owner clips, and so does staff who may watch;
  *   - anyone signed in who watches a public stream still clips;
  *   - a stream made private while the step was being read is refused before Media is asked;
+ *   - so is one made private while Media is asked how visible its recording is (the last read before the send);
  *   - a failed read of the stream right before the clip refuses too (5xx, no clip).
  *
  * Sign-in is stubbed with an x-test-user header (as agent-streams.test.js does); everything after that is production.
@@ -72,6 +73,7 @@ async function check(name, fn) {
     const media = require('../server/media-client');
     const asked = [];
     media.createClip = async (args) => { asked.push(args); return { id: 900 + asked.length, status: 'queued' }; };
+    media.updateVod = async () => ({});   // a switch to private narrows the recording on Media
 
     const users = {};
     for (const id of [ANN, CAT, DAN, SUE]) users[id] = await db.getUserById(id);
@@ -176,6 +178,22 @@ async function check(name, fn) {
                 assert.strictEqual(r.data.code, 'clip_owner_only');
                 assert.strictEqual(asked.length, before, 'Media was not asked');
             } finally { steps.clipWindow = window; }
+        });
+        await check('a stream made private while Media was asked about its recording is refused before the clip is sent', async () => {
+            const s = await recorded('public');
+            const getVod = media.getVod;
+            // Media answers slowly; the owner turns the stream private before it does.
+            media.getVod = async (id) => {
+                await service.setVisibility(await service.getByManagedStreamId(s.row.managed_stream_id), 'private');
+                return { id: Number(id), visibility: 'public' };
+            };
+            const before = asked.length;
+            try {
+                const r = await clip(s, DAN);
+                assert.strictEqual(r.status, 403, JSON.stringify(r.data));
+                assert.strictEqual(r.data.code, 'clip_owner_only');
+                assert.strictEqual(asked.length, before, 'Media was not asked for the clip');
+            } finally { media.getVod = getVod; }
         });
         await check('a failed read of the stream right before the clip refuses, and no clip is made', async () => {
             const s = await recorded('public');

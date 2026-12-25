@@ -850,10 +850,6 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
             const later = await require('../db/database').get('SELECT id FROM agent_stream_steps WHERE managed_stream_id = ? AND id > ? LIMIT 1', [row.managed_stream_id, step.id]);
             if (later) return fail(res, 409, 'not_final', 'Only the final passed step can be clipped');
         }
-        // The owner may have made the stream private while the step was read: ask again right before Media is asked.
-        const now = await service.getByManagedStreamId(row.managed_stream_id);
-        if (!now || clipClosedTo(now, req.viewer)) return fail(res, 403, 'clip_owner_only', 'Only the owner can clip a private or unlisted stream');
-        if (String(now.vod_id || '') !== String(row.vod_id)) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const media = require('../media-client');
         // Media makes a clip public when it is sent no visibility: never more visible than the stream or its recording.
         const publication = require('../ai/clip-publication');
@@ -862,6 +858,11 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
         // public stream's clip takes the owner's clip default as every other clip of the stream does.
         const wanted = await require('../db/database').resolveStreamClipVisibility({ user_id: row.user_id, managed_stream_id: row.managed_stream_id });
         const visibility = publication.visibilityFor({ vodVisibility, wanted });
+        // The owner may have made the stream private while the step or the recording was read (Media can be slow):
+        // ask again after the last read, right before Media is asked for the clip.
+        const now = await service.getByManagedStreamId(row.managed_stream_id);
+        if (!now || clipClosedTo(now, req.viewer)) return fail(res, 403, 'clip_owner_only', 'Only the owner can clip a private or unlisted stream');
+        if (String(now.vod_id || '') !== String(row.vod_id)) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const made = await media.createClip({
             vod_id: row.vod_id,
             start_s: window.start_s,

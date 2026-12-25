@@ -86,6 +86,7 @@ async function check(name, fn) {
     media.getVod = async (id) => vods.get(Number(id)) || null;
     const asked = [];
     media.createClip = async (args) => { asked.push(args); return { id: 5000 + asked.length, status: 'ready' }; };
+    media.updateVod = async () => ({});   // a switch to private narrows the recording on Media
     // A browser's own recording of the live stream goes to Media as a multipart POST /clips.
     media.request = async (method, path, opts = {}) => {
         if (method !== 'POST' || path !== '/clips' || !(opts.body instanceof FormData)) throw new Error(`unexpected Media call ${method} ${path}`);
