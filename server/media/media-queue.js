@@ -505,19 +505,10 @@ class MediaQueue {
     }
 
     async startNext(streamerId) {
-        const active = await db.getActiveMediaRequestByStreamer(streamerId);
-        if (active) return active;
-
-        const next = await db.getNextPendingMediaRequest(streamerId);
-        if (!next) return null;
-
-        await db.updateMediaRequest(next.id, {
-            status: 'playing',
-            started_at: new Date().toISOString(),
-        });
-        await db.renormalizePendingMediaRequestPositions(streamerId);
-
-        const request = await db.getMediaRequestById(next.id);
+        // The check and the start are one locked step (db.claimNextMediaRequest): of two starts at once, one starts a
+        // request and the other answers with that same request, so the channel never has two playing.
+        const { request, started } = await db.claimNextMediaRequest(streamerId);
+        if (!started) return request;
 
         // Ensure stream URL is extracted before playing
         if (!request.stream_url || request.download_status !== 'ready') {
