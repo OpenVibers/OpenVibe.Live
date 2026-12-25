@@ -342,7 +342,9 @@ window.OVLiveCaptionsSendCue = function (streamId, cue) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN || !cue || !cue.text) return false;
     try {
-        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 } }));
+        // lang: the browser engine's language (live-captions.js checked it); the server checks it again.
+        const lang = typeof cue.lang === 'string' && cue.lang ? { lang: cue.lang.slice(0, 35) } : {};
+        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0, ...lang } }));
         return true;
     } catch { return false; }
 };
