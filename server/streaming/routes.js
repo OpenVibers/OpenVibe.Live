@@ -2294,9 +2294,13 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         }
         if (hasOwn(req.body, 'bot')) {
             // The robot this slot shows (12-12): 'channel' (the channel's, the default), 'none', or a Bot robot id.
-            // Like the channel's binding, Live never asks Bot here: the robot owner's switches decide what it shows.
+            // Like the channel's binding, only a robot the slot's owner owns or runs on Bot (server/bot/may-bind.js).
             const attach = require('../bot/embed').attachFromBody(req.body.bot);
             if (!attach.ok) return res.status(400).json({ error: "bot must be 'channel', 'none' or a Bot robot id (rob_…)" });
+            if (require('../bot/embed').validRobotId(req.body.bot)) {
+                const no = await require('../bot/may-bind').refusal(ms.user_id, req.body.bot);
+                if (no) return res.status(no.status).json({ error: no.error });
+            }
             fields.bot_attach = attach.value;
         }
 
