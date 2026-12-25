@@ -18,7 +18,6 @@
 const seo = require('openvibe-shared/seo');
 const kit = require('openvibe-shared/kit');
 const glyphs = require('openvibe-shared/glyphs');
-const termsLinker = require('../terms-linker').shared;
 const { esc } = seo;
 const { setRobotsHeader } = require('../web/robots-header');
 const aiTraining = require('../auth/ai-training');
@@ -30,6 +29,19 @@ const _train = (m) => (m && Object.prototype.hasOwnProperty.call(m, 'trainSubjec
 const db = require('../db/database');
 const media = require('../media-client');
 let config = null; try { config = require('../config'); } catch { /* */ }
+// Registry terms in public prose (plan-link-graph-1218 piece 5): openvibe-shared's server-side linker reads Network's
+// /api/v1/terms in the background and holds every rule; this site only says which pages are public prose, the page's
+// own subject and its opt-out. Made on first use, so nothing starts at load (and never a read in a restore drill).
+let _termsLinker = null;
+function _terms() {
+    if (!_termsLinker) {
+        _termsLinker = require('openvibe-shared/ov-terms-linker').createLinker({
+            url: (config && config.openvibeToolsInternalUrl) || process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000',
+            site: 'live', drill: () => require('../drill').enabled,
+        });
+    }
+    return _termsLinker;
+}
 
 // ── Short-cached Media content (VODs/clips/pastes live in OpenVibe.Media now) ──
 const _mc = new Map(); // key → { v, at }
@@ -378,13 +390,6 @@ async function _channelMeta(username, page = 1, identity) {
     try { live = acct.banned ? [] : await db.getChannelLiveStreams(acct.userId); } catch { live = []; }
     const bio = clean(acct.bio || '', 300);
     const aiShort = clean((ov && (ov.overview_short || ov.overview)) || '', 220);
-    // The crawlable channel description links registry terms with the same rules and density the visible About bio uses
-    // (public/js/channel-terms.js): existing URLs stay anchors, quotes/code are skipped by the shared linker. A registry
-    // failure leaves the plain escaped bio and adds no mentions.
-    const linkedBio = bio
-        ? await termsLinker.linkHtml(esc(bio).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>'))
-        : { html: esc(bio), mentions: [] };
-    const bioMentions = termsLinker.jsonLd(linkedBio.mentions);
 
     // What the channel has made: its videos (this page of them), the clips people took of its
     // streams, then what the AI cut from them, labelled (roadmap 33.6: made, then derived).
@@ -408,6 +413,12 @@ async function _channelMeta(username, page = 1, identity) {
     const pastEnd = page > 1 && !track.partial && (!vods.length || (pages != null && page > pages));
     const canonicalPath = page > 1 && !pastEnd ? `${basePath}?page=${page}` : basePath;
     const pageLabel = page > 1 ? ` — videos, page ${page}` : '';
+    // The bio is the channel's public prose, linked never to the channel itself. Live has no per-channel switch for term
+    // links: a page opts out by being noindex (suspended, past the end), and is then left byte for byte. A registry that
+    // has not answered yet (or is down) leaves the bio plain and adds no mentions.
+    const noindex = !!(acct.banned || pastEnd);
+    const linkedBio = _terms().link(esc(bio), { noindex, self: [abs(basePath)] });
+    const bioMentions = _terms().jsonLd(linkedBio.mentions);
 
     const about = clean(bio || aiShort || `${name} (${handle}) streams live on ${SITE_NAME}. Watch their live streams, VODs and clips.`, 200);
     const avatar = acct.avatarUrl ? abs(acct.avatarUrl) : null;
@@ -489,7 +500,7 @@ async function _channelMeta(username, page = 1, identity) {
     return {
         title: `${name} (${handle})${pageLabel} — ${SITE_NAME}`, description: desc,
         canonicalPath, image, ogType: 'profile',
-        robots: acct.banned || pastEnd ? 'noindex,follow' : 'index,follow',
+        robots: noindex ? 'noindex,follow' : 'index,follow',
         jsonLd: ld, snapshot: body, askText,
         // A live channel's player library starts downloading with the page, not after the stream's data has come back
         // and the player has started (2026-11-19: a live picture took 8-10 s at p75; the library was the last step).
@@ -1660,4 +1671,4 @@ function invalidateRundown() {
     _rundownGeneration++;
     for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
 }
-module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
