@@ -39,3 +39,13 @@ dialog.vod-del::backdrop { background: rgba(0, 0, 0, .55); }
 
 /* 12-12: keep a copy first, quiet, above the two answers. */
 .vod-del .vod-del-copy { width: 100%; margin: 4px 0 12px; min-height: 44px; }
+
+/* Plan 16: Media's preview of the delete (owner, UTC time, cannot be undone, hold, recording, clips), when it is on. */
+.vod-del-checks:not([hidden]) { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.vod-del-check {
+    margin: 0; padding: 8px 10px; border-left: 3px solid var(--border); border-radius: 8px; background: var(--bg-secondary);
+    font-size: .86rem; color: var(--text-primary); overflow-wrap: anywhere;
+}
+.vod-del-check.is-fact { color: var(--text-secondary); }
+.vod-del-check.is-warn { border-left-color: var(--warning); }
+.vod-del-check.is-block { border-left-color: var(--danger); font-weight: 600; }
