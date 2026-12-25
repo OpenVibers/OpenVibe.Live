@@ -360,7 +360,7 @@ async function getStreamById(id) {
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol,
+               ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol, ms.kind AS managed_stream_kind,
                (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted
         FROM streams s
         JOIN users u ON s.user_id = u.id

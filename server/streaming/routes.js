@@ -2501,15 +2501,36 @@ function unlistedStreamClosed(req, stream) {
         && !(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)))
         && !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80)));
 }
-const STREAM_GATE_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.protocol, COALESCE(ms.unlisted, false) AS unlisted, ms.slug AS managed_stream_slug
+const STREAM_GATE_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.protocol, COALESCE(ms.unlisted, false) AS unlisted, ms.slug AS managed_stream_slug,
+        ms.kind AS managed_stream_kind
     FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ?`;
+/**
+ * The gate of every read of a stream by its number (GET /:id, /:id/pips, /:id/health, /:id/history): a named unlisted
+ * slot's (above), and an agent session's, which answers only whom its page answers (agent-streams/service.js
+ * closedByNumber). → true when the answer is already sent: 404, or 503 when who may read it could not be told.
+ * `stream` needs STREAM_GATE_SQL's columns (db.getStreamById has them).
+ */
+async function streamRefused(req, res, stream) {
+    let closed = !stream || unlistedStreamClosed(req, stream);
+    if (!closed) {
+        try { closed = await require('../agent-streams/service').closedByNumber(stream, { viewer: req.user, query: req.query }); } catch (err) {
+            console.warn('[Streams] could not tell who may read stream ' + stream.id + ': ' + err.message);
+            res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+            return true;
+        }
+    }
+    if (closed) res.set('Cache-Control', 'no-store').status(404).json({ error: 'Stream not found' });
+    return closed;
+}
 router.get('/:id/pips', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
-    if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).catch(() => undefined) : null;
+    if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    if (await streamRefused(req, res, stream)) return;
     // An unlisted stream's answer is for this reader only: a shared cache must not hand it to a read without the name.
-    // The player's push-triggered re-reads revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
-    res.set('Cache-Control', stream.unlisted ? 'private, max-age=15' : 'public, max-age=15');
+    // So is an agent stream's: it may be made private in the next second. The player's push-triggered re-reads
+    // revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
+    res.set('Cache-Control', stream.unlisted || stream.managed_stream_kind === 'agent' ? 'private, max-age=15' : 'public, max-age=15');
     res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
 });
 
@@ -2518,8 +2539,9 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
 // the way in, which tracks the server receives, and the sound state; never a key, an address or a session id.
 router.get('/:id/health', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
-    if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).catch(() => undefined) : null;
+    if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    if (await streamRefused(req, res, stream)) return;
     let ingest = stream.protocol || 'unknown';
     let tracks = null;
     if (stream.is_live && ['webrtc', 'browser', 'screen'].includes(stream.protocol)) {
@@ -2574,7 +2596,7 @@ router.get('/:id/health-summary', requireAuth, async (req, res) => {
 router.get('/:id/history', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
-        if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+        if (await streamRefused(req, res, stream)) return;
         const history = require('./stream-history');
         const media = require('../media-client');
         const access = require('../media-proxy/access');
@@ -2614,8 +2636,9 @@ router.get('/:id/timeline', utcTimeline.gate, optionalAuth, utcTimeline.makeHand
 router.get('/:id', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
-        if (!stream) return res.status(404).json({ error: 'Stream not found' });
-        if (unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+        if (await streamRefused(req, res, stream)) return;
+        const agentSession = stream.managed_stream_kind === 'agent';
+        delete stream.managed_stream_kind;
 
         // Read the key before redacting it: the JSMPEG relay channel is addressed by the slot key,
         // and deleting it first sent slot-keyed JSMPEG streams to the account-key channel.
@@ -2676,6 +2699,11 @@ router.get('/:id', optionalAuth, async (req, res) => {
 
         // The owner's fresh studio session needs the last device to emit a switch card on another device.
         if (req.user && Number(req.user.id) === Number(stream.user_id)) await attachBroadcastDevice(stream);
+        // An agent session is checked again before it leaves: it may have been made private while this was read.
+        if (agentSession) {
+            res.set('Cache-Control', 'private, no-store');
+            if (await streamRefused(req, res, { ...stream, managed_stream_kind: 'agent' })) return;
+        }
         res.json({ stream });
     } catch (err) {
         console.error('[Streams] Get error:', err.message);
