@@ -16,8 +16,8 @@
  *                          paste is withdrawn: /api/home/hero and /api/home/pulse with their caches warm, and a page
  *                          painted from an earlier answer (app-home.js) retires it on time.
  *   withdrawn-unknown      a recording Media's fresh proof says is withdrawn (private, link-only, named people, gone)
- *                          leaves the hero, the pulse and the server-rendered frame at once; a partial page of a
- *                          stream's parts is "not known", never "withdrawn".
+ *                          leaves the hero, the pulse and the server-rendered frame at once, and an outage after does
+ *                          not bring it back; a partial page of a stream's parts is "not known", never "withdrawn".
  *   late-answer            a hero answer that lands after a later one was drawn does not paint its moments again.
  *   picked-born-before     a moment picked in a run is confirmed again right before it is stored (its VOD made private
  *                          while the run worked is never stored); a set stored by the release before this change (no
@@ -69,6 +69,9 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
     };
     media.request = async () => { throw new media.MediaApiError('stubbed', 0, null); };
     media.viewLiveNow = async () => null;
+    // Media's proof of a recording's audience, asked by every home reader (home/routes.js heroShownMoments): a moment is
+    // shown only while its recording is confirmed public, so by default every bound recording is public.
+    media.rundownSourceAuthority = async () => ({ exists: true, visibility: 'public' });
     media.viewNetworkPeople = async () => null;
     const pastes = require('../server/pastes-client');
     const pasteAnswers = new Map();   // slug → row | Error
@@ -98,6 +101,8 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
         siteList = { vods: [] }; userLists.clear(); streamParts.clear(); pasteAnswers.clear();
         await db.run(`INSERT INTO analytics_events (service, event_type, is_bot, created_at) VALUES ('live', 'pageview', 0, ?)`, [text(Date.now() - pageviewAgo)]);
     };
+    // Live's binding of a recording to its stream (stream_history), which the home readers need to ask Media about it.
+    const bind = async (streamId, vodId) => db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 10, ?)", [streamId, vodId]);
     const stored = async () => JSON.parse(await db.getState('home_hero_moments'));
     const store = async (list, extra = {}) => db.setState('home_hero_moments', JSON.stringify({ moments: list, usedVods: [7], updated_at: Date.now(), ...extra }));
     const m = (vodId, stamp = {}) => ({ vodId, offset: 10, title: `Moment ${vodId}`, pasteSlug: `p-${vodId}`, username: 'alice', thumbnail: `https://cdn.example/${vodId}.jpg`, ...stamp });
@@ -293,7 +298,9 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
             const now = realNow();
             // The stream ended 47 h 59 m 55 s ago: the policy's deadline (and so freshUntil) is five seconds away.
             const ended = now - 48 * HOUR + 5000;
-            await store([m(50, { userId: 3, streamId: 9, endedAt: ended, capturedAt: ended - HOUR, freshUntil: ended + 48 * HOUR })]);
+            const s = await mkStream(ended - HOUR, ended);
+            await bind(s, 50);
+            await store([m(50, { userId: 3, streamId: s, endedAt: ended, capturedAt: ended - HOUR, freshUntil: ended + 48 * HOUR })]);
             let hero = await heroShows();
             assert.strictEqual(hero.moments.length, 1, 'shown before its deadline');
             assert.deepStrictEqual(hero.collage, hero.moments, 'in the collage too');
@@ -317,7 +324,9 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
         await check('cold-warm-deadline: the last pick removed, or the channel opting out, empties the warm answers at once', async () => {
             await reset();
             const now = realNow();
-            const shown = m(60, { userId: 3, streamId: 9, endedAt: now - HOUR, capturedAt: now - 2 * HOUR, freshUntil: now + 10 * 60_000 });
+            const s = await mkStream(now - 2 * HOUR, now - HOUR);
+            await bind(s, 60);
+            const shown = m(60, { userId: 3, streamId: s, endedAt: now - HOUR, capturedAt: now - 2 * HOUR, freshUntil: now + 10 * 60_000 });
             await store([shown]);
             assert.strictEqual((await heroShows()).moments.length, 1);
             assert.strictEqual((await pulseShows()).moments.length, 1);
@@ -371,11 +380,14 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
             await reset();
             const now = realNow();
             const s = await mkStream(now - 3 * HOUR, now - HOUR);
-            await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 10, 80)", [s]);
+            await bind(s, 80);
             await store([m(80, { userId: 3, streamId: s, endedAt: now - HOUR, capturedAt: now - 3 * HOUR, freshUntil: now + 10 * 60_000 })]);
             const pages = require('../server/seo/pages');
             const authority = media.rundownSourceAuthority;
             try {
+                // Confirmed public first: shown and credited.
+                media.rundownSourceAuthority = async () => ({ exists: true, visibility: 'public' });
+                assert.strictEqual((await get('/api/home/pulse')).json.moments[0].display_name, 'alice', 'public: shown and credited');
                 // Media's fresh proof, asked on every answer: the job has not run since, and the moment's lease is current.
                 for (const proof of [{ exists: true, visibility: 'private' }, { exists: true, visibility: 'link' }, { exists: true, visibility: 'people' }, { exists: false, visibility: null }]) {
                     media.rundownSourceAuthority = async () => proof;
@@ -384,13 +396,20 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
                     assert.deepStrictEqual((await pulseShows()).moments, [], `${JSON.stringify(proof)}: not in the pulse`);
                     assert.strictEqual(await pages._homeHeroImage(), null, `${JSON.stringify(proof)}: not the server-rendered frame`);
                 }
-                // Media not answering is not "withdrawn": the job's lease decides, and no name is given.
+                // A withdrawal is not undone by an outage after it (main's rule, home/routes.js heroShownMoments).
+                media.rundownSourceAuthority = async () => null;
+                assert.deepStrictEqual((await heroShows()).moments, [], 'withdrawn, then Media down: still not shown');
+                // Confirmed public again, then Media not answering: shown uncredited within the outage grace, never
+                // past the moment's own lease (freshUntil).
+                media.rundownSourceAuthority = async () => ({ exists: true, visibility: 'public' });
+                assert.strictEqual((await heroShows()).moments.length, 1);
                 media.rundownSourceAuthority = async () => null;
                 const hero = await heroShows();
                 assert.deepStrictEqual([hero.moments.length, hero.raw.moments[0].display_name], [1, null]);
                 assert.strictEqual(await pages._homeHeroImage(), 'https://cdn.example/80.jpg');
-                media.rundownSourceAuthority = async () => ({ exists: true, visibility: 'public' });
-                assert.strictEqual((await get('/api/home/pulse')).json.moments[0].display_name, 'alice', 'public: shown and credited');
+                Date.now = () => realNow() + 10 * 60_000 + 1000;
+                assert.deepStrictEqual((await heroShows()).moments, [], 'past its lease: gone, outage or not');
+                Date.now = realNow;
             } finally { media.rundownSourceAuthority = authority; }
         });
 

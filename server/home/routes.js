@@ -74,13 +74,15 @@ function _shuffle(arr) {
 }
 
 // ── Short-cached Media content pools (avoid hammering openvibe.media per request) ──
+// Media's public list still carries a recording shared with named people only (visibility 'public', share.v1
+// audience 'people'): lookups.isPublic, the rule every public list uses, leaves it out here and in Discover.
 let _mediaPool = { vods: [], clips: [], pastes: [], at: 0 };
 const MEDIA_POOL_TTL_MS = 30_000;
 async function _mediaContent() {
     if (Date.now() - _mediaPool.at < MEDIA_POOL_TTL_MS) return _mediaPool;
     const [vods, clips, pastes] = await Promise.all([
-        media.listVods({ limit: 12 }, { whole: true }).then(r => (r?.vods || (Array.isArray(r) ? r : [])).map((v) => takeViews(v))).catch(() => _mediaPool.vods),
-        media.listClips({ limit: 12 }).then(r => (r?.clips || (Array.isArray(r) ? r : [])).map((c) => takeViews(c))).catch(() => _mediaPool.clips),
+        media.listVods({ limit: 12 }, { whole: true }).then(r => (r?.vods || (Array.isArray(r) ? r : [])).filter((row) => lookups.isPublic(row)).map((v) => takeViews(v))).catch(() => _mediaPool.vods),
+        media.listClips({ limit: 12 }).then(r => (r?.clips || (Array.isArray(r) ? r : [])).filter((row) => lookups.isPublic(row)).map((c) => takeViews(c))).catch(() => _mediaPool.clips),
         require('../pastes-client').listPastes({ limit: 12, visibility: 'public' }).then(r => r?.pastes || (Array.isArray(r) ? r : [])).catch(() => _mediaPool.pastes),
     ]);
     _mediaPool = { vods, clips, pastes, at: Date.now() };
@@ -189,45 +191,64 @@ async function heroMomentPicks({ now = Date.now() } = {}) {
         .filter(m => m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
+// Media's newest answer about each recording (vod id → { at, public }), `at` being when the ask that got it began. A Media
+// outage keeps showing a moment for at most HERO_PUBLIC_GRACE_MS after its last public answer, never longer: a recording
+// made private while Media cannot be asked still leaves the Home hero within 15 minutes. A recording never confirmed
+// public (an unknown or unbound one) is not shown at all. An answer to an older ask that lands late does not replace a
+// newer one: a slow "public" cannot bring back a moment a later ask was told is private.
+const HERO_PUBLIC_GRACE_MS = 15 * 60_000;
+const _heroAnswers = new Map();
+
 /**
- * The stored picks that may be shown now (heroMomentPicks), less those whose recording a fresh proof from Media says is
- * withdrawn (gone, private, link-only or for named people): those are not shown at all, before the job's next check
- * removes them. A proof not known this time (Media slow or down) leaves the job's lease to decide. → { list, proofs }
- * (proofs: vodId → owner id, null when withdrawn, undefined when not known). One proof per recording.
+ * The stored picks that may be shown now (heroMomentPicks: the job's freshUntil, the channel's opt-out), each with its
+ * proof: `owner` is the recording's owner when Media says it is public at this instant, or undefined when Media could
+ * not say and it was public within the grace. A recording that is private, link-only, people-only or gone (owner null)
+ * drops out at once. One proof per recording.
  */
-async function _shownPicks() {
-    const picks = await heroMomentPicks();
-    const ids = [...new Set(picks.map((m) => Number(m.vodId)))];
+async function heroShownMoments({ now = Date.now() } = {}) {
+    const list = await heroMomentPicks({ now });
+    const ids = [...new Set(list.map((m) => Number(m.vodId)))];
     const signal = AbortSignal.timeout(3000);
     const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
-    return { list: picks.filter((m) => proofs.get(Number(m.vodId)) !== null), proofs };
+    for (const [id, owner] of proofs) {
+        if (!owner && owner !== null) continue;   // no answer: the last one stands
+        const last = _heroAnswers.get(id);
+        if (!last || now >= last.at) _heroAnswers.set(id, { at: now, public: Boolean(owner) });
+    }
+    for (const [id, last] of _heroAnswers) {
+        if ((last.public && !proofs.has(id)) || now - last.at > HERO_PUBLIC_GRACE_MS) _heroAnswers.delete(id);
+    }
+    return list.flatMap((m) => {
+        const owner = proofs.get(Number(m.vodId));
+        const last = _heroAnswers.get(Number(m.vodId));
+        // Shown only while Media's newest answer is public: a private one from a later ask wins over this ask's own.
+        if (owner === null || !last?.public) return [];
+        // A stored owner must match the recording's: otherwise the moment shows, crediting nobody.
+        return [{ ...m, owner: owner && m.userId != null && Number(m.userId) !== owner ? undefined : owner }];
+    });
 }
 
 /** The hero's first frame for the server-rendered home (seo/pages.js): the same moments as heroMoments, without waiting on names. */
 async function heroFrames() {
-    try { return (await _shownPicks()).list.filter((m) => Number(m.freshUntil) > Date.now()); } catch { return []; }
+    try { return (await heroShownMoments()).filter((m) => Number(m.freshUntil) > Date.now()); } catch { return []; }
 }
 
 // The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used for the full-bleed hero
-// BACKGROUND that cross-fades through them, credited only from a fresh public proof (_shownPicks). expires_in is counted
+// BACKGROUND that cross-fades through them, credited only from a public proof (heroShownMoments). expires_in is counted
 // from when the answer is put together (after the proofs), so a page drawn from it retires each moment on time
 // (app-home.js).
 async function heroMoments() {
     try {
-        const { list, proofs } = await _shownPicks();
-        const owners = list.map((m) => {
-            const owner = proofs.get(Number(m.vodId));
-            if (owner && m.userId != null && Number(m.userId) !== owner) return undefined;
-            return owner;
-        });
+        const list = await heroShownMoments();
+        const owners = list.map((m) => m.owner);
         const people = await db.getPeopleByIds(owners.filter((id) => id != null)).catch(() => null);
         const sent = Date.now();
-        return list.map((m, i) => {
-            const owner = owners[i];
+        return list.map((m) => {
+            const owner = m.owner;
             const who = people?.get(owner);
             return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0),
                 username: who?.username || null, display_name: who?.display_name || null,
-                ...(owner === undefined || (owner != null && !people) ? { credit_status: 'unavailable' } : {}),
+                ...(owner === undefined || !people ? { credit_status: 'unavailable' } : {}),
                 expires_in: Number(m.freshUntil) - sent };
         }).filter((m) => m.expires_in > 0);
     } catch { return []; }
@@ -235,8 +256,8 @@ async function heroMoments() {
 
 /**
  * A kept hero or pulse answer with its AI moments as they are now (heroMoments): a moment that left the stored set,
- * ran out or was opted out since the answer was built leaves the background and the collage, an emptied set is empty,
- * and every moment's expires_in is counted from this answer.
+ * ran out, was opted out or whose recording is no longer public since the answer was built leaves the background and
+ * the collage, an emptied set is empty, and every moment's expires_in is counted from this answer.
  */
 function _withLiveMoments(payload, moments) {
     const live = new Map(moments.map((m) => [m.href, m]));
@@ -421,10 +442,15 @@ router.get('/featured', async (req, res) => {
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
         if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
         else if (pick.protocol === 'jsmpeg') {
+            // 12-23 (#1754 review): the relay's public address, as the channel page gets it (streaming/offers.js
+            // endpointFor): the page's own host with the port is dropped behind a CDN. A stream the relay holds no channel
+            // for (a restart forgot it) has no relay to play: the card's old guess, port 9710, is another stream's.
             try {
                 const key = pick.managed_stream_key || (await db.getUserById(pick.user_id))?.stream_key;
-                const info = require('../streaming/jsmpeg-relay').getChannelInfo(key) || {};
-                stream.endpoint = { videoPort: info.videoPort || info.video_port || info.wsPort || null };
+                const info = require('../streaming/jsmpeg-relay').getChannelInfo(key);
+                const videoPort = Number(info && (info.videoPort || info.video_port || info.wsPort)) || 0;
+                const wsUrl = videoPort ? require('../streaming/offers').jsmpegWsUrl(require('../config').jsmpeg?.publicUrl, videoPort) : null;
+                stream.endpoint = videoPort ? { videoPort, ...(wsUrl ? { wsUrl } : {}) } : null;
             } catch { stream.endpoint = null; }
         } else stream.endpoint = null;
         let moment = null;
@@ -458,7 +484,8 @@ router.get('/featured', async (req, res) => {
 // history is the source (the popout's source); server/home/featured-chat.js filters the stream's
 // visible lines and server/web/serializers.js allow-lists what leaves. Deleted, expired/moderated
 // and hidden relay lines never appear. An 18+ stream returns no chat lines at all (confirmation is
-// a device/viewer gate, not something this public route can verify). A signed-in viewer's Network
+// a device/viewer gate, not something this public route can verify), and an unlisted one reads as offline
+// (checked again after Chat answers). A signed-in viewer's Network
 // token is passed to Chat so its block filter applies; anonymous and API-token callers get the
 // anonymous room. Responses are per-viewer and never public-cached. Fail-soft: Chat away →
 // `available: false`, no lines. A known policy denial also returns `withheld: true` so a
@@ -480,12 +507,18 @@ router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, r
     try {
         const stream = await db.getStreamById(streamId);
         if (!stream || !Number(stream.is_live)) return res.json({ stream_id: streamId, live: false, messages: [] });
+        // An unlisted stream is only for those given its address, and the card features listed streams only: its
+        // number alone reads as an offline stream here (as the stream routes' unlistedStreamClosed refuses it). So does a
+        // private or unlisted agent stream's (agent_hidden): its chat is for those its own page lets in.
+        if (stream.unlisted || stream.agent_hidden) return res.json({ stream_id: streamId, live: false, messages: [] });
         // The channel's admin force_nsfw is authoritative and is not on getStreamById's row: load it before
         // deciding, so a channel forced 18+ after go-live still never reaches Chat.
         const channel = stream.user_id != null ? await db.getChannelByUserId(stream.user_id) : null;
         if (_isAdultStream(stream, channel)) return res.json({ stream_id: streamId, live: true, available: false, withheld: true, messages: [] });
         const viewerToken = req.user ? require('../net/subject-assertion').personToken(req.headers) : null;
         const out = await featuredChat.recent(stream, { limit, viewerToken });
+        // Made unlisted while Chat answered: those lines are no longer this route's to give.
+        if (await db.isStreamUnlisted(streamId)) return res.json({ stream_id: streamId, live: false, messages: [] });
         res.json({ stream_id: streamId, live: true, ...out });
     } catch (err) {
         console.warn('[Home] Featured chat error:', err.message);
@@ -965,7 +998,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
         let clips = [];
         try {
             const co = await media.listClips({ order: 'views', limit: 40 });
-            const all = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => (c.status === 'ready' || !c.status) && (c.visibility == null || c.visibility === 'public') && (c.channel_user_id || c.user_id) !== exclude);
+            const all = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => (c.status === 'ready' || !c.status) && lookups.isPublic(c) && (c.channel_user_id || c.user_id) !== exclude);
             const weekAgo = Date.now() - 7 * 86400000;
             const fresh = all.filter(c => Date.parse(String(c.created_at || '').replace(' ', 'T') + 'Z') >= weekAgo);
             clips = (fresh.length >= 4 ? fresh : all).slice(0, 8).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), username: c.streamer_username || c.channel_username || c.username || null, display_name: c.streamer_display_name || c.channel_display_name || c.display_name || null, created_at: c.created_at, fresh: fresh.length >= 4 }));
@@ -1049,6 +1082,8 @@ module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
 module.exports.heroFrames = heroFrames;
+module.exports.heroShownMoments = heroShownMoments;
+module.exports._heroAnswers = _heroAnswers;
 module.exports.heroPayload = heroPayload;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and
