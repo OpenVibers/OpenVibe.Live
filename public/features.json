@@ -307,6 +307,7 @@
       ],
       "js": [
         "/js/ov-guide.js",
+        "/js/restream-link-proof.js",
         "/js/guides-live.js"
       ],
       "stubs": [

@@ -5454,13 +5454,31 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
 
 let _wsOAuthStatus = null; // { platform: { configured, connected, username, providesKey, ... } }
 let _wsRestreamEditDestId = null; // the destination the edit form is changing, for Retry
+const _wsRestreamLinkProof = {}; // platform → proof of a sign-in that came back in this page (restream-link-proof.js)
+let _wsOAuthStatusFor; // the account _wsOAuthStatus was loaded for
+let _wsOAuthStatusFeed = null; // keeps an older /oauth/status answer from replacing a newer one (restream-link-proof.js)
+
+/** "Signed in as … at 14:02" for a sign-in that came back now; '' for a link saved earlier. */
+function _wsFreshLinkLine(platform, st) {
+    const L = window.OVRestreamLink;
+    const p = L ? L.current(_wsRestreamLinkProof[platform], st, currentUser?.id) : null;
+    if (!p) return '';
+    const when = L.timeText(p);
+    return `<p class="ws-rs-fresh" style="font-size:0.78rem;margin:6px 0 0;color:var(--success-text, var(--success))"><i class="fa-solid fa-circle-check"></i> Signed in${p.username ? ' as ' + esc(p.username) : ''}${when ? ' at ' + esc(when) : ''}.</p>`;
+}
 
 // ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
 async function _wsLoadOAuthStatus() {
+    const L = window.OVRestreamLink;
+    if (!_wsOAuthStatusFeed && L && L.statusFeed) _wsOAuthStatusFeed = L.statusFeed();
+    const ticket = _wsOAuthStatusFeed ? _wsOAuthStatusFeed.ask(currentUser?.id) : null;
     try {
         const data = await api('/restream/oauth/status');
+        const taken = _wsOAuthStatusFeed ? _wsOAuthStatusFeed.take(ticket, data, currentUser?.id) : { statusFor: currentUser?.id ?? null };
+        if (!taken) return _wsOAuthStatus; // an answer asked for later is already shown
         _wsOAuthStatus = {};
         (data.platforms || []).forEach(p => { _wsOAuthStatus[p.platform] = p; });
+        _wsOAuthStatusFor = taken.statusFor;
     } catch (err) {
         _wsOAuthStatus = _wsOAuthStatus || {};
     }
@@ -5495,23 +5513,27 @@ function _wsRenderRestreamConnect(platform) {
                 <span style="color:${plat.color};font-weight:600"><i class="${plat.icon}"></i> Linked${st.username ? ' as ' + esc(st.username) : ''}</span>
                 <span style="flex:1"></span>
                 <button class="btn btn-small btn-primary" type="button" onclick="_wsRetryPlatform('${platform}', ${Number(_wsRestreamEditDestId) || 'null'})" title="Fetch the stream key again"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+                <button class="btn btn-small btn-outline" type="button" onclick="_wsConnectPlatform('${platform}')"><i class="fa-solid fa-right-to-bracket"></i> Sign in again</button>
                 <button class="btn btn-small btn-outline" type="button" style="color:var(--danger-text, var(--danger))" onclick="_wsDisconnectPlatform('${platform}')"><i class="fa-solid fa-link-slash"></i> Disconnect</button>
             </div>
+            ${_wsFreshLinkLine(platform, st)}
             <p class="muted" style="font-size:0.78rem;margin:6px 0 0">${esc(st.live_message || (st.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.'))}</p>
         </div>`;
         return;
     }
 
     if (st.connected) {
+        // A link saved earlier says "Linked"; only a sign-in that came back in this page says when it happened.
+        const fresh = _wsFreshLinkLine(platform, st);
         box.innerHTML = `
         <div style="background:rgba(83,252,24,0.08);border:1px solid rgba(83,252,24,0.35);border-radius:8px;padding:10px 12px;margin:0 0 12px">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <span style="color:${plat.color};font-weight:600"><i class="${plat.icon}"></i> Connected${st.username ? ' as ' + esc(st.username) : ''}</span>
-                <i class="fa-solid fa-circle-check" style="color:#53fc18"></i>
+                <span style="color:${plat.color};font-weight:600"><i class="${plat.icon}"></i> Linked${st.username ? ' as ' + esc(st.username) : ''}</span>
                 <span style="flex:1"></span>
-                <button class="btn btn-small btn-outline" type="button" onclick="_wsConnectPlatform('${platform}')" title="Reconnect"><i class="fa-solid fa-rotate"></i></button>
+                <button class="btn btn-small btn-outline" type="button" onclick="_wsConnectPlatform('${platform}')"><i class="fa-solid fa-right-to-bracket"></i> Sign in again</button>
                 <button class="btn btn-small btn-outline" type="button" style="color:var(--danger-text, var(--danger))" onclick="_wsDisconnectPlatform('${platform}')"><i class="fa-solid fa-link-slash"></i> Disconnect</button>
             </div>
+            ${fresh || '<p class="muted ws-rs-earlier" style="font-size:0.75rem;margin:6px 0 0">Linked before. Sign in again to check it still works.</p>'}
             <p class="muted" style="font-size:0.75rem;margin:6px 0 0">${providesKey
                 ? 'Your ingest URL &amp; stream key are filled in automatically — just save.'
                 : 'Account linked for chat &amp; viewer counts. Kick doesn’t expose stream keys via API, so paste your key below.'}</p>
@@ -5549,11 +5571,14 @@ function _wsConnectPlatform(platform) {
     const popup = window.open(url, 'restream_oauth', `width=${w},height=${h},left=${left},top=${top}`);
     if (!popup) { toast('Popup blocked — allow popups to connect your account', 'error'); return; }
 
-    // Snapshot the current connection so polling only finalizes on a real change
-    // (avoids prematurely finishing when the user is already connected).
+    // Snapshot the current connection so only this sign-in's answer finishes it (an already linked account,
+    // or an earlier window's late answer, never counts as a new sign-in).
+    const L = window.OVRestreamLink;
     const startState = (_wsOAuthStatus && _wsOAuthStatus[platform]) || {};
     const startConnected = !!startState.connected;
     const startUsername = startState.username || '';
+    const attempt = L ? L.start({ platform, ...startState }, currentUser?.id, _wsOAuthStatusFor ?? null) : null;
+    delete _wsRestreamLinkProof[platform];
 
     // Show a live "connecting…" hint in the connect container.
     const box = document.getElementById('ws-rs-connect');
@@ -5579,10 +5604,14 @@ function _wsConnectPlatform(platform) {
     // Update the open form's connect container in place (and reload destinations),
     // then reopen it in edit mode bound to the freshly-provisioned destination so
     // the "Connected" state + auto-filled key show without a manual close/reopen.
-    const finalize = async (payload) => {
+    const finalize = async (payload, polled = null) => {
         if (finished) return;
+        const verdict = payload && L ? L.fromCallback(attempt, payload) : null;
+        if (verdict && verdict.kind === 'stale') return; // an earlier window's answer: keep waiting for this one
         finished = true;
         cleanup();
+        const proof = (verdict && verdict.proof) || polled;
+        if (proof) _wsRestreamLinkProof[platform] = proof;
         if (payload && payload.ok === false) {
             toast(payload.error || 'Connection failed', 'error');
             _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
@@ -5602,7 +5631,7 @@ function _wsConnectPlatform(platform) {
         const uname = (payload && payload.username) || oauthNow.username || '';
         const needsKey = payload ? payload.needsManualKey : !!(dest && !dest.stream_key);
         document.querySelectorAll('.bc-ws-confirm-overlay').forEach(o => o.remove());
-        toast(`Connected ${platform}${uname ? ' as ' + uname : ''}${needsKey ? ' — add your stream key to finish' : ''}`, needsKey ? 'info' : 'success');
+        toast(`Signed in to ${platform}${uname ? ' as ' + uname : ''}${needsKey ? ' — add your stream key to finish' : ''}`, needsKey ? 'info' : 'success');
         if (dest) _wsShowRestreamForm(dest);
         else _wsRenderRestreamConnect(platform);
     };
@@ -5633,14 +5662,18 @@ function _wsConnectPlatform(platform) {
     // 3) Polling fallback — the guaranteed path: re-check server status on a timer.
     pollTimer = setInterval(async () => {
         polls++;
-        let nowConnected = false, uname = '';
+        let nowConnected = false, uname = '', st = null;
         try {
             await _wsLoadOAuthStatus();
-            const st = _wsOAuthStatus && _wsOAuthStatus[platform];
+            st = _wsOAuthStatus && _wsOAuthStatus[platform];
             if (st && st.connected) { nowConnected = true; uname = st.username || ''; }
         } catch { /* keep polling */ }
-        // Finalize only on a genuine change (newly connected or a different account).
-        if (nowConnected && (!startConnected || uname !== startUsername)) {
+        if (finished) return;
+        // Finalize only on a genuine change: a newer sign-in (its generation went up), or, from a server that
+        // reports no generation, a newly connected or different account.
+        const polled = L && st ? L.fromPoll(attempt, { platform, ...st }) : null;
+        if (polled) { finalize(null, polled); return; }
+        if (nowConnected && (!L || attempt.unknown || st.generation == null) && (!startConnected || uname !== startUsername)) {
             finalize(null);
             return;
         }
