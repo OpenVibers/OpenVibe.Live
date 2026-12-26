@@ -399,6 +399,16 @@ body.no-shadow .msg { text-shadow: none; }
     const announcedDecor = new Map();
     const DECOR_HOLD_MS = 120000;
     const decorKey = (d) => JSON.stringify(d);
+    // Which rows say a person's whole visual decor. Chat enriches every history row with its author's
+    // current decor, and builds an ordinary live line and a played !sound from its decor cache; its
+    // /tts frame (identity and at most voiceFX), soundboard line, /me and /shrug carry identity with no
+    // visual fields at all, so their silence says nothing: they show the known decor and never clear it.
+    const VISUAL_DECOR_TYPES = new Set(['chat', 'channel-sound']);
+    function carriesVisualDecor(msg, fromHistory) {
+        if (fromHistory) return true;
+        if (!msg || msg.is_action || msg.transient_action) return false;
+        return VISUAL_DECOR_TYPES.has(String(msg.message_type || 'chat'));
+    }
     function noteMessageDecor(uid, msg) {
         const seed = displayDecor(msg);
         const held = announcedDecor.get(uid);
@@ -538,7 +548,7 @@ body.no-shadow .msg { text-shadow: none; }
     const OV_JOIN_RE = /you joined (the |stream )?chat|welcome[, ].*use \/help|^welcome\b.*\/help|chatting as |^connected to chat|anti-slur nudge|^heads up:/i;
     const RS_NOISE_RE = /use \/help|joined the owners chatroom|tts price is|funbits|^welcome\b/i;
 
-    function addMessage(msg) {
+    function addMessage(msg, fromHistory) {
         const _rawText = String(msg.message || msg.text || '');
         const _rawName = String(msg.username || msg.displayName || '');
         const _isRs = /^\s*\[RS/i.test(_rawName) || /^\s*\[RS/i.test(_rawText);
@@ -599,7 +609,7 @@ body.no-shadow .msg { text-shadow: none; }
         const nameAttrs = chatNameAttrs(msg);
         const nameMarked = !!nameAttrs;
         const uid = Number(msg.user_id || 0);
-        if (uid && nameAttrs) noteMessageDecor(uid, msg);
+        if (uid && nameAttrs && carriesVisualDecor(msg, fromHistory)) noteMessageDecor(uid, msg);
         const nameFXClass = !nameMarked && msg.nameFX?.cssClass && /^name-fx-[a-z]{2,24}$/.test(String(msg.nameFX.cssClass))
             ? ` ov-fx ${esc(msg.nameFX.cssClass)}` : '';
         const badgeFallback = !nameMarked && msg.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(msg.badgeFX.mediaId || ''))
@@ -803,7 +813,7 @@ body.no-shadow .msg { text-shadow: none; }
             // Render in chronological order (API returns newest first)
             const sorted = [...messages].reverse();
             for (const msg of sorted) {
-                addMessage(msg);
+                addMessage(msg, true);
             }
         } catch { /* ignore */ }
     }

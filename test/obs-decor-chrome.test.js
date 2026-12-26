@@ -6,6 +6,8 @@
 // first row cannot replace the confirmed appearance, while every message's own decor wins otherwise,
 // so an equip/unequip with no announcement shows on the next row), redraws
 // existing and new rows on equip/swap/clear, and falls back to the hat glyph when art is missing or fails.
+// Chat's frames that carry identity but no visual decor (/tts, soundboard, /me, /shrug) keep the known
+// decor: another person's decor update afterwards must not take Ann's crown off her earlier rows.
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
@@ -31,10 +33,24 @@ const HAT_WIZARD = med('01JZ0000000000000000000W1Z');
 const HAT_BROKEN = med('01JZ0000000000000000000BAD');
 const BADGE = med('01JZ00000000000000000000B1');
 const html = read('obs/chat.html').replace('<script src="/shared/items.js" defer></script>',
-    '<script>window.OpenVibeItemsConfig={network:location.origin,media:location.origin};</script>\n<script src="/shared/items.js" defer></script>');
+    '<script>window.OpenVibeItemsConfig={network:location.origin,media:location.origin};</script>\n<script src="/shared/items.js" defer></script>\n<script src="/__probe.js" defer></script>');
+// Counts the overlay's shared items reads once each has settled and the overlay's own follow-up
+// (re-applying the confirmed decor) has run: a macrotask after the read, so every microtask is done.
+const PROBE = `(() => {
+    const items = window.OpenVibeItems;
+    window.__ovReads = { settled: 0, applied: 0 };
+    if (!items || typeof items.decorate !== 'function') return;
+    const decorate = items.decorate;
+    items.decorate = function (node) {
+        const pending = decorate.call(this, node);
+        Promise.resolve(pending).catch(() => 0).then((n) => setTimeout(() => { window.__ovReads.settled++; if (n) window.__ovReads.applied++; }, 0));
+        return pending;
+    };
+})();`;
 const json = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); };
 let inventoryGate = null;
 let inventoryRequests = 0;
+let inventoryArrived = null;
 let connectCount = 0;
 let nextMessageId = 22;
 const STALE_MESSAGE_HAT = { itemId: 'hat_initial', hatChar: '🎩', mediaId: HAT_INITIAL, animated: 'float' };
@@ -52,6 +68,7 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:*; img-src 'self' data:; frame-src 'none'");
     if (p === '/obs/chat/fixtures') { res.setHeader('content-type', 'text/html; charset=utf-8'); return res.end(html); }
+    if (p === '/__probe.js') { res.setHeader('content-type', 'text/javascript'); return res.end(PROBE); }
     if (p.startsWith('/shared/')) {
         try { res.setHeader('content-type', p.endsWith('.css') ? 'text/css' : 'text/javascript'); return res.end(fs.readFileSync(sharedFiles.path(path.basename(p)))); }
         catch { res.statusCode = 404; return res.end(''); }
@@ -68,6 +85,7 @@ const server = http.createServer(async (req, res) => {
     }] });
     if (p === '/api/frame/items/equipped') {
         inventoryRequests++;
+        if (inventoryArrived) inventoryArrived.check();
         if (inventoryGate) await inventoryGate;
         return json(res, { equipped: [{ subject: SUBJ, slots: { 'live.hat:hat': { definition_id: 'itd_hat_initial' } } }] });
     }
@@ -84,7 +102,7 @@ const server = http.createServer(async (req, res) => {
             : step === '3' ? { hatFX: { itemId: 'hat_missing', hatChar: '🧢', animated: 'float' } }
             : step === '4' ? { hatFX: { itemId: 'hat_broken', hatChar: '👺', mediaId: HAT_BROKEN, animated: 'float' } }
             : {};
-        const frame = JSON.stringify({ type: 'decor-updated', user_id: 7, decor });
+        const frame = JSON.stringify({ type: 'decor-updated', user_id: Number(u.searchParams.get('user') || 7), decor });
         for (const ws of socket.clients) if (ws.readyState === 1) ws.send(frame);
         return json(res, { sent: socket.clients.size, step });
     }
@@ -93,8 +111,21 @@ const server = http.createServer(async (req, res) => {
         const userId = Number(u.searchParams.get('user') || 7);
         // Default: stale fields, as a message built before the latest announcement could carry.
         const decor = MESSAGE_DECOR[u.searchParams.get('decor') || 'stale'];
-        const frame = JSON.stringify({ type: 'chat', id, user_id: userId, ...PEOPLE[userId],
-            message: `Live overlay row ${id}`, message_type: 'chat', role: 'user', timestamp: '2026-12-18T10:00:01Z', ...decor });
+        const kind = u.searchParams.get('kind') || 'chat';
+        const who = PEOPLE[userId];
+        const text = `Live overlay row ${id}`;
+        // The frames Chat sends with identity and no visual decor (chat-server.js): /tts (at most
+        // voiceFX), a soundboard line, /me and /shrug.
+        const frame = JSON.stringify(kind === 'tts'
+            ? { type: 'tts', ...who, user_id: userId, message: text, timestamp: '2026-12-18T10:00:01Z', voiceFX: { itemId: 'voice_robot', voice: 'robot' } }
+            : kind === 'soundboard'
+                ? { type: 'chat', id, ...who, user_id: userId, role: 'user', message_type: 'soundboard', message: `played ${text}`,
+                    soundboard: { soundId: 1, title: text }, timestamp: '2026-12-18T10:00:01Z' }
+                : kind === 'me'
+                    ? { type: 'chat', ...who, user_id: userId, role: 'user', message: `* ${who.username} ${text}`, is_action: true, timestamp: '2026-12-18T10:00:01Z' }
+                    : kind === 'shrug'
+                        ? { type: 'chat', ...who, user_id: userId, role: 'user', message: `${text} ¯\\_(ツ)_/¯`, transient_action: true, timestamp: '2026-12-18T10:00:01Z' }
+                        : { type: 'chat', id, user_id: userId, ...who, message: text, message_type: 'chat', role: 'user', timestamp: '2026-12-18T10:00:01Z', ...decor });
         for (const ws of socket.clients) if (ws.readyState === 1) ws.send(frame);
         return json(res, { id, sent: socket.clients.size });
     }
@@ -107,8 +138,10 @@ const server = http.createServer(async (req, res) => {
     return json(res, {});
 });
 const socket = new WebSocketServer({ server, path: '/ws/chat' });
+let connectWaiter = null;
 socket.on('connection', (ws) => {
     connectCount++;
+    if (connectWaiter) connectWaiter();
     ws.on('message', (raw) => {
         let m; try { m = JSON.parse(String(raw)); } catch { return; }
         if (m.type === 'join') ws.send(JSON.stringify({ type: 'auth', authenticated: false, username: 'anon1', role: 'anon', channel_language: 'en', newcomer: false }));
@@ -127,12 +160,17 @@ async function waitFor(p, expr, what, ms = 8000) {
     }
 }
 const base = () => `http://127.0.0.1:${server.address().port}`;
-const trigger = (step) => fetch(`${base()}/__decor?step=${step}`);
-const pushNew = async (decor = 'stale', user = 7) => {
-    const r = await fetch(`${base()}/__new?decor=${decor}&user=${user}`);
+const trigger = (step, user = 7) => fetch(`${base()}/__decor?step=${step}&user=${user}`);
+const pushNew = async (decor = 'stale', user = 7, kind = 'chat') => {
+    const r = await fetch(`${base()}/__new?decor=${decor}&user=${user}&kind=${kind}`);
     return await r.json();
 };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Resolves once the server has seen `n` chat connections in all (no polling).
+const connectionsReach = (n, ms = 8000) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { connectWaiter = null; reject(new Error(`connections ${connectCount} < ${n}`)); }, ms);
+    connectWaiter = () => { if (connectCount >= n) { clearTimeout(timer); connectWaiter = null; resolve(); } };
+    connectWaiter();
+});
 // Per-message selector by visible text is safer (fade timers may remove old rows after 30s; test is faster).
 const rowText = (text) => `[...document.querySelectorAll('.msg')].find((m) => m.textContent.includes(${JSON.stringify(text)}))`;
 const stateExpr = (text, userId = 7) => `(() => {
@@ -220,6 +258,11 @@ let browser;
     try {
         browser = await h.launch({ tmpDir, args: ['--disable-dev-shm-usage', '--disable-background-networking'] });
         const pages = [];
+        // Hold the cold shared-items read (stale hat_initial) from before the first page loads, so it
+        // can only answer after the live equip update below.
+        let releaseInventory;
+        inventoryGate = new Promise((resolve) => { releaseInventory = resolve; });
+        const bothAsked = new Promise((resolve) => { inventoryArrived = { check: () => { if (inventoryRequests >= 2) resolve(); } }; });
         for (const width of [390, 1280]) {
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width, height: width === 390 ? 844 : 720 });
@@ -228,15 +271,15 @@ let browser;
             await waitFor(p, `!!document.querySelector('.msg .username[data-user-id="7"][data-ov-subject="${SUBJ}"]')`, `overlay existing row at ${width}`);
             pages.push({ p, width, text: 'existing overlay line' });
         }
-        // Hold the cold shared-items read (stale hat_initial) until after the live equip update.
-        let releaseInventory;
-        inventoryGate = new Promise((resolve) => { releaseInventory = resolve; });
-        const endWait = Date.now() + 5000;
-        while (inventoryRequests < pages.length && Date.now() < endWait) await sleep(25);
-        assert.ok(inventoryRequests >= pages.length, `cold shared read started (${inventoryRequests})`);
+        let askTimer;
+        await Promise.race([bothAsked, new Promise((resolve, reject) => { askTimer = setTimeout(() => reject(new Error(`cold shared read not started (${inventoryRequests})`)), 8000); })])
+            .finally(() => clearTimeout(askTimer));
         for (const { p, width, text } of pages) {
             const s = await p.evaluate(stateExpr(text));
-            assert.ok(s.found && s.named && !s.hat && !s.badge, `${width}px cold row waits for shared read: ${JSON.stringify(s)}`);
+            assert.ok(s.found && s.named && s.hatCount === 0 && !s.badge && s.fx.length === 0 && s.mark === '1',
+                `${width}px cold row waits for shared read: ${JSON.stringify(s)}`);
+            const reads = await p.evaluate('window.__ovReads');
+            assert.strictEqual(reads && reads.applied, 0, `${width}px the shared read has not answered before the equip: ${JSON.stringify(reads)}`);
         }
 
         // 1. Equip: existing rows redraw crown/rainbow/badge even while the cold shared read is held.
@@ -247,7 +290,9 @@ let browser;
         // Release the stale shared-items response: its late answer must not restore the old hat.
         releaseInventory();
         inventoryGate = null;
-        await sleep(350);
+        for (const { p, width } of pages) {
+            await waitFor(p, 'window.__ovReads.applied >= 1', `late shared read answered and settled at ${width}`);
+        }
         for (const { p, width, text } of pages) {
             const s = await p.evaluate(stateExpr(text));
             assertRow(s, width, text, 'crown');
@@ -260,11 +305,9 @@ let browser;
 
         // Reconnect: the latest confirmed appearance survives; a stale first row after the dropped
         // socket must not replace the announced crown.
-        const beforeConnections = (await (await fetch(base() + '/__stats')).json()).connections;
+        const beforeConnections = connectCount;
         await fetch(base() + '/__drop');
-        const reconnectEnd = Date.now() + 8000;
-        while ((await (await fetch(base() + '/__stats')).json()).connections < beforeConnections + pages.length && Date.now() < reconnectEnd) await sleep(100);
-        assert.ok((await (await fetch(base() + '/__stats')).json()).connections >= beforeConnections + pages.length, 'both overlays reconnected');
+        await connectionsReach(beforeConnections + pages.length);
         pushed = await pushNew('stale');
         for (const { p, width } of pages) {
             await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`)}).found`, `stale-first-row-after-reconnect at ${width}`);
@@ -351,8 +394,35 @@ let browser;
             }
         }
 
+        // Ann wears the crown again, then speaks in frames that carry no visual decor (/tts, a soundboard
+        // line, /me, /shrug): each shows her crown and none clears it, so when Ben's decor update redraws
+        // every row with each person's latest decor, Ann's earlier chat row keeps her crown.
+        const annCrown = await pushNew('crown', 7);
+        for (const { p, width } of pages) {
+            await waitFor(p, `!!(${stateExpr(`Live overlay row ${annCrown.id}`)}).named`, `Ann crown row at ${width}`);
+            assertRow(await p.evaluate(stateExpr(`Live overlay row ${annCrown.id}`)), width, `Ann crown row ${annCrown.id}`, 'crown');
+        }
+        const quiet = [];
+        for (const kind of ['tts', 'soundboard', 'me', 'shrug']) {
+            const sent = await pushNew('none', 7, kind);
+            quiet.push({ kind, text: `Live overlay row ${sent.id}` });
+            for (const { p, width } of pages) {
+                await waitFor(p, `!!(${stateExpr(`Live overlay row ${sent.id}`)}).named`, `Ann ${kind} row at ${width}`);
+                assertRow(await p.evaluate(stateExpr(`Live overlay row ${sent.id}`)), width, `Ann ${kind} row ${sent.id}`, 'crown');
+            }
+        }
+        const benLast = `Live overlay row ${pushed.id}`;
+        assert.strictEqual((await trigger(2, 8)).status, 200);
         for (const { p, width, text } of pages) {
-            assertRow(await p.evaluate(stateExpr(text)), width, text, 'clear');
+            await waitFor(p, `(() => { const s = ${stateExpr(benLast, 8)}; return s.hatTag === 'IMG' && s.hatSrc.includes('${HAT_WIZARD}'); })()`, `Ben's decor update at ${width}`);
+            assertRow(await p.evaluate(stateExpr(benLast, 8)), width, `Ben updated row`, 'wizard');
+            assertRow(await p.evaluate(stateExpr(`Live overlay row ${annCrown.id}`)), width, `Ann's earlier row after Ben's update`, 'crown');
+            for (const q of quiet) assertRow(await p.evaluate(stateExpr(q.text)), width, `Ann ${q.kind} row after Ben's update`, 'crown');
+            // The update redraws every row with each person's latest decor: Ann's history line too.
+            assertRow(await p.evaluate(stateExpr(text)), width, text, 'crown');
+        }
+
+        for (const { p, width } of pages) {
             const bad = (p.state.errors || []).filter((e) => e.source === 'exception');
             assert.deepStrictEqual(bad, [], `no page exceptions at ${width}`);
             assert.deepStrictEqual((p.state.errors || []).filter((e) => !/openvibe\.network|favicon|404|Failed to load resource/.test(String(e.text || ''))), [], `no unexpected page errors at ${width}`);
