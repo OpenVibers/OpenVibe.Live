@@ -15,6 +15,7 @@
  * Fuses chat velocity + AI scene notes + audio transcript, and degrades gracefully when AI is
  * off (a much stronger chat spike is then required).
  */
+const crypto = require('node:crypto');
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
 const aiService = require('./ai-service');
@@ -213,6 +214,45 @@ const BACKFILL_SETTING = 'auto_clip_backfill';
 const BACKFILL_PER_RUN = 3;                       // a few recent clips…
 const BACKFILL_INTERVAL_MS = 6 * 60 * 60 * 1000;  // …every 6h
 
+// Each run's refusals, as counts per reason ({ at, made, rejected: { weak: 2, duplicate: 1 } }), so the clip audit
+// (scripts/diagnostics/clip-audit-live.sql) can count weak and duplicate refusals over time without reading logs.
+// Counts only, no VOD ids. Bounded: 120 runs is 30 days at one run every 6 hours. The list has a key of its own: the
+// release before this one writes auto_clip_backfill whole and would drop a list kept inside it, and each run is added
+// in one statement (db.appendStateList) so two runs that end together are both kept.
+const BACKFILL_RUNS_SETTING = 'auto_clip_backfill_runs';
+const BACKFILL_RUNS_KEPT = 120;
+const _counts = (rejected) => {
+    const out = {};
+    for (const [reason, ids] of Object.entries(rejected && typeof rejected === 'object' ? rejected : {})) {
+        const n = Array.isArray(ids) ? ids.length : Number(ids);
+        if (Number.isInteger(n) && n > 0) out[reason] = n;
+    }
+    return out;
+};
+// The runs a stored state owes the run history, oldest first. A state from before the list (no `runs` mark: the
+// release before writes it) owes its own run, when it says one (lastRejected), with the id `prev-<its time>`. A state
+// this release wrote says so (`runs: 1`): its run was added to the list before that state was written (a run adds
+// itself first), so it owes nothing more, unless that add failed. Then it keeps the runs not added (`unrecorded`: the
+// run that wrote it and any before it that were not added either), and the next run adds them before itself, so a
+// history write that fails loses no run. Every entry has an id and the list takes an id only once, so two runs that
+// both add the same owed run (two runs at once from one state) add it once.
+const _validRun = (r) => !!r && typeof r === 'object' && Number(r.at) > 0;
+const _runKey = (r) => (r && r.id ? `id:${r.id}` : JSON.stringify(r));
+function _owedRuns(state) {
+    if (!state || typeof state !== 'object') return [];
+    if (!state.runs) {
+        const at = Number(state.updated_at);
+        return state.lastRejected && at > 0 ? [{ at, made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected), id: `prev-${at}` }] : [];
+    }
+    return (Array.isArray(state.unrecorded) ? state.unrecorded.filter(_validRun) : []).slice(-BACKFILL_RUNS_KEPT);
+}
+// The stored state. A read that fails throws (an empty answer would wipe the skip list and the run history at the
+// next write); a value that is not JSON is unusable either way and counts as empty.
+async function _readBackfill() {
+    const raw = await db.getState(BACKFILL_SETTING);
+    try { const p = JSON.parse(raw || '{}'); return p && typeof p === 'object' ? p : {}; } catch { return {}; }
+}
+
 async function _backfillDue() {
     try { const p = JSON.parse(await db.getState(BACKFILL_SETTING) || '{}'); return !p.updated_at || (Date.now() - p.updated_at) >= BACKFILL_INTERVAL_MS; }
     catch { return true; }
@@ -295,8 +335,9 @@ async function _resolveVodSource(vodId) {
 // or waste an AI call on every run.
 async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}) {
     if (!force && !await _backfillDue()) return 0;
-    let prev = {};
-    try { prev = JSON.parse(await db.getState(BACKFILL_SETTING) || '{}') || {}; } catch { /* */ }
+    let prev;
+    try { prev = await _readBackfill(); }
+    catch (e) { console.warn('[AutoClip] backfill state unreadable, run left for later:', e.message); return 0; }
     const skip = new Set(prev.skip || []);
     const moments = require('./ai-moments-job');
     // Over-fetch so skipped/dead VODs don't starve a batch.
@@ -335,8 +376,32 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
             else { newSkip.push(v.vod_id); reject(outcome.reason || 'cut_failed', v.vod_id); } // weak, a repeat, or the cut failed (e.g. unseekable/short) — don't retry forever
         } catch (e) { newSkip.push(v.vod_id); reject('error', v.vod_id); console.warn(`[AutoClip] backfill VOD ${v.vod_id} failed:`, e.message); }
     }
-    const mergedSkip = [...new Set([...(prev.skip || []), ...newSkip])].slice(-2000);
-    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: Date.now(), lastMade: made, lastRejected: rejected, skip: mergedSkip })); } catch { /* */ }
+    // Read again just before the write: a run started beside this one (the CLI beside the timer) may have stored its
+    // skips and its run meanwhile, and they are kept. A read that fails now falls back to what this run started from.
+    let latest = prev;
+    try { latest = await _readBackfill(); } catch { /* the start-of-run state */ }
+    const mergedSkip = [...new Set([...(latest.skip || []), ...(prev.skip || []), ...newSkip])].slice(-2000);
+    const now = Date.now();
+    // The run is added to the list before the state is written: until then the stored state is still the earlier run's
+    // (or another run's that has already added itself, and says so), so a run beside this one never counts this one
+    // as owed. Runs the state still owes (the release before's run, or runs an earlier failed add left) go in first.
+    const owed = _owedRuns(latest);
+    const added = [...owed, { at: now, made, rejected: _counts(rejected), id: crypto.randomBytes(8).toString('hex') }].slice(-BACKFILL_RUNS_KEPT);
+    let recorded = false;
+    try { await db.appendStateList(BACKFILL_RUNS_SETTING, added, BACKFILL_RUNS_KEPT); recorded = true; }
+    catch (e) { console.warn('[AutoClip] backfill run not added to the run history, kept for the next run:', e.message); }
+    // The state is written on top of what is stored at that moment, under its lock, not over it: a run that ended
+    // beside this one may have stored runs it could not add (or the release before its own run) and skips after this
+    // run last read, and they stay owed. Only the runs this run has just added leave; its own stay when its add failed.
+    try {
+        await db.mergeState(BACKFILL_SETTING, (cur) => {
+            const done = new Set(added.map(_runKey));
+            const stillOwed = _owedRuns(cur).filter((r) => !done.has(_runKey(r)));
+            const unrecorded = [...stillOwed, ...(recorded ? [] : added)].slice(-BACKFILL_RUNS_KEPT);
+            const skip = [...new Set([...(Array.isArray(cur.skip) ? cur.skip : []), ...mergedSkip])].slice(-2000);
+            return { updated_at: now, lastMade: made, lastRejected: rejected, skip, runs: 1, ...(unrecorded.length ? { unrecorded } : {}) };
+        });
+    } catch (e) { console.warn('[AutoClip] backfill state not written:', e.message); }
     const why = Object.entries(rejected).map(([reason, ids]) => `${ids.length} ${reason.replace(/_/g, ' ')} (VOD ${ids.join(', ')})`).join(', ');
     if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped${why ? `: ${why}` : ''}`);
     return made;
@@ -544,7 +609,7 @@ function stop() {
     require('./clip-evaluation').stop();
 }
 
-module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, VOD_POLICY } };
+module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, VOD_POLICY, BACKFILL_RUNS_KEPT, BACKFILL_RUNS_SETTING } };
 
 // CLI: force a historical backfill batch, e.g. `node server/ai/auto-clip-job.js --backfill --limit=4`
 if (require.main === module) {

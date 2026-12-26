@@ -197,6 +197,14 @@ the feed; until it exists (or when it is refused) the card has no picture rather
   the last finished picture shown until the new one is done; words re-judged as unpicturable show none, and an NSFW
   stream or channel shows none, as with its thumbnail.
   `test/rundown-episode-picture-chrome.test.js` checks it at 390 and 1280 px in a light and a dark theme.
+- **The share image.** The picture the episode's cards show is also the `og:image` (and `twitter:image`) of its page,
+  `/rundown/e/:id`, so a link posted in a chat or a feed shows the episode; a remake keeps the last picture until the
+  new one is done. The Rundown's generic card stays when there is no picture, when the words were refused, when the
+  stream or its channel is NSFW, or when that check fails or stalls. A kept page head asks again on every hit, and so
+  does its last good copy (`LIVE_SEO_STALE`) before it is sent, so a stream marked NSFW later, a refused remake or a
+  new picture changes it at once; while one such check for an episode hangs, no second one is started (no picture
+  until it answers). A withdrawal that lands while that check runs wins: the kept head or copy is not sent, the page
+  is read again. An episode a stranger may not open has no page head at all.
 
 The owner's controls are in the admin panel (OpenVibe.Network `/admin#ai`, "The Rundown's episode pictures") and in
 Live's API, owner-only:
