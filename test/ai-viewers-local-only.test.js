@@ -202,7 +202,10 @@ console.warn = () => {};
         await setCfg({ enabled: 1, use_shared_key: 0, byo_in_ai: 1 }, SEE);
         runs.length = 0; await run();
         assert.strictEqual(runs.length, 1, `${name}: switch off, their computer answers`);
-        assert.ok(JSON.stringify(runs[0].input).includes('passport'), `${name}: the prompt holds the frame text`);
+        // The fast reply's situation holds the frame text; the director's scoped context (tick and Preview, Live #1568)
+        // never sends frame text, only the speech it heard.
+        const senseText = name === 'fast reply' ? 'passport' : 'my secret plans';
+        assert.ok(JSON.stringify(runs[0].input).includes(senseText), `${name}: the prompt holds the sense text`);
         duringRun = async () => { await setCfg({}, { ...SEE, local_only: true }); };
         await setCfg({}, SEE);
         runs.length = 0; await run();

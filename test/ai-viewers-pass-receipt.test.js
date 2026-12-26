@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const db = require('../server/db/database');
 const budget = require('../server/ai/viewers/budget');
 const context = require('../server/ai/context');
+const viewerPlan = require('../server/ai/context/viewer-plan');
 const director = require('../server/ai/viewers/director');
 const poster = require('../server/ai/viewers/poster');
 const settingsMod = require('../server/ai/viewers/settings');
@@ -30,6 +31,13 @@ budget.status = async () => ({ mode: 'normal', active: true });
 settingsMod.isQuietNow = () => false;
 context.stablePrefix = async () => ({ text: 'stable', carries: [] });
 context.volatileTail = async () => ({ text: 'tail', hash: `h${++hash}`, threads: [], delta: { newChat: 1 }, chatMaxId: 0, carries: [] });
+// The director pass builds on the scoped viewerPlanPrefix / viewerPlanTail (Live#1568); the fast reply still uses stablePrefix.
+context.viewerPlanPrefix = async () => ({ text: 'stable', hash: 's', at: Date.now(), carries: [] });
+context.viewerPlanTail = async ({ intents }) => {
+    const data = viewerPlan.payload({ chat: { human_style: null, bot_prior_lines: [] }, transcript: [], rundown: [], recentSound: null, intents, mode: 'normal', linesAllowed: 3, botShare: 0 });
+    return { data, text: JSON.stringify(data), hash: `h${++hash}`, delta: { memoryId: null, newChat: 1, newChatAll: 1, speechLines: 0, latestSound: null },
+        threads: [], chatMaxId: 0, sources: {}, senses: { hear: false, see: false }, carries: [] };
+};
 director.plan = async () => { const p = planNext; planNext = null; return p; };
 poster.log = async (w, row) => { logs.push(row); };
 engine._isCurrent = () => true;

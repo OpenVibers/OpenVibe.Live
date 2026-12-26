@@ -25,6 +25,7 @@ const db = require('../../db/database');
 const chatReads = require('../../chat/chat-reads');
 const insightClient = require('../../chat/insight-client');
 const soundCaptions = require('../sound-captions');
+const viewerPlan = require('./viewer-plan');
 const localOnly = require('../viewers/local-only');
 
 function clip(str, n) { return (str == null ? '' : String(str)).replace(/\s+/g, ' ').trim().slice(0, n); }
@@ -436,6 +437,131 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     };
 }
 
+/**
+ * Cache only the director's own roster/rules, never viewer notes or bot memory harvested from people.
+ * With the stream it serves (userId, stream), the host's facts follow (factsBlock: the site, the streamer's page here
+ * and only this stream's verified channels), as in the streamer reply's prefix: public facts, nothing heard or seen.
+ */
+async function viewerPlanPrefix({ userId = null, stream = null, bots, settings, cacheHolder = null }) {
+    const plan = viewerPlan.prefix({ bots, settings });
+    const text = userId != null ? `${plan}\n\n${await factsBlock(userId, stream)}` : plan;
+    const key = hash(text);
+    if (cacheHolder?.viewerPlanStable?.hash === key) return cacheHolder.viewerPlanStable;
+    // carries: no session rollup, transcript or frame text is in it ("Nothing leaves this computer", local-only.js).
+    const out = { text, hash: key, at: Date.now(), carries: [] };
+    if (cacheHolder) cacheHolder.viewerPlanStable = out;
+    return out;
+}
+
+// hearOk: hearing is in use and allowed now ("Nothing leaves this computer" rests the site's speech to text and its
+// sounds, viewers/local-only.js); without it neither the transcript nor the Rundown's takes (written from it) enter.
+async function viewerPlanAudio(stream, settings, off, hearOk = false) {
+    const empty = { transcript: [], lastSpeech: null, latestSound: null };
+    if (!hearOk || !stream?.id || settings.hear_enabled !== true || !Number.isFinite(off)) return empty;
+    const windowSec = Math.min(60, Number.isFinite(settings.hear_window_sec) && settings.hear_window_sec > 0 ? settings.hear_window_sec : 60);
+    const from = Math.max(0, off - windowSec);
+    const rows = await db.getTimeline(stream.id, { from, to: off, limit: 80 }).catch(() => []);
+    const transcript = [];
+    const sounds = [];
+    let lastSpeech = null;
+    for (const row of rows || []) {
+        const start = Number(row.start_sec);
+        const end = Number(row.end_sec ?? row.start_sec);
+        if (row.start_sec == null || !Number.isFinite(start) || !Number.isFinite(end) || start < from || end < start || end > off) continue;
+        if (row.kind === 'speech') {
+            const text = clip(scrubSpeech(row.text), 180);
+            if (!hasWords(text)) continue;
+            transcript.push({ age_sec: Math.floor(off - start), text });
+            lastSpeech = Math.max(lastSpeech ?? 0, end);
+        } else if (row.kind === 'sound' && row.label) sounds.push({ label: row.label, start_sec: start, confidence: row.confidence });
+    }
+    const latest = soundCaptions.evidence(sounds, { spanSec: windowSec }).at(-1);
+    return { transcript: transcript.slice(-6), lastSpeech, latestSound: latest ? { label: latest.label, at: latest.start_sec, confidence: latest.confidence } : null };
+}
+
+async function viewerPlanRundown(userId, stream, settings, off, hearOk = false) {
+    if (!hearOk || !stream?.id || !userId || settings.hear_enabled !== true || !Number.isFinite(off)) return [];
+    // Public changes immediately: use the current owner/share join, never the
+    // guest fallback. The recording job stamps its VOD id on takes while the stream
+    // is still live, so a linked take stays in only when Live has recorded that the
+    // recording is public (rundown_visibility: seeded by the recorder at creation,
+    // updated by every visibility change). The slot's or channel's current default
+    // is not evidence: it may have changed since the recording was created, so a
+    // linked take with no recorded audience is left out. No quotes, speakers or IDs leave.
+    const rows = await db.all(`
+        SELECT rt.title AS topic, rs.take, rs.score
+        FROM rundown_segments rs
+        JOIN streams st ON st.id = rs.stream_id AND st.user_id = rs.user_id
+            AND st.is_live = 1 AND COALESCE(st.is_nsfw, 0) = 0 AND ${db.listedSql('st')}
+        JOIN rundown_topics rt ON rt.id = rs.topic_id AND rt.status = 'live'
+        LEFT JOIN channels ch ON ch.user_id = st.user_id
+        LEFT JOIN rundown_episodes re ON re.stream_id = st.id
+        JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode'
+            AND sh.resource_id = CAST(st.id AS text) AND sh.audience = 'public'
+            AND sh.owner_subject->>'type' = 'user'
+        JOIN linked_accounts la ON la.user_id = st.user_id AND la.service = 'network'
+            AND la.subject_id = sh.owner_subject->>'id'
+        LEFT JOIN rundown_visibility rv ON rv.stream_id = st.id
+        WHERE st.id = ? AND st.user_id = ? AND rs.status = 'live'
+            AND COALESCE(ch.force_nsfw, 0) = 0
+            AND (re.stream_id IS NULL OR (re.user_id = st.user_id AND re.status = 'live'))
+            AND (CASE WHEN rv.stream_id IS NOT NULL THEN rv.vod_audience = 'public'
+                WHEN rs.vod_id IS NULL AND re.vod_id IS NULL THEN TRUE
+                ELSE FALSE END)
+            AND NOT EXISTS (SELECT 1 FROM arena_opt_outs ao WHERE ao.user_id = st.user_id)
+            AND rs.end_sec BETWEEN ? AND ?
+        ORDER BY rs.end_sec DESC, rs.id DESC LIMIT 3
+    `, [stream.id, userId, Math.max(0, off - 180), off]).catch(() => []);
+    return (rows || []).map((row) => ({
+        topic: clip(row.topic, 100), take: clip(row.take, 180),
+        salience: Number(row.score) >= 1 && Number(row.score) <= 5 ? Number(row.score) / 5 : null,
+    })).filter((row) => row.topic);
+}
+
+/** A director-only snapshot: human chat stays local (fresh-chat counts only); the roster's own lines may leave. */
+async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId = 0, intents = [], mode = 'normal', linesAllowed = 3, botShare = null, now = Date.now() }) {
+    const started = viewerPlan.timestamp(stream?.started_at);
+    const off = Number.isFinite(started) && now >= started ? (now - started) / 1000 : NaN;
+    const peek = chatReads.channelMessagesPeek(userId, 40);
+    const rows = Array.isArray(peek) ? peek : [];
+    const chat = viewerPlan.chatEvidence({ bots, rows, streamId: stream?.id, started, now });
+    const openLimit = settings.max_open_threads ?? 3;
+    // Each sense on the channel's config read now (main's gates, local-only.js): a sense that rests or is off adds
+    // nothing, not even the frame memory's id that marks a scene change.
+    const owner = stream?.user_id ?? userId;
+    const hearOk = settings.hear_enabled === true && localOnly.inUse('hear', settings) && await localOnly.allowsNow(owner, 'hear');
+    const seeOk = localOnly.inUse('see', settings) && await localOnly.allowsNow(owner, 'see');
+    const [audio, rundown, seen, open] = await Promise.all([
+        viewerPlanAudio(stream, settings, off, hearOk),
+        viewerPlanRundown(userId, stream, settings, off, hearOk),
+        seeOk && stream?.id ? db.getLatestStreamMemory(stream.id).catch(() => null) : null,
+        openLimit > 0 ? db.getOpenAiViewerThreads(userId, openLimit).catch(() => []) : [],
+    ]);
+    const fresh = rows.filter((row) => row && Number(row.id) > sinceChatId && stream?.id != null && String(row.stream_id) === String(stream.id));
+    const chatMaxId = fresh.reduce((max, row) => Math.max(max, Number(row.id) || 0), sinceChatId);
+    const threads = (open || []).filter((row) => stream?.id != null && String(row.stream_id) === String(stream.id) && row.awaiting).map(() => ({ awaiting: true }));
+    const data = viewerPlan.payload({
+        chat, transcript: audio.transcript, rundown,
+        recentSound: settings.react_to_sounds ? audio.latestSound?.label : null, intents, mode, linesAllowed, botShare,
+    });
+    return {
+        data, text: JSON.stringify(data), chatMaxId, threads,
+        // Do not change solely because the on-screen age text moved by a second.
+        hash: hash(JSON.stringify([audio.transcript.map((r) => r.text), audio.latestSound?.label, seen?.id, chatMaxId, rundown, intents.map((i) => i?.kind)])),
+        delta: { newChat: fresh.filter((r) => r.source_platform !== 'ai').length, newChatAll: fresh.length,
+            speechLines: audio.transcript.length, memoryId: seen?.id ?? null, latestSound: audio.latestSound },
+        sources: { heardAgeMs: audio.lastSpeech == null ? null : Math.max(0, (off - audio.lastSpeech) * 1000),
+            rundown: rundown.length, botHistories: chat.bot_prior_lines.length },
+        // What the senses allowed when this was built (a highlight, rated on speech and frames, needs both), and what
+        // of them is in it: the run's fence refuses it if the switch goes on or a sense goes off before it leaves.
+        senses: { hear: hearOk, see: seeOk },
+        carries: [
+            ...(audio.transcript.length || audio.latestSound || rundown.length ? ['hear'] : []),
+            ...(seen ? ['see'] : []),
+        ],
+    };
+}
+
 /** The senses a heardBlock / seenBlock pair put in a prompt (ai-run.js refuses them once the switch is on). */
 function carriedBy(heard, seen) {
     const out = [];
@@ -468,4 +594,4 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, met
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, publicChannelUrl, volatileTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, publicChannelUrl, volatileTail, viewerPlanPrefix, viewerPlanTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };

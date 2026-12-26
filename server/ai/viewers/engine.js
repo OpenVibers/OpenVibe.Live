@@ -23,14 +23,27 @@ const poster = require('./poster');
 const mention = require('./mention');
 const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
+const { createHighlightMomentSource } = require('./highlights');
 const { createRefusalBackoff } = require('./refusal');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
+const HIGHLIGHT_FRESH_MS = 2 * 60 * 1000;   // a highlight older than this no longer wakes a pass
+const SPEECH_FRESH_SEC = 20;                // the latest transcript line only wakes a pass while this recent
 const STYLE_CHAT_FRESH_MS = 2000; // a Chat style confirmation older than this at dispatch is stale: unstyled
 const VISION_WAIT_MS = 12000;     // an addressed look waits this long for the frame, counted from the capture's start
 
+// The senses a moment is made from: a highlight is rated on speech and frames together.
+const MOMENT_SENSES = { speech: ['hear'], audio: ['hear'], vision: ['see'], highlight: ['hear', 'see'] };
+/**
+ * What a director plan carries ("Nothing leaves this computer", viewers/local-only.js): the prefix's and the tail's
+ * senses and the waking moment's. A part that does not say counts as carrying both.
+ */
+function planCarries(stable, tail, moment) {
+    return [...new Set([...((stable && stable.carries) || ['hear', 'see']), ...((tail && tail.carries) || ['hear', 'see']),
+        ...((moment && MOMENT_SENSES[moment.source]) || [])])];
+}
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 const LOG_REASON_MAX = 300;   // database.addAiViewerLog keeps this much of a reason
 /**
@@ -45,6 +58,18 @@ function passReason(base, pass) {
     return `${clip(base, LOG_REASON_MAX - counts.length - 3)} · ${counts}`;
 }
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+/** The open bot-to-bot thread on this stream between exactly these two bots (the one waiting on `speaker` first), or null. */
+function continuationOf(open, streamId, speaker, other) {
+    const low = (x) => String(x || '').toLowerCase();
+    const pair = [low(speaker), low(other)].sort().join('\n');
+    const same = (open || []).filter((t) => {
+        if (!t || streamId == null || String(t.stream_id) !== String(streamId) || (t.kind && t.kind !== 'bot_bot')) return false;
+        let who = t.participants_json != null ? t.participants_json : t.participants;
+        if (typeof who === 'string') { try { who = JSON.parse(who); } catch { return false; } }
+        return Array.isArray(who) && who.length === 2 && who.map(low).sort().join('\n') === pair;
+    });
+    return same.find((t) => low(t.awaiting) === low(speaker)) || same[0] || null;
+}
 
 class AiViewersEngineV3 {
     constructor() {
@@ -55,6 +80,7 @@ class AiViewersEngineV3 {
         this.channelOps = new Map();        // one ordered settings-command queue per channel (persisted intent is compare-and-set by seq)
         this.configGenerations = new Map(); // newest applyConfig per channel owns the worker/roster commit
         this.startFences = new Map();       // bumped by stopForStream: a pending startup for that stream must not register
+        this.highlights = createHighlightMomentSource();   // the auto-clip detector's kept scores, per stream (noteHighlight)
     }
     _withChannelLock(userId, fn) {
         const id = Number(userId);
@@ -111,11 +137,62 @@ class AiViewersEngineV3 {
     }
 
     hasWorker(streamId) { return this.workers.has(streamId); }
-    /** The roster slots actually active in a worker: running, not paused, and not muted (the same rule the director uses). */
-    activeBots(w) {
-        if (!w || w.stopped || w.paused || !Array.isArray(w.bots)) return [];
+    /** The roster slots the owner has not muted, whether or not posting is paused (what an owner Preview plans with). */
+    unmutedBots(w) {
+        if (!w || !Array.isArray(w.bots)) return [];
         const muted = new Set(((w.settings && w.settings.runtime && w.settings.runtime.muted) || []).map((x) => String(x).toLowerCase()));
         return w.bots.filter((b) => !muted.has(String((b && b.username) || '').toLowerCase()));
+    }
+    /** The roster slots actually active in a worker: running, not paused, and not muted (the same rule the director uses). */
+    activeBots(w) {
+        if (!w || w.stopped || w.paused) return [];
+        return this.unmutedBots(w);
+    }
+    /**
+     * The auto-clip detector kept a live moment (server/ai/auto-clip-job.js): remember its salience for this stream so
+     * the next director pass is woken by it. Only { at, salience } is kept; nothing about the moment's content.
+     */
+    noteHighlight(stream, rated, opts = {}) {
+        try { return this.highlights.fromRated(stream, rated, opts); } catch { return null; }
+    }
+    /**
+     * The one local moment that woke this pass, as the director's typed evidence ({ source, kind, salience }; never
+     * text, names or ids), and what it consumes. A fresh highlight wins, then an addressed/question chat intent, then
+     * the latest speech, a scene change, a sound and the owner's nudge. An owner Preview is a deliberate nudge itself.
+     */
+    _wakeMoment(w, { consumed = [], tail = null, sceneChanged = false, preview = false, now = Date.now() } = {}) {
+        const s = w.settings || {};
+        const hl = w.streamId != null ? this.highlights.snapshot(w.streamId) : null;
+        // A highlight is rated on the site's speech and frames: it wakes the pass only while both senses may leave
+        // (tail.senses, read on the channel's config as the tail was built); else the moment waits, unused.
+        const sensesOk = !!(tail && tail.senses && tail.senses.hear && tail.senses.see);
+        if (hl && sensesOk && now - hl.at <= HIGHLIGHT_FRESH_MS && hl.at > (w.lastHighlightAt || 0)) {
+            return { moment: { source: 'highlight', kind: 'salient', salience: hl.salience }, mark: { lastHighlightAt: hl.at } };
+        }
+        const said = (i) => String((i && (i.line || i.text)) || '');
+        if (consumed.some((i) => i && !i.soft && (i.kind === 'mention' || (i.kind === 'streamer' && Array.isArray(i.bots) && i.bots.length)))) {
+            return { moment: { source: 'chat', kind: 'mention', salience: null }, mark: {} };
+        }
+        if (consumed.some((i) => i && /[?？]/u.test(said(i)))) return { moment: { source: 'chat', kind: 'question', salience: null }, mark: {} };
+        const heard = tail && tail.data && Array.isArray(tail.data.transcript_last_minute) ? tail.data.transcript_last_minute : [];
+        const last = heard[heard.length - 1];
+        if (last && Number(last.age_sec) <= SPEECH_FRESH_SEC) {
+            const text = String(last.text || '').trim();
+            if (/[?？]$/u.test(text)) return { moment: { source: 'speech', kind: 'question', salience: null }, mark: {} };
+            if (/[!！]$/u.test(text)) return { moment: { source: 'speech', kind: 'exclamation', salience: null }, mark: {} };
+        }
+        if (sceneChanged) return { moment: { source: 'vision', kind: 'scene_change', salience: null }, mark: {} };
+        const sound = s.react_to_sounds && tail && tail.delta ? tail.delta.latestSound : null;
+        if (sound && sound.at != null && sound.at !== w.lastSoundAt) return { moment: { source: 'audio', kind: 'sound', salience: null }, mark: { lastSoundAt: sound.at } };
+        if (w.nudgedAt || preview) return { moment: { source: 'manual', kind: 'nudge', salience: null }, mark: { nudgedAt: null } };
+        return { moment: null, mark: {} };
+    }
+    /** Topics the room has already worn out (novelty's topic fatigue over the bots' own posted lines). */
+    _bannedTopics(w) {
+        try {
+            const n = w && w.scheduler && w.scheduler.novelty;
+            return n && typeof n.bannedTopics === 'function' ? [...n.bannedTopics()] : [];
+        } catch { return []; }
     }
     /** Active roster slots in this live stream's running AI viewer worker (Task CO: counted as `ai`). */
     activeViewerCount(streamId) {
@@ -778,28 +855,26 @@ class AiViewersEngineV3 {
 
             const bots = this.activeBots(w);
             if (!bots.length) { this._logSkip(w, 'all viewers muted'); return; }
-            const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: w });
+            const stable = await context.viewerPlanPrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: w });
             if (!await this._stillOwned(w)) return;
-            const linesAllowed = Math.max(1, Math.min(s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
+            const linesAllowed = Math.max(1, Math.min(8, s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
             offered = w.intents.slice(0, 5);
-            const tail = await context.volatileTail({
-                userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
-                botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
+            const tail = await context.viewerPlanTail({
+                userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId, bots,
                 intents: offered, mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
             });
             if (!await this._stillOwned(w)) return;
             const awaiting = tail.threads.some(t => t.awaiting);
             const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
-            const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
             const changed = tail.hash !== w.lastVolatileHash;
             if (!changed && !w.intents.length && !awaiting && !sceneChanged) { this._logSkip(w, 'nothing new'); return; }
             if (!tail.delta.newChat && !tail.delta.speechLines && !w.intents.length && !awaiting && !sceneChanged && w.scheduler.pending()) { this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
-            let volatileText = tail.text;
-            if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
-            if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
-
+            // The offered intents stay queued until a plan renders them (below); the moment is read from them.
+            const wake = this._wakeMoment(w, { consumed: offered, tail, sceneChanged });
+            Object.assign(w, wake.mark);
+            w.nudgedAt = null;   // this pass answers the owner's nudge whichever moment woke it
             if (!await this._stillOwned(w)) return;
             const provider = await this._providerFor(w);
             if (!await this._stillOwned(w)) return;
@@ -815,10 +890,11 @@ class AiViewersEngineV3 {
             const ticket = this._refusal(w).begin();
             let attempt = null;
             const res = await director.plan({
-                stableText: stable.text, volatileText, maxLines: linesAllowed,
+                stableText: stable.text, contextData: tail.data, maxLines: linesAllowed,
+                moment: wake.moment, bannedTopics: this._bannedTopics(w),
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; },
-                carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
-                prepareVolatile: (fence) => this._prepareDirectorText(w, volatileText, () => this._maySendFor(w), admit, fence),
+                carries: planCarries(stable, tail, wake.moment),
+                prepareVolatile: (text, fence) => this._prepareDirectorText(w, text, () => this._maySendFor(w), admit, fence),
             });
             const waitMs = this._settleRun(w, ticket, attempt);
             if (!await this._stillOwned(w) || !await allowed()) return;
@@ -884,8 +960,11 @@ class AiViewersEngineV3 {
             if (w.recentLines.includes(n)) { repeats++; continue; }
             const mod = poster.moderate(text);
             if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); continue; }
-            const target = ['viewer', 'bot', 'streamer', 'ambient'].includes(raw.target) ? raw.target : 'ambient';
+            const target = ['bot', 'streamer', 'ambient'].includes(raw.target) ? raw.target : null;
+            if (!target) continue;
+            const replyTo = target === 'bot' ? byName.get(String(raw.reply_to || '').toLowerCase()) : null;
             if (target === 'bot') {
+                if (!replyTo || replyTo === bot) continue;
                 const maxBot = Math.floor((s.bot_to_bot_ratio || 0) * Math.max(1, plan.lines.length) + 0.5);
                 if (botTargets >= Math.max(0, maxBot) && (s.bot_to_bot_ratio || 0) < 0.79) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: 'bot-to-bot ratio' }); continue; }
                 botTargets++;
@@ -894,9 +973,7 @@ class AiViewersEngineV3 {
             // planning: they happen below, only for lines the scheduler actually accepted —
             // a novelty-rejected line must neither open a thread nor suppress later lines.
             lastBot = bot.username;
-            const spec = raw.thread || null;
-            const threadId = spec && /^\d+$/.test(String(spec)) ? parseInt(spec, 10) : null;
-            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId, threadSpec: spec, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
+            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: replyTo?.username || null, threadId: null, threadSpec: raw.thread || null, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
         const passed = out.length || repeats;
         const accepted = passed ? w.scheduler.enqueue(out, { pass: true, repeats }) : [];
@@ -904,33 +981,37 @@ class AiViewersEngineV3 {
         // so a second pass running at the same time cannot put its numbers on this receipt.
         const sch = w.scheduler;
         if (passed && sch.lastPass && typeof sch.backoffFactor === 'function') receipt.pass = { ...sch.lastPass, factor: this._noveltyFactor(w), would: sch.backoffFactor(), on: w.noveltyBackoff === true };
-        // Thread creation is a side effect only for lines the scheduler accepted, and a line with
-        // `thread: new` must not be posted before its thread exists (the scheduler may fire in
-        // 250 ms while the DB lookup is slow). Attach a ready promise to each accepted new-thread
-        // line synchronously, serially so max_open_threads is honored, and have _post await it.
+        // The director never sees or names an existing thread, so a bot-to-bot line continues the open thread of this
+        // stream between exactly these two bots (the one waiting on the speaker first), matched here; only when there is
+        // none may it open a new one. Posting the line advances the thread's turn and hands it to the other bot.
+        // Thread lookup is a side effect only for lines the scheduler accepted, and such a line must not be posted
+        // before its thread is known (the scheduler may fire in 250 ms while the DB lookup is slow). Attach a ready
+        // promise to each accepted bot-to-bot line synchronously, serially so max_open_threads is honored, and have
+        // _post await it.
         const pendingThreads = [];
         let threadChain = Promise.resolve();
+        let open = null;
         for (const item of accepted) {
             const n = norm(item.text);
             w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
-            if (item.threadSpec === 'new' && item.threadId == null) {
-                const prev = threadChain;
-                const ready = prev.then(async () => {
-                    try {
-                        const kind = item.target === 'bot' ? 'bot_bot' : item.target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
-                        const open = await db.getOpenAiViewerThreads(w.userId, 10);
-                        if (open.length < (s.max_open_threads || 3)) {
-                            const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [item.bot, item.replyTo].filter(Boolean), topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.target === 'bot' ? item.replyTo : null });
-                            item.threadId = t && t.id;
-                        }
-                    } catch { item.threadId = null; }
-                });
-                threadChain = ready.catch(() => {});
-                item.threadReady = ready.catch(() => {});
-                pendingThreads.push(item.threadReady);
-            }
+            if (item.target !== 'bot' || !item.replyTo) continue;
+            const ready = threadChain.then(async () => {
+                try {
+                    if (!open) open = (await db.getOpenAiViewerThreads(w.userId, 10)) || [];
+                    const cont = continuationOf(open, w.streamId, item.bot, item.replyTo);
+                    if (cont) { item.threadId = cont.id; cont.awaiting = item.replyTo; return; }
+                    if (item.threadSpec === 'new' && (s.max_open_threads ?? 3) > 0 && open.length < (s.max_open_threads ?? 3)) {
+                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind: 'bot_bot', participants: [item.bot, item.replyTo], topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.replyTo });
+                        item.threadId = t && t.id;
+                        if (t) open.unshift(t);
+                    }
+                } catch { item.threadId = null; }
+            });
+            threadChain = ready.catch(() => {});
+            item.threadReady = threadChain;
+            pendingThreads.push(item.threadReady);
         }
-        // The backoff note is logged only after every accepted new-thread line has its ready
+        // The backoff note is logged only after every accepted bot-to-bot line has its ready
         // promise: awaiting the log earlier could let the scheduler post such a line first.
         const factor = passed ? this._noveltyFactor(w) : 1;
         if (factor > 1 && w.scheduler.lastPassLowNovelty()) {
@@ -943,7 +1024,7 @@ class AiViewersEngineV3 {
 
     async _post(w, line) {
         if (!w || w.stopped || w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused)) return;
-        // A `thread: new` line waits here until its thread row exists, so a slow DB lookup by
+        // A bot-to-bot line waits here until its thread is known (continued or created), so a slow DB lookup by
         // _acceptPlan can never let the scheduler post it with thread_id null.
         if (line && line.threadReady) {
             try { await line.threadReady; } catch { /* none */ }
@@ -1203,7 +1284,7 @@ class AiViewersEngineV3 {
             ai_refused_wait_ms: this._refusal(w).remainingMs(),
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
             novelty_interval_factor: this._noveltyFactor(w),
-            senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
+            senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: (w.viewerPlanStable || w.stable)?.text.length ?? null, stable_cached_since: (w.viewerPlanStable || w.stable)?.at ?? null } };
     }
 
     /**
@@ -1277,24 +1358,31 @@ class AiViewersEngineV3 {
             try { w.lastChatId = Math.max(0, (await chatReads.channelMaxId(userId)) - 40); } catch { /* keep the peek */ }
         }
         const s = w.settings;
-        const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: w.bots, settings: s, cacheHolder: temp ? null : w });
-        const tail = await context.volatileTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), botNames: new Set(w.bots.map(b => b.username.toLowerCase())), intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
+        // A dry run: paused posting does not stop the owner from previewing; only muting every bot does.
+        const bots = this.unmutedBots(w);
+        if (!bots.length) return { error: 'No AI viewers are available to preview.' };
+        const stable = await context.viewerPlanPrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: temp ? null : w });
+        const tail = await context.viewerPlanTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), bots, intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
+        // Nothing is consumed: the Preview reads the same moment the next live pass would, else it is the owner's nudge.
+        const wake = this._wakeMoment(w, { consumed: w.intents || [], tail, preview: true });
         let volatileText = tail.text;
+        let styled = false;   // the channel's consented real-chat style went into the plan (_prepareDirectorText)
         const live = () => temp ? ((this.workerForUser(userId)?.streamId ?? w.streamId) === w.streamId) : this._isCurrent(w);
         const res = await director.plan({
-            stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w),
-            ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
-            carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
-            guard: live, prepareVolatile: async (fence) => {
-                const prepared = await this._prepareDirectorText(w, tail.text, live, null, fence);
-                volatileText = prepared ?? tail.text;
+            stableText: stable.text, contextData: tail.data, maxLines: s.lines_per_tick, moment: wake.moment, bannedTopics: this._bannedTopics(w),
+            provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
+            carries: planCarries(stable, tail, wake.moment),
+            guard: live, prepareVolatile: async (text, fence) => {
+                const prepared = await this._prepareDirectorText(w, text, live, null, fence);
+                volatileText = prepared ?? text;
+                styled = prepared != null && prepared !== text;
                 return prepared;
             },
         });
-        return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: volatileText.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: volatileText.slice(0, 1500) };
+        return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: volatileText.length, sources: { ...tail.sources, chatStyle: styled } }, stable_preview: stable.text.slice(0, 1200), volatile_preview: volatileText.slice(0, 1500) };
     }
 
-    nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; this._scheduleTick(w, 500); return true; }
+    nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; w.nudgedAt = Date.now(); this._scheduleTick(w, 500); return true; }
 }
 
 module.exports = new AiViewersEngineV3();

@@ -253,6 +253,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
         isAiDerivationEnabled: async () => true,
+        listedSql: () => 'TRUE',   // the Rundown read's listed-stream clause (its db.all answers no takes)
         getLatestStreamMemory: async () => { memoryReads++; return memories.at(-1) || null; },
         getTimeline: async (_sid, { from = 0, to = Infinity, limit = 80 } = {}) =>
             timeline.filter((e) => e.start_sec >= from && e.start_sec <= to).slice(-limit),
@@ -271,6 +272,9 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
             channelMessagesPeek: (_uid, limit = 40) => chat.slice(-limit), firstChatPeek: no }],
         ['server/chat/insight-client.js', { peekGlobal: () => null, peekUser: () => null, peekAnon: () => null, peekRelay: () => null }],
         ['server/ai/viewers/roster.js', { ensureRoster: async () => bots }],
+        // The channel style read at dispatch (engine.js _prepareDirectorText) never runs: the stubbed viewerRun sends
+        // the plan's own input and ignores prepareInput, so the replay reads no Chat.
+        ['server/chat/chat-client.js', { readViewerStyleMessages: async () => { denied.push('chat-client'); return { ok: false }; } }],
         ['server/ai/viewers/budget.js', { status: async () => ({ active: true, mode: 'normal' }), byoProvider: no }],
         ['server/ai/viewers/fold.js', { foldAll: no }],
         ['server/ai/stream-memory-job.js', { captureMemoryNow: no }],
@@ -303,7 +307,13 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
             if (reaction) candidates[0] = { bot: BOTS[p % 3], text: reaction[1], topic: reaction[2], target: 'ambient' };
             // A heard, annotated speech moment gets one reply built from its own anchor phrase. Only the
             // engine's heard-speech context can trigger it, and each moment is answered once per replay.
-            const heardLive = ' ' + tokens(live.split('\n\n').find((part) => part.startsWith('Heard on stream')) || '') + ' ';
+            // The director's private context (Live#1568) is JSON with the heard lines in transcript_last_minute;
+            // an older engine's free text has them in its "Heard on stream" part.
+            const heard = (() => {
+                try { return (JSON.parse(live.split('\n\nChannel style (from real chat):')[0]).transcript_last_minute || []).map((r) => r.text).join(' \n '); }
+                catch { return live.split('\n\n').find((part) => part.startsWith('Heard on stream')) || ''; }
+            })();
+            const heardLive = ' ' + tokens(heard) + ' ';
             const replies = [], replyIds = [];
             for (const m of fixture.big_moments) {
                 if (m.type !== 'transcript' || answered.has(m.id)) continue;
@@ -327,7 +337,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
         'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
-        'server/streaming/category.js',
+        'server/streaming/category.js', 'server/ai/viewers/style-guide.js', 'server/ai/viewers/highlights.js',
     ]);
     const sandbox = vm.createContext({ ...clock.globals, URL,
         fetch: async () => { denied.push('fetch'); throw new Error('Replay forbids outbound fetch'); },
@@ -344,6 +354,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         modules.set(file, mod);
         const req = (name) => {
             if (name === 'crypto' || name === 'node:crypto') return crypto;
+            if (name === 'node:perf_hooks') return { performance: { now: () => clock.now() } };   // the virtual clock
             if (!name.startsWith('.')) { denied.push(name); throw new Error('Replay refuses dependency ' + name); }
             const candidate = path.posix.normalize(path.posix.join(path.posix.dirname(file), name));
             const resolved = [candidate, candidate + '.js', candidate + '/index.js'].find((f) => mocked.has(f) || permitted.has(f));

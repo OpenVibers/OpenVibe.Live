@@ -154,10 +154,11 @@ const stale = () => [L('ana', 'boss dungeon fight is huge'), L('bo', 'boss dunge
                 assert.equal(engine._cadenceMs(w), 60000, 'switch off: the refusal wait alone');
             }
 
-            // Main's thread rule (#1606): an accepted `thread: new` line gets its ready promise before
+            // Main's thread rule (#1606): an accepted line that opens a thread gets its ready promise before
             // _acceptPlan awaits anything, so the scheduler can never post it with thread_id null. The
             // backoff note is awaited only after that: while the note's log write hangs, the line
-            // already waits on its thread.
+            // already waits on its thread. Under the director's scoped context (#1568) only a bot-to-bot
+            // line (target `bot`, `reply_to` another bot) continues or opens a thread, so that is the line here.
             {
                 const realOpen = db.getOpenAiViewerThreads;
                 const realCreate = db.createAiViewerThread;
@@ -165,7 +166,8 @@ const stale = () => [L('ana', 'boss dungeon fight is huge'), L('bo', 'boss dunge
                 const logGate = new Promise((resolve) => { releaseLog = resolve; });
                 poster.log = async (w, row) => { logs.push(row); if (row.event === 'info') await logGate; };
                 db.getOpenAiViewerThreads = async () => [];
-                db.createAiViewerThread = async () => ({ id: 91 });
+                const created = [];
+                db.createAiViewerThread = async (t) => { created.push(t); return { id: 91 }; };
                 try {
                     logs.length = 0;
                     let queued = null;
@@ -174,15 +176,16 @@ const stale = () => [L('ana', 'boss dungeon fight is huge'), L('bo', 'boss dunge
                     w.settings = { ...w.settings, max_words: 18, director_interval_sec: 20, idle_interval_sec: 60, max_open_threads: 3 };
                     const realEnqueue = w.scheduler.enqueue.bind(w.scheduler);
                     w.scheduler.enqueue = (lines, opts) => { queued = realEnqueue(lines, opts); return queued; };
-                    const p = { skip: false, lines: stale().map((l, i) => ({ bot: l.bot, text: l.text, target: 'ambient', thread: i === 0 ? 'new' : undefined })) };
+                    const p = { skip: false, lines: stale().map((l, i) => (i === 0 ? { bot: l.bot, text: l.text, target: 'bot', reply_to: 'bo', thread: 'new' } : { bot: l.bot, text: l.text, target: 'ambient' })) };
                     const running = engine._acceptPlan(w, p, bots, []);
                     await new Promise((resolve) => setImmediate(resolve));
                     assert.ok(logs.some((r) => r.event === 'info'), 'the backoff note is being written');
                     assert.equal(queued.length, 1);
-                    assert.ok(queued[0].threadReady && typeof queued[0].threadReady.then === 'function', 'the new-thread line waits on its thread before the note is awaited');
+                    assert.ok(queued[0].threadReady && typeof queued[0].threadReady.then === 'function', 'the bot-to-bot line waits on its thread before the note is awaited');
                     releaseLog();
                     assert.equal(await running, 1);
                     assert.equal(queued[0].threadId, 91, 'the thread exists before the line can post');
+                    assert.deepEqual(created.map((t) => [t.kind, t.participants]), [['bot_bot', ['ana', 'bo']]], 'one bot-to-bot thread between the two bots');
                 } finally {
                     releaseLog();
                     poster.log = async (w, row) => { logs.push(row); };

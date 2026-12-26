@@ -97,13 +97,21 @@ const mock = http.createServer(async (req, res) => {
         engine._scheduleTick = (_, delay) => schedules.push(delay);
         // The fixture channel hears and sees nothing (transcribe/vision off), so the real context says it carries
         // neither; a context that does not say counts as carrying both (local-only.js allowsRunNow) and is refused.
-        context.stablePrefix = async () => ({ text: 'stable viewer rules', carries: [] });
-        context.volatileTail = async ({ intents }) => {
-            const text = 'ordinary context ' + intents.map(i => i.text).join('\n');
-            return { text, hash: text, delta: { newChat: true }, threads: [], chatMaxId: 80, sources: {}, carries: [],
+        // The director plans from the scoped private context (viewerPlanPrefix / viewerPlanTail, Live#1568): its typed
+        // payload, built by the real viewer-plan.js; the style is added only at dispatch.
+        const viewerPlan = require('../server/ai/context/viewer-plan');
+        context.stablePrefix = context.viewerPlanPrefix = async () => ({ text: 'stable viewer rules', carries: [] });
+        context.viewerPlanTail = async ({ intents }) => {
+            const data = viewerPlan.payload({ chat: { bot_prior_lines: [] }, transcript: [], rundown: [], recentSound: null,
+                intents, mode: 'normal', linesAllowed: 1, botShare: 0 });
+            const text = JSON.stringify(data);
+            return { data, text, hash: text + intents.map(i => i.text).join('\n'), delta: { newChat: true }, threads: [], chatMaxId: 80, sources: {}, carries: [],
                 // This general cached page is not an authorized source of style.
                 chatLines: [row(14, 21), row(13, 22), row(12, 23)] };
         };
+        // What follows the director's JSON is the dispatch-time style; the JSON itself says what woke the pass.
+        const styleOf = (text) => text.slice(text.indexOf(heading));
+        const planned = (text) => JSON.parse(text.includes(heading) ? text.slice(0, text.indexOf('\n\n' + heading)) : text);
         const worker = { streamId: sid, userId: uid, cfg: { use_shared_key: true }, settings: { lines_per_tick: 1, runtime: { muted: [] } },
             stream: await db.getStreamById(sid), bots: [{ username: 'fixturebot' }], intents: [],
             lastChatId: 0, stats: { ticks: 0, cost: 0, skips: 0 }, scheduler: { botShare: () => 0, pending: () => 0 } };
@@ -190,7 +198,8 @@ const mock = http.createServer(async (req, res) => {
         assert.deepEqual(chatQueries[0], { stream_id: String(sid), channel_user_id: String(uid), limit: '500' });
         assert.ok(chatQueries.every(q => JSON.stringify(q) === JSON.stringify(chatQueries[0])));
         assert.match(posts[0], /Channel style \(from real chat\)/);
-        assert.equal(posts[0], posts[1], 'paid Preview and same-sample tick use the same style, independent of the conversation cursor');
+        // Preview is the owner's nudge and the tick has no waking moment, so only their style is compared.
+        assert.equal(styleOf(posts[0]), styleOf(posts[1]), 'paid Preview and same-sample tick use the same style, independent of the conversation cursor');
         assert.ok(previewOut.volatile_preview.includes(heading));
         assert.ok(!posts.some(text => text.includes('ordinary calibration text?')), 'no raw calibration text leaves this host');
 
@@ -207,8 +216,9 @@ const mock = http.createServer(async (req, res) => {
         const cold = await preview();
         engine.workers.set(sid, worker);
         await tick();
-        assert.equal(posts[0], posts[1]);
+        assert.equal(styleOf(posts[0]), styleOf(posts[1]));
         assert.ok(cold.volatile_preview.includes(heading));
+        assert.equal(cold.context.sources.chatStyle, true, "the owner's Preview says the consented style went in");
 
         for (const enter of [preview, tick]) {
             await reset();
@@ -396,11 +406,12 @@ const mock = http.createServer(async (req, res) => {
         } finally { gateChat = null; unlock(); }
         await pending;
         assert.equal(posts.length, 1);
-        assert.ok(!posts[0].includes('are you still there?'), 'the prior prompt is a fixed snapshot');
+        assert.equal(planned(posts[0]).moment, null, 'the prior prompt is a fixed snapshot');
+        assert.ok(!posts.some(text => text.includes('are you still there?')), "a viewer's words never leave in the director's context");
         assert.equal(worker.intents.length, 1, 'ordinary mention during the style await survives');
         assert.ok(schedules.includes(2500), 'unoffered hard intents pull the next pass earlier');
         await tick();
-        assert.match(posts[1], /are you still there\?/);
+        assert.deepEqual(planned(posts[1]).moment, { source: 'chat', kind: 'mention', salience: null }, 'the next pass is woken by the mention');
         assert.equal(worker.intents.length, 0, 'only the tick that included the mention consumes it');
         // Main's AI refusal wait (#1715) and this dispatch-time style read, together.
         // A pass the style read withdraws (the stream ended during the scoped Chat read) sent nothing: AI did not refuse

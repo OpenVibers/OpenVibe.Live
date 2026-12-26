@@ -3,7 +3,9 @@
 // `thread: new` line's ready promise synchronously after the enqueue, so the scheduler can never post it with
 // thread_id null. The pass receipt's low novelty note ("the director now waits 2x longer") is an awaited log write:
 // it must come after that, or a slow log lets the scheduler post the line before its thread exists. A scheduler
-// without the backoff's methods (main's stubs) still accepts plans and gets no receipt.
+// without the backoff's methods (main's stubs) still accepts plans and gets no receipt. Under the director's scoped
+// context (Live#1568) only a bot-to-bot line (target `bot`, `reply_to` another bot) continues or opens a thread, so
+// that is the new-thread line here.
 const assert = require('assert');
 const engine = require('../server/ai/viewers/engine');
 const db = require('../server/db/database');
@@ -17,7 +19,8 @@ const poster = require('../server/ai/viewers/poster');
     const logs = [];
     const bots = [{ id: 1, username: 'ana' }, { id: 2, username: 'bo' }, { id: 3, username: 'cy' }];
     db.getOpenAiViewerThreads = async () => { await gate; return []; };
-    db.createAiViewerThread = async () => ({ id: 77 });
+    const created = [];
+    db.createAiViewerThread = async (t) => { created.push(t); return { id: 77 }; };
     db.touchAiViewerThread = async () => {};
     settingsMod.getSettings = async () => ({ runtime: { paused: false } });
     poster.clean = (text) => String(text || '').trim();
@@ -27,14 +30,14 @@ const poster = require('../server/ai/viewers/poster');
     poster.log = async (_w, row) => { logs.push(row); if (row.event === 'info') await new Promise((r) => setTimeout(r, 10)); };
     const makeWorker = (scheduler) => ({
         userId: 42, streamId: 7, stream: { id: 7 }, paused: false, stopped: false, noveltyBackoff: true,
-        settings: { max_words: 50, max_open_threads: 3, runtime: {} },
+        settings: { max_words: 50, max_open_threads: 3, bot_to_bot_ratio: 1, runtime: {} },
         bots, stats: { lines: 0, skips: 0 }, recentLines: ['old one', 'old two'], botLines: new Map(),
         lastStreamerReplyAt: 0, lastTickAt: 0, lastChatId: 0, scheduler,
     });
     const plan = { lines: [
-        { bot: 'ana', text: 'old one', target: 'viewer' },
-        { bot: 'bo', text: 'old two', target: 'viewer' },
-        { bot: 'cy', text: 'a brand new thread', target: 'viewer', thread: 'new' },
+        { bot: 'ana', text: 'old one', target: 'ambient' },
+        { bot: 'bo', text: 'old two', target: 'ambient' },
+        { bot: 'cy', text: 'a brand new thread', target: 'bot', reply_to: 'bo', thread: 'new' },
     ] };
 
     // 1. Low novelty pass with the switch on and a new-thread line: the line waits for its thread.
@@ -59,6 +62,7 @@ const poster = require('../server/ai/viewers/poster');
     await postPromise;
     assert.strictEqual(posted.length, 1);
     assert.strictEqual(posted[0].threadId, 77, 'the posted line carries its new thread id, never null');
+    assert.deepStrictEqual(created.map((t) => [t.kind, t.participants]), [['bot_bot', ['cy', 'bo']]], 'one bot-to-bot thread between the two bots');
     const info = logs.find((r) => r.event === 'info');
     assert.ok(info && /2 of 3 planned line\(s\) were not new; the director now waits 2x longer/.test(info.reason), 'the backoff note is still written');
     assert.deepStrictEqual(receipt.pass, { checked: 3, dropped: 2, factor: 2, would: 2, on: true });

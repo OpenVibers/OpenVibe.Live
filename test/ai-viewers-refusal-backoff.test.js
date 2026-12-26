@@ -11,6 +11,9 @@ const { createRefusalBackoff, REFUSAL_BASE_MS, REFUSAL_MAX_MS } = require('../se
 
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+// The test ends with process.exit(0). If a step awaits a promise nothing resolves (a stub the engine no longer calls),
+// node drains its event loop and would exit 0 half way: that is a failure, not a pass.
+process.on('beforeExit', () => { console.error('ai-viewers-refusal-backoff: stalled before the end (a stub was never called)'); process.exit(1); });
 
 (async () => {
     // ── The wait itself, on a fake clock ────────────────────────────────────────────────────────────────
@@ -55,6 +58,7 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     const director = require('../server/ai/viewers/director');
     const fold = require('../server/ai/viewers/fold');
     const context = require('../server/ai/context');
+    const viewerPlan = require('../server/ai/context/viewer-plan');
     const budget = require('../server/ai/viewers/budget');
     const poster = require('../server/ai/viewers/poster');
     const aiService = require('../server/ai/ai-service');
@@ -69,12 +73,16 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1 });
     settingsMod.isQuietNow = () => false;
     budget.status = async () => ({ mode: 'normal', active: true, reason: null });
+    // The fast reply still builds on stablePrefix; the director pass builds on the scoped viewerPlanPrefix / viewerPlanTail.
     context.stablePrefix = async () => ({ text: 'stable', at: Date.now() });
-    context.volatileTail = async ({ intents }) => {
+    context.viewerPlanPrefix = () => ({ text: 'stable', hash: 's', at: Date.now(), carries: [] });
+    context.viewerPlanTail = async ({ intents }) => {
         tailCalls++;
         lastTailIntents = intents.map(i => i.kind);
         if (tailGate) await tailGate();
-        return { text: 'volatile', hash: `h${tailCalls}`, delta: { memoryId: null, newChat: true }, threads: [], chatMaxId: 1 };
+        const data = viewerPlan.payload({ chat: { human_style: null, bot_prior_lines: [] }, transcript: [], rundown: [], recentSound: null, intents, mode: 'normal', linesAllowed: 1, botShare: 0 });
+        return { data, text: JSON.stringify(data), hash: `h${tailCalls}`, delta: { memoryId: null, newChat: 1, newChatAll: 1, speechLines: 0, latestSound: null },
+            threads: [], chatMaxId: 1, sources: {}, senses: { hear: false, see: false }, carries: [] };
     };
     context.heardBlock = async () => ({ text: '', ageMs: null, count: 0 });
     context.seenBlock = async () => ({ text: '', ageMs: null });
