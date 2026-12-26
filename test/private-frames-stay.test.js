@@ -171,7 +171,11 @@ const vision = require('../server/ai/stream-vision');
 
     // ── The live capture asks about the stream's recording now ──
     vision.captureFrame = async () => fs.readFileSync(still);
-    const stream = { ...(await db.getStreamById(streamId)), id: streamId, user_id: 51, started_at: null };
+    // Live and published now (the AI's publication proof, db.getCurrentPublishedBroadcast): only the recording's
+    // visibility below decides whether its frame goes.
+    await db.run('UPDATE streams SET is_live = 1, ended_at = NULL, started_at = ov_now(), media_seen_at = ov_now() WHERE id = ?', [streamId]);
+    const stream = await db.getStreamById(streamId);
+    assert.ok(await db.getCurrentPublishedBroadcast(streamId), 'the fixture is a current AI publication');
     streamVods = [{ id: 40, stream_id: streamId, visibility: 'private' }];
     await memoryJob.captureMemoryNow(stream, { reason: 'test' });
     assert.strictEqual(pictures.length, 0, 'a live stream recording privately sends no frame');

@@ -112,7 +112,7 @@ require.cache[asrRunPath].exports = { ...realAsrRun, asrRun: () => fakeRun };
 
 // ── The timeline job's collaborators (its decoder is the real transcribe.js) ─
 const stub = (rel, exports) => { const id = require.resolve(rel); require.cache[id] = { id, filename: id, loaded: true, exports }; };
-const world = { live: [], spool: new Map(), lang: 'en', timeline: true };    // spool: stream id → [{ name, path, offsetSec }]
+const world = { live: [], spool: new Map(), lang: 'en', timeline: true, published: new Map() };    // spool: stream id → [{ name, path, offsetSec }]
 stub('../server/db/database', {
     async getSetting(k) { return k === 'ai_timeline_enabled' ? String(world.timeline) : undefined; },
     async getLiveStreams() { return world.live; },
@@ -123,6 +123,8 @@ stub('../server/db/database', {
     async addTimelineEvents(rows) { return rows.length; },
     // The stream-memory job's writes (case 8).
     async addStreamMemory() { return { changes: 1, lastInsertRowid: 1 }; },
+    // A memory capture needs its stream's current publication (stream-memory-job): cases 8 and 9 publish theirs.
+    async getCurrentPublishedBroadcast(id) { return world.published.get(Number(id)) || null; },
     async getStreamMemories() { return []; },
     async updateStreamAiOverview() {},
     async inferStreamContentLabels() {},
@@ -289,7 +291,9 @@ const { createCaptionSessions } = require('../server/ai/caption-sessions');
     assert.ok([...open].some((r) => r.kind === 'backfill') && [...open].some((r) => r.kind === 'caption' && r.stream === '81'), 'a backfill and stream 81\'s captions are decoding');
     const memoryJob = require('../server/ai/stream-memory-job');
     const started = new Date(Date.now() - 600000).toISOString().replace('T', ' ').slice(0, 19);
-    const memory8 = memoryJob.captureMemoryNow({ id: 81, user_id: 8, is_live: 1, started_at: started }, { reason: 'periodic' });
+    const s81 = { id: 81, user_id: 8, is_live: 1, started_at: started };
+    world.published.set(81, s81);
+    const memory8 = memoryJob.captureMemoryNow(s81, { reason: 'periodic' });
     for (let k = 0; k < 25; k++) await turn();
     assert.ok(![...open].some((r) => r.kind === 'memory'), 'the memory chunk waits for its stream\'s caption decode');
     for (const rec of [...open]) if (rec.kind === 'caption') rec.finish();
@@ -315,7 +319,9 @@ const { createCaptionSessions } = require('../server/ai/caption-sessions');
         let admitted = true;
         const gate = async () => admitted;
         const meter = { ownerUserId: 9, source: 'ai_viewers', guard: gate, hears: gate, reserve: async () => ({ begin: () => ({ settle() {} }), close() {} }) };
-        const look9 = memoryJob.captureMemoryNow({ id: 91, user_id: 9, is_live: 1, started_at: started }, { reason: 'ai-viewers', meter });
+        const s91 = { id: 91, user_id: 9, is_live: 1, started_at: started };
+        world.published.set(91, s91);
+        const look9 = memoryJob.captureMemoryNow(s91, { reason: 'ai-viewers', meter });
         for (let k = 0; k < 25; k++) await turn();
         assert.ok(![...open].some((r) => r.kind === 'memory'), 'the look\'s chunk waits for its stream\'s caption decode');
         admitted = false;                                     // Pause, while the chunk waits for its turn

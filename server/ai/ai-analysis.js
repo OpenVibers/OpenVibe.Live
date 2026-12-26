@@ -47,6 +47,16 @@ async function sharedKeyReady() { return await isEnabled() && await withinBudget
 /** Background analysis jobs stop at the bulk reserve (85 % of the cap) and the day's pace, leaving room for one-call jobs. */
 async function bulkKeyReady() { return await isEnabled() && await bulkWithinBudget(); }
 
+// A caller-supplied capture/analysis guard must be rechecked at the actual model dispatch,
+// after every await (budget preflight, image conversion, timeline reads) and fail closed.
+async function _guardOk(guard) {
+    if (guard == null) return true;
+    if (typeof guard !== 'function') return false;
+    try { return (await guard()) === true; } catch { return false; }
+}
+/** The requester's guard as a payer gate (_payer): absent stays absent, anything else fails closed through _guardOk. */
+function _gateOf(guard) { return guard == null ? null : () => _guardOk(guard); }
+
 // ── Public analysis functions ──
 
 /** Describe an image paste → { description, tags }. guard: as analyzeStreamFrame's. */
@@ -124,10 +134,16 @@ function _payer(payer, gate = null) {
 async function analyzeStreamFrame(image, payer = null, { guard = null } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
-    const pay = _payer(payer, guard);
+    // The requester's guard rides as the payer's gate, failing closed (a throw or a non-function guard refuses).
+    const pay = _payer(payer, _gateOf(guard));
     if (!await pay.ready()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
-    const o = img ? await pay.spend((settled, slot) => aiService.structured('live.stream.describe_frame', { image: img }, { ...pay.opts('stream_memory', 'vision', slot), onSettled: settled }), 'vision') : null;
+    if (!img) return null;
+    // Recheck budget/permission at the actual model handoff: image conversion awaited, and the
+    // service call itself rechecks guard after resolving its token.
+    if (!await pay.ready()) return null;
+    const o = await pay.spend((settled, slot) => aiService.structured('live.stream.describe_frame', { image: img }, { ...pay.opts('stream_memory', 'vision', slot), onSettled: settled }), 'vision');
+    if (!await _guardOk(guard)) return null;
     return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
 }
 
@@ -140,7 +156,7 @@ async function summarizeStreamMemories(memories, streamId = null, payer = null, 
     // Use observations from across the whole session (capped for token budget) so the
     // overview reflects the entire stream since it started, not just the latest frame.
     const observations = (memories || []).slice(-80).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
-    const pay = _payer(payer, guard);
+    const pay = _payer(payer, _gateOf(guard));
     if (!observations.length || !await pay.ready()) return null;
     // The audio timeline, when one exists, goes along with its timestamps: what was SAID and what
     // was HEARD, both anchored in time.
@@ -148,14 +164,18 @@ async function summarizeStreamMemories(memories, streamId = null, payer = null, 
     if (streamId) {
         try {
             input.speech = (await db.getTimeline(streamId, { kind: 'speech', limit: 400 }) || []).slice(-200).map(r => ({ start_sec: Number(r.start_sec) || 0, text: String(r.text || '').slice(0, 2000) }));
+            if (!await _guardOk(guard)) return null;
             // Tagged sounds above their bar only, by tag (sound-captions.evidence): the long tail is mostly wrong.
             input.sounds = require('./sound-captions').evidence((await db.getTimeline(streamId, { kind: 'sound', limit: 120 }) || []).slice(-60)
                 .map(r => ({ start_sec: Number(r.start_sec) || 0, label: String(r.label || '').slice(0, 120), confidence: Number(r.confidence || 0) })));
         } catch { /* timeline optional */ }
     }
+    if (!await pay.ready()) return null;
     // The same run also classifies the stream: the category is inferred from what is actually on
-    // screen / said, never from the streamer's go-live selector.
+    // screen / said, never from the streamer's go-live selector. The service rechecks guard at
+    // the actual network handoff (after token resolution, before POST and 401 retry).
     const o = await pay.spend((settled, slot) => aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, ...pay.opts('stream_memory', 'legacy', slot), onSettled: settled }), 'legacy');
+    if (!await _guardOk(guard)) return null;
     return o && o.overview ? { overview: o.overview, category: normalizeCategory(o.category), tags: Array.isArray(o.tags) ? o.tags.map(String).slice(0, 6) : [] } : null;
 }
 

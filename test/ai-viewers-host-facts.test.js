@@ -37,7 +37,11 @@ async function until(cond, what) {
     const streamRow = async (ms, live) => (await db.run('INSERT INTO streams (user_id, managed_stream_id, is_live, title, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
         [U, ms, live ? 1 : 0, live ? 'cooking pork bowls' : 'an older stream', nowIso, live ? null : nowIso])).lastInsertRowid;
     const A = await streamRow(slotA, true);
-    const B = await streamRow(slotB, false);
+    // B is live too, on its own slot: the viewers look only at a stream that is live and published now, and its media
+    // arrived for both (the current publication every pass and every look rechecks).
+    const B = await streamRow(slotB, true);
+    await db.noteStreamMedia(A);
+    await db.noteStreamMedia(B);
 
     // Linked accounts: what each platform's own sign-in returned.
     const longHandle = '@' + 'h'.repeat(110);         // a 131-character address: the old block cut it at 120
@@ -140,7 +144,8 @@ async function until(cond, what) {
     await engine._tick(w);
     assert.ok(seenStable.plan, 'the director pass ran (a periodic look used to throw before it)');
     hasFactsOfA(seenStable.plan, 'director');
-    assert.strictEqual(captures.length, 1, 'the periodic look was started');
+    // The look runs beside the pass (its memory read and fences included), so it may start after the pass is over.
+    await until(() => captures.length === 1, 'the periodic look was started');
     await capturesDone();
     await until(() => logs.some((e) => e.event === 'vision'), 'the periodic look logged');
     assert.deepStrictEqual(logs.filter((e) => e.event === 'vision').map((e) => e.reason), ['periodic frame analyzed']);

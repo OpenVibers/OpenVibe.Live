@@ -24,26 +24,32 @@ const localOnly = require('./local-only');
  *   { kind: 'refused', status, code, retryAfterMs }
  *                                   AI was asked and said no (429 quota, 503 resting, a failed run) or could not be
  *                                   reached; retryAfterMs is AI's own Retry-After for THIS request, or null
+ * onDispatch / onUnsent / onRefused(status) say whether the request left, never left, or was refused admission
+ * (ai-service.js), so a caller can tell a retry that cannot bill from one that might bill twice.
  */
-async function viewerAttempt(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null, prepareInput = null }) {
+async function viewerAttempt(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null, idempotencyKey = null, onDispatch = null, onUnsent = null, onRefused = null, prepareInput = null }) {
+    const unsent = () => { try { if (typeof onUnsent === 'function') onUnsent(); } catch { /* */ } };
+    const skip = (reason) => { unsent(); return { kind: 'skipped', reason }; };
     const own = provider ? provider.credentialSubject : null;
-    if (provider && !own) return { kind: 'skipped', reason: 'no_key' };
-    if (!aiService.enabled()) return { kind: 'skipped', reason: 'ai_off' };
-    if (!own && !(await llm.isEnabled() && await llm.withinBudget())) return { kind: 'skipped', reason: 'site_ai_off_or_budget' };
+    if (provider && !own) return skip('no_key');
+    if (!aiService.enabled()) return skip('ai_off');
     // The site's AI never runs a job while the switch is on, whatever the worker's older snapshot chose; nor does a
     // prompt that took in speech or frame text before the switch went on, even on their own computer.
     const local = () => localOnly.allowsRunNow(ownerUserId, !!own, carries);
     const fence = async () => (!guard || await guard()) && await local();
-    // Final admission for stop/Kill fences after the budget preflight awaits: never start a provider request for a
-    // worker that stopped while preflight was in flight.
-    if (guard && !await guard()) return { kind: 'skipped', reason: 'stopped' };
-    if (!await local()) return { kind: 'skipped', reason: 'local_only' };
+    try {
+        if (!own && !(await llm.isEnabled() && await llm.withinBudget())) return skip('site_ai_off_or_budget');
+        // Final admission for stop/Kill fences after the budget preflight awaits: never start a provider request for a
+        // worker that stopped while preflight was in flight.
+        if (guard && !await guard()) return skip('stopped');
+        if (!await local()) return skip('local_only');
+    } catch { return skip('preflight_failed'); }
     const started = Date.now();
     // prepareInput builds time-sensitive input after the fence above passed; it gets the fence and must await it as its
     // last step (after its own reads), so the switch is read right before the request even when preparing took a while.
     // A prepareInput that answers null sends nothing: the run is skipped (cancelled), never counted as AI refusing it.
     const prepare = prepareInput && (() => prepareInput(fence));
-    const { run: r, cancelled, problem } = await aiService.runOutcome(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard: fence, prepareInput: prepare });
+    const { run: r, cancelled, problem } = await aiService.runOutcome(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard: fence, idempotencyKey, onDispatch, onUnsent, onAdmissionRefused: onRefused, prepareInput: prepare });
     if (cancelled && !r) return { kind: 'skipped', reason: 'stopped' };
     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
     if (!r) return refusedFrom(problem);

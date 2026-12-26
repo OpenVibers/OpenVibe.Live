@@ -78,42 +78,62 @@ function reportedCost(v) {
 }
 
 /**
- * `outcome` (optional, per call): filled with what happened to THIS request, so a caller never has to read the
- * module-wide lastProblem() that any other run (another stream, another feature) may have overwritten meanwhile:
- *   { cancelled: true }                                      the guard stopped it; nothing was sent
- *   { problem: { status, code, retry_after_seconds } }       AI refused or could not be reached
- * `track` (a run's POST only): { sent, status } — whether the request may have reached AI, and the HTTP status it got
- * back, so a payer can tell a run that cannot have been billed (never sent, or refused with a 4xx) from one whose cost
- * is unknown. A failed request counts as sent unless no connection was ever made (mayHaveSent, AI-ROUTE-02).
- *
- * `why` (optional, AI-ROUTE-02): keeps the status and AI's own code and words when the answer is null, whatever they
- * say, and whether the request reached AI: { status, code, detail, retry_after_seconds, sent, uncertain }.
- * `uncertain`: the request reached AI (or may have) and its outcome is not known: no answer came back, a gateway
- * answered 5xx without AI's own code, or a 2xx answer could not be read.
+ * hooks (optional, per call):
+ *   outcome: filled with what happened to THIS request, so a caller never has to read the module-wide lastProblem()
+ *   that any other run (another stream, another feature) may have overwritten meanwhile:
+ *     { cancelled: true }                                      the guard stopped it; nothing was sent
+ *     { problem: { status, code, retry_after_seconds } }       AI refused or could not be reached
+ *   track (a run's POST only): { sent, status } — whether the request may have reached AI, and the HTTP status it got
+ *   back, so a payer can tell a run that cannot have been billed (never sent, or refused with a 4xx) from one whose
+ *   cost is unknown. A failed request counts as sent unless no connection was ever made (mayHaveSent, AI-ROUTE-02).
+ *   why (AI-ROUTE-02): keeps the status and AI's own code and words when the answer is null, whatever they say, and
+ *   whether the request reached AI: { status, code, detail, retry_after_seconds, sent, uncertain }.
+ *   `uncertain`: the request reached AI (or may have) and its outcome is not known: no answer came back, a gateway
+ *   answered 5xx without AI's own code, or a 2xx answer could not be read.
+ *   onDispatch / onUnsent / onAdmissionRefused(status): whether a request left, never left, or was refused admission
+ *   (401/402/403/429 on a POST: no model work admitted), for a caller deciding whether a retry could bill twice.
+ *   prepareInput: builds the run's input right before the POST (and again before a 401 retry); null withdraws it.
  */
 function _retryAfterSeconds(res) { const n = Number(res && res.headers && res.headers.get('retry-after')); return n > 0 ? n : null; }   // a huge one is kept (the caller caps it)
-async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, { runNotFound = false, outcome = null, why = null, track = null, prepareInput = null } = {}) {
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, hooks = null) {
+    const runNotFound = !!hooks?.runNotFound;
+    const outcome = hooks?.outcome || null;
+    const why = hooks?.why || null;
+    const track = hooks?.track || null;
+    const prepareInput = hooks?.prepareInput || null;
     const note = (o) => { if (outcome) Object.assign(outcome, o); };
     const explain = (o) => { if (why) Object.assign(why, { status: 0, code: '', detail: '', retry_after_seconds: null, sent: false, uncertain: false }, o); };
+    const stopped = () => { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); };
+    const refused = (status) => { try { hooks?.onAdmissionRefused?.(status); } catch { /* */ } };
+    const unsent = () => {
+        // A 401 first attempt didn't admit work either, even if its one retry can't be sent.
+        if (retried) refused(401);
+        else { try { hooks?.onUnsent?.(); } catch { /* */ } }
+    };
+    const dispatched = () => { try { hooks?.onDispatch?.(); } catch { /* */ } };
     let headers;
     try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) {
         warn(`no service token for ${AUDIENCE}: ${e.message}`);
         note({ problem: { status: 0, code: 'ai.no_token', retry_after_seconds: null } });
         explain({ code: 'ai.no_token', detail: e.message });
+        unsent();
         return null;
     }
     // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
     // billable run POST (nor its 401 retry).
-    if (guard && !await guard()) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
+    try { if (guard && !await guard()) { stopped(); unsent(); return null; } }
+    catch { stopped(); unsent(); return null; }
     // A caller with time-sensitive input constructs it only after every dispatch prerequisite.
     // Rebuild even on the authenticated retry; a stale protected snapshot must never be reused.
     // No input (null) means the caller withdrew the run: nothing was sent, so it is cancelled, not refused.
     if (prepareInput) {
-        const input = await prepareInput();
-        if (input == null) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'withdrawn before the request was sent' }); return null; }
+        let input;
+        try { input = await prepareInput(); } catch (e) { unsent(); throw e; }
+        if (input == null) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'withdrawn before the request was sent' }); unsent(); return null; }
         body = { ...body, input };
     }
     let res;
+    dispatched();
     if (track) { track.sent = true; track.status = null; }
     try {
         res = await fetch(`${baseUrl()}${path}`, {
@@ -136,12 +156,16 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
     if (track) track.status = res.status;
     const json = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
-        if (guard && !await guard()) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
+        try { if (guard && !await guard()) { stopped(); refused(401); return null; } }
+        catch { stopped(); refused(401); return null; }
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true, guard, { runNotFound, outcome, why, track, prepareInput });
+        return await _fetchJson(method, path, body, timeoutMs, true, guard, hooks);
     }
     // AI's own answer that it has no such run (run.not_found), for a caller that keeps run ids: not an outage.
     if (runNotFound && res.status === 404 && json && json.code === 'run.not_found') return { runNotFound: true };
+    // A terminal run POST denied by authentication/permission/quota did not admit model work.
+    // Neither a recovered 401 nor an HTTP admission refusal is a content policy-floor result.
+    if (method === 'POST' && [401, 402, 403, 429].includes(res.status)) refused(res.status);
     const answered = () => explain({
         status: res.status, sent: true,
         code: String((json && json.code) || (res.status === 429 ? 'quota.exceeded' : `http.${res.status}`)).slice(0, 80),
@@ -204,8 +228,8 @@ async function runOutcome(workflow, input, opts = {}) {
     return { run: r, cancelled: !!outcome.cancelled, problem: outcome.problem || null };
 }
 
-async function _run(workflow, input, { target, attribution, idempotencyKey, maxCostUsd = null, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false, track = null, prepareInput = null } = {}, outcome = null) {
-    if (!enabled()) { if (outcome) outcome.cancelled = true; return null; }
+async function _run(workflow, input, { target, attribution, idempotencyKey, maxCostUsd = null, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false, track = null, onDispatch = null, onUnsent = null, onAdmissionRefused = null, prepareInput = null } = {}, outcome = null) {
+    if (!enabled()) { if (outcome) outcome.cancelled = true; try { onUnsent?.(); } catch { /* */ } return null; }
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
     const why = explain ? {} : null;
@@ -216,7 +240,7 @@ async function _run(workflow, input, { target, attribution, idempotencyKey, maxC
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
         options: options || undefined,
-    }, wait + 15000, false, guard, { outcome, why, track, prepareInput });
+    }, wait + 15000, false, guard, { outcome, why, track, onDispatch, onUnsent, onAdmissionRefused, prepareInput });
     let r = created && created.run;
     if (!r) {
         if (outcome && !outcome.cancelled && !outcome.problem) outcome.problem = { status: 0, code: 'run.missing', retry_after_seconds: null };

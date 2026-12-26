@@ -20,6 +20,7 @@ const { videoUrl } = require('../web/video-url');
 const { render: renderDigest, selectTopics } = require('./digest');
 const rundownRead = require('../rundown/read');
 const featuredChat = require('./featured-chat');
+const { currentHeroFrame, isHeroFrameUrl } = require('../ai/moment-frames');
 
 const router = express.Router();
 const SLOGAN_INTERVAL_MS = 6 * 60 * 60 * 1000; // must match slogan-job INTERVAL_MS
@@ -112,7 +113,7 @@ function _pasteThumb(p) {
 }
 
 // Assemble the floating-collage media pool from every content type.
-async function heroMedia() {
+async function heroMedia(momentBatch) {
     const items = [];
     try {
         for (const s of require('../streaming/media-seen').withMedia(await db.getListedStreams() || []).slice(0, 8)) {
@@ -135,14 +136,12 @@ async function heroMedia() {
             });
         }
     } catch { /* */ }
-    // AI "crazy moments" — daily-rotated standout frames from the AI memory data, deep-linking
-    // to the exact VOD timestamp (populated by ai-moments-job). Only the picks that may show now (heroMomentPicks); this
-    // collage is kept for a while (heroPayload), so the answer checks its moments again when it is sent (_withLiveMoments).
-    try {
-        for (const m of await heroMomentPicks()) {
-            items.push({ kind: 'moment', title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), expires_in: m.expires_in });
-        }
-    } catch { /* */ }
+    // AI "crazy moments" (populated by ai-moments-job), deep-linking to the exact VOD timestamp: only the picks that may
+    // show now (heroMomentPicks). Cache the shuffle, never the moment's eligibility: this collage is kept for a while
+    // (heroPayload), so the answer checks its moments again when it is sent (_withLiveMoments). A collage card carries no
+    // credit: a name is shown only from a fresh public proof (heroMoments).
+    const moments = await momentBatch;
+    items.push(...moments.map(m => ({ ...momentCard(m), kind: 'moment' })));
     // The front page keeps its titles clean (owner, 2026-10-31: profanity is fine everywhere but the home page); an item
     // with a sweary title is simply not in the collage. Then shuffle for variety per request.
     const { frontPageOk } = require('./front-page-text');
@@ -178,6 +177,7 @@ async function publicMomentOwner(vodId, signal) {
  * stream ended, and at most 15 minutes past its last confirmation that the VOD and its paste are still up), whose channel
  * has not turned the AI off since (read now). A moment without freshUntil has no known age and is not shown. Each
  * carries expires_in (ms from `now`). Throws when the set or the opt-out cannot be read: its callers then show nothing.
+ * Not yet checked against the selected frame's current eligibility (heroMomentFrames).
  */
 async function heroMomentPicks({ now = Date.now() } = {}) {
     const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
@@ -191,6 +191,25 @@ async function heroMomentPicks({ now = Date.now() } = {}) {
         .filter(m => m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
+async function readHeroMoments({ now = Date.now() } = {}) {
+    try { return await heroMomentPicks({ now }); } catch { return []; }
+}
+
+function momentCard(m) {
+    return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0) };
+}
+// A verified moment as the collage's card (the same fields, without the credit).
+function momentCardOf({ title, thumbnail, href }) { return { title, thumbnail, href }; }
+
+// Verify the selected local JPEG at each handoff, even with a warm shell or pulse.
+// Legacy guarded or external image URLs keep their existing handling.
+async function heroMomentFrames({ now = Date.now() } = {}) {
+    const moments = await readHeroMoments({ now });
+    const current = await Promise.all(moments.map(m => !isHeroFrameUrl(m.thumbnail)
+        || currentHeroFrame({ db, media }, m.thumbnail, m.vodId, { timeoutMs: 750 }).then(Boolean, () => false)));
+    return moments.filter((_, i) => current[i]);
+}
+
 // Media's newest answer about each recording (vod id → { at, public }), `at` being when the ask that got it began. A Media
 // outage keeps showing a moment for at most HERO_PUBLIC_GRACE_MS after its last public answer, never longer: a recording
 // made private while Media cannot be asked still leaves the Home hero within 15 minutes. A recording never confirmed
@@ -200,13 +219,16 @@ const HERO_PUBLIC_GRACE_MS = 15 * 60_000;
 const _heroAnswers = new Map();
 
 /**
- * The stored picks that may be shown now (heroMomentPicks: the job's freshUntil, the channel's opt-out), each with its
+ * The stored picks that may be shown now (heroMomentPicks: the job's freshUntil, the channel's opt-out; heroMomentFrames:
+ * the selected frame still current), each with its
  * proof: `owner` is the recording's owner when Media says it is public at this instant, or undefined when Media could
  * not say and it was public within the grace. A recording that is private, link-only, people-only or gone (owner null)
  * drops out at once. One proof per recording.
  */
 async function heroShownMoments({ now = Date.now() } = {}) {
-    const list = await heroMomentPicks({ now });
+    // The picks that may show now (heroMomentPicks), whose selected frame is still current (heroMomentFrames, read
+    // through the exports so tests can stall it); then Media must confirm each recording public.
+    const list = await module.exports.heroMomentFrames({ now });
     const ids = [...new Set(list.map((m) => Number(m.vodId)))];
     const signal = AbortSignal.timeout(3000);
     const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
@@ -246,7 +268,7 @@ async function heroMoments() {
         return list.map((m) => {
             const owner = m.owner;
             const who = people?.get(owner);
-            return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0),
+            return { ...momentCard(m),
                 username: who?.username || null, display_name: who?.display_name || null,
                 ...(owner === undefined || !people ? { credit_status: 'unavailable' } : {}),
                 expires_in: Number(m.freshUntil) - sent };
@@ -577,14 +599,18 @@ router.get('/stats-live', async (req, res) => {
 async function buildHero(timing) {
     const t0 = Date.now();
     // The stats and the media pool do not depend on each other either.
-    const [stats, mediaItems] = await Promise.all([
+    const momentBatch = readHeroMoments();
+    const [stats, mediaItems, moments] = await Promise.all([
         heroStats(timing),
-        (async () => { const a = Date.now(); const v = await heroMedia(); if (timing) timing.media_pool = Date.now() - a; return v; })(),
+        (async () => { const a = Date.now(); const v = await heroMedia(momentBatch); if (timing) timing.media_pool = Date.now() - a; return v; })(),
+        momentBatch.then(rows => rows.map(momentCard)),
     ]);
     let a = Date.now();
     // 24h viewer trend for the hero sparkline (sampled every 5 min by the sampler).
     try { stats.viewerTrend = await db.getViewerTrend(24, 48); } catch { stats.viewerTrend = []; }
-    const payload = { stats, media: mediaItems };   // the moments are read when the answer is sent (_withLiveMoments)
+    // The moments are read when the answer is sent (_withLiveMoments); `moments` is only the batch this collage was
+    // built from (its cards, no credit), so a new batch can take the old cards' places (GET /hero).
+    const payload = { stats, media: mediaItems, moments };
     if (timing) { timing.local = Date.now() - a; timing.total = Date.now() - t0; }
     return payload;
 }
@@ -615,7 +641,21 @@ router.get('/hero', async (req, res) => {
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
         const stats = { ...hit.payload.stats, ...chatCounts };
-        res.json({ ..._withLiveMoments(hit.payload, moments), stats, slogans });
+        const old = hit.payload;
+        let media = old.media;
+        // A cached collage may contain a pointer retired by a new moment batch. Keep the
+        // other cached cards and do not reshuffle on an unchanged batch.
+        const cards = moments.map(momentCardOf);
+        if (JSON.stringify(cards) !== JSON.stringify(old.moments)) {
+            const first = media.findIndex(item => item.kind === 'moment');
+            media = media.filter(item => item.kind !== 'moment');
+            media.splice(first < 0 ? Math.max(0, media.length - cards.length) : first,
+                0, ...cards.map(item => ({ ...item, kind: 'moment' })));
+            media = media.slice(0, 28);
+        }
+        // Then only the moments shown now, each with its expires_in from this answer (_withLiveMoments): one dropped
+        // since the collage was built leaves it too.
+        res.json({ ..._withLiveMoments({ ...old, media }, moments), stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });
@@ -1112,6 +1152,7 @@ module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
+module.exports.heroMomentFrames = heroMomentFrames;
 module.exports.heroFrames = heroFrames;
 module.exports.heroShownMoments = heroShownMoments;
 module.exports._heroAnswers = _heroAnswers;

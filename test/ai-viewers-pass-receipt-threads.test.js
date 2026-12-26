@@ -25,6 +25,8 @@ const poster = require('../server/ai/viewers/poster');
     poster.post = async (_w, _bot, text, opts) => { posted.push({ text, threadId: opts.threadId }); return 1; };
     // A slow log write: while the info note is being written, the scheduler's timer fires.
     poster.log = async (_w, row) => { logs.push(row); if (row.event === 'info') await new Promise((r) => setTimeout(r, 10)); };
+    // The broadcast here counts as live, public and consented (Live#1659's _post recheck has its own tests).
+    engine._checkTick = async (w) => ({ ok: true, fresh: w.stream });
     const makeWorker = (scheduler) => ({
         userId: 42, streamId: 7, stream: { id: 7 }, paused: false, stopped: false, noveltyBackoff: true,
         settings: { max_words: 50, max_open_threads: 3, runtime: {} },
@@ -78,5 +80,25 @@ const poster = require('../server/ai/viewers/poster');
     assert.strictEqual(calls, 2, 'a repeats-only plan is enqueued as a pass, as on main');
     assert.deepStrictEqual(lastOpts, { pass: true, repeats: 2 });
     assert.strictEqual(r3.pass, undefined, 'no receipt counts without the backoff');
+    // 3. Merged with Live#1659's line allowance: the receipt is the fifth argument (main's) and the pass's line cap the
+    // sixth. The cap still holds and the receipt still gets the pass's counts.
+    let queued = null;
+    const w4 = makeWorker({
+        lastPass: null,
+        enqueue(lines, opts) { queued = lines; this.lastPass = { checked: lines.length + opts.repeats, dropped: opts.repeats }; return lines; },
+        intervalFactor() { return 1; },
+        backoffFactor() { return 1; },
+        lastPassLowNovelty() { return false; },
+    });
+    w4.recentLines = [];
+    const fresh = { lines: [
+        { bot: 'ana', text: 'first new line', target: 'viewer' },
+        { bot: 'bo', text: 'second new line', target: 'viewer' },
+        { bot: 'cy', text: 'third new line', target: 'viewer' },
+    ] };
+    const r4 = {};
+    assert.strictEqual(await engine._acceptPlan(w4, fresh, bots, [], r4, 2), 2, 'the line allowance caps the pass');
+    assert.deepStrictEqual(queued.map((l) => l.text), ['first new line', 'second new line']);
+    assert.deepStrictEqual(r4.pass, { checked: 2, dropped: 0, factor: 1, would: 1, on: true }, 'and the receipt has its counts');
     console.log('ai-viewers pass receipt: the backoff note never lets a new-thread line post before its thread');
 })().catch((err) => { console.error(err); process.exit(1); });

@@ -57,6 +57,8 @@ const mock = http.createServer(async (req, res) => {
     await db.initDb();
     await db.run("INSERT INTO users (id, username, password_hash) OVERRIDING SYSTEM VALUE VALUES (?, 'fixture-style-owner', 'x')", [uid]);
     const channel = await db.get('INSERT INTO channels (user_id, ai_derivation_enabled) VALUES (?, 1) RETURNING id', [uid]);
+    // The channel's AI viewers are on: the live tick rechecks this config row and the slot before every pass.
+    await db.run('INSERT INTO channel_ai_config (user_id, enabled, use_shared_key) VALUES (?, 1, 1)', [uid]);
     await db.run("INSERT INTO managed_streams (id, user_id, channel_id, kind, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'normal', 'fixture-style-slot')", [slot, uid, channel.id]);
     async function addStream(id) {
         await db.run(`INSERT INTO streams (id,user_id,channel_id,managed_stream_id,title,protocol,is_live,started_at,media_seen_at,broadcast_id)
@@ -104,9 +106,9 @@ const mock = http.createServer(async (req, res) => {
                 // This general cached page is not an authorized source of style.
                 chatLines: [row(14, 21), row(13, 22), row(12, 23)] };
         };
-        const worker = { streamId: sid, userId: uid, cfg: { use_shared_key: true }, settings: { lines_per_tick: 1, runtime: { muted: [] } },
+        const worker = { streamId: sid, userId: uid, cfg: { enabled: 1, use_shared_key: true }, settings: { lines_per_tick: 1, runtime: { muted: [] } },
             stream: await db.getStreamById(sid), bots: [{ username: 'fixturebot' }], intents: [],
-            lastChatId: 0, stats: { ticks: 0, cost: 0, skips: 0 }, scheduler: { botShare: () => 0, pending: () => 0 } };
+            lastChatId: 0, stats: { ticks: 0, cost: 0, skips: 0 }, scheduler: { botShare: () => 0, pending: () => 0, stop: () => {} } };
         engine.workers.set(sid, worker);
         const tick = () => engine._tick(worker);
         const preview = () => engine.preview(uid);
@@ -117,6 +119,10 @@ const mock = http.createServer(async (req, res) => {
             gateChat = beforeBudget = beforeHeaders = mutateFirstPost = refuseRun = null;
             worker.refusal = null;   // the AI refusal wait (refusal.js), made fresh by the engine
             worker.lastVolatileHash = null;
+            worker.lastDispatchedObservation = null;   // each case is a new observation (the tick sends one once)
+            // The live tick stops its own worker when its stream ended or was replaced: each case starts registered.
+            worker.stopped = false;
+            engine.workers.set(sid, worker);
             worker.intents = [];
             engine.channelControl.delete(uid);
             await db.run("DELETE FROM site_settings WHERE key = 'ai_viewers_enabled'");
@@ -219,7 +225,12 @@ const mock = http.createServer(async (req, res) => {
             await enter(); noStyle();
             await reset();
             await db.run('UPDATE streams SET media_seen_at = NULL WHERE id = ?', [sid]);
-            await enter(); noStyle(); assert.equal(chatQueries.length, 0, 'unpublished is not an eligible media source');
+            await enter();
+            // The live tick sends no AI run at all without publication proof (the highlight PR's publication gate);
+            // Preview still plans, unstyled. Either way Chat is never asked for style.
+            if (enter === tick) assert.equal(posts.length, 0, 'the live tick sends nothing for an unpublished stream');
+            else noStyle();
+            assert.equal(chatQueries.length, 0, 'unpublished is not an eligible media source');
             await reset();
             await db.run('INSERT INTO stream_openre_reservations(stream_id) VALUES (?)', [sid]);
             await enter();
@@ -247,7 +258,10 @@ const mock = http.createServer(async (req, res) => {
                     if (hook === 'headers') beforeHeaders = perform;
                     if (hook === 'Chat') gateChat = perform;
                     await enter();
-                    if (oldStream) noStyle();
+                    // An opt-out of AI derivation: Preview plans unstyled; the live tick (the highlight PR's consent
+                    // gate, fail-closed) sends no AI viewer run at all.
+                    if (oldStream && enter === preview) noStyle();
+                    else if (oldStream) assert.equal(posts.length, 0, `${hook}: the live tick sends nothing after an opt-out`);
                     else assert.equal(posts.length, 0, `${hook}: no plan leaves after the old broadcast ends or is replaced`);
                 }
             }
@@ -274,7 +288,8 @@ const mock = http.createServer(async (req, res) => {
         for (const [name, enter, earlier] of attempts) {
             const confirmingRead = 2 * (earlier + 1);
             for (const [label, change, sends] of [
-                ['creator opt-out', optOut, true], ['end', stop, false], ['replacement', supersede, false],
+                // An opt-out still plans (unstyled) on Preview; the live tick's consent gate sends no plan.
+                ['creator opt-out', optOut, name === 'Preview'], ['end', stop, false], ['replacement', supersede, false],
                 ['private', hide('private', 0), false], ['unlisted', hide('unlisted', 0), false],
                 ['curtain', hide('public', 1), false], ['global Kill', kill, false],
                 ['unlisted slot', () => db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]), false],
@@ -355,7 +370,7 @@ const mock = http.createServer(async (req, res) => {
         {
             const configNow = db.getChannelAiConfig;
             db.getChannelAiConfig = async (...args) => localOnlyOn
-                ? { use_shared_key: true, settings_json: JSON.stringify({ local_only: true }) } : configNow(...args);
+                ? { enabled: 1, use_shared_key: true, settings_json: JSON.stringify({ local_only: true }) } : configNow(...args);
             try {
                 for (const [name, enter] of [['Preview', preview], ['tick', tick]]) {
                     await reset();
@@ -363,7 +378,10 @@ const mock = http.createServer(async (req, res) => {
                     await enter();
                     assert.equal(chatQueries.length, 2, `${name}: the confirming read was reached`);
                     assert.equal(posts.length, 0, `${name}: switch on during the confirming Chat read sends nothing`);
-                    for (const [label, at, before] of [['final Live snapshot', 3, null], ['unstyled pass', 1, optOut]]) {
+                    // An opted-out channel gets no live tick at all (the consent gate), so the tick's unstyled pass is
+                    // one with too few eligible viewers: plain after the second snapshot.
+                    const unstyled = enter === preview ? ['unstyled pass', 1, optOut] : ['unstyled pass', 2, async () => { chatRows = []; }];
+                    for (const [label, at, before] of [['final Live snapshot', 3, null], unstyled]) {
                         await reset();
                         if (before) await before();
                         const original = db.getCurrentViewerDirectorStream;
@@ -410,6 +428,21 @@ const mock = http.createServer(async (req, res) => {
         await tick();
         assert.equal(posts.length, 0, 'a stream that ended during the style read gets no plan');
         assert.equal(engine._refusal(worker).remainingMs(), 0, 'a withdrawn dispatch is not counted as AI refusing it');
+        // Fitted to the highlight PR's dispatch hooks: a pass the style read withdraws (Live's director snapshot could
+        // not be read) never left, so the mention it offered stays queued for the next pass instead of being consumed.
+        await reset();
+        {
+            const original = db.getCurrentViewerDirectorStream;
+            db.getCurrentViewerDirectorStream = async () => null;
+            try {
+                engine.onChatEvent(sid, { username: 'ordinaryviewer', userId: 779, message: '@fixturebot still on?' });
+                await tick();
+            } finally { db.getCurrentViewerDirectorStream = original; }
+            assert.equal(posts.length, 0, 'an unconfirmed broadcast gets no plan');
+            assert.equal(worker.intents.filter(i => !i.soft).length, 1, 'the withdrawn pass keeps the mention it offered');
+            await tick();
+            assert.match(posts[0], /still on\?/, 'the next pass answers it');
+        }
         // AI refuses the styled plan while a mention arrives during the style read: the mention stays queued, and the
         // early pass it asks for waits out AI's Retry-After instead of sending a new billable request 2.5 s later.
         await reset();

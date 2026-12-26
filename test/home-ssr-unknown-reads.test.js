@@ -116,6 +116,36 @@ const hang = () => new Promise(() => {});
     assert.ok(Date.now() - t0 < 1000, 'the hero frame does not wait on the credits');
     db.getState = getState;
 
+    // 8. The hero frame is checked (heroMomentFrames, Live#1659) for each page sent, through main's per-send frame
+    //    (_homeHeroImage → heroFrames → heroShownMoments): the cached page never reads the frames, so a stalled check
+    //    cannot hold or mark it; a frame the check withholds is never named; a checked one is, and so is a selected local
+    //    frame (/data/ai-moments/hero/…), still only within its freshUntil.
+    const homeRoutes = require('../server/home/routes');
+    const frames = homeRoutes.heroMomentFrames;
+    let frameReads = 0;
+    homeRoutes.heroMomentFrames = () => { frameReads++; return hang(); };
+    pages._clearCache();
+    t0 = Date.now();
+    meta = await render();
+    assert.ok(Date.now() - t0 < 2500, 'a stalled hero frame check does not hold the page');
+    assert.equal(frameReads, 0, 'the cached page does not read the frames at all');
+    assert.ok(!('heroImage' in meta), 'no frame is named in the cached page');
+    assert.equal(meta.cacheTtlMs, undefined, 'the page is not partial for it');
+    assert.match(meta.snapshot, /hosts 3 streamers/, 'the rest of the page is there');
+    homeRoutes.heroMomentFrames = async () => { frameReads++; return []; };
+    assert.equal(await pages._homeHeroImage(), null, 'a frame the check withholds is not preloaded');
+    assert.ok(frameReads > 0, 'the page as sent asks the frame check');
+    const local = '/data/ai-moments/hero/22-0123abcd-0123-4abc-8def-0123456789ab.jpg';
+    homeRoutes.heroMomentFrames = async () => [{ vodId: 22, userId: owner, thumbnail: 'https://img.example/checked.jpg', freshUntil: Date.now() + 600_000 }];
+    assert.equal(await pages._homeHeroImage(), 'https://img.example/checked.jpg', 'the first checked frame is preloaded');
+    homeRoutes.heroMomentFrames = async () => [{ vodId: 22, userId: owner, thumbnail: local, freshUntil: Date.now() + 600_000 }];
+    assert.equal(await pages._homeHeroImage(), local, 'a checked local frame is preloaded');
+    homeRoutes.heroMomentFrames = async () => [{ vodId: 22, userId: owner, thumbnail: local, freshUntil: Date.now() - 1 }];
+    assert.equal(await pages._homeHeroImage(), null, 'past its freshUntil it is not named, checked or not');
+    homeRoutes.heroMomentFrames = async () => [{ vodId: 22, userId: owner, thumbnail: '/data/ai-moments/hero/x.jpg"><b>', freshUntil: Date.now() + 600_000 }];
+    assert.equal(await pages._homeHeroImage(), null, 'only a well-formed local frame or plain https URL is named');
+    homeRoutes.heroMomentFrames = frames;
+
     console.log('home SSR unknown reads: checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

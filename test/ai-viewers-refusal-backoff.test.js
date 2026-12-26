@@ -85,7 +85,11 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     db.getChannelAiBot = async () => null;
     // "Nothing leaves this computer" (local-only.js) reads the channel's config right before every run and refuses on a
     // failed read: this channel's row, switch off (the default), so the runs below are judged on the refusal wait alone.
-    db.getChannelAiConfig = async () => ({ use_shared_key: 1, settings_json: '{}' });
+    // The channel's AI viewers are on (the engine rechecks its config and slot before every pass and run).
+    db.getChannelAiConfig = async () => ({ enabled: 1, use_shared_key: 1, settings_json: '{}' });
+    // Each pass also needs the channel's AI consent (no row: the default, on) and the stream's current publication proof.
+    db.getChannelByUserId = async () => null;
+    db.getCurrentPublishedBroadcast = async (id) => { const cur = engine.workers.get(Number(id)); return cur ? { ...cur.stream, id: Number(id) } : null; };
     // The director pass confirms the broadcast is still current right before its POST (engine _prepareDirectorText)
     // and sends nothing when it cannot: the test stream is current, with no real-chat style (that is its own test).
     db.getCurrentViewerDirectorStream = async (id) => ({ id, started_at: null, broadcast_id: null, style_allowed: false });
@@ -197,14 +201,14 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     // starts no wait (the switch, not AI, said no); with the switch off again the next pass goes out at once.
     {
         const sentBefore = fetched.length;
-        db.getChannelAiConfig = async () => ({ use_shared_key: 1, settings_json: JSON.stringify({ local_only: true }) });
+        db.getChannelAiConfig = async () => ({ enabled: 1, use_shared_key: 1, settings_json: JSON.stringify({ local_only: true }) });
         const attempt = await require('../server/ai/viewers/ai-run').viewerAttempt('live.viewers.plan', {}, { ownerUserId: 968, kind: 'ai_viewers_director', role: 'director', carries: [] });
         assert.deepStrictEqual(attempt, { kind: 'skipped', reason: 'local_only' }, 'the switch refuses the site AI run as skipped, not refused');
         w = mkWorker();
         await engine._tick(w);
         assert.strictEqual(fetched.length, sentBefore, 'nothing was sent while the switch is on');
         assert.strictEqual(w.refusal.remainingMs(), 0, 'and no refusal wait started');
-        db.getChannelAiConfig = async () => ({ use_shared_key: 1, settings_json: '{}' });
+        db.getChannelAiConfig = async () => ({ enabled: 1, use_shared_key: 1, settings_json: '{}' });
         fetchScript = [res(200, runBody())];
         await engine._tick(w);
         assert.strictEqual(fetched.length, sentBefore + 1, 'switch off: the next pass is sent at once, no wait in the way');
@@ -297,9 +301,15 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     planCalls = 0;
     planImpl = async () => { throw new Error('must not be sent'); };
     const realGuard = engine._aiGuard;
-    engine._aiGuard = () => { let n = 0; return async () => (++n === 1); };   // allowed at the tick's check, stopped at final admission
+    // Allowed at the tick's checks (the engine rechecks stop/Pause/Kill through a fresh guard many times while it builds
+    // the pass), stopped at final admission: the guard the director call checks right before the request leaves.
+    const stubPlan = director.plan;
+    let atAdmission = false;
+    director.plan = async (a) => { atAdmission = true; try { return await stubPlan(a); } finally { atAdmission = false; } };
+    engine._aiGuard = (gw) => { const g = realGuard.call(engine, gw); return async () => !atAdmission && await g(); };
     await engine._tick(w);
     engine._aiGuard = realGuard;
+    director.plan = stubPlan;
     assert.strictEqual(planCalls, 0, 'nothing was sent');
     assert.strictEqual(w.refusal.remainingMs(), 0, 'a run cancelled before it left starts no wait');
 
@@ -416,6 +426,44 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     assert.strictEqual(planCalls, 2, 'after the wait the director is asked');
     assert.deepStrictEqual(lastTailIntents, [], 'without the line from before the pause');
     assert.strictEqual(w.refusal.remainingMs(), 0);
+    // AI refuses a director request (429) while the budget mode changes under it: the pass's budget rebuild does not
+    // resend it in the same pass. The refusal's wait holds the worker, and the streamer intent stays for after it.
+    {
+        w = mkWorker();
+        const stub = director.plan, realStatus = budget.status;
+        let sent = 0;
+        director.plan = async ({ guard, onOutcome, onDispatch, onRefused }) => {
+            if (guard && !await guard()) { if (onOutcome) onOutcome({ kind: 'skipped', reason: 'stopped' }); return null; }
+            sent++;
+            if (onDispatch) onDispatch();
+            budget.status = async () => ({ mode: 'economy', active: true, reason: null });
+            if (onRefused) onRefused(429);
+            if (onOutcome) onOutcome({ kind: 'refused', status: 429, code: 'quota.exceeded', retryAfterMs: null });
+            return null;
+        };
+        try { await engine._tick(w); } finally { director.plan = stub; budget.status = realStatus; }
+        assert.strictEqual(sent, 1, 'one request: a refused run is not rebuilt and sent again in the same pass');
+        assert.strictEqual(w.refusal.remainingMs(), REFUSAL_BASE_MS, 'the refusal starts the wait');
+        assert.deepStrictEqual(w.intents.filter(i => !i.soft).map(i => i.kind), ['streamer'], 'the streamer intent is kept');
+        now += REFUSAL_BASE_MS;
+    }
+    // A live highlight moment (highlights-live.js) is a moment, not an answer owed: during a wait it gets no intent and
+    // no early pass, and one already queued is dropped by the waiting pass rather than reacted to minutes later. The
+    // streamer's intent stays.
+    {
+        w = mkWorker();
+        const before = planCalls;
+        const moment = (at) => ({ source: 'highlight', kind: 'salient', salience: 0.8, streamId: w.streamId, at });
+        assert.strictEqual(await engine.onHighlightMoment(w.streamId, moment(1000)), true, 'no wait: the highlight is queued');
+        assert.deepStrictEqual(w.intents.map(i => i.kind), ['streamer', 'highlight']);
+        w.refusal.refused(w.refusal.begin(), null);
+        assert.strictEqual(await engine.onHighlightMoment(w.streamId, moment(2000)), false, 'waiting: a new highlight is refused');
+        assert.deepStrictEqual(w.intents.map(i => i.kind), ['streamer', 'highlight'], 'and adds no intent');
+        await engine._tick(w);
+        assert.strictEqual(planCalls, before, 'no director run while waiting');
+        assert.deepStrictEqual(w.intents.map(i => i.kind), ['streamer'], 'the waiting pass drops the queued highlight, keeps the streamer');
+        now += REFUSAL_BASE_MS;
+    }
     // The stream ends during a wait: the closing fold is the worker's last one (the worker is gone after the stop), so
     // it is held until the wait is over and then sent once; never during the wait, never after a Kill.
     const later = [];

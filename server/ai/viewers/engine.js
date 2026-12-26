@@ -7,6 +7,13 @@
  * structured LLM call that plans several lines, and hands them to the scheduler.
  * Streamer mentions get a guaranteed answer via a fast path when the next pass is far.
  * Nothing runs when nothing changed. Spend degrades gracefully toward the streamer's cap.
+ *
+ * Ambient highlight moments are neither addressed nor replies: quiet hours, replies_only and
+ * streamer_only drop them (they only run in active normal/economy budget, quiet off), they never
+ * trigger addressed fresh-frame Vision, and every tick/post rechecks current broadcast identity,
+ * public/live state, fresh AI derivation consent (fail-closed) and AI viewers config/slot
+ * permission after awaits. Only the exact presented intent snapshot is consumed; intents arriving
+ * during context/provider/director waits stay queued for the next prompt tick.
  */
 'use strict';
 const { performance } = require('node:perf_hooks');
@@ -23,13 +30,15 @@ const poster = require('./poster');
 const mention = require('./mention');
 const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
+const highlightGates = require('./highlights-live');
 const { createRefusalBackoff } = require('./refusal');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
+const MAX_INTENTS = 6;
+const VISION_DEADLINE_MS = 12000;   // an addressed look waits this long for the frame (running while it is grabbed)
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
 const STYLE_CHAT_FRESH_MS = 2000; // a Chat style confirmation older than this at dispatch is stale: unstyled
-const VISION_WAIT_MS = 12000;     // an addressed look waits this long for the frame, counted from the capture's start
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 const LOG_REASON_MAX = 300;   // database.addAiViewerLog keeps this much of a reason
@@ -45,6 +54,46 @@ function passReason(base, pass) {
     return `${clip(base, LOG_REASON_MAX - counts.length - 3)} · ${counts}`;
 }
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+
+/** Highlight moments are ambient: never addressed, never a reply/streamer-only exception. */
+function isAmbientIntent(intent) {
+    return !!intent && (intent.ambient === true || intent.kind === 'highlight');
+}
+/** Only a real streamer/mention/reply hard intent counts as addressed or as a quiet-hours reply. */
+function isGenuineReplyIntent(intent) {
+    return !!intent && !intent.soft && !isAmbientIntent(intent)
+        && ['streamer', 'mention', 'reply', 'viewer'].includes(intent.kind);
+}
+
+const intentPriority = (intent) => intent.soft ? 0 : (isAmbientIntent(intent) ? 1 : 2);
+
+/** Durable broadcast/stream identity compared after every await before a prompt or post. */
+function streamIdentity(stream, fallbackUserId) {
+    if (!stream || typeof stream !== 'object') return null;
+    const id = stream.id != null ? String(stream.id) : '';
+    const uid = stream.user_id != null ? String(stream.user_id) : (fallbackUserId != null ? String(fallbackUserId) : '');
+    const broadcast = stream.broadcast_id != null ? String(stream.broadcast_id) : '';
+    const started = stream.started_at != null ? String(stream.started_at) : '';
+    return `${id}\u0000${uid}\u0000${broadcast}\u0000${started}`;
+}
+
+function streamIsLive(stream) {
+    if (!stream || typeof stream !== 'object') return false;
+    if (!(stream.is_live === true || Number(stream.is_live) === 1)) return false;
+    if (stream.ended_at != null && stream.ended_at !== '') return false;
+    for (const key of ['ended', 'is_ended', 'has_ended', 'offline', 'is_offline']) {
+        const v = stream[key];
+        if (v != null && !highlightGates.isOff(v)) return false;
+    }
+    if (typeof stream.state === 'string' && ['ended', 'offline', 'not_live', 'stopped'].includes(stream.state.toLowerCase())) return false;
+    return true;
+}
+
+function streamIsLivePublic(stream, worker) {
+    if (!streamIsLive(stream)) return false;
+    const candidate = stream.user_id != null || !worker ? stream : { ...stream, user_id: worker.userId };
+    return highlightGates.isEligibleLiveStream(candidate);
+}
 
 class AiViewersEngineV3 {
     constructor() {
@@ -209,6 +258,279 @@ class AiViewersEngineV3 {
             if (await this._killActive()) return false;
             return this._maySendFor(w);
         };
+    }
+    _quietNow(settings) {
+        if (!settings || typeof settings !== 'object') return true;
+        try { return !!settingsMod.isQuietNow(settings); } catch { return true; }
+    }
+    /** Budget status read that fails closed on a throw, a tally failure or a malformed answer. */
+    async _budgetStatusSafe(userId) {
+        try {
+            const st = await budget.status(userId);
+            if (!st || typeof st !== 'object' || Array.isArray(st)) return null;
+            if (typeof st.mode !== 'string' || typeof st.active !== 'boolean') return null;
+            return st;
+        } catch { return null; }
+    }
+    /** Strict AI-derivation consent: a failed channel read fails closed, never "on by default". */
+    async _consentOk(userId) {
+        try { return await highlightGates.isDerivationEnabledStrict(userId) === true; } catch { return false; }
+    }
+    /** Channel AI viewers config + per-slot permission, fresh from the database (fail closed). */
+    async _permissionOk(w, stream) {
+        let cfg = null;
+        try { cfg = await db.getChannelAiConfig(w.userId); } catch { return false; }
+        if (!highlightGates.configEnabled(cfg)) return false;
+        return highlightGates.slotEnabled(cfg, stream || w.stream || {});
+    }
+    /**
+     * Guard passed into the shared stream-memory pipeline: rechecks worker ownership, current
+     * broadcast identity, live/public state, pause/kill, consent, config/slot permission and an
+     * active budget (tally errors fail closed) at the actual capture/analysis handoff: normal/economy
+     * for a periodic look; an addressed one (options.addressed) in any mode but silent, as _lookGuard.
+     */
+    _visionGuard(w, baseline, options = {}) {
+        const opts = options && typeof options === 'object' ? options : {};
+        const budgetOk = (st) => opts.addressed === true
+            ? !!st && st.mode !== 'silent' && highlightGates.budgetAllows({ ...st, mode: 'normal' })
+            : highlightGates.budgetAllows(st);
+        const allowFfmpeg = typeof opts.allowFfmpeg === 'boolean'
+            ? opts.allowFfmpeg
+            : !(w && w.settings && w.settings.vision_policy === 'thumbnail');
+        const visionSettingsOk = (freshSettings) => {
+            if (!freshSettings || typeof freshSettings !== 'object') return false;
+            if (this._pausedNow(w.userId, freshSettings)) return false;
+            // Recheck the current Vision mode at the dispatch handoff too: an off switch or a switch
+            // to thumbnail-only capture must stop an in-flight refresh from capturing/calling the model.
+            if (freshSettings.vision_policy === 'off') return false;
+            if (allowFfmpeg && freshSettings.vision_policy === 'thumbnail') return false;
+            return true;
+        };
+        return async () => {
+            try {
+                const snapshot = async () => {
+                    if (!this._isCurrent(w)) return null;
+                    const base = baseline || streamIdentity(w.stream, w.userId);
+                    let check = await this._checkTick(w, base);
+                    if (!check.ok || !this._isCurrent(w)) return null;
+                    let freshSettings = null;
+                    try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return null; }
+                    if (!this._isCurrent(w) || !visionSettingsOk(freshSettings)) return null;
+                    const st = await this._budgetStatusSafe(w.userId);
+                    if (!this._isCurrent(w) || !st || !budgetOk(st)) return null;
+                    // Recheck broadcast, consent/permission, Vision and budget after those awaits so every
+                    // gate holds at the actual capture/analysis handoff.
+                    check = await this._checkTick(w, base);
+                    if (!check.ok || !this._isCurrent(w)) return null;
+                    try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return null; }
+                    if (!this._isCurrent(w) || !visionSettingsOk(freshSettings)) return null;
+                    const finalBudget = await this._budgetStatusSafe(w.userId);
+                    if (!this._isCurrent(w) || !finalBudget || !budgetOk(finalBudget)) return null;
+                    // Final confirmation after the budget read too (a revocation while it was in flight
+                    // must still fail closed at the handoff).
+                    check = await this._checkTick(w, base);
+                    if (!check.ok || !this._isCurrent(w)) return null;
+                    try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return null; }
+                    if (!this._isCurrent(w) || !visionSettingsOk(freshSettings)) return null;
+                    return JSON.stringify([
+                        streamIdentity(check.fresh, w.userId),
+                        String(freshSettings.vision_policy || ''),
+                        this._pausedNow(w.userId, freshSettings) === true,
+                        String(finalBudget.mode || ''),
+                        finalBudget.active === true,
+                        String(finalBudget.reason || ''),
+                    ]);
+                };
+                // Confirm the complete gate twice so a revocation during any read (broadcast, consent,
+                // Vision policy, pause/kill or budget) fails closed before the capture/AI handoff.
+                let prev = null;
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const sig = await snapshot();
+                    if (sig == null) return false;
+                    if (prev != null && sig === prev) return this._isCurrent(w);
+                    prev = sig;
+                }
+                return false;
+            } catch { return false; }
+        };
+    }
+    _dropAmbient(w) {
+        if (!w || !Array.isArray(w.intents)) return;
+        this._removeIntents(w, w.intents.filter(isAmbientIntent));
+    }
+    _clearTickWork(w) {
+        if (!w) return;
+        w.intents = [];
+        w.intentReservation = null;
+        if (w.scheduler && typeof w.scheduler.clear === 'function') { try { w.scheduler.clear(); } catch { /* */ } }
+    }
+    _resetBroadcastState(w, fresh) {
+        if (!w) return;
+        if (fresh) w.stream = fresh;
+        w.lastChatId = 0;
+        w.lastVolatileHash = null;
+        w.lastDispatchedObservation = null;
+        w.handledChatIds = null;
+        w.stable = null;
+        w.lastSeenMemoryId = null;
+        w.lastHighlightAt = null;
+        try {
+            if (typeof chatReads.invalidate === 'function') chatReads.invalidate(`ch:${w.userId}:`);
+        } catch { /* cache warmup is optional */ }
+    }
+    /**
+     * Recheck the worker's current broadcast identity, live/public stream, pause/kill state,
+     * derivation consent and AI viewers config/slot permission. Every awaited check is fail-closed.
+     */
+    async _checkTick(w, baseline) {
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        let allowed;
+        try { allowed = await this._aiGuard(w)(); } catch { allowed = false; }
+        if (!allowed) return { ok: false, kind: 'guard' };
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        let fresh = null;
+        try { fresh = await db.getStreamById(w.streamId); } catch { fresh = null; }
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        if (!fresh) return { ok: false, kind: 'stream_read' };
+        // Current publication proof (CURRENT_ANNOUNCE + media/openre publication), not just a live-looking row.
+        try {
+            const proof = await db.getCurrentPublishedBroadcast(w.streamId);
+            if (!proof) return { ok: false, kind: 'stream_not_public', fresh };
+            fresh = { ...fresh, ...proof };
+        } catch { return { ok: false, kind: 'stream_not_public', fresh }; }
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        if (String(fresh.user_id) !== String(w.userId)) return { ok: false, kind: 'broadcast_changed', fresh };
+        const freshId = streamIdentity(fresh, w.userId);
+        if (fresh.id != null && String(fresh.id) !== String(w.streamId)) return { ok: false, kind: 'broadcast_changed', fresh };
+        if (!streamIsLivePublic(fresh, w)) return { ok: false, kind: 'stream_not_public', fresh };
+        if (baseline && freshId !== baseline) return { ok: false, kind: 'broadcast_changed', fresh };
+        if (!freshId) return { ok: false, kind: 'stream_read' };
+        if (!await this._consentOk(w.userId)) return { ok: false, kind: 'consent' };
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        if (!await this._permissionOk(w, fresh)) return { ok: false, kind: 'permission' };
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        return { ok: true, fresh };
+    }
+    /** Fresh budget/quiet/mode check just before dispatch; an ambient highlight needs active normal/economy, quiet off. */
+    async _dispatchCheck(w, baseline, presented) {
+        let base = await this._checkTick(w, baseline);
+        if (!base.ok) return base;
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        const st = await this._budgetStatusSafe(w.userId);
+        if (!st) return { ok: false, kind: 'budget', fresh: base.fresh };
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        if (!st.active || st.mode === 'silent') return { ok: false, kind: 'budget', reason: st.reason || st.mode, fresh: base.fresh };
+        base = await this._checkTick(w, baseline);
+        if (!base.ok) return base;
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        const s = w.settings || {};
+        const quiet = this._quietNow(s);
+        const listed = Array.isArray(w.intents) ? w.intents : [];
+        const shown = Array.isArray(presented) ? presented : [];
+        const ambientInTick = shown.some(isAmbientIntent);
+        const ambientWaiting = listed.some(isAmbientIntent);
+        const replyHard = listed.some(isGenuineReplyIntent) || shown.some(isGenuineReplyIntent);
+        if (quiet) {
+            if (ambientInTick || !(s.quiet_allow_replies && replyHard)) {
+                return { ok: false, kind: 'budget', reason: 'quiet hours', fresh: base.fresh };
+            }
+        }
+        if (st.mode !== 'normal' && st.mode !== 'economy') {
+            if (ambientInTick) return { ok: false, kind: 'budget', reason: st.reason || st.mode, fresh: base.fresh };
+            if (st.mode === 'replies_only') {
+                if (quiet && ambientWaiting) return { ok: false, kind: 'budget', reason: 'quiet hours', fresh: base.fresh };
+            } else if (st.mode === 'streamer_only') {
+                const hasStreamer = listed.some(i => !i.soft && i.kind === 'streamer') || shown.some(i => !i.soft && i.kind === 'streamer');
+                if (!hasStreamer) return { ok: false, kind: 'budget', reason: 'budget: streamer replies only', fresh: base.fresh };
+            } else {
+                return { ok: false, kind: 'budget', reason: st.reason || String(st.mode), fresh: base.fresh };
+            }
+        } else if (ambientInTick && !highlightGates.budgetAllows(st)) {
+            return { ok: false, kind: 'budget', reason: st.reason || 'budget', fresh: base.fresh };
+        }
+        if (quiet && ambientInTick) return { ok: false, kind: 'budget', reason: 'quiet hours', fresh: base.fresh };
+        return { ok: true, fresh: base.fresh, st };
+    }
+    async _handleTickAbort(w, res) {
+        if (!res || res.ok || !w) return;
+        if (res.kind === 'stopped') return;
+        if (res.kind === 'guard') {
+            // Paused: the queued intents are dropped (as the paused branch of _tick does), so after a resume no bot
+            // answers a line said before the pause, also when the pause falls inside an AI refusal wait.
+            // The same reading of Pause as _aiGuard: the worker's own flag (unless a resume is pending), else the
+            // channel's command or persisted runtime.
+            const ctrl = this.channelControl.get(Number(w.userId));
+            let paused = !!(w.paused && !(ctrl && ctrl.paused === false));
+            if (!paused) { try { paused = await this._pausedFor(w); } catch { paused = true; } }
+            if (paused && this._isCurrent(w)) { this._clearTickWork(w); await this._logSkip(w, 'paused'); return; }
+            this._dropAmbient(w);
+            return;
+        }
+        if (res.kind === 'broadcast_changed') {
+            const idChanged = res.fresh && res.fresh.id != null && String(res.fresh.id) !== String(w.streamId);
+            const userChanged = res.fresh && res.fresh.user_id != null && w.userId != null && String(res.fresh.user_id) !== String(w.userId);
+            this._resetBroadcastState(w, res.fresh);
+            this._clearTickWork(w);
+            await this._logSkip(w, 'broadcast changed');
+            if (idChanged || userChanged) await this._stopOwn(w, { fold: false });
+            return;
+        }
+        if (res.kind === 'stream_not_public') {
+            if (!streamIsLive(res.fresh)) { await this._stopOwn(w); return; }
+            this._clearTickWork(w);
+            await this._logSkip(w, 'stream not public');
+            return;
+        }
+        if (res.kind === 'consent' || res.kind === 'permission') {
+            this._clearTickWork(w);
+            await this._logSkip(w, res.kind === 'consent' ? 'AI derivation disabled or unreadable' : 'AI viewers permission disabled');
+            return;
+        }
+        this._dropAmbient(w);
+        await this._logSkip(w, 'stream unreadable');
+    }
+    async _handleDispatchAbort(w, res, consumed) {
+        if (!res || res.ok || !w) return;
+        if (res.kind !== 'budget') { await this._handleTickAbort(w, res); return; }
+        // The in-flight snapshot already reserves its queue slots. Keep only unsent critical
+        // work; don't reinsert stale work or alter newer arrivals.
+        const consumedList = Array.isArray(consumed) ? consumed : null;
+        if (consumedList) this._removeIntents(w, consumedList.filter(i => i.soft || isAmbientIntent(i)));
+        else this._dropAmbient(w);
+        if (res.fresh && streamIdentity(w.stream, w.userId) !== streamIdentity(res.fresh, w.userId)) {
+            this._resetBroadcastState(w, res.fresh);
+            this._clearTickWork(w);
+            await this._logSkip(w, 'broadcast changed');
+            return;
+        }
+        await this._logSkip(w, res.reason || 'budget check failed');
+    }
+    _removeIntents(w, items) {
+        if (!w || !Array.isArray(w.intents) || !Array.isArray(items) || !items.length) return;
+        const remove = new Set(items);
+        w.intents = w.intents.filter(i => !remove.has(i));
+        this._releaseIntents(w, remove);
+    }
+    _reserveIntents(w, items) {
+        const claims = w.intentReservation || new Set();
+        const owned = new Set(items.filter(i => w.intents.includes(i) && !claims.has(i)));
+        for (const i of owned) claims.add(i);
+        if (claims.size) w.intentReservation = claims;
+        return owned;
+    }
+    _releaseIntents(w, owned) {
+        if (!w.intentReservation) return;
+        for (const i of owned) w.intentReservation.delete(i);
+        if (!w.intentReservation.size) w.intentReservation = null;
+    }
+    _rememberHandledChat(w, id) {
+        if (id == null || id === '') return;
+        const known = w.handledChatIds || (w.handledChatIds = new Set());
+        known.add(String(id));
+        if (known.size > 64) known.delete(known.values().next().value);
+    }
+    _deferPresented(w, items) {
+        this._removeIntents(w, items.filter(i => i.soft));
     }
 
     // ── Lifecycle ─────────────────────────────────────────────
@@ -550,8 +872,10 @@ class AiViewersEngineV3 {
         w.lastRealInputAt = Date.now();
         const det = mention.detect(text, w.bots, { isStreamer });
         if (isStreamer && (det.addressedChat || det.bots.length)) {
-            this._pushIntent(w, { kind: 'streamer', text: `The streamer (${uname}) said: "${clip(text, 220)}"${det.bots.length ? ` — addressed to ${det.bots.join(', ')}` : ' — addressed to chat'}. A reply is REQUIRED.`, bots: det.bots, line: text, at: Date.now(), msgId: ev.msgId || null });
-            this._fastPath(w, { line: text, bots: det.bots, replyTo: uname, msgId: ev.msgId || null }).catch(() => {});
+            const intent = { kind: 'streamer', text: `The streamer (${uname}) said: "${clip(text, 220)}"${det.bots.length ? ` — addressed to ${det.bots.join(', ')}` : ' — addressed to chat'}. A reply is REQUIRED.`, bots: det.bots, line: text, at: Date.now(), msgId: ev.msgId || null };
+            if (intent.msgId != null && (w.handledChatIds?.has(String(intent.msgId))
+                || w.intents.some(i => i.kind === 'streamer' && i.msgId != null && String(i.msgId) === String(intent.msgId)))) return;
+            if (this._pushIntent(w, intent)) this._fastPath(w, { line: text, bots: det.bots, replyTo: uname, msgId: ev.msgId || null, intent }).catch(() => {});
             return;
         }
         if (det.bots.length) {
@@ -567,11 +891,86 @@ class AiViewersEngineV3 {
         }
         if (Date.now() - w.lastTickAt > 8000) this._scheduleTick(w, 6000);
     }
+    /** Six slots total, including presented work. Critical replies precede waiting ambient work,
+     * which precedes soft suggestions. Reserved work is never evicted mid-pass. */
     _pushIntent(w, intent) {
+        if (!w || !Array.isArray(w.intents) || !intent || typeof intent !== 'object') return false;
+        // Don't promise the final slot to a new background observation while foreground work
+        // can arrive during the director call.
+        if (isAmbientIntent(intent) && w.intents.length >= MAX_INTENTS - 1) {
+            const evictableSoft = w.intents.filter(i => i.soft && !w.intentReservation?.has(i)).length;
+            if (evictableSoft <= Number(w.intents.length >= MAX_INTENTS)) return false;
+        }
+        if (w.intents.length >= MAX_INTENTS) {
+            const priority = intentPriority(intent);
+            const available = w.intents.map((item, index) => ({ item, index, priority: intentPriority(item) }))
+                .filter(it => !w.intentReservation?.has(it.item) && !isAmbientIntent(it.item));
+            const victim = available.filter(it => it.priority < priority)
+                .sort((a, b) => a.priority - b.priority || a.index - b.index)[0];
+            if (!victim) return false;
+            w.intents.splice(victim.index, 1);
+        }
         w.intents.push(intent);
-        // Hard intents first; keep the queue short so a burst can't stack ten replies.
-        w.intents.sort((a, b) => (a.soft ? 1 : 0) - (b.soft ? 1 : 0) || a.at - b.at);
-        if (w.intents.length > 6) w.intents = w.intents.slice(0, 6);
+        w.intents.sort((a, b) => intentPriority(b) - intentPriority(a) || ((a.at || 0) - (b.at || 0)));
+        return true;
+    }
+
+    /**
+     * A highlight moment from the live auto-clip bridge (server/ai/viewers/highlights-live.js) wakes the
+     * stream's running worker with an ambient hard intent and an early director pass (~1s). Only the salience
+     * number is used — the intent text is generic and carries no chat/transcript/title/user content. Missing or
+     * stopped workers, a paused worker/channel, the kill switch, quiet hours, non-normal/economy budget modes
+     * or caps, failed consent/permission reads and stale/duplicate timestamps stay quiet: every gate is
+     * rechecked after its await and again at dispatch in _tick.
+     */
+    async onHighlightMoment(streamId, moment) {
+        try {
+            const w = this.workers.get(streamId) || this.workers.get(Number(streamId)) || null;
+            if (!this._isCurrent(w)) return false;
+            if (!moment || typeof moment !== 'object') return false;
+            if (moment.source !== 'highlight' || moment.kind !== 'salient') return false;
+            if (moment.streamId == null || String(moment.streamId) !== String(w.streamId)) return false;
+            const salience = moment.salience;
+            const at = moment.at;
+            if (typeof salience !== 'number' || !Number.isFinite(salience) || salience < 0 || salience > 1) return false;
+            if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) return false;
+            if (w.lastHighlightAt != null && at <= w.lastHighlightAt) return false;
+            // AI refused a run of this worker: no early pass and no intent for a moment that would only be answered
+            // after the wait (refusal.js).
+            if (this._refusal(w).remainingMs() > 0) return false;
+            if (w.paused) return false;
+            if (await this._pausedFor(w)) return false;
+            if (!this._isCurrent(w)) return false;
+            if (w.paused) return false;
+            if (await this._killActive()) return false;
+            if (!this._isCurrent(w)) return false;
+            const ctrl = this.channelControl.get(Number(w.userId));
+            if (ctrl && ctrl.paused === true) return false;
+            if (this._quietNow(w.settings)) return false;
+            const baseline = w.stream ? streamIdentity(w.stream, w.userId) : null;
+            let check = await this._checkTick(w, baseline);
+            if (!check.ok) return false;
+            w.stream = check.fresh;
+            const st = await this._budgetStatusSafe(w.userId);
+            if (!st || !highlightGates.budgetAllows(st)) return false;
+            if (this._quietNow(w.settings)) return false;
+            if (!this._isCurrent(w)) return false;
+            check = await this._checkTick(w, baseline || streamIdentity(w.stream, w.userId));
+            if (!check.ok) return false;
+            if (this._quietNow(w.settings)) return false;
+            if (this._refusal(w).remainingMs() > 0) return false;   // refused while the gates above were read
+            w.stream = check.fresh;
+            const admitted = this._pushIntent(w, {
+                kind: 'highlight',
+                text: `A highlight-worthy moment was detected (salience ${salience.toFixed(3)}). React to the moment.`,
+                bots: [],
+                at: Date.now(),
+            });
+            if (!admitted) return false;
+            w.lastHighlightAt = at;
+            try { this._scheduleTick(w, 1000); } catch { /* the admitted intent is still queued */ }
+            return true;
+        } catch { return false; }
     }
 
     // ── Mod commands: /ai … or !ai … ─────────────────────────
@@ -738,120 +1137,407 @@ class AiViewersEngineV3 {
     }
     // null = the site's AI; else the streamer's own key in AI, or { none } (quiet) — never the site's AI by accident.
     async _providerFor(w) { return w.cfg.use_shared_key ? null : (await budget.byoProvider(w.cfg) || { none: true }); }
+    /** Lines allowed for a final budget mode: economy loses one line (never below 1). */
+    _linesAllowed(s, mode) {
+        const base = Math.max(1, Number(s && s.lines_per_tick) || 1);
+        if (mode === 'economy') return Math.min(2, Math.max(1, base - 1));
+        return base;
+    }
+    /**
+     * Assemble the volatile context using a fresh budget snapshot and confirm that the budget/mode
+     * (and therefore the prompt's mode/line allowance) did not change while context awaited. If it
+     * did, rebuild the tail with the final mode/line allowance before returning it.
+     */
+    async _assembleTailForBudget(w, baseline, presented, s) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+            const pre = await this._dispatchCheck(w, baseline, presented);
+            if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+            if (!pre.ok) return { ok: false, abort: pre };
+            w.stream = pre.fresh;
+            w.mode = pre.st.mode;
+            const mode = pre.st.mode;
+            const linesAllowed = this._linesAllowed(s, mode);
+            // An unrelated director pass must not use the fast reply's line as another intent.
+            const excludeChatIds = new Set(w.handledChatIds || []);
+            for (const i of w.intentReservation || []) {
+                if (!presented.includes(i) && i.msgId != null) excludeChatIds.add(String(i.msgId));
+            }
+            const tail = await context.volatileTail({
+                userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
+                botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
+                intents: presented, mode, linesAllowed, botShare: w.scheduler.botShare(), excludeChatIds,
+                budget: { mode, active: pre.st.active === true, reason: pre.st.reason || null },
+            });
+            if (!await this._stillOwned(w)) return { ok: false, kind: 'stopped' };
+            const check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+            if (!check.ok) return { ok: false, abort: check };
+            w.stream = check.fresh;
+            const post = await this._dispatchCheck(w, baseline, presented);
+            if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+            if (!post.ok) return { ok: false, abort: post };
+            w.stream = post.fresh;
+            w.mode = post.st.mode;
+            const finalLines = this._linesAllowed(s, post.st.mode);
+            if (post.st.mode !== mode || finalLines !== linesAllowed) continue;
+            return { ok: true, tail, dispatch: post, mode, linesAllowed, budget: post.st };
+        }
+        return { ok: false, changed: true };
+    }
 
     async _tick(w) {
         if (!this._isCurrent(w) || w.ticking) return;
         w.ticking = true;
-        let offered = [];
-        const s = w.settings;
+        const s = w.settings || {};
+        let baseline = streamIdentity(w.stream, w.userId);
+        let presented = null;
+        let presentedSet = null;
         try {
             const killedAtStart = await this._killActive();
             if (!this._isCurrent(w)) return;   // a delayed old tick never stops a replacement worker
             if (killedAtStart) { await this._stopOwn(w, { fold: false }); return; }
-            let freshStream = null;
-            try { freshStream = await db.getStreamById(w.streamId); } catch { /* */ }
+            let check = await this._checkTick(w, baseline);
             if (!this._isCurrent(w)) return;
-            if (freshStream) w.stream = freshStream;
-            if (!w.stream || !w.stream.is_live) { await this._stopOwn(w); return; }
-            const hardIntents = w.intents.filter(i => !i.soft);
-            const st = await budget.status(w.userId);
-            if (!await this._stillOwned(w)) return;
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
+            if (!baseline) baseline = streamIdentity(w.stream, w.userId);
+            const st = await this._budgetStatusSafe(w.userId);
+            if (!this._isCurrent(w)) return;
+            if (!st) {
+                this._dropAmbient(w);
+                await this._logSkip(w, 'budget check failed');
+                return;
+            }
+            check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return;
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
             w.mode = st.mode;
             w.noveltyBackoff = await this._noveltyBackoffOn();
             if (!this._isCurrent(w)) return;
-            const quiet = settingsMod.isQuietNow(s);
-            if (w.paused || (quiet && !(s.quiet_allow_replies && hardIntents.length)) || st.mode === 'silent' || !st.active) {
-                w.intents = [];
-                this._logSkip(w, w.paused ? 'paused' : quiet ? 'quiet hours' : (st.reason || st.mode));
+            const quiet = this._quietNow(s);
+            const currentHard = (Array.isArray(w.intents) ? w.intents : []).filter(i => !i.soft);
+            const replyHard = currentHard.filter(isGenuineReplyIntent);
+            const hadAmbient = Array.isArray(w.intents) && w.intents.some(isAmbientIntent);
+            const ambientOnly = hadAmbient && w.intents.every(isAmbientIntent);
+            if (w.paused || (quiet && !(s.quiet_allow_replies && replyHard.length)) || st.mode === 'silent' || !st.active) {
+                this._clearTickWork(w);
+                await this._logSkip(w, w.paused ? 'paused' : quiet ? 'quiet hours' : (st.reason || st.mode));
                 return;
             }
-            if (st.mode === 'streamer_only' && !hardIntents.some(i => i.kind === 'streamer')) { w.intents = []; this._logSkip(w, 'budget: streamer replies only'); return; }
-            if (st.mode === 'replies_only') w.intents = w.intents.filter(i => !i.soft ? true : i.kind === 'viewer');
-            // AI refused the last run: send it nothing (no vision, no director) until the wait is over; intents stay.
-            // Checked after the pause/quiet/budget cleanup above, so a pause inside a wait still drops the old intents.
+            if (quiet && hadAmbient) {
+                // quiet_allow_replies permits genuine replies only; ambient highlights never ride on it.
+                this._dropAmbient(w);
+                if (ambientOnly) { await this._logSkip(w, 'quiet hours'); return; }
+            }
+            if (st.mode === 'streamer_only') {
+                if (hadAmbient) this._dropAmbient(w);
+                const hardNow = (Array.isArray(w.intents) ? w.intents : []).filter(i => !i.soft);
+                if (!hardNow.some(i => i.kind === 'streamer')) { this._clearTickWork(w); await this._logSkip(w, 'budget: streamer replies only'); return; }
+            } else if (st.mode === 'replies_only') {
+                if (hadAmbient) this._dropAmbient(w);
+                this._removeIntents(w, w.intents.filter(i => isAmbientIntent(i) || (i.soft && i.kind !== 'viewer')));
+                if (ambientOnly) { await this._logSkip(w, 'budget: replies only'); return; }
+            } else if (st.mode !== 'normal' && st.mode !== 'economy') {
+                this._clearTickWork(w);
+                await this._logSkip(w, st.reason || String(st.mode));
+                return;
+            }
+            if (hadAmbient && !highlightGates.budgetAllows(st)) {
+                this._dropAmbient(w);
+                if (ambientOnly) { await this._logSkip(w, st.reason || 'budget'); return; }
+            }
+            // AI refused the last run: send it nothing (no vision, no director) until the wait is over; hard intents stay.
+            // Checked after the pause/quiet/budget cleanup above, so a pause inside a wait still drops the old intents. A
+            // highlight is a moment, not an answer owed: it is dropped, never reacted to minutes later when the wait ends.
             const refusedMs = this._refusal(w).remainingMs();
-            if (refusedMs > 0) { this._logSkip(w, `AI refused the last run, next try in ${Math.ceil(refusedMs / 1000)}s`); return; }
+            if (refusedMs > 0) {
+                this._dropAmbient(w);
+                await this._logSkip(w, `AI refused the last run, next try in ${Math.ceil(refusedMs / 1000)}s`);
+                return;
+            }
 
-            // Vision: look at the screen through the shared memory pipeline when it is stale.
-            await this._maybeVision(w, hardIntents.length > 0, { mode: st.mode });
+            // Snapshot the exact intents presented to this pass before any context assembly await.
+            const pending = Array.isArray(w.intents) ? w.intents : [];
+            const fastPending = pending.some(i => w.intentReservation?.has(i));
+            presentedSet = this._reserveIntents(w, pending.filter(i => !w.intentReservation?.has(i)).slice(0, 5));
+            presented = [...presentedSet];
+            const addressed = presented.some(isGenuineReplyIntent);
+
+            // Vision: look at the screen through the shared memory pipeline when it is stale. An ambient
+            // highlight is never addressed: only a genuine streamer/mention/reply intent can request the
+            // allowFfmpeg fresh capture of the when_addressed/periodic path.
+            await this._maybeVision(w, addressed, { mode: st.mode });
             if (!await this._stillOwned(w)) return;
+            check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return;
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
 
             const bots = this.activeBots(w);
-            if (!bots.length) { this._logSkip(w, 'all viewers muted'); return; }
+            if (!bots.length) { await this._logSkip(w, 'all viewers muted'); return; }
             const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: w });
             if (!await this._stillOwned(w)) return;
-            const linesAllowed = Math.max(1, Math.min(s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
-            offered = w.intents.slice(0, 5);
-            const tail = await context.volatileTail({
-                userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
-                botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
-                intents: offered, mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
-            });
-            if (!await this._stillOwned(w)) return;
+            check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return;
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
+            let assembled = await this._assembleTailForBudget(w, baseline, presented, s);
+            if (!this._isCurrent(w)) return;
+            if (!assembled.ok) {
+                if (assembled.abort) await this._handleDispatchAbort(w, assembled.abort, presented);
+                else await this._logSkip(w, 'budget changed during context assembly');
+                return;
+            }
+            let tail = assembled.tail;
+            let linesAllowed = assembled.linesAllowed;
+            let promptMode = assembled.mode;
+            let dispatchPre = assembled.dispatch;
+            w.stream = dispatchPre.fresh;
+            w.mode = dispatchPre.st.mode;
             const awaiting = tail.threads.some(t => t.awaiting);
             const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
             const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
             const changed = tail.hash !== w.lastVolatileHash;
-            if (!changed && !w.intents.length && !awaiting && !sceneChanged) { this._logSkip(w, 'nothing new'); return; }
-            if (!tail.delta.newChat && !tail.delta.speechLines && !w.intents.length && !awaiting && !sceneChanged && w.scheduler.pending()) { this._logSkip(w, 'lines still queued'); return; }
+            const observed = () => tail.observationHash ?? tail.hash;
+            if (!presented.length && observed() === w.lastDispatchedObservation) {
+                await this._logSkip(w, 'already dispatched this observation'); return;
+            }
+            if ((fastPending || tail.delta.excludedChat) && !presented.length && !tail.delta.newChat && !tail.delta.speechLines && !awaiting && !sceneChanged) {
+                w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
+                await this._logSkip(w, 'fast reply owns current work'); return;
+            }
+            if (!changed && !presented.length && !awaiting && !sceneChanged) { await this._logSkip(w, 'nothing new'); return; }
+            if (!tail.delta.newChat && !tail.delta.speechLines && !presented.length && !awaiting && !sceneChanged && w.scheduler.pending()) { await this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
-            if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
-            if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
+            const addTailNotes = (text) => {
+                let out = text;
+                if (sceneChanged && !presented.length) out += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
+                if (sound) out += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
+                return out;
+            };
+            volatileText = addTailNotes(volatileText);
 
-            if (!await this._stillOwned(w)) return;
-            const provider = await this._providerFor(w);
-            if (!await this._stillOwned(w)) return;
-            const allowed = this._aiGuard(w);
-            const admit = this._aiAdmit(w, allowed);
-            // The offered intents stay queued until a plan renders them; a pass that sends nothing keeps the hard ones only.
-            const keepHard = () => { if (this._isCurrent(w)) w.intents = w.intents.filter(i => !offered.includes(i) || !i.soft); };
-            if (!await admit()) {
-                // Another run of this worker was refused while this pass was building: the streamer still gets an answer later.
-                if (this._refusal(w).remainingMs() > 0) keepHard();
+            let provider = null;
+            try { provider = await this._providerFor(w); } catch { this._deferPresented(w, presented); await poster.log(w, { event: 'error', reason: 'provider unavailable' }); return; }
+            const applyAssembled = (next) => {
+                tail = next.tail;
+                linesAllowed = next.linesAllowed;
+                promptMode = next.mode;
+                dispatchPost = next.dispatch;
+                w.stream = dispatchPost.fresh;
+                w.mode = dispatchPost.st.mode;
+                volatileText = addTailNotes(tail.text);
+                w.lastVolatileHash = tail.hash;
+            };
+            const rebuildBudget = async () => {
+                const next = await this._assembleTailForBudget(w, baseline, presented, s);
+                if (!this._isCurrent(w)) return { ok: false, stopped: true };
+                if (!next.ok) return next;
+                applyAssembled(next);
+                return { ok: true };
+            };
+            const deferBudget = async (err) => {
+                if (err && err.abort) await this._handleDispatchAbort(w, err.abort, presented);
+                else {
+                    this._deferPresented(w, presented);
+                    await this._logSkip(w, 'budget changed before director');
+                }
+            };
+            let dispatchPost = await this._dispatchCheck(w, baseline, presented);
+            if (!this._isCurrent(w)) return;
+            if (!dispatchPost.ok) { await this._handleDispatchAbort(w, dispatchPost, presented); return; }
+            w.stream = dispatchPost.fresh;
+            w.mode = dispatchPost.st.mode;
+            if (dispatchPost.st.mode !== promptMode || this._linesAllowed(s, dispatchPost.st.mode) !== linesAllowed) {
+                // Budget changed while the provider resolved: rebuild the prompt with the final
+                // mode/line allowance so the director never receives a stale budget.
+                const built = await rebuildBudget();
+                if (!this._isCurrent(w)) return;
+                if (!built.ok) { await deferBudget(built); return; }
+            }
+            const consumeObserved = () => {
+                w.lastDispatchedObservation = observed();
+                for (const i of presented) if (i.kind === 'streamer') this._rememberHandledChat(w, i.msgId);
+                this._removeIntents(w, presented);
+                // Retire the exact already-dispatched context as well as its intent objects.
+                // Do not re-read that chat window as new on the next tick after the budget recovers.
+                w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
+            };
+            let res = null;
+            let directorDone = false;
+            let retryable = false;
+            let runAttempt = null;   // ai-run.js viewerAttempt()'s typed answer for the last request (onOutcome)
+            let waitMs = 0;          // the refusal wait in force after it (refusal.js)
+            const refusedRun = () => !!runAttempt && runAttempt.kind === 'refused';
+            for (let attempt = 0; attempt < 3 && !directorDone; attempt++) {
+                let guardBlocked = null;
+                let modeChanged = false;
+                let attemptDispatched = false;
+                let attemptUnsent = false;
+                let attemptRefused = false;
+                const onDispatch = () => { attemptDispatched = true; attemptRefused = false; };
+                const onUnsent = () => { if (!attemptDispatched) attemptUnsent = true; };
+                const onRefused = () => { attemptRefused = true; };
+                // AI's refusal starts a wait (refusal.js): a refused request is never retried in the same pass.
+                const canRetry = () => !refusedRun() && (attemptRefused || (attemptUnsent && !attemptDispatched));
+                // AI refused a run of this worker (another run, or this pass's previous attempt) while this pass was
+                // building: nothing is sent until the wait is over; the hard intents stay for the pass after it.
+                const heldMs = this._refusal(w).remainingMs();
+                if (heldMs > 0) {
+                    this._deferPresented(w, presented);
+                    await poster.log(w, { event: 'error', reason: `director run held: AI refused another run, next try in ${Math.ceil(heldMs / 1000)}s` });
+                    return;
+                }
+                const allowed = async () => {
+                    const r = await this._dispatchCheck(w, baseline, presented);
+                    if (r.ok) {
+                        if (r.fresh) w.stream = r.fresh;
+                        if (r.st) w.mode = r.st.mode;
+                        if (w.mode !== promptMode || this._linesAllowed(s, w.mode) !== linesAllowed) {
+                            modeChanged = true;
+                            return false;
+                        }
+                        return true;
+                    }
+                    if (!guardBlocked) guardBlocked = r;
+                    return false;
+                };
+                if (!await allowed()) {
+                    if (!this._isCurrent(w)) return;
+                    if (modeChanged && !guardBlocked) {
+                        const built = await rebuildBudget();
+                        if (!this._isCurrent(w)) return;
+                        if (built.ok) continue;
+                        await deferBudget(built);
+                        return;
+                    }
+                    await this._handleDispatchAbort(w, guardBlocked || { ok: false, kind: 'budget', reason: 'budget check failed' }, presented);
+                    return;
+                }
+                res = null;
+                runAttempt = null;
+                const ticket = this._refusal(w).begin();
+                const admit = this._aiAdmit(w, allowed);
+                try {
+                    res = await director.plan({
+                        stableText: stable.text, volatileText, maxLines: linesAllowed,
+                        provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit,
+                        carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
+                        onDispatch, onUnsent, onRefused, onOutcome: (a) => { runAttempt = a; },
+                        // The channel's real-chat style is read right before the POST (main's #1667), after this
+                        // pass's own dispatch fence; a withdrawn input sends nothing and counts as never sent.
+                        prepareVolatile: (fence) => this._prepareDirectorText(w, volatileText, () => this._maySendFor(w), admit, fence),
+                    });
+                } catch { res = null; }
+                // Booked before the stop/Pause checks below, so AI's refusal holds after a resume.
+                waitMs = this._settleRun(w, ticket, runAttempt);
+                if (!this._isCurrent(w)) return;
+                // A refused run keeps its hard intents for the pass after the wait (nothing was answered).
+                retryable = !res && (canRetry() || refusedRun());
+                if (guardBlocked) {
+                    if (!retryable) consumeObserved();
+                    await this._handleDispatchAbort(w, guardBlocked, presented);
+                    return;
+                }
+                if (modeChanged) {
+                    if (res) {
+                        // The provider already answered (a billable call): never call it again because
+                        // the budget mode/allowance dropped after success. Adopt the final allowance and
+                        // cap the accepted lines to it below.
+                        promptMode = w.mode;
+                        linesAllowed = this._linesAllowed(s, w.mode);
+                        directorDone = true;
+                        break;
+                    }
+                    // Retry with a rebuilt prompt only when no provider request was dispatched. A lost or
+                    // unknown reply may already be billable, so never call the provider a second time.
+                    if (!canRetry()) {
+                        promptMode = w.mode;
+                        linesAllowed = this._linesAllowed(s, w.mode);
+                        directorDone = true;
+                        break;
+                    }
+                    const built = await rebuildBudget();
+                    if (!this._isCurrent(w)) return;
+                    if (built.ok) { res = null; continue; }
+                    await deferBudget(built);
+                    return;
+                }
+                if (!await allowed()) {
+                    if (!this._isCurrent(w)) return;
+                    if (modeChanged && !guardBlocked) {
+                        if (res) {
+                            promptMode = w.mode;
+                            linesAllowed = this._linesAllowed(s, w.mode);
+                            directorDone = true;
+                            break;
+                        }
+                        if (!canRetry()) {
+                            promptMode = w.mode;
+                            linesAllowed = this._linesAllowed(s, w.mode);
+                            directorDone = true;
+                            break;
+                        }
+                        const built = await rebuildBudget();
+                        if (!this._isCurrent(w)) return;
+                        if (built.ok) { res = null; continue; }
+                        await deferBudget(built);
+                        return;
+                    }
+                    if (!retryable) consumeObserved();
+                    await this._handleDispatchAbort(w, guardBlocked || { ok: false, kind: 'budget', reason: 'budget check failed' }, presented);
+                    return;
+                }
+                directorDone = true;
+            }
+            if (!directorDone) {
+                // The budget kept moving during preflight/auth: defer without consuming the presented work.
+                this._deferPresented(w, presented);
+                await this._logSkip(w, 'budget changed before director');
                 return;
             }
-            const ticket = this._refusal(w).begin();
-            let attempt = null;
-            const res = await director.plan({
-                stableText: stable.text, volatileText, maxLines: linesAllowed,
-                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; },
-                carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
-                prepareVolatile: (fence) => this._prepareDirectorText(w, volatileText, () => this._maySendFor(w), admit, fence),
-            });
-            const waitMs = this._settleRun(w, ticket, attempt);
-            if (!await this._stillOwned(w) || !await allowed()) return;
             w.lastTickAt = Date.now();
-            w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
             // Only acknowledge intentions that were actually rendered, not new ones that arrived in an await.
             if (!res) {
-                keepHard();
-                const refused = attempt && attempt.kind === 'refused';
-                await poster.log(w, { event: 'error', reason: refused ? `AI refused the director run (${attempt.code}), next try in ${Math.ceil(waitMs / 1000)}s`
+                if (retryable) this._deferPresented(w, presented);
+                else consumeObserved(); // dispatched/unknown: consuming is safer than billing twice
+                await poster.log(w, { event: 'error', reason: refusedRun() ? `AI refused the director run (${runAttempt.code}), next try in ${Math.ceil(waitMs / 1000)}s`
                     : waitMs > 0 ? `director run held: AI refused another run, next try in ${Math.ceil(waitMs / 1000)}s` : 'director call failed or provider quiet' });
                 return;
             }
-            w.intents = w.intents.filter(i => !offered.includes(i));
+            consumeObserved();
             w.stats.cost += res.cost || 0;
             const receipt = {};
-            const accepted = await this._acceptPlan(w, res.plan, bots, offered, receipt);
+            const accepted = await this._acceptPlan(w, res.plan, bots, presented, receipt, linesAllowed);
             if (!await this._stillOwned(w)) return;
             await poster.log(w, {
                 event: 'tick', reason: passReason(res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`), receipt.pass),
                 text: accepted ? res.plan.lines.slice(0, accepted).map(l => `${l.bot} to ${l.target}${l.reply_to ? '@' + l.reply_to : ''}`).join(', ') : null,
                 tokens_in: res.usage.input, tokens_cached: res.usage.cached, tokens_out: res.usage.output, cost_usd: res.cost, model: res.model,
             });
-            for (const id of res.plan.threads_close || []) { const n = parseInt(id, 10); if (n) { try { await db.closeAiViewerThread(n); } catch { /* */ } } }
-            try { await db.closeStaleAiViewerThreads(w.userId, s.thread_idle_close_sec, s.max_thread_turns); } catch { /* */ }
+            const closure = await this._checkTick(w, baseline);
+            if (!closure.ok) return;
+            w.stream = closure.fresh;
+            const threadScope = this._threadScope(w);
+            for (const id of res.plan.threads_close || []) { const n = parseInt(id, 10); if (n) { try { await db.closeAiViewerThread(n, w.userId, threadScope); } catch { /* */ } } }
+            try { await db.closeStaleAiViewerThreads(w.userId, s.thread_idle_close_sec, s.max_thread_turns, threadScope); } catch { /* */ }
         } finally {
+            if (presentedSet) this._releaseIntents(w, presentedSet);
             w.ticking = false;
             if (this._isCurrent(w)) {
                 if (await this._killActive()) await this._stopOwn(w, { fold: false });
-                // A hard intent that arrived during the pass comes soon, but never inside AI's refusal wait.
-                else if (this._isCurrent(w)) this._scheduleTick(w, w.intents.some(i => !i.soft && !offered.includes(i))
-                    ? Math.max(2500, this._refusal(w).remainingMs()) : this._cadenceMs(w));
+                else if (this._isCurrent(w)) {
+                    // Any intent that arrived after the presented snapshot (or while an early return
+                    // skipped assembly) runs on a prompt tick instead of waiting for the cadence, but
+                    // never inside AI's refusal wait.
+                    const newPending = Array.isArray(w.intents) && w.intents.length > 0 && (!presentedSet || w.intents.some(i => !presentedSet.has(i)));
+                    this._scheduleTick(w, newPending ? Math.max(1000, this._refusal(w).remainingMs()) : this._cadenceMs(w));
+                }
             }
         }
     }
@@ -861,13 +1547,34 @@ class AiViewersEngineV3 {
         if (Date.now() - w.lastSkipLogAt > SKIP_LOG_EVERY_MS) { w.lastSkipLogAt = Date.now(); await poster.log(w, { event: 'skip', reason }); }
     }
 
+    /** Current broadcast/session scope used for open-thread limits and adoption. */
+    _threadScope(w) {
+        const stream = w && w.stream && typeof w.stream === 'object' ? w.stream : { id: w && w.streamId };
+        return {
+            stream,
+            streamId: w && w.streamId != null ? w.streamId : stream.id,
+            broadcastId: stream.broadcast_id != null ? stream.broadcast_id : undefined,
+            startedAt: stream.started_at != null ? stream.started_at : undefined,
+        };
+    }
+    _threadInCurrentSession(w, thread) {
+        if (!thread || typeof thread !== 'object') return false;
+        const uid = w && w.userId;
+        if (thread.channel_user_id != null && uid != null && String(thread.channel_user_id) !== String(uid)) return false;
+        if (thread.state != null && thread.state !== 'open') return false;
+        return context.threadRowInStream(thread, w && w.stream, uid);
+    }
     /**
      * Validate + enqueue a plan. Returns the number of accepted lines. When the plan reaches the scheduler as a
      * director pass, receipt.pass gets that pass's own counts and factors (nothing for a skip or an empty plan).
+     * maxLines caps the accepted lines at the pass's line allowance (economy mode's when not given).
      */
-    async _acceptPlan(w, plan, bots, consumed, receipt = {}) {
+    async _acceptPlan(w, plan, bots, consumed, receipt = {}, maxLines = null) {
         if (!plan || plan.skip || !plan.lines.length) return 0;
         const s = w.settings;
+        const cap = Number.isFinite(Number(maxLines)) && Number(maxLines) > 0
+            ? Math.floor(Number(maxLines))
+            : (w.mode === 'economy' ? this._linesAllowed(s, 'economy') : Infinity);
         const byName = new Map(bots.map(b => [b.username.toLowerCase(), b]));
         const streamerIntent = consumed.find(i => i.kind === 'streamer');
         const out = [];
@@ -875,6 +1582,7 @@ class AiViewersEngineV3 {
         let lastBot = null;
         let repeats = 0;   // word-for-word repeats of recent lines: not new, counted for the backoff
         for (const raw of plan.lines) {
+            if (out.length >= cap) break;
             const bot = byName.get(String(raw.bot || '').toLowerCase());
             if (!bot) continue;
             if (lastBot === bot.username) continue;
@@ -918,7 +1626,10 @@ class AiViewersEngineV3 {
                 const ready = prev.then(async () => {
                     try {
                         const kind = item.target === 'bot' ? 'bot_bot' : item.target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
-                        const open = await db.getOpenAiViewerThreads(w.userId, 10);
+                        // Only this channel's open threads of the current broadcast/session count
+                        // toward max_open_threads.
+                        const openRows = await db.getOpenAiViewerThreads(w.userId, 10, this._threadScope(w)) || [];
+                        const open = openRows.filter((t) => this._threadInCurrentSession(w, t));
                         if (open.length < (s.max_open_threads || 3)) {
                             const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [item.bot, item.replyTo].filter(Boolean), topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.target === 'bot' ? item.replyTo : null });
                             item.threadId = t && t.id;
@@ -927,6 +1638,20 @@ class AiViewersEngineV3 {
                 });
                 threadChain = ready.catch(() => {});
                 item.threadReady = ready.catch(() => {});
+                pendingThreads.push(item.threadReady);
+            } else if (item.threadId != null) {
+                // A numeric thread id from the plan is kept only if that thread is an open thread
+                // of this channel's current broadcast/session; _post waits for this check, so a
+                // line never posts into another channel's or an old session's thread.
+                const candidateId = item.threadId;
+                const ready = (async () => {
+                    let candidate = null;
+                    try { candidate = typeof db.getAiViewerThread === 'function' ? await db.getAiViewerThread(candidateId) : null; } catch { candidate = null; }
+                    let ok = false;
+                    try { ok = this._threadInCurrentSession(w, candidate); } catch { ok = false; }
+                    if (!ok && item.threadId === candidateId) item.threadId = null;
+                })();
+                item.threadReady = ready.catch(() => { item.threadId = null; });
                 pendingThreads.push(item.threadReady);
             }
         }
@@ -962,6 +1687,14 @@ class AiViewersEngineV3 {
             }
         } catch { /* settings unreadable: fall through to the cached state */ }
         if (w.stopped || w.paused) return;
+        // Never post a line planned by an older broadcast or after consent/permission was revoked
+        // while the line sat in the scheduler: recheck before the chat write and drop the queue.
+        try {
+            const r = await this._checkTick(w, streamIdentity(w.stream, w.userId));
+            if (!r.ok) { await this._handleTickAbort(w, r); return; }
+            w.stream = r.fresh;
+        } catch { this._clearTickWork(w); return; }
+        if (w.stopped || w.paused) return;
         const bot = line.botRow || w.bots.find(b => b.username === line.bot);
         if (!bot) return;
         const id = await poster.post(w, bot, line.text, { threadId: line.threadId, replyToId: line.replyToId });
@@ -977,44 +1710,81 @@ class AiViewersEngineV3 {
     }
 
     // ── Streamer fast path ───────────────────────────────────
-    async _fastPath(w, { line, bots: named, replyTo, msgId }) {
+    async _fastPath(w, { line, bots: named, replyTo, msgId, intent = null }) {
         const s = w.settings;
         const waitMs = Math.max(0, (s.mention_fast_path_sec || 0) * 1000);
         const nextIn = w.nextTickAt ? w.nextTickAt - Date.now() : Infinity;
         if (nextIn <= waitMs + 1500) { this._scheduleTick(w, Math.min(nextIn, 1500)); return; }   // the director will handle it in time
         if (this._refusal(w).remainingMs() > 0) return;   // AI refused the last run: the streamer intent stays queued for the tick
-        const st = await budget.status(w.userId);
-        if (!st.active || st.mode === 'silent' || w.paused) return;
-        const muted = new Set(((s.runtime && s.runtime.muted) || []).map(x => String(x).toLowerCase()));
-        const pool = w.bots.filter(b => !muted.has(b.username.toLowerCase()));
-        if (!pool.length) return;
-        const bot = (named.length && pool.find(b => b.username === named[0])) || pool[Math.floor(Math.random() * pool.length)];
-        await this._maybeVision(w, true, { mode: st.mode });
-        const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
-        const heard = await context.heardBlock(w.stream, s);
-        const seen = await context.seenBlock(w.stream, s);
-        const situation = [
-            heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
-            seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
-        ].filter(Boolean).join('\n\n');
-        const allowed = this._aiGuard(w);
-        const admit = this._aiAdmit(w, allowed);
-        const provider = await this._providerFor(w);
-        if (!await admit()) return;
-        const carries = [...new Set([...(stable.carries || ['hear', 'see']), ...context.carriedBy({ text: heard.text }, seen)])];
-        const ticket = this._refusal(w).begin();
-        let attempt = null;
-        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, carries, onOutcome: (a) => { attempt = a; } });
-        this._settleRun(w, ticket, attempt);
-        if (!r || !r.text || !await allowed()) return;
-        const text = poster.clean(r.text, s.max_words);
-        const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
-        if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); return; }
-        w.stats.cost += r.cost || 0;
-        w.intents = w.intents.filter(i => i.kind !== 'streamer');   // handled — the next pass must not double-reply
-        w.recentLines.push(norm(text)); if (w.recentLines.length > 30) w.recentLines.shift();
-        await poster.log(w, { event: 'mention', bot_username: bot.username, target: `streamer:${replyTo}`, text, reason: 'fast path — streamer addressed chat', tokens_in: r.usage.input, tokens_cached: r.usage.cached, tokens_out: r.usage.output, cost_usd: r.cost, model: r.model });
-        w.scheduler.enqueue([{ bot: bot.username, botRow: bot, text, target: 'streamer', replyTo, threadId: null, delay_ms: 0, reason: 'answering the streamer', replyToId: msgId || null }], { basePrio: 3 });
+        const owned = intent ? this._reserveIntents(w, [intent]) : new Set();
+        if (intent && !owned.size) return;
+        try {
+            const baseline = streamIdentity(w.stream, w.userId);
+            let mode = w.mode || 'normal';   // the budget mode the last dispatch check read (the look's cadence follows it)
+            const allowed = async () => {
+                if (intent && (!w.intents.includes(intent) || !w.intentReservation?.has(intent))) return false;
+                const checked = await this._dispatchCheck(w, baseline, [intent || { kind: 'streamer' }]);
+                if (!checked.ok) return false;
+                w.stream = checked.fresh;
+                if (checked.st && checked.st.mode) mode = checked.st.mode;
+                return this._isCurrent(w) && (!intent || (w.intents.includes(intent) && w.intentReservation?.has(intent)));
+            };
+            if (!await allowed()) return;
+            const muted = new Set(((s.runtime && s.runtime.muted) || []).map(x => String(x).toLowerCase()));
+            const pool = w.bots.filter(b => !muted.has(b.username.toLowerCase()));
+            if (!pool.length) return;
+            const bot = (named.length && pool.find(b => b.username === named[0])) || pool[Math.floor(Math.random() * pool.length)];
+            await this._maybeVision(w, true, { mode });
+            if (!await allowed()) return;
+            const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
+            const heard = await context.heardBlock(w.stream, s);
+            const seen = await context.seenBlock(w.stream, s);
+            const situation = [
+                heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
+                seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
+            ].filter(Boolean).join('\n\n');
+            if (!await allowed()) return;
+            const admit = this._aiAdmit(w, allowed);
+            const provider = await this._providerFor(w);
+            if (!await admit()) return;
+            const carries = [...new Set([...(stable.carries || ['hear', 'see']), ...context.carriedBy({ text: heard.text }, seen)])];
+            let dispatched = false, unsent = false, refused = false;
+            let r = null;
+            const ticket = this._refusal(w).begin();
+            let attempt = null;
+            try {
+                r = await director.quickReply({
+                    stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words,
+                    provider, ownerUserId: w.userId, guard: admit, carries, onOutcome: (a) => { attempt = a; },
+                    idempotencyKey: msgId == null ? null : 'live-viewer-reply:' + require('node:crypto').createHash('sha256')
+                        .update(JSON.stringify([baseline, String(msgId)])).digest('hex'),
+                    onDispatch: () => { dispatched = true; refused = false; },
+                    onUnsent: () => { if (!dispatched) unsent = true; },
+                    onRefused: () => { refused = true; },
+                });
+            } catch { /* no receipt: the director must not repeat this unknown request */ }
+            this._settleRun(w, ticket, attempt);
+            // A refused reply keeps the streamer intent queued for the tick after the wait.
+            const kept = refused || (unsent && !dispatched) || (!!attempt && (attempt.kind === 'refused' || attempt.kind === 'skipped'));
+            if (intent && (r || !kept)) {
+                if (this._isCurrent(w) && streamIdentity(w.stream, w.userId) === baseline) this._rememberHandledChat(w, msgId);
+                this._removeIntents(w, [intent]);
+            }
+            if (!r?.text) return;
+            // Recheck without requiring the already-consumed queue entry.
+            const final = await this._dispatchCheck(w, baseline, [{ kind: 'streamer' }]);
+            if (!final.ok || !this._isCurrent(w)) return;
+            w.stream = final.fresh;
+            const text = poster.clean(r.text, s.max_words);
+            const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
+            if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); return; }
+            w.stats.cost += r.cost || 0;
+            w.recentLines.push(norm(text)); if (w.recentLines.length > 30) w.recentLines.shift();
+            await poster.log(w, { event: 'mention', bot_username: bot.username, target: `streamer:${replyTo}`, text, reason: 'fast path — streamer addressed chat', tokens_in: r.usage.input, tokens_cached: r.usage.cached, tokens_out: r.usage.output, cost_usd: r.cost, model: r.model });
+            w.scheduler.enqueue([{ bot: bot.username, botRow: bot, text, target: 'streamer', replyTo, threadId: null, delay_ms: 0, reason: 'answering the streamer', replyToId: msgId || null }], { basePrio: 3 });
+        } finally {
+            this._releaseIntents(w, owned);
+        }
     }
 
     // ── Vision policy ────────────────────────────────────────
@@ -1045,28 +1815,49 @@ class AiViewersEngineV3 {
         const periodicDue = policy === 'periodic' && (mode === 'normal' || mode === 'economy')
             && (now - (w.lastPeriodicVisionAt || 0)) >= periodicSec * 1000 && (now - (w.lastRealInputAt || 0)) < 5 * 60000;
         if (!addressed && !periodicDue) return;
-        const seen = await context.seenBlock(w.stream, s);
-        const bar = periodicDue ? Math.min(maxAgeSec, periodicSec) : maxAgeSec;
-        if (seen.ageMs != null && seen.ageMs < bar * 1000) return;
-        if (this._refusal(w).remainingMs() > 0) return;   // refused while the memory was being read
-        const provider = await this._providerFor(w);
-        if (provider && !provider.credentialSubject) return;            // no usable payer: never the site's AI by accident
+        const before = w.lastPeriodicVisionAt;
+        if (periodicDue) w.lastPeriodicVisionAt = now;   // taken now so a second pass does not start one too
+        // A look that does not start leaves the periodic cadence as it was: the next pass may look.
+        const notStarted = () => { if (periodicDue && w.lastPeriodicVisionAt === now) w.lastPeriodicVisionAt = before; return false; };
+        const stream = w.stream;
         const allowFfmpeg = policy !== 'thumbnail';
-        const credentialSubject = provider ? provider.credentialSubject : null;
-        const guard = this._lookGuard(w, { addressed, allowFfmpeg, credentialSubject });
-        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject, guard, hears: this._lookHears(w, guard),
-            reserve: () => budget.reserveLook(w.userId) };
-        if (periodicDue) w.lastPeriodicVisionAt = now;
-        const p = Promise.resolve().then(() => context.wantFreshFrame(w.stream, { maxAgeSec: bar, allowFfmpeg, meter })).catch(() => false);
-        if (!addressed) {
-            p.then(async (ok) => { if (ok) await poster.log(w, { event: 'vision', reason: 'periodic frame analyzed' }); }).catch(() => {});
-            return;
-        }
-        let timer = null;
-        const t = new Promise((res) => { timer = setTimeout(() => res(false), VISION_WAIT_MS); });
-        const analyzed = await Promise.race([p, t]);
-        clearTimeout(timer);
-        if (analyzed === true) await poster.log(w, { event: 'vision', reason: 'fresh frame analyzed (shared memory pipeline)' });
+        // The requester's fence (_visionGuard: this broadcast, consent, the channel's settings and Pause, the budget),
+        // and the payer's admission (_lookGuard), asked after it so the payer's fence stays the last thing asked.
+        const check = this._visionGuard(w, streamIdentity(stream, w.userId), { allowFfmpeg, addressed });
+        const controller = new AbortController();
+        const { signal } = controller;
+        // The whole look, its memory read included, is bounded: an addressed one waits at most this long (the wait is
+        // running while the frame is grabbed), and work still going when it ends is aborted.
+        let timer;
+        const deadline = new Promise(resolve => {
+            timer = setTimeout(() => { controller.abort(); resolve(false); }, VISION_DEADLINE_MS);
+        });
+        const waiting = () => this._refusal(w).remainingMs() > 0;
+        const guard = async () => !signal.aborted && !waiting() && await check() && !signal.aborted && !waiting();
+        const work = (async () => {
+            const seen = await context.seenBlock(stream, s);
+            if (signal.aborted) return notStarted();
+            const bar = periodicDue ? Math.min(maxAgeSec, periodicSec) : maxAgeSec;
+            if (seen.ageMs != null && seen.ageMs < bar * 1000) return notStarted();
+            if (waiting()) return notStarted();   // refused while the memory was being read
+            const provider = await this._providerFor(w);
+            if (signal.aborted) return notStarted();
+            if (provider && !provider.credentialSubject) return notStarted();   // no usable payer: never the site's AI by accident
+            const credentialSubject = provider ? provider.credentialSubject : null;
+            const look = this._lookGuard(w, { addressed, allowFfmpeg, credentialSubject });
+            const payer = async () => !signal.aborted && await look() === true && !signal.aborted;
+            const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject, guard: payer, hears: this._lookHears(w, payer),
+                reserve: () => budget.reserveLook(w.userId) };
+            return await context.wantFreshFrame(stream, { maxAgeSec: bar, allowFfmpeg, meter, guard, signal });
+        })().catch(() => false);
+        const completion = Promise.race([work, deadline]).finally(() => clearTimeout(timer));
+        const note = async (ok) => {
+            if (ok === true && this._isCurrent(w)) {
+                try { await poster.log(w, { event: 'vision', reason: addressed ? 'fresh frame analyzed (shared memory pipeline)' : 'periodic frame analyzed' }); } catch { /* best effort */ }
+            }
+        };
+        if (addressed) await note(await completion);
+        else void completion.then(note).catch(() => {}); // periodic capture never stalls the chat director
     }
 
     /**

@@ -1339,12 +1339,15 @@ function _summary(meta) {
  * the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP). It is read for each page
  * sent (home/routes.js heroFrames: only a moment that may be shown at this instant, the hero's and the pulse's own
  * decision, without waiting on the names), never kept with the cached page, so a moment past its 48 hours, withdrawn or
- * opted out is not painted from a page built before. → a plain https URL or null.
+ * opted out is not painted from a page built before. heroFrames goes through heroMomentFrames, so a selected local
+ * frame (/data/ai-moments/hero/…, ai/moment-frames.js) is named only while it is still current. → a plain https URL,
+ * such a local frame, or null.
  */
 async function _homeHeroImage() {
     try {
         const first = (await require('../home/routes').heroFrames())[0];
-        return first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null;
+        const url = first && first.thumbnail;
+        return url && (require('../ai/moment-frames').isHeroFrameUrl(url) || /^https:\/\/[^\s"'()<>\\]+$/.test(url)) ? url : null;
     } catch { return null; }
 }
 /** The first hero layer showing a frame (the same background app-home.js gives it). */

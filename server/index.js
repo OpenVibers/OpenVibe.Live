@@ -839,11 +839,9 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js). They leave with their
-// recording (media-proxy/hidden-streams.js), so no cache may keep one for a month: five minutes, then it asks again.
-app.use('/data/ai-moments', require('./media-proxy/hidden-streams').pictureGate, express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
-    maxAge: '5m', index: false, dotfiles: 'deny',
-}));
+// AI moment frames are eligible only while their exact thumbnail is published, and a stream's frames leave with its
+// recording (media-proxy/hidden-streams.js). Every answer is private, no-store: no cache keeps one after it goes.
+app.use('/data/ai-moments', require('./ai/moment-frames').createRoutes({ db, media: require('./media-client') }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
 // media.vod.* / media.clip.* / media.storage.* (MEDIA_EVENTS_SECRET), applied once per outcome

@@ -88,6 +88,8 @@ async function until(cond, what) {
     const hourAgo = new Date(Date.now() - 3600000).toISOString().replace('T', ' ').slice(0, 19);
     const liveStream = async (uid) => {
         const id = (await db.run('INSERT INTO streams (user_id, is_live, title, started_at) VALUES (?, 1, ?, ?) RETURNING id', [uid, 'cooking', hourAgo])).lastInsertRowid;
+        // Its media arrived: the stream's current publication, which every look's capture rechecks (stream-memory-job).
+        await db.noteStreamMedia(id);
         await db.addStreamMemory({ stream_id: id, user_id: uid, offset_seconds: 0, description: 'an empty kitchen', tags: [] });
         return id;
     };

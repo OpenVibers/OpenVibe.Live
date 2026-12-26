@@ -256,18 +256,34 @@ async function actualCaptureGate() {
     const sfu = require.resolve('../server/streaming/webrtc-sfu');
     const alloc = require.resolve('../server/streaming/rtp-ports');
     const sv = require.resolve('../server/ai/stream-vision');
-    const oldCache = [sfu, alloc, sv].map((r) => require.cache[r]);
+    const rtmp = require.resolve('../server/streaming/rtmp-server');
+    const oldCache = [sfu, alloc, sv, rtmp].map((r) => require.cache[r]);
+    const fs = require('node:fs');
     let spawns = 0, consumers = 0, closed = 0, ownerKeyLookups = 0;
+    let capture = null, publicationCurrent = true, pending = null;
+    const scratch = [];
     try {
         db.getUserById = async () => { ownerKeyLookups++; return { stream_key: 'synthetic-owner-default' }; };
-        cp.spawn = () => {
+        cp.spawn = (_cmd, args) => {
             spawns++;
             const inert = new EventEmitter();
             inert.kill = () => inert.emit('close', null);
-            queueMicrotask(() => inert.emit('close', 1)); // no process, I/O or image
+            if (capture) {
+                const out = args.at(-1);
+                scratch.push(out);
+                const source = args[args.indexOf('-i') + 1];
+                if (source.endsWith('.sdp')) scratch.push(source);
+                fs.writeFileSync(out, Buffer.alloc(640, 2)); // generated inert JPEG-sized bytes; no process
+                if (capture === 'slow') pending?.();
+                else queueMicrotask(() => inert.emit('close', 0));
+            } else queueMicrotask(() => inert.emit('close', 1));
             return inert;
         };
+        require.cache[rtmp] = { exports: { capturePublication: () => ({ id: 456, current: () => publicationCurrent }) } };
         require.cache[sfu] = { exports: { waitForProducer: async () => ({ id: 'fixture-only' }),
+            producerLiveness: async () => [{ id: 'fixture-only', state: 'sending' }],
+            producerEvidenceCurrent: () => publicationCurrent, closeProducerProbes: () => {},
+            setPlainConsumerPaused: async () => {},
             createPlainConsumer: async () => { consumers++; return { transportId: 'synthetic', payloadType: 96, clockRate: 90000 }; },
             closePlainConsumer: () => { closed++; } } };
         require.cache[alloc] = { exports: { allocateRtpPair: async () => ({ rtpPort: 28000, rtcpPort: 28001 }) } };
@@ -285,10 +301,36 @@ async function actualCaptureGate() {
         assert.deepEqual([ownerKeyLookups, spawns], [0, 0], 'a managed slot cannot use the owner default RTMP key');
         await captureFrame({ ...input, protocol: 'rtmp' }); // established caller without an OCR gate
         assert.equal(spawns, 1, 'unchanged capture path for existing callers; the subprocess is still inert in this test');
+        for (const protocol of ['rtmp', 'webrtc']) {
+            for (const strict of [false, true]) {
+                capture = 'success';
+                const bound = { bindPublication: proof => proof(), beforeCapture: async () => true };
+                const selected = { ...input, protocol, publication_key: 'synthetic-publication' };
+                const beforeClose = closed;
+                assert.match(await captureFrame(selected, strict ? bound : undefined), /^data:image\/jpeg;base64,/,
+                    `${protocol}/${strict}: successful capture returns bytes`);
+                assert.ok(scratch.every(file => !fs.existsSync(file)), 'success removes temporary JPEG and SDP');
+                assert.equal(closed, beforeClose + (protocol === 'webrtc' ? 1 : 0));
+
+                const beforeSpawn = spawns;
+                const denied = { ...(strict ? bound : {}), beforeCapture: async () => false };
+                assert.equal(await captureFrame(selected, denied), null);
+                assert.equal(spawns, beforeSpawn, 'declined capture never starts its process');
+
+                capture = 'slow';
+                const stop = new AbortController();
+                const began = new Promise(resolve => { pending = resolve; });
+                const waiting = captureFrame(selected, { ...(strict ? bound : {}), signal: stop.signal });
+                await began;
+                stop.abort();
+                assert.equal(await waiting, null, 'slow capture returns on cancellation');
+                assert.ok(scratch.every(file => !fs.existsSync(file)), 'aborted capture removes temporary JPEG and SDP');
+            }
+        }
     } finally {
         cp.spawn = spawn;
         db.getUserById = userById;
-        for (const [i, k] of [sfu, alloc, sv].entries()) {
+        for (const [i, k] of [sfu, alloc, sv, rtmp].entries()) {
             if (oldCache[i]) require.cache[k] = oldCache[i]; else delete require.cache[k];
         }
     }

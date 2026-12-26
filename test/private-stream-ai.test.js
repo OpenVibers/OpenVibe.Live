@@ -83,6 +83,9 @@ const db = require('../server/db/database');
     const app = express();
     app.use('/api/chat-ai', require('../server/ai/chat-ai-routes'));
     app.use('/data/ai-moments', hidden.pictureGate, express.static(pictures, { maxAge: '5m', index: false }));
+    // What server/index.js mounts at /data/ai-moments: the frame router (ai/moment-frames.js), which keeps the same rule.
+    process.env.AI_MOMENTS_PATH = pictures;
+    app.use('/served', require('../server/ai/moment-frames').createRoutes({ db, media }));
     const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
     const get = async (p) => { const r = await fetch(`http://127.0.0.1:${server.address().port}${p}`); return { status: r.status, text: await r.text(), cache: r.headers.get('cache-control') }; };
 
@@ -99,11 +102,15 @@ const db = require('../server/db/database');
     for (const key of HIDDEN) {
         const t = await get(`/api/chat-ai/transcript/${ids[key]}`), p = await get(`/data/ai-moments/${ids[key]}/20.jpg`);
         assert.deepStrictEqual([JSON.parse(t.text), p.status, t.cache, p.cache], [{ streamId: ids[key], vodId: null, parts: [], segments: [], events: [], coverageSec: 0 }, 404, 'no-store', 'no-store'], key);
+        const s = await get(`/served/${ids[key]}/20.jpg`);
+        assert.deepStrictEqual([s.status, s.cache], [404, 'private, no-store'], `the served picture of ${key}`);
     }
     for (const key of SHOWN) {
         const t = await get(`/api/chat-ai/transcript/${ids[key]}`), p = await get(`/data/ai-moments/${ids[key]}/20.jpg`);
         assert.deepStrictEqual([t.status, p.status, t.text.includes('WORDS')], [200, 200, true], key);
         assert.ok(/max-age=300\b/.test(p.cache) && !/immutable/.test(p.cache), 'no cache keeps a picture for a month');
+        const s = await get(`/served/${ids[key]}/20.jpg`);
+        assert.deepStrictEqual([s.status, s.text, s.cache], [200, 'jpeg', 'private, no-store'], `the served picture of ${key}`);
     }
     const unknown = await get('/api/chat-ai/transcript/999999');
     assert.deepStrictEqual([unknown.status, JSON.parse(unknown.text).segments], [200, []], 'an unknown stream');
@@ -186,14 +193,17 @@ const db = require('../server/db/database');
     hidden._reset();
     assert.ok(!(await get('/api/chat-ai/timeline/erin')).text.includes('MEMORY OF OPEN'), 'the kept timeline drops it');
     assert.strictEqual((await get(`/data/ai-moments/${ids.open}/20.jpg`)).status, 404);
+    assert.strictEqual((await get(`/served/${ids.open}/20.jpg`)).status, 404, 'the served picture goes private with it');
 
     // Media silent and nothing kept: nothing is shown.
     down = true;
     hidden._reset();
     assert.deepStrictEqual(JSON.parse((await get('/api/chat-ai/timeline/erin')).text).sessions, []);
     assert.strictEqual(await said(ids.never), false);
+    assert.strictEqual((await get(`/served/${ids.never}/20.jpg`)).status, 404, 'nor a served picture while it cannot be known');
     down = false;
     assert.strictEqual(await said(ids.never), true, 'and back when Media answers');
+    assert.strictEqual((await get(`/served/${ids.never}/20.jpg`)).status, 200, 'the served picture too');
 
     // A refresh Media does not answer is not the old answer again: a recording may have gone private since (point 1).
     hidden._reset();

@@ -166,12 +166,23 @@ const db = require('../server/db/database');
             Object.assign(audio, real);
         }
         assert.ok(!await require('../server/ai/stream-memory-job').captureMemoryNow(await db.getStreamById(screensaver)));
+        // The AI's fresh publication proof says no too: a snapshot read while the slot was still listed buys no look.
+        {
+            const ai = require('../server/ai/ai-analysis'), vision = require('../server/ai/stream-vision');
+            const kept = { enabled: ai.streamMemoryEnabled, capture: vision.captureFrame }; let looked = 0;
+            ai.streamMemoryEnabled = async () => true; vision.captureFrame = async () => { looked++; return null; };
+            assert.ok(!await db.getCurrentPublishedBroadcast(screensaver), 'no AI publication while unlisted');
+            assert.strictEqual(await require('../server/ai/stream-memory-job').captureMemoryNow({ ...await db.getStreamById(screensaver), unlisted: false }), false);
+            assert.strictEqual(looked, 0, 'no frame taken of an unlisted slot');
+            ai.streamMemoryEnabled = kept.enabled; vision.captureFrame = kept.capture;
+        }
 
         // Listed again: back.
         await db.updateManagedStream(saver, ann, { unlisted: false });
         assert.deepStrictEqual(titles((await get('/api/streams')).streams).sort(), ['A real show', 'Holiday screensaver']);
         assert.deepStrictEqual(titles((await get('/api/streams/channel/annie/live')).streams), ['Holiday screensaver']);
         assert.deepStrictEqual(await global(), { posted: true });
+        assert.ok(await db.getCurrentPublishedBroadcast(screensaver), 'listed again: an AI publication again');
         assert.strictEqual((await events.envelopeFor('ended', screensaver)).payload.dataset_eligible, false, 'hidden for a while: in no public dataset, listed again or not');
         // The slot deleted while unlisted (migration 0079): its sessions keep out of everything, they do not come back.
         await db.updateManagedStream(saver, ann, { unlisted: true });
@@ -194,6 +205,7 @@ const db = require('../server/db/database');
         assert.deepStrictEqual(await global(), { posted: false, why: 'unlisted' }, 'nobody is told');
         assert.deepStrictEqual((await db.getListedStreams()).map((s) => Number(s.id)), [show], 'the AI jobs read the listed streams');
         assert.ok(!(await db.getChannelLiveStreams(ann)).length, 'its channel is offline');
+        assert.ok(!await db.getCurrentPublishedBroadcast(screensaver), 'a session kept unlisted is no AI publication either');
         await db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE id = ?', [screensaver]);
         quiet('unlisted-streams: on no list, only at its own address, told to nobody, no AI; and back when listed again');
         process.exit(0);

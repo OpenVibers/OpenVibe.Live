@@ -26,6 +26,11 @@ db.getStreamById = async () => live;
 db.getSetting = async (k) => site[k];
 db.closeAiViewerThread = async () => 0;
 db.closeStaleAiViewerThreads = async () => 0;
+// Every pass rechecks the stream's current publication, the channel's AI consent (no row: the default, on) and that the
+// channel's AI viewers are on (Live#1659's gates): this live, public stream passes them all.
+db.getCurrentPublishedBroadcast = async (id) => (Number(id) === live.id ? { ...live } : null);
+db.getChannelByUserId = async () => null;
+db.getChannelAiConfig = async () => ({ enabled: 1, use_shared_key: 1, settings_json: '{}' });
 budget.status = async () => ({ mode: 'normal', active: true });
 settingsMod.isQuietNow = () => false;
 context.stablePrefix = async () => ({ text: 'stable', carries: [] });

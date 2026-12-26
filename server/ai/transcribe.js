@@ -574,28 +574,44 @@ async function transcribeMedia(mediaPath, opts = {}) {
  * turn (opts.streamKey) and a live slot while a local decode runs. Both are always released, including on throw.
  */
 async function transcribeWavDetailed(wavPath, opts = {}) {
+    // A caller-supplied permission guard is rechecked before queuing, after the concurrency wait
+    // (which can sit behind a long batch decode) and after the decode: a revoked capture never
+    // starts or keeps a transcription after its permission check.
+    const guard = opts && typeof opts.guard === 'function' ? opts.guard : null;
+    const allowed = async () => {
+        if (guard == null) return true;
+        try { return (await guard()) === true; } catch { return false; }
+    };
+    const cancelled = () => ({ text: '', segments: [], ok: false, engine: 'none', cancelled: true });
+    if (!await allowed()) return cancelled();
     // A segment with no audio in it (a 44-byte header or nothing: a stream that went quiet or a capture that ended) is
     // silence, not a failure: no engine is asked (12-11: 8 a day went to Parakeet as "the segment is 0 bytes", then Whisper).
     try { if (wavPath && fs.statSync(wavPath).size <= 44) return { text: '', segments: [], ok: true, engine: 'none', empty: true }; } catch { /* missing: the engines say so */ }
     // Live: the stream's turn (one decode per stream, in order), and a live slot only while a local process runs.
+    // The caller's guard is asked again once the turn or slot was waited for (it can sit behind a long decode).
     if (opts && opts.live) {
         const key = _streamKeyOf(opts);
         await _takeTurn(key);
-        try { return await _decode(wavPath, opts); } finally { _endTurn(key); }
+        try { return await _decode(wavPath, opts, allowed, cancelled); } finally { _endTurn(key); }
     }
     await _acquire('batch');
-    try { return await _decode(wavPath, opts); } finally { _release('batch'); }
+    try { return await _decode(wavPath, opts, allowed, cancelled); } finally { _release('batch'); }
 }
-async function _decode(wavPath, opts = {}) {
+async function _decode(wavPath, opts = {}, allowed = async () => true, cancelled = null) {
+    if (!await allowed()) return cancelled();
     if (engineFor(opts && opts.language) === 'parakeet') {
         const r = await _parakeetInner(wavPath, opts);
+        if (!await allowed()) return cancelled();
         // Parakeet is given no language (it detects one of its own and does not say which), so its result claims
         // none: the language it was picked for is a request, not what it decoded in. A failure must not leave a
         // hole: whisper takes the same audio, and its result says which language it decoded in.
         if (r.ok || r.revoked || !whisperAvailable()) return r;
         console.warn(`[Transcribe] parakeet failed (${r.error}); whisper takes this audio`);
+        if (!await allowed()) return cancelled();
     }
-    return await _local(opts, () => _transcribeWavInner(wavPath, opts));
+    const r = await _local(opts, () => _transcribeWavInner(wavPath, opts));
+    if (!await allowed()) return cancelled();
+    return r;
 }
 
 /** Human-readable availability report (logged at boot so a broken install is visible). */

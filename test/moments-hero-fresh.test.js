@@ -205,7 +205,7 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
         assert.ok((await stored()).moments[0].freshUntil > shown.freshUntil, 'listed: confirmed');
     });
 
-    // ── A run that picks: Media lists one fresh VOD with scene notes, the frame is extracted, the paste posted ──
+    // ── A run that picks: Media lists one fresh VOD with scene notes, the frame is extracted and stored ──
     require('../server/ai/ai-analysis').isEnabled = async () => false;   // the objective signals pick the frame
     const registry = require('../server/ai/moment-registry');
     registry.usedReason = async () => null; registry.isUsed = async () => false; registry.record = async () => {}; registry.usedOffsets = async () => [];
@@ -215,8 +215,11 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
     require('../server/media-proxy/live-thumbs').extractFrameToFile = async (src, at, out) => {
         fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, Buffer.from('frame')); return true;
     };
-    let onPaste = () => {};
-    pastes.createPaste = async (row) => { await onPaste(row); return { slug: row.slug, screenshot_url: `https://cdn.example/shot-${row.slug}.jpg` }; };
+    // A picked moment is recorded (registry.record) after its frame is checked and stored, the run's last step before
+    // the set is stored: the hook withdraws the VOD there. No paste is posted for a hero moment (Live#1659).
+    let onRecord = () => {};
+    registry.record = async (row) => { await onRecord(row); };
+    pastes.createPaste = async () => { throw new Error('a hero moment posts no paste'); };
     const pickable = async (vodId) => {
         const now = Date.now();
         const s = await mkStream(now - 3 * HOUR, now - HOUR);
@@ -236,13 +239,13 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
         let after = (await stored()).moments;
         assert.deepStrictEqual(after.map((x) => x.vodId), [90], 'a run that picks stores its moment');
         assert.ok(after[0].freshUntil > Date.now() && after[0].freshUntil <= Date.now() + LEASE_MS);
-        // The owner makes the VOD private while the run works on it (here: as its paste is posted).
+        // The owner makes the VOD private while the run works on it (here: right after its frame was stored).
         await reset();
         const s = await pickable(91);
-        onPaste = () => { streamParts.set(s, { vods: [pub(91, s, { visibility: 'private', is_public: false })], hasMore: false }); };
+        onRecord = () => { streamParts.set(s, { vods: [pub(91, s, { visibility: 'private', is_public: false })], hasMore: false }); };
         await store([], { updated_at: Date.now() - 7 * HOUR });
         await moments.tick({ clip: false });
-        onPaste = () => {};
+        onRecord = () => {};
         after = await stored();
         assert.deepStrictEqual(after.moments, [], 'withdrawn while the run worked: never stored, so no reader shows it');
         assert.ok(after.updated_at > Date.now() - HOUR, 'the run itself counted');

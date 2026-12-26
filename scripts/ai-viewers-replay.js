@@ -249,6 +249,11 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const no = async () => null, empty = async () => [], zero = async () => 0;
     const db = {
         all: empty, getSetting: no, getChannelAiConfig: async () => config, getStreamById: async () => stream, updateAiViewerCount: no,
+        // The engine's publication proof (CURRENT_ANNOUNCE + media publication): the fixture's stream is the published broadcast.
+        getCurrentPublishedBroadcast: async (id) => String(id) === String(stream.id) ? stream : null,
+        // The director's final snapshot (same broadcast, listed, no Kill) and the creator's style consent.
+        getCurrentViewerDirectorStream: async (id, uid) => String(id) === String(stream.id) && String(uid) === String(stream.user_id)
+            ? { id: stream.id, started_at: stream.started_at, broadcast_id: null, style_allowed: true } : null,
         getStreamerOverview: no, getState: no, getChannelByUserId: no, getRecentClosedAiViewerThreads: empty,
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
@@ -269,6 +274,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         ['server/db/database.js', db],
         ['server/chat/chat-reads.js', { channelMaxIdPeek: zero, channelMaxId: zero,
             channelMessagesPeek: (_uid, limit = 40) => chat.slice(-limit), firstChatPeek: no }],
+        // Chat is not reachable offline: no real-chat style sample, so every plan goes out unstyled.
+        ['server/chat/chat-client.js', { readViewerStyleMessages: async () => ({ ok: false }) }],
         ['server/chat/insight-client.js', { peekGlobal: () => null, peekUser: () => null, peekAnon: () => null, peekRelay: () => null }],
         ['server/ai/viewers/roster.js', { ensureRoster: async () => bots }],
         ['server/ai/viewers/budget.js', { status: async () => ({ active: true, mode: 'normal' }), byoProvider: no }],
@@ -325,11 +332,11 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const permitted = new Set([
         'server/ai/viewers/engine.js', 'server/ai/viewers/director.js', 'server/ai/viewers/mention.js',
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
-        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
+        'server/ai/viewers/moments.js', 'server/ai/viewers/highlights.js', 'server/ai/viewers/highlights-live.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
-        'server/streaming/category.js',
+        'server/ai/viewers/style-guide.js', 'server/streaming/category.js',
     ]);
-    const sandbox = vm.createContext({ ...clock.globals, URL,
+    const sandbox = vm.createContext({ ...clock.globals, URL, AbortController,
         fetch: async () => { denied.push('fetch'); throw new Error('Replay forbids outbound fetch'); },
         console: { log() {}, warn(...args) { warnings.push(args.join(' ')); } },
     });
@@ -344,6 +351,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         modules.set(file, mod);
         const req = (name) => {
             if (name === 'crypto' || name === 'node:crypto') return crypto;
+            // Monotonic time follows the virtual clock, so a replay stays deterministic.
+            if (name === 'perf_hooks' || name === 'node:perf_hooks') return { performance: { now: () => clock.now() } };
             if (!name.startsWith('.')) { denied.push(name); throw new Error('Replay refuses dependency ' + name); }
             const candidate = path.posix.normalize(path.posix.join(path.posix.dirname(file), name));
             const resolved = [candidate, candidate + '.js', candidate + '/index.js'].find((f) => mocked.has(f) || permitted.has(f));

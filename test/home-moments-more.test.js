@@ -46,7 +46,7 @@ function setup(pages) {
     vm.createContext(ctx);
     vm.runInContext(`const HOME_MOMENTS_PAGE = ${page[1]};
 const _homeMoments = { next: null, done: false, loading: false, seen: new Set(), io: null, row: null };
-${fn('_homeMomentKeys')}\n${fn('homeMomentCard')}\n${fn('homeMomentWho')}\n${fn('homeMomentsPicks')}\n${fn('_homeMomentFromFeed')}\n${fn('homeMomentsStart')}\n${fn('homeMomentsTail')}\n${fn('homeMomentsMore')}
+${fn('_homeMomentKeys')}\n${fn('homeMomentCard')}\n${fn('homeMomentWho')}\n${fn('_homeMomentPickCards')}\n${fn('homeMomentsPicks')}\n${fn('_homeMomentFromFeed')}\n${fn('homeMomentsStart')}\n${fn('homeMomentsTail')}\n${fn('homeMomentsMore')}
 this.api = { homeMomentCard, homeMomentsPicks, homeMomentsStart, homeMomentsMore, state: _homeMoments };`, ctx);
     return { ctx, document, observed, asked, row: document.getElementById('row') };
 }
@@ -150,17 +150,18 @@ const settle = () => new Promise((r) => setImmediate(r));
         assert.notStrictEqual(s.row.firstElementChild, first, 'other picks redraw the row');
         assert.strictEqual(s.row.firstElementChild.querySelector('.moment-user').textContent, 'B');
     }
-    // A repeated response still needs a fresh source check before its cached credit can paint.
+    // A repeated response still needs a fresh check before its cached pick can paint: the kept copy draws no pick (no
+    // picture, no name), the fresh answer draws it with its credit.
     {
-        const pulse = { moments: [{ href: '/vod/1', display_name: 'Now Public', username: 'creator' }] };
+        const pulse = { moments: [{ href: '/vod/1', thumbnail: 'https://img.example/pick', display_name: 'Now Public', username: 'creator' }] };
         const painted = [];
         const ctx = {
             apiSWR: async (_path, render, { onFresh }) => { render(pulse, true); onFresh(pulse); },
-            _renderHomePulse: (p) => painted.push([p.moments[0].username, p.moments[0].display_name]),
+            _renderHomePulse: (p) => painted.push([...p.moments].filter((m) => m.thumbnail).map((m) => [m.username, m.display_name])),
             document: { getElementById: () => null }, homeMomentsWithhold: () => {},
         };
         await vm.runInNewContext('let _homePulseRequest = 0;\n' + fn('loadHomePulse') + '\nloadHomePulse()', ctx);
-        assert.deepStrictEqual(painted, [[null, null], ['creator', 'Now Public']]);
+        assert.deepStrictEqual(painted, [[], [['creator', 'Now Public']]]);
     }
     // 12-21 review: an older pulse reply landing after a newer no-credit one must not put the name back, and a failed
     // request after the kept copy expired must not leave the last visit's credit up. The pick cards and the feed cards

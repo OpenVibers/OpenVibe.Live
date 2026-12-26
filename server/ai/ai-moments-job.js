@@ -20,6 +20,7 @@ const chatReads = require('../chat/chat-reads');
 const ai = require('./ai-analysis');
 const aiService = require('./ai-service');
 const media = require('../media-client');
+const frames = require('./moment-frames');
 const frameVis = require('./frame-visibility');
 const registry = require('./moment-registry');
 const clipPolicy = require('./clip-policy');
@@ -520,7 +521,7 @@ async function _momentPool(limit) {
         const rows = [];
         for (const v of all) {
             if (!_eligible(v)) continue;
-            try { if (!await db.isAiDerivationEnabled(v.user_id)) continue; } catch { /* opt-out unreadable: keep it */ }
+            try { if (!await db.isAiDerivationEnabledStrict(v.user_id)) continue; } catch { continue; }
             let stream = null, part = null;
             if (v.stream_id) {
                 try { stream = await db.get('SELECT started_at, ended_at, is_live, peak_viewers FROM streams WHERE id = ?', [v.stream_id]); } catch { /* unknown age */ }
@@ -827,32 +828,26 @@ async function tick(opts = {}) {
             let title = moment.title || _fallbackTitle(v, offset, desc);
             let tags = moment.tags || [];
 
-            const vodPath = `/vod/${v.vod_id}?t=${offset}`;
-            // The moment on the recording's page, OpenVibe.Video (vod_link in the metadata keeps Live's path form).
-            const vodLink = require('../web/video-url').videoUrl('vod', v.vod_id, offset) || `${BASE_URL}${vodPath}`;
-            const slug = _slug();
-
-            // Extract the real frame at this moment so the paste is a true IMAGE paste.
-            // The source is the OpenVibe.Media playback URL — ffmpeg range-seeks the remote
-            // file, so cold VODs still work.
+            // Hero moments are still derived from the recording; automatic Pastes are off.
+            // Extract and verify the frame so the visible highlights/clip picker retain their checks.
             // Made private (or unreadable) since the pool was listed: no frame of it goes to the vision run, and no moment.
             const see = async () => await frameVis.itemNow('vod', v.vod_id) === 'public';
             if (!await see()) { console.log(`[AI-Moments] Skipped VOD ${v.vod_id}: not public now`); continue; }
             let screenshotPath = null;
-            let sexual = false;   // the vision pass says the frame shows sexual content (server/ai/explicit.js)
-            let momentSource = null; // resolved Media URL, for clipping
-            let img = `/api/thumbnails/generate/vod/${v.vod_id}`;
+            let scratch = null;
+            const cleanup = () => { if (scratch) try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* temporary frame */ } };
+            let sexual = false;
+            let momentSource = null;
             try {
-                let source = null;
-                try {
-                    const meta = await media.getVod(v.vod_id);
-                    source = media.publicUrl(meta && meta.playback_url) || media.vodPlaybackUrl(v.vod_id);
-                } catch { source = media.vodPlaybackUrl(v.vod_id); }
-                momentSource = source || null;
-                if (thumb && source && thumb.extractFrameToFile) {
-                    const fname = `ai-moment-vod${v.vod_id}-${offset}.jpg`;
-                    const outPath = path.join(FRAMES_TMP_DIR, fname);
-                    if (await thumb.extractFrameToFile(source, offset, outPath)) {
+                const vod = await frames.currentPublicVod(media, Number(v.vod_id));
+                if (vod && await db.isAiDerivationEnabledStrict(vod.user_id)) {
+                    momentSource = media.publicUrl(vod.playback_url) || media.vodPlaybackUrl(v.vod_id);
+                }
+                if (thumb && momentSource && thumb.extractFrameToFile) {
+                    fs.mkdirSync(FRAMES_TMP_DIR, { recursive: true });
+                    scratch = fs.mkdtempSync(path.join(FRAMES_TMP_DIR, 'moment-'));
+                    const outPath = path.join(scratch, 'selected.jpg');
+                    if (await thumb.extractFrameToFile(momentSource, offset, outPath)) {
                         screenshotPath = outPath;
                         // Vision-verify the ACTUAL extracted frame → most accurate description +
                         // tags, and it confirms we didn't grab a black/loading screen.
@@ -869,28 +864,27 @@ async function tick(opts = {}) {
                 }
             } catch { /* keep fallback */ }
 
-            // These are meant to be IMAGE pastes of the actual moment. If we couldn't extract
-            // the frame (e.g. the VOD file was pruned), skip it entirely — never post a text
-            // paste, which just clutters the pastes tab.
+            // A hero highlight should still be grounded in an available frame, not a missing VOD.
             if (!screenshotPath) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — could not extract moment frame (no local file).`);
+                cleanup();
                 continue;
             }
-            if (!await see()) {   // made private while its frame was looked at: nothing of it is posted
-                try { fs.unlinkSync(screenshotPath); } catch { /* */ }
+            if (!await see()) {   // made private while its frame was looked at: nothing of it is promoted
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id}: made private on the way`);
+                cleanup();
                 continue;
             }
-            // Never post or clip a frame of sexual content.
+            // Never promote or clip a frame of sexual content.
             if (sexual) {
-                console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — the frame shows sexual content; nothing posted or clipped.`);
-                try { require('node:fs').unlinkSync(screenshotPath); } catch { /* */ }
+                console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — the frame shows sexual content; nothing promoted or clipped.`);
+                cleanup();
                 continue;
             }
-            // Pixel backstop: never post/clip a black or empty frame.
+            // Pixel backstop: never promote or clip a black or empty frame.
             if (await _frameTooDark(screenshotPath)) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — extracted frame is too dark/empty.`);
-                try { require('node:fs').unlinkSync(screenshotPath); } catch { /* */ }
+                cleanup();
                 continue;
             }
 
@@ -899,54 +893,30 @@ async function tick(opts = {}) {
             // catches same-scene duplicates (e.g. a split-image close-up re-picked).
             if ((await registry.isUsed({ desc, title, speech: moment.speech })) || seenThisRun(desc, moment.speech)) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — duplicate scene after vision`);
+                cleanup();
                 continue;
             }
-            thisMoments.push({ desc, speech: moment.speech });
-            const content = `${desc}\n\n▶ Watch this moment on ${v.username ? `@${v.username}'s stream` : 'the stream'}: ${vodLink}`;
-            const metadata = JSON.stringify({ ai_moment: true, vod_id: v.vod_id, offset, vod_link: vodPath, username: v.username, why: r.why || null });
-            let pasteSlug = slug;
+            let img = null;
             try {
-                // Post the image paste to OpenVibe.Media. Extra fields (slug/metadata/
-                // ai_summary/ai_tags/stream_id) are inherited-shape extensions the
-                // contract leaves open — Media ignores what it doesn't know.
-                const pastesClient = require('../pastes-client');
-                const paste = await pastesClient.createPaste({
-                    slug, user_id: v.user_id,
-                    title: title.slice(0, 80), content, language: 'text', visibility: 'public',
-                    stream_id: v.stream_id, metadata,
-                    ai_summary: desc, ai_tags: JSON.stringify(tags),
-                    screenshot: {
-                        buffer: fs.readFileSync(screenshotPath),
-                        filename: path.basename(screenshotPath),
-                        contentType: 'image/jpeg',
-                    },
-                }, { origin: 'ai' });
-                if (paste) {
-                    pasteSlug = paste.slug || slug;
-                    // Screenshot pastes must use the image itself — /raw serves the (empty) text
-                    // content and broke the hero background rotation. Community's create answer has
-                    // no screenshot_url, so read the paste back for it; Media's /p/<slug>/screenshot
-                    // never knew Community pastes (every moment since the move had a broken image).
-                    let shot = paste.screenshot_url || null;
-                    if (!shot && pasteSlug) { try { shot = ((await pastesClient.getPaste(pasteSlug)) || {}).screenshot_url || null; } catch { /* fall back below */ } }
-                    img = media.publicUrl(shot)
-                        || `${(process.env.OV_COMMUNITY_URL || 'https://openvibe.community').replace(/\/+$/, '')}/p/${encodeURIComponent(pasteSlug)}/screenshot`;
-                }
-            } catch (e) { console.warn(`[AI-Moments] paste post failed for VOD ${v.vod_id}:`, e.message); }
-            try { fs.unlinkSync(screenshotPath); } catch { /* tmp frame */ }
-
+                // The exact vetted bytes, not the VOD's generic poster or a Community Paste.
+                const current = await frames.currentPublicVod(media, Number(v.vod_id));
+                if (current && await db.isAiDerivationEnabledStrict(current.user_id)) img = frames.storeHeroFrame(v.vod_id, screenshotPath);
+            } catch { /* no eligible published thumbnail */ }
+            finally { cleanup(); }
+            if (!img) continue;
+            thisMoments.push({ desc, speech: moment.speech });
             // 12-20 review: the owner's account id, so a renamed person keeps the credit and a reused handle never takes it
-            moments.push({ vodId: v.vod_id, offset, title: title.slice(0, 80), thumbnail: img, username: v.username, userId: v.user_id != null ? Number(v.user_id) : null, pasteSlug });
-            await registry.record({ kind: 'paste', vod_id: v.vod_id, stream_id: v.stream_id, offset, title, desc, speech: moment.speech });
+            moments.push({ vodId: v.vod_id, offset, title: title.slice(0, 80), thumbnail: img, username: v.username, userId: v.user_id != null ? Number(v.user_id) : null, pasteSlug: null });
+            await registry.record({ kind: 'moment', vod_id: v.vod_id, stream_id: v.stream_id, offset, title, desc, speech: moment.speech });
 
             // Also cut a VOD clip from the SAME VOD — but a DIFFERENT beat (clip flavor, ≥ 2 min away),
-            // so the clip and the paste never show the identical second with the identical title.
+            // so the clip and the hero never show the identical second with the identical title.
             if (opts.clip !== false && momentSource) {
                 try {
                     const second = await _findBestMoment(v, { flavor: 'clip', avoid: [offset] });
                     if (second && !await registry.isUsed({ vod_id: v.vod_id, stream_id: v.stream_id, offset: second.offset, desc: second.desc, title: second.title, speech: second.speech })) {
                         const clip = await require('./auto-clip-job').clipVodMoment({ vod: v, offset: second.offset, title: second.title, desc: second.desc, speech: second.speech, segments: second.rows, lines: second.lines, evidence: second.evidence, archival: v.archival, source: momentSource });
-                        if (clip) console.log(`[AI-Moments] Auto-clip cut for VOD ${v.vod_id} at ${_mmss(second.offset)} ("${String(second.title || '').slice(0, 60)}") — paste was at ${_mmss(offset)}`);
+                        if (clip) console.log(`[AI-Moments] Auto-clip cut for VOD ${v.vod_id} at ${_mmss(second.offset)} ("${String(second.title || '').slice(0, 60)}") — the hero moment was at ${_mmss(offset)}`);
                     } else console.log(`[AI-Moments] VOD ${v.vod_id}: no second, distinct beat for a clip — skipped`);
                 } catch { /* clipping is best-effort */ }
             }
@@ -962,7 +932,7 @@ async function tick(opts = {}) {
         const savedAt = Date.now();
         const shown = keepHeroFull(picked, carried, TARGET_N, (m) => Number(m.freshUntil) > savedAt);
         await db.setState(SETTING, JSON.stringify({ moments: shown, usedVods: usedLog, rankCache: _rankCacheOut, updated_at: Date.now() }));
-        console.log(`[AI-Moments] ${found} moment(s) from ${chosen.length}/${totalEligible} ranked VODs + pastes created${shown.length > found ? `; ${shown.length - found} kept from the last set` : ''}`);
+        console.log(`[AI-Moments] ${found} moment(s) from ${chosen.length}/${totalEligible} ranked VODs${shown.length > found ? `; ${shown.length - found} kept from the last set` : ''}`);
     } catch (e) {
         console.warn('[AI-Moments] tick error:', e.message);
     } finally {
