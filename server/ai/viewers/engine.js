@@ -937,27 +937,45 @@ class AiViewersEngineV3 {
         // The director never sees or names an existing thread, so a bot-to-bot line continues the open thread of this
         // stream between exactly these two bots (the one waiting on the speaker first), matched here; only when there is
         // none may it open a new one. Posting the line advances the thread's turn and hands it to the other bot.
+        // Thread lookup is a side effect only for lines the scheduler accepted, and such a line must not be posted
+        // before its thread is known (the scheduler may fire in 250 ms while the DB lookup is slow). Attach a ready
+        // promise to each accepted bot-to-bot line synchronously, serially so max_open_threads is honored, and have
+        // _post await it.
+        const pendingThreads = [];
+        let threadChain = Promise.resolve();
         let open = null;
         for (const item of accepted) {
             const n = norm(item.text);
             w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
             if (item.target !== 'bot' || !item.replyTo) continue;
-            try {
-                if (!open) open = (await db.getOpenAiViewerThreads(w.userId, 10)) || [];
-                const cont = continuationOf(open, w.streamId, item.bot, item.replyTo);
-                if (cont) { item.threadId = cont.id; cont.awaiting = item.replyTo; continue; }
-                if (item.threadSpec === 'new' && (s.max_open_threads ?? 3) > 0 && open.length < (s.max_open_threads ?? 3)) {
-                    const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind: 'bot_bot', participants: [item.bot, item.replyTo], topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.replyTo });
-                    item.threadId = t && t.id;
-                    if (t) open.unshift(t);
-                }
-            } catch { item.threadId = null; }
+            const ready = threadChain.then(async () => {
+                try {
+                    if (!open) open = (await db.getOpenAiViewerThreads(w.userId, 10)) || [];
+                    const cont = continuationOf(open, w.streamId, item.bot, item.replyTo);
+                    if (cont) { item.threadId = cont.id; cont.awaiting = item.replyTo; return; }
+                    if (item.threadSpec === 'new' && (s.max_open_threads ?? 3) > 0 && open.length < (s.max_open_threads ?? 3)) {
+                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind: 'bot_bot', participants: [item.bot, item.replyTo], topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.replyTo });
+                        item.threadId = t && t.id;
+                        if (t) open.unshift(t);
+                    }
+                } catch { item.threadId = null; }
+            });
+            threadChain = ready.catch(() => {});
+            item.threadReady = threadChain;
+            pendingThreads.push(item.threadReady);
         }
+        if (pendingThreads.length) await Promise.all(pendingThreads);
         return accepted.length;
     }
 
     async _post(w, line) {
         if (!w || w.stopped || w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused)) return;
+        // A bot-to-bot line waits here until its thread is known (continued or created), so a slow DB lookup by
+        // _acceptPlan can never let the scheduler post it with thread_id null.
+        if (line && line.threadReady) {
+            try { await line.threadReady; } catch { /* none */ }
+            if (w.stopped || w.paused) return;
+        }
         // Recheck the owner's pause state right before sending: a pause may have landed after this worker registered
         // (or while a line was queued), without this worker's cached settings knowing.
         try {
