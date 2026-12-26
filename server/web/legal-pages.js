@@ -17,11 +17,14 @@
  * The short addresses in any case (/Terms, /PRIVACY, /Dmca/ …) 301 to the lowercase one, the query kept: Live's own
  * routes matched them in any case before 12-24, and the shared handler only knows the lowercase names.
  *
- * One addition to the shared page: Live's look before first paint (openvibe-shared/look-boot, as on every other Live
+ * Two additions to the shared page. Live's look before first paint (openvibe-shared/look-boot, as on every other Live
  * page), so a person on a light theme does not see the dark fallback until the deferred theme-loader.js arrives.
+ * And the brand family's touch icon and manifest (server/web/brand-family.js complete()), which the shared page does
+ * not name: every Live page names the same favicon, touch icon and manifest at their revisions (plan 149).
  */
 const legal = require('openvibe-shared/legal');
 const lookBoot = require('openvibe-shared/look-boot');
+const brandFamily = require('./brand-family');
 
 const SITE = Object.freeze({ id: 'live', service: 'live', host: 'openvibe.live', name: 'OpenVibe.Live', profile: 'streaming' });
 
@@ -69,7 +72,7 @@ function register(app) {
     const shared = legal.handler(SITE);
     app.get(legal.PATHS, (req, res, next) => {
         const send = res.send.bind(res);
-        res.send = (body) => send(withLookBoot(body));
+        res.send = (body) => send(brandFamily.complete(withLookBoot(body)));
         shared(req, res, next);
     });
 }

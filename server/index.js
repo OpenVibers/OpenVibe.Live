@@ -718,6 +718,9 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
     // never the entire package, each with its own Content-Type.
     // The tab icons Shared serves by itself (server/web/shared-favicon.js), before the file list below.
     require('./web/shared-favicon').register(app);
+    // The app icons and manifest Shared builds (/shared/icons, /shared/manifest), and the old brand addresses that now
+    // answer Shared's bytes (server/web/brand-family.js): before the file list below and before the public/ files.
+    require('./web/brand-family').register(app);
     app.use('/shared', (req, res, next) => {
         const fileName = path.basename(req.path);
         const type = sharedFiles.typeOf(fileName);

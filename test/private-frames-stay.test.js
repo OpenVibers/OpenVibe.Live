@@ -6,6 +6,7 @@
  * (server/ai/llm.js), and the admin gets the day's cap beside today's use.
  *
  * Real ffmpeg on a 4-second video, the real frame pipeline; Media and OpenVibe.AI are stubbed at their edges.
+ * Without ffmpeg it is skipped, unless OV_REQUIRE_FFMPEG=1: CI's ffmpeg step runs it that way, so it never skips there.
  *
  *   node test/private-frames-stay.test.js
  */
@@ -32,6 +33,12 @@ delete process.env.AI_SERVICE;
 const quiet = console.log;
 console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
 console.warn = () => {};
+
+if (spawnSync('ffmpeg', ['-version']).status !== 0 || spawnSync('ffprobe', ['-version']).status !== 0) {
+    if (process.env.OV_REQUIRE_FFMPEG === '1') { console.error('private-frames-stay: required ffmpeg/ffprobe is missing'); process.exit(1); }
+    quiet('private-frames-stay: skipped (no ffmpeg/ffprobe)');
+    process.exit(0);
+}
 
 const db = require('../server/db/database');
 const media = require('../server/media-client');
