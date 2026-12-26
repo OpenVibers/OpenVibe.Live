@@ -1638,10 +1638,12 @@ async function presentRecording(vod) {
         const mine = Number(p.vod_id) === Number(vod.id);
         const st = mine ? null : await db.getVodAiState(p.vod_id).catch(() => null);
         const own = mine && vod.transcript_source !== 'live' ? vod.ai_transcript_json : (st && st.ai_transcript_json);
-        // Each part's lines keep their language: a full pass says the one it was registered in, live captions their own.
-        const passLang = own ? (mine ? captionLang(vod.transcript_lang) : captionLang(st && st.caption_publish_lang)) : null;
         try { rows = own ? JSON.parse(own) : []; } catch { rows = []; }
-        if (!rows.length) { rows = await liveTranscript(p.vod_id); if (rows.length) live = true; }
+        // Each part's lines keep their language: a full pass's lines say the one it was registered in; live captions
+        // that stand in for an empty pass carry only their own (an unknown one stays unknown, never the pass's).
+        let passLang = null;
+        if (rows.length) passLang = mine ? captionLang(vod.transcript_lang) : captionLang(st && st.caption_publish_lang);
+        else { rows = await liveTranscript(p.vod_id); if (rows.length) live = true; }
         for (const r of rows) {
             if (!r || !String(r.text || '').trim()) continue;
             const seg = { start: Math.round((p.start_sec + Number(r.start || 0)) * 100) / 100, end: r.end == null ? null : Math.round((p.start_sec + Number(r.end)) * 100) / 100, text: String(r.text).trim() };

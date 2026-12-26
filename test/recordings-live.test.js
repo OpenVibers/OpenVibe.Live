@@ -142,6 +142,25 @@ async function check(name, fn) {
         assert.ok(!('part' in v), 'not "part 1" any more');
     });
 
+    await check('joined-live-fallback-from-empty-full-pass: a discarded Spanish pass never tags the live line standing in', async () => {
+        const oldLinked = db.getTimelineByVod;
+        await raw.prepare('UPDATE vod_ai_state SET ai_transcript_json = ? WHERE vod_id = 7026').run('[]');
+        db.getTimelineByVod = async (id) => (Number(id) === 7026
+            ? [{ kind: 'speech', start_sec: 714, end_sec: 716, text: 'heard live', lang: 'auto' }] : []);
+        try {
+            const v = (await call('/api/vods/7025')).json.vod;
+            const segs = JSON.parse(v.ai_transcript_json);
+            assert.deepStrictEqual(segs.map((s) => [s.text, s.lang]), [['hello from part one', 'en'], ['heard live', undefined]],
+                'the empty pass\'s "es" stays with the pass; the live line\'s unknown language stays unknown');
+            assert.strictEqual(v.transcript_source, 'live');
+            assert.strictEqual(v.transcript_lang, 'en', 'only the lines that say a language name the track');
+        } finally {
+            db.getTimelineByVod = oldLinked;
+            await raw.prepare('UPDATE vod_ai_state SET ai_transcript_json = ? WHERE vod_id = 7026')
+                .run(JSON.stringify([{ start: 5, end: 7, text: 'and part two' }]));
+        }
+    });
+
     await check('its chapters are every part\'s, in the video\'s time', async () => {
         const m = await call('/api/vods/7025/memories');
         assert.deepStrictEqual(m.json.memories.map((x) => [x.offset_seconds, x.description]), [[72, 'birds in part one'], [869, 'robot in part two']]);
