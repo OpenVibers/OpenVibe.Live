@@ -6,6 +6,7 @@
 const assert = require('assert');
 const db = require('../server/db/database');
 const today = require('../server/rundown/today');
+const day = require('../server/rundown/day');
 
 (async () => {
     const now = Date.parse('2026-11-11T12:00:00Z');
@@ -20,6 +21,9 @@ const today = require('../server/rundown/today');
     assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 31 * 60000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 10 }), true, 'a new take after 30 minutes');
     assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 31 * 60000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 8 }), false, 'an older cursor never rewrites');
     assert.strictEqual(today.isDue({ generated_at: now - 1000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 9 }), true, 'a card from before this version is not a card');
+    assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 31 * 60000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 9, withheld: true }), true, 'a withheld card is rewritten after 30 minutes, new take or not');
+    assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 29 * 60000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 9, withheld: true }), false, 'but not before');
+    assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 31 * 60000, latest_take_id: 9 }, { now, total: 0, latest_take_id: null, withheld: true }), false, 'nor with no public take left');
 
     // ── Sampling: first and last of the day, no duplicates, up to 30 ──
     const items = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, title: `take ${i + 1}` }));
@@ -163,6 +167,108 @@ const today = require('../server/rundown/today');
     assert.strictEqual(await today.refresh(date, { now: now + 41 * 60000, ai: noAi }), null, 'refresh does not serve it either');
     assert.strictEqual(calls, 0, 'and asks no AI to rewrite it');
     assert.strictEqual(await db.getSetting(today.KEY(date)), before, 'the approved words are kept as stored, not rewritten');
+    // 12-22 recheck: a quiet day brings no newer take, so the withheld card used to stay gone for the rest of the day.
+    // Half an hour after the last write it is written again from the takes that are public now, and served.
+    const back = await today.refresh(date, { now: now + 62 * 60000, ai: async () => ({ headline: 'Fridges, still', summary: 'goosely stayed on the fridges.', highlights: [{ take_id: ids[0], line: 'A deleted take.' }, { take_id: ids[2], line: 'The last fridge take.' }] }) });
+    assert.ok(back, 'a withheld card is rewritten after the half hour, with no newer take');
+    assert.strictEqual(back.headline, 'Fridges, still');
+    assert.ok(!back.take_ids.includes(ids[0]), 'the rewrite reads only the takes that are public now');
+    assert.deepStrictEqual(back.highlights.map((h) => h.take_id), [ids[2]], 'a highlight of the deleted take is dropped');
+    assert.strictEqual((await today.get(date)).headline, 'Fridges, still', 'and the page has its Today card again');
+    assert.deepStrictEqual(await today.refresh(date, { now: now + 70 * 60000, ai: noAi }), await today.get(date), 'a served card waits for a newer take as before');
+    assert.strictEqual(calls, 0);
+
+    // 12-23: staff hide a whole episode (rundown_episodes.status 'hidden'); its takes stay 'live'. The card is withheld
+    // (highlightCredits), so the rewrite must read the takes the card may be served from, not the day list that still
+    // carries that episode: else every half hour the AI is fed the hidden episode, writes a card that is withheld again,
+    // and the Rundown has no Today card for the rest of the day.
+    const ann = await mk('annhidden', 'Ann');
+    const annStream = Number((await db.createStream({ user_id: ann, title: 'Builds', category: 'Science & Technology', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run(`INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Builds', ?, 'live')`, [annStream, ann, `${date} 17:00:00`]);
+    const annTake = Number((await db.get(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        VALUES (?, ?, NULL, 0, 40, 'Build', 'ann fixed a build live.', 'Ann take', 4, '[]', NULL, ?, 'live') RETURNING id`, [annStream, ann, `${date} 17:00:00`])).id);
+    const seen = [];
+    const writer = (headline) => async (_task, input) => { seen.push(input.takes.map((t) => t.take_id)); return { headline, summary: 'A day of fridges and builds.', highlights: [] }; };
+    const withAnn = await today.refresh(date, { now: now + 101 * 60000, ai: writer('Fridges and builds') });
+    assert.ok(withAnn.take_ids.includes(annTake), 'the new take is read');
+    assert.ok(await today.get(date), 'and the card is served');
+    await require('../server/rundown/read').hide('episode', annStream);
+    assert.strictEqual(await today.get(date), null, 'a hidden episode withholds the card');
+    const rewrittenWithout = await today.refresh(date, { now: now + 132 * 60000, ai: writer('Fridges only') });
+    assert.ok(!seen[seen.length - 1].includes(annTake), 'the AI is not given a take of the hidden episode');
+    assert.ok(rewrittenWithout && !rewrittenWithout.take_ids.includes(annTake), 'the rewrite leaves the hidden episode out');
+    assert.strictEqual((await today.get(date)).headline, 'Fridges only', 'and the card is served again');
+    const writes = seen.length;
+    await today.refresh(date, { now: now + 163 * 60000, ai: writer('Again') });
+    assert.strictEqual(seen.length, writes, 'no rewrite every half hour while the episode stays hidden');
+    // A failed check of the stored card's takes is not "withheld": the job writes nothing and the served card stays.
+    const dayMod = require('../server/rundown/day');
+    const realCredits = dayMod.highlightCredits;
+    const kept = await db.getSetting(today.KEY(date));
+    dayMod.highlightCredits = async (d, list) => (list.includes(annTake) ? realCredits(d, list) : Promise.reject(new Error('pool timeout')));
+    try {
+        await today.refresh(date, { now: now + 200 * 60000, ai: writer('From a failed lookup') }).catch(() => null);
+    } finally { dayMod.highlightCredits = realCredits; }
+    assert.strictEqual(seen.length, writes, 'a failed lookup asks the AI nothing');
+    assert.strictEqual(await db.getSetting(today.KEY(date)), kept, 'and the served card is not rewritten');
+    assert.strictEqual((await today.get(date)).headline, 'Fridges only');
+
+
+    // 12-23 review: 400 takes of an episode staff hid, then the day's one public take. The fetch stops at 400, so the
+    // hidden takes filled it: takesFor said takes [] and total 1, and half an hour later the job sent the AI an empty
+    // list and stored a card with no take_ids that no reader got, paying again every half hour. The day's own query
+    // leaves a hidden episode's takes out, before its LIMIT and in its COUNT, for the guest timeline as well (point 4).
+    const busy = '2026-11-12';
+    const bo = await mk('busyhidden', 'Bo');
+    const boStream = Number((await db.createStream({ user_id: bo, title: 'Marathon', category: 'Science & Technology', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run(`INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Marathon', ?, 'live')`, [boStream, bo, `${busy} 01:00:00`]);
+    await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        SELECT ?, ?, NULL, g * 10, g * 10 + 5, 'Lap ' || g, 'bo ran lap ' || g || '.', NULL, 3, '[]', NULL,
+            '${busy} 0' || (1 + g / 3600) || ':' || LPAD(CAST((g / 60) % 60 AS text), 2, '0') || ':' || LPAD(CAST(g % 60 AS text), 2, '0'), 'live'
+        FROM generate_series(0, 399) AS g`, [boStream, bo]);
+    const cy = await mk('cypublic', 'Cy');
+    const cyStream = Number((await db.createStream({ user_id: cy, title: 'Evening', category: 'Science & Technology', protocol: 'rtmp' })).lastInsertRowid);
+    const cyTake = Number((await db.get(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        VALUES (?, ?, NULL, 0, 40, 'Evening', 'cy talked about the evening.', 'Cy take', 4, '[]', NULL, ?, 'live') RETURNING id`, [cyStream, cy, `${busy} 20:00:00`])).id);
+    const busyInputs = [];
+    const busyWriter = (headline) => async (_task, input) => { busyInputs.push(input.takes.map((t) => t.take_id)); return { headline, summary: 'A long day of laps.', highlights: [] }; };
+    const first = await today.refresh(busy, { now, ai: busyWriter('Laps') });
+    assert.strictEqual(first.take_count, 401, 'every take counts while the episode is public');
+    assert.ok(await today.get(busy), 'and the card is served');
+    const guestBefore = await day.getDay(busy, { offset: 0, limit: 100 });
+    assert.strictEqual(guestBefore.timeline.total, 401);
+    await require('../server/rundown/read').hide('episode', boStream);
+    assert.strictEqual(await today.get(busy), null, 'the hidden episode withholds the card');
+    const guest = await day.getDay(busy, { offset: 0, limit: 100 });
+    assert.strictEqual(guest.timeline.total, 1, "a guest's day timeline counts only the public take");
+    assert.deepStrictEqual(guest.timeline.items.map((t) => t.id), [cyTake], "and lists none of the hidden episode's takes");
+    const own = await day.dayData(busy, { viewer: { userId: bo }, offset: 0, limit: 100 });
+    assert.deepStrictEqual(own.all.map((t) => t.id), [cyTake], 'staff hid it: its streamer does not get it back on the day page either');
+    assert.deepStrictEqual(await today.takesFor(busy).then((r) => [r.takes.map((t) => t.id), r.total]), [[cyTake], 1],
+        'the 400-take fetch is filled with servable takes, not with the hidden episode');
+    const busyBack = await today.refresh(busy, { now: now + 31 * 60000, ai: busyWriter('Evening') });
+    assert.deepStrictEqual(busyInputs[busyInputs.length - 1], [cyTake], 'the AI is given the public take, not an empty list');
+    assert.deepStrictEqual(busyBack.take_ids, [cyTake]);
+    assert.strictEqual((await today.get(busy)).headline, 'Evening', 'and readers have the card again');
+
+    // A take hidden between the day read and the check (two calls at once): no take is left to write from. Nothing is
+    // sent and nothing stored, even though the count still says a public take exists past the 400 fetched.
+    const race = '2026-11-13';
+    const dy = await mk('dyrace', 'Dy');
+    const dyStream = Number((await db.createStream({ user_id: dy, title: 'Race', category: 'Science & Technology', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run(`INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Race', ?, 'live')`, [dyStream, dy, `${race} 01:00:00`]);
+    await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        SELECT ?, ?, NULL, g * 10, g * 10 + 5, 'Lap ' || g, 'dy ran lap ' || g || '.', NULL, 3, '[]', NULL,
+            '${race} 0' || (1 + g / 3600) || ':' || LPAD(CAST((g / 60) % 60 AS text), 2, '0') || ':' || LPAD(CAST(g % 60 AS text), 2, '0'), 'live'
+        FROM generate_series(0, 400) AS g`, [dyStream, dy]);
+    const credits = day.highlightCredits;
+    let raceAi = 0;
+    day.highlightCredits = async (d, list) => { await db.run("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ?", [dyStream]); return credits(d, list); };
+    try {
+        assert.strictEqual(await today.refresh(race, { now, ai: async () => { raceAi++; return { headline: 'Race', summary: 'Laps.', highlights: [] }; } }), null, 'no card');
+    } finally { day.highlightCredits = credits; }
+    assert.strictEqual(raceAi, 0, 'an empty list of takes is never sent to the AI');
+    assert.strictEqual(await db.getSetting(today.KEY(race)), null, 'and no card without takes is stored');
 
     console.log('rundown today card: cadence, storage, filter and render OK');
 })().catch((e) => { console.error(e); process.exit(1); });

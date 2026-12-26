@@ -67,44 +67,128 @@ function renamable(clip, sources) {
     return isPlaceholder(clip.title, sources) || !!clip.auto_generated;
 }
 
-/**
- * What was said inside a clip's window, for a clip with no overview: the transcript of the video it was cut from (its
- * full pass, else the captions heard live), the lines overlapping the window, and the stream it came from. A clip in a
- * recording's time (time_base 'recording') is read from the part its window starts in.
- */
-async function windowSummary(clip, stream) {
-    let vodId = clip.vod_id;
-    let a = Number(clip.start_time) || 0;
-    let b = Number(clip.end_time) || a + (Number(clip.duration_seconds) || 30);
-    if (clip.time_base === 'recording' && vodId) {
-        try {
-            const first = await media.getVod(vodId);
-            const parts = (first && first.recording && first.recording.parts) || [];
-            const p = parts.find((x) => a * 1000 >= Number(x.start_ms) && a * 1000 < Number(x.start_ms) + Number(x.duration_ms));
-            if (p) { vodId = p.vod_id; a -= Number(p.start_ms) / 1000; b -= Number(p.start_ms) / 1000; }
-        } catch { /* read as the first part */ }
+/** Resolve the requested clip time into half-open windows on its playable VOD parts. */
+async function clipWindow(clip, stream, win, mayReadVod) {
+    const start = Number(clip.start_time) || 0;
+    // A requested window never reaches outside the clip itself: its own extent (end - start, and its
+    // duration when Media knows one), the smaller when both are known, nothing when neither is.
+    const extent = Math.min(...[Number(clip.end_time) - start, Number(clip.duration_seconds ?? clip.duration)]
+        .filter((n) => Number.isFinite(n) && n > 0));
+    const inClip = (v) => Math.min(Math.max(0, Number(v) || 0), Number.isFinite(extent) ? extent : 0);
+    const a = win ? start + inClip(win.a) : start;
+    const b = win ? start + inClip(win.b)
+        : Number(clip.end_time) || a + (Number(clip.duration_seconds ?? clip.duration) || 30);
+    const slices = [];
+    const middle = (a + b) / 2;
+    if (!(b > a)) return { stream, slices, middle };
+
+    const vod = clip.vod_id ? await media.getVod(clip.vod_id).catch(() => null) : null;
+    // Renaming the clip doesn't itself grant access to a now-private source.
+    if (clip.vod_id && mayReadVod && (!vod || !await Promise.resolve().then(() => mayReadVod(vod)).catch(() => false))) {
+        return { stream: null, slices, middle, unavailable: true };
     }
-    let lines = [];
-    if (vodId) {
-        try {
-            const st = await db.getVodAiState(vodId);
-            lines = st && st.ai_transcript_json ? JSON.parse(st.ai_transcript_json) : [];
-        } catch { lines = []; }
-        if (!lines.length) {
-            try {
-                const history = require('../streaming/stream-history');
-                const offset = (await history.vodOffsets([vodId])).get(Number(vodId)) || 0;
-                lines = (await db.getTimelineByVod(vodId)).filter((r) => r.kind === 'speech')
-                    .map((r) => ({ start: history.vodTime(r.start_sec, offset), end: r.end_sec == null ? null : history.vodTime(r.end_sec, offset), text: r.text }));
-            } catch { lines = []; }
+    if (!stream && clip.stream_id) stream = await db.getStreamById(clip.stream_id).catch(() => null);
+    if (!stream && vod?.stream_id) stream = await db.getStreamById(vod.stream_id).catch(() => null);
+    if (stream?.id && vod?.stream_id && Number(stream.id) !== Number(vod.stream_id)) return { stream: null, slices, middle, unavailable: true };
+
+    const num = (n) => n != null && String(n).trim() !== '' && Number.isFinite(Number(n)) ? Number(n) : null;
+    const add = (vodId, start, duration, offset = null, firstCue = offset) => {
+        if (!(duration > 0) || start == null || start < 0) return;
+        const from = Math.max(0, a - start);
+        const to = Math.min(duration, b - start);
+        if (to > from) slices.push({ vodId, start, duration, from, to, offset: offset != null && offset >= 0 ? offset : null, firstCue });
+    };
+    const joined = clip.time_base === 'recording';
+    const rec = vod?.recording;
+    const sibling = Array.isArray(rec?.parts) ? rec.parts.find((p) => Number(p.vod_id) === Number(clip.vod_id)) : null;
+    if (joined && rec && Number(rec.vod_id) === Number(clip.vod_id) && rec.parts?.length) {
+        const parts = await require('../streaming/recordings').presentParts(rec).catch(() => []);
+        // Inspect even the parts before the trim. A cue may carry into the trim only through
+        // parts continuous on both clocks, never across an omitted part or a real stream gap.
+        const ms = (seconds) => Math.round(seconds * 1000);
+        let previous = null;
+        for (const p of [...parts].sort((x, y) => x.start_sec - y.start_sec)) {
+            const start = num(p.start_sec), duration = num(p.duration_sec), offset = num(p.stream_offset_sec);
+            if (start == null || start < 0 || !(duration > 0) || offset == null || offset < 0) {
+                add(p.vod_id, start, duration, offset);
+                previous = null;
+                continue;
+            }
+            const contiguous = previous && !(Number(p.gap_before_sec) > 0) &&
+                ms(start) === previous.end && ms(offset) === previous.streamEnd;
+            const firstCue = contiguous ? previous.firstCue : offset;
+            add(p.vod_id, start, duration, offset, firstCue);
+            previous = { end: ms(start + duration), streamEnd: ms(offset + duration), firstCue };
         }
+    } else if (clip.vod_id && (!joined || sibling)) {
+        const part = await require('../streaming/stream-history').partForVod(clip.vod_id).catch(() => null);
+        const sameStream = part && stream?.id && Number(part.stream_id) === Number(stream.id);
+        const recordedOffset = num(sibling?.stream_offset_ms);
+        const offset = recordedOffset == null ? sameStream ? num(part.at) : null : recordedOffset / 1000;
+        const partEnd = sameStream ? num(part.end) : null;
+        const bounds = [num(vod?.part_duration_seconds ?? vod?.duration_seconds ?? vod?.duration),
+            num(sibling?.duration_ms) == null ? null : num(sibling.duration_ms) / 1000,
+            partEnd == null || offset == null ? null : partEnd - offset].filter((n) => n != null && n > 0);
+        const duration = Math.min(...bounds);
+        // An old clip's stored part-local bounds still let it use that part's
+        // transcript; don't assume a stream clock without a finite playable bound.
+        add(clip.vod_id, 0, duration, Number.isFinite(duration) ? offset : null);
+    } else if (!clip.vod_id && !joined && stream) {
+        add(null, 0, Infinity, 0);
     }
-    const said = (Array.isArray(lines) ? lines : [])
-        .filter((l) => l && String(l.text || '').trim() && Number(l.start) < b && (l.end == null ? Number(l.start) + 5 : Number(l.end)) > a)
-        .map((l) => String(l.text).trim()).join(' ').replace(/\s+/g, ' ').slice(0, 400);
+    return { stream, slices: slices.sort((x, y) => x.start - y.start), middle };
+}
+
+async function windowSummary(clip, stream, win = null, view = null) {
+    const { stream: source, slices } = view || await clipWindow(clip, stream, win);
+    const cues = [];
+    const addCues = (rows, part, offset, earliest) => {
+        if (!Array.isArray(rows)) return 0;
+        const before = cues.length;
+        for (const row of rows) {
+            if (!row || row.start == null) continue;
+            const start = Number(row.start) - offset;
+            const end = row.end == null ? start + 5 : Number(row.end) - offset;
+            const text = String(row.text || '').replace(/\s+/g, ' ').trim();
+            if (!text || !Number.isFinite(start) || !Number.isFinite(end) ||
+                start < earliest || start >= part.to || Math.min(end, part.duration) <= Math.max(start, part.from)) continue;
+            cues.push({ start: part.start + start, end: part.start + end, text });
+        }
+        return cues.length - before;
+    };
+    for (const p of slices) {
+        if (p.vodId) {
+            try {
+                const state = await db.getVodAiState(p.vodId);
+                const rows = state?.ai_transcript_json ? JSON.parse(state.ai_transcript_json) : [];
+                // Prefer this part's own transcript, but only if it actually covers this trim.
+                if (addCues(rows, p, 0, 0)) continue;
+            } catch { /* use Live's speech for this part */ }
+        }
+        if (p.offset == null || (!source?.id && !p.vodId)) continue;
+        try {
+            // Stamped VOD rows and late, unstamped live rows are in the same stream timeline.
+            // Read only overlapping cues whose start belongs to this continuous recorded span.
+            const rows = await db.getTimelineSpeechInWindow({
+                streamId: source?.id, vodId: p.vodId, from: p.offset + p.from, to: p.offset + p.to, firstCue: p.firstCue,
+            });
+            addCues(rows?.map((r) => ({ start: r.start_sec, end: r.end_sec, text: r.text })), p, p.offset, p.firstCue - p.offset);
+        } catch { /* speech is optional */ }
+    }
+    const seen = new Map();
+    let said = '';
+    for (const cue of cues.sort((a, b) => a.start - b.start)) {
+        // A single cue spanning a join can be returned for both slices (or be in the VOD transcript).
+        // Preserve repeats at distinct, nonoverlapping times.
+        if (seen.get(cue.text) > cue.start) continue;
+        seen.set(cue.text, cue.end);
+        said = (said ? said + ' ' + cue.text : cue.text).slice(0, 400);
+        if (said.length === 400) break;
+    }
     return [
-        said ? `Said in the clip: "${said}"` : 'A short moment with nothing said.',
-        stream && stream.title ? `From the stream "${String(stream.title).replace(/\s+/g, ' ').slice(0, 80)}"${stream.category ? ` (${stream.category})` : ''}.` : '',
+        said ? 'Said in the clip: "' + said + '"' : 'A short moment with nothing said.',
+        source?.title ? 'From the stream "' + String(source.title).replace(/\s+/g, ' ').slice(0, 80) + '"' +
+            (source.category ? ' (' + source.category + ')' : '') + '.' : '',
     ].filter(Boolean).join(' ').slice(0, 1000);
 }
 
@@ -187,4 +271,103 @@ function start() {
     require('../utils/jobs').every('ai-clip-titles', SWEEP_MS, () => titleClips(), { initialDelayMs: 90_000, jitterMs: 20_000 });
 }
 
-module.exports = { isPlaceholder, renamable, sourceTitles, summaryOf, windowSummary, titleClips, soon, start, BATCH };
+/** Frames and chat use each selected half-open playable slice, never the wall clock gap. */
+async function buildAssistContext(clip, stream, a, b, view = null) {
+    const win = { a, b };
+    const mapped = view || await clipWindow(clip, stream, win);
+    const source = mapped.stream;
+    const text = [await windowSummary(clip, source, win, mapped).catch(() => '')];
+    const playable = mapped.slices.filter((p) => p.offset != null);
+    if (!source?.id || !playable.length) return text.filter(Boolean).join('\n');
+
+    let frame = '', nearest = Infinity;
+    for (const p of playable) {
+        const from = p.offset + p.from, to = p.offset + p.to;
+        try {
+            const rows = await db.getStreamMemoriesInRange(source.id, from, to);
+            for (const f of rows || []) {
+                const t = f.offset_seconds == null ? NaN : Number(f.offset_seconds);
+                const delta = Math.abs(p.start + t - p.offset - mapped.middle);
+                if (t >= from && t < to && delta < nearest && f.description) {
+                    nearest = delta;
+                    frame = String(f.description).replace(/\s+/g, ' ').trim().slice(0, 300);
+                }
+            }
+        } catch { /* frames are optional */ }
+    }
+    if (frame) text.push('On screen: ' + frame);
+    const stamp = String(source.started_at || '').replace(' ', 'T');
+    const started = Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(stamp) ? stamp : stamp + 'Z');
+    if (Number.isFinite(started)) {
+        const read = require('../chat/chat-reads').streamMessagesInWindow;
+        const parts = await Promise.all(playable.slice(0, 8).map((p) =>
+            read(Number(source.id), started + (p.offset + p.from) * 1000, started + (p.offset + p.to) * 1000)));
+        const chat = parts.flat().slice(0, 8).map((m) => String(m.message || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean).join(' · ').slice(0, 400);
+        if (chat) text.push('Chat in the clip: ' + chat);
+    }
+    return text.filter(Boolean).join('\n').slice(0, 1500);
+}
+
+/** Maker or the one channel owner resolved by Save, not all candidate owner IDs. */
+function canAssist(userId, clip, channelOwnerId = null) {
+    if (userId == null || !clip) return false;
+    const eq = (v) => v != null && String(v) === String(userId);
+    return eq(clip.user_id) || eq(channelOwnerId);
+}
+
+const ASSIST_LIMIT = 12;                 // improved titles per person per hour
+const ASSIST_WINDOW_MS = 3600_000;
+const assistHits = new Map();
+function consumeTitleAssist(userId) {
+    const key = String(userId);
+    const t = Date.now();
+    // Forget everyone whose last ask has left the window, so the map holds only the past hour's askers.
+    for (const [k, hits] of assistHits) if (!hits.length || t - hits[hits.length - 1] >= ASSIST_WINDOW_MS) assistHits.delete(k);
+    const arr = (assistHits.get(key) || []).filter((x) => t - x < ASSIST_WINDOW_MS);
+    if (arr.length >= ASSIST_LIMIT) { assistHits.set(key, arr); return false; }
+    arr.push(t);
+    assistHits.set(key, arr);
+    return true;
+}
+function resetTitleAssist() { assistHits.clear(); }
+function trackedTitleAssists() { return assistHits.size; }
+
+/** One dialog click: rewrite the maker's draft (or propose one) from the clip's context through
+ *  OpenVibe.AI's live.clip.title template. Returns { title } (unchanged:true when the draft itself was
+ *  the safe answer), or null when the AI is resting/unavailable. Throws coded 403/429 errors. */
+async function assistTitle({ clip, stream = null, userId, draft = '', a = 0, b = null, channelOwnerId = null, mayReadVod = null }) {
+    if (!canAssist(userId, clip, channelOwnerId)) {
+        const err = new Error('not your clip to title'); err.status = 403; err.code = 'clip.title_assist_forbidden'; throw err;
+    }
+    // Live's own AI admission (the same gate every other dispatch honours): AI off or the spend budget
+    // spent answers resting, before any quota is burned or any run is dispatched.
+    const aiAnalysis = require('./ai-analysis');
+    if (!(await aiAnalysis.sharedKeyReady())) return null;
+    const { structured } = require('./ai-service');
+    b ??= Number(clip.duration_seconds ?? clip.duration) || 0;
+    const view = await clipWindow(clip, stream, { a, b }, mayReadVod);
+    // A source the person may not read is refused before it costs them one of their hourly asks.
+    if (view.unavailable) return null;
+    // What the AI noted of a stream (its moments, transcript) goes private with its recording
+    // (media-proxy/hidden-streams.js): only the stream's own streamer still has it read for them.
+    const sid = view.stream?.id;
+    if (sid && String(view.stream.user_id) !== String(userId) &&
+        await require('../media-proxy/hidden-streams').isHidden(sid).catch(() => true)) return null;
+    if (!consumeTitleAssist(userId)) {
+        const err = new Error('title assist rate limit'); err.status = 429; err.code = 'clip.title_assist_rate'; throw err;
+    }
+    const context = await buildAssistContext(clip, stream, a, b, view);
+    const out = await structured('live.clip.title', { draft: String(draft || '').slice(0, 200), context },
+        { meter: { kind: 'clip_title_assist', role: 'legacy', ownerUserId: userId } });
+    let title = out && typeof out.title === 'string'
+        ? out.title.replace(/^["'`\s]+/, '').replace(/["'`.\s]+$/, '').replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+    if (title && containsCoreSlur(title)) title = '';
+    if (!title) {
+        const fallback = String(draft || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        return fallback ? { title: fallback, unchanged: true } : null;
+    }
+    return { title };
+}
+
+module.exports = { isPlaceholder, renamable, sourceTitles, summaryOf, windowSummary, titleClips, soon, start, BATCH, buildAssistContext, canAssist, assistTitle, consumeTitleAssist, resetTitleAssist, trackedTitleAssists, ASSIST_LIMIT };

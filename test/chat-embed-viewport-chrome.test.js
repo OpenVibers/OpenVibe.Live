@@ -23,6 +23,8 @@ const chat = http.createServer((req, res) => {
     if (url.pathname !== '/embed/app') { res.writeHead(404); return res.end(); }
     send(res, 'text/html', '<!doctype html><meta charset="utf-8"><style>body{margin:0}form{position:fixed;bottom:8px}</style>' +
         '<form><label>Chat <input></label></form><script>const host=' + JSON.stringify(base) + ';' +
+        // Shared 4.508 waits for the current frame's bootstrap before its room hello.
+        'parent.postMessage({type:"ov-chat-hello",path:"/embed/app"},host);' +
         'parent.postMessage({type:"ov-chat-hello",path:"/vibe"},host);' +
         'const size=()=>parent.postMessage({type:"fixture-composer",bottom:document.querySelector("form").getBoundingClientRect().bottom},host);' +
         'addEventListener("resize",size);size();</script>');

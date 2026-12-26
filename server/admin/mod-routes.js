@@ -25,7 +25,7 @@
  * POST   /api/mod/ip-approval/:channelId/approve  - Approve all messages from an IP
  * POST   /api/mod/ip-approval/:channelId/deny     - Deny all messages from an IP
  * POST   /api/mod/ip-approval/:channelId/review   - Review a single pending message
- * GET    /api/mod/transcript-flags            - Flagged speech: windows the hard floor flagged (admin/transcript-flags.js)
+ * GET    /api/mod/transcript-flags            - Flagged speech: windows the hard floor flagged, and refused summaries (admin/transcript-flags.js)
  * POST   /api/mod/transcript-flags/:id        - Staff looked: { status: 'cleared' | 'handled' | 'open' }
  */
 const express = require('express');
