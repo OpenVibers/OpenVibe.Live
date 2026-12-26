@@ -796,8 +796,9 @@ class AiViewersEngineV3 {
             // Only the scene producer's cue (scene-moments.js: the live frame's description and tags changed since the
             // last one this worker saw, the first one a silent baseline) invites a reaction. Asked only while the tail
             // carries a memory, so 'see' off or resting (context.seenBlock) never looks.
-            const sceneChanged = !!(s.react_to_scene_changes && tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId
-                && await this._sceneSource(w).poll(w.stream));
+            const sceneCue = s.react_to_scene_changes && tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId
+                ? await this._sceneSource(w).poll(w.stream) : null;
+            const sceneChanged = !!sceneCue;
             if (!await this._stillOwned(w)) return;
             const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
             const changed = tail.hash !== w.lastVolatileHash;
@@ -806,7 +807,14 @@ class AiViewersEngineV3 {
             w.lastVolatileHash = tail.hash;
             if (tail.delta.memoryId) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
-            if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
+            let tailCarries = tail.carries || ['hear', 'see'];
+            if (sceneChanged && !w.intents.length) {
+                // The tail shows the newest memory of any source (a cached thumbnail can follow the live frame), the cue
+                // is the live frame that changed: the invitation is about that frame, shown in the tail's picture slot.
+                const bound = context.bindScene(tail, sceneCue);
+                volatileText = bound.text + '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
+                tailCarries = bound.carries;
+            }
             if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
 
             if (!await this._stillOwned(w)) return;
@@ -826,7 +834,7 @@ class AiViewersEngineV3 {
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; },
-                carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
+                carries: [...new Set([...(stable.carries || ['hear', 'see']), ...tailCarries])],
                 prepareVolatile: (fence) => this._prepareDirectorText(w, volatileText, () => this._maySendFor(w), admit, fence),
             });
             const waitMs = this._settleRun(w, ticket, attempt);
@@ -1293,7 +1301,7 @@ class AiViewersEngineV3 {
         const res = await director.plan({
             stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w),
             ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
-            carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
+            carries: [...new Set([...(stable.carries || ['hear', 'see']), ...tailCarries])],
             guard: live, prepareVolatile: async (fence) => {
                 const prepared = await this._prepareDirectorText(w, tail.text, live, null, fence);
                 volatileText = prepared ?? tail.text;
