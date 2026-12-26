@@ -512,14 +512,17 @@ async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents
             return { status: 409, body: { error: `This request was paid before, and the month it bought ended on ${String(sub.current_period_end).slice(0, 10)}. Nothing was charged now; subscribe again to buy a month.`, expired: true, current_period_end: sub.current_period_end } };
         }
         if (!replayed) {
-            // Sub alert on the streamer's PowerChat overlay, keyed by the Billing transaction.
-            try {
-                await require('../integrations/powerchat-platform').forwardSubscription(streamer.id, {
-                    subscriberName: req.user.display_name || req.user.username || 'Someone',
-                    externalId: `sub-billing:${out.transaction ? out.transaction.id : sub.id}`, tier: '1',
-                    isResub: !!(out.transaction && out.transaction.metadata && out.transaction.metadata.renewal),
-                });
-            } catch { /* non-critical */ }
+            // Sub alert on the streamer's PowerChat overlay, keyed by the Billing transaction (the same id
+            // Billing's settled event uses in billing-events.js, so a repeat of this alert is deduped). Not awaited:
+            // PowerChat's retries (429 Retry-After waits) or an answer that never comes must hold neither the overlay
+            // feed's alert nor the buyer's answer, whose Vibes are spent by now.
+            const pc = require('../integrations/powerchat-platform');
+            const txMeta = (out.transaction && out.transaction.metadata) || {};
+            Promise.resolve().then(() => pc.forwardSubscription(streamer.id, {
+                subscriberName: req.user.display_name || req.user.username || 'Someone',
+                externalId: pc.billingExternalId(out.transaction ? out.transaction.id : sub.id), tier: String(txMeta.tier || sub.tier || 1),
+                isResub: !!txMeta.renewal,
+            })).catch(() => { /* non-critical */ });
             // The overlay alert feed: "X subscribed", keyed by the same Billing transaction.
             try {
                 await require('../overlay/overlay-alerts').emit({
