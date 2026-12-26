@@ -5,10 +5,10 @@
  * so a database migrated through main's 0084 (0083_rundown_picture_identity and 0084_rundown_picture_charges_backfill,
  * #1705) must still take them: 0085_channel_ai_config_vision_unset (was 0083, before that 0080) and
  * 0086_ai_usage_run_holds (was 0084, before that 0081).
- * The scene moments' two (#1655) number after main's 0092 (0087_transcript_flag_reason … 0090_stream_media_seen_copied,
- * 0091_ai_usage_service_tier, 0092_streams_broadcast_global_card): 0093_stream_memories_source (was 0091, 0087, 0082,
- * 0080) and 0094_channels_ai_derivation_generation (was 0092, 0088, 0083, 0081); a database migrated through 0092 takes
- * both.
+ * The scene moments' two (#1655) number after main's 0093 (0087_transcript_flag_reason … 0090_stream_media_seen_copied,
+ * 0091_ai_usage_service_tier, 0092_streams_broadcast_global_card, 0093_rundown_view_refs): 0094_stream_memories_source
+ * (was 0093, 0091, 0087, 0082, 0080) and 0095_channels_ai_derivation_generation (was 0094, 0092, 0088, 0083, 0081); a
+ * database migrated through 0093 takes both.
  *
  *   node test/ai-viewers-migrations-order.test.js
  */
@@ -62,12 +62,12 @@ async function migratedThrough(before, pending, check) {
     });
 
     // The scene moments' two: only the files numbered below them are copied first, so a later migration changes nothing here.
-    const upToScenes = fs.readdirSync(DIR).filter((f) => f.endsWith('.sql') && f < '0095').sort();
+    const upToScenes = fs.readdirSync(DIR).filter((f) => f.endsWith('.sql') && f < '0096').sort();
     const scenes = upToScenes.filter((f) => SCENES.some((n) => f.endsWith(`_${n}.sql`)));
-    assert.deepStrictEqual(scenes, ['0093_stream_memories_source.sql', '0094_channels_ai_derivation_generation.sql'], 'the two scene moments migrations, in order');
+    assert.deepStrictEqual(scenes, ['0094_stream_memories_source.sql', '0095_channels_ai_derivation_generation.sql'], 'the two scene moments migrations, in order');
     const beforeScenes = upToScenes.filter((f) => f < scenes[0]);
-    assert.deepStrictEqual(upToScenes.filter((f) => f >= scenes[0]), scenes, 'nothing else numbers 0093 or 0094');
-    for (const f of ['0087_transcript_flag_reason.sql', '0088_ai_overview_review.sql', '0089_rundown_ai_jobs_episodes.sql', '0090_stream_media_seen_copied.sql', '0091_ai_usage_service_tier.sql', '0092_streams_broadcast_global_card.sql']) {
+    assert.deepStrictEqual(upToScenes.filter((f) => f >= scenes[0]), scenes, 'nothing else numbers 0094 or 0095');
+    for (const f of ['0087_transcript_flag_reason.sql', '0088_ai_overview_review.sql', '0089_rundown_ai_jobs_episodes.sql', '0090_stream_media_seen_copied.sql', '0091_ai_usage_service_tier.sql', '0092_streams_broadcast_global_card.sql', '0093_rundown_view_refs.sql']) {
         assert.ok(beforeScenes.includes(f), `main's ${f} is among the ones already run`);
     }
     const sceneIds = upToScenes.map((f) => f.slice(0, 4));
@@ -78,5 +78,5 @@ async function migratedThrough(before, pending, check) {
         const [gen] = await db.many("SELECT column_default FROM information_schema.columns WHERE table_name = 'channels' AND column_name = 'ai_derivation_generation'");
         assert.ok(gen && String(gen.column_default) === '1', 'channels carries its consent generation');
     });
-    console.log('ai-viewers-migrations-order: the AI viewers migrations number after main\'s 0084 and the scene moments ones after main\'s 0092, and each apply on a database migrated through the one before');
+    console.log('ai-viewers-migrations-order: the AI viewers migrations number after main\'s 0084 and the scene moments ones after main\'s 0093, and each apply on a database migrated through the one before');
 })().catch((e) => { console.error(e); process.exit(1); });

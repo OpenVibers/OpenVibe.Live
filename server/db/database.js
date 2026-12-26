@@ -754,6 +754,30 @@ const CURRENT_ANNOUNCE = `${CURRENT_SLOT_PART}
 // payload), but a newer published part still fences it from the shared slot checks.
 const CURRENT_INGEST = CURRENT_SLOT_PART;
 
+// Ordinary current stream for a director run: never an unlisted one (no AI on it, migration 0078).
+// Style additionally needs positive publication, the non-agent public surface and an explicitly consenting owner.
+async function getCurrentViewerDirectorStream(streamId, userId) {
+    const row = await get(`SELECT s.id, s.started_at, s.broadcast_id, kill.value AS kill_value, kill.type AS kill_type,
+           (c.ai_derivation_enabled = 1 AND
+            (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal')) AND
+            NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id) AND
+            (s.media_seen_at IS NOT NULL OR EXISTS (
+                SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'))) AS style_allowed
+        FROM streams s
+        JOIN users u ON u.id = s.user_id AND u.is_banned = 0 AND u.deleted_at IS NULL
+        LEFT JOIN channels c ON c.user_id = s.user_id
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        LEFT JOIN site_settings kill ON kill.key = 'ai_viewers_enabled'
+        WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE} AND ${listedSql('s')}
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id
+                          AND (a.visibility <> 'public' OR a.curtain_up <> 0))`, [streamId, userId]);
+    if (!row) return null;
+    // Read Kill in the same final snapshot as publication and consent, rather
+    // than inserting a separate await after one of the other guards had passed.
+    const { kill_value: value, kill_type: type, ...current } = row;
+    return [false, 'false', 0, '0'].includes(decodeSetting({ value, type })) ? null : current;
+}
+
 // Style input needs positive media publication and a current, consenting normal channel.
 // Reuse the announcement path's reservation and superseded-slot fence; a native
 // row is not published until media arrived, even if it was already marked is_live.
@@ -3993,7 +4017,10 @@ async function storeSecret(key) {
 async function getSetting(key) {
     const secret = await storeSecret(key);
     if (secret !== undefined) return secret;
-    const row = await get('SELECT * FROM site_settings WHERE key = ?', [key]);
+    return decodeSetting(await get('SELECT * FROM site_settings WHERE key = ?', [key]));
+}
+
+function decodeSetting(row) {
     if (!row) return null;
     switch (row.type) {
         case 'number': return Number(row.value);
@@ -5364,7 +5391,7 @@ module.exports = {
     getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, lockManagedStreamPublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentSceneStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, lockManagedStreamPublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentSceneStream, getCurrentPublishedStyleBroadcast, getCurrentViewerDirectorStream, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, setStreamMemoryThumbnail, lockCurrentSceneStream, getStreamMemories, getLatestStreamMemory, getLatestLiveStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     holdOverviewReview, getHeldReviewsWithoutFlag, getHeldReviews, getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
