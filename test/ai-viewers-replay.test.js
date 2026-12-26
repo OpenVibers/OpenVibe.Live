@@ -125,7 +125,11 @@ test('same unit input and seed exercise real old-main behavior deterministically
     assert.ok(first.report.planner_calls >= 2, 'the real engine asked the stub director');
     assert.ok(first.report.metrics.lines > 1, 'the real engine posted scheduled lines');
     assert.ok(first.report.metrics.repeated_topics.count > 0, 'fixed plans exercise the old repetitive purple-lighting behavior');
-    assert.ok(first.report.metrics.bot_echo.count > 0, 'fixed plans exercise bot echoes');
+    // Every fixed plan offers a bot-to-bot agreement. Older engines post some (scored as echoes); since the
+    // bot-chatter change (bot_to_bot_ratio 0.1) the engine refuses them, and the report says so, not a silent zero.
+    const refusedEcho = ['bot-to-bot ratio', 'agree-reply'].reduce((n, r) => n + (first.report.engine_skipped_lines[r] || 0), 0);
+    assert.ok(first.report.metrics.bot_echo.count + refusedEcho > 0,
+        'fixed plans exercise bot echoes: ' + JSON.stringify(first.report.engine_skipped_lines));
     assert.ok(first.emitted.every(({ at_ms }) => at_ms >= 0 && at_ms < unit.duration_ms));
 });
 

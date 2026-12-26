@@ -19,7 +19,9 @@ node scripts/ai-viewers-replay.js \
 
 Run the command from the harness checkout. Compare the fixture fingerprint,
 seed, and model stub across reports; the engine source fingerprint should
-change when comparing different implementations. A public capture normally
+change when comparing different implementations. `engine_skipped_lines` counts
+the planned lines the engine's own checks refused, by reason (a refused bot echo
+shows there, not as a silent zero). A public capture normally
 spans 14–16 minutes; an authorized, sanitized owner export can span up to 21
 minutes. Missing input is rejected except when audio coverage is explicitly
 verified empty.

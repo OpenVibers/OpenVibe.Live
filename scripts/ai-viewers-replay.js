@@ -241,6 +241,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const topics = new Map();
     const answered = new Set();
     let speechReplies = 0;
+    const skipped = {};
     const stats = Object.fromEntries([...TYPES].map((s) => [s, 0]));
     const messageFields = () => ({
         stream_id: stream.id, message_type: 'chat', timestamp: new Date(EPOCH + clock.now()).toISOString(),
@@ -256,6 +257,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         getTimeline: async (_sid, { from = 0, to = Infinity, limit = 80 } = {}) =>
             timeline.filter((e) => e.start_sec >= from && e.start_sec <= to).slice(-limit),
         addAiViewerLog: async (row) => {
+            // A planned line the engine's own checks refused (novelty, agreement, cooldown): counted by reason.
+            if (row.event === 'skip' && row.bot_username && row.reason) skipped[row.reason] = (skipped[row.reason] || 0) + 1;
             if (row.event !== 'line') return;
             const [target, reply_to] = String(row.target || '').split(':');
             emitted.push({ at_ms: clock.now(), bot: row.bot_username, target, reply_to: reply_to || null,
@@ -323,7 +326,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         'server/ai/viewers/engine.js', 'server/ai/viewers/director.js', 'server/ai/viewers/mention.js',
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
         'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
-        'server/ai/sound-captions.js', 'server/ai/clip-score.js',
+        'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
+        'server/streaming/category.js',
     ]);
     const sandbox = vm.createContext({ ...clock.globals, URL,
         fetch: async () => { denied.push('fetch'); throw new Error('Replay forbids outbound fetch'); },
@@ -409,6 +413,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         latency_clock: 'virtual source onset to delivered line; completed segments enter at end, excludes capture/classifier/network time',
         virtual_model_calls: planCalls + quickCalls, planner_calls: planCalls, timeline_memory_reads: memoryReads,
         ignored_historical_control_commands: ignoredControlCommands,
+        engine_skipped_lines: Object.fromEntries(Object.entries(skipped).sort(([a], [b]) => a.localeCompare(b))),
         metrics: measure(fixture, emitted),
     } };
 }
