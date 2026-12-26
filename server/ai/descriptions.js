@@ -239,18 +239,55 @@ async function vodVtt(vod) {
     const rows = await vodTimeline(vod);
     let memories = [];
     try { memories = await db.getStreamMemories(streamId) || []; } catch { memories = []; }
-    const duration = Number(vod.duration_seconds || vod.duration) || (rows.concat(memories.map((m) => ({ start_sec: m.offset_seconds }))).reduce((max, r) => Math.max(max, Number(r.start_sec || r.offset_seconds) || 0), 0) + 10);
-    if (!memories.length || !(duration > 0)) return '';
-    const { inVodTime } = require('../media-proxy/vod-time');
-    let shiftedRows = rows;
-    let shiftedNotes = memories;
-    try {
-        shiftedRows = await inVodTime(vod, rows, 'start_sec', { round: false });
-        shiftedNotes = await inVodTime(vod, memories.map((m) => ({ ...m, at: Number(m.offset_seconds) || 0 })), 'at', { round: false });
-    } catch { /* a broken part lookup: keep stream time rather than lose the track */ }
-    const speech = shiftedRows.filter((r) => r.kind === 'speech').map((r) => ({ start: r.start_sec, end: r.end_sec }));
-    const notes = shiftedNotes.filter((m) => Number(m.offset_seconds) >= 0).map((m) => ({ at: m.at != null ? m.at : m.offset_seconds, text: m.description }));
-    return buildVtt(cueList(notes, speech, duration));
+    if (!memories.length) return '';
+    const { resolveMapping, vodSegments, spansInVodTime } = require('../media-proxy/vod-time');
+    // ONE clock for the notes, the speech and the placement (Live review). A lookup that fails
+    // answers no track (the player asks again): stream time on a part VOD is minutes off.
+    let clock;
+    try { clock = await resolveMapping(vod); } catch { return ''; }
+    const segments = vodSegments(vod, clock);
+    if (!segments.length) return '';
+    // Notes are instants: each lands in the one segment that played it (half-open; a note in a
+    // gap or past the end of the file is in none).
+    const notes = [];
+    for (const m of memories) {
+        const at = Number(m.offset_seconds);
+        if (!Number.isFinite(at) || at < 0) continue;
+        const seg = segments.find((sg) => at >= sg.stream && at < sg.stream + (sg.end - sg.start));
+        if (seg) notes.push({ at: Math.round((seg.start + at - seg.stream) * 1000) / 1000, text: m.description });
+    }
+    // Speech is spans: BOTH endpoints map, cut at every cut. A start-only map left a part VOD's
+    // ends in stream time (silence read as speech: no track) and dropped a line that began
+    // before the part (a description over the person).
+    const speech = spansInVodTime(vod, rows.filter((r) => r.kind === 'speech').map((r) => {
+        const start = Number(r.start_sec) || 0;
+        const end = Number(r.end_sec == null ? start + 2 : r.end_sec);
+        return { start, end: Math.max(start + 0.2, Number.isFinite(end) ? end : start + 2) };
+    }), clock.parts ? { parts: clock.parts.filter((pt) => pt.stream_offset_sec != null) } : clock);
+    // A part with no offset has no segment, so no cue is placed there and its speech is not needed. Speech the
+    // clock still cannot place is unknown, never silence: no track.
+    if (speech == null) return '';
+    // An explicit note anywhere in this video: no track at all (cueList's rule, over every part).
+    if (notes.some((n) => isExplicit(plainText(n.text)))) return '';
+    // Each cue is placed inside its own segment, so none crosses a cut or the end of the file.
+    const fallbackEnd = notes.concat(speech.map((sp) => ({ at: sp.end }))).reduce((max, n) => Math.max(max, Number(n.at) || 0), 0) + 10;
+    const seen = new Set();
+    const cues = [];
+    for (const seg of segments) {
+        const end = Number.isFinite(seg.end) ? seg.end : Math.max(seg.start, fallbackEnd);
+        const local = (t) => t - seg.start;
+        const segNotes = notes.filter((n) => n.at >= seg.start && n.at < end).map((n) => ({ at: local(n.at), text: n.text }));
+        if (!segNotes.length) continue;
+        const segSpeech = speech.filter((sp) => sp.end > seg.start && sp.start < end)
+            .map((sp) => ({ start: local(Math.max(sp.start, seg.start)), end: local(Math.min(sp.end, end)) }));
+        for (const c of cueList(segNotes, segSpeech, end - seg.start)) {
+            const key = c.text.toLowerCase();
+            if (seen.has(key) || cues.length >= 120) continue;
+            seen.add(key);
+            cues.push({ start: Math.round((c.start + seg.start) * 1000) / 1000, end: Math.round((c.end + seg.start) * 1000) / 1000, text: c.text });
+        }
+    }
+    return buildVtt(cues);
 }
 
 /** A clip's window of its source stream, in the clip's own time. */
