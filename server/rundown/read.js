@@ -245,6 +245,41 @@ async function viewRefsFor(kind, itemIds) {
         return out;
     } catch { return new Map(); }
 }
+/**
+ * Which of these refs are still counted now (POST /api/rundown/views/check). A page asks this just before it lets a
+ * card be counted, and again while an item stays counted on it (public/js/rundown.js _rdViewsOn). A page drawn while an
+ * episode was public must not go on counting under its refs once it is not, and Media counts any ref sent to it
+ * without asking Live. The same rule as the read: the item is still live and KEPT, and its stream is counted
+ * (countedFor). Only refs Live keeps answer. Anything that fails answers none: the page then counts nothing.
+ * → Set of refs
+ */
+const VIEW_REF_RE = /^live:(take|episode):([A-Za-z0-9_-]{24})$/;
+async function stillCounted(refs) {
+    const asked = new Map();   // ref key → { kind, ref }
+    for (const raw of (Array.isArray(refs) ? refs : []).slice(0, 100)) {
+        const m = VIEW_REF_RE.exec(String(raw || ''));
+        if (m) asked.set(m[2], { kind: m[1], ref: m[0] });
+    }
+    const out = new Set();
+    if (!asked.size) return out;
+    try {
+        const rows = (await db.all('SELECT kind, item_id, ref_key FROM rundown_view_refs WHERE ref_key = ANY(?)', [[...asked.keys()]]))
+            .filter((r) => asked.has(String(r.ref_key)) && asked.get(String(r.ref_key)).kind === r.kind);
+        const ids = (kind) => rows.filter((r) => r.kind === kind).map((r) => Number(r.item_id));
+        const takeIds = ids('take'), episodeIds = ids('episode');
+        const takes = takeIds.length ? await db.all(`SELECT s.id, s.stream_id FROM rundown_segments s
+            WHERE s.id = ANY(?) AND s.status = 'live' AND ${KEPT('s')}`, [takeIds]) : [];
+        const episodes = episodeIds.length ? await db.all(`SELECT r.stream_id FROM rundown_episodes r
+            WHERE r.stream_id = ANY(?) AND r.status = 'live' AND ${KEPT('r')}`, [episodeIds]) : [];
+        const streamOf = new Map([...takes.map((t) => [`take:${Number(t.id)}`, Number(t.stream_id)]), ...episodes.map((e) => [`episode:${Number(e.stream_id)}`, Number(e.stream_id)])]);
+        const counted = await countedFor([...streamOf.values()]);
+        for (const r of rows) {
+            const stream = streamOf.get(`${r.kind}:${Number(r.item_id)}`);
+            if (stream && counted.has(stream)) out.add(asked.get(String(r.ref_key)).ref);
+        }
+        return out;
+    } catch { return new Set(); }
+}
 /** One item's ref (made if it has none yet), or null. */
 async function viewRef(kind, id) { return (await viewRefsFor(kind, [id])).get(Number(id)) || null; }
 /** The fields a read item carries for its views: counted, and the ref only when it is. */
@@ -718,5 +753,5 @@ async function setOptOut(userId, out) {
 
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
-module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, viewRefsFor, who, REACTIONS, KINDS, person,
+module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
     forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };

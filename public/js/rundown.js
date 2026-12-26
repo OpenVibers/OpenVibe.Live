@@ -104,8 +104,145 @@ function _rdRef(kind, item) {
     return ref.startsWith(`live:${kind}:`) && /^live:(?:take|episode):[A-Za-z0-9_-]{16,64}$/.test(ref) ? ref : '';
 }
 function _rdTracked() { return !(typeof ovViewsOptedOut === 'function' && ovViewsOptedOut()); }
-/** The card's impression ref (or, `open`, the page's), left off for a browser that asked not to be tracked. */
-function _rdViewAttr(kind, item, attr = 'data-ov-view') { const ref = _rdRef(kind, item); return ref && _rdTracked() ? ` ${attr}="${ref}"` : ''; }
+/**
+ * The card's ref to be counted under (data-rd-view, armed only when it is seen: _rdViewsOn), or, with `attr`, the
+ * page's open marker. Left off for a browser that asked not to be tracked.
+ */
+function _rdViewAttr(kind, item, attr = 'data-rd-view') { const ref = _rdRef(kind, item); return ref && _rdTracked() ? ` ${attr}="${ref}"` : ''; }
+
+/**
+ * A card counts only while its item is still public (the review of 12-26). A page can stay open for hours, and Media
+ * counts every ref sent to it without asking Live. A card drawn while its episode was Everyone could otherwise be
+ * counted when first seen after the streamer made it private: a folded take opened later, a card scrolled to later.
+ * So no card is drawn counting. Each carries its ref as data-rd-view. When it comes on screen, the server is asked again
+ * (POST /rundown/views/check, read.js stillCounted). Only a ref still counted then gets the data-ov-view that
+ * ov-views.js counts. The card loses it again in three cases:
+ *  - its impression has been sent (half on screen for a second);
+ *  - it goes off screen or the tab is hidden before that (it is asked again the next time it is seen);
+ *  - the Rundown is left.
+ * A ref no longer counted loses its card's and page's markers for good. While something on the page counts (an armed
+ * card, the episode page's open marker), the server is asked again every 20 s and when the tab comes back. A failed
+ * check counts nothing.
+ */
+const _RD_DWELL_MS = 1000;      // ov-views.js: at least half on screen for one continuous second is the impression
+const _RD_SENT_MS = 1500;       // past that, with room to spare: it has been sent, and the card counts no further
+const _RD_RECHECK_MS = 20000;
+const _rdCards = new Map();     // card → { ref, state: 'wait' | 'ask' | 'armed', since, timer, on }
+const _rdRoots = new WeakSet();
+let _rdSight = null, _rdTabDoc = null, _rdAskTimer = 0, _rdRecheckTimer = 0;
+function _rdHidden() { return !!(typeof document !== 'undefined' && document.hidden); }
+function _rdViewsOn(root) {
+    if (!root || !root.querySelectorAll || typeof IntersectionObserver !== 'function') return;
+    if (!_rdSight) _rdSight = new IntersectionObserver(_rdSighted, { threshold: [0, 0.5] });
+    if (!_rdRoots.has(root) && typeof MutationObserver === 'function') {
+        _rdRoots.add(root);
+        new MutationObserver((records) => {
+            _rdPrune();
+            for (const rec of records) for (const n of rec.addedNodes || []) if (n.nodeType === 1) _rdFind(n);
+        }).observe(root, { childList: true, subtree: true });
+    }
+    if (_rdTabDoc !== document && typeof document.addEventListener === 'function') { _rdTabDoc = document; document.addEventListener('visibilitychange', _rdTabChanged); }
+    _rdPrune();
+    _rdFind(root);
+}
+/** Cards no longer in the page are let go. */
+function _rdPrune() { for (const [el] of _rdCards) if (el.isConnected === false) _rdForget(el); }
+function _rdFind(scope) {
+    const list = scope.matches && scope.matches('[data-rd-view]') ? [scope] : [];
+    for (const el of scope.querySelectorAll('[data-rd-view]')) list.push(el);
+    for (const el of list) {
+        if (_rdCards.has(el)) continue;
+        _rdCards.set(el, { ref: el.getAttribute('data-rd-view'), state: 'wait', since: 0, timer: 0, on: false });
+        _rdSight.observe(el);
+    }
+}
+function _rdSighted(entries) {
+    for (const en of entries) {
+        const el = en.target, c = _rdCards.get(el);
+        if (!c) continue;
+        c.on = !!en.isIntersecting;
+        const half = c.on && en.intersectionRatio >= 0.5;
+        if (c.state === 'wait') { if (c.on && !_rdHidden()) _rdAsk(c); continue; }
+        if (c.state !== 'armed') continue;
+        if (half && !_rdHidden()) {
+            if (!c.since) { c.since = Date.now(); c.timer = setTimeout(() => _rdDone(el), _RD_SENT_MS); }
+        } else _rdLeft(el, c);
+    }
+}
+/** Below half: seen for the whole second, it was counted; for less, ov-views.js sent nothing, and it is asked again next time. */
+function _rdLeft(el, c) {
+    if (c.since && Date.now() - c.since >= _RD_DWELL_MS) return _rdDone(el);
+    if (!c.since && c.on && !_rdHidden()) return;   // partly on screen, never half: it stays armed and is asked again with the rest
+    _rdDisarm(el, c);
+}
+function _rdDisarm(el, c) { clearTimeout(c.timer); c.timer = 0; c.since = 0; c.state = 'wait'; el.removeAttribute('data-ov-view'); }
+/** Its one impression sent, or its item not counted now: the card keeps its number and counts no more on this page. */
+function _rdDone(el) { _rdForget(el); el.removeAttribute('data-rd-view'); }
+function _rdForget(el) {
+    const c = _rdCards.get(el);
+    if (c) clearTimeout(c.timer);
+    _rdCards.delete(el);
+    if (_rdSight) _rdSight.unobserve(el);
+    el.removeAttribute('data-ov-view');
+}
+function _rdAsk(c) { c.state = 'ask'; if (!_rdAskTimer) _rdAskTimer = setTimeout(_rdAskNow, 0); }
+/** The server's answer now: the set of refs still counted, or null when it could not be asked. */
+async function _rdStill(refs) {
+    const out = new Set();
+    try {
+        for (let i = 0; i < refs.length; i += 100) {
+            const d = await api('/rundown/views/check', { method: 'POST', body: { refs: refs.slice(i, i + 100) } });
+            for (const r of (d && Array.isArray(d.counted) ? d.counted : [])) out.add(String(r));
+        }
+        return out;
+    } catch { return null; }
+}
+async function _rdAskNow() {
+    _rdAskTimer = 0;
+    const visit = _rdVisit;
+    const batch = [..._rdCards].filter(([, c]) => c.state === 'ask');
+    if (!batch.length) return;
+    const now = await _rdStill([...new Set(batch.map(([, c]) => c.ref))]);
+    for (const [el, c] of batch) {
+        if (_rdCards.get(el) !== c || c.state !== 'ask') continue;
+        // Asked in a visit that is over, could not be asked, or the tab went away meanwhile: asked again when seen again.
+        if (visit !== _rdVisit || !now || el.isConnected === false || _rdHidden()) { c.state = 'wait'; continue; }
+        if (!now.has(c.ref)) { _rdDone(el); continue; }
+        if (!c.on) { c.state = 'wait'; continue; }   // gone off screen while it was asked: asked again when seen again
+        c.state = 'armed';
+        el.setAttribute('data-ov-view', c.ref);
+        _rdSight.unobserve(el);
+        _rdSight.observe(el);   // a new report of where it stands now, the one ov-views.js starts from
+        _rdRecheckSoon();
+    }
+}
+function _rdRecheckSoon() { if (!_rdRecheckTimer) _rdRecheckTimer = setTimeout(_rdRecheck, _RD_RECHECK_MS); }
+/** Everything on the page that counts now, asked again: what is no longer counted stops at once. */
+async function _rdRecheck() {
+    _rdRecheckTimer = 0;
+    if (_rdHidden()) return;   // asked again when the tab comes back (_rdTabChanged)
+    const visit = _rdVisit;
+    const opens = [...document.querySelectorAll('.rd-page[data-ov-view-open]')];
+    const armed = [..._rdCards].filter(([, c]) => c.state === 'armed');
+    const refs = [...new Set([...opens.map((el) => el.getAttribute('data-ov-view-open')), ...armed.map(([, c]) => c.ref)])];
+    if (!refs.length) return;
+    const now = await _rdStill(refs);
+    if (visit !== _rdVisit) return;
+    for (const el of opens) if (!now || !now.has(el.getAttribute('data-ov-view-open'))) el.removeAttribute('data-ov-view-open');
+    for (const [el, c] of armed) if (_rdCards.get(el) === c && c.state === 'armed' && (!now || !now.has(c.ref))) _rdDone(el);
+    if (document.querySelector('.rd-page[data-ov-view-open]') || [..._rdCards.values()].some((c) => c.state === 'armed')) _rdRecheckSoon();
+}
+/** Hidden: no card is left armed that was not counted yet. Back: where each card stands is asked anew, and the open checked now. */
+function _rdTabChanged() {
+    if (_rdHidden()) {
+        for (const [el, c] of [..._rdCards]) if (c.state === 'armed') _rdLeft(el, c);
+        return;
+    }
+    if (_rdSight) for (const el of _rdCards.keys()) { _rdSight.unobserve(el); _rdSight.observe(el); }
+    clearTimeout(_rdRecheckTimer);
+    _rdRecheckTimer = 0;
+    _rdRecheck();
+}
 /** The place for its number, named by its own ref, so it shows also where nothing is counted. */
 function _rdSeen(kind, item) { const ref = _rdRef(kind, item); return ref ? `<span class="rd-seen" data-ov-view-count="${ref}"></span>` : ''; }
 /** The time with the number beside it, kept together on one line. */
@@ -357,6 +494,8 @@ async function _rdEpisode(root, id) {
         ${(d.segments || []).map((x) => _rdTake(x, { user: false })).join('') || _rdEmpty('fa-microphone-lines', 'Nothing written up from this stream.')}
         ${(d.more || []).length ? `<h2 class="rd-h2">More from ${_rdEsc(_rdName(u))}</h2>${d.more.map((x) => _rdEpisodeCard(x, { user: false })).join('')}` : ''}
     </article>`;
+    _rdViewsOn(root);
+    if (root.querySelector && root.querySelector('.rd-page[data-ov-view-open]')) _rdRecheckSoon();   // asked again while it is open
     document.title = `${title} · The Rundown · OpenVibe.Live`;
 }
 
@@ -1251,6 +1390,10 @@ function stopRundownPage() {
     _rdVisit += 1;   // an episode still loading is not drawn when its answer comes (_rdEpisode)
     const root = document.getElementById('rundown-root');
     if (root) for (const el of root.querySelectorAll('[data-ov-view-open]')) el.removeAttribute('data-ov-view-open');
+    // No card on a hidden page is counted, nor asked about: the page drawn on coming back is found anew (_rdViewsOn).
+    for (const el of [..._rdCards.keys()]) _rdForget(el);
+    clearTimeout(_rdAskTimer); clearTimeout(_rdRecheckTimer);
+    _rdAskTimer = 0; _rdRecheckTimer = 0;
 }
 
 async function loadRundownPage(segments = []) {
@@ -1260,6 +1403,7 @@ async function loadRundownPage(segments = []) {
     _rdPreset = null;
     _rdOwner = null;
     const visit = _rdVisit;
+    _rdViewsOn(root);   // its cards are counted once seen, if still public then
     try {
         if (first === 'topics') await _rdTopics(root, new URLSearchParams(location.search));
         else if (first === 't' && second) await _rdTopic(root, decodeURIComponent(second));
