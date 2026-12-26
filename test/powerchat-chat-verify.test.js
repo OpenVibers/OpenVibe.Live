@@ -93,5 +93,54 @@ const platform = require('../server/integrations/powerchat-platform');
     assert.deepStrictEqual([s.displayed, s.dropped, s.pending], [0, 0, 1]);
     realApi.apiRequest = orig;
 
+    // ── stable-replay ───────────────────────────────────────────
+    // A stored line keeps ONE id ("ov-<chat message id>"), so Chat replaying an effect reaches
+    // POST /chat again with the same id. Each id has one settled outcome and its first send's age.
+    platform._test.reset();
+    api.history = [];
+    const tick = async () => { t += 5000; await platform._test.verifyTick(); };
+    // Before the read-back: the replay keeps the original send time and is not a second acceptance.
+    await platform.forwardChat(1, { chatterName: 'p', message: 'one', messageId: 'ov-77' });
+    t += 2000;
+    await platform.forwardChat(1, { chatterName: 'p', message: 'one', messageId: 'ov-77' });
+    s = await platform.chatRelayStats(1);
+    assert.deepStrictEqual([s.accepted, s.pending], [1, 1], 'a replay while pending is the same message');
+    t += 600; // 2.6 s after the FIRST send, 0.6 s after the replay
+    api.history = [{ messageId: 'app:app_1:ov-77' }];
+    const readsBefore = api.calls.filter(c => c.path === '/chat/history').length;
+    await platform._test.verifyTick();
+    assert.strictEqual(api.calls.filter(c => c.path === '/chat/history').length, readsBefore + 1, 'due by its original age, not reset by the replay');
+    s = await platform.chatRelayStats(1);
+    assert.deepStrictEqual([s.accepted, s.displayed, s.dropped, s.pending], [1, 1, 0, 0]);
+    // After the read-back, and after the history ring rolled past it: the replay settles nothing new.
+    await platform.forwardChat(1, { chatterName: 'p', message: 'one', messageId: 'ov-77' });
+    api.history = [{ messageId: 'kick-1' }];
+    t += 50000; await platform._test.verifyTick();
+    s = await platform.chatRelayStats(1);
+    assert.deepStrictEqual([s.accepted, s.displayed, s.dropped, s.pending], [1, 1, 0, 0], 'a displayed line is never re-counted nor turned into "dropped"');
+    // While still in history: no second "displayed" either.
+    api.history = [{ messageId: 'app:app_1:ov-77' }];
+    await platform.forwardChat(1, { chatterName: 'p', message: 'one', messageId: 'ov-77' });
+    await tick();
+    s = await platform.chatRelayStats(1);
+    assert.deepStrictEqual([s.accepted, s.displayed, s.dropped, s.pending], [1, 1, 0, 0]);
+    // A dropped line stays dropped once (PowerChat dedupes the replay, it never shows).
+    await platform.forwardChat(1, { chatterName: 'p', message: 'two', messageId: 'ov-78' });
+    t += 50000; await platform._test.verifyTick();
+    await platform.forwardChat(1, { chatterName: 'p', message: 'two', messageId: 'ov-78' });
+    t += 50000; await platform._test.verifyTick();
+    s = await platform.chatRelayStats(1);
+    assert.deepStrictEqual([s.accepted, s.displayed, s.dropped, s.pending, s.lastDroppedId], [2, 1, 1, 0, 'ov-78']);
+    // Unverified (no chat:read) is an outcome too.
+    await platform.forwardChat(2, { chatterName: 'p', message: 'x', messageId: 'ov-90' });
+    t += 3000; await platform._test.verifyTick();
+    await platform.forwardChat(2, { chatterName: 'p', message: 'x', messageId: 'ov-90' });
+    t += 3000; await platform._test.verifyTick();
+    const s3 = await platform.chatRelayStats(2);
+    assert.deepStrictEqual([s3.accepted, s3.unverified, s3.pending], [1, 1, 0]);
+    // Every replay still reached PowerChat (it dedupes on the id), with that same id.
+    assert.deepStrictEqual(api.calls.filter(c => c.path === '/chat' && /^ov-7[78]$/.test(c.body.messageId)).map(c => c.body.messageId),
+        ['ov-77', 'ov-77', 'ov-77', 'ov-77', 'ov-78', 'ov-78']);
+
     console.log('✅ powerchat chat display-verification tests passed');
 })().catch((e) => { console.error('❌', e); process.exit(1); });

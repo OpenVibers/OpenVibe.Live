@@ -121,8 +121,15 @@ function ownAddressOnly(table, row, userId) {
     return out;
 }
 
-/** Live's part for one person → network.account-export-part@1 (without the subject). */
-async function exportPart(d, userId) {
+// Rows that name the person by Network subject rather than by a Live user id, so the user-id scan cannot see them:
+// a follower's opt-in to an agent stream schedule's reminder (migration 0034). Exported and erased by subject.
+const SUBJECT_TABLES = [['agent_schedule_reminders', 'subject_id']];
+const hasTable = async (d, t) => !!(await d.prepare('SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?').get(t));
+const goodSubjects = (subjects) => [...new Set((subjects || []).filter((s) => SUBJECT_RE.test(String(s || ''))))];
+
+/** Live's part for one person → network.account-export-part@1 (without the subject). `subjects`: their Network
+ *  subjects, for the rows that name them by subject (SUBJECT_TABLES). */
+async function exportPart(d, userId, { subjects = [] } = {}) {
     if (!userId) return { files: [], note: 'No Live account.' };
     const files = [];
     const truncated = [];
@@ -148,6 +155,14 @@ async function exportPart(d, userId) {
         // At most 64 files per part: the first 60 tables get their own, the rest share other.json.
         if (files.length < 60) files.push({ name: `${t}.json`.replace(/[^a-z0-9_.-]/g, '_'), content });
         else other[t] = content;
+    }
+    const subs = goodSubjects(subjects);
+    if (subs.length) for (const [t, col] of SUBJECT_TABLES) {
+        if (!(await hasTable(d, t))) continue;
+        const rows = await d.prepare(`SELECT * FROM ${q(t)} WHERE ${q(col)} IN (${subs.map(() => '?').join(',')}) ORDER BY ctid DESC LIMIT ${ROW_LIMIT}`).all(...subs);
+        if (!rows.length) continue;
+        if (files.length < 60) files.push({ name: `${t}.json`, content: rows });
+        else other[t] = rows;
     }
     if (Object.keys(other).length) files.push({ name: 'other.json', content: other });
     return { files, truncated, note: 'Recordings and clips are in the media part, pastes and comments in the community part, chat history in the chat part.' };
@@ -213,6 +228,19 @@ async function eraseSandboxWorkers(d, subjects) {
     });
 }
 
+/** The rows that name these subjects (SUBJECT_TABLES) → { table: erased }. */
+async function eraseBySubject(d, subjects) {
+    const subs = goodSubjects(subjects);
+    const erased = {};
+    if (!subs.length) return erased;
+    for (const [t, col] of SUBJECT_TABLES) {
+        if (!(await hasTable(d, t))) continue;
+        const r = await d.prepare(`DELETE FROM ${q(t)} WHERE ${q(col)} IN (${subs.map(() => '?').join(',')})`).run(...subs);
+        if (r.changes) erased[t] = r.changes;
+    }
+    return erased;
+}
+
 async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
     const erased = {};
     const retained = {};
@@ -275,7 +303,7 @@ async function apply(ev, { send = networkCall } = {}) {
         if (!EXPORT_RE.test(String(p.export_id || '')) || !SUBJECT_RE.test(String(p.subject || ''))) return 'ignored:payload';
         const seen = await d.prepare('SELECT sent_at FROM account_data_events WHERE id = ?').get(p.export_id);
         if (seen && seen.sent_at) return 'unchanged';
-        const part = await exportPart(d, await liveUserOf(d, p.subject));
+        const part = await exportPart(d, await liveUserOf(d, p.subject), { subjects: [p.subject] });
         const res = await send(`/internal/account-exports/${p.export_id}/parts`, { subject: p.subject, ...part });
         if (!res) throw new Error('Network unreachable');
         const outcome = res.ok ? 'exported' : (res.status === 409 || res.status === 404 ? 'closed' : null);
@@ -297,6 +325,7 @@ async function apply(ev, { send = networkCall } = {}) {
             const counts = await eraseUsers(d, ids);
             const sharing = await eraseSharing(d, subjects);
             if (sharing) counts.erased.shares = (counts.erased.shares || 0) + sharing;
+            for (const [t, k] of Object.entries(await eraseBySubject(d, subjects))) counts.erased[t] = (counts.erased[t] || 0) + k;
             // Erases the sandbox rows and the subject projection together, under the check-in fence.
             const sandbox = await eraseSandboxWorkers(d, subjects);
             if (sandbox) counts.erased.agent_sandbox_workers = (counts.erased.agent_sandbox_workers || 0) + sandbox;
@@ -318,4 +347,4 @@ async function apply(ev, { send = networkCall } = {}) {
 
 async function hasColumn(d, table, col) { return (await columnNames(d, table)).includes(col); }
 
-module.exports = { apply, exportPart, eraseUsers, eraseSharing, eraseSandboxWorkers, personColumns, FROZEN, RETAIN };
+module.exports = { apply, exportPart, eraseUsers, eraseSharing, eraseBySubject, eraseSandboxWorkers, personColumns, SUBJECT_TABLES, FROZEN, RETAIN };

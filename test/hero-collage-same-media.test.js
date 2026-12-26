@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
 const start = src.indexOf("let _heroMediaKey = '';");
-const end = src.indexOf('\n}\n', src.indexOf('function _renderHeroData(data) {')) + 3;
+const end = src.indexOf('\n}\n', src.indexOf('function _renderHeroData(')) + 3;
 assert.ok(start > 0 && end > start, 'the guard and _renderHeroData are in app-home.js');
 const vm = require('vm');
 let drawn = 0;
@@ -16,6 +16,7 @@ const ctx = {
     startHeroRotation() {}, startHeroQuips() {}, startSloganCountdown() {}, renderHeroStats() {}, _cleanAudiences: (a) => a,
     renderHeroBackground() {}, renderHeroCollage() { drawn++; collageHasCards = true; },
     document: { querySelector: () => (collageHasCards ? {} : null) },
+    setTimeout() { return 0; }, clearTimeout() {},   // the AI moments' deadlines (none among these pictures)
 };
 vm.createContext(ctx);
 vm.runInContext(src.slice(start, end), ctx);
