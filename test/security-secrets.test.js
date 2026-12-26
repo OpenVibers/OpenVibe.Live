@@ -7,7 +7,8 @@
  * keys, Media's webhook/event secrets, the Events and OpenRestream subscription secrets, TURN,
  * PayPal, the admin password, GitHub tokens, the ops webhook) and in every secret site setting an
  * owner can store (GIF, TTS, AI, Twitch/Kick/YouTube, soundboard keys, the Discord and ops
- * webhooks), then requests every GET route Express knows, the pages, the probes (/api/ready,
+ * webhooks), then walks it with the SDK's route walker (openvibe-sdk/testing crawlRoutes): every GET
+ * route Express knows, with and without a query, the pages, the probes (/api/ready,
  * /api/health, /metrics, /release.json) and the error paths (nonsense ids, unknown paths, refused
  * writes with broken bodies) as anonymous, a viewer, a streamer, a global mod, an admin and the
  * site owner. No body or header may contain an environment secret, whoever asks; the stored
@@ -17,12 +18,11 @@
  *
  *
  * Partitioned across forked worker processes (this file re-execs itself with OV_M3_PART set):
- * each worker seeds and boots its own drill world, runs the sentinel-live controls and every
- * check against its disjoint slice of the GET matrix and the refused-writes jobs, and the parent
- * merges the results and re-asserts the totals. Every path x every person is still requested
- * exactly once; the split is across cores (one process previously ran the client crawl loop,
- * the in-process drill server and its database on a single event loop), not a reduction of
- * the matrix.
+ * each worker seeds and boots its own drill world, runs the sentinel-live controls, and walks every
+ * route as its own share of the people (two each), and the parent merges the results and checks
+ * that every person was walked and asked the same reads. Every path x every person is still
+ * requested once; the split is across cores (the walker, the in-process drill server and its
+ * database share one event loop), not a reduction of the matrix.
  *
  *   node test/security-secrets.test.js
  */
@@ -118,6 +118,12 @@ const SETTINGS = {
     ops_alert_webhook_url: 'https://hooks.example.test/sentinel-not-a-secret-ops-setting',
 };
 const SETTING_NEEDLES = Object.fromEntries(Object.entries(SETTINGS).map(([k, v]) => [k, v.includes('{') ? 'sentinel-not-a-secret-google-sa' : v]));
+const allNeedles = { ...ENV, ...SETTING_NEEDLES };
+// The people the walk asks as, split across the workers (each worker walks every route as its own share of them).
+const PEOPLE = ['anonymous', 'viewer', 'streamer', 'global mod', 'admin', 'site owner'];
+// A request that gets no full answer in this long is one the walk names (a cold first render of the
+// home page takes over a second on its own, and the walks of a worker run at once).
+const TIMEOUT_MS = 10000;
 
 const SEED = `(async () => {
     const db = require('./server/db/database');
@@ -218,51 +224,49 @@ async function crawlAsWorkerBody() {
         file: ['x.mp3'], filename: ['x.png', '..%2F..%2F.env'], slug: ['secstreamer'], anonId: ['anon1'], kind: ['user'],
         type: ['vod', 'clip'], metric: ['viewers', 'nope'], ip: ['127.0.0.1'],
     };
-    const values = (n) => byName[n] || numeric;
-    const allPaths = crawl.getPaths(srv, values, {
-        query: 'q=secstreamer&provider=tenor&id=%27&limit=-1',
-        extra: ['/', '/@secstreamer', `/stream/${ids.live}`, '/dashboard', '/admin', '/settings', '/search?q=x', '/sitemap.xml',
-            '/llms.txt', '/robots.txt', '/metrics', '/api/ready', '/api/health', '/release.json', '/api/nope', '/nope/nope',
-            '/.env', '/api/%', '/api/chat/gif/trending?provider=tenor', '/api/chat/gif/search?provider=giphy&q=cats'],
-    });
-    const paths = slice(allPaths);
-    const envNeedles = ENV;
-    const allNeedles = { ...ENV, ...SETTING_NEEDLES };
+    const params = (n) => byName[n] || numeric;
+    const query = 'q=secstreamer&provider=tenor&id=%27&limit=-1';
+    const pageList = ['/', '/@secstreamer', `/stream/${ids.live}`, '/dashboard', '/admin', '/settings', '/search', '/sitemap.xml',
+        '/llms.txt', '/robots.txt', '/metrics', '/api/ready', '/api/health', '/release.json', '/api/nope', '/nope/nope',
+        '/.env', '/api/%', '/api/chat/gif/trending', '/api/chat/gif/search'];
+    // The site owner may see the stored settings (the settings page is where they are edited); nobody sees an environment secret.
+    const secrets = (who) => (who === 'site owner' ? ENV : { ...ENV, ...SETTING_NEEDLES });
+    // Error paths of writes, as anonymous and as the admin: a drill refuses them all, and the refusal
+    // (like a body-parser error) must not echo anything.
+    const brokenWrites = { headers: { 'Content-Type': 'application/json' }, body: '{"broken": ' };
+    assert.deepStrictEqual(Object.keys(people), PEOPLE);
+    const mine = slice(PEOPLE);
+    const site = crawl.pages(srv, pageList);
+    const runs = [];
+    for (const who of mine) {
+        const base = { identities: { [who]: { headers: people[who] } }, secrets, timeoutMs: TIMEOUT_MS };
+        runs.push({ ...base, fixtures: { params }, writes: ['anonymous', 'admin'].includes(who) ? brokenWrites : false });
+        runs.push({ ...base, fixtures: { params, query }, writes: false });
+        runs.push({ ...base, app: site, fixtures: { params }, writes: false });
+    }
 
-    console.log(`secrets: ${paths.length} GET paths from ${srv.routes.length} routes, as ${Object.keys(people).length} people`);
     const logs = crawl.captureLogs();
-    let result;
-    let writes = [];
-    try {
-        result = await crawl.crawlAll(srv, paths, people, (who) => (who === 'site owner' ? envNeedles : allNeedles));
-        // Error paths of writes: a drill refuses them all, and the refusal (like a body-parser error)
-        // must not echo anything.
-        const allWriteJobs = [];
-        for (const [who, headers] of Object.entries({ anonymous: {}, admin: people.admin })) {
-            for (const r of srv.routes.filter((x) => x.methods.some((m) => ['post', 'put', 'patch', 'delete'].includes(m))).slice(0, 400)) {
-                const method = r.methods.find((m) => ['post', 'put', 'patch', 'delete'].includes(m)).toUpperCase();
-                for (const p of crawl.expand(r.path, values).slice(0, 1)) allWriteJobs.push({ who, headers, method, p });
-            }
-        }
-        const writeJobs = slice(allWriteJobs);
-        await Promise.all(Array.from({ length: 12 }, async () => {
-            while (writeJobs.length) {
-                const { who, headers, method, p } = writeJobs.shift();
-                const res = await srv.request(method, p, { headers: { ...headers, 'Content-Type': 'application/json' }, body: '{"broken": ', timeoutMs: 3000 });
-                for (const l of crawl.leaks(res, allNeedles)) writes.push(`${who}: ${method} ${p} → ${res.status} carries ${l.label} in its ${l.where}`);
-            }
-        }));
-    } finally { logs.stop(); }
-    console.log(`  (answers: ${JSON.stringify(result.statuses)}; held open past the timeout: ${result.timedOut.join(', ') || 'none'})`);
+    let reports;
+    try { reports = await crawl.walk(srv, runs); } finally { logs.stop(); }
+    const result = crawl.findings(reports);
+    const reads = Object.fromEntries(mine.map((who) => [who, 0]));
+    let writes = 0;
+    for (const c of reports.flatMap((r) => r.cells)) {
+        if (['GET', 'HEAD', 'OPTIONS'].includes(c.method)) reads[c.identity]++;
+        else writes++;
+    }
+    console.log(`secrets: ${result.cells} requests as ${mine.join(' and ')}: ${reports[0].routes.length} routes (GET with and without a query), ${pageList.length} pages and mounts, ${writes} broken writes`);
+    console.log(`  (answers: ${JSON.stringify(result.statuses)})`);
 
-    await check('the crawl reached the server (most requests answered)', () => {
-        assert.ok(result.answered > paths.length * 5, `${result.answered} answers for ${paths.length * 6} requests`);
+    await check('every route, page and write was asked as each person, and every answer was read in full', () => {
+        assert.deepStrictEqual(result.unanswered, []);
     });
     await check('no GET route, page, probe or error shows an environment secret to anyone, or a stored key to anyone but the site owner', () => {
-        assert.deepStrictEqual(result.found, []);
+        assert.deepStrictEqual(result.leaks.filter((l) => / (GET|HEAD|OPTIONS) /.test(l)), []);
     });
     await check('refused writes with broken bodies echo no secret', () => {
-        assert.deepStrictEqual(writes, []);
+        if (mine.some((who) => ['anonymous', 'admin'].includes(who))) assert.ok(writes > 0, 'the writes were asked');
+        assert.deepStrictEqual(result.leaks.filter((l) => !/ (GET|HEAD|OPTIONS) /.test(l)), []);
     });
     await check('no log line written while serving those requests contains a secret', () => {
         const bad = logs.lines.filter((l) => hits(l, allNeedles).length).map((l) => `${hits(l, allNeedles).join(',')}: ${l.slice(0, 200)}`);
@@ -271,7 +275,7 @@ async function crawlAsWorkerBody() {
 
     const badLogs = logs.lines.filter((l) => hits(l, allNeedles).length).map((l) => `${hits(l, allNeedles).join(',')}: ${l.slice(0, 200)}`);
     tmp.cleanup();
-    const summary = { failures, found: result.found, writes, badLogs, answered: result.answered, totalPaths: allPaths.length, subsetPaths: paths.length, statuses: result.statuses, timedOut: result.timedOut };
+    const summary = { failures, leaks: result.leaks, unanswered: result.unanswered, badLogs, reads, writes, statuses: result.statuses };
     await sendSummary(summary);
     process.exit(0);
 }
@@ -316,20 +320,21 @@ function runWorkers({ stallMs = 280000, spawn } = {}) {
 
 async function runParent() {
     const parts = await runWorkers();
-    const totalPaths = parts[0].totalPaths;
-    for (const p of parts) assert.strictEqual(p.totalPaths, totalPaths, 'workers agree on the full path list');
-    const merged = { found: [], writes: [], badLogs: [], answered: 0, statuses: {}, timedOut: new Set(), failures: 0 };
+    const merged = { leaks: [], unanswered: [], badLogs: [], reads: {}, writes: 0, statuses: {}, failures: 0 };
     for (const p of parts) {
-        merged.found.push(...p.found); merged.writes.push(...p.writes); merged.badLogs.push(...p.badLogs);
-        merged.answered += p.answered; merged.failures += p.failures;
+        merged.leaks.push(...p.leaks); merged.unanswered.push(...p.unanswered); merged.badLogs.push(...p.badLogs);
+        merged.failures += p.failures; merged.writes += p.writes;
+        Object.assign(merged.reads, p.reads);
         for (const [k, v] of Object.entries(p.statuses)) merged.statuses[k] = (merged.statuses[k] || 0) + v;
-        for (const t of p.timedOut) merged.timedOut.add(t);
     }
-    console.log(`  (answers: ${JSON.stringify(merged.statuses)}; held open past the timeout: ${[...merged.timedOut].join(', ') || 'none'})`);
+    console.log(`  (answers: ${JSON.stringify(merged.statuses)}; reads per person: ${JSON.stringify(merged.reads)}; broken writes: ${merged.writes})`);
     assert.strictEqual(merged.failures, 0, 'worker checks failed (see worker output above)');
-    assert.ok(merged.answered > totalPaths * 5, `${merged.answered} answers for ${totalPaths * 6} requests`);
-    assert.deepStrictEqual(merged.found, []);
-    assert.deepStrictEqual(merged.writes, []);
+    // The matrix is counted, not assumed: every person was walked by one worker, and each was asked the same reads.
+    assert.deepStrictEqual(Object.keys(merged.reads).sort(), PEOPLE.slice().sort(), 'every person was walked');
+    assert.strictEqual(new Set(Object.values(merged.reads)).size, 1, `every person was asked the same reads: ${JSON.stringify(merged.reads)}`);
+    assert.ok(merged.writes > 0, 'the broken writes were asked');
+    assert.deepStrictEqual(merged.unanswered, []);
+    assert.deepStrictEqual(merged.leaks, []);
     assert.deepStrictEqual(merged.badLogs, []);
     console.log('\nsecurity-secrets: all checks passed');
     process.exit(0);

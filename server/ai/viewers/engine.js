@@ -20,10 +20,12 @@ const poster = require('./poster');
 const mention = require('./mention');
 const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
+const { createRefusalBackoff } = require('./refusal');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
+const VISION_WAIT_MS = 12000;     // an addressed look waits this long for the frame, counted from the capture's start
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
@@ -204,7 +206,7 @@ class AiViewersEngineV3 {
                 const settings = await settingsMod.getSettings(userId);
                 if (!settings) return null;
                 if (await this._killSwitch()) return null;
-                if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) return null;
+                if (full.unlisted || (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false)) return null;
                 const bots = await roster.ensureRoster(userId, settings.roster_size);
                 if (!bots || !bots.length) return null;
                 const cfgAfter = await db.getChannelAiConfig(userId);
@@ -212,7 +214,7 @@ class AiViewersEngineV3 {
                 const settingsAfter = await settingsMod.getSettings(userId);
                 if (!settingsAfter) return null;
                 if (await this._killSwitch()) return null;
-                if (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false) return null;
+                if (full.unlisted || (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false)) return null;
                 const botsAfter = await roster.ensureRoster(userId, settingsAfter.roster_size);
                 if (!botsAfter || !botsAfter.length) return null;
                 const cfgSame = String(cfg.enabled) === String(cfgAfter.enabled) &&
@@ -270,7 +272,7 @@ class AiViewersEngineV3 {
                 try { freshSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!freshSettings) return;
                 if (this.workers.has(stream.id)) return;
-                if (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (full.unlisted || (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false)) return;
                 let freshBots;
                 try { freshBots = await roster.ensureRoster(stream.user_id, freshSettings.roster_size); } catch { return; }
                 if (!freshBots || !freshBots.length) return;
@@ -278,7 +280,7 @@ class AiViewersEngineV3 {
                 try { confirmSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!confirmSettings) return;
                 if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
-                if (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (full.unlisted || (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false)) return;
                 if (Number(confirmSettings.roster_size) !== Number(freshSettings.roster_size)
                     || Number(confirmSettings.roster_size) !== Number(snap.settings.roster_size)
                     || this._rosterSig(freshBots) !== this._rosterSig(snap.bots)) continue;
@@ -316,6 +318,7 @@ class AiViewersEngineV3 {
                     mode: 'normal',
                     stats: { ticks: 0, lines: 0, skips: 0, cost: 0 },
                     startedAt: Date.now(), stopped: false,
+                    refusal: createRefusalBackoff(),    // wait after AI refuses a run (refusal.js)
                 };
                 worker.scheduler = new Scheduler(worker, {
                     post: (line) => this._post(worker, line),
@@ -397,7 +400,7 @@ class AiViewersEngineV3 {
             if (this.configGenerations.get(uid) !== generation) return;
             const killed = await this._killSwitch();
             if (this.configGenerations.get(uid) !== generation) return;
-            if (!cfg.enabled || killed || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
+            if (!cfg.enabled || killed || live.some((x) => x.unlisted && Number(x.id) === Number(sid)) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
                 if (this.workers.get(sid) !== w || w.stopped) continue;   // a stale refresh never stops a newer worker
                 await this.stopForStream(sid, { expected: w, fold: !killed });
                 continue;
@@ -680,7 +683,31 @@ class AiViewersEngineV3 {
         let ms = (active ? s.director_interval_sec : s.idle_interval_sec) * 1000;
         if (w.mode === 'economy') ms *= 1.5;
         if (w.mode === 'replies_only') ms *= 2;
-        return ms;
+        return Math.max(ms, this._refusal(w).remainingMs());
+    }
+    /** A one-off timer that never keeps the process alive (the held closing fold). */
+    _later(fn, ms) { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; }
+    /** The worker's wait after a refused AI run (created on first use for workers built elsewhere). */
+    _refusal(w) { return w.refusal || (w.refusal = createRefusalBackoff()); }
+    /**
+     * The admission fence for an AI request: no wait after a refused run, then `guard` (stop/Pause/Kill), then the
+     * wait again (another run of this worker may have been refused while the guard's reads were in flight). Used as
+     * the final check before the request leaves (ai-service rechecks it after the token); never after a run, so a
+     * line AI already wrote is not thrown away.
+     */
+    _aiAdmit(w, guard) {
+        return async () => this._refusal(w).remainingMs() === 0 && await guard() && this._refusal(w).remainingMs() === 0;
+    }
+    /**
+     * Book one run's typed answer (ai-run.js viewerAttempt()) against the ticket it took when admitted. Recorded even
+     * when the worker was paused or stopped meanwhile: AI's refusal holds after a resume. → the wait now in force.
+     */
+    _settleRun(w, ticket, attempt) {
+        const b = this._refusal(w);
+        if (!attempt) return b.remainingMs();
+        if (attempt.kind === 'refused') return b.refused(ticket, attempt);
+        if (attempt.kind === 'ok' || attempt.kind === 'quiet') b.succeeded(ticket);
+        return b.remainingMs();   // skipped: nothing was sent, nothing learned
     }
     // null = the site's AI; else the streamer's own key in AI, or { none } (quiet) — never the site's AI by accident.
     async _providerFor(w) { return w.cfg.use_shared_key ? null : (await budget.byoProvider(w.cfg) || { none: true }); }
@@ -710,9 +737,13 @@ class AiViewersEngineV3 {
             }
             if (st.mode === 'streamer_only' && !hardIntents.some(i => i.kind === 'streamer')) { w.intents = []; this._logSkip(w, 'budget: streamer replies only'); return; }
             if (st.mode === 'replies_only') w.intents = w.intents.filter(i => !i.soft ? true : i.kind === 'viewer');
+            // AI refused the last run: send it nothing (no vision, no director) until the wait is over; intents stay.
+            // Checked after the pause/quiet/budget cleanup above, so a pause inside a wait still drops the old intents.
+            const refusedMs = this._refusal(w).remainingMs();
+            if (refusedMs > 0) { this._logSkip(w, `AI refused the last run, next try in ${Math.ceil(refusedMs / 1000)}s`); return; }
 
             // Vision: look at the screen through the shared memory pipeline when it is stale.
-            await this._maybeVision(w, hardIntents.length > 0);
+            await this._maybeVision(w, hardIntents.length > 0, { mode: st.mode });
             if (!await this._stillOwned(w)) return;
 
             const bots = this.activeBots(w);
@@ -743,16 +774,32 @@ class AiViewersEngineV3 {
             const provider = await this._providerFor(w);
             if (!await this._stillOwned(w)) return;
             const allowed = this._aiGuard(w);
-            if (!await allowed()) return;
+            const admit = this._aiAdmit(w, allowed);
+            const requeueHard = () => { if (this._isCurrent(w)) w.intents.unshift(...consumed.filter(i => !i.soft)); };
+            if (!await admit()) {
+                // Another run of this worker was refused while this pass was building: the streamer still gets an answer later.
+                if (this._refusal(w).remainingMs() > 0) requeueHard();
+                return;
+            }
+            const ticket = this._refusal(w).begin();
+            let attempt = null;
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
-                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
+                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; },
+                carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
             });
+            const waitMs = this._settleRun(w, ticket, attempt);
             if (!await this._stillOwned(w) || !await allowed()) return;
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
-            if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); w.intents.unshift(...consumed.filter(i => !i.soft)); return; }
+            if (!res) {
+                const refused = attempt && attempt.kind === 'refused';
+                await poster.log(w, { event: 'error', reason: refused ? `AI refused the director run (${attempt.code}), next try in ${Math.ceil(waitMs / 1000)}s`
+                    : waitMs > 0 ? `director run held: AI refused another run, next try in ${Math.ceil(waitMs / 1000)}s` : 'director call failed or provider quiet' });
+                requeueHard();
+                return;
+            }
             w.stats.cost += res.cost || 0;
             const accepted = await this._acceptPlan(w, res.plan, bots, consumed);
             if (!await this._stillOwned(w)) return;
@@ -806,28 +853,49 @@ class AiViewersEngineV3 {
             // planning: they happen below, only for lines the scheduler actually accepted —
             // a novelty-rejected line must neither open a thread nor suppress later lines.
             lastBot = bot.username;
-            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId: null, threadSpec: raw.thread || null, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
+            const spec = raw.thread || null;
+            const threadId = spec && /^\d+$/.test(String(spec)) ? parseInt(spec, 10) : null;
+            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId, threadSpec: spec, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
         const accepted = out.length ? w.scheduler.enqueue(out) : [];
+        // Thread creation is a side effect only for lines the scheduler accepted, and a line with
+        // `thread: new` must not be posted before its thread exists (the scheduler may fire in
+        // 250 ms while the DB lookup is slow). Attach a ready promise to each accepted new-thread
+        // line synchronously, serially so max_open_threads is honored, and have _post await it.
+        const pendingThreads = [];
+        let threadChain = Promise.resolve();
         for (const item of accepted) {
             const n = norm(item.text);
             w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
-            try {
-                if (item.threadSpec === 'new') {
-                    const kind = item.target === 'bot' ? 'bot_bot' : item.target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
-                    const open = await db.getOpenAiViewerThreads(w.userId, 10);
-                    if (open.length < (s.max_open_threads || 3)) {
-                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [item.bot, item.replyTo].filter(Boolean), topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.target === 'bot' ? item.replyTo : null });
-                        item.threadId = t && t.id;
-                    }
-                } else if (item.threadSpec && /^\d+$/.test(String(item.threadSpec))) item.threadId = parseInt(item.threadSpec, 10);
-            } catch { item.threadId = null; }
+            if (item.threadSpec === 'new' && item.threadId == null) {
+                const prev = threadChain;
+                const ready = prev.then(async () => {
+                    try {
+                        const kind = item.target === 'bot' ? 'bot_bot' : item.target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
+                        const open = await db.getOpenAiViewerThreads(w.userId, 10);
+                        if (open.length < (s.max_open_threads || 3)) {
+                            const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [item.bot, item.replyTo].filter(Boolean), topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.target === 'bot' ? item.replyTo : null });
+                            item.threadId = t && t.id;
+                        }
+                    } catch { item.threadId = null; }
+                });
+                threadChain = ready.catch(() => {});
+                item.threadReady = ready.catch(() => {});
+                pendingThreads.push(item.threadReady);
+            }
         }
+        if (pendingThreads.length) await Promise.all(pendingThreads);
         return accepted.length;
     }
 
     async _post(w, line) {
         if (!w || w.stopped || w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused)) return;
+        // A `thread: new` line waits here until its thread row exists, so a slow DB lookup by
+        // _acceptPlan can never let the scheduler post it with thread_id null.
+        if (line && line.threadReady) {
+            try { await line.threadReady; } catch { /* none */ }
+            if (w.stopped || w.paused) return;
+        }
         // Recheck the owner's pause state right before sending: a pause may have landed after this worker registered
         // (or while a line was queued), without this worker's cached settings knowing.
         try {
@@ -861,24 +929,30 @@ class AiViewersEngineV3 {
         const waitMs = Math.max(0, (s.mention_fast_path_sec || 0) * 1000);
         const nextIn = w.nextTickAt ? w.nextTickAt - Date.now() : Infinity;
         if (nextIn <= waitMs + 1500) { this._scheduleTick(w, Math.min(nextIn, 1500)); return; }   // the director will handle it in time
+        if (this._refusal(w).remainingMs() > 0) return;   // AI refused the last run: the streamer intent stays queued for the tick
         const st = await budget.status(w.userId);
         if (!st.active || st.mode === 'silent' || w.paused) return;
         const muted = new Set(((s.runtime && s.runtime.muted) || []).map(x => String(x).toLowerCase()));
         const pool = w.bots.filter(b => !muted.has(b.username.toLowerCase()));
         if (!pool.length) return;
         const bot = (named.length && pool.find(b => b.username === named[0])) || pool[Math.floor(Math.random() * pool.length)];
-        await this._maybeVision(w, true);
+        await this._maybeVision(w, true, { mode: st.mode });
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
         const heard = await context.heardBlock(w.stream, s);
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, s);
         const situation = [
             heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
             seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
         ].filter(Boolean).join('\n\n');
         const allowed = this._aiGuard(w);
+        const admit = this._aiAdmit(w, allowed);
         const provider = await this._providerFor(w);
-        if (!await allowed()) return;
-        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
+        if (!await admit()) return;
+        const carries = [...new Set([...(stable.carries || ['hear', 'see']), ...context.carriedBy({ text: heard.text }, seen)])];
+        const ticket = this._refusal(w).begin();
+        let attempt = null;
+        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, carries, onOutcome: (a) => { attempt = a; } });
+        this._settleRun(w, ticket, attempt);
         if (!r || !r.text || !await allowed()) return;
         const text = poster.clean(r.text, s.max_words);
         const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
@@ -891,25 +965,114 @@ class AiViewersEngineV3 {
     }
 
     // ── Vision policy ────────────────────────────────────────
-    async _maybeVision(w, addressed) {
+    // 12-19: a periodic look never holds up or breaks the director pass (it used to await the whole capture and then
+    // call .then on the boolean it got, throwing before the director ran); a periodic look that is due asks for a frame
+    // younger than the cadence, so a 90 s cadence is not skipped by a 120 s staleness bar; an addressed look waits at
+    // most 12 s counted from when the capture starts, and logs success only when a new frame was analyzed. The look is
+    // the viewers' spend: on the site's AI it is metered to the streamer under their daily cap, on their own key it
+    // runs there, and with neither (a key not in OpenVibe.AI) there is no look. A periodic look is ambient, so it
+    // stops once the budget is down to replies.
+    // 12-21: the look runs in the background, so it carries its own admission (_lookGuard), asked before the frame
+    // grab and before each run it pays for: a look that was pending when the streamer paused, the worker stopped,
+    // Kill was turned on, the channel turned its viewers or seeing off, or the budget ran out never starts or bills.
+    // 12-21 (review of #1612 on e5386dfa): the guard is also asked at the capture boundaries (before the RTMP decode or
+    // the SFU consumer of the frame, before the audio chunk and its decode), and each billed run holds its spend until
+    // it settles (budget.reserveLook), so two slots of one streamer, or many streamers, looking at once stay under the
+    // streamer's cap and the global viewers cap.
+    // 12-21 (review of #1612 on 93a58326): one reservation per look covers its frame and overview and is reconciled
+    // once; the look hears only while Hearing is on (_lookHears), else it is seeing-only.
+    async _maybeVision(w, addressed, { mode = 'normal' } = {}) {
         const s = w.settings;
-        if (s.vision_policy === 'off') return;
-        const seen = await context.seenBlock(w.stream);
-        const stale = seen.ageMs == null || seen.ageMs > (s.vision_max_age_sec || 180) * 1000;
-        const periodicDue = s.vision_policy === 'periodic' && (Date.now() - w.lastPeriodicVisionAt) > (s.vision_periodic_sec || 300) * 1000 && (Date.now() - w.lastRealInputAt) < 5 * 60000;
-        if (!stale && !periodicDue) return;
-        const allowFfmpeg = s.vision_policy !== 'thumbnail';
-        if (addressed || periodicDue) {
-            if (periodicDue) w.lastPeriodicVisionAt = Date.now();
-            const p = await context.wantFreshFrame(w.stream, { maxAgeSec: s.vision_max_age_sec, allowFfmpeg });
-            // Addressed: wait up to 12s so the answer can reference the screen; otherwise fire and forget.
-            if (addressed) { const t = new Promise(res => setTimeout(() => res(false), 12000)); const started = await Promise.race([p, t]); if (started) await poster.log(w, { event: 'vision', reason: 'fresh frame analyzed (shared memory pipeline)' }); }
-            else p.then(async ok => { if (ok) await poster.log(w, { event: 'vision', reason: 'periodic frame analyzed' }); }).catch(() => {});
+        const policy = s.vision_policy;
+        if (!policy || policy === 'off') return;
+        if (this._refusal(w).remainingMs() > 0) return;   // AI refused a run of this worker: no vision look either
+        const now = Date.now();
+        const maxAgeSec = s.vision_max_age_sec || 120;
+        const periodicSec = s.vision_periodic_sec || 90;
+        const periodicDue = policy === 'periodic' && (mode === 'normal' || mode === 'economy')
+            && (now - (w.lastPeriodicVisionAt || 0)) >= periodicSec * 1000 && (now - (w.lastRealInputAt || 0)) < 5 * 60000;
+        if (!addressed && !periodicDue) return;
+        const seen = await context.seenBlock(w.stream, s);
+        const bar = periodicDue ? Math.min(maxAgeSec, periodicSec) : maxAgeSec;
+        if (seen.ageMs != null && seen.ageMs < bar * 1000) return;
+        if (this._refusal(w).remainingMs() > 0) return;   // refused while the memory was being read
+        const provider = await this._providerFor(w);
+        if (provider && !provider.credentialSubject) return;            // no usable payer: never the site's AI by accident
+        const allowFfmpeg = policy !== 'thumbnail';
+        const credentialSubject = provider ? provider.credentialSubject : null;
+        const guard = this._lookGuard(w, { addressed, allowFfmpeg, credentialSubject });
+        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject, guard, hears: this._lookHears(w, guard),
+            reserve: () => budget.reserveLook(w.userId) };
+        if (periodicDue) w.lastPeriodicVisionAt = now;
+        const p = Promise.resolve().then(() => context.wantFreshFrame(w.stream, { maxAgeSec: bar, allowFfmpeg, meter })).catch(() => false);
+        if (!addressed) {
+            p.then(async (ok) => { if (ok) await poster.log(w, { event: 'vision', reason: 'periodic frame analyzed' }); }).catch(() => {});
+            return;
         }
+        let timer = null;
+        const t = new Promise((res) => { timer = setTimeout(() => res(false), VISION_WAIT_MS); });
+        const analyzed = await Promise.race([p, t]);
+        clearTimeout(timer);
+        if (analyzed === true) await poster.log(w, { event: 'vision', reason: 'fresh frame analyzed (shared memory pipeline)' });
+    }
+
+    /**
+     * Admission for one look the AI viewers pay for, asked right before its frame grab and before each run it bills
+     * (the frame, and the overview it may roll up). It reads the current state, never the look's start:
+     *   - this worker still owns its stream, is not paused, Kill is off, and AI is not inside a refusal wait for this
+     *     worker (the same fence as every viewer run)
+     *   - the channel still has its AI viewers on, for this slot, and its seeing policy still allows this look
+     *     (a periodic look needs 'periodic'; a fresh frame grab is not allowed once the policy is 'thumbnail')
+     *   - the payer is the one the look started with (the site's AI, or the same own key in OpenVibe.AI)
+     *   - the streamer's budget still admits it: not silent (their daily cap, the global viewers cap, the site's AI
+     *     switch), and a periodic look only while the budget is normal or economy. OpenVibe.AI's per-streamer cap
+     *     covers only live.viewers.* workflows, and a look runs live.stream.*: this is where the cap holds it.
+     */
+    _lookGuard(w, { addressed = false, allowFfmpeg = true, credentialSubject = null } = {}) {
+        // The refusal wait, then stop/Pause/Kill, then the wait again (_aiAdmit): a run refused while the look was in
+        // flight stops its next billed run too.
+        const fence = this._aiAdmit(w, this._aiGuard(w));
+        return async () => {
+            try {
+                if (!await fence()) return false;
+                const cfg = await db.getChannelAiConfig(w.userId);
+                if (!cfg || Number(cfg.enabled) !== 1) return false;
+                const s = await settingsMod.getSettings(w.userId, cfg);
+                const slot = w.stream && w.stream.managed_stream_id;
+                if (slot && s.slots && s.slots[String(slot)] === false) return false;
+                const policy = s.vision_policy;
+                if (!policy || policy === 'off') return false;
+                if (!addressed && policy !== 'periodic') return false;
+                if (allowFfmpeg && policy === 'thumbnail') return false;
+                const provider = cfg.use_shared_key ? null : await budget.byoProvider(cfg);
+                if (!cfg.use_shared_key && !(provider && provider.credentialSubject)) return false;
+                if ((provider ? provider.credentialSubject : null) !== (credentialSubject || null)) return false;
+                const st = await budget.status(w.userId);
+                if (!st || !st.active || st.mode === 'silent') return false;
+                if (!addressed && st.mode !== 'normal' && st.mode !== 'economy') return false;
+                return await fence();
+            } catch { return false; }
+        };
+    }
+
+    /**
+     * Whether a look may hear: the channel's Hearing is on in its current settings, and the look's own guard still
+     * admits it (ownership, this slot, consent, Pause, Stop, Kill, payer, budget; asked last, so nothing awaits after its
+     * fence). Off, the look is seeing-only (12-21, review of #1612 on 93a58326: a saved Hearing Off still let a look
+     * capture and decode fresh audio and read the stream's speech for its memory and overview).
+     */
+    _lookHears(w, guard) {
+        return async () => {
+            try {
+                const s = await settingsMod.getSettings(w.userId);
+                if (!s || s.hear_enabled !== true) return false;
+                return await guard() === true;
+            } catch { return false; }
+        };
     }
 
     // ── Memory fold ──────────────────────────────────────────
-    async _fold(w, { requireCurrent = true } = {}) {
+    async _fold(w, { requireCurrent = true, held = false } = {}) {
         const allowed = async () => {
             if (!w || w.foldDisabled) return false;
             if (requireCurrent && !this._isCurrent(w)) return false;
@@ -924,11 +1087,40 @@ class AiViewersEngineV3 {
             if (w.paused && !(ctrl && ctrl.paused === false)) return false;
             return true;
         };
+        // The closing fold of a stopped worker has no next fold, so it is held until the wait is over (allowed() still
+        // fences it then: Kill, Pause, a fold-disabling stop). Each hold arms one timer; a held fold may be held again
+        // when a run still in flight at the stop was refused meanwhile and pushed the wait out.
+        const holdClosing = (ms) => {
+            w.closingFoldHeld = true;
+            this._later(() => { this._fold(w, { requireCurrent: false, held: true }).catch(() => {}); }, ms);
+        };
         try {
+            // AI refused a run of this worker: the fold waits too (its lines stay in botLines for the next fold).
+            const heldMs = this._refusal(w).remainingMs();
+            if (heldMs > 0) {
+                if (!requireCurrent && (held || !w.closingFoldHeld)) holdClosing(heldMs);
+                return;
+            }
             if (!await allowed()) return;
+            // A held fold runs after the stream, up to the 10-minute cap later: the owner may have cleared or deleted a
+            // bot meanwhile, so it folds the bots as they are now, never the worker's copy (a failed read folds nothing).
+            if (held) {
+                const fresh = [];
+                for (const b of w.bots || []) { const row = await db.getChannelAiBot(b.id); if (row) fresh.push(row); }
+                w.bots = fresh;
+                if (!await allowed()) return;
+            }
             const provider = await this._providerFor(w);
             if (!await allowed()) return;
-            const r = await fold.foldAll(w, { provider, guard: allowed });
+            const ticket = this._refusal(w).begin();
+            let attempt = null;
+            const r = await fold.foldAll(w, { provider, guard: allowed, admit: async () => this._refusal(w).remainingMs() === 0, onOutcome: (a) => { attempt = a; } });
+            this._settleRun(w, ticket, attempt);
+            // A refusal of another run landed while the closing fold was being prepared, so nothing was sent: hold it.
+            if (!r && !requireCurrent && (!attempt || attempt.kind === 'skipped')) {
+                const ms = this._refusal(w).remainingMs();
+                if (ms > 0) { holdClosing(ms); return; }
+            }
             if (r) {
                 if (!await allowed()) return;
                 w.stats.cost += r.cost || 0;
@@ -952,9 +1144,10 @@ class AiViewersEngineV3 {
         const timelineOn = await (async () => { try { return await require('../timeline-job').timelineEnabled(); } catch { return false; } })();
         const base = { engine: 'v3', running: !!w, mode: st.mode, budget_active: st.active, budget_reason: st.reason, spent_today_usd: st.spentToday, cap_usd: st.capUsd, timeline_enabled: timelineOn, kill_switch: await this._killSwitch() };
         if (!w) return base;
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, w.settings);
         const heard = await context.heardBlock(w.stream, w.settings);
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
+            ai_refused_wait_ms: this._refusal(w).remainingMs(),
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
@@ -977,7 +1170,7 @@ class AiViewersEngineV3 {
         const s = w.settings;
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: w.bots, settings: s, cacheHolder: temp ? null : w });
         const tail = await context.volatileTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), botNames: new Set(w.bots.map(b => b.username.toLowerCase())), intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
-        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
+        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9, carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])] });
         return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: tail.text.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: tail.text.slice(0, 1500) };
     }
 

@@ -19,8 +19,10 @@
  *   after(value, fn)               fn(value) now for a plain value, after it resolves for a promise
  *
  * The pushes Live's modules used to make on the chat server keep their names here — broadcastToStream,
- * broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendDm, sendUserUpdate, disconnectUser — and go
- * to the same ingress. A push Chat's ingress has no target for (forwardToGlobal, forwardToStreamerRooms,
+ * broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendUserUpdate, disconnectUser — and go
+ * to the same ingress. None pushes to one person: Chat's events ingress has no one-user target (a DM is a
+ * message with `dm:{to_user_id}`, persisted and checked by Chat). A push Chat's ingress has no target for
+ * (forwardToGlobal, forwardToStreamerRooms,
  * triggerChannelSound, synthesizeAndBroadcastTTS — Chat speaks a message's `tts` field and plays channel
  * sounds from its own settings) is dropped and logged once, exactly as the old RemoteChatServer did.
  *
@@ -46,13 +48,14 @@ function ints(o) {
     return o;
 }
 
-function message(body) {
+// opts.prepare(body) → the body each attempt sends, awaited right before it leaves (chat-client request()).
+function message(body, opts = {}) {
     const b = ints(defined(body));
     if (b.key) b.key = client.key('messages', b.key);
     if (b.is_global != null) b.is_global = !!b.is_global;
     if (b.frame) b.frame = defined(b.frame);
     if (b.tts) b.tts = defined(b.tts);
-    return client.message(b).then((r) => (r && r.id != null ? Number(r.id) : null));
+    return client.message(b, opts.prepare ? { prepare: opts.prepare } : {}).then((r) => (r && r.id != null ? Number(r.id) : null));
 }
 
 // Pushes with no Chat ingress target: logged once per name, never synthesised.
@@ -104,7 +107,6 @@ async function broadcastToStream(streamId, frame) { return await event({ kind: '
 async function broadcastToChannelRoom(channelUserId, streamId, frame) { return await event({ kind: 'channel', id: channelUserId }, frame); }
 async function broadcastGlobal(frame) { return await event({ kind: 'global' }, frame); }
 async function broadcastAll(frame) { return await event({ kind: 'all' }, frame); }
-async function sendDm(userId, frame) { return await event({ kind: 'user', id: userId }, frame); }
 async function sendUserUpdate(userId, u) {
     const id = Number(userId) || undefined;
     const userData = u ? { id, username: u.username, display_name: u.display_name || null, role: u.role || null, avatar_url: u.avatar_url || null, profile_color: u.profile_color || null } : undefined;
@@ -317,7 +319,7 @@ async function resolveAnon(ip) {
 }
 
 module.exports = { message, event, moderate, logModeration, disconnect, disconnectUser, invalidate, after, client,
-    broadcastToStream, broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendDm, sendUserUpdate,
+    broadcastToStream, broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendUserUpdate,
     forwardToGlobal, forwardToStreamerRooms, triggerChannelSound, synthesizeAndBroadcastTTS,
     init, close, slowModeByStream, getTotalConnections, getStreamViewerCount, getConnectedUserIp, findClientByAnonId, isGuestLabel,
     normalizeIp, getClientIp, getAnonIdForIp, getAnonIdForConnection, resolveAnon,

@@ -7,8 +7,9 @@
  *        here drives with no popup or second sign-in on openvibe.bot. Bot decides who may (a member, or anyone on a
  *        robot that takes turns): a refusal answers 403 with its words.
  *
- * With LIVE_BOT_EMBED off the routes answer 404 as if they did not exist. Binding does not call Bot: the
- * robot owner's embed_public toggle there decides what the embed shows (server/bot/embed.js).
+ * With LIVE_BOT_EMBED off the routes answer 404 as if they did not exist. Binding a robot asks Bot whether the
+ * channel owner owns or runs it (server/bot/may-bind.js): 403 otherwise. The robot owner's embed_public toggle there
+ * decides what the embed shows (server/bot/embed.js).
  */
 'use strict';
 
@@ -46,6 +47,10 @@ router.put('/channel/:username/bot', (req, res, next) => (embed.enabled() ? next
                 return res.status(400).json({ error: "controls_mode must be 'overlay', 'compact' or 'panel'" });
             }
             mode = body.controls_mode;
+        }
+        if (hasRobot && robotId) {
+            const no = await require('./may-bind').refusal(channel.user_id, robotId);
+            if (no) return res.status(no.status).json({ error: no.error });
         }
         const patch = {};
         if (hasRobot) patch.bot_robot_id = robotId;
