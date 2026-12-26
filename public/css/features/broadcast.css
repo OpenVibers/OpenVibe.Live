@@ -3706,6 +3706,10 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 
 /* Restream places (12-08): the line above the destinations that says how many and why. */
 .bc-ws-restream-places { margin: 0 0 8px; font-size: .82rem; color: var(--text-muted); }
+/* More places (12-22): Billing's quote and its button, wrapping under each other on a phone. */
+.bc-ws-restream-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; font-size: .82rem; color: var(--text-secondary, var(--text-muted)); }
+.bc-ws-restream-more span { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
+@media (pointer: coarse) { .bc-ws-restream-more .btn { min-height: 44px; min-width: 44px; } }
 
 /* The Go live card on a phone (UI note #182; Codex 12-09 at 320x568: the title clipped beside Suggest, the address cut
    off, and the floating Go Live over the details): the title has a row of its own with Suggest under it, the address
