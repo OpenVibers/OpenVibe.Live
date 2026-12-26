@@ -22,10 +22,12 @@ const express = require('express');
     await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 10, 31)", [stream]);
     await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 10, 32)", [stream]);
     const frame = 'https://img.example/fog.jpg';
+    // Stamped by the moments job (freshUntil: until when it may be shown, well past every instant asked below).
+    const freshUntil = Date.now() + 3_600_000;
     await db.setState('home_hero_moments', JSON.stringify({ moments: [
-        { vodId: 31, title: 'Kitchen Fog', thumbnail: frame, userId: owner, offset: 40 },
-        { vodId: 32, title: 'Second Fog', thumbnail: 'https://img.example/two.jpg', userId: owner, offset: 7 },
-        { vodId: 33, title: 'Unbound', thumbnail: 'https://img.example/three.jpg', offset: 1 },   // no recording binding
+        { vodId: 31, title: 'Kitchen Fog', thumbnail: frame, userId: owner, offset: 40, freshUntil },
+        { vodId: 32, title: 'Second Fog', thumbnail: 'https://img.example/two.jpg', userId: owner, offset: 7, freshUntil },
+        { vodId: 33, title: 'Unbound', thumbnail: 'https://img.example/three.jpg', userId: owner, offset: 1, freshUntil },   // no recording binding
     ] }));
     const audience = new Map([[31, 'public'], [32, 'public']]);
     let mediaUp = true;
@@ -50,7 +52,7 @@ const express = require('express');
         assert.deepEqual(collage(hero), ['Kitchen Fog', 'Second Fog'], 'the collage has the public moments');
         assert.ok(hero.moments.every((m) => m.display_name === 'Fog Maker' && !m.credit_status));
         assert.deepEqual(titles((await get('/pulse')).moments), ['Kitchen Fog', 'Second Fog']);
-        assert.equal((await pages._pageMeta('/')).heroImage, frame);
+        assert.equal(await pages._homeHeroImage(), frame, 'the server-rendered first frame (read when the page is sent)');
 
         // The owner makes the first recording private: it leaves at the next ask, kept collage included.
         for (const visibility of ['private', 'link', 'people']) {
@@ -73,7 +75,7 @@ const express = require('express');
         assert.ok((await home.heroMoments()).every((m) => m.credit_status === 'unavailable' && m.display_name === null));
         assert.deepEqual(await home.heroShownMoments({ now: t0 + 16 * 60_000 }), [], 'past 15 minutes of outage it is gone');
         assert.deepEqual(await home.heroShownMoments(), [], 'and stays gone until Media confirms it again');
-        assert.equal((await pages._pageMeta('/')).heroImage, null, 'no unconfirmed first frame');
+        assert.equal(await pages._homeHeroImage(), null, 'no unconfirmed first frame');
         mediaUp = true;
         assert.deepEqual(titles(await home.heroShownMoments()), ['Second Fog'], 'back once Media confirms it public');
 

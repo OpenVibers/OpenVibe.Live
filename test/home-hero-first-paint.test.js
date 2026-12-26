@@ -102,7 +102,7 @@ async function run() {
         const media = require('../server/media-client');
         const owner = (await db.run("INSERT INTO users (username, display_name, password_hash) VALUES ('moment-owner', 'Public credit', 'x') RETURNING id")).lastInsertRowid;
         await db.setState('home_hero_moments', JSON.stringify({ moments: [
-            { vodId: 22, title: 'Workshop moment', thumbnail: 'https://img.example/frame.jpg', userId: owner },
+            { vodId: 22, title: 'Workshop moment', thumbnail: 'https://img.example/frame.jpg', userId: owner, freshUntil: Date.now() + 3600_000 },
         ] }));
         let audience = 'public';
         const stream = (await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid;

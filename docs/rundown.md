@@ -37,7 +37,9 @@ restart loses nothing; each tick collects the answers first and applies each onc
 A batch that ends without an answer, or is still unanswered 30 minutes past its deadline, falls back once to the
 ordinary call (its own idempotency key: a restart during it replays that run, never a second, and it is metered once,
 after the desk claims it); a run AI answers it no longer knows (`run.not_found`) falls back at once; a batch AI refuses
-at the door is the ordinary call at once. A topic with an open batch is not due again. Deleted is deleted: deleting a
+at the door is the ordinary call at once. A batch ask whose answer is lost (no answer, a timeout, a 5xx) may have been
+queued anyway, so no second run starts: the next tick asks again under the same key and AI hands back the run it made;
+only the third such ask in a row falls back to the ordinary call. A topic with an open batch is not due again. Deleted is deleted: deleting a
 take, an episode, all of a streamer's Rundown or a VOD cancels the kept work of the topics it touched (its input blanked
 at once); the next tick asks AI to cancel the run (a run not yet handed to a provider is never charged), meters it only
 if it was charged anyway, and never applies it or sends it again. An answer written from a take that is gone since (by
@@ -63,16 +65,38 @@ delete, an episode or recording made non-public (the Share sheet, "Apply to all 
 Live's own VOD pages, a recording Media's ready event seeds private) and a deleted VOD each drop the Rundown pages
 rendered for anonymous readers, and once more when the change commits if it was made inside a transaction, so none keeps
 the words in its description; a page read while one of those landed is read again, and never
-kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control private; the first page no-store),
+kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control `private, max-age=0, must-revalidate`; the first page no-store),
 since only Live can drop its copy at once. A finished row keeps no input, and goes with its topic.
+
+**Episodes in the batch class** (`RUNDOWN_EPISODE_BATCH=on`; off by default). An episode write-up waits the same way
+(a row of kind `episode`, keyed by the stream), with the same deadline, collection, one fallback and metering. While it
+waits the stream is not read again, and nothing shows: the episode, its picture and its chat announcement all come from
+the answer, so they appear when it lands, together. The announcement keeps its rule (once, within 6 hours of the
+stream's end); the 3 hour deadline and its 30 minute grace fit inside that. Deleting the episode, all of a streamer's
+Rundown or its VOD cancels it for good; deleting one take cancels it and the desk asks again from the takes that are
+left. Each run is attributed to the streamer, as the ordinary call is. An answer written from a take gone or taken
+down since (the fallback does not send it either; the desk asks again from what is shown), for a streamer who opted out since, or for a write-up deleted since is
+dropped, even when the delete lands while the answer is being written. One still waiting when staff hide one of its
+takes or its episode, when its streamer opts out, or when its stream is erased is cancelled like a deleted one: its
+words are blanked at once, never sent again, and AI is asked to cancel the run; after a hide the desk asks again from
+the takes still shown. As for a topic page, the takes are asked about again right before each run is POSTed (and before
+its one retry), so a take hidden or an opt-out while a batch ask awaited its refusal is not sent by the ordinary call.
+An episode is its streamer's own page, shown with its own audience, so it is written from takes whose episode or
+recording is not Everyone too (only an Everyone episode is announced). An opt-out while AI writes the episode keeps
+nothing, and the desk is done with that stream. An unlisted stream gets no AI and is announced to nobody (migration
+`0078`). So when a stream's slot goes unlisted while its write-up waits, the write-up is cancelled the same way: the
+words are blanked, nothing is sent, written or announced, and AI is asked to cancel the run. That holds even when the
+slot goes unlisted while the answer is being written. The stream is not finished, so if it is listed again the desk
+writes it up anew. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
+open row as a topic.
 
 **Before claiming a batch saving** (plan 237), read `GET /api/admin/ai/batch-savings?days=30` (admin;
 `server/ai/batch-savings.js`). Every metered run keeps the tier OpenVibe.AI says it really ran on
-(`ai_usage.service_tier`, migration `0085`): `batch` only for an answer from a provider's own batch API. A run that
+(`ai_usage.service_tier`, migration `0090`): `batch` only for an answer from a provider's own batch API. A run that
 was asked for batch but re-routed, or the one fallback after an expired batch, ran ordinary and counts as `standard`.
 Rows that name no tier (from before this release, or an AI that did not say) show as `not reported` and count as
-neither; a streamer's own key is left out. For each workflow kind that has a batch run (`rundown_topic`, and
-`rundown_episode` once its switch exists), each model shows its completed runs, their cost, cost per run and cost per
+neither, as does a paid failure; a streamer's own key and a run's ceiling still held (migration `0086`) are left out. For each workflow kind that has a batch run (`rundown_topic`, and
+`rundown_episode` with `RUNDOWN_EPISODE_BATCH`), each model shows its completed runs, their cost, cost per run and cost per
 million tokens by tier. `batch_vs_standard.saving_share` is the least saving of the batch runs against the ordinary
 runs of the same model, whatever that model's input and output prices (a batch run that only read a longer input is
 no saving, though it costs less per token), and stays `null` (with `why`) until each side has 5 completed runs. Turning a batch switch on in production
@@ -91,14 +115,14 @@ Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "qu
 - **Kind, not cruel.** The prompts forbid mocking anyone's race, religion, sexuality, gender or disability, sexual content about anyone, threats and self-harm jokes. Describing people is fine (2026-10-31). Swearing is fine.
 - **Names and pronouns.** Names are written exactly as given, and people are called by their name or "they".
 - **Opting out.** A streamer can keep themselves out ("Keep me out of The Rundown" on their page, `PUT /api/rundown/opt-out`; the Arena's opt-outs carry over). The desk stops reading their streams, and what was written about them is set aside (status `out`); an answer the AI was still writing when they opted out is dropped, and a take stored after the opt-out is stored `out`. Coming back restores it, never anything staff took down.
-- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic). Hiding an episode hides its takes too (a topic page written from one is cleared, and a take the desk stores later for that stream is stored hidden). No page, list or topic page shows an item whose streamer keeps themself out or whose episode staff hid, whatever the item's own status: that covers a take stored `live` while the opt-out or the hide landed, and takes of episodes hidden before this rule.
+- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic). Hiding an episode hides its takes too (a topic page written from one is cleared, and a take the desk stores later for that stream is stored hidden). No page, list or topic page shows an item whose streamer keeps themself out or whose episode staff hid, whatever the item's own status: that covers a take stored `live` while the opt-out or the hide landed, and takes of episodes hidden before this rule. A hidden episode's takes leave the day page and its summaries with it, for everyone.
 
 ## Pictures
 
 Every episode gets one picture of its own, stored in OpenVibe.Media at 1200×630: the stream's own most interesting
 moments laid as prints over a funny editorial illustration of what was talked about (the owner, 12-12: "a variety of
 frames that it deems interesting combined together with the ai image generation tools"). It is the Rundown's card in
-the feed; until it exists (or when it is refused) the stream's own thumbnail is the fallback.
+the feed; until it exists (or when it is refused) the card has no picture rather than another one standing in.
 
 - **The moments.** `server/rundown/art.js` takes up to eight seconds worth a look: the episode's best takes by score
   (a little way into each), the AI's moments (`ai_moments`), then where people clipped, two minutes apart at least; an
@@ -167,6 +191,12 @@ the feed; until it exists (or when it is refused) the stream's own thumbnail is 
   made after the chosen model failed records the route's model, or `auto (the network route)`, never the chosen model.
   The answer is resized and cropped to 1200×630 and uploaded through Live's Media client as the
   streamer's file. `GET /api/rundown/streams` carries the result as `episode.picture_url` (null until it exists).
+- **Where it shows.** Every episode card (the front page, its episodes view, the streamer's page, "More from") and
+  the top of the episode page draw `picture_url`, and only it: a stream thumbnail or the streamer's face is never
+  passed off as the episode's picture, and a picture that fails to load leaves the card without one. A remake keeps
+  the last finished picture shown until the new one is done; words re-judged as unpicturable show none, and an NSFW
+  stream or channel shows none, as with its thumbnail.
+  `test/rundown-episode-picture-chrome.test.js` checks it at 390 and 1280 px in a light and a dark theme.
 
 The owner's controls are in the admin panel (OpenVibe.Network `/admin#ai`, "The Rundown's episode pictures") and in
 Live's API, owner-only:
@@ -227,7 +257,20 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
 | **All my Rundown** | **Delete my Rundown** in Your Rundown | every take and episode of theirs, and the after-show reports, plus an offer to also "Keep me out" from now on (`keep_out`) |
 
 - **Deleted is deleted.** The rows are removed, not hidden. Topics recount and a topic left with nothing is removed, its page cleared. The sharing row goes with the episode.
-- **The receipt:** "Deleted 1 episode and 12 takes".
+- **The day's summaries go too.** "Today's rundown" card and the day's cited summary are stored per day, and each
+  lists every take it was written from (`take_ids`, `source_ids`). One is stored and served only while all of those
+  takes are still public, so a take deleted (or made private) while the AI was writing leaves nothing behind,
+  whichever finished first. A delete marks each day of its takes before the rows go and again after, then drops a summary that read a
+  deleted take (or one from before summaries listed their takes); one that never read it stays, and so does a clean
+  one written meanwhile. If that clean-up fails, the delete still succeeds, the summary is not served, and the day's
+  mark stays until the Today job's next check (every 5 minutes) finishes it; a deleted VOD whose write-up could not be
+  dropped is retried the same way. Today's card is written again at the next check from what is left; a past day keeps
+  no card (`server/rundown/today.js` `markWithdrawn`, `forgetTakes`, `retryPending`).
+- **No stale copies.** A delete empties the cached Rundown pages at once, and so does every other withdrawal (staff
+  hiding, an opt-out, a recording made private, an episode's audience changed from My Rundown or the Share sheet). No other cache may keep a copy without
+  asking again: the other Rundown pages say `Cache-Control: private, max-age=0, must-revalidate`, and `/rundown` itself and
+  `GET /api/rundown/day/:date` say `no-store`.
+- **The receipt:** "Deleted 1 episode and 12 takes", and "…, and cleared the summary of 1 day" when a summary went.
 - **The VOD stays.** Deleting a write-up never touches the recording.
 - **The desk does not write that stream up again** unless the streamer asks: `POST /api/rundown/restore` ("Write this stream up again") lets the desk read that stream once more.
 - **Staff hiding** (`status 'hidden'`) stays as it is, for moderation.
@@ -266,13 +309,14 @@ workflow from up to 30 of the day's takes (sampled across the day when there are
 The job checks every 5 minutes, writes the first card once the day has a visible take, and after that rewrites
 it at most every 30 minutes and only when a take newer than the stored card has arrived; it starts nothing under
 `LIVE_DRILL`. The stored words go through the same public-text filter as the rest of the Rundown and a card that
-fails the explicit-content check is never stored or served. `null` means no card yet (too few takes, AI off, or the
-job has not run). The page's server render shows the same card (kit markup, `server/rundown/today.js:ssrHtml`).
+fails the explicit-content check is never stored or served, nor is one whose takes are not all still public (see
+Deleting). `null` means no card yet (too few takes, AI off, or the job has not run). The page's server render shows the same card (kit markup, `server/rundown/today.js:ssrHtml`).
 
 The older `summary` (sentences with citations) is owner-switch controlled by the owner-only site setting
-`ai_rundown_day_summary_enabled` (default off), is cached per UTC day, refreshes at most hourly while that day is
+`ai_rundown_day_summary_enabled` (default off), is written from the day's public takes only (it is cached once for
+everyone), is cached per UTC day while every take it read is still public, refreshes at most hourly while that day is
 live and remains fixed after it ends. Days with fewer than three visible takes return `summary.status:
-"too_few_takes"`. Each generated sentence carries `take_ids`; sentences without valid take citations or which fail
+"too_few_takes"`. Each generated sentence carries `take_ids`, each one of the (at most 30) takes the model read and `source_ids` lists; sentences without valid take citations or which fail
 the existing explicit-content check are omitted; each sentence also includes `channel_ids` for channel links. When
 `today` is ready the page draws that card in place of the sentences; the sentences remain as the fallback.
 

@@ -217,7 +217,8 @@ aiService.setRecorder(async (r, m) => await db.recordAiUsage({
     kind: m.kind || (r.workflow && r.workflow.key) || 'remote', model: (r.provenance && r.provenance.model) || null,
     input_tokens: (r.usage && r.usage.tokens_in) || 0, output_tokens: (r.usage && r.usage.tokens_out) || 0, cached_tokens: 0,
     cost_usd: (r.usage && r.usage.cost_usd) || 0, owner_user_id: m.ownerUserId || null, source: m.source || null, role: m.role || null, provider: m.provider || 'openvibe-ai', latency_ms: null,
-    service_tier: r.service_tier || null,
+    // A paid failure (ai-service.meter, m.paidFailures) is no completed run: its tier is not kept, so it counts as neither.
+    service_tier: r.status === 'succeeded' ? (r.service_tier || null) : null,
 }));
 
 module.exports = { complete, testProvider, toVisionJpeg, parseJsonLoose, isEnabled, withinBudget, bulkWithinBudget, budgetToday, BULK_RESERVE, ROLES };

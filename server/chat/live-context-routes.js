@@ -449,6 +449,8 @@ effectsRouter.post('/chat-message', async (req, res) => {
                     chatterName: c.chatterName,
                     externalChatterId: c.externalChatterId,
                     message: c.message,
+                    // The stored line's id: a repeated effect is deduped, not shown twice.
+                    messageId: pc.chatMessageId(b.msg_id),
                     avatarUrl: c.avatarUrl || undefined,
                     isModerator: !!c.isModerator,
                     isSubscriber: isSub,

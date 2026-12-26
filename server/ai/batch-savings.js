@@ -2,11 +2,13 @@
 /**
  * Batch against ordinary: what completed runs really cost, before anyone claims a saving (plan 237).
  *
- * Every metered run keeps the tier OpenVibe.AI says it really ran on (ai_usage.service_tier, migration 0085): 'batch'
+ * Every metered run keeps the tier OpenVibe.AI says it really ran on (ai_usage.service_tier, migration 0090): 'batch'
  * for an answer from a provider's own batch API, 'standard' for the ordinary path, and so on. What a caller asked
  * for decides nothing: a batch that AI re-routed, or that expired and fell back, ran ordinary and counts as ordinary.
  * A row that names no tier (metered before this release, or by an AI that did not say) is counted as neither, only
- * reported. A streamer's own key ('byo') is not Live's money and is left out.
+ * reported. A streamer's own key ('byo') is not Live's money and is left out. A run's ceiling still held in ai_usage
+ * (migration 0086: cost_usd is the ceiling until the run is settled) is no completed run and no cost, so it is left
+ * out too; a paid failure is metered with no tier (llm.js), so it counts as neither.
  *
  * The comparison is per workflow kind AND model, so a cheaper model is never mistaken for a batch saving, and it is
  * by tokens, input and output apart (verdict below), since one write-up can be much longer than another and a longer
@@ -28,6 +30,7 @@ async function compare(days = 30) {
             COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd, COALESCE(SUM(input_tokens), 0)::float8 AS input_tokens, COALESCE(SUM(output_tokens), 0)::float8 AS output_tokens
         FROM ai_usage a
         WHERE created_at >= substr(datetime('now', ?), 1, 10) AND COALESCE(provider, 'shared') <> 'byo'
+          AND (cost_ceiling_usd IS NULL OR settled_at IS NOT NULL)
           AND EXISTS (SELECT 1 FROM ai_usage b WHERE b.kind = a.kind AND b.service_tier = 'batch' AND b.created_at >= substr(datetime('now', ?), 1, 10))
         GROUP BY kind, COALESCE(model, ''), COALESCE(service_tier, 'not reported')
         ORDER BY kind, model, tier`, [window, window]);

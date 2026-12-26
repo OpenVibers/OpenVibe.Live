@@ -12,12 +12,12 @@ const { serviceAuth } = require('openvibe-contracts');
 const fs = require('fs');
 const path = require('path');
 
-// The migration that adds ai_usage.service_tier has a number no other migration has (main took 0077 meanwhile;
+// The migration that adds ai_usage.service_tier has a number no other migration has (main took 0077 and then 0085 to 0089 meanwhile;
 // openvibe-sdk's migrator refuses a duplicate at startup), and it only adds the column.
 {
     const files = fs.readdirSync(path.join(__dirname, '..', 'migrations')).filter((f) => /^\d{4}_.+\.sql$/.test(f));
     const tier = files.filter((f) => /ADD COLUMN IF NOT EXISTS service_tier\b/.test(fs.readFileSync(path.join(__dirname, '..', 'migrations', f), 'utf8')));
-    assert.deepStrictEqual(tier, ['0085_ai_usage_service_tier.sql'], 'one migration adds service_tier, numbered after main\'s');
+    assert.deepStrictEqual(tier, ['0090_ai_usage_service_tier.sql'], 'one migration adds service_tier, numbered after main\'s');
     assert.deepStrictEqual(files.filter((f) => f.slice(0, 4) === tier[0].slice(0, 4)), tier, 'no other migration shares its number');
     assert.match(fs.readFileSync(path.join(__dirname, '..', 'migrations', tier[0]), 'utf8'), /^-- phase: expand\n/, 'an expand migration');
 }
@@ -102,7 +102,7 @@ const ai = http.createServer((req, res) => {
         const queued = await topic('batch-one');
         assert.deepStrictEqual(await desk.refreshTopic(queued), { called: true, pending: true });
         Object.assign(await queuedRun(queued), { status: 'succeeded', output: { headline: 'Batch one', summary: 'Two takes.' }, provenance: { model: 'm-live' }, usage: { tokens_in: 800, tokens_out: 200, cost_usd: 0.001 }, service_tier: 'batch' });
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, episodes: 0, calls: 0 });
         assert.deepStrictEqual(await tiers('rundown_topic'), ['standard', 'batch']);
 
         // ── 3. Asked for batch, but AI ran it ordinary (re-routed): what was asked decides nothing ──
@@ -181,7 +181,26 @@ const ai = http.createServer((req, res) => {
         assert.deepStrictEqual(mixed('same-mix').batch_vs_standard, { saving_share: 0.5, why: sure });
         assert.strictEqual(m1.batch_vs_standard.why, sure);
 
-        // ── 9. A failed read is an error, never "no saving" ──
+        // ── 9. Main's rows that are no completed run: a ceiling still held (migration 0086, cost_usd = the ceiling) is
+        // left out; once settled it is a run like any other. A paid failure (ai-service.meter, m.paidFailures) is
+        // metered with its cost but no tier, so it counts as neither side. ──
+        const aiService = require('../server/ai/ai-service');
+        const held = await db.holdAiUsage({ kind: 'rundown_mix', source: 'rundown', role: 'chat', provider: 'openvibe-ai', run_key: 'live.test.held', cost_ceiling_usd: 5 });
+        report = await savings.compare(30);
+        assert.ok(!mixed('same-price').tiers.some((t) => t.tier === 'not reported') && !report.workflows.some((w) => w.kind === 'rundown_mix' && w.model === null),
+            'a held ceiling is no completed run and no cost');
+        assert.strictEqual(await db.settleAiUsageHold(held, { cost_usd: 0.001, model: 'same-price', input_tokens: 10, output_tokens: 10 }), true);
+        report = await savings.compare(30);
+        assert.deepStrictEqual(mixed('same-price').tiers.find((t) => t.tier === 'not reported'), { tier: 'not reported', runs: 1, cost_usd: 0.001, input_tokens: 10, output_tokens: 10, cost_per_run: 0.001, cost_per_mtok: 50 },
+            'a settled hold is shown with its known cost');
+        const failed = { id: 'run_failed_paid', status: 'failed', synthetic: false, workflow: { key: 'live.rundown.mix' }, provenance: { model: 'same-price' }, usage: { tokens_in: 1000, tokens_out: 1000, cost_usd: 0.9 }, service_tier: 'standard' };
+        assert.strictEqual(await aiService.meter(failed, { kind: 'rundown_mix', role: 'chat', source: 'rundown', paidFailures: true }), true, 'the paid failure is metered');
+        assert.deepStrictEqual(await db.get("SELECT cost_usd::float8 AS c, service_tier FROM ai_usage WHERE kind = 'rundown_mix' AND cost_usd > 0.5"), { c: 0.9, service_tier: null });
+        report = await savings.compare(30);
+        assert.strictEqual(mixed('same-price').tiers.find((t) => t.tier === 'standard').runs, 5, 'a paid failure is no completed ordinary run');
+        assert.ok(mixed('same-price').batch_vs_standard.saving_share <= 0, 'and it inflates no saving');
+
+        // ── 10. A failed read is an error, never "no saving" ──
         const all = db.all;
         db.all = async () => { throw new Error('connection reset'); };
         await assert.rejects(() => savings.compare(30), /connection reset/);
