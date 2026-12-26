@@ -128,6 +128,7 @@ const OBSERVED_DB = {
 const PRESENCE_MS = 3000;
 const slowModeByStream = new Map();
 let _presence = { total: 0, streams: {}, slow_mode: {}, users: [], anons: [], at: null };
+let _presenceSeenAt = 0;   // Live's clock when the snapshot above arrived (0: never)
 let _presenceTimer = null;
 let _dbObserved = false;
 
@@ -152,6 +153,7 @@ async function _pollPresence() {
         const p = await client.presence();
         if (!p) return;
         _presence = p;
+        _presenceSeenAt = Date.now();
         slowModeByStream.clear();
         for (const [k, v] of Object.entries(p.slow_mode || {})) slowModeByStream.set(Number(k), Number(v) || 0);
     } catch { /* keep the last snapshot */ }
@@ -187,15 +189,39 @@ function getConnectedUserIp(userId) {
 const GUEST_LABEL = /^Guest-[0-9A-HJKMNP-TV-Z]{5}$/i;
 const isGuestLabel = (name) => typeof name === 'string' && GUEST_LABEL.test(name);
 
+// A label is only good while the snapshot that carries it is: a failed poll keeps the last snapshot (the counts and
+// slow modes may lag), but a label from it may name a guest who has left, or yesterday's guest. So a label is read from
+// a snapshot at most LABEL_FRESH_MS old, taken on today's UTC day (labels change at UTC midnight).
+const LABEL_FRESH_MS = 5 * PRESENCE_MS;
+const _utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+function _labelSnapshotFresh() {
+    const now = Date.now();
+    if (!_presenceSeenAt || now - _presenceSeenAt > LABEL_FRESH_MS) return false;
+    const taken = Date.parse(_presence.at || '');
+    return _utcDay(Number.isFinite(taken) ? taken : _presenceSeenAt) === _utcDay(now);
+}
+
+/** The guest a label names in one room now: { guest } or { reason } — 'stale' (no fresh snapshot of today), 'absent'
+ *  (no one holds it there) or 'ambiguous' (two different guests hold it there: a five-letter label can repeat, and
+ *  picking one would act on the wrong guest). One guest's several sockets are one guest. */
+function findGuestByLabel(label, streamId) {
+    if (!isGuestLabel(label) || streamId == null) return { reason: 'absent' };
+    if (!_labelSnapshotFresh()) return { reason: 'stale' };
+    const name = label.toUpperCase();
+    const hits = (_presence.anons || []).filter((a) => typeof a.label === 'string' && a.label.toUpperCase() === name
+        && (a.stream_id ?? null) === streamId);
+    if (!hits.length) return { reason: 'absent' };
+    if (new Set(hits.map((a) => a.anon_id)).size > 1) return { reason: 'ambiguous' };
+    const hit = hits[0];
+    return { guest: { anonId: hit.anon_id, ip: hit.ip, streamId: hit.stream_id || null, user: null } };
+}
+
 function findClientByAnonId(anonId, streamId) {
     // The socket's stream must equal streamId; with no streamId given (a moderator looking an anon up by id alone),
-    // any of that anon's sockets answers. A label names a guest in one room only, so it needs the room: without one
-    // it finds no one.
-    const byLabel = isGuestLabel(anonId);
-    if (byLabel && streamId === undefined) return null;
-    const name = byLabel ? anonId.toUpperCase() : anonId;
-    const hit = (_presence.anons || []).find((a) => (byLabel ? typeof a.label === 'string' && a.label.toUpperCase() === name : a.anon_id === anonId)
-        && (streamId === undefined || (a.stream_id ?? null) === streamId));
+    // any of that anon's sockets answers. A label names a guest in one room only, so it needs the room: without one,
+    // from a stale snapshot, or when two guests there hold it, it finds no one (findGuestByLabel says which).
+    if (isGuestLabel(anonId)) return streamId === undefined ? null : (findGuestByLabel(anonId, streamId).guest || null);
+    const hit = (_presence.anons || []).find((a) => a.anon_id === anonId && (streamId === undefined || (a.stream_id ?? null) === streamId));
     return hit ? { anonId: hit.anon_id, ip: hit.ip, streamId: hit.stream_id || null, user: null } : null;
 }
 
@@ -321,6 +347,7 @@ async function resolveAnon(ip) {
 module.exports = { message, event, moderate, logModeration, disconnect, disconnectUser, invalidate, after, client,
     broadcastToStream, broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendUserUpdate,
     forwardToGlobal, forwardToStreamerRooms, triggerChannelSound, synthesizeAndBroadcastTTS,
-    init, close, slowModeByStream, getTotalConnections, getStreamViewerCount, getConnectedUserIp, findClientByAnonId, isGuestLabel,
+    init, close, slowModeByStream, getTotalConnections, getStreamViewerCount, getConnectedUserIp, findClientByAnonId, findGuestByLabel, isGuestLabel,
+    pollPresence: _pollPresence,
     normalizeIp, getClientIp, getAnonIdForIp, getAnonIdForConnection, resolveAnon,
 };
