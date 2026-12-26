@@ -36,7 +36,7 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
     const streams = new Map();
     let seq = 0;
     const of = (id) => {
-        if (!streams.has(id)) streams.set(id, { cutter: createCutter({ maxSec: MAX_PIECE_SEC }), joiner: createJoiner(), delays: [], sent: 0, cached: 0, silent: 0, failed: 0, taken: new Map(), lastIndex: -1 });
+        if (!streams.has(id)) streams.set(id, { id, cutter: createCutter({ maxSec: MAX_PIECE_SEC }), joiner: createJoiner(), delays: [], sent: 0, cached: 0, silent: 0, failed: 0, taken: new Map(), lastIndex: -1 });
         return streams.get(id);
     };
 
@@ -46,8 +46,10 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
         let tx;
         try {
             fs.writeFileSync(file, wavBuffer(piece.pcm));
-            // Decoded on the piece's own clock, then each time is put on the stream's (piece.at) word by word.
-            tx = await transcribe().transcribeWavDetailed(file, { offsetSec: 0, timeoutMs: 180000, live: true, language, words: true });
+            // Decoded on the piece's own clock, then each time is put on the stream's (piece.at) word by word. streamKey:
+            // the stream's decodes take one turn at a time, shared with its Studio captions, beside other streams'
+            // (transcribe.js); unnamed, every stream's pieces would queue behind one key.
+            tx = await transcribe().transcribeWavDetailed(file, { offsetSec: 0, timeoutMs: 180000, live: true, streamKey: st.id, language, words: true });
         } catch (e) { tx = { ok: false, error: e.message }; } finally { try { fs.unlinkSync(file); } catch { /* */ } }
         // A failed piece keeps nothing, and the next piece keeps all of its own words (nobody else heard them).
         if (!tx || !tx.ok) { st.failed++; st.joiner.miss(); return []; }

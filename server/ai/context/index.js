@@ -65,6 +65,59 @@ async function streamerBlock(userId) {
     } catch { /* */ }
     return parts.join('\n');
 }
+// 12-19 (the owner: the AI viewers must be much better than ailala, a chat bot that answered "wtf is this platform" and
+// "what's your kick" for newcomers): the host answers such questions from facts only: what the site is, the streamer's
+// page here, and their own channels elsewhere for THIS stream. A channel is offered only when it is verified and whole:
+//   - a destination of this stream's slot (a legacy session: the unbound ones), enabled, on Twitch, Kick or YouTube;
+//   - linked by the platform's own sign-in (connection_id → the streamer's platform_connections row), with the same
+//     address the platform gave at sign-in: a hand-typed or later-edited address is the streamer's claim, not a fact;
+//   - an https address on that platform's own host with a channel path, no credentials, port, query or fragment;
+//     never cut short (a link too long is left out, not truncated). Never a stream key or an ingest address.
+const CHANNEL_HOSTS = {
+    twitch: { hosts: ['twitch.tv', 'www.twitch.tv'], path: /^\/[A-Za-z0-9_]{1,25}$/ },
+    kick: { hosts: ['kick.com', 'www.kick.com'], path: /^\/[A-Za-z0-9_-]{1,40}$/ },
+    youtube: { hosts: ['youtube.com', 'www.youtube.com'], path: /^\/(?:@[A-Za-z0-9._%-]{1,150}|channel\/UC[A-Za-z0-9_-]{22})$/ },
+};
+const MAX_LINK = 200;
+/** The public channel address for a platform, whole, or null when it is not one. */
+function publicChannelUrl(platform, raw) {
+    const rule = CHANNEL_HOSTS[platform];
+    const text = String(raw == null ? '' : raw);
+    if (!rule || !text || text.length > MAX_LINK || /[\s?#]/.test(text)) return null;
+    let u;
+    try { u = new URL(text); } catch { return null; }
+    if (u.protocol !== 'https:' || u.username || u.password || u.port || u.search || u.hash) return null;
+    const host = u.hostname.toLowerCase();
+    const pathname = u.pathname.replace(/\/$/, '');
+    if (!rule.hosts.includes(host) || !rule.path.test(pathname)) return null;
+    return `https://${host}${pathname}`;
+}
+async function verifiedChannels(userId, stream) {
+    if (!stream || stream.id == null || Number(stream.user_id) !== Number(userId)) return [];
+    const dests = await db.getRestreamDestinationsForSlot(userId, stream.managed_stream_id || null) || [];
+    const urls = [];
+    for (const d of dests) {
+        if (!d || !Number(d.enabled) || !CHANNEL_HOSTS[d.platform] || d.connection_id == null) continue;
+        const conn = await db.getPlatformConnection(userId, d.platform);
+        if (!conn || Number(conn.id) !== Number(d.connection_id) || Number(conn.user_id) !== Number(userId)) continue;
+        if (String(d.channel_url || '') !== String(conn.channel_url || '')) continue;
+        const url = publicChannelUrl(d.platform, conn.channel_url);
+        if (url && !urls.includes(url)) urls.push(url);
+    }
+    return urls.slice(0, 6);
+}
+async function factsBlock(userId, stream) {
+    const parts = ['About this site: OpenVibe.Live, a free and open live-streaming site where anyone can go live straight from the browser, nothing to install.'];
+    try {
+        const u = await db.getUserById(userId);
+        if (u && u.username) parts.push(`The streamer's page here: https://openvibe.live/@${encodeURIComponent(u.username)}`);
+    } catch { /* */ }
+    try {
+        const urls = await verifiedChannels(userId, stream);
+        if (urls.length) parts.push(`The streamer's own channels on other sites, linked to this stream: ${urls.join(' · ')}`);
+    } catch { /* */ }
+    return `Facts the host may share when asked (never invent any other link, name or fact):\n${parts.join('\n')}`;
+}
 // senses false: "Nothing leaves this computer" rests hearing and seeing (viewers/local-only.js). The session's AI title,
 // overview and inferred category are the site's rollup of its frame descriptions and speech (stream-memory-job seeds
 // the overview with the latest frame description), so only the streamer's own title and pick stay.
@@ -209,6 +262,7 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const text = [
         await streamerBlock(userId),
         session,
+        await factsBlock(userId, stream),
         `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings, memories.allowedBots)}`,
         rulesBlock(safeSettings),
         await runningBitsBlock(userId),
@@ -393,9 +447,12 @@ function carriedBy(heard, seen) {
 /**
  * Ask the stream-memory pipeline for a fresh frame analysis if the latest one is older
  * than maxAgeSec. The result is stored in stream_memories for everyone (never a private
- * throwaway vision call). Returns true if a capture was started.
+ * throwaway vision call). Returns true only when a new analysis was stored (12-19: it used to
+ * say true for any started capture, so a disabled pipeline or a frame-less stream logged
+ * "fresh frame analyzed"). `meter` names who pays for the vision run this call starts
+ * (the AI viewers: their owner's budget or own key); a capture already in flight is shared.
  */
-async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = {}) {
+async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, meter = null } = {}) {
     if (!stream) return false;
     const seen = await seenBlock(stream);
     if (seen.resting || (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000)) return false;
@@ -407,9 +464,8 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = 
         // (Named senseStill, not guard: the contracts check reads guard('<id>') as a service capability.)
         const senseStill = (key) => localOnly.senseNow(stream.user_id, key);
         if (!await senseStill('see')) return false;
-        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard: senseStill });
-        return true;
+        return (await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', meter, guard: senseStill })) === true;
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, publicChannelUrl, volatileTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };

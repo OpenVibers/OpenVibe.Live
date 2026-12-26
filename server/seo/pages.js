@@ -797,8 +797,6 @@ async function _homeMeta() {
     // The viewer count is its own bounded read: when it stalls the stored sum stays and the stats still render.
     const statsRead = settle((async () => ({ ...await db.getHomeStats() }))());
     const viewersRead = settle((async () => await require('../streaming/viewer-totals').liveTotal())());
-    // Only a moment whose recording is public now (or was within the outage grace) may be the page's first frame.
-    const heroRead = settle(require('../home/routes').heroShownMoments());
     let [live, homeStats, viewersNow, vods, clips, pastes] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12))]);
     const liveKnown = Array.isArray(live);
     live = live || []; vods = (vods || []).filter(_pub); clips = (clips || []).filter(_pub); pastes = pastes || [];
@@ -872,11 +870,8 @@ async function _homeMeta() {
         }),
         ...lists,
     ];
-    // The hero's first AI-moment frame is the page's largest paint; named here, it is fetched with the HTML and
-    // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
-    let heroImage = null;
-    try { const first = ((await heroRead) || [])[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
-    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: liveKnown ? live.length : null, saysLive: live.length > 0, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
+    // The hero's first AI-moment frame is put in when the page is sent (_homeHeroFrame), never kept with this cached page.
+    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, homeStats, liveNow: liveKnown ? live.length : null, saysLive: live.length > 0, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
 /** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
@@ -1262,6 +1257,29 @@ function _summary(meta) {
     return seo.pageSummary({ title: meta.title, summary: meta.description, url: abs(meta.ogUrlPath || meta.canonicalPath || '/') }).html;
 }
 
+/**
+ * The home's first AI-moment frame, the page's largest paint: named in the HTML, it is fetched with it and painted with
+ * the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP). It is read for each page
+ * sent (home/routes.js heroFrames: only a moment that may be shown at this instant, the hero's and the pulse's own
+ * decision, without waiting on the names), never kept with the cached page, so a moment past its 48 hours, withdrawn or
+ * opted out is not painted from a page built before. → a plain https URL or null.
+ */
+async function _homeHeroImage() {
+    try {
+        const first = (await require('../home/routes').heroFrames())[0];
+        return first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null;
+    } catch { return null; }
+}
+/** The first hero layer showing a frame (the same background app-home.js gives it). */
+function _heroLayer(html, image) {
+    return html.replace('<div class="hero-bg-layer"></div>', () => `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${esc(image)}&quot;)"></div>`);
+}
+/** The home page as sent: its first hero frame preloaded in the head and on the first layer, when there is one. */
+function _homeHeroFrame(html, image) {
+    if (!image) return html;
+    return _heroLayer(html.replace(/<\/head>/i, () => `    <link rel="preload" as="image" href="${esc(image)}" fetchpriority="high">\n</head>`), image);
+}
+
 // The home stat board as the browser draws it (public/js/app-home.js, _renderHeroStats): "Right now" with its 24-hour
 // viewers line beside the grid of totals, each with its week. The server drew the older three-row board, so every load
 // redrew it in another shape and grew it about 100 px once the browser took over. Numbers and pills match app-home.js;
@@ -1469,7 +1487,7 @@ function render(meta, urlPath) {
     // it summarises the same content the SPA renders.
     if (meta.snapshot) html = _prerender(html, meta.snapshot + _summary(meta));
     // The first hero layer shows that frame already (the same background app-home.js gives it).
-    if (meta.heroImage) html = html.replace('<div class="hero-bg-layer"></div>', `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${esc(meta.heroImage)}&quot;)"></div>`);
+    if (meta.heroImage) html = _heroLayer(html, meta.heroImage);
     return html;
 }
 
@@ -1692,13 +1710,15 @@ async function middleware(req, res, next) {
     let noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
     // A Rundown page stops being Everyone's the moment a hide, an opt-out or a stricter audience lands
     // (invalidateRundown): only this server can drop its copy then, so no shared cache (Cloudflare, a proxy) is
-    // allowed to keep one; the reader's own browser may, for the same few minutes.
+    // allowed to keep one; the reader's own browser asks again before every use (max-age=0), since a take its streamer
+    // deletes the next moment may be on the page.
     const rundownPage = p === '/rundown' || p.startsWith('/rundown/');
     // A channel page read while its AI overview was hidden (invalidateChannels ran in between) is treated the same way.
     const channelPage = p.startsWith('/@');
     const gen = () => (rundownPage ? _rundownGeneration : channelPage ? _channelGeneration : 0);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
+    const homeFrame = homeCopy ? _within(_homeHeroImage(), LIST_WAIT_MS) : null;
     // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
     // build (just after a restart) is not waited for: the page's own stats draw the board until it is ready. The wait
     // ends HOME_BOARD_WAIT.ms after the request arrived, but a build that lands later, while the page is still being
@@ -1716,6 +1736,8 @@ async function middleware(req, res, next) {
             const built = board?.payload?.stats || homeStats;
             const stats = built ? { ...built, ...await homeCounts } : null;
             html = _homeHero(html, batch, stats);
+            const frame = await homeFrame;
+            html = _homeHeroFrame(html, frame === _TIMED_OUT ? null : frame);
         }
         if (staleAt) html = _markStale(html, staleAt);
         const csp = assets.cspReportOnly(html);
@@ -1728,7 +1750,7 @@ async function middleware(req, res, next) {
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
         if (train !== undefined && train !== true) require('openvibe-shared/agent-layer').noTraining(res);
-        res.set('Cache-Control', staleAt || noStore || p === '/' ? 'no-store' : `${rundownPage ? 'private' : 'public'}, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        res.set('Cache-Control', staleAt || noStore || p === '/' ? 'no-store' : (rundownPage ? 'private, max-age=0, must-revalidate' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`));
         if (staleAt) res.set('Age', String(Math.max(0, Math.floor((now - staleAt) / 1000))));
         res.set('Link', link);
         res.set('Vary', 'Accept');
@@ -1849,4 +1871,4 @@ function invalidateRundown() {
     _rundownGeneration++;
     for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
 }
-module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, _markStale, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, _markStale, render, _homeHeroImage, _homeHeroFrame, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

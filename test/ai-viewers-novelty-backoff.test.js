@@ -68,6 +68,17 @@ const stale = () => [L('ana', 'boss dungeon fight is huge'), L('bo', 'boss dunge
         assert.equal(on.intervalFactor(), 1, 'only a real true turns it on');
     }
 
+    // Main's burst planner (#1606): a director pass queued as one moment's burst still counts its
+    // novelty drops, and its accepted lines keep their burst id.
+    {
+        const { scheduler } = rig({ noveltyBackoff: true });
+        const accepted = scheduler.enqueue(stale(), { pass: true, burst: true });
+        assert.equal(accepted.length, 1, 'one new line in the burst');
+        assert.ok(accepted[0].burstId > 0, 'the accepted line is a burst line');
+        assert.deepEqual(scheduler.lastPass, { checked: 3, dropped: 2 });
+        assert.equal(scheduler.intervalFactor(), 2, 'a mostly dropped burst pass doubles the interval');
+    }
+
     // The engine: the site switch, the director cadence and the plan path.
     {
         const db = require('../server/db/database');
@@ -141,6 +152,43 @@ const stale = () => [L('ana', 'boss dungeon fight is huge'), L('bo', 'boss dunge
                 assert.equal(engine._cadenceMs(w), 80000, 'a refusal wait shorter than the backoff does not shorten it');
                 w.noveltyBackoff = false;
                 assert.equal(engine._cadenceMs(w), 60000, 'switch off: the refusal wait alone');
+            }
+
+            // Main's thread rule (#1606): an accepted `thread: new` line gets its ready promise before
+            // _acceptPlan awaits anything, so the scheduler can never post it with thread_id null. The
+            // backoff note is awaited only after that: while the note's log write hangs, the line
+            // already waits on its thread.
+            {
+                const realOpen = db.getOpenAiViewerThreads;
+                const realCreate = db.createAiViewerThread;
+                let releaseLog;
+                const logGate = new Promise((resolve) => { releaseLog = resolve; });
+                poster.log = async (w, row) => { logs.push(row); if (row.event === 'info') await logGate; };
+                db.getOpenAiViewerThreads = async () => [];
+                db.createAiViewerThread = async () => ({ id: 91 });
+                try {
+                    logs.length = 0;
+                    let queued = null;
+                    const { w } = rig({ noveltyBackoff: true, recentLines: [], bots, mode: 'normal', lastRealInputAt: Date.now() });
+                    w.userId = 42;
+                    w.settings = { ...w.settings, max_words: 18, director_interval_sec: 20, idle_interval_sec: 60, max_open_threads: 3 };
+                    const realEnqueue = w.scheduler.enqueue.bind(w.scheduler);
+                    w.scheduler.enqueue = (lines, opts) => { queued = realEnqueue(lines, opts); return queued; };
+                    const p = { skip: false, lines: stale().map((l, i) => ({ bot: l.bot, text: l.text, target: 'ambient', thread: i === 0 ? 'new' : undefined })) };
+                    const running = engine._acceptPlan(w, p, bots, []);
+                    await new Promise((resolve) => setImmediate(resolve));
+                    assert.ok(logs.some((r) => r.event === 'info'), 'the backoff note is being written');
+                    assert.equal(queued.length, 1);
+                    assert.ok(queued[0].threadReady && typeof queued[0].threadReady.then === 'function', 'the new-thread line waits on its thread before the note is awaited');
+                    releaseLog();
+                    assert.equal(await running, 1);
+                    assert.equal(queued[0].threadId, 91, 'the thread exists before the line can post');
+                } finally {
+                    releaseLog();
+                    poster.log = async (w, row) => { logs.push(row); };
+                    db.getOpenAiViewerThreads = realOpen;
+                    db.createAiViewerThread = realCreate;
+                }
             }
 
             // A worker whose scheduler has no backoff (main's engine test stubs): factor 1, nothing throws.
