@@ -26,7 +26,8 @@ function chunkOpensVod(stream, buffer) {
 const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
-const { inVodTime } = require('./vod-time');
+const { inVodTime, resolveMapping, streamBounds } = require('./vod-time');
+const { captionLang, speechRowLang, trackLang } = require('../ai/caption-lang');
 const { mediaPlanOf, verifiedSourceRevision } = require('./source-revision');
 const purge = require('./purge');
 const { commentCount } = require('./comments');
@@ -496,7 +497,7 @@ router.get('/:id/memories', optionalAuth, async (req, res) => {
             description: db.publicMemoryText(m.description),
             tags: m.tags ? (() => { try { return JSON.parse(m.tags); } catch { return []; } })() : [],
         }));
-        res.json({ memories: await inVodTime(vod, memories, 'offset_seconds') });
+        res.json({ memories: await inVodTime(vod, memories, 'offset_seconds', { round: false }) });
     } catch {
         res.status(500).json({ error: 'Failed to load AI timeline' });
     }
@@ -516,7 +517,8 @@ async function soundsFitToSpeech(vod, streamId) {
         mapping = await vodTime.resolveMapping(vod, { strict: true });
     } catch { return unknown; }
     const last = events.reduce((m, e) => Math.max(m, Number(e.end_sec) || Number(e.start_sec) || 0), 0);
-    const cues = await inVodTime(vod, soundCaptions.cues(events, { spanSec: last }), 'start', { round: false, mapping });
+    // Partitioned by recorded part before merging, as the unfitted answer is: a burst never swallows the next part's opening.
+    const cues = await inVodTime(vod, soundCaptions.cues(events, { spanSec: last, bounds: vodTime.streamBounds(vod, mapping) }), 'start', { round: false, mapping });
     if (!cues.length) return { cues: [], fit: 'speech' };
     const speech = await require('../ai/descriptions').vodSpeech(vod, { mapping });
     if (speech == null) return unknown;
@@ -548,8 +550,13 @@ router.get('/:id/sounds', optionalAuth, async (req, res) => {
         }
         const events = await db.getTimeline(streamId, { kind: 'sound', limit: 20000 }) || [];
         const last = events.reduce((m, e) => Math.max(m, Number(e.end_sec) || Number(e.start_sec) || 0), 0);
-        const cues = require('../ai/sound-captions').cues(events, { spanSec: last });
-        res.json({ cues: await inVodTime(vod, cues, 'start', { round: false }) });
+        // ONE clock partitions the merge AND maps the cues (22:21, Live review): repeats merge
+        // only inside their own recorded part, never across a gap or seam into the next part's
+        // opening. A failed lookup fails this answer (the player asks again) -- it is never
+        // recovered by merging stream-wide and then mapping through a second, later lookup.
+        const clock = await resolveMapping(vod);
+        const cues = require('../ai/sound-captions').cues(events, { spanSec: last, bounds: streamBounds(vod, clock) });
+        res.json({ cues: await inVodTime(vod, cues, 'start', { round: false, mapping: clock }) });
     } catch {
         res.status(500).json({ error: 'Failed to load the sounds' });
     }
@@ -785,6 +792,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 if (st.ai_transcript_json) {
                     vod.ai_transcript_json = st.ai_transcript_json;
                     try { vod.ai_transcript = JSON.parse(st.ai_transcript_json).map(s => s.text).join(' ').trim() || vod.ai_transcript; } catch { /* */ }
+                    // The full pass's language, as it was registered for the source captions track (M33).
+                    const lang = captionLang(st.caption_publish_lang);
+                    if (lang) vod.transcript_lang = lang;
                 }
                 vod.transcript_status = st.transcript_status || vod.transcript_status;
             }
@@ -796,6 +806,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
                     vod.ai_transcript_json = JSON.stringify(live);
                     vod.ai_transcript = live.map((x) => x.text).join(' ');
                     vod.transcript_source = 'live';
+                    const lang = trackLang(live);
+                    if (lang) vod.transcript_lang = lang;
                 }
             }
         } catch { /* */ }
@@ -1623,19 +1635,29 @@ async function presentRecording(vod) {
     let live = false;
     for (const p of parts) {
         let rows = [];
-        const st = Number(p.vod_id) === Number(vod.id) ? null : await db.getVodAiState(p.vod_id).catch(() => null);
-        const own = Number(p.vod_id) === Number(vod.id) && vod.transcript_source !== 'live' ? vod.ai_transcript_json : (st && st.ai_transcript_json);
+        const mine = Number(p.vod_id) === Number(vod.id);
+        const st = mine ? null : await db.getVodAiState(p.vod_id).catch(() => null);
+        const own = mine && vod.transcript_source !== 'live' ? vod.ai_transcript_json : (st && st.ai_transcript_json);
         try { rows = own ? JSON.parse(own) : []; } catch { rows = []; }
-        if (!rows.length) { rows = await liveTranscript(p.vod_id); if (rows.length) live = true; }
+        // Each part's lines keep their language: a full pass's lines say the one it was registered in; live captions
+        // that stand in for an empty pass carry only their own (an unknown one stays unknown, never the pass's).
+        let passLang = null;
+        if (rows.length) passLang = mine ? captionLang(vod.transcript_lang) : captionLang(st && st.caption_publish_lang);
+        else { rows = await liveTranscript(p.vod_id); if (rows.length) live = true; }
         for (const r of rows) {
             if (!r || !String(r.text || '').trim()) continue;
-            segs.push({ start: Math.round((p.start_sec + Number(r.start || 0)) * 100) / 100, end: r.end == null ? null : Math.round((p.start_sec + Number(r.end)) * 100) / 100, text: String(r.text).trim() });
+            const seg = { start: Math.round((p.start_sec + Number(r.start || 0)) * 100) / 100, end: r.end == null ? null : Math.round((p.start_sec + Number(r.end)) * 100) / 100, text: String(r.text).trim() };
+            const lang = captionLang(r.lang) || passLang;
+            if (lang) seg.lang = lang;
+            segs.push(seg);
         }
     }
     if (segs.length) {
         vod.ai_transcript_json = JSON.stringify(segs);
         vod.ai_transcript = segs.map((x) => x.text).join(' ');
         if (live) vod.transcript_source = 'live';
+        const lang = trackLang(segs);
+        if (lang) vod.transcript_lang = lang; else delete vod.transcript_lang;
     }
 }
 
@@ -1644,11 +1666,17 @@ async function liveTranscript(vodId) {
     if (!rows.length) return [];
     const history = require('../streaming/stream-history');
     const offset = (await history.vodOffsets([vodId])).get(Number(vodId)) || 0;
-    return rows.map((r) => ({
-        start: history.vodTime(r.start_sec, offset),
-        end: r.end_sec == null ? null : history.vodTime(r.end_sec, offset),
-        text: String(r.text).trim(),
-    }));
+    return rows.map((r) => {
+        const seg = {
+            start: history.vodTime(r.start_sec, offset),
+            end: r.end_sec == null ? null : history.vodTime(r.end_sec, offset),
+            text: String(r.text).trim(),
+        };
+        // The language the line was heard in, saved with it on the timeline (no tag there is English).
+        const lang = speechRowLang(r);
+        if (lang) seg.lang = lang;
+        return seg;
+    });
 }
 
 async function _notifyStreamerOfClip(streamId, clipper, title, clipId) {

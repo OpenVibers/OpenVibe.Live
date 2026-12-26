@@ -92,11 +92,15 @@ const ulid = () => ids.ulid();
             exempt.agent_view_tickets = 'agent streams: view tickets carry the viewer\'s subject; the rows go with the stream (managed_streams cascade)';
             exempt.agent_sandbox_workers = 'agent streams: the sandbox worker registry names the person it works for by canonical subject; erased by subject in the same deletion (eraseSandboxWorkers)';
             exempt.agent_sandbox_worker_checkins = 'agent streams: the sandbox worker authorization records name the person the worker works for by canonical subject; erased by subject with the registry row in the same deletion (eraseSandboxWorkers)';
+            // Person-named columns beside the user_id the erase goes by, not a second owner:
+            exempt['linked_accounts.subject_id'] = 'the Network subject of the row\'s own user_id: deletion finds the user by it (liveUserOf) and deletes the row by user_id';
+            exempt['robotstreamer_integrations.owner_id'] = 'RobotStreamer\'s own id for the robot owner (from its token), not an OpenVibe person; the row goes by user_id';
             exempt.subject_projection = 'a copy of the person\'s Network profile (Network exports the original); erased by subject in the same deletion';
             // Every other table with a person column is handled by the schema-driven export and erase below, and the
-            // subject-keyed ones by subject: Live's own export and erase (server/auth/account-data.js), so bare names in
-            // tables (openvibe-sdk 0.249 refuses bare names in taskKeyed).
-            const handled = [...cols.keys()].filter((t) => !chatTables.includes(t)).concat(accountData.SUBJECT_TABLES.map(([t]) => t));
+            // subject-keyed ones by subject: Live's own export and erase (server/auth/account-data.js), each named with
+            // the owner columns that code goes by (openvibe-sdk 0.252 refuses a bare name in tables).
+            const handled = [...cols].filter(([t]) => !chatTables.includes(t)).map(([t, list]) => ({ table: t, handles: list.map((c) => c.col) }))
+                .concat(accountData.SUBJECT_TABLES.map(([t, col]) => ({ table: t, handles: [col] })));
             const missing = await uncovered(d, { tables: handled, exempt });
             assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
         }
@@ -156,6 +160,7 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM subject_projection WHERE subject_id = ?', DANA), 0, 'the projection of her Network profile is erased');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM streams WHERE user_id = 20'), 0);
         assert.strictEqual((await n('SELECT COUNT(*) AS n FROM managed_streams WHERE user_id = 20')) + (await n('SELECT COUNT(*) AS n FROM api_tokens WHERE user_id = 20')) + (await n("SELECT COUNT(*) AS n FROM linked_accounts WHERE user_id = 20")), 0);
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM linked_accounts WHERE subject_id = ?', DANA), 0, 'no link still names her Network subject');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM coin_transactions WHERE user_id = 20'), 2, 'points history kept');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_sandbox_workers WHERE subject = ?', DANA) + await n('SELECT COUNT(*) AS n FROM agent_sandbox_worker_checkins WHERE subject = ?', DANA), 0, 'the sandbox registry and its check-in history go with the person');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_sandbox_worker_checkins WHERE subject = ?', XENA), 1, "another person's check-in history stays");

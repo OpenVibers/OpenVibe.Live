@@ -10,7 +10,9 @@
  *   - currency:write      → channel-point redemptions fire PowerChat alerts + leaderboards
  *   - tips:write          → on-site Vibes donations fire PowerChat tip alerts + credit
  *                           tip goals/totals (Vibes are bit-style: 100 = $1, so the
- *                           declared currency carries unitsPerUsd=100)
+ *                           declared currency carries unitsPerUsd=100); with
+ *                           LIVE_POWERCHAT_TIPS=1 (off by default) so do tips OpenVibe.Tips
+ *                           settled (server/tips/tips-events.js), id tips:<interaction id>
  *
  * Everything is best-effort and scope-gated: a missing scope / sandbox restriction just
  * makes the call a no-op (PowerChat also checks scopes live and 403s, which we surface
@@ -398,6 +400,9 @@ async function forwardFollow(streamerUserId, { followerName, externalId } = {}) 
 
 // ── subscriptions:write ──────────────────────────────────────
 // A paid OpenVibe channel subscription → PowerChat sub alert + goal/subathon credit.
+// The externalId of a subscription Billing settled: one id per Billing transaction, whichever Live path
+// (the subscribe route, or Billing's settled event) sends it, so PowerChat shows one alert even when both do.
+const billingExternalId = (transactionId) => `billing:${transactionId}`;
 async function forwardSubscription(streamerUserId, { subscriberName, externalId, tier, isResub, isGift, giftCount } = {}) {
     if (!subscriberName) return;
     const conn = await _connFor(streamerUserId, 'subscriptions:write');
@@ -599,28 +604,50 @@ function startCurrencyEarnFlusher() {
 // PowerChat converts server-side via the declared unitsPerUsd (100 Vibes = $1) and the
 // tip then fires PowerChat tip alerts and credits tip goals/subathon/totals.
 // externalId MUST be the donation's stable id (retries dedupe; never double-alert).
-async function forwardTip(streamerUserId, { amount, tipperName, message, externalId } = {}) {
+// amount === null means the supporter hid the amount: PowerChat's /tips needs one (and
+// would add it to the streamer's public totals), so the tip goes as a custom alert with
+// no amount instead (alerts:trigger). That alert has no idempotency key, so the caller
+// sends it once and it is never replayed on a 5xx.
+// occurredAt (optional) is when it was paid; guard (optional) runs right before each attempt, and a false answer
+// sends nothing.
+// Resolves true when PowerChat accepted the call.
+async function forwardTip(streamerUserId, { amount, tipperName, message, externalId, occurredAt, guard = null } = {}) {
+    if (amount === null) {
+        if (!await _connFor(streamerUserId, 'alerts:trigger')) return false;
+        try {
+            await oauth.apiRequest(streamerUserId, {
+                method: 'POST', path: '/alerts/custom', idempotent: false, guard,
+                body: { actorName: String(tipperName || 'Someone').slice(0, 32), message: 'sent a tip' },
+            });
+            return true;
+        } catch (e) {
+            await _noteApiError(streamerUserId, 'alerts:trigger', e);
+            return false;
+        }
+    }
     const conn = await _connFor(streamerUserId, 'tips:write');
-    if (!conn) return;
+    if (!conn) return false;
     const amt = Math.round(Number(amount) || 0);
-    if (amt < 1) return; // schema: int ≥1
+    if (amt < 1) return false; // schema: int ≥1
     try {
         await oauth.apiRequest(streamerUserId, {
-            method: 'POST', path: '/tips',
+            method: 'POST', path: '/tips', guard,
             body: {
                 currency: TIP_CURRENCY_KEY,
                 amount: amt,
                 tipperName: String(tipperName || 'Someone').slice(0, 48),
                 ...(message ? { message: String(message).slice(0, 250) } : {}),
                 externalId: String(externalId || crypto.randomUUID()).slice(0, 128),
-                occurredAt: new Date().toISOString(),
+                occurredAt: Number.isFinite(Date.parse(occurredAt)) ? new Date(occurredAt).toISOString() : new Date().toISOString(),
             },
         });
+        return true;
     } catch (e) {
         await _noteApiError(streamerUserId, 'tips:write', e);
         if (e && e.status === 400 && /unknown currency|no usd rate/i.test(e.message || '')) {
             _warnUndeclared(TIP_CURRENCY_KEY, `tip currency "${TIP_CURRENCY_KEY}" must be declared on the app WITH unitsPerUsd=100 in the PowerChat Developer dashboard`);
         }
+        return false;
     }
 }
 
@@ -647,7 +674,7 @@ async function sendCustomAlert(streamerUserId, { actorName, message, amountCents
 module.exports = {
     slotRelayEnabled, channelRelayEnabled, destRelayEnabled, totalViewersForStream,
     CURRENCY_KEY, TIP_CURRENCY_KEY, PLATFORM_SCOPES, siteScopeGap, chatMessageId,
-    forwardChat, forwardFollow, forwardSubscription, forwardTip,
+    forwardChat, forwardFollow, forwardSubscription, forwardTip, billingExternalId,
     sendViewCount, startViewerCountSweeper,
     sendCurrencyRedemption, queueCurrencyEarn, startCurrencyEarnFlusher, sendCustomAlert,
     startChatVerifier, chatRelayStats,

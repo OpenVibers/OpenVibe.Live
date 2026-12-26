@@ -44,6 +44,12 @@ No player assets or media ingest changes. This slice does not prove live source 
    quality and skip/refusal events before widening. Only remove the allowlist
    after reviewing the pilot and upgrading all clients. Disable new clients
    and drain v2 workers first if rolling back.
+4. Check the owner's real sheet before and after enabling, saving nothing:
+   `OV_CAPTURE_TOKEN=<the owner's session token> node scripts/auto-title-owner-capture.js --owner-id <id> [--slot <id>]`.
+   It opens Studio at 390 and 1280 px, opens Your style, measures the sheet (44 px targets, no sideways scroll, no
+   `null` text, the v2 controls) and writes pictures and `report.json` to a temporary folder. Every write is stopped
+   in the browser, and suggested titles (an AI call) are skipped unless `--with-suggestions`. Only the owner's own
+   account can pass. Any other account (QA) ends `not-owner`, which is neither a pass nor a fail.
 
 The scheduled runner uses the same OpenVibe.AI chat workflow, model alias and
 owner attribution as legacy Auto Title. Live adds no second account-level
