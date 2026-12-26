@@ -159,11 +159,11 @@ class Scheduler {
     /** Whether the last director pass had most of its checked lines dropped as not new. */
     lastPassLowNovelty() { const p = this.lastPass; return !!(p && p.checked && p.dropped * 2 > p.checked); }
 
+    /** How many times longer the director would wait if the switch were on (the pass receipts show it while off). */
+    backoffFactor() { return this.lowNoveltyPasses ? Math.min(NOVELTY_BACKOFF_MAX, 2 ** this.lowNoveltyPasses) : 1; }
+
     /** How many times longer the director should wait (1 = normal; 1 whenever the switch is off). */
-    intervalFactor() {
-        if (this.worker.noveltyBackoff !== true || !this.lowNoveltyPasses) return 1;
-        return Math.min(NOVELTY_BACKOFF_MAX, 2 ** this.lowNoveltyPasses);
-    }
+    intervalFactor() { return this.worker.noveltyBackoff === true ? this.backoffFactor() : 1; }
 
     /** Drop everything not yet posted (config change / pause / stop). */
     clear() {
