@@ -418,17 +418,20 @@
             // The room of the clicked line (a guest label names a guest in one room): its actions go there. No room
             // given: the actions use the room on screen.
             const roomAttr = d.room === undefined || d.room === null ? '' : ` data-room="${esc(String(d.room))}"`;
+            // And the clicked line itself: a label can be two guests' or pass to another, so the server acts on the
+            // author of this line, never on whoever holds the label now.
+            const lineAttr = roomAttr + (d.msgId ? ` data-msg-id="${esc(String(d.msgId))}"` : '');
             let modBtns = '';
             if (canMod || isGlobalMod) {
                 if (d.msgId) modBtns += `<button class="ctx-btn ctx-btn-warn" onclick="ctxDeleteMessage('${esc(String(d.msgId))}')"><i class="fa-solid fa-trash"></i> Delete Message</button>`;
-                modBtns += `<button class="ctx-btn ctx-btn-warn" data-username="${esc(username)}"${roomAttr} onclick="ctxDeleteAllAnonMessages(this.dataset.username, this.dataset.room)"><i class="fa-solid fa-trash-can"></i> Delete All Messages</button>`;
+                modBtns += `<button class="ctx-btn ctx-btn-warn" data-username="${esc(username)}"${lineAttr} onclick="ctxDeleteAllAnonMessages(this.dataset.username, this.dataset.room, this.dataset.msgId)"><i class="fa-solid fa-trash-can"></i> Delete All Messages</button>`;
             }
             if (modBtns) modBtns = '<div class="ctx-divider"></div>' + modBtns;
             let banBtns = '';
             if (canMod || cap.manage_site_bans || cap.view_ip_info) banBtns += '<div class="ctx-divider"></div>';
-            if (cap.view_ip_info) banBtns += `<button class="ctx-btn ctx-btn-admin-tools" data-username="${esc(username)}" data-uid="" data-anon="1"${roomAttr} onclick="ctxAdminTools(this.dataset.username, null, this.dataset.username, this.dataset.room)"><i class="fa-solid fa-shield-halved"></i> Admin Tools</button>`;
-            if (canMod) banBtns += `<button class="ctx-btn ctx-btn-danger" data-username="${esc(username)}" data-uid="${esc(d.userId || '')}"${roomAttr} onclick="ctxStreamBan(this.dataset.username, null, this.dataset.username, this.dataset.room)"><i class="fa-solid fa-comment-slash"></i> Ban from stream</button>`;
-            if (cap.manage_site_bans) banBtns += `<button class="ctx-btn ctx-btn-danger" data-username="${esc(username)}" data-uid="${esc(d.userId || '')}"${roomAttr} onclick="ctxGlobalBanAnon(this.dataset.username, this.dataset.room)"><i class="fa-solid fa-ban"></i> Ban from site</button>`;
+            if (cap.view_ip_info) banBtns += `<button class="ctx-btn ctx-btn-admin-tools" data-username="${esc(username)}" data-uid="" data-anon="1"${lineAttr} onclick="ctxAdminTools(this.dataset.username, null, this.dataset.username, this.dataset.room, this.dataset.msgId)"><i class="fa-solid fa-shield-halved"></i> Admin Tools</button>`;
+            if (canMod) banBtns += `<button class="ctx-btn ctx-btn-danger" data-username="${esc(username)}" data-uid="${esc(d.userId || '')}"${lineAttr} onclick="ctxStreamBan(this.dataset.username, null, this.dataset.username, this.dataset.room, this.dataset.msgId)"><i class="fa-solid fa-comment-slash"></i> Ban from stream</button>`;
+            if (cap.manage_site_bans) banBtns += `<button class="ctx-btn ctx-btn-danger" data-username="${esc(username)}" data-uid="${esc(d.userId || '')}"${lineAttr} onclick="ctxGlobalBanAnon(this.dataset.username, this.dataset.room, this.dataset.msgId)"><i class="fa-solid fa-ban"></i> Ban from site</button>`;
             return `
                 <div class="ctx-header">
                     <span class="ctx-avatar-letter" style="background:#666">${esc(initial)}</span>

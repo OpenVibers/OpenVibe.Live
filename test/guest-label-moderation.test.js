@@ -2,11 +2,13 @@
 // Chat's guest labels (plan 139, CHAT_GUEST_LABELS, off until set): a guest's line says Guest-7Q4KM, the name for one
 // room for one day, and carries no anon_id. Before the switch is turned on, Live's moderation has to work from the label:
 //   - the chat page and the kiosk give a label line the guest menu (not a profile looked up by that name);
-//   - Ban from stream and Delete all messages find the guest by the label in Chat's presence list, in that room only,
-//     keep the anon id in the ban row and the audit, and never answer the moderator with the anon id;
-//   - a label is read only from a fresh snapshot of today (a failed poll keeps the old one), and a label two guests in
-//     one room hold names no one (409);
-//   - a line forwarded from another room takes its own room into Admin Tools, Ban from stream/site and Delete all.
+//   - a label names no one by itself (two guests can hold one, and one guest's can pass to another after it left): Ban
+//     from stream, Delete all messages, Admin Tools and Ban from site act on the author of the clicked line, which Live
+//     reads from Chat now (chat-reads guestLineAuthor), keep the anon id in the ban row and the audit, and never answer
+//     the moderator with the anon id;
+//   - the line must be the acted-in room's; Chat's presence list is only read, by anon id, for a guest's live address;
+//   - a line forwarded from another room takes its own room into all four actions, and Delete all on a line said in no
+//     stream room keeps the room on screen (it is never widened to every stream).
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
@@ -38,12 +40,14 @@ const fnSrc = (head) => {
     return m[0];
 };
 const roomOrSrc = chatJs.match(/^const _roomOr = .*$/m)[0];
-const anonIpSrc = fnSrc('function anonIpPath(anonName, room) {');
-const anonIpPath = (onScreen, name, room) => vm.runInNewContext(`${roomOrSrc}\n${anonIpSrc}; anonIpPath(name, room)`, { chatStreamId: onScreen, name, room });
+const anonIpSrc = fnSrc('function anonIpPath(anonName, room, msgId) {');
+const anonIpPath = (onScreen, name, room, msgId) => vm.runInNewContext(`${roomOrSrc}\n${anonIpSrc}; anonIpPath(name, room, msgId)`, { chatStreamId: onScreen, name, room, msgId });
 assert.strictEqual(anonIpPath(42, 'Guest-7Q4KM'), '/mod/ip/anon/Guest-7Q4KM?stream_id=42', 'no line room given: the room on screen');
 assert.strictEqual(anonIpPath(null, 'anon9'), '/mod/ip/anon/anon9');
 assert.strictEqual(anonIpPath(42, 'Guest-7Q4KM', '77'), '/mod/ip/anon/Guest-7Q4KM?stream_id=77', "the clicked line's room, not the room on screen");
 assert.strictEqual(anonIpPath(42, 'Guest-7Q4KM', ''), '/mod/ip/anon/Guest-7Q4KM', 'a line said in no stream room: no room, never the one on screen');
+assert.strictEqual(anonIpPath(42, 'Guest-7Q4KM', '77', '3'), '/mod/ip/anon/Guest-7Q4KM?stream_id=77&message_id=3', 'and the clicked line');
+assert.strictEqual(anonIpPath(42, 'Guest-7Q4KM', '', '3'), '/mod/ip/anon/Guest-7Q4KM?message_id=3');
 
 // The line keeps its room: a crossfeed line always (its source stream, '' when none), a room line when it says one.
 const lineRoomSrc = `${fnSrc('function chatLineRoom(msg) {')}\n${fnSrc('function chatLineRoomFor(msgEl) {')}`;
@@ -59,13 +63,16 @@ assert.match(fnSrc('function buildChatMessageEl(msg, opts = {}) {'), /if \(chatL
 assert.match(fnSrc('function showChatContextMenu(event) {'), /menu\.dataset\.room = chatLineRoomFor\(msgEl\);/, 'the menu takes the clicked line\'s room');
 assert.match(fnSrc('function renderAnonContextMenu(menu, username, userId) {'), /kind: 'anon', username, userId, room: menu\.dataset\.room,/, 'and gives it to the guest menu');
 
-// The guest menu hands that room to every action on the guest.
+// The guest menu hands that room and the clicked line to every action on the guest.
 const menuHtml = sandbox.window.OpenVibeChat.buildUserMenu({ kind: 'anon', username: 'Guest-7Q4KM', room: '77', msgId: 3,
     ctx: { currentUser: { id: 1, capabilities: { moderate_global: true, view_ip_info: true, manage_site_bans: true } }, chatStreamId: 42, canMod: true } });
-for (const call of ['ctxDeleteAllAnonMessages(this.dataset.username, this.dataset.room)', 'ctxAdminTools(this.dataset.username, null, this.dataset.username, this.dataset.room)',
-    'ctxStreamBan(this.dataset.username, null, this.dataset.username, this.dataset.room)', 'ctxGlobalBanAnon(this.dataset.username, this.dataset.room)']) {
+for (const call of ['ctxDeleteAllAnonMessages(this.dataset.username, this.dataset.room, this.dataset.msgId)',
+    'ctxAdminTools(this.dataset.username, null, this.dataset.username, this.dataset.room, this.dataset.msgId)',
+    'ctxStreamBan(this.dataset.username, null, this.dataset.username, this.dataset.room, this.dataset.msgId)',
+    'ctxGlobalBanAnon(this.dataset.username, this.dataset.room, this.dataset.msgId)']) {
     const btn = menuHtml.split('<button').find((b) => b.includes(call));
     assert.ok(btn && btn.includes('data-room="77"'), `the button for ${call} carries the line's room`);
+    assert.ok(btn.includes('data-msg-id="3"'), `the button for ${call} carries the clicked line`);
 }
 assert.ok(!sandbox.window.OpenVibeChat.buildUserMenu({ kind: 'anon', username: 'anon9', ctx: { currentUser: { id: 1, capabilities: { view_ip_info: true } } } }).includes('data-room'),
     'no room given: no data-room, the actions use the room on screen');
@@ -79,8 +86,8 @@ const actionCtx = {
     api: (p, o) => { clientCalls.push({ path: p, body: o && o.body }); return Promise.resolve({ current_ip: null, count: 0 }); },
 };
 vm.createContext(actionCtx);
-vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(username, userId, anonId, room) {'), fnSrc('function ctxGlobalBanAnon(anonName, room) {'),
-    fnSrc('function ctxStreamBan(username, userId, anonId, room) {'), fnSrc('function ctxDeleteAllAnonMessages(anonId, room) {'),
+vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(username, userId, anonId, room, msgId) {'), fnSrc('function ctxGlobalBanAnon(anonName, room, msgId) {'),
+    fnSrc('function ctxStreamBan(username, userId, anonId, room, msgId) {'), fnSrc('function ctxDeleteAllAnonMessages(anonId, room, msgId) {'),
     'this.ctxAdminTools = ctxAdminTools; this.ctxGlobalBanAnon = ctxGlobalBanAnon; this.ctxStreamBan = ctxStreamBan; this.ctxDeleteAllAnonMessages = ctxDeleteAllAnonMessages;'].join('\n'), actionCtx);
 
 (async () => {
@@ -105,17 +112,42 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
     const s1 = Number((await db.createStream({ user_id: host1, channel_id: (await db.getChannelByUserId(host1)).id, title: 'One' })).lastInsertRowid);
     const s2 = Number((await db.createStream({ user_id: host2, channel_id: (await db.getChannelByUserId(host2)).id, title: 'Two' })).lastInsertRowid);
 
+
     // Chat's presence snapshot with labels on (OpenVibe.Chat server/chat/presence.js): the anon id and the label.
     const client = require('../server/chat/chat-client');
     client.available = () => true;
+    // This run's own guests where Live's own ip_log is read (one database serves the whole run).
+    const n = (Date.now() % 1e7) * 100;
+    const anonA = `anon${n + 40}`, anonB = `anon${n + 41}`;
     const anonsNow = [
         { anon_id: 'anon9', ip: '203.0.113.9', stream_id: s1, label: 'Guest-7Q4KM' },
         { anon_id: 'anon12', ip: '203.0.113.12', stream_id: s2, label: 'Guest-AB12C' },
     ];
     let snapshot = { anons: anonsNow };
-    client.presence = async () => {
+    const presenceNow = async () => {
         if (snapshot instanceof Error) throw snapshot;
         return { at: new Date(Date.now()).toISOString(), total: 2, streams: {}, slow_mode: {}, users: [], ...snapshot };
+    };
+    client.presence = presenceNow;
+    // Chat's stored lines (OpenVibe.Chat internal-reads messages, a point read by id): the author's anon id beside the row.
+    const guestLine = (id, anon_id, stream_id, username) => ({ id, user_id: null, anon_id, username, stream_id, channel_user_id: null, source_platform: null, message: 'hi' });
+    const lines = {
+        101: guestLine(101, 'anon9', s1, 'Guest-7Q4KM'),
+        112: guestLine(112, 'anon12', s2, 'Guest-AB12C'),
+        140: guestLine(140, anonA, s1, 'Guest-ZZ9YX'),
+        141: guestLine(141, anonB, s1, 'Guest-ZZ9YX'),
+        160: guestLine(160, 'anon60', s2, 'Guest-7Q4KM'),
+        170: guestLine(170, 'anon9', null, 'Guest-PP3QR'),                                  // said in Global
+        180: { ...guestLine(180, null, s1, 'Guest-7Q4KM'), user_id: 5 },                    // an account named like a label
+        190: { ...guestLine(190, null, s1, 'Guest-7Q4KM'), source_platform: 'twitch' },     // a relayed name
+    };
+    const lineReads = [];
+    let chatAnswers = true;
+    client.readMessages = async (q) => {
+        lineReads.push(q);
+        if (!chatAnswers) return null;
+        const row = lines[q.id];
+        return { messages: row ? [{ ...row }] : [], max_id: row ? row.id : null };
     };
     const delivery = require('../server/chat/chat-delivery');
     const moderated = [], disconnected = [], audited = [];
@@ -124,7 +156,7 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
     delivery.logModeration = async (row) => { audited.push(row); };
     await delivery.pollPresence();
 
-    // 2. The lookup: by label in its own room only, never without a room; the anon id still works.
+    // 2. The presence lookup: by label in its own room only, never without a room; the anon id still works.
     assert.deepStrictEqual(delivery.findClientByAnonId('guest-7q4km', s1), { anonId: 'anon9', ip: '203.0.113.9', streamId: s1, user: null });
     assert.strictEqual(delivery.findClientByAnonId('Guest-7Q4KM', s2), null, 'the label names no one in another room');
     assert.strictEqual(delivery.findClientByAnonId('Guest-7Q4KM'), null, 'a label without a room names no one');
@@ -147,38 +179,52 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
     const bansOf = (sid) => raw.prepare('SELECT stream_id, anon_id, ip_address, banned_by FROM bans WHERE stream_id = ? ORDER BY id').all(sid);
 
     try {
-        // 3. Ban from stream, by the label the streamer sees in their own room.
-        let r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM', reason: 'Banned via chat' });
+        // 3. Ban from stream, by the label the streamer sees on a line in their own room: that line's author.
+        let r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: '101', reason: 'Banned via chat' });
         assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual(lineReads.pop(), { id: 101 }, 'Live asks Chat for the clicked line, by its id');
         assert.strictEqual(r.json.message, 'Guest-7Q4KM banned from stream');
         assert.ok(!r.text.includes('anon9') && !r.text.includes('203.0.113.9'), 'the answer shows neither the anon id nor the address');
         assert.deepStrictEqual(await bansOf(s1), [{ stream_id: s1, anon_id: 'anon9', ip_address: '203.0.113.9', banned_by: host1 }], 'the ban row keeps the anon id and the address');
         assert.deepStrictEqual(disconnected.pop(), { ip: '203.0.113.9', streamId: s1 });
         assert.strictEqual(audited.pop().details.anon_id, 'anon9');
 
-        // A label from another room, or one nobody holds, bans nothing.
-        r = await call('/api/mod/stream-ban', gmod, { stream_id: s1, anon_id: 'Guest-AB12C' });
-        assert.strictEqual(r.status, 404);
-        assert.strictEqual(r.json.error, 'Guest-AB12C is not in this chat now');
+        // A label alone, another room's line, a gone line, an account's or a relay's line: nothing is banned.
+        r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM' });
+        assert.strictEqual(r.status, 400, r.text);
+        assert.strictEqual(r.json.error, 'Guest-7Q4KM is a guest label: act on it from one of its lines (message_id)');
+        r = await call('/api/mod/stream-ban', gmod, { stream_id: s1, anon_id: 'Guest-AB12C', message_id: 112 });
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(r.json.error, 'That line of Guest-AB12C was said in another room');
+        r = await call('/api/mod/stream-ban', gmod, { stream_id: s1, anon_id: 'Guest-AB12C', message_id: 999 });
+        assert.strictEqual(r.status, 404, r.text);
+        assert.strictEqual(r.json.error, 'That line of Guest-AB12C is not in chat now');
+        assert.strictEqual((await call('/api/mod/stream-ban', gmod, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: 180 })).status, 404, "an account's line is no guest's");
+        assert.strictEqual((await call('/api/mod/stream-ban', gmod, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: 190 })).status, 404, "nor a relay's");
+        assert.strictEqual((await call('/api/mod/stream-ban', gmod, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: '1; drop' })).status, 400);
         assert.strictEqual((await bansOf(s1)).length, 1);
-        assert.strictEqual((await call('/api/mod/stream-ban', host1, { stream_id: s2, anon_id: 'Guest-AB12C' })).status, 403, 'still only in a stream they moderate');
+        assert.strictEqual((await call('/api/mod/stream-ban', host1, { stream_id: s2, anon_id: 'Guest-AB12C', message_id: 112 })).status, 403, 'still only in a stream they moderate');
         assert.strictEqual((await bansOf(s2)).length, 0);
 
-        // The anon id works as before.
+        // The anon id works as before, with no line.
         assert.strictEqual((await call('/api/mod/stream-ban', gmod, { stream_id: s2, anon_id: 'anon12' })).status, 200);
         assert.strictEqual((await bansOf(s2))[0].anon_id, 'anon12');
 
-        // 4. Delete all messages, by the label: Chat gets the anon id, in that room.
-        r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM' });
+        // 4. Delete all messages, by the label on a line: Chat gets that line's author's anon id, in that room.
+        r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: 101 });
         assert.strictEqual(r.status, 200, r.text);
         assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: 'anon9', stream_id: s1, deleted_by: host1 });
         assert.strictEqual(r.json.message, 'Deleted 2 message(s) from guest Guest-7Q4KM');
         assert.ok(!r.text.includes('anon9'));
         assert.strictEqual(audited.pop().details.target, 'anon anon9', 'the audit names the anon id');
 
-        r = await call('/api/mod/delete-user-messages', gmod, { anon_id: 'Guest-7Q4KM' });
-        assert.strictEqual(r.status, 404, 'a global mod without a room: the label names no one');
+        r = await call('/api/mod/delete-user-messages', gmod, { anon_id: 'Guest-7Q4KM', message_id: 101 });
+        assert.strictEqual(r.status, 409, "a global mod with no room: the line is one stream's, the delete is not widened to the site");
+        assert.strictEqual((await call('/api/mod/delete-user-messages', gmod, { anon_id: 'Guest-7Q4KM' })).status, 400);
         assert.strictEqual(moderated.length, 0);
+        r = await call('/api/mod/delete-user-messages', gmod, { anon_id: 'Guest-PP3QR', message_id: 170 });
+        assert.strictEqual(r.status, 200, 'on Global, a Global line: its author, as an anon id is deleted from Global');
+        assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: 'anon9', stream_id: undefined, deleted_by: gmod });
         r = await call('/api/mod/delete-user-messages', gmod, { anon_id: 'anon12' });
         assert.strictEqual(r.status, 200);
         assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: 'anon12', stream_id: undefined, deleted_by: gmod });
@@ -187,7 +233,7 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
         const moderate = delivery.moderate;
         delivery.moderate = async () => null;
         const auditsBefore = audited.length;
-        r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM' });
+        r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: 101 });
         assert.strictEqual(r.status, 503, r.text);
         assert.strictEqual(r.json.error, 'Chat did not confirm the deletion');
         assert.strictEqual(audited.length, auditsBefore, 'nothing is audited as deleted');
@@ -195,109 +241,125 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
         assert.strictEqual((await call('/api/mod/delete-user-messages', gmod, { anon_id: 'anon12' })).status, 503, 'an answer with no ids is no answer');
         delivery.moderate = moderate;
 
-        // 6. Staff's address lookup (Ban from site, Admin Tools): a label in its room, like the ban and the delete.
-        r = await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}`, gmod);
+        // 6. Staff's address lookup (Ban from site, Admin Tools): a label on a line, like the ban and the delete.
+        r = await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}&message_id=101`, gmod);
         assert.strictEqual(r.status, 200, r.text);
-        assert.strictEqual(r.json.current_ip, '203.0.113.9', 'the guest behind the label, found in its room');
+        assert.strictEqual(r.json.current_ip, '203.0.113.9', 'the guest of the line, found in its room');
         assert.strictEqual(r.json.anon_id, 'anon9');
         r = await call('/api/mod/ip/anon/Guest-7Q4KM', gmod);
-        assert.strictEqual(r.status, 404, 'a label without a room names no one');
-        assert.strictEqual(r.json.error, 'Guest-7Q4KM is not in this chat now');
-        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s2}`, gmod)).status, 404, 'nor in another room');
-        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}`, host1)).status, 403, 'still staff only');
+        assert.strictEqual(r.status, 400, 'a label with no line names no one');
+        assert.ok(!r.text.includes('203.0.113.9') && !r.text.includes('anon9'));
+        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s2}&message_id=101`, gmod)).status, 409, "nor another room's line");
+        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}&message_id=101`, host1)).status, 403, 'still staff only');
         r = await call('/api/mod/ip/anon/anon12', gmod);
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.json.current_ip, '203.0.113.12', 'an anon id works as before, in any room');
 
-        // 7. Point 1: a stale snapshot. The polls fail (Chat down) and the last snapshot stays, but a minute later a label
-        // from it names no one: the guest may have left, so no address, ban or delete goes through it.
+        // 7. Point 1: nothing is read from a list that may be old. Chat does not answer the line read: a 503, no one is
+        // acted on, no address is shown.
+        chatAnswers = false;
+        const bansBefore = (await bansOf(s1)).length;
+        r = await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}&message_id=101`, gmod);
+        assert.strictEqual(r.status, 503, r.text);
+        assert.ok(!r.text.includes('203.0.113.9') && !r.text.includes('anon9'), 'no address without the line');
+        assert.strictEqual((await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: 101 })).status, 503);
+        assert.strictEqual((await bansOf(s1)).length, bansBefore, 'no ban without the line');
+        assert.strictEqual((await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: 101 })).status, 503);
+        assert.strictEqual(moderated.length, 0, 'no delete without the line');
+        chatAnswers = true;
+        // The presence label lookup (findClientByAnonId) still reads a label only from a fresh snapshot of today.
         snapshot = new Error('Chat down');
         await delivery.pollPresence();
         const realNow = Date.now;
-        const bansBefore = (await bansOf(s1)).length;
         Date.now = () => realNow() + 60000;
         try {
             assert.deepStrictEqual(delivery.findGuestByLabel('Guest-7Q4KM', s1), { reason: 'stale' });
             assert.strictEqual(delivery.findClientByAnonId('Guest-7Q4KM', s1), null);
-            r = await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}`, gmod);
-            assert.strictEqual(r.status, 503, r.text);
-            assert.ok(!r.text.includes('203.0.113.9') && !r.text.includes('anon9'), 'no address from a stale label');
-            r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM' });
-            assert.strictEqual(r.status, 503, r.text);
-            assert.strictEqual((await bansOf(s1)).length, bansBefore, 'no ban from a stale label');
-            r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM' });
-            assert.strictEqual(r.status, 503, r.text);
-            assert.strictEqual(moderated.length, 0, 'no delete from a stale label');
             assert.strictEqual(delivery.findClientByAnonId('anon9', s1).anonId, 'anon9', 'an anon id is not a label: unchanged');
+            r = await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}&message_id=101`, gmod);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(r.json.anon_id, 'anon9', "the line's author comes from Chat now, not from the old list");
         } finally { Date.now = realNow; }
-        // Chat answers again: the label is found again.
         snapshot = { anons: anonsNow };
-        await delivery.pollPresence();
-        assert.strictEqual(delivery.findGuestByLabel('Guest-7Q4KM', s1).guest.anonId, 'anon9');
-        // A snapshot taken yesterday (UTC) carries yesterday's labels: refused, however fresh its arrival.
         const yesterday = new Date(Date.now() - 86400000).toISOString();
         client.presence = async () => ({ at: yesterday, total: 1, streams: {}, slow_mode: {}, users: [], anons: anonsNow });
         await delivery.pollPresence();
-        assert.deepStrictEqual(delivery.findGuestByLabel('Guest-7Q4KM', s1), { reason: 'stale' });
-        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}`, gmod)).status, 503);
-        client.presence = async () => {
-            if (snapshot instanceof Error) throw snapshot;
-            return { at: new Date(Date.now()).toISOString(), total: 2, streams: {}, slow_mode: {}, users: [], ...snapshot };
-        };
+        assert.deepStrictEqual(delivery.findGuestByLabel('Guest-7Q4KM', s1), { reason: 'stale' }, "a snapshot of yesterday carries yesterday's labels");
+        client.presence = presenceNow;
 
-        // 8. Point 2: two different guests in one room with the same label. Either could be meant: no one is acted on.
+        // 8. Point 2: guests A and B in one room hold the same label. Each line names its own author, and once A has
+        // left (B still here, still holding the label), A's still-visible line still names A: never B.
+        await raw.prepare(`INSERT INTO ip_log (anon_id, ip_address, action) VALUES (?, ?, 'chat')`).run(anonA, '198.51.100.40');
         snapshot = { anons: [...anonsNow,
-            { anon_id: 'anon40', ip: '198.51.100.40', stream_id: s1, label: 'Guest-ZZ9YX' },
-            { anon_id: 'anon41', ip: '198.51.100.41', stream_id: s1, label: 'guest-zz9yx' },
-            { anon_id: 'anon50', ip: '198.51.100.50', stream_id: s2, label: 'Guest-QQ7PP' },
-            { anon_id: 'anon50', ip: '198.51.100.50', stream_id: s2, label: 'Guest-QQ7PP' },   // one guest, two tabs
+            { anon_id: anonA, ip: '198.51.100.40', stream_id: s1, label: 'Guest-ZZ9YX' },
+            { anon_id: anonB, ip: '198.51.100.41', stream_id: s1, label: 'guest-zz9yx' },
         ] };
         await delivery.pollPresence();
-        assert.deepStrictEqual(delivery.findGuestByLabel('Guest-ZZ9YX', s1), { reason: 'ambiguous' });
-        assert.strictEqual(delivery.findClientByAnonId('Guest-ZZ9YX', s1), null);
+        assert.deepStrictEqual(delivery.findGuestByLabel('Guest-ZZ9YX', s1), { reason: 'ambiguous' }, 'by label alone it cannot say which');
+        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-ZZ9YX?stream_id=${s1}&message_id=140`, gmod)).json.anon_id, anonA);
+        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-ZZ9YX?stream_id=${s1}&message_id=141`, gmod)).json.anon_id, anonB);
+        snapshot = { anons: [...anonsNow, { anon_id: anonB, ip: '198.51.100.41', stream_id: s1, label: 'Guest-ZZ9YX' }] };   // A left
+        await delivery.pollPresence();
+        assert.strictEqual(delivery.findGuestByLabel('Guest-ZZ9YX', s1).guest.anonId, anonB, 'by label alone it is B now');
         const s1Bans = (await bansOf(s1)).length;
-        r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-ZZ9YX' });
-        assert.strictEqual(r.status, 409, r.text);
-        assert.strictEqual(r.json.error, 'More than one guest in this chat is named Guest-ZZ9YX now; it cannot say which');
-        assert.strictEqual((await bansOf(s1)).length, s1Bans, 'neither guest is banned');
-        assert.ok(!disconnected.some((d) => String(d.ip).startsWith('198.51.100.4')), 'neither is disconnected');
-        r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-ZZ9YX' });
-        assert.strictEqual(r.status, 409, r.text);
-        assert.strictEqual(moderated.length, 0, "neither guest's lines are erased");
-        r = await call(`/api/mod/ip/anon/Guest-ZZ9YX?stream_id=${s1}`, gmod);
-        assert.strictEqual(r.status, 409, r.text);
-        assert.ok(!r.text.includes('198.51.100.4'), 'no address of either');
-        // One guest with two sockets is one guest.
-        assert.strictEqual(delivery.findGuestByLabel('Guest-QQ7PP', s2).guest.anonId, 'anon50');
-        r = await call(`/api/mod/ip/anon/Guest-QQ7PP?stream_id=${s2}`, gmod);
+        const disconnects = disconnected.length;
+        r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-ZZ9YX', message_id: 140 });
         assert.strictEqual(r.status, 200, r.text);
-        assert.strictEqual(r.json.current_ip, '198.51.100.50');
+        const bansNow = await bansOf(s1);
+        assert.strictEqual(bansNow.length, s1Bans + 1);
+        assert.deepStrictEqual(bansNow[bansNow.length - 1], { stream_id: s1, anon_id: anonA, ip_address: null, banned_by: host1 }, "A is banned by its anon id; B's address is not");
+        assert.strictEqual(disconnected.length, disconnects, 'B is not disconnected');
+        r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-ZZ9YX', message_id: 140 });
+        assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: anonA, stream_id: s1, deleted_by: host1 }, "A's lines, not B's");
+        r = await call(`/api/mod/ip/anon/Guest-ZZ9YX?stream_id=${s1}&message_id=140`, gmod);
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.json.anon_id, anonA);
+        assert.strictEqual(r.json.current_ip, '198.51.100.40', "Ban from site gets A's last address, not B's");
 
-        // 9. Point 3: staff view stream s2, where another guest holds Guest-7Q4KM too, and open Admin Tools / Ban from
-        // site on a line forwarded from s1. The lookup goes to s1, and finds s1's guest, not s2's.
+        // 9. Point 3: staff view stream s2, where another guest holds Guest-7Q4KM too, and act on a line forwarded from
+        // s1. Every action goes to s1 with that line, and finds s1's guest, not s2's.
         snapshot = { anons: [...anonsNow, { anon_id: 'anon60', ip: '198.51.100.60', stream_id: s2, label: 'Guest-7Q4KM' }] };
         await delivery.pollPresence();
         actionCtx.chatStreamId = s2;
         clientCalls.length = 0;
-        await actionCtx.ctxAdminTools('Guest-7Q4KM', null, 'Guest-7Q4KM', String(s1));
-        await actionCtx.ctxGlobalBanAnon('Guest-7Q4KM', String(s1));
+        await actionCtx.ctxAdminTools('Guest-7Q4KM', null, 'Guest-7Q4KM', String(s1), '101');
+        await actionCtx.ctxGlobalBanAnon('Guest-7Q4KM', String(s1), '101');
         await new Promise(setImmediate);
-        assert.deepStrictEqual(clientCalls.map((c) => c.path), [`/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}`, `/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}`]);
+        assert.deepStrictEqual(clientCalls.map((c) => c.path), [`/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}&message_id=101`, `/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}&message_id=101`]);
         r = await call(`/api${clientCalls[0].path}`, gmod);
         assert.strictEqual(r.status, 200, r.text);
         assert.strictEqual(r.json.current_ip, '203.0.113.9', "the forwarded line's guest, from its own room");
         assert.strictEqual(r.json.anon_id, 'anon9');
         clientCalls.length = 0;
-        actionCtx.ctxStreamBan('Guest-7Q4KM', null, 'Guest-7Q4KM', String(s1));
-        actionCtx.ctxDeleteAllAnonMessages('Guest-7Q4KM', String(s1));
-        assert.deepStrictEqual(clientCalls.map((c) => [c.path, String(c.body.stream_id)]), [['/mod/stream-ban', String(s1)], ['/mod/delete-user-messages', String(s1)]],
-            "Ban from stream and Delete all go to the line's room too");
-        // A forwarded global line (no stream room): the label is looked up in no room, never in the room on screen.
+        actionCtx.ctxStreamBan('Guest-7Q4KM', null, 'Guest-7Q4KM', String(s1), '101');
+        actionCtx.ctxDeleteAllAnonMessages('Guest-7Q4KM', String(s1), '101');
+        assert.deepStrictEqual(clientCalls.map((c) => [c.path, String(c.body.stream_id), c.body.message_id]),
+            [['/mod/stream-ban', String(s1), '101'], ['/mod/delete-user-messages', String(s1), '101']], "Ban from stream and Delete all go to the line's room, with the line");
+        // A forwarded Global line (no stream room): Admin Tools asks with no room, never the room on screen; Ban from
+        // stream refuses.
         clientCalls.length = 0;
-        await actionCtx.ctxAdminTools('Guest-7Q4KM', null, 'Guest-7Q4KM', '');
-        actionCtx.ctxStreamBan('Guest-7Q4KM', null, 'Guest-7Q4KM', '');
-        assert.deepStrictEqual(clientCalls.map((c) => c.path), ['/mod/ip/anon/Guest-7Q4KM'], 'Admin Tools asks with no room; Ban from stream refuses');
-        assert.strictEqual((await call(`/api${clientCalls[0].path}`, gmod)).status, 404);
+        await actionCtx.ctxAdminTools('Guest-PP3QR', null, 'Guest-PP3QR', '', '170');
+        actionCtx.ctxStreamBan('Guest-PP3QR', null, 'Guest-PP3QR', '', '170');
+        assert.deepStrictEqual(clientCalls.map((c) => c.path), ['/mod/ip/anon/Guest-PP3QR?message_id=170']);
+        r = await call(`/api${clientCalls[0].path}`, gmod);
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.json.anon_id, 'anon9', "the Global line's author");
+        // Delete all on a forwarded Global line keeps the room on screen, as before: anon9's lines in s2, not in every
+        // stream. A label on that line is refused by the server (its line is not s2's), never widened.
+        clientCalls.length = 0;
+        actionCtx.ctxDeleteAllAnonMessages('anon9', '');
+        actionCtx.ctxDeleteAllAnonMessages('Guest-PP3QR', '', '170');
+        assert.deepStrictEqual(clientCalls.map((c) => [c.path, JSON.parse(JSON.stringify(c.body))]), [   // the page's objects are another realm's
+            ['/mod/delete-user-messages', { anon_id: 'anon9', stream_id: String(s2) }],
+            ['/mod/delete-user-messages', { anon_id: 'Guest-PP3QR', stream_id: String(s2), message_id: '170' }],
+        ]);
+        r = await call('/api/mod/delete-user-messages', gmod, clientCalls[0].body);
+        assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: 'anon9', stream_id: s2, deleted_by: gmod }, 'in the room on screen only');
+        r = await call('/api/mod/delete-user-messages', gmod, clientCalls[1].body);
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(moderated.length, 0, 'nothing is deleted anywhere');
         console.log('guest-label-moderation: ok');
     } finally {
         server.close();

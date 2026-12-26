@@ -455,6 +455,22 @@ async function moderationMessageScope(id) {
     return { id: scope.id, stream_id: scope.stream_id, channel_user_id: scope.channel_user_id };
 }
 
+/**
+ * Who said one chat line, for moderation by a guest label (Chat's CHAT_GUEST_LABELS): a label is what people see of a
+ * guest, two guests can hold the same one and one guest's can be another's after it left, so Live acts on the author
+ * Chat keeps beside the clicked line (its anon id, server side only). Asked of Chat now, never cached.
+ * { id, anon_id, stream_id } for a guest's visible line; null when the line is gone, hidden or not a guest's; throws
+ * (the route answers 503) when Chat does not answer.
+ */
+async function guestLineAuthor(id) {
+    const out = await client.readMessages({ id });
+    if (!out || !Array.isArray(out.messages)) throw unavailable('guest line author');
+    const row = out.messages[0];
+    if (!row || Number(row.id) !== id) return null;
+    if (row.user_id || row.source_platform || typeof row.anon_id !== 'string' || !row.anon_id) return null;
+    return { id, anon_id: row.anon_id, stream_id: Number(row.stream_id) || null };
+}
+
 /** Newest `limit` messages of a channel, oldest→newest (the AI persona's chat delta reads the cache). */
 function channelMessages(channelUserId, limit = 40) {
     const id = Number(channelUserId) || 0;
@@ -858,7 +874,7 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 module.exports = {
     siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
     windowStats, windowStatsPeek, knownWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
-    moderationMessageScope, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
+    moderationMessageScope, guestLineAuthor, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,

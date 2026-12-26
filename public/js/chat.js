@@ -5663,7 +5663,7 @@ function canModerateCurrentStream() {
 
 const _roomOr = (room) => (room === undefined || room === null ? (chatStreamId ? String(chatStreamId) : '') : String(room));
 
-function ctxStreamBan(username, userId, anonId, room) {
+function ctxStreamBan(username, userId, anonId, room, msgId) {
     dismissContextMenu();
     const streamId = _roomOr(room);
     if (!streamId) return toast('Not in a stream chat', 'error');
@@ -5672,6 +5672,7 @@ function ctxStreamBan(username, userId, anonId, room) {
     const body = { stream_id: streamId, reason: 'Banned via chat' };
     if (userId) body.user_id = userId;
     if (anonId) body.anon_id = anonId;
+    if (msgId) body.message_id = msgId;   // a guest label is banned as the author of this line
     api('/mod/stream-ban', { method: 'POST', body })
         .then(() => toast(`${username} banned from stream`, 'success'))
         .catch(e => toast(e.message || 'Ban failed', 'error'));
@@ -5691,18 +5692,18 @@ function ctxGlobalBan(username, userId) {
 }
 
 // A guest's address lookup. A guest label (Guest-XXXXX) names a guest in one room only, so it goes with the room the
-// clicked line was said in (room; undefined: the room on screen).
-function anonIpPath(anonName, room) {
+// clicked line was said in (room; undefined: the room on screen) and that line (msgId): its author is the one looked up.
+function anonIpPath(anonName, room, msgId) {
     const sid = _roomOr(room);
-    const q = sid ? `?stream_id=${encodeURIComponent(sid)}` : '';
-    return `/mod/ip/anon/${encodeURIComponent(anonName)}${q}`;
+    const q = [sid ? `stream_id=${encodeURIComponent(sid)}` : '', msgId ? `message_id=${encodeURIComponent(msgId)}` : ''].filter(Boolean).join('&');
+    return `/mod/ip/anon/${encodeURIComponent(anonName)}${q ? `?${q}` : ''}`;
 }
 
-function ctxGlobalBanAnon(anonName, room) {
+function ctxGlobalBanAnon(anonName, room, msgId) {
     dismissContextMenu();
     if (!confirm(`⚠️ GLOBAL BAN: Ban ${anonName} from the entire site? This will IP-ban them and all associated accounts.`)) return;
     // Look up anon IP first, then ban-all on that IP
-    api(anonIpPath(anonName, room))
+    api(anonIpPath(anonName, room, msgId))
         .then(data => {
             if (!data.current_ip) {
                 toast('Could not determine IP for this anonymous user.', 'error');
@@ -5808,14 +5809,18 @@ function ctxDeleteAllUserMessages(userId) {
         .catch(e => toast(e.message || 'Delete failed', 'error'));
 }
 
-function ctxDeleteAllAnonMessages(anonId, room) {
+function ctxDeleteAllAnonMessages(anonId, room, msgId) {
     dismissContextMenu();
     if (!anonId) return;
     const scope = currentUser?.capabilities?.moderate_global ? 'globally' : 'from this stream';
     if (!confirm(`Delete ALL messages from ${anonId} ${scope}?`)) return;
     const body = { anon_id: anonId };
-    const streamId = _roomOr(room);
+    // The clicked line's room; a line said in no stream room (a forwarded Global line) keeps the room on screen, as
+    // before: a global mod's Delete all is never widened to every stream by the line it was clicked on. (A guest label
+    // on such a line is refused by the server: its line is not this room's.)
+    const streamId = room ? String(room) : _roomOr(undefined);
     if (streamId) body.stream_id = streamId;
+    if (msgId) body.message_id = msgId;   // a guest label's messages are its line's author's
     api('/mod/delete-user-messages', { method: 'POST', body })
         .then(r => { removeUserMessagesFromDom({ username: anonId }); toast(`Deleted ${r.count || 0} message(s)`, 'success'); })
         .catch(e => toast(e.message || 'Delete failed', 'error'));
@@ -5949,7 +5954,7 @@ function renderRelayContextMenu(menu, username, sourcePlatform) {
  * Open the Admin Tools modal for a user or anon.
  * Shows: IP info, GeoIP, IP history, linked accounts (alts), ban controls.
  */
-async function ctxAdminTools(username, userId, anonId, room) {
+async function ctxAdminTools(username, userId, anonId, room, msgId) {
     dismissContextMenu();
     closeModal();
 
@@ -5976,7 +5981,7 @@ async function ctxAdminTools(username, userId, anonId, room) {
     try {
         let data;
         if (isAnon) {
-            data = await api(anonIpPath(anonId || username, room));
+            data = await api(anonIpPath(anonId || username, room, msgId));
             renderAdminToolsAnon(content.querySelector('.admin-tools-body'), data, username);
         } else {
             data = await api(`/mod/ip/user/${encodeURIComponent(userId)}`);

@@ -55,16 +55,27 @@ function invalidateRelayHidden(channelId) {
     chatReads.invalidate(channelId ? `hru:${Number(channelId)}` : 'hru:');
 }
 
-// A guest label (Guest-XXXXX, Chat's CHAT_GUEST_LABELS) names a guest in one room today. The guest behind it in that
-// room now, or an answer that acts on no one: absent (404), Chat's list too old to trust (503: the guest may have left,
-// or the label may be yesterday's), or two guests there holding the same label (409: either could be meant).
-function guestByLabel(res, label, streamId) {
-    const { guest, reason } = delivery.findGuestByLabel(label, streamId);
-    if (guest) return guest;
-    if (reason === 'stale') res.status(503).json({ error: `Chat's list of who is here is out of date; ${label} cannot be found now, try again` });
-    else if (reason === 'ambiguous') res.status(409).json({ error: `More than one guest in this chat is named ${label} now; it cannot say which` });
-    else res.status(404).json({ error: `${label} is not in this chat now` });
-    return null;
+// A guest label (Guest-XXXXX, Chat's CHAT_GUEST_LABELS) is what people see of a guest in one room for one UTC day. It
+// names no one by itself: two guests can hold the same label, and the one a moderator sees on a line can be another
+// guest's once its holder left. So a label goes with the clicked line (message_id) and the action is on that line's
+// author, the anon id Chat keeps beside the row, read now (chat-reads guestLineAuthor). The line must be a guest's,
+// said in the room acted in (roomId; undefined: a staff lookup in any room). The anon id, or null once it has answered:
+// 400 (no line), 404 (the line is gone or not a guest's), 409 (another room's line) or 503 (Chat did not answer).
+async function guestOfLine(res, label, rawMessageId, roomId) {
+    const id = typeof rawMessageId === 'number' || (typeof rawMessageId === 'string' && /^[0-9]+$/.test(rawMessageId)) ? Number(rawMessageId) : NaN;
+    if (!Number.isSafeInteger(id) || id < 1) {
+        res.status(400).json({ error: `${label} is a guest label: act on it from one of its lines (message_id)` });
+        return null;
+    }
+    let line;
+    try { line = await chatReads.guestLineAuthor(id); }
+    catch (err) { if (chatReadError(res, err)) return null; throw err; }
+    if (!line) { res.status(404).json({ error: `That line of ${label} is not in chat now` }); return null; }
+    if (roomId !== undefined && (line.stream_id || null) !== (roomId || null)) {
+        res.status(409).json({ error: `That line of ${label} was said in another room` });
+        return null;
+    }
+    return line.anon_id;
 }
 
 // All mod routes require auth (individual routes check specific permissions)
@@ -291,17 +302,14 @@ router.post('/stream-ban', async (req, res) => {
 
             res.json({ message: `${targetUser.username} banned from stream` });
         } else {
-            // Anon ban — look up IP from connected anon client. A guest label (Guest-XXXXX, Chat's CHAT_GUEST_LABELS)
-            // names a guest in this room today only: it resolves to the guest in the room now, and the ban row keeps
-            // the anon id it always kept. A label with no one behind it bans nothing.
-            let anonClient;
-            if (delivery.isGuestLabel(String(anon_id))) {
-                anonClient = guestByLabel(res, String(anon_id), streamId);
-                if (!anonClient) return;
-            } else {
-                anonClient = delivery.findClientByAnonId(String(anon_id), streamId);
+            // Anon ban — look up IP from connected anon client. A guest label (Guest-XXXXX) names the author of the
+            // clicked line in this room (guestOfLine): the ban row keeps that guest's anon id, as it always kept one.
+            let anonId = String(anon_id);
+            if (delivery.isGuestLabel(anonId)) {
+                anonId = await guestOfLine(res, anonId, req.body.message_id, streamId);
+                if (!anonId) return;
             }
-            const anonId = anonClient ? anonClient.anonId : anon_id;
+            const anonClient = delivery.findClientByAnonId(anonId, streamId);
             const resolvedIp = ip_address || anonClient?.ip || null;
 
             await db.run(
@@ -492,12 +500,12 @@ router.post('/delete-user-messages', async (req, res) => {
             }
         }
 
-        // A guest label names a guest in one room today: the guest in that room now, by its anon id.
+        // A guest label: the author of the clicked line, which must be the room deleted in (a label on another room's
+        // line, or on a Global line deleted in a stream, is refused, never widened to the whole site).
         let anonId = anon_id ? String(anon_id) : null;
         if (!user_id && anonId && delivery.isGuestLabel(anonId)) {
-            const guest = guestByLabel(res, anonId, stream_id ? parseInt(stream_id) : null);
-            if (!guest) return;
-            anonId = guest.anonId;
+            anonId = await guestOfLine(res, anonId, req.body.message_id, stream_id ? parseInt(stream_id) : null);
+            if (!anonId) return;
         }
 
         // Chat deletes the rows and broadcasts the deletes (also the site-wide one) itself.
@@ -780,20 +788,18 @@ router.get('/ip/user/:userId', permissions.requireGlobalMod, async (req, res) =>
 router.get('/ip/anon/:anonId', permissions.requireGlobalMod, async (req, res) => {
     try {
         let anonId = req.params.anonId;
-        // A guest label (Guest-XXXXX) names a guest in one room today: the guest in that room now (?stream_id=), as
-        // Ban from stream and Delete all messages find it. Without a room, or with no one behind it there, a 404.
-        let anonClient = null;
+        // A guest label (Guest-XXXXX): the author of the clicked line (?message_id=), in its room when one is given
+        // (?stream_id=), as Ban from stream and Delete all messages find it.
         if (delivery.isGuestLabel(anonId)) {
             const streamId = parseInt(req.query.stream_id);
-            anonClient = guestByLabel(res, anonId, streamId || null);
-            if (!anonClient) return;
-            anonId = anonClient.anonId;
+            anonId = await guestOfLine(res, anonId, req.query.message_id, streamId || undefined);
+            if (!anonId) return;
         }
         const latest = await db.getLatestIpForAnon(anonId);
         const linked = await db.getLinkedAccountsByAnon(anonId);
 
         // Try to find their live IP from connected clients
-        if (!anonClient) anonClient = delivery.findClientByAnonId(anonId);
+        const anonClient = delivery.findClientByAnonId(anonId);
         const liveIp = anonClient?.ip || null;
         const currentIp = liveIp || latest?.ip_address || null;
 
