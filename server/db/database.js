@@ -1435,8 +1435,10 @@ async function freezeVodGeneration(vodId, attempt, token, proof) {
         WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ?`, [vodId, attempt, attempt]);
 }
 async function setVodTranscriptWithProof(vodId, transcript, segments, attempt, token, proof) {
+    // New words drop the old pass's language: recordCaptionPublish names theirs right after (card 67), and until
+    // then, or when the run names none, GET /api/vods/:id says no language rather than the replaced words' one.
     return await run(`UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0,
-        ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
+        caption_publish_lang = NULL, ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
         WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ? AND ai_generation_token = ?`,
     [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), proof?.objectId || null, proof?.revision || null,
         proof?.hash || null, vodId, attempt, attempt, token]);
@@ -1741,9 +1743,11 @@ async function cleanupMalformedAiText() {
     if (fixed) console.log(`[AI] Cleaned ${fixed} malformed JSON AI text value(s)`);
     return fixed;
 }
-async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0, cached_tokens = 0, cost_usd = 0, owner_user_id = null, source = null, role = null, provider = null, latency_ms = null }) {
-    return await run('INSERT INTO ai_usage (kind, model, input_tokens, output_tokens, cached_tokens, cost_usd, owner_user_id, source, role, provider, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
-        [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms)]);
+// service_tier: the tier OpenVibe.AI says the run really ran on (never the class it was asked for); anything else is NULL.
+const _aiTier = (t) => (typeof t === 'string' && /^[a-z][a-z-]{0,19}$/.test(t.trim().toLowerCase()) ? t.trim().toLowerCase() : null);
+async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0, cached_tokens = 0, cost_usd = 0, owner_user_id = null, source = null, role = null, provider = null, latency_ms = null, service_tier = null }) {
+    return await run('INSERT INTO ai_usage (kind, model, input_tokens, output_tokens, cached_tokens, cost_usd, owner_user_id, source, role, provider, latency_ms, service_tier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+        [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms), _aiTier(service_tier)]);
 }
 /**
  * Hold one run's ceiling in ai_usage before the run is sent (migration 0086): cost_usd = the ceiling, so every daily-cap
@@ -1942,7 +1946,7 @@ async function getTimelineCoverage(streamId) {
 /** Timeline rows for a finished VOD (set by linkTimelineToVod when the recording lands). */
 async function getTimelineByVod(vodId, { strict = false } = {}) {
     try {
-        return await all(`SELECT kind, start_sec, end_sec, text, label, confidence
+        return await all(`SELECT kind, start_sec, end_sec, text, label, confidence, lang
                     FROM stream_timeline_events WHERE vod_id = ? ORDER BY start_sec ASC LIMIT 20000`, [vodId]);
     } catch (e) { if (strict) throw e; return []; }   // strict: a failed read is not an empty timeline
 }
@@ -4048,6 +4052,42 @@ async function setState(key, value) {
     return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = ov_now()`, [key, strVal]);
 }
+// Add entries to a JSON list kept in app_state, keeping the last `keep`, in one statement: two writers at once both
+// land (a read and a later setState would lose one), and no other key is touched. `items` is one entry or a list of
+// them, added in order. An entry with an `id` the stored list already holds is not added again, so two writers that
+// both add the same owed entry add it once.
+async function appendStateList(key, items, keep) {
+    const n = Math.max(1, Math.floor(Number(keep)) || 1);
+    const add = Array.isArray(items) ? items : [items];
+    const first = JSON.stringify(add.slice(-n));
+    return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET updated_at = ov_now(), value = (
+            SELECT COALESCE(jsonb_agg(t.e ORDER BY t.i), '[]'::jsonb)::text
+            FROM (SELECT CASE WHEN jsonb_typeof(app_state.value::jsonb) = 'array' THEN app_state.value::jsonb ELSE '[]'::jsonb END AS l) o
+            CROSS JOIN LATERAL (
+                SELECT x.e, x.i FROM jsonb_array_elements(o.l || (
+                    SELECT COALESCE(jsonb_agg(a.e ORDER BY a.i), '[]'::jsonb)
+                    FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY AS a(e, i)
+                    WHERE a.e -> 'id' IS NULL
+                       OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(o.l) AS s(e) WHERE s.e -> 'id' = a.e -> 'id'))
+                ) WITH ORDINALITY AS x(e, i)
+                ORDER BY x.i DESC LIMIT ?) t)`, [key, first, JSON.stringify(add), n]);
+}
+// Read, change and write one app_state JSON object under its row lock: `mutate(current)` gets the stored object ({}
+// when there is none or it is not JSON) and returns the one to store. Two writers at once take turns, so the later
+// one builds on what the earlier one stored instead of writing over it with a value it prepared before.
+async function mergeState(key, mutate) {
+    return await tx(async () => {
+        await run(`INSERT INTO app_state (key, value) VALUES (?, '{}') ON CONFLICT (key) DO NOTHING`, [key]);
+        const row = await get('SELECT value FROM app_state WHERE key = ? FOR UPDATE', [key]);
+        let current = {};
+        try { const p = JSON.parse((row && row.value) || '{}'); current = p && typeof p === 'object' && !Array.isArray(p) ? p : {}; } catch { current = {}; }
+        const next = await mutate(current);
+        const text = JSON.stringify(next && typeof next === 'object' ? next : {});
+        await run('UPDATE app_state SET value = ?, updated_at = ov_now() WHERE key = ?', [text, key]);
+        return text;
+    });
+}
 async function deleteState(key) {
     return await run('DELETE FROM app_state WHERE key = ?', [key]);
 }
@@ -5393,7 +5433,7 @@ module.exports = {
     saveVodTranscriptProgress, getVodTranscriptProgress,
     createAiViewerThread, getOpenAiViewerThreads, getRecentClosedAiViewerThreads, touchAiViewerThread, closeAiViewerThread, closeStaleAiViewerThreads, closeAllAiViewerThreads,
     addAiViewerLog, getAiViewerLog, pruneAiViewerLog, getAiViewerLogStats,
-    getState, setState, deleteState,
+    getState, setState, appendStateList, mergeState, deleteState,
     // Verification Keys
     createVerificationKey, getVerificationKeyByKey, getVerificationKeyByUsername,
     getAllVerificationKeys, redeemVerificationKey, revokeVerificationKey, isUsernameReserved,
