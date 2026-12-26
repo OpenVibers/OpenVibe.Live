@@ -18,6 +18,8 @@
  * events; unknown sources or low scores answer null.
  */
 
+const { hasAiChatProvenance } = require('./realism-windows');
+
 const MOMENT_KINDS = Object.freeze({
     speech: Object.freeze(['question', 'joke', 'exclamation', 'story']),
     audio: Object.freeze(['sound']),
@@ -102,6 +104,10 @@ function speechKind(text, { topic = null, tags = [] } = {}) {
 
 /** Classify one incoming event into { source, kind, score, detail? } or null when it is not a moment. Pure. */
 function classifyEvent(event) {
+    try { return classify(event); } catch { return null; }
+}
+
+function classify(event) {
     if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
     const source = sourceOf(event);
     if (!MOMENT_KINDS[source]) return null;
@@ -137,7 +143,8 @@ function classifyEvent(event) {
         return { source, kind, score: clampScore(score), detail: { text, ocr: ocrText || null, visualChange: event.visualChange === true } };
     }
     if (source === 'chat') {
-        if (event.isBot || event.is_ai || event.source_platform === 'ai' || event.fromAi) return null;
+        // Real chat only: the realism windows' provenance set (is_bot, is_ai_viewer, from_ai, frame.is_ai, metadata.bot …).
+        if (hasAiChatProvenance(event)) return null;
         let kind = explicit && allowedKind('chat', explicit) ? explicit : null;
         if (!kind) {
             if (/\?\s*$/.test(text) || /^(?:who|what|when|where|why|how|which|did|do|does|is|are|was|were|can|could|will|would|should)\b/i.test(text)) kind = 'question';
@@ -191,7 +198,8 @@ const visionKey = (event, kind) => {
 };
 
 class MomentGate {
-    constructor({ threshold = THRESHOLD, now = Date.now, maxStreams = MAX_STREAMS } = {}) {
+    constructor(options = {}) {
+        const { threshold = THRESHOLD, now = Date.now, maxStreams = MAX_STREAMS } = options && typeof options === 'object' ? options : {};
         const thresholdNum = Number(threshold);
         this.threshold = Number.isFinite(thresholdNum) ? Math.max(0, Math.min(100, thresholdNum)) : THRESHOLD;
         this.now = typeof now === 'function' ? now : Date.now;

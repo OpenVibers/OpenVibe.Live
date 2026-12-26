@@ -183,6 +183,46 @@ check('vision OCR and tags are bounded before processing and the fingerprint is 
     }
 });
 
+check('AI viewer, bot and assistant chat never wakes the gate in any provenance shape the codebase writes', () => {
+    const q = { source: 'chat', text: 'why is that happening?' };
+    // Each shape server/ai/viewers/style.js, realism-windows.js and poster.js treat as a bot line.
+    const shapes = [
+        { is_bot: true }, { is_ai_viewer: true }, { isAiViewer: true }, { from_ai: true }, { isAI: true },
+        { is_viewer_bot: 1 }, { isViewerBot: 'true' }, { bot: 1 }, { isBot: true }, { is_ai: true }, { fromAi: true },
+        { frame: { is_ai: true } }, { frame: { isBot: true } },
+        { metadata: { bot: 1 } }, { metadata: { is_bot: true } }, { metadata: { bot_id: 12 } }, { metadata: { source: 'ambient' } },
+        { metadata: '{"bot":1,"bot_id":3,"source":"clone"}' }, { metadata: { source: 'vibe-voice' } },
+        { source_platform: 'ai' }, { origin: 'ai' }, { is_assistant: true }, { is_bot: 'maybe' },
+    ];
+    for (const shape of shapes) {
+        assert.strictEqual(classifyEvent({ ...q, ...shape }), null, `refused: ${JSON.stringify(shape)}`);
+        assert.strictEqual(createMomentGate().push(1, { ...q, ...shape }), null, `gate refused: ${JSON.stringify(shape)}`);
+    }
+    // The line poster.js writes for an AI viewer, as Chat hands it back.
+    const posted = { ...q, username: 'pixel_fan', message_type: 'chat', metadata: { bot: 1, bot_id: 4, source: 'ambient' },
+        frame: { role: 'user', profile_color: '#fff', is_ai: true, filtered: false } };
+    assert.strictEqual(createMomentGate().push(1, posted), null, 'a poster.js viewer line never wakes the director');
+    // Real chat with honest false flags and a human relay platform still wakes.
+    for (const real of [{}, { is_bot: false, is_ai: 0, frame: { is_ai: false } }, { source_platform: 'twitch', metadata: { badges: [] } }]) {
+        const m = classifyEvent({ ...q, ...real });
+        assert.ok(m && m.kind === 'question' && m.score >= 47, `real chat wakes: ${JSON.stringify(real)}`);
+    }
+});
+
+check('a null options object and a throwing getter never throw', () => {
+    assert.doesNotThrow(() => createMomentGate(null));
+    const gate = createMomentGate(null);
+    assert.strictEqual(gate.threshold, THRESHOLD);
+    assert.ok(gate.push(1, { source: 'manual', kind: 'nudge' }), 'a gate made from null options works');
+    assert.doesNotThrow(() => new MomentGate(null));
+    const hostile = { source: 'chat', get text() { throw new Error('boom'); } };
+    assert.doesNotThrow(() => classifyEvent(hostile));
+    assert.strictEqual(classifyEvent(hostile), null);
+    const hostileKind = { source: 'speech', text: 'why?', get kind() { throw new Error('boom'); } };
+    assert.strictEqual(classifyEvent(hostileKind), null);
+    assert.strictEqual(gate.push(1, hostile), null);
+});
+
 check('malformed events never throw', () => {
     const gate = new MomentGate();
     for (const ev of [null, undefined, [], 42, 'text', {}, { source: 'speech', text: 42 }, { source: 'vision' }, { source: 'chat', text: null }]) {
