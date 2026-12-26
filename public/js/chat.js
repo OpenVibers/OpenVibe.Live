@@ -5821,8 +5821,10 @@ function ctxDeleteAllAnonMessages(anonId, room, msgId) {
     const streamId = room ? String(room) : _roomOr(undefined);
     if (streamId) body.stream_id = streamId;
     if (msgId) body.message_id = msgId;   // a guest label's messages are its line's author's
+    // The page takes down the lines Chat deleted (their ids), never every line showing this name: a label can be two
+    // guests' at once, or another's after its holder left.
     api('/mod/delete-user-messages', { method: 'POST', body })
-        .then(r => { removeUserMessagesFromDom({ username: anonId }); toast(`Deleted ${r.count || 0} message(s)`, 'success'); })
+        .then(r => { removeMessagesFromDom(Array.isArray(r && r.ids) ? r.ids : []); toast(`Deleted ${r.count || 0} message(s)`, 'success'); })
         .catch(e => toast(e.message || 'Delete failed', 'error'));
 }
 

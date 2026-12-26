@@ -8,7 +8,10 @@
 //     the moderator with the anon id;
 //   - the line must be the acted-in room's; Chat's presence list is only read, by anon id, for a guest's live address;
 //   - a line forwarded from another room takes its own room into all four actions, and Delete all on a line said in no
-//     stream room keeps the room on screen (it is never widened to every stream).
+//     stream room keeps the room on screen (it is never widened to every stream);
+//   - Ban from stream is refused when Chat could not enforce it (no address: the guest left), and Delete all by a label
+//     on an offline channel's line is refused (Chat cannot keep it to one channel);
+//   - after Delete all the page takes down the ids Chat deleted, not every line showing the name.
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
@@ -78,12 +81,14 @@ assert.ok(!sandbox.window.OpenVibeChat.buildUserMenu({ kind: 'anon', username: '
     'no room given: no data-room, the actions use the room on screen');
 
 // The actions send it: Admin Tools, Ban from site, Ban from stream and Delete all, viewing stream 42 on a line from 77.
-const clientCalls = [];
+const clientCalls = [], removedIds = [], removedNames = [];
+let apiReply = { current_ip: null, count: 0 };
 const actionCtx = {
     chatStreamId: 42, currentUser: { capabilities: { moderate_global: true } },
-    dismissContextMenu() {}, closeModal() {}, confirm: () => true, toast() {}, esc: String, removeUserMessagesFromDom() {}, renderAdminToolsAnon() {},
+    dismissContextMenu() {}, closeModal() {}, confirm: () => true, toast() {}, esc: String, renderAdminToolsAnon() {},
+    removeUserMessagesFromDom(o) { removedNames.push(o); }, removeMessagesFromDom(ids) { removedIds.push(ids); },
     document: { getElementById: () => ({ classList: { add() {} }, querySelector: () => ({}), set innerHTML(v) {} }) },
-    api: (p, o) => { clientCalls.push({ path: p, body: o && o.body }); return Promise.resolve({ current_ip: null, count: 0 }); },
+    api: (p, o) => { clientCalls.push({ path: p, body: o && o.body }); return Promise.resolve(apiReply); },
 };
 vm.createContext(actionCtx);
 vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(username, userId, anonId, room, msgId) {'), fnSrc('function ctxGlobalBanAnon(anonName, room, msgId) {'),
@@ -138,6 +143,8 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
         141: guestLine(141, anonB, s1, 'Guest-ZZ9YX'),
         160: guestLine(160, 'anon60', s2, 'Guest-7Q4KM'),
         170: guestLine(170, 'anon9', null, 'Guest-PP3QR'),                                  // said in Global
+        175: { ...guestLine(175, 'anon9', null, 'Guest-PP3QR'), channel_user_id: host1 },   // said in host1's offline channel
+        176: (({ channel_user_id, ...row }) => row)(guestLine(176, 'anon9', null, 'Guest-PP3QR')),   // Chat did not say the channel
         180: { ...guestLine(180, null, s1, 'Guest-7Q4KM'), user_id: 5 },                    // an account named like a label
         190: { ...guestLine(190, null, s1, 'Guest-7Q4KM'), source_platform: 'twitch' },     // a relayed name
     };
@@ -228,6 +235,17 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
         r = await call('/api/mod/delete-user-messages', gmod, { anon_id: 'anon12' });
         assert.strictEqual(r.status, 200);
         assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: 'anon12', stream_id: undefined, deleted_by: gmod });
+        // An offline channel's chat has no stream (app-channel initChat(null, owner)), so the page sends no stream_id.
+        // Chat deletes a guest's lines in one stream or everywhere, never in one channel: Delete all by a label there
+        // would erase that guest's lines in every stream. Refused, nothing deleted; so is a line whose channel Chat did
+        // not say.
+        r = await call('/api/mod/delete-user-messages', gmod, { anon_id: 'Guest-PP3QR', message_id: 175 });
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(r.json.error, "Delete all for Guest-PP3QR cannot be kept to this channel's chat: delete its lines one by one");
+        assert.ok(!r.text.includes('anon9'));
+        assert.strictEqual((await call('/api/mod/delete-user-messages', gmod, { anon_id: 'Guest-PP3QR', message_id: 176 })).status, 409);
+        assert.strictEqual((await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-PP3QR', message_id: 175 })).status, 409, 'nor from a stream');
+        assert.strictEqual(moderated.length, 0, 'nothing is deleted anywhere');
 
         // 5. Chat does not answer the delete (down, refused, timed out): not "Deleted 0", the lines are still up.
         const moderate = delivery.moderate;
@@ -303,15 +321,42 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
         assert.strictEqual(delivery.findGuestByLabel('Guest-ZZ9YX', s1).guest.anonId, anonB, 'by label alone it is B now');
         const s1Bans = (await bansOf(s1)).length;
         const disconnects = disconnected.length;
+        // Chat holds a guest out by its address only (OpenVibe.Chat chat-server handleChatMessage: isUserBanned,
+        // isIpBanned): A has left, so Live has no address for it, and a row with A's anon id alone would stop no one.
+        // Refused, and nothing saved; B's address is never taken for A's.
         r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-ZZ9YX', message_id: 140 });
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(r.json.error, 'Guest-ZZ9YX is not in this chat now, so a ban would not hold: ban them while they are here');
+        assert.ok(!r.text.includes(anonA) && !r.text.includes('198.51.100'), 'the refusal shows neither the anon id nor an address');
+        assert.strictEqual((await bansOf(s1)).length, s1Bans, 'no ban row that Chat could not enforce');
+        assert.strictEqual(disconnected.length, disconnects, 'B is not disconnected');
+        assert.strictEqual((await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: anonA })).status, 409, 'nor by its anon id');
+        assert.strictEqual((await bansOf(s1)).length, s1Bans);
+        // B, still here, is banned by its own address from its own line.
+        r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-ZZ9YX', message_id: 141 });
         assert.strictEqual(r.status, 200, r.text);
         const bansNow = await bansOf(s1);
-        assert.strictEqual(bansNow.length, s1Bans + 1);
-        assert.deepStrictEqual(bansNow[bansNow.length - 1], { stream_id: s1, anon_id: anonA, ip_address: null, banned_by: host1 }, "A is banned by its anon id; B's address is not");
-        assert.strictEqual(disconnected.length, disconnects, 'B is not disconnected');
+        assert.deepStrictEqual(bansNow[bansNow.length - 1], { stream_id: s1, anon_id: anonB, ip_address: '198.51.100.41', banned_by: host1 });
+        assert.deepStrictEqual(disconnected.pop(), { ip: '198.51.100.41', streamId: s1 });
+        audited.pop();
         r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-ZZ9YX', message_id: 140 });
         assert.strictEqual(r.status, 200, r.text);
         assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: anonA, stream_id: s1, deleted_by: host1 }, "A's lines, not B's");
+        // The moderator's page: Chat deleted A's lines (140 here), so those come down; B's 141, under the same
+        // name, stays up.
+        delivery.moderate = async (action, fields) => { moderated.push({ action, ...fields }); return { ids: [140] }; };
+        r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-ZZ9YX', message_id: 140 });
+        assert.deepStrictEqual(r.json.ids, [140]);
+        moderated.pop();
+        apiReply = r.json;
+        actionCtx.chatStreamId = s1;
+        removedIds.length = 0; removedNames.length = 0;
+        actionCtx.ctxDeleteAllAnonMessages('Guest-ZZ9YX', String(s1), '140');
+        await new Promise(setImmediate);
+        assert.deepStrictEqual(removedNames, [], 'the page does not take down every line showing the label');
+        assert.deepStrictEqual(JSON.parse(JSON.stringify(removedIds)), [[140]], 'only the lines Chat deleted');
+        apiReply = { current_ip: null, count: 0 };
+        delivery.moderate = async (action, fields) => { moderated.push({ action, ...fields }); return { ids: [1, 2] }; };
         r = await call(`/api/mod/ip/anon/Guest-ZZ9YX?stream_id=${s1}&message_id=140`, gmod);
         assert.strictEqual(r.status, 200, r.text);
         assert.strictEqual(r.json.anon_id, anonA);

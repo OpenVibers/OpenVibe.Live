@@ -59,8 +59,9 @@ function invalidateRelayHidden(channelId) {
 // names no one by itself: two guests can hold the same label, and the one a moderator sees on a line can be another
 // guest's once its holder left. So a label goes with the clicked line (message_id) and the action is on that line's
 // author, the anon id Chat keeps beside the row, read now (chat-reads guestLineAuthor). The line must be a guest's,
-// said in the room acted in (roomId; undefined: a staff lookup in any room). The anon id, or null once it has answered:
-// 400 (no line), 404 (the line is gone or not a guest's), 409 (another room's line) or 503 (Chat did not answer).
+// said in the room acted in (roomId; undefined: a staff lookup in any room). The line ({ anon_id, stream_id,
+// channel_user_id }), or null once it has answered: 400 (no line), 404 (the line is gone or not a guest's), 409
+// (another room's line) or 503 (Chat did not answer).
 async function guestOfLine(res, label, rawMessageId, roomId) {
     const id = typeof rawMessageId === 'number' || (typeof rawMessageId === 'string' && /^[0-9]+$/.test(rawMessageId)) ? Number(rawMessageId) : NaN;
     if (!Number.isSafeInteger(id) || id < 1) {
@@ -75,7 +76,7 @@ async function guestOfLine(res, label, rawMessageId, roomId) {
         res.status(409).json({ error: `That line of ${label} was said in another room` });
         return null;
     }
-    return line.anon_id;
+    return line;
 }
 
 // All mod routes require auth (individual routes check specific permissions)
@@ -306,11 +307,18 @@ router.post('/stream-ban', async (req, res) => {
             // clicked line in this room (guestOfLine): the ban row keeps that guest's anon id, as it always kept one.
             let anonId = String(anon_id);
             if (delivery.isGuestLabel(anonId)) {
-                anonId = await guestOfLine(res, anonId, req.body.message_id, streamId);
-                if (!anonId) return;
+                const line = await guestOfLine(res, anonId, req.body.message_id, streamId);
+                if (!line) return;
+                anonId = line.anon_id;
             }
             const anonClient = delivery.findClientByAnonId(anonId, streamId);
             const resolvedIp = ip_address || anonClient?.ip || null;
+            // Chat holds a guest out by its address (it checks the account and the IP when a message comes in, never
+            // the anon id): with no address the row would stop no one, and the moderator would be told it did. A guest
+            // who left this chat (whose label may be someone else's now) is refused, and nothing is saved.
+            if (!resolvedIp) {
+                return res.status(409).json({ error: `${anon_id} is not in this chat now, so a ban would not hold: ban them while they are here` });
+            }
 
             await db.run(
                 `INSERT INTO bans (stream_id, ip_address, anon_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -504,8 +512,16 @@ router.post('/delete-user-messages', async (req, res) => {
         // line, or on a Global line deleted in a stream, is refused, never widened to the whole site).
         let anonId = anon_id ? String(anon_id) : null;
         if (!user_id && anonId && delivery.isGuestLabel(anonId)) {
-            anonId = await guestOfLine(res, anonId, req.body.message_id, stream_id ? parseInt(stream_id) : null);
-            if (!anonId) return;
+            const label = anonId;
+            const line = await guestOfLine(res, label, req.body.message_id, stream_id ? parseInt(stream_id) : null);
+            if (!line) return;
+            // A line of an offline channel's chat (no stream, one channel): Chat deletes a guest's lines in one stream
+            // or everywhere, never in one channel, so Delete all there would erase the guest's lines in every stream.
+            // Refused; its lines can be deleted one by one. (A channel Chat did not say is read as one: refused too.)
+            if (!line.stream_id && line.channel_user_id !== null) {
+                return res.status(409).json({ error: `Delete all for ${label} cannot be kept to this channel's chat: delete its lines one by one` });
+            }
+            anonId = line.anon_id;
         }
 
         // Chat deletes the rows and broadcasts the deletes (also the site-wide one) itself.
@@ -792,8 +808,9 @@ router.get('/ip/anon/:anonId', permissions.requireGlobalMod, async (req, res) =>
         // (?stream_id=), as Ban from stream and Delete all messages find it.
         if (delivery.isGuestLabel(anonId)) {
             const streamId = parseInt(req.query.stream_id);
-            anonId = await guestOfLine(res, anonId, req.query.message_id, streamId || undefined);
-            if (!anonId) return;
+            const line = await guestOfLine(res, anonId, req.query.message_id, streamId || undefined);
+            if (!line) return;
+            anonId = line.anon_id;
         }
         const latest = await db.getLatestIpForAnon(anonId);
         const linked = await db.getLinkedAccountsByAnon(anonId);
