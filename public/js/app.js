@@ -1410,6 +1410,7 @@ function teardownRoute(nextPath) {
     stop('stopAiViewerActivity');
     stop('stopPlayerStatsPoll');
     stop('stopAgentStreamPage');
+    stop('stopRundownPage');   // a hidden Rundown page is not open: its episode's view clock stops (rundown.js)
     // The broadcast desk's polls only matter while you are on it. Leaving them running elsewhere
     // costs roughly a request a second for the rest of the session.
     const goingToBroadcast = typeof nextPath === 'string' && nextPath.startsWith('/broadcast');
