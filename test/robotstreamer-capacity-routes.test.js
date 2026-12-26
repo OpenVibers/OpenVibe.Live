@@ -158,7 +158,11 @@ const unavailable = (r, after) => {
     db.getLiveStreamsByUserId = async (id) => [...fakeStreams.values()].filter((stream) => stream.user_id === id);
     const app = express();
     app.use(express.json());
-    app.use('/api/robotstreamer', require('../server/integrations/routes'));
+    const routes = require('../server/integrations/routes');
+    app.use('/api/robotstreamer', routes);
+    // Main's #1848 keeps robot lists 5 minutes and sign-ins at 10 a minute per person. A case that
+    // needs a real provider read (or more sign-ins than one bucket) starts cold with this.
+    const coldCache = () => routes._resetRobotStreamerLimits();
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
 
     Date.now = () => now;
@@ -173,7 +177,13 @@ const unavailable = (r, after) => {
     assert.equal(reads.length, 1);
     await fill();
     assert.equal(reads.length, 30);
+    // A reload inside 5 minutes answers the cached list and spends no outbound attempt (main's #1848).
+    const cachedGet = await call('GET', int(primary));
+    assert.equal(cachedGet.status, 200);
+    assert.deepStrictEqual(cachedGet.body.integration.available_robots, warm.body.integration.available_robots);
+    assert.equal(reads.length, 30);
     // At capacity the account's robots still come from its settings; only their status waits for capacity.
+    coldCache();
     const busyGet = await call('GET', int(primary));
     assert.equal(busyGet.status, 200);
     assert.equal(busyGet.body.integration.robot_list_available, true);
@@ -372,6 +382,7 @@ const unavailable = (r, after) => {
     assert.equal(rs.getRsViewerCount(1, intentSlot), 0);
     {
         // Main's rule for a late settings read: it answers the current row, without the older binding's roster.
+        coldCache();
         const hold = holdNextPage('new-login');
         const pending = call('GET', int(intentSlot));
         await hold.entered;
@@ -409,6 +420,7 @@ const unavailable = (r, after) => {
         assert.equal(rs.getRsViewerCount(1, intentSlot), 6, roster + ' did not provide a fresh count');
     }
     mode = 'normal';
+    coldCache();
     const independent = holdNextPage('replace-validate');
     const read = call('GET', int(intentSlot));
     await independent.entered;
@@ -446,16 +458,18 @@ const unavailable = (r, after) => {
 
 
     newWindow();
+    coldCache();
     mode = 'provider-error';
     const invalidRoster = await call('GET', int(start));
     assert.equal(invalidRoster.status, 200);
     assert(invalidRoster.body.integration.available_robots.every(robot => robot.status === 'unknown'));
+    coldCache();
     mode = 'empty';
     const empty = await call('GET', int(start));
     assert.equal(empty.status, 200);
     assert.equal(empty.body.integration.robot_list_available, true);
     assert.equal((await call('GET', int(start))).body.integration.robot_list_available, true);
-    assert.equal(reads.length, 3, 'each roster read asks RobotStreamer again (main #1668), inside the shared budget');
+    assert.equal(reads.length, 2, 'a cold roster read asks RobotStreamer inside the shared budget; a reload inside 5 minutes does not (main #1848)');
     mode = 'normal';
 
     newWindow();
