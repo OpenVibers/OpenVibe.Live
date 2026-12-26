@@ -2,8 +2,6 @@
 
 // A deliberately separate allow-list for the director. In particular, never
 // build its prompt by redacting the old raw-chat/people/vision context string.
-const MIN_CHATTERS = 3;
-const STYLE_WINDOW_MS = 60_000;
 const HISTORY_WINDOW_MS = 300_000;
 // These are exactly the qualified source/kind pairs accepted by the Live moment gate.
 const MOMENT_KINDS = new Map([
@@ -26,14 +24,6 @@ function timestamp(value) {
     if (value instanceof Date) return value.getTime();
     if (typeof value !== 'string') return NaN;
     return Date.parse(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?$/.test(value) ? value.replace(' ', 'T') + 'Z' : value);
-}
-
-function participant(row) {
-    if (row.user_id) return 'user:' + id(row.user_id);
-    if (row.anon_id) return 'anon:' + id(row.anon_id);
-    const platform = clip(row.source_platform, 24).toLowerCase();
-    const username = clip(row.username, 80).toLowerCase();
-    return platform && username ? 'relay:' + platform + ':' + username : '';
 }
 
 function sameStream(row, streamId, started, now) {
@@ -73,48 +63,26 @@ function prefix({ bots, settings = {} }) {
     });
 }
 
-function chatEvidence({ bots = [], rows = [], streamId, userId, started, now }) {
+// Only the roster's own earlier lines leave this file. Real chat's style is not read here: it needs the owner's consent
+// and Chat's scoped read at dispatch (engine.js _prepareDirectorText, main #1667), so no aggregate of the general chat
+// peek goes to the director.
+function chatEvidence({ bots = [], rows = [], streamId, started, now }) {
     const roster = new Map(bots.map((bot) => [clip(bot.username, 80).toLowerCase(), bot]));
     const prior = new Map();
-    const humans = new Set();
-    const words = [];
-    let emotes = 0, questions = 0;
     for (const row of rows) {
-        if (!sameStream(row, streamId, started, now)) continue;
+        if (!sameStream(row, streamId, started, now) || row.source_platform !== 'ai') continue;
         const text = clip(row.message, 240), name = clip(row.username, 80).toLowerCase();
         if (!text) continue;
-        if (row.source_platform === 'ai') {
-            const bot = roster.get(name);
-            if (!bot || (row.metadata?.bot_id != null && id(row.metadata.bot_id) !== id(bot.id))) continue;
-            const lines = prior.get(name) || [];
-            const priorLine = clip(text.replace(/https?:\/\/\S+|@[a-z0-9_.-]+/gi, ''), 140);
-            if (!priorLine) continue;
-            lines.push(priorLine);
-            if (lines.length > 3) lines.shift();
-            prior.set(name, lines);
-            continue;
-        }
-        // A spelling match is not bot provenance, and a non-chat row isn't a human sample.
-        if (roster.has(name) || row.is_ai || (userId != null && id(row.user_id) === id(userId))
-            || timestamp(row.timestamp || row.created_at) < now - STYLE_WINDOW_MS) continue;
-        const who = participant(row);
-        if (!who) continue;
-        humans.add(who);
-        words.push(text.split(/\s+/u).length);
-        if (/\p{Extended_Pictographic}|:[a-z0-9_+-]{2,36}:/iu.test(text)) emotes++;
-        if (/[?？]/u.test(text)) questions++;
+        const bot = roster.get(name);
+        if (!bot || (row.metadata?.bot_id != null && id(row.metadata.bot_id) !== id(bot.id))) continue;
+        const lines = prior.get(name) || [];
+        const priorLine = clip(text.replace(/https?:\/\/\S+|@[a-z0-9_.-]+/gi, ''), 140);
+        if (!priorLine) continue;
+        lines.push(priorLine);
+        if (lines.length > 3) lines.shift();
+        prior.set(name, lines);
     }
-    let humanStyle = null;
-    if (humans.size >= MIN_CHATTERS) {
-        words.sort((a, b) => a - b);
-        const middle = Math.floor(words.length / 2);
-        const median = words.length % 2 ? words[middle] : (words[middle - 1] + words[middle]) / 2;
-        humanStyle = { median_words: median, emote_rate: fraction(emotes / words.length), question_rate: fraction(questions / words.length) };
-    }
-    return {
-        human_style: humanStyle,
-        bot_prior_lines: [...prior].map(([name, lines]) => ({ bot: roster.get(name).username, lines })),
-    };
+    return { bot_prior_lines: [...prior].map(([name, lines]) => ({ bot: roster.get(name).username, lines })) };
 }
 
 function safeMoment(value) {
@@ -143,7 +111,6 @@ function payload({ chat, transcript, rundown, recentSound, intents, mode, linesA
     const kinds = [...new Set((intents || []).map((i) => i?.kind).filter((k) => ['streamer', 'viewer', 'bot'].includes(k)))];
     return {
         transcript_last_minute: transcript,
-        human_chat_style: chat.human_style,
         bot_prior_lines: chat.bot_prior_lines,
         rundown,
         recent_sound: clip(recentSound, 40) || null,
@@ -154,8 +121,8 @@ function payload({ chat, transcript, rundown, recentSound, intents, mode, linesA
 
 // Deliberately exclude legacy context strings, raw prompts and any new keys a caller adds.
 function directorData(data, evidence) {
-    const { transcript_last_minute, human_chat_style, bot_prior_lines, rundown, recent_sound, local_wake_kinds, budget } = data || {};
-    return { transcript_last_minute, human_chat_style, bot_prior_lines, rundown, recent_sound, local_wake_kinds, budget, ...evidence };
+    const { transcript_last_minute, bot_prior_lines, rundown, recent_sound, local_wake_kinds, budget } = data || {};
+    return { transcript_last_minute, bot_prior_lines, rundown, recent_sound, local_wake_kinds, budget, ...evidence };
 }
 
 module.exports = { timestamp, prefix, chatEvidence, plannerEvidence, directorData, payload, limitOf };

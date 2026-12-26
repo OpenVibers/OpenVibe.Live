@@ -518,13 +518,13 @@ async function viewerPlanRundown(userId, stream, settings, off, hearOk = false) 
     })).filter((row) => row.topic);
 }
 
-/** A director-only snapshot: raw human chat stays local to numeric aggregation. */
+/** A director-only snapshot: human chat stays local (fresh-chat counts only); the roster's own lines may leave. */
 async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId = 0, intents = [], mode = 'normal', linesAllowed = 3, botShare = null, now = Date.now() }) {
     const started = viewerPlan.timestamp(stream?.started_at);
     const off = Number.isFinite(started) && now >= started ? (now - started) / 1000 : NaN;
     const peek = chatReads.channelMessagesPeek(userId, 40);
     const rows = Array.isArray(peek) ? peek : [];
-    const chat = viewerPlan.chatEvidence({ bots, rows, streamId: stream?.id, userId, started, now });
+    const chat = viewerPlan.chatEvidence({ bots, rows, streamId: stream?.id, started, now });
     const openLimit = settings.max_open_threads ?? 3;
     // Each sense on the channel's config read now (main's gates, local-only.js): a sense that rests or is off adds
     // nothing, not even the frame memory's id that marks a scene change.
@@ -551,7 +551,7 @@ async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId
         delta: { newChat: fresh.filter((r) => r.source_platform !== 'ai').length, newChatAll: fresh.length,
             speechLines: audio.transcript.length, memoryId: seen?.id ?? null, latestSound: audio.latestSound },
         sources: { heardAgeMs: audio.lastSpeech == null ? null : Math.max(0, (off - audio.lastSpeech) * 1000),
-            chatStyle: chat.human_style != null, rundown: rundown.length, botHistories: chat.bot_prior_lines.length },
+            rundown: rundown.length, botHistories: chat.bot_prior_lines.length },
         // What the senses allowed when this was built (a highlight, rated on speech and frames, needs both), and what
         // of them is in it: the run's fence refuses it if the switch goes on or a sense goes off before it leaves.
         senses: { hear: hearOk, see: seeOk },

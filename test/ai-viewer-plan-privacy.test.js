@@ -104,7 +104,9 @@ const director = require('../server/ai/viewers/director');
         const envelope = tail.data;
         assert.deepEqual(JSON.parse(tail.text), envelope, "owner dry-run preview uses only the safe typed payload");
         assert.deepEqual(envelope.transcript_last_minute, [{ age_sec: 30, text: 'it compiles' }]);
-        assert.deepEqual(envelope.human_chat_style, { median_words: 2, emote_rate: 0.33, question_rate: 0.33 });
+        // Three people chatted in the last minute, but real chat's style needs the owner's consent and Chat's scoped
+        // read at dispatch (engine.js _prepareDirectorText, main #1667): nothing of the general chat peek is aggregated.
+        assert.equal('human_chat_style' in envelope, false, 'no chat style from the general chat peek');
         assert.deepEqual(envelope.bot_prior_lines, [{ bot: 'byte', lines: ['syntax confetti'] }]);
         assert.deepEqual(envelope.rundown, [{ topic: 'Compiler success', take: 'The small change worked', salience: 0.8 }]);
         assert.equal(envelope.recent_sound, 'applause');
@@ -176,8 +178,8 @@ const director = require('../server/ai/viewers/director');
         assert.deepEqual(off.transcript_last_minute, []);
         assert.deepEqual(off.rundown, []);
         assert.deepEqual([timelineReads, rundownReads], before, 'hearing opt-out also skips speech-derived Rundown data reads');
-        const one = require('../server/ai/context/viewer-plan').chatEvidence({ rows: rows.filter((x) => x.user_id === 8), bots, streamId: 11, userId: 7, started: now - 600000, now });
-        assert.equal(one.human_style, null, 'one person is not a style sample');
+        const evidence = require('../server/ai/context/viewer-plan').chatEvidence({ rows, bots, streamId: 11, started: now - 600000, now });
+        assert.deepEqual(Object.keys(evidence), ['bot_prior_lines'], "only the roster's own lines come out of the chat peek");
 
         const planInput = { stableText: stable, contextData: { ...envelope, unknown: 'PRIVATE_EXTRA_FIELD' }, volatileText: 'PRIVATE_V2_FALLBACK_OCR',
             moment: { source: 'highlight', kind: 'salient', score: 86, username: 'PRIVATE_USER', text: 'PRIVATE_OCR_TEXT', id: 'PRIVATE_ID' },
@@ -217,6 +219,19 @@ const director = require('../server/ai/viewers/director');
         assert.equal((await director.plan({ ...planInput, maxLines: 8 })).plan.skip, true);
         providerOutput = { skip: true, lines: [line], threads_close: ['70'] };
         assert.deepEqual((await director.plan(planInput)).plan, { skip: true, notes: '', lines: [], threads_close: [] });
+        // The dispatch-time style (main #1667) is added to the director's own JSON, and a withdrawn dispatch sends nothing.
+        providerOutput = { skip: false, lines: [line] };
+        const seen = [];
+        await director.plan({ ...planInput, prepareVolatile: async (text, fence) => { seen.push([text, fence]); return text + '\n\nChannel style (from real chat):\nLength: 3 words'; } });
+        const prepared = calls[calls.length - 1].opts.prepareInput;
+        assert.equal(typeof prepared, 'function', 'the style hook reaches the run');
+        const fence = async () => true;
+        const sent = await prepared(fence);
+        assert.equal(sent.volatile, calls[calls.length - 1].input.volatile + '\n\nChannel style (from real chat):\nLength: 3 words');
+        assert.deepEqual(seen, [[calls[calls.length - 1].input.volatile, fence]], "the hook gets the director's JSON and the run's fence");
+        assert.doesNotMatch(seen[0][0], /PRIVATE|HUMAN|human_\d|someperson/);
+        await director.plan({ ...planInput, prepareVolatile: async () => null });
+        assert.equal(await calls[calls.length - 1].opts.prepareInput(fence), null, 'a withdrawn style read sends nothing');
         const count = calls.length;
         assert.equal((await director.plan({ ...planInput, maxLines: 0 })).plan.skip, true);
         assert.equal(calls.length, count, 'zero budget does not call an AI transport');

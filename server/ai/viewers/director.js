@@ -41,7 +41,6 @@ function readPlan(output, maxLines, evidence) {
 }
 
 /**
-/**
  * Plan the whole pass with a bounded, already privacy-filtered Live snapshot: live.viewers.plan (the director's
  * rules and plan schema are AI's; the stream context is Live's). Returns { plan, usage, model, cost, latencyMs } or null (quiet).
  * provider: null = site AI, { credentialSubject } = own key. onOutcome receives the run's typed answer (ai-run.js viewerAttempt()).
@@ -49,14 +48,19 @@ function readPlan(output, maxLines, evidence) {
  * null = the caller does not say, which the "Nothing leaves this computer" fence counts as carrying both
  * (local-only.js allowsRunNow).
  */
-async function plan({ stableText, contextData, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, moment = null, bannedTopics = [], carries = null, onOutcome = null }) {
+// prepareVolatile(volatile, fence): the director's own context text, rebuilt right before the POST with the channel's
+// consented real-chat style (engine.js _prepareDirectorText); null = send nothing. It awaits fence last.
+async function plan({ stableText, contextData, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, moment = null, bannedTopics = [], carries = null, onOutcome = null, prepareVolatile = null }) {
     const cap = limitOf(maxLines);
     if (!cap) return { plan: quietPlan('no lines allowed'), usage: { input: 0, output: 0, cached: 0 }, model: null, cost: 0, latencyMs: 0 };
     const evidence = plannerEvidence(moment, bannedTopics);
     const volatile = JSON.stringify(directorData(contextData, evidence));
-    const r = await viewerRun('live.viewers.plan', {
-        stable: clip(stableText, 40000), volatile: clip(volatile, 60000), max_lines: cap, temperature,
-    }, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onOutcome });
+    const input = { stable: clip(stableText, 40000), volatile: clip(volatile, 60000), max_lines: cap, temperature };
+    const prepareInput = prepareVolatile && (async (fence) => {
+        const text = await prepareVolatile(input.volatile, fence);
+        return text == null ? null : { ...input, volatile: clip(text, 60000) };
+    });
+    const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onOutcome, prepareInput });
     if (!r) return null;
     return { plan: readPlan(r.output, cap, evidence), usage: r.usage, model: r.model, cost: r.cost, latencyMs: r.latencyMs };
 }

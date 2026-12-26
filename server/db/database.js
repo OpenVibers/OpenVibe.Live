@@ -743,6 +743,30 @@ const CURRENT_ANNOUNCE = `${CURRENT_SLOT_PART}
 // payload), but a newer published part still fences it from the shared slot checks.
 const CURRENT_INGEST = CURRENT_SLOT_PART;
 
+// Ordinary current stream for a director run: never an unlisted one (no AI on it, migration 0078).
+// Style additionally needs positive publication, the non-agent public surface and an explicitly consenting owner.
+async function getCurrentViewerDirectorStream(streamId, userId) {
+    const row = await get(`SELECT s.id, s.started_at, s.broadcast_id, kill.value AS kill_value, kill.type AS kill_type,
+           (c.ai_derivation_enabled = 1 AND
+            (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal')) AND
+            NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id) AND
+            (s.media_seen_at IS NOT NULL OR EXISTS (
+                SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'))) AS style_allowed
+        FROM streams s
+        JOIN users u ON u.id = s.user_id AND u.is_banned = 0 AND u.deleted_at IS NULL
+        LEFT JOIN channels c ON c.user_id = s.user_id
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        LEFT JOIN site_settings kill ON kill.key = 'ai_viewers_enabled'
+        WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE} AND ${listedSql('s')}
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id
+                          AND (a.visibility <> 'public' OR a.curtain_up <> 0))`, [streamId, userId]);
+    if (!row) return null;
+    // Read Kill in the same final snapshot as publication and consent, rather
+    // than inserting a separate await after one of the other guards had passed.
+    const { kill_value: value, kill_type: type, ...current } = row;
+    return [false, 'false', 0, '0'].includes(decodeSetting({ value, type })) ? null : current;
+}
+
 // Style input needs positive media publication and a current, consenting normal channel.
 // Reuse the announcement path's reservation and superseded-slot fence; a native
 // row is not published until media arrived, even if it was already marked is_live.
@@ -3844,7 +3868,10 @@ async function storeSecret(key) {
 async function getSetting(key) {
     const secret = await storeSecret(key);
     if (secret !== undefined) return secret;
-    const row = await get('SELECT * FROM site_settings WHERE key = ?', [key]);
+    return decodeSetting(await get('SELECT * FROM site_settings WHERE key = ?', [key]));
+}
+
+function decodeSetting(row) {
     if (!row) return null;
     switch (row.type) {
         case 'number': return Number(row.value);
@@ -3902,6 +3929,42 @@ async function setState(key, value) {
     const strVal = typeof value === 'object' ? JSON.stringify(value) : String(value);
     return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = ov_now()`, [key, strVal]);
+}
+// Add entries to a JSON list kept in app_state, keeping the last `keep`, in one statement: two writers at once both
+// land (a read and a later setState would lose one), and no other key is touched. `items` is one entry or a list of
+// them, added in order. An entry with an `id` the stored list already holds is not added again, so two writers that
+// both add the same owed entry add it once.
+async function appendStateList(key, items, keep) {
+    const n = Math.max(1, Math.floor(Number(keep)) || 1);
+    const add = Array.isArray(items) ? items : [items];
+    const first = JSON.stringify(add.slice(-n));
+    return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET updated_at = ov_now(), value = (
+            SELECT COALESCE(jsonb_agg(t.e ORDER BY t.i), '[]'::jsonb)::text
+            FROM (SELECT CASE WHEN jsonb_typeof(app_state.value::jsonb) = 'array' THEN app_state.value::jsonb ELSE '[]'::jsonb END AS l) o
+            CROSS JOIN LATERAL (
+                SELECT x.e, x.i FROM jsonb_array_elements(o.l || (
+                    SELECT COALESCE(jsonb_agg(a.e ORDER BY a.i), '[]'::jsonb)
+                    FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY AS a(e, i)
+                    WHERE a.e -> 'id' IS NULL
+                       OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(o.l) AS s(e) WHERE s.e -> 'id' = a.e -> 'id'))
+                ) WITH ORDINALITY AS x(e, i)
+                ORDER BY x.i DESC LIMIT ?) t)`, [key, first, JSON.stringify(add), n]);
+}
+// Read, change and write one app_state JSON object under its row lock: `mutate(current)` gets the stored object ({}
+// when there is none or it is not JSON) and returns the one to store. Two writers at once take turns, so the later
+// one builds on what the earlier one stored instead of writing over it with a value it prepared before.
+async function mergeState(key, mutate) {
+    return await tx(async () => {
+        await run(`INSERT INTO app_state (key, value) VALUES (?, '{}') ON CONFLICT (key) DO NOTHING`, [key]);
+        const row = await get('SELECT value FROM app_state WHERE key = ? FOR UPDATE', [key]);
+        let current = {};
+        try { const p = JSON.parse((row && row.value) || '{}'); current = p && typeof p === 'object' && !Array.isArray(p) ? p : {}; } catch { current = {}; }
+        const next = await mutate(current);
+        const text = JSON.stringify(next && typeof next === 'object' ? next : {});
+        await run('UPDATE app_state SET value = ?, updated_at = ov_now() WHERE key = ?', [text, key]);
+        return text;
+    });
 }
 async function deleteState(key) {
     return await run('DELETE FROM app_state WHERE key = ?', [key]);
@@ -5179,7 +5242,7 @@ module.exports = {
     getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getCurrentViewerDirectorStream, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     holdOverviewReview, getHeldReviewsWithoutFlag, getHeldReviews, getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
@@ -5248,7 +5311,7 @@ module.exports = {
     saveVodTranscriptProgress, getVodTranscriptProgress,
     createAiViewerThread, getOpenAiViewerThreads, getRecentClosedAiViewerThreads, touchAiViewerThread, closeAiViewerThread, closeStaleAiViewerThreads, closeAllAiViewerThreads,
     addAiViewerLog, getAiViewerLog, pruneAiViewerLog, getAiViewerLogStats,
-    getState, setState, deleteState,
+    getState, setState, appendStateList, mergeState, deleteState,
     // Verification Keys
     createVerificationKey, getVerificationKeyByKey, getVerificationKeyByUsername,
     getAllVerificationKeys, redeemVerificationKey, revokeVerificationKey, isUsernameReserved,
