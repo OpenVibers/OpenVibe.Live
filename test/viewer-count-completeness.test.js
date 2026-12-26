@@ -32,7 +32,7 @@ async function run() {
     db.getLiveStreamsByUserId = db.getLiveStreams;
     db.getChannelsByUserIds = async () => ({});
     db.getManagedStreamById = async () => ({ user_id: 7 });
-    let robotConfig = { enabled: 1, robot_id: '14', token: 'saved-fixture' };
+    let robotConfig = { enabled: 1, robot_id: '14', token: 'saved-fixture', owner_name: 'robot-owner' };
     db.getRobotStreamerIntegrationBySlot = async () => robotConfig;
     db.getRobotStreamerIntegrationForStream = async () => robotConfig;
     db.getStreamById = async (id) => Number(id) === stream.id ? stream : previous;
@@ -106,7 +106,13 @@ async function run() {
         rsSample(-1);
         await check('active RobotStreamer bridge rejects negative evidence', -1, false);
 
-        let robots = [{ robots: [{ robot_id: '14' }] }];
+        // Validate first proves the robot is on the account's list (main's rule); only RobotStreamer's replies are stubbed.
+        rs._rsApiPost = async (path, input) => {
+            assert.equal(path, '/v1/get_user_settings');
+            assert.equal(input.user_name, 'robot-owner');
+            return { status: 'ok', robots: [{ robot_id: 14 }, { robot_id: 15 }] };
+        };
+        let robots = [{ robots: [{ robot_id: '14', status: 'online' }] }];
         rs.robotPageLoad = async () => ({ robots });
         const validateRobot = async (userId, slotId, status) => {
             const headers = { 'content-type': 'application/json' };
@@ -121,9 +127,11 @@ async function run() {
         await validateRobot(null, 9, 401);
         await validateRobot(8, 9, 403);
         await validateRobot(7, 'invalid', 400);
+        // Main stores no number for a robot whose count is absent, so start from no reading at all.
+        rs._rsViewerCounts.clear();
         await validateRobot(7, 9, 200);
         await check('validate does not attest the fallback for an absent robot count', 0, false);
-        robots = [{ robots: [{ robot_id: '14', viewers: 0 }] }];
+        robots = [{ robots: [{ robot_id: '14', status: 'online', viewers: 0 }] }];
         await validateRobot(7, 9, 200);
         await check('validate attests a measured zero for the saved robot', 0, true);
         let releaseRobot;
@@ -133,7 +141,7 @@ async function run() {
         const oldValidation = validateRobot(7, 9, 200);
         await waitingForRobot;
         robotConfig = { ...robotConfig, robot_id: '15' };
-        releaseRobot({ robots: [{ robots: [{ robot_id: '14', viewers: 0 }] }] });
+        releaseRobot({ robots: [{ robots: [{ robot_id: '14', status: 'online', viewers: 0 }] }] });
         await oldValidation;
         await check('late validation cannot verify the replacement robot', 0, false);
 
@@ -147,7 +155,7 @@ async function run() {
         const replaced = { ...stream, id: stream.id + 1 };
         db.getLiveStreamsByUserId = async () => [replaced, stream];
         rsSample(14, { streamId: replaced.id });
-        releaseRobot({ robots: [{ robots: [{ robot_id: '14', viewers: 9 }] }] });
+        releaseRobot({ robots: [{ robots: [{ robot_id: '14', status: 'online', viewers: 9 }] }] });
         await displaced;
         assert.equal(rs.getRsViewerCount(7, 9), 14, 'late validation cannot replace the newer count while both rows are live');
         assert.equal(await rs.hasRsViewerMeasurement(replaced), true);

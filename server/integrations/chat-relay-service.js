@@ -527,7 +527,7 @@ class ChatRelayService {
                     chatterName: prefixedUsername,
                     externalChatterId: `${bridge.platform}:${username}`,
                     message: message,
-                    messageId: id ? `ov-${id}` : undefined,
+                    messageId: pc.chatMessageId(id),
                     avatarUrl: extras.avatar_url || undefined,
                     // Placeholder letter from the REAL name — "[Twitch] name" would
                     // otherwise render "[" for every relayed chatter.

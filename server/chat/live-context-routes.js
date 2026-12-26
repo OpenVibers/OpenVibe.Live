@@ -12,7 +12,7 @@
  *   GET  /users/:id/follows                  → { streamer_ids }
  *   GET  /subscriber?user_id|subject&streamer_id → { subscriber } (an active channel subscription: sub-only chat)
  *   GET  /users/profile?username&viewer_id   → the /api/chat/user/:username/profile card
- *   GET  /streams?after_id&limit, /streams/active, /streams/:id (every stream; each row says unlisted 1/0)
+ *   GET  /streams?after_id&limit, /streams/active, /streams/:id (every stream; each row says unlisted 1/0, and carries archive_public computed from actual public publication: unpublished OpenRestream reservations, private/unlisted agent streams, unlisted slots and their kept sessions, withdrawn accounts and rows with no publication evidence (first media, a signed binding, or speech/sound Live heard) are 0; active/ended listed public streams with that evidence are 1)
  *   GET  /managed-streams?after_id&limit (unlisted 1/0), /channels?after_id&limit, /channels/by-user/:userId
  *   GET  /channels/:id/policy                → { channel, settings, moderator_ids, language }
  *   GET  /channels/:id/approved-ip?ip        → { approved }
@@ -54,12 +54,52 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
     FROM users u
     LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
     LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
+// Archive eligibility is separate from the stream projection itself. Require publication
+// evidence for this row and a known, currently public classification, including for ended streams.
+const ARCHIVE_PUBLIC_SQL = `CASE WHEN
+    NOT EXISTS (SELECT 1 FROM stream_openre_reservations r WHERE r.stream_id = s.id AND r.published_at IS NULL)
+    AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.deleted_at IS NULL AND u.is_banned = 0 AND u.is_test = 0)
+    -- An unlisted slot (0078), or the kept switch of a deleted one (0079), is told to nobody: its chat is not archived.
+    AND ${db.listedSql('s')}
+    AND (
+        EXISTS (SELECT 1 FROM stream_openre_reservations r
+                WHERE r.stream_id = s.id AND ov_ts(r.published_at) IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM openre_sessions os
+                   WHERE os.stream_id = s.id AND os.managed_stream_id = s.managed_stream_id
+                     AND os.state IN ('live', 'ended', 'failed') AND ov_ts(os.confirmed_at) IS NOT NULL)
+        -- The ingest's first-media stamp, even in the second the stream started (an RTMP publish stamps both).
+        -- Migration 0058 copied started_at into older rows: 0090 marks that copy, and a copy is not evidence.
+        OR (s.media_seen_at IS NOT NULL AND s.media_seen_copied IS FALSE)
+        -- Older streams keep their history when Live's own audio capture heard them: timeline-job writes
+        -- speech and sound rows only from the stream's media, decoded on the server.
+        OR EXISTS (SELECT 1 FROM stream_timeline_events te
+                   WHERE te.stream_id = s.id AND te.kind IN ('speech', 'sound'))
+    )
+    AND (
+        -- Native personal-key sessions may have no slot. Only the protocols that are
+        -- not agent protocols identify these rows; an untyped WebRTC row stays unknown.
+        (s.managed_stream_id IS NULL AND s.protocol IN ('rtmp', 'jsmpeg'))
+        OR EXISTS (
+            SELECT 1 FROM managed_streams ms
+            WHERE ms.id = s.managed_stream_id AND ms.user_id = s.user_id
+              AND (
+                  (ms.kind = 'normal' AND NOT EXISTS (
+                      SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = ms.id))
+                  OR (ms.kind = 'agent' AND EXISTS (
+                      SELECT 1 FROM agent_streams a
+                      JOIN stream_dataset_eligibility prior ON prior.stream_id = s.id
+                      WHERE a.managed_stream_id = ms.id AND a.visibility = 'public' AND a.curtain_up = 0
+                        AND prior.eligible_at_start IS TRUE AND prior.public_whole_session IS TRUE))
+              )
+        )
+    )
+ THEN 1 ELSE 0 END`;
 // broadcast_id joins resumed stream parts into one broadcast; Chat's event chain needs it.
 // unlisted (1/0, migration 0078) is the slot's switch, read fresh on every row, and kept on its sessions when an unlisted
 // slot is deleted (0079): the rooms, relays and read aloud keep every stream, and Chat's public places (the count, the
 // cards, the room list, its page, llms.txt) leave out a 1.
-const STREAM_SQL = `SELECT id, user_id, channel_id, managed_stream_id, broadcast_id, title, is_live, started_at, ended_at, created_at,
-        CASE WHEN ${db.listedSql('streams')} THEN 0 ELSE 1 END AS unlisted FROM streams`;
+const STREAM_SQL = `SELECT s.id, s.user_id, s.channel_id, s.managed_stream_id, s.broadcast_id, s.title, s.is_live, s.started_at, s.ended_at, s.created_at,
+        CASE WHEN ${db.listedSql('s')} THEN 0 ELSE 1 END AS unlisted, ${ARCHIVE_PUBLIC_SQL} AS archive_public FROM streams s`;
 const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at, CASE WHEN unlisted THEN 1 ELSE 0 END AS unlisted FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 
@@ -449,6 +489,8 @@ effectsRouter.post('/chat-message', async (req, res) => {
                     chatterName: c.chatterName,
                     externalChatterId: c.externalChatterId,
                     message: c.message,
+                    // The stored line's id: a repeated effect is deduped, not shown twice.
+                    messageId: pc.chatMessageId(b.msg_id),
                     avatarUrl: c.avatarUrl || undefined,
                     isModerator: !!c.isModerator,
                     isSubscriber: isSub,
@@ -539,9 +581,8 @@ const CHAT_ROBOT_COMMANDS = {
     turn_right: { kind: 'drive', value: { steer: 0.7 } },
     lift_up: { kind: 'actuator', value: { name: 'lift', value: 1 } },
     lift_down: { kind: 'actuator', value: { name: 'lift', value: -1 } },
-    head_up: { kind: 'actuator', value: { name: 'head', value: 1 } },
-    head_down: { kind: 'actuator', value: { name: 'head', value: -1 } },
 };
+// The camera words (!headup, !lookleft, !lookcenter …) point the head at a fixed spot on any head: server/bot/chat-look.js.
 // A robot made of buttons (OpenVibe.Bot's generic relay, or a local profile: Maticus's Cozmo Hobo, 2026-10-26, "chat
 // commands do nothing on my button robot") has no drive or actuator, and Bot refuses those as bot.command_not_allowed
 // before anything is spent. The chat word is then pressed as the robot's button of the same name (forward, turn_left,
@@ -566,20 +607,8 @@ effectsRouter.post('/bench-vote', async (req, res) => {
         res.status(503).json({ ok: false, message: 'Bench could not count that vote.' });
     }
 });
-// What a refusal from Bot means, in chat words (Bot's codes, OpenVibe.Bot docs/protocol.md §2).
-const ROBOT_REFUSALS = {
-    'bot.not_an_operator': 'You cannot drive this robot. Its owner decides who may. If it takes turns, type !drive to get in line.',
-    'bot.not_your_turn': 'It is not your turn at the robot yet.',
-    'bot.turn_budget': 'You have used this turn\'s presses. You can still drive until the turn ends.',
-    'bot.robot_not_ready': 'Your turn is paused and keeps its time: the robot is not ready.',
-    'bot.not_a_queue': 'This robot does not take turns: its owner decides who drives.',
-    'bot.sign_in': 'Sign in to take a turn driving the robot.',
-    'bot.cooldown': null,
-    'bot.device_offline': 'The robot is offline.',
-    'bot.command_not_allowed': 'This robot does not do that.',
-    'bot.unknown_actuator': 'This robot does not do that.',
-    'bot.robot_not_found': 'This channel\'s robot no longer exists.',
-};
+// What a refusal from Bot means, in chat words: server/bot/robot-refusals.js (the deck's head presets say the same).
+const { ROBOT_REFUSALS, refusalWords } = require('../bot/robot-refusals');
 async function pressButton(bot, robotId, subject, name) {
     const key = `${robotId}:${name}`;
     const press = (hold) => bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, kind: 'button', value: hold ? { name, state: 'down' } : { name }, ...(hold ? { ms: CHAT_ROBOT_MS } : {}) });
@@ -647,7 +676,9 @@ effectsRouter.post('/hardware', async (req, res) => {
     const say = /^say:([\s\S]{1,200})$/.exec(command);
     const button = /^button:(.+)$/.exec(command);
     if (button && !BUTTON_NAME_RE.test(button[1])) return fail(res, 400, 'unknown command');
-    const mapped = say ? { kind: 'say', value: { text: say[1] } } : button ? { kind: 'button', name: button[1] } : CHAT_ROBOT_COMMANDS[command];
+    const where = require('../bot/chat-look').wordOf(command);
+    const mapped = say ? { kind: 'say', value: { text: say[1] } } : where ? { kind: 'look', where, name: button ? button[1] : command }
+        : button ? { kind: 'button', name: button[1] } : CHAT_ROBOT_COMMANDS[command];
     if (!mapped) return fail(res, 400, 'unknown command');
     const user = await db.getUserById(int(req.body.streamer_user_id));
     if (!user) return res.json({ ok: false, reason: 'no_user' });
@@ -664,29 +695,48 @@ effectsRouter.post('/hardware', async (req, res) => {
     if (hardwareLast.size > 5000) hardwareLast.delete(hardwareLast.keys().next().value);
     const bot = require('../bot/bot-client');
     const robotId = chatRobot;
+    const chatLook = require('../bot/chat-look');
     try {
         let out;
-        if (mapped.kind === 'button') {
+        if (mapped.kind === 'button' || (mapped.kind === 'look' && button)) {
             // The robot's stage first (12-03): !1 .. !6 or an answer's word votes in its poll, a stage button's chat word
-            // presses it. Bot answers in the viewer's words; a word that is not the stage's is the robot's own button.
-            // An unreachable stage never stops the button.
+            // presses it. Bot answers in the viewer's words; a word that is not the stage's is the robot's own button,
+            // or the camera's for a camera word (!lookleft …). An unreachable stage never stops the button.
             const stage = await bot.stageChat(robotId, subject, mapped.name, req.body.from_user).catch(() => null);
             if (stage && stage.handled) return res.json({ ok: stage.ok !== false, result: 'stage', ...(stage.message ? { message: stage.message } : {}) });
-            out = await pressButton(bot, robotId, subject, mapped.name);
         }
+        if (mapped.kind === 'button') out = await pressButton(bot, robotId, subject, mapped.name);
         else {
             try {
-                out = await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
+                out = mapped.kind === 'look' ? await chatLook.look(bot, robotId, subject, mapped.where)
+                    : await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
             } catch (err) {
                 if (!(err instanceof bot.BotRefusal) || err.code !== 'bot.command_not_allowed' || mapped.kind === 'say') throw err;
+                // A look the owner's allowlist refuses this viewer is that refusal: never pressed as a button instead
+                // (review of 0b327ad8). Only a robot that takes no head commands at all presses its button of the name.
+                if (mapped.kind === 'look' && !chatLook.unsupported(err)) throw err;
                 // No drive or actuator here: its button of the same name, if it has one; else the first refusal stands.
-                out = await pressButton(bot, robotId, subject, command).catch((again) => { throw again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed' ? err : again; });
+                // A look's button refused for the person (not your turn …) is that refusal, not "does not do that".
+                out = await pressButton(bot, robotId, subject, mapped.name || command).catch((again) => {
+                    const missing = mapped.kind === 'look' ? chatLook.unsupported(again) : again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed';
+                    throw missing ? err : again;
+                });
             }
         }
-        return res.json({ ok: true, result: out.result || null });
+        // Only what the robot confirmed is a success: Bot's `nack` or `expired` is said as a failure (review of 7e651443).
+        if (!out || out.result !== 'ack') {
+            const result = (out && out.result) || null;
+            const message = out && out.code && Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, out.code) && ROBOT_REFUSALS[out.code] ? ROBOT_REFUSALS[out.code]
+                : result === 'expired' ? 'The robot did not answer in time.' : 'The robot did not do that.';
+            return res.json({ ok: false, reason: (out && out.code) || `robot_${result || 'unconfirmed'}`, result, message });
+        }
+        return res.json({ ok: true, result: out.result });
     } catch (err) {
+        // A newer camera word on the robot came first: this one is dropped, and the newer one says how it went.
+        if (err instanceof chatLook.LookSuperseded) return res.json({ ok: false, reason: err.code });
         if (err instanceof bot.BotRefusal) {
-            const message = Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, err.code) ? ROBOT_REFUSALS[err.code] : (err.message || 'The robot refused that.');
+            // A look refused to this viewer is said as theirs, not as something the robot cannot do (review of 0b327ad8).
+            const message = refusalWords(err, { look: mapped.kind === 'look' });
             return res.json({ ok: false, reason: err.code, ...(message ? { message } : {}) });
         }
         return res.json({ ok: false, reason: 'robot_unavailable', message: 'The robot service did not answer. Try again in a moment.' });

@@ -743,6 +743,30 @@ const CURRENT_ANNOUNCE = `${CURRENT_SLOT_PART}
 // payload), but a newer published part still fences it from the shared slot checks.
 const CURRENT_INGEST = CURRENT_SLOT_PART;
 
+// Ordinary current stream for a director run: never an unlisted one (no AI on it, migration 0078).
+// Style additionally needs positive publication, the non-agent public surface and an explicitly consenting owner.
+async function getCurrentViewerDirectorStream(streamId, userId) {
+    const row = await get(`SELECT s.id, s.started_at, s.broadcast_id, kill.value AS kill_value, kill.type AS kill_type,
+           (c.ai_derivation_enabled = 1 AND
+            (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal')) AND
+            NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id) AND
+            (s.media_seen_at IS NOT NULL OR EXISTS (
+                SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'))) AS style_allowed
+        FROM streams s
+        JOIN users u ON u.id = s.user_id AND u.is_banned = 0 AND u.deleted_at IS NULL
+        LEFT JOIN channels c ON c.user_id = s.user_id
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        LEFT JOIN site_settings kill ON kill.key = 'ai_viewers_enabled'
+        WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE} AND ${listedSql('s')}
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id
+                          AND (a.visibility <> 'public' OR a.curtain_up <> 0))`, [streamId, userId]);
+    if (!row) return null;
+    // Read Kill in the same final snapshot as publication and consent, rather
+    // than inserting a separate await after one of the other guards had passed.
+    const { kill_value: value, kill_type: type, ...current } = row;
+    return [false, 'false', 0, '0'].includes(decodeSetting({ value, type })) ? null : current;
+}
+
 // Style input needs positive media publication and a current, consenting normal channel.
 // Reuse the announcement path's reservation and superseded-slot fence; a native
 // row is not published until media arrived, even if it was already marked is_live.
@@ -1000,6 +1024,61 @@ async function resolveStreamBroadcastId(stream, { onlyCurrent = false, persist =
     return stored?.broadcast_id == null ? null : Number(stored.broadcast_id);
 }
 
+// The merge dry run (scripts/broadcast-merge-dryrun.js, R1220-0803-3) reads, never writes. It checks
+// each part against the same proof resolveStreamBroadcastId issues from: native and OpenRestream
+// clocks, end markers, intervening parts and unresolved sessions, followed from this part even when
+// its ID was already issued, so a stored join is verified rather than trusted. The root is what the
+// walk proves: the first issued ancestor's ID, else the oldest proved part; a part with no proved
+// predecessor is its own root whatever it stores.
+const MERGE_DRYRUN_COLS = 's.id, s.user_id, s.managed_stream_id, s.broadcast_id, s.started_at, s.ended_at, s.created_at, s.end_reason, s.deliberate_end';
+async function previewBroadcastProof(streamId) {
+    const rows = await all(`${broadcastPath(true)}
+        SELECT p.id, p.depth, p.openre_bound,
+               CASE WHEN oldest.depth = 0 THEN oldest.id ELSE COALESCE(oldest.broadcast_id, oldest.id) END AS root_id,
+               oldest.openre_session_id IS NOT NULL AND oldest.openre_state NOT IN ('ended', 'failed') AS awaiting,
+               oldest.depth = ${BROADCAST_MAX_HOPS} AND oldest.broadcast_id IS NULL AS capped
+          FROM path p CROSS JOIN oldest ORDER BY p.depth`, [streamId]);
+    if (!rows.length) return null;
+    const last = rows[rows.length - 1];
+    return {
+        id: Number(rows[0].id),
+        predecessorId: rows.length > 1 ? Number(rows[1].id) : null,
+        rootId: Number(last.root_id),
+        path: rows.map((r) => Number(r.id)),
+        awaiting: Boolean(last.awaiting),
+        capped: Boolean(last.capped),
+        // A mirrored edge can be proved even when this report does not carry both occurrence endpoints.
+        timingBasis: rows[0].openre_bound === false ? 'stream-row' : 'unavailable',
+    };
+}
+/**
+ * Parts in the window, compared as UTC instants (timestamps are text in two shapes, and naive text
+ * sorts before ISO within a day): anything created, started or ended since the cutoff, anything still
+ * open however old, and anything whose OpenRestream session started, ended or is still unresolved since.
+ */
+async function broadcastMergeWindowRows(since) {
+    return await all(`SELECT ${MERGE_DRYRUN_COLS} FROM streams s
+        WHERE s.ended_at IS NULL OR ov_ts(s.created_at) >= ov_ts(?) OR ov_ts(s.started_at) >= ov_ts(?) OR ov_ts(s.ended_at) >= ov_ts(?)
+           OR EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id
+                AND (o.state NOT IN ('ended', 'failed') OR ov_ts(o.started_at) >= ov_ts(?) OR ov_ts(o.ended_at) >= ov_ts(?)))
+        ORDER BY s.id`, [since, since, since, since, since]);
+}
+async function broadcastMergeRowsByIds(ids) {
+    const want = [...new Set((ids || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    let out = [];
+    for (let i = 0; i < want.length; i += 500) {
+        const chunk = want.slice(i, i + 500);
+        out = out.concat(await all(`SELECT ${MERGE_DRYRUN_COLS} FROM streams s WHERE s.id IN (${chunk.map(() => '?').join(',')}) ORDER BY s.id`, chunk));
+    }
+    return out;
+}
+/** The parts the proof fences on: same person and slot, strictly between two linked or proved parts. */
+async function broadcastMergeRowsBetween(userId, managedStreamId, afterId, beforeId) {
+    return await all(`SELECT ${MERGE_DRYRUN_COLS} FROM streams s
+        WHERE s.user_id = ? AND s.managed_stream_id IS NOT DISTINCT FROM ?::bigint AND s.id > ? AND s.id < ? ORDER BY s.id`,
+    [userId, managedStreamId, afterId, beforeId]);
+}
+
 /**
  * Retire older duplicates only if the keeper is still this slot's active part.
  * A delayed publisher must never end the successor that overtook it.
@@ -1155,7 +1234,8 @@ function clipAiWindow(clip) {
  * Record the window a clip's AI state describes (migration 0012). A clip trimmed in place keeps its id with another
  * window: when `window` differs from the recorded one, its overview and transcript describe footage it no longer has,
  * so they are cleared and transcript_attempts moves on (media.analyze's idempotency key names it, so the next analysis
- * is a new run, not a replay of the old one). A row with no window yet just records it. `seedOnly` records it only
+ * is a new run, not a replay of the old one). A held summary review (migration 0088) goes too: it judged the old cut, and
+ * a refusal of the new one is a review of its own. A row with no window yet just records it. `seedOnly` records it only
  * where none is recorded (the clip editor, before a trim, so a clip older than the column is compared too).
  * → true when the window changed and the state was cleared.
  */
@@ -1165,7 +1245,8 @@ async function setClipAiWindow(clipId, window, { seedOnly = false } = {}) {
     if (!seedOnly) {
         const r = await run(`UPDATE clip_ai_state SET ai_overview = NULL, ai_overview_short = NULL, ai_transcript_json = NULL,
             transcript_partial_json = NULL, transcript_progress_sec = 0, transcript_attempts = COALESCE(transcript_attempts, 0) + 1,
-            transcript_error = NULL, transcript_next_at = NULL, ai_window = ?
+            transcript_error = NULL, transcript_next_at = NULL, ai_window = ?,
+            ai_overview_review = NULL, ai_overview_review_rule = NULL, ai_overview_review_user = NULL
             WHERE clip_id = ? AND ai_window IS NOT NULL AND ai_window <> ?`, [window, clipId, window]);
         if (r && r.changes) return true;
     }
@@ -1187,7 +1268,9 @@ async function setVodAiOverview(vodId, text) {
     // Store the FULL overview alongside the derived short — the card expander swaps
     // the short teaser for this full text, so losing it makes expansion pointless.
     const full = (text || '').trim() || null;
-    return await run('UPDATE vod_ai_state SET ai_overview = ?, ai_overview_short = ? WHERE vod_id = ?', [full, _shortOverview(text), vodId]);
+    // A summary held for moderator review (migration 0088) gets no AI overview from any path until staff decide.
+    return await run(`UPDATE vod_ai_state SET ai_overview = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview END,
+        ai_overview_short = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_short END WHERE vod_id = ?`, [full, _shortOverview(text), vodId]);
 }
 async function setClipAiOverview(clipId, { overview = null, transcript = null, segments = null }) {
     void transcript; // full transcript text lives in the segments JSON now
@@ -1197,7 +1280,10 @@ async function setClipAiOverview(clipId, { overview = null, transcript = null, s
     // the same statement): an overview-only update leaves the stored transcript
     // -- and its valid retry proof -- untouched.
     const clearProof = Array.isArray(segments) ? ', ai_transcript_generation = NULL, ai_proof_attempt = NULL, ai_proof_plan = NULL, ai_proof_stamp = NULL, ai_proof_object_id = NULL, ai_analyzed_sha256 = NULL' : '';
-    return await run(`UPDATE clip_ai_state SET ai_overview = ?, ai_overview_short = ?, ai_transcript_json = COALESCE(?, ai_transcript_json)${clearProof} WHERE clip_id = ?`,
+    // A summary held for moderator review (migration 0088) gets no AI overview from any path; its transcript still lands.
+    return await run(`UPDATE clip_ai_state SET ai_overview = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview END,
+        ai_overview_short = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_short END,
+        ai_transcript_json = COALESCE(?, ai_transcript_json)${clearProof} WHERE clip_id = ?`,
         [full, _shortOverview(overview), _segJson(segments), clipId]);
 }
 function _segJson(segments) {
@@ -1224,8 +1310,10 @@ async function freezeVodGeneration(vodId, attempt, token, proof) {
         WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ?`, [vodId, attempt, attempt]);
 }
 async function setVodTranscriptWithProof(vodId, transcript, segments, attempt, token, proof) {
+    // New words drop the old pass's language: recordCaptionPublish names theirs right after (card 67), and until
+    // then, or when the run names none, GET /api/vods/:id says no language rather than the replaced words' one.
     return await run(`UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0,
-        ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
+        caption_publish_lang = NULL, ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
         WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ? AND ai_generation_token = ?`,
     [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), proof?.objectId || null, proof?.revision || null,
         proof?.hash || null, vodId, attempt, attempt, token]);
@@ -1259,6 +1347,54 @@ async function setClipTranscriptWithProof(clipId, transcript, segments, attemptN
         [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null),
             attemptNo, proof ? proof.plan : null, proof ? proof.stamp : null, proof ? proof.objectId : null, attemptNo, analyzedHash || null, clipId, attemptNo]);
 }
+/**
+ * Hold a refused summary for moderator review on the recording's AI state row (migration 0088). With `attempt` the
+ * write is guarded like the transcript's: it lands only while that analysis generation (a VOD's also by its frozen
+ * token) still owns the row, so a stale result holds nothing. The first hold of the current content keeps its review
+ * id, line and channel; a replay of that content finds it and keeps it. → { review, rule, user_id, fresh } or null
+ * (stale). Throws when the write fails: the caller publishes nothing and retries.
+ */
+async function holdOverviewReview(kind, id, { review, rule, userId = null, attempt = null, token = null }) {
+    const clip = kind === 'clip';
+    const table = clip ? 'clip_ai_state' : 'vod_ai_state';
+    const col = clip ? 'clip_id' : 'vod_id';
+    if (clip) await _ensureClipAiState(id); else await _ensureVodAiState(id);
+    const params = [review, rule, userId, id];
+    let guard = '';
+    if (attempt != null) {
+        guard = ' AND COALESCE(transcript_attempts, 0) = ?';
+        params.push(attempt);
+        if (!clip) { guard += ' AND ai_generation_attempt = ? AND ai_generation_token = ?'; params.push(attempt, token); }
+    }
+    // SET reads the row as it was: a review already held keeps its id, line and channel.
+    const row = await get(`UPDATE ${table} SET ai_overview_review = COALESCE(ai_overview_review, ?),
+            ai_overview_review_rule = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_review_rule END,
+            ai_overview_review_user = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_review_user END
+        WHERE ${col} = ?${guard}
+        RETURNING ai_overview_review AS review, ai_overview_review_rule AS rule, ai_overview_review_user AS user_id`, params);
+    return row ? { review: row.review, rule: row.rule, user_id: row.user_id == null ? null : Number(row.user_id), fresh: row.review === review } : null;
+}
+/** Held summary reviews whose queue row is missing (a failed write): → [{ kind, id, review, rule, user_id }]. */
+async function getHeldReviewsWithoutFlag(limit = 20) {
+    const out = [];
+    for (const [kind, table, col] of [['vod', 'vod_ai_state', 'vod_id'], ['clip', 'clip_ai_state', 'clip_id']]) {
+        const rows = await all(`SELECT ${col} AS id, ai_overview_review AS review, ai_overview_review_rule AS rule, ai_overview_review_user AS user_id
+            FROM ${table} s WHERE ai_overview_review IS NOT NULL AND NOT EXISTS (SELECT 1 FROM transcript_flags f
+                WHERE f.source = '${kind}:' || s.${col} || '#' || s.ai_overview_review AND f.start_sec = -1)
+            ORDER BY ${col} LIMIT ?`, [limit]);
+        for (const r of rows) out.push({ kind, id: String(r.id), review: r.review, rule: r.rule, user_id: r.user_id == null ? null : Number(r.user_id) });
+    }
+    return out;
+}
+/** The review each recording holds now ('vod'|'clip', ids) → Map '<kind>:<id>' → review id. */
+async function getHeldReviews(kind, ids) {
+    const nums = [...new Set((ids || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 200);
+    if (!nums.length) return new Map();
+    const clip = kind === 'clip';
+    const rows = await all(`SELECT ${clip ? 'clip_id' : 'vod_id'} AS id, ai_overview_review AS review FROM ${clip ? 'clip_ai_state' : 'vod_ai_state'}
+        WHERE ${clip ? 'clip_id' : 'vod_id'} IN (${nums.map(() => '?').join(', ')}) AND ai_overview_review IS NOT NULL`, nums);
+    return new Map(rows.map((r) => [`${kind}:${r.id}`, r.review]));
+}
 /** Persist the generation proof captured for one transcript attempt (#692): the
  *  plan/stamp/proven object frozen at first submission, or NULLs for a generation
  *  that must never stamp. Survives restarts so a rejoined queued run loads exactly
@@ -1279,8 +1415,9 @@ async function getVodsNeedingOverview(limit = 4) {
     // Also re-queue rows whose short was truncated ('…') but whose full text was never
     // stored (older builds threw it away) — once regenerated, ai_overview is set and the
     // row drops out of the queue.
+    // A summary held for moderator review (migration 0088) is settled: asking again only meets the same refusal.
     return await all(`SELECT vod_id AS id, s.* FROM vod_ai_state s
-        WHERE (ai_overview IS NULL OR ai_overview = '')
+        WHERE (ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
           AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY vod_id DESC LIMIT ?`, [limit]);
@@ -1297,7 +1434,7 @@ function getVodsNeedingTimeline(limit = 1) {
 }
 async function getClipsNeedingOverview(limit = 4) {
     return await all(`SELECT clip_id AS id, s.* FROM clip_ai_state s
-        WHERE (ai_overview IS NULL OR ai_overview = '')
+        WHERE (ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
           AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY clip_id DESC LIMIT ?`, [limit]);
@@ -1324,12 +1461,15 @@ async function getClipsNeedingTranscript(limit = 2) {
 }
 // In AI mode one workflow fills both fields. The transcript retry schedule also
 // throttles failed overview attempts, including rows with an older transcript.
+// A summary held for moderator review (migration 0088) needs no overview: the row
+// comes back only while its transcript is missing (speech-to-text is retried on
+// its own schedule), never every tick for the same refusal.
 async function getMediaNeedingAiAnalysis(kind, limit = 6) {
     const clip = kind === 'clip';
     const table = clip ? 'clip_ai_state' : 'vod_ai_state';
     const id = clip ? 'clip_id' : 'vod_id';
     return await all(`SELECT ${id} AS id, s.* FROM ${table} s
-        WHERE (ai_overview IS NULL OR ai_overview = '' OR ai_transcript_json IS NULL)
+        WHERE (((ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL) OR ai_transcript_json IS NULL)
           AND (transcript_next_at IS NULL OR transcript_next_at <= ov_now())
           AND (transcript_status IS NULL OR transcript_status <> 'processing')
         ORDER BY ${id} DESC LIMIT ?`, [limit]);
@@ -1478,9 +1618,26 @@ async function cleanupMalformedAiText() {
     if (fixed) console.log(`[AI] Cleaned ${fixed} malformed JSON AI text value(s)`);
     return fixed;
 }
-async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0, cached_tokens = 0, cost_usd = 0, owner_user_id = null, source = null, role = null, provider = null, latency_ms = null }) {
-    return await run('INSERT INTO ai_usage (kind, model, input_tokens, output_tokens, cached_tokens, cost_usd, owner_user_id, source, role, provider, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
-        [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms)]);
+// service_tier: the tier OpenVibe.AI says the run really ran on (never the class it was asked for); anything else is NULL.
+const _aiTier = (t) => (typeof t === 'string' && /^[a-z][a-z-]{0,19}$/.test(t.trim().toLowerCase()) ? t.trim().toLowerCase() : null);
+async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0, cached_tokens = 0, cost_usd = 0, owner_user_id = null, source = null, role = null, provider = null, latency_ms = null, service_tier = null }) {
+    return await run('INSERT INTO ai_usage (kind, model, input_tokens, output_tokens, cached_tokens, cost_usd, owner_user_id, source, role, provider, latency_ms, service_tier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+        [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms), _aiTier(service_tier)]);
+}
+/**
+ * Hold one run's ceiling in ai_usage before the run is sent (migration 0086): cost_usd = the ceiling, so every daily-cap
+ * read counts it, across a restart too, until settleAiUsageHold puts the known cost in its place. → the row id.
+ */
+async function holdAiUsage({ kind, owner_user_id = null, source = null, role = null, provider = null, run_key, cost_ceiling_usd }) {
+    const r = await run('INSERT INTO ai_usage (kind, model, cost_usd, owner_user_id, source, role, provider, run_key, cost_ceiling_usd) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+        [kind || null, cost_ceiling_usd, owner_user_id || null, source || null, role || null, provider || null, run_key, cost_ceiling_usd]);
+    return r.lastInsertRowid;
+}
+/** A held run's known cost replaces its ceiling (once). → true when the row was settled now. */
+async function settleAiUsageHold(id, { cost_usd = 0, model = null, input_tokens = 0, output_tokens = 0 } = {}) {
+    const r = await run('UPDATE ai_usage SET cost_usd = ?, model = ?, input_tokens = ?, output_tokens = ?, settled_at = ov_now() WHERE id = ? AND settled_at IS NULL',
+        [Number(cost_usd) || 0, model || null, input_tokens || 0, output_tokens || 0, id]);
+    return Boolean(r.changes);
 }
 async function getAiCostToday() {
     const r = await get("SELECT COALESCE(SUM(cost_usd)::float8,0) AS c FROM ai_usage WHERE created_at >= substr(ov_now(), 1, 10)");
@@ -1662,11 +1819,11 @@ async function getTimelineCoverage(streamId) {
 }
 
 /** Timeline rows for a finished VOD (set by linkTimelineToVod when the recording lands). */
-async function getTimelineByVod(vodId) {
+async function getTimelineByVod(vodId, { strict = false } = {}) {
     try {
-        return await all(`SELECT kind, start_sec, end_sec, text, label, confidence
+        return await all(`SELECT kind, start_sec, end_sec, text, label, confidence, lang
                     FROM stream_timeline_events WHERE vod_id = ? ORDER BY start_sec ASC LIMIT 20000`, [vodId]);
-    } catch { return []; }
+    } catch (e) { if (strict) throw e; return []; }   // strict: a failed read is not an empty timeline
 }
 
 /**
@@ -3711,7 +3868,10 @@ async function storeSecret(key) {
 async function getSetting(key) {
     const secret = await storeSecret(key);
     if (secret !== undefined) return secret;
-    const row = await get('SELECT * FROM site_settings WHERE key = ?', [key]);
+    return decodeSetting(await get('SELECT * FROM site_settings WHERE key = ?', [key]));
+}
+
+function decodeSetting(row) {
     if (!row) return null;
     switch (row.type) {
         case 'number': return Number(row.value);
@@ -3769,6 +3929,42 @@ async function setState(key, value) {
     const strVal = typeof value === 'object' ? JSON.stringify(value) : String(value);
     return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = ov_now()`, [key, strVal]);
+}
+// Add entries to a JSON list kept in app_state, keeping the last `keep`, in one statement: two writers at once both
+// land (a read and a later setState would lose one), and no other key is touched. `items` is one entry or a list of
+// them, added in order. An entry with an `id` the stored list already holds is not added again, so two writers that
+// both add the same owed entry add it once.
+async function appendStateList(key, items, keep) {
+    const n = Math.max(1, Math.floor(Number(keep)) || 1);
+    const add = Array.isArray(items) ? items : [items];
+    const first = JSON.stringify(add.slice(-n));
+    return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET updated_at = ov_now(), value = (
+            SELECT COALESCE(jsonb_agg(t.e ORDER BY t.i), '[]'::jsonb)::text
+            FROM (SELECT CASE WHEN jsonb_typeof(app_state.value::jsonb) = 'array' THEN app_state.value::jsonb ELSE '[]'::jsonb END AS l) o
+            CROSS JOIN LATERAL (
+                SELECT x.e, x.i FROM jsonb_array_elements(o.l || (
+                    SELECT COALESCE(jsonb_agg(a.e ORDER BY a.i), '[]'::jsonb)
+                    FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY AS a(e, i)
+                    WHERE a.e -> 'id' IS NULL
+                       OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(o.l) AS s(e) WHERE s.e -> 'id' = a.e -> 'id'))
+                ) WITH ORDINALITY AS x(e, i)
+                ORDER BY x.i DESC LIMIT ?) t)`, [key, first, JSON.stringify(add), n]);
+}
+// Read, change and write one app_state JSON object under its row lock: `mutate(current)` gets the stored object ({}
+// when there is none or it is not JSON) and returns the one to store. Two writers at once take turns, so the later
+// one builds on what the earlier one stored instead of writing over it with a value it prepared before.
+async function mergeState(key, mutate) {
+    return await tx(async () => {
+        await run(`INSERT INTO app_state (key, value) VALUES (?, '{}') ON CONFLICT (key) DO NOTHING`, [key]);
+        const row = await get('SELECT value FROM app_state WHERE key = ? FOR UPDATE', [key]);
+        let current = {};
+        try { const p = JSON.parse((row && row.value) || '{}'); current = p && typeof p === 'object' && !Array.isArray(p) ? p : {}; } catch { current = {}; }
+        const next = await mutate(current);
+        const text = JSON.stringify(next && typeof next === 'object' ? next : {});
+        await run('UPDATE app_state SET value = ?, updated_at = ov_now() WHERE key = ?', [text, key]);
+        return text;
+    });
 }
 async function deleteState(key) {
     return await run('DELETE FROM app_state WHERE key = ?', [key]);
@@ -3882,7 +4078,8 @@ async function upsertAiChatbotConfig(userId, fields) {
 // ── AI Chat Viewers 2.0: config + roster ─────────────────────
 const CHANNEL_AI_CONFIG_DEFAULTS = {
     enabled: 0, num_ambient_bots: 3, pacing_seconds: 45, persona: '',
-    transcribe_enabled: 0, vision_enabled: 0, use_shared_key: 1,
+    // vision_enabled: null = never chose (the seeing default applies); 0 is the legacy Off, 1 the legacy opt-in.
+    transcribe_enabled: 0, vision_enabled: null, use_shared_key: 1,
     daily_budget_cents: 20, byo_key: '', byo_base_url: '', byo_model: 'gpt-4o-mini',
     settings_json: '{}',
 };
@@ -4926,7 +5123,8 @@ async function revokeApiToken(tokenId, userId) {
     return await run('UPDATE api_tokens SET is_active = 0 WHERE id = ? AND user_id = ?', [tokenId, userId]);
 }
 
-async function validateApiToken(rawToken) {
+async function _apiTokenRow(rawToken) {
+    if (!rawToken || !rawToken.startsWith('hbt_')) return null;
     const hash = _hashToken(rawToken);
     const row = await get(
         `SELECT t.*, u.id as uid, u.username, u.display_name, u.role, u.profile_color, u.avatar_url, u.is_banned, u.ban_reason
@@ -4935,10 +5133,11 @@ async function validateApiToken(rawToken) {
         [hash]
     );
     if (!row) return null;
-    // Check expiry
     if (row.expires_at && new Date(row.expires_at) < new Date()) return null;
-    // Update last used
-    await run('UPDATE api_tokens SET last_used_at = ov_now() WHERE id = ?', [row.id]);
+    return row;
+}
+
+function _apiTokenUser(row) {
     const scopes = (() => { try { return JSON.parse(row.scopes); } catch { return []; } })();
     return {
         id: row.uid, username: row.username, display_name: row.display_name,
@@ -4946,6 +5145,20 @@ async function validateApiToken(rawToken) {
         is_banned: row.is_banned ? 1 : 0, ban_reason: row.ban_reason || null,
         tokenId: row.id, scopes,
     };
+}
+
+async function validateApiToken(rawToken) {
+    const row = await _apiTokenRow(rawToken);
+    if (!row) return null;
+    // Update last used
+    await run('UPDATE api_tokens SET last_used_at = ov_now() WHERE id = ?', [row.id]);
+    return _apiTokenUser(row);
+}
+
+/** Validate an API token without recording last_used_at (read-only ban/identity checks). */
+async function validateApiTokenReadOnly(rawToken) {
+    const row = await _apiTokenRow(rawToken);
+    return row ? _apiTokenUser(row) : null;
 }
 
 // ── Donation goals ───────────────────────────────────────────
@@ -5029,14 +5242,14 @@ module.exports = {
     getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getCurrentViewerDirectorStream, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
-    getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
+    holdOverviewReview, getHeldReviewsWithoutFlag, getHeldReviews, getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
     setClipGenerationProof, setClipTranscriptWithProof,
     bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
-    cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
+    cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, holdAiUsage, settleAiUsageHold, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,
     addTimelineEvents, getTimeline, getTimelineSince, getTimelineMaxId, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
     upsertStreamerOverview, markStreamerOverviewRefused, clearStreamerOverview, getStreamerOverview, shapeStoredStreamerOverviewShorts, getAllStreamerOverviews, getStreamersNeedingOverview,
@@ -5098,7 +5311,7 @@ module.exports = {
     saveVodTranscriptProgress, getVodTranscriptProgress,
     createAiViewerThread, getOpenAiViewerThreads, getRecentClosedAiViewerThreads, touchAiViewerThread, closeAiViewerThread, closeStaleAiViewerThreads, closeAllAiViewerThreads,
     addAiViewerLog, getAiViewerLog, pruneAiViewerLog, getAiViewerLogStats,
-    getState, setState, deleteState,
+    getState, setState, appendStateList, mergeState, deleteState,
     // Verification Keys
     createVerificationKey, getVerificationKeyByKey, getVerificationKeyByUsername,
     getAllVerificationKeys, redeemVerificationKey, revokeVerificationKey, isUsernameReserved,
@@ -5118,5 +5331,5 @@ module.exports = {
     // User Preferences
     getUserPreferences, saveUserPreferences,
     // API Tokens
-    createApiToken, listApiTokens, revokeApiToken, validateApiToken,
+    createApiToken, listApiTokens, revokeApiToken, validateApiToken, validateApiTokenReadOnly,
 };

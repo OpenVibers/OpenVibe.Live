@@ -122,7 +122,7 @@ window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _cal
      write whose outcome is not known (no answer, a 5xx) stays pending, is tried again, and after a reload is sent again
      from this tab's sessionStorage with its own number. Only a refusal (a 4xx) drops it.
    - Save or Reset acknowledges only the layout it sent: a change made while it was on its way is still unsaved. */
-const _DASH_ARRANGE_PARTS = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', scenes: 'dash-card-scenes' };
+const _DASH_ARRANGE_PARTS = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', stream: 'dash-card-stream-source', scenes: 'dash-card-scenes' };
 const _DASH_ARRANGE_CELL = 64;   // the catalog's cell_px: a card's height in cells, drawn as a minimum height
 const _dashArrangeDevice = () => (matchMedia('(max-width: 640px)').matches ? 'phone' : matchMedia('(max-width: 1024px)').matches ? 'tablet' : 'computer');
 const _dashArrangeEntry = (layout, part) => (layout && Array.isArray(layout.parts) ? layout.parts.find((p) => p && p.id === part) : null) || null;
