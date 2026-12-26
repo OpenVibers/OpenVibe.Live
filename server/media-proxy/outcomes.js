@@ -208,6 +208,9 @@ async function apply(event, data) {
             // are cleared, and the analysis below runs under a new key (db.setClipAiWindow).
             try { await db.setClipAiWindow(data.id, db.clipAiWindow(data)); } catch { /* */ }
             if (!unlisted) try { await db.setClipTranscriptStatus(data.id, 'pending'); } catch { /* */ }
+            // An AI clip Media now confirms ready: its ai.activity event (once per clip, only when public) commits with
+            // this delivery's receipt (server/ai/ai-activity.js; off unless AI_ACTIVITY_PUBLISH=on). Never throws.
+            if (!unlisted) await require('../ai/ai-activity').onClipReady(data);
             return {
                 outcome: 'clip_ready',
                 after: async () => {

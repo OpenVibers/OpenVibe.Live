@@ -7,6 +7,15 @@
  * public activity. The actor in the payload is always null — Live does not verify the
  * streamer's "Show my AI activity" switch here, so nobody is named.
  *
+ * What Live asked for is not what Media made: Media lowers a clip's visibility to its
+ * recording's (an owner who makes the recording private after Live read it gets a private
+ * clip), and a cut answered `processing` can still fail. So the event waits for Media to
+ * confirm the clip: a ready, public clip, in Media's own answer (a virtual clip is ready
+ * at once) or in its clip.ready event (media-proxy/outcomes.js). The first ready word
+ * decides, once per clip (an inbox receipt keyed by the clip): a later clip.ready (a trim,
+ * a restored cut) never counts the clip again, and one that was ready but not public
+ * never becomes AI activity because a person published it later.
+ *
  * Raw ai.activity events are never public (pinned ai.activity@1: never publish or replay
  * them publicly): a public envelope would reach every realtime viewer, developer apps and
  * home stats as a per-clip, per-minute feed below Network's cohort floor. So, like the AI
@@ -22,6 +31,10 @@ const crypto = require('crypto');
 
 const EVENT_TYPE = 'ai.activity';
 const SERVICE = { type: 'service', id: 'live' };
+// The once-per-clip receipt (idempotency_receipts, the SDK inbox's table): consumer and key.
+const CONSUMER = 'live-ai-activity';
+const CLIP_LOG_SETTING = 'auto_clip_log';   // auto-clip-job.js: the AI's own cuts
+const NOT_QUEUED = Symbol('not queued');
 
 /** UTC timestamp rounded down to the minute, as the ai.activity contract requires. */
 function minuteFloor(at = new Date()) {
@@ -56,32 +69,83 @@ function envelopeFor({ clipId, at } = {}) {
     };
 }
 
+/** Media's word on a clip (its answer or clip.ready payload): ready, and public by every field it carries. */
+function confirmedReady(clip) {
+    return !!clip && clip.status === 'ready' && !clip.deduplicated;
+}
+function confirmedPublic(clip) {
+    if (!clip || clip.visibility !== 'public') return false;
+    if (clip.is_public === false || clip.is_public === 0) return false;
+    if (clip.audience != null && clip.audience !== 'public') return false;
+    return clip.auto_generated !== false;   // Media says a person made it: not the AI's work
+}
+
+let inbox = null;
+function defaultInbox() {
+    if (inbox) return inbox;
+    const { createPgInbox } = require('openvibe-sdk/events');
+    inbox = createPgInbox(require('../db/database').getDb());
+    return inbox;
+}
+
+/** The AI's own log entry for a clip it cut (not a duplicate Media handed back), or null. */
+async function aiCutOf(clipId, deps = {}) {
+    const getState = deps.getState || ((k) => require('../db/database').getState(k));
+    let log = [];
+    try { const l = JSON.parse(await getState(CLIP_LOG_SETTING) || '[]'); if (Array.isArray(l)) log = l; } catch { return null; }
+    return log.find((e) => e && !e.dedup && e.clip_id != null && String(e.clip_id) === String(clipId)) || null;
+}
+
 /**
- * Queue the ai.activity event for a freshly cut AI clip. Runs the outbox enqueue inside
- * a short transaction (the SDK outbox joins the ambient transaction), then kicks the
- * relay. Never throws: activity reporting must not break clipping. Returns whether an
- * event was queued (false while AI_ACTIVITY_PUBLISH is off or Events publishing is off).
+ * Settle one AI clip from Media's word on it (`clip`: Media's answer to the cut, or its clip.ready payload).
+ * Nothing happens until Media says the clip is ready. The first ready word claims the clip's receipt; the
+ * event is queued with it only when the AI asked for public (`requested`) and Media confirms a public clip.
+ * Runs in its own transaction, or a savepoint of the caller's (the clip.ready apply), so the receipt and
+ * the event commit together; the relay is kicked after that commit. Never throws: activity reporting must
+ * not break clipping. Returns whether an event was queued.
  */
-async function emitAiClipActivity({ clip, visibility, at } = {}, deps = {}) {
+async function emitAiClipActivity({ clip, requested, at } = {}, deps = {}) {
     try {
         const enabled = deps.enabled != null ? !!deps.enabled : activityEnabled();
         if (!enabled) return false;
-        if (!clip || clip.deduplicated || visibility !== 'public') return false;
+        if (!confirmedReady(clip)) return false;   // processing (may still fail), failed, or someone else's cut
         const env = envelopeFor({ clipId: clip.id, at });
         if (!env) return false;
         const events = deps.events || require('../events/stream-events');
-        const tx = deps.tx || require('../db/database').tx;
-        const queued = await tx(async () => events.enqueue(env));
-        // kick() runs after tx() resolved, outside our transaction, so the event has committed.
-        // It still goes through db.afterCommit: with no ambient transaction open, openvibe-sdk/db
-        // runs the callback on the next turn (setImmediate), which is what makes this safe here;
-        // were a caller ever to wrap us in its own transaction, the kick would wait for that commit.
-        if (queued && typeof events.kick === 'function') events.kick();
-        return !!queued;
+        const box = deps.inbox || defaultInbox();
+        const emit = requested === 'public' && confirmedPublic(clip);
+        const out = await box.once(CONSUMER, `clip:${clip.id}`, async () => {
+            if (!emit) return false;   // decided: this clip is not public AI work, now or after a later clip.ready
+            const queued = await events.enqueue(env);
+            if (!queued) throw NOT_QUEUED;   // Events publishing is off: give the receipt back
+            return true;
+        });
+        if (out.duplicate || !out.result) return false;
+        // kick() waits for the commit through db.afterCommit (the next turn when no transaction is open).
+        if (typeof events.kick === 'function') events.kick();
+        return true;
     } catch (e) {
-        console.warn('[AI-Activity] clip event failed:', e.message);
+        if (e !== NOT_QUEUED) console.warn('[AI-Activity] clip event failed:', e.message);
         return false;
     }
 }
 
-module.exports = { EVENT_TYPE, minuteFloor, activityEnabled, envelopeFor, emitAiClipActivity };
+/**
+ * clip.ready from Media (media-proxy/outcomes.js, inside its inbox transaction): an AI clip the cut
+ * answered `processing` for is settled here, on Media's payload. A clip that is not in the AI's log
+ * (a person's, or one whose log write has not landed) is left alone.
+ */
+async function onClipReady(data, deps = {}) {
+    try {
+        const enabled = deps.enabled != null ? !!deps.enabled : activityEnabled();
+        if (!enabled || !data || data.id == null) return false;
+        const cut = await aiCutOf(data.id, deps);
+        if (!cut) return false;
+        return await emitAiClipActivity({ clip: data, requested: cut.visibility }, { ...deps, enabled: true });
+    } catch (e) {
+        console.warn('[AI-Activity] clip.ready check failed:', e.message);
+        return false;
+    }
+}
+
+module.exports = { EVENT_TYPE, CONSUMER, minuteFloor, activityEnabled, envelopeFor, confirmedPublic, aiCutOf, emitAiClipActivity, onClipReady };
