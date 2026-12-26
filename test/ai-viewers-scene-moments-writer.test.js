@@ -9,6 +9,7 @@ const ai = require('../server/ai/ai-analysis');
 const aiService = require('../server/ai/ai-service');
 const llm = require('../server/ai/llm');
 const sharp = require('sharp');
+const http = require('node:http');
 
 function stubModule(name, exports) {
     const file = require.resolve(name);
@@ -35,6 +36,7 @@ function deferred() {
     const actualInferLabels = db.inferStreamContentLabels;
     const actualAddMemory = db.addStreamMemory;
     Date.now = () => now;
+    let gateServer = null;
     try {
         // A real, synthetic JPEG large enough to qualify for the former automatic Paste path.
         const rawPhoto = Buffer.alloc(240 * 180 * 3);
@@ -82,6 +84,26 @@ function deferred() {
         };
 
         const framePath = url => path.join(temp, url.slice('/data/ai-moments/'.length));
+        // The public route as server/index.js mounts it: the visibility gate, then the files. A stored frame URL must
+        // answer there, not only exist on disk (review of d0f417b4, point 1: every new frame name answered 404).
+        const express = require('express');
+        const app = express();
+        app.use('/data/ai-moments', require('../server/media-proxy/hidden-streams').pictureGate,
+            express.static(temp, { maxAge: '5m', index: false, dotfiles: 'deny' }));
+        gateServer = await new Promise(resolve => { const srv = http.createServer(app).listen(0, '127.0.0.1', () => resolve(srv)); });
+        const served = url => new Promise((resolve, reject) => {
+            http.get({ host: '127.0.0.1', port: gateServer.address().port, path: url }, res => {
+                const chunks = [];
+                res.on('data', c => chunks.push(c));
+                res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], body: Buffer.concat(chunks) }));
+            }).on('error', reject);
+        });
+        const assertServed = async (url, message) => {
+            const r = await served(url);
+            assert.equal(r.status, 200, `${message}: ${url} is served`);
+            assert.match(String(r.type), /^image\/jpeg/, message);
+            assert.ok(r.body.equals(fs.readFileSync(framePath(url))), `${message}: the stored JPEG`);
+        };
         const folders = id => fs.existsSync(path.join(temp, String(id))) ? fs.readdirSync(path.join(temp, String(id))) : [];
         let beforeAddHook = null, afterAddHook = null, addFault = null;
         db.addStreamMemory = async (args) => {
@@ -138,6 +160,8 @@ function deferred() {
         assert.equal(Number(latest.scene_broadcast_id), 4411);
         assert.ok(latest.thumbnail_url?.startsWith('/data/ai-moments/4411/'));
         assert.equal((await sharp(framePath(latest.thumbnail_url)).metadata()).format, 'jpeg');
+        assert.match(path.basename(latest.thumbnail_url), /^\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/, 'one name per capture');
+        await assertServed(latest.thumbnail_url, 'a periodic capture\'s frame');
         assert.deepEqual(folders(4411), [path.basename(latest.thumbnail_url)], 'commit leaves only its completed JPEG');
         const firstFrame = latest.thumbnail_url;
         const firstBytes = fs.readFileSync(framePath(firstFrame));
@@ -402,6 +426,7 @@ function deferred() {
                 assert.ok(row.thumbnail_url.startsWith(`/data/ai-moments/${id}/`), `${message}: ${row.thumbnail_url}`);
                 assert.ok(fs.existsSync(framePath(row.thumbnail_url)), `${message}: ${row.thumbnail_url} has its JPEG`);
                 assert.equal((await sharp(framePath(row.thumbnail_url)).metadata()).format, 'jpeg', message);
+                await assertServed(row.thumbnail_url, message);
                 named.push(path.basename(row.thumbnail_url));
             }
             assert.deepEqual(folders(id).sort(), named.sort(), `${message}: only named JPEGs are public`);
@@ -553,6 +578,7 @@ function deferred() {
 
         console.log('OK actual scene adapter/writer: tags, cached observation, queued/stopped/rebound, consent generation and atomic replacement/end fences');
     } finally {
+        if (gateServer) await new Promise(resolve => gateServer.close(resolve));
         Date.now = actualNow;
         Object.assign(aiService, saved);
         ai.summarizeStreamMemories = actualSummarize;
