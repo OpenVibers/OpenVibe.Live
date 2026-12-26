@@ -129,6 +129,10 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual',
 }
 
 // ── Moment frames ────────────────────────────────────────────
+// The live thumbnail a moment used to point at rotates every few seconds and is deleted
+// within the hour, so every moment in the timeline ended up showing the placeholder
+// pixel (a white box). Keep a small JPEG of the analysed frame per moment instead,
+// under data/ai-moments/<streamId>/<offset>-<uuid>.jpg (served at /data/ai-moments/…, ~15 KB).
 // Encode into a hidden spool on the same filesystem. An immutable URL gets its own filename;
 // a losing same-second insert cannot overwrite, publish, or unlink a previous winner's frame.
 const MOMENTS_DIR = require('../paths').dir('AI_MOMENTS_PATH', 'ai-moments');
@@ -140,6 +144,8 @@ async function stageMomentFrame(image, streamId, offset, guard) {
     if (!image || !await _guardAllows(guard)) return null;
     let tmp = null;
     try {
+        // captureFrame may hand back a Buffer, a file path, or a data: URI (the AI viewers'
+        // "look now" path). A data URI is not a filename — decode it instead of open()ing it.
         let input;
         if (Buffer.isBuffer(image)) input = image;
         else if (typeof image === 'string' && image.startsWith('data:')) {

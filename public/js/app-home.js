@@ -1183,7 +1183,8 @@ async function loadHeroData() {
     view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
     startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
-    // Ordinary cached tiles can paint at once; saved AI frames wait for a fresh answer.
+    // Ordinary cached tiles can paint at once; saved AI frames wait for a fresh answer. Stats from an earlier visit must
+    // not override this page's confirmed counts or turn unavailable into a number.
     const request = ++view.statsRequest;
     const ask = ++_heroAsked;   // this request's place among the hero's (_renderHeroData)
     let receivedStats = false;
