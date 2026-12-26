@@ -240,7 +240,7 @@ class MediaQueue {
      * Uses yt-dlp for metadata (title, duration, thumbnail) when available.
      * Enforces duration limits and per-minute pricing.
      */
-    async addRequest({ streamerId, streamId, userId, username, input }) {
+    async addRequest({ streamerId, streamId, userId, username, input, apiToken = false }) {
         const settings = await this.getSettings(streamerId);
         if (!settings.enabled) throw new Error('Media requests are disabled for this channel');
 
@@ -279,6 +279,15 @@ class MediaQueue {
         if (unpriceable) throw new Error(unpriceable);
         // A free channel stores cost 0, so the queue does not display a price nobody paid.
         const cost = currency === 'free' ? 0 : this.calculateCost(settings, normalized.duration_seconds);
+        // Vibes and OpenCoins are money: an hbt_ API token (a bot's) never pays them (money-authority TOKEN_REFUSED).
+        // Refused before the request row is written, so nothing is charged or queued. Channel points are Live's own count.
+        if (apiToken && cost > 0 && (currency === 'vibes' || currency === 'opencoins')) {
+            const refused = require('../monetization/money-authority').TOKEN_REFUSED;
+            const e = new Error(refused.error);
+            e.status = 403;
+            e.code = refused.code;
+            throw e;
+        }
 
         // A paid request is written first, out of the queue (status 'failed', charge_state
         // 'charging'), so its charge is keyed by its id; it joins the queue once paid.
