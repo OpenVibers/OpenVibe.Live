@@ -604,13 +604,20 @@ function forgetRenderedPages() {
 
 /** Staff take an item down (status hidden); a hidden topic leaves every list. */
 async function hide(type, id) {
-    if (type === 'segment') await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE id = ? RETURNING topic_id", [parseInt(id, 10)]));
+    if (type === 'segment') {
+        const rows = await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE id = ? RETURNING topic_id, stream_id", [parseInt(id, 10)]);
+        await recountTopicPages(rows);
+        // An episode write-up kept for later from it is cancelled, as for a deleted take: never applied, its words
+        // never sent again; the desk writes the episode again from what is left.
+        await require('./delete').cancelEpisodeJobs(rows.map((r) => r.stream_id));
+    }
     else if (type === 'episode') {
         // The episode's takes go with it: they are its parts, and a topic page written from one is cleared as for a
         // take hidden on its own (the desk stores later takes of that stream hidden too, desk.js keepSegments).
         const streamId = parseInt(id, 10);
         const hid = await db.all("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ? RETURNING stream_id", [streamId]);
         if (hid.length) await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE stream_id = ? AND status = 'live' RETURNING topic_id", [streamId]));
+        await require('./delete').cancelEpisodeJobs([streamId]);
     }
     else if (type === 'topic') await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE slug = ?", [String(id)]);
     else throw Object.assign(new Error('Unknown item'), { status: 400 });
@@ -625,6 +632,10 @@ async function setOptOut(userId, out) {
         await db.run('INSERT INTO arena_opt_outs (user_id) VALUES (?) ON CONFLICT DO NOTHING', [userId]);
         await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'out' WHERE user_id = ? AND status = 'live' RETURNING topic_id", [userId]));
         await db.run("UPDATE rundown_episodes SET status = 'out' WHERE user_id = ? AND status = 'live'", [userId]);
+        // Their episode write-ups kept for later are cancelled now (their words blanked, never sent again).
+        const held = await db.all(`SELECT j.item_id FROM rundown_ai_jobs j JOIN streams st ON st.id = j.item_id
+            WHERE j.kind = 'episode' AND j.status IN ('pending', 'fallback') AND st.user_id = ?`, [userId]);
+        await require('./delete').cancelEpisodeJobs(held.map((h) => h.item_id));
     } else {
         await db.run('DELETE FROM arena_opt_outs WHERE user_id = ?', [userId]);
         // Back: their takes count again (recounted; the pages are written again from them on the desk's next passes).

@@ -197,11 +197,11 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await accountData.apply(del, { send }), 'unchanged');
         assert.strictEqual(sent.length, 3);
 
-        // Migration 0089: a reminder left by a deletion applied before this release goes; anyone else's stays.
+        // Migration 0090: a reminder left by a deletion applied before this release goes; anyone else's stays.
         const GONE = ids.newId('user');
         await d.prepare("INSERT INTO account_data_events (id, kind, subject, outcome, sent_at) VALUES (?, 'deletion', ?, '{}', ov_now())").run(`del_${ulid()}`, GONE);
         await d.prepare("INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES ('scd_toy2', ?), ('scd_toy2', ?)").run(GONE, XENA);
-        const sql0089 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0089_erase_deleted_reminders.sql'), 'utf8');
+        const sql0089 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0090_erase_deleted_reminders.sql'), 'utf8');
         assert.match(sql0089, /^-- phase: migrate\n/);
         for (let i = 0; i < 2; i++) await d.exec(sql0089);
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', GONE), 0);
