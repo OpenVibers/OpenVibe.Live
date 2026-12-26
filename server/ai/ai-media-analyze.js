@@ -6,7 +6,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
-const { inVodTime, clockMapping } = require('../media-proxy/vod-time');
+const { inVodTime, clockMapping, vodSegments } = require('../media-proxy/vod-time');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision, mediaPlanOf, verifiedSourceRevision } = require('../media-proxy/source-revision');
 
 const inFlight = new Set();
@@ -310,6 +310,23 @@ async function vodStampBody(item, proof, objectId) {
         ? { source_revision: proof.revision } : {};
 }
 
+// One descriptions write per Media object at a time (Live review): the generation check and the
+// POST run under this object's turn, so an older generation whose write is still in flight lands
+// BEFORE a newer generation checks and writes, never after it. AI's last write wins; this order
+// makes the last write the latest generation's. (Live runs as one process: openvibe-live.service.)
+const descriptionTurns = new Map();
+async function descriptionTurn(objectId, fn) {
+    const prev = descriptionTurns.get(objectId) || Promise.resolve();
+    let release;
+    const mine = prev.then(() => new Promise((resolve) => { release = resolve; }));
+    descriptionTurns.set(objectId, mine);
+    await prev;
+    try { return await fn(); } finally {
+        release();
+        if (descriptionTurns.get(objectId) === mine) descriptionTurns.delete(objectId);
+    }
+}
+
 /**
  * Register the VOD's sound events as its descriptions track in OpenVibe.AI (M34): the
  * timeline's classifier events (stream time), mapped into the VOD's own time, capped at
@@ -324,35 +341,61 @@ async function publishDescriptions(kind, item, lang, isCurrent = null) {
     const shaped = events
         .filter((e) => e && Number.isFinite(Number(e.start_sec)) && String(e.label || '').trim())
         .map((e) => ({ start: Number(e.start_sec), end: Number(e.end_sec ?? e.start_sec), label: String(e.label), confidence: Number(e.confidence) || 0 }));
-    if (!shaped.length) return 'skip';
-    // Never publish raw stream times (Review 8): without a verified mapping this is a
-    // retry — the bounded sweep re-attempts once history/recording metadata lands. ONE
-    // resolution verifies and maps (22:21): two reads could straddle a finalized recording
-    // and publish stream times verified against a different parts list.
-    let mapping = null;
-    try { mapping = await clockMapping(item); } catch { mapping = null; }
-    if (!mapping) return 'retry';
-    let mapped;
-    try { mapped = await inVodTime(item, shaped, 'start', { round: false, mapping }); } catch { return 'retry'; }
-    // Cap AFTER the recording filter: inVodTime already dropped gap/outside cues, so the
-    // confidence cap spends only on events that will actually publish.
-    const evts = mapped
-        .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0))
-        .slice(0, MAX_DESCRIPTION_EVENTS)
-        .sort((a, b) => Number(a.start) - Number(b.start))
-        .map((e) => ({ start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence }));
-    if (!evts.length) return 'skip';
+    // This generation's events, fitted to the item's own clock. Empty is an answer too (Live
+    // review): a refit that keeps nothing CLEARS the stored sound cues below, so an older
+    // generation's cues never outlive it.
+    let evts = [];
+    let duration = null;
+    if (shaped.length) {
+        // Never publish raw stream times (Review 8): without a verified mapping this is a
+        // retry — the bounded sweep re-attempts once history/recording metadata lands. ONE
+        // resolution verifies and maps (22:21): two reads could straddle a finalized recording
+        // and publish stream times verified against a different parts list.
+        let mapping = null;
+        try { mapping = await clockMapping(item); } catch { mapping = null; }
+        if (!mapping) return 'retry';
+        let mapped;
+        try { mapped = await inVodTime(item, shaped, 'start', { round: false, mapping }); } catch { return 'retry'; }
+        // Cap AFTER the recording filter: inVodTime already dropped gap/outside cues, so the
+        // confidence cap spends only on events that will actually publish.
+        const capped = mapped
+            .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0))
+            .slice(0, MAX_DESCRIPTION_EVENTS)
+            .sort((a, b) => Number(a.start) - Number(b.start));
+        if (capped.length) {
+            // Cue clock, duration and object come from the SAME clock (Live review). The track lands on
+            // this item's own object in this item's own time: Media serves a joined recording from its
+            // first part's object (source and translated tracks alike read the descriptions stored there,
+            // in the source language), so a joined first part publishes the whole recording in joined
+            // time at the joined length, and a part VOD publishes its own part at its verified length.
+            // AI pads and merges without clamping, so the events are fitted until every cue AI makes of
+            // them stays inside one segment (sound-captions.fitToSegments).
+            const segments = vodSegments(item, mapping);
+            if (!segments.length || !segments.every((sg) => Number.isFinite(sg.end))) return 'retry';
+            duration = segments[segments.length - 1].end;
+            evts = require('./sound-captions').fitToSegments(capped.map((e) => ({
+                start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence,
+            })), segments);
+        }
+    }
+    // The generation is rechecked at every handoff: after the timeline and clock reads, after
+    // the object lookup, and inside the object's write turn right before the write -- a
+    // replacement landing during any of them never publishes the older words' track.
+    if (isCurrent && !await isCurrent()) return 'stale';
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return 'retry';
-    const duration = Number(item.duration_seconds) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
-    if (isCurrent && !await isCurrent()) return 'stale';
-    // These cues come from Live's sound timeline, not from AI's verified file input.
-    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts }).catch(() => ({ status: 0 }));
-    const status = (r && r.status) || 0;
-    if (status === 200 || status === 201 || status === 202) return 'done';
-    if (status === 0 || status === 429 || status >= 500) return 'retry';
-    console.warn(`[AI media] ${kind} ${item.id}: descriptions registration refused (${status}); not retrying`);
-    return 'skip';
+    return descriptionTurn(objectId, async () => {
+        if (isCurrent && !await isCurrent()) return 'stale';
+        // These cues come from Live's sound timeline, not from AI's verified file input. An empty
+        // list replaces the stored sound cues with none (AI keeps the owner's scene cues).
+        const body = { object_id: objectId, lang, ...(duration ? { duration } : {}), events: evts };
+        const r = await aiService.postAudioRoute('/v1/audio/descriptions', body).catch(() => ({ status: 0 }));
+        const status = (r && r.status) || 0;
+        if (status === 200 || status === 201 || status === 202) return 'done';
+        if (status === 0 || status === 429 || status >= 500) return 'retry';
+        console.warn(`[AI media] ${kind} ${item.id}: descriptions registration refused (${status}); not retrying`);
+        return 'skip';
+    });
 }
 
 /** Both pipeline tracks (captions + descriptions, M33+M34) under one persisted outcome:
