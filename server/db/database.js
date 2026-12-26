@@ -3971,6 +3971,42 @@ async function setState(key, value) {
     return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = ov_now()`, [key, strVal]);
 }
+// Add entries to a JSON list kept in app_state, keeping the last `keep`, in one statement: two writers at once both
+// land (a read and a later setState would lose one), and no other key is touched. `items` is one entry or a list of
+// them, added in order. An entry with an `id` the stored list already holds is not added again, so two writers that
+// both add the same owed entry add it once.
+async function appendStateList(key, items, keep) {
+    const n = Math.max(1, Math.floor(Number(keep)) || 1);
+    const add = Array.isArray(items) ? items : [items];
+    const first = JSON.stringify(add.slice(-n));
+    return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET updated_at = ov_now(), value = (
+            SELECT COALESCE(jsonb_agg(t.e ORDER BY t.i), '[]'::jsonb)::text
+            FROM (SELECT CASE WHEN jsonb_typeof(app_state.value::jsonb) = 'array' THEN app_state.value::jsonb ELSE '[]'::jsonb END AS l) o
+            CROSS JOIN LATERAL (
+                SELECT x.e, x.i FROM jsonb_array_elements(o.l || (
+                    SELECT COALESCE(jsonb_agg(a.e ORDER BY a.i), '[]'::jsonb)
+                    FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY AS a(e, i)
+                    WHERE a.e -> 'id' IS NULL
+                       OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(o.l) AS s(e) WHERE s.e -> 'id' = a.e -> 'id'))
+                ) WITH ORDINALITY AS x(e, i)
+                ORDER BY x.i DESC LIMIT ?) t)`, [key, first, JSON.stringify(add), n]);
+}
+// Read, change and write one app_state JSON object under its row lock: `mutate(current)` gets the stored object ({}
+// when there is none or it is not JSON) and returns the one to store. Two writers at once take turns, so the later
+// one builds on what the earlier one stored instead of writing over it with a value it prepared before.
+async function mergeState(key, mutate) {
+    return await tx(async () => {
+        await run(`INSERT INTO app_state (key, value) VALUES (?, '{}') ON CONFLICT (key) DO NOTHING`, [key]);
+        const row = await get('SELECT value FROM app_state WHERE key = ? FOR UPDATE', [key]);
+        let current = {};
+        try { const p = JSON.parse((row && row.value) || '{}'); current = p && typeof p === 'object' && !Array.isArray(p) ? p : {}; } catch { current = {}; }
+        const next = await mutate(current);
+        const text = JSON.stringify(next && typeof next === 'object' ? next : {});
+        await run('UPDATE app_state SET value = ?, updated_at = ov_now() WHERE key = ?', [text, key]);
+        return text;
+    });
+}
 async function deleteState(key) {
     return await run('DELETE FROM app_state WHERE key = ?', [key]);
 }
@@ -5411,7 +5447,7 @@ module.exports = {
     saveVodTranscriptProgress, getVodTranscriptProgress,
     createAiViewerThread, getOpenAiViewerThreads, getAiViewerThread, getRecentClosedAiViewerThreads, touchAiViewerThread, closeAiViewerThread, closeStaleAiViewerThreads, closeAllAiViewerThreads,
     addAiViewerLog, getAiViewerLog, pruneAiViewerLog, getAiViewerLogStats,
-    getState, setState, deleteState,
+    getState, setState, appendStateList, mergeState, deleteState,
     // Verification Keys
     createVerificationKey, getVerificationKeyByKey, getVerificationKeyByUsername,
     getAllVerificationKeys, redeemVerificationKey, revokeVerificationKey, isUsernameReserved,

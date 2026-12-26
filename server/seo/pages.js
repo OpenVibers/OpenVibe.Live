@@ -159,14 +159,15 @@ async function _pasteGet(slug) {
 // A read is never handed to a request that came after it started (the page cache's rule, #1748: a later render reads
 // what is there now, so a deletion, a hide or a withdrawal since is seen). Once a read has hung past DETAIL_WAIT_MS,
 // though, no second one is started for that page while it hangs: the page, its twin and its HEAD are UNAVAILABLE at
-// once (they name nothing), so a stalled pool is not handed one more read per visitor.
+// once (they name nothing), so a stalled pool is not handed one more read per visitor. An episode's share-image check
+// (_episodePicture) is such a read too, with its own key and a shorter wait (`waitMs`).
 const UNAVAILABLE = Symbol('unavailable');
-const _hungReads = new Map();   // page read key → its read that has not answered within DETAIL_WAIT_MS (gone when it settles)
+const _hungReads = new Map();   // page read key → its read that has not answered within its wait (gone when it settles)
 const HUNG_READS_MAX = 1000;
-async function _pageRead(key, load) {
+async function _pageRead(key, load, waitMs = DETAIL_WAIT_MS) {
     if (_hungReads.has(key)) return UNAVAILABLE;
     const read = Promise.resolve().then(load);
-    const r = await _within(read.then((row) => ({ row }), (err) => (err && (err.status === 404 || err.status === 410) ? { row: null } : _FAILED)), DETAIL_WAIT_MS);
+    const r = await _within(read.then((row) => ({ row }), (err) => (err && (err.status === 404 || err.status === 410) ? { row: null } : _FAILED)), waitMs);
     if (r === _TIMED_OUT) {
         if (!_hungReads.has(key) && _hungReads.size < HUNG_READS_MAX) {
             _hungReads.set(key, read);
@@ -662,6 +663,35 @@ function _rundownKey(query) {
     for (const k of ['q', 'when', 'sort', 'video', 'following', 'mentions']) if (String(q[k] || '').trim()) parts.push(k);
     return parts.join('&');
 }
+/**
+ * An episode's share image (og:image): the picture its cards show (rundown_pictures, 1200×630, docs/rundown.md), as
+ * the card in a chat or a feed. That is read.js's rule (EPISODE_COLS picture_url): the stored picture, kept through a
+ * remake until the new one replaces it, none when the words were refused. The Rundown's generic card stays when there
+ * is none yet, when it was refused, when the stream or its channel is NSFW (the cards never show those either), when
+ * that check cannot be made, or when the stored address is not a web address.
+ *
+ * _pictureNow reads all of that in one query. A kept head that carries a picture asks it again on every hit
+ * (`recheck`): a stream or channel marked NSFW, a refused remake or a new picture replacing it changes the head at
+ * once, not when the five minutes run out. Throws when it cannot be read; the callers read that as "no picture".
+ */
+async function _pictureNow(streamId) {
+    const row = await db.get(`SELECT p.media_url, s.is_nsfw, COALESCE(c.force_nsfw, 0) AS channel_force_nsfw FROM streams s
+        LEFT JOIN channels c ON c.user_id = s.user_id LEFT JOIN rundown_pictures p ON p.stream_id = s.id AND p.media_url IS NOT NULL AND p.status <> 'refused' WHERE s.id = ?`, [streamId]);
+    if (!row || !row.media_url || Number(row.is_nsfw) || Number(row.channel_force_nsfw)) return null;
+    const url = media.publicUrl(String(row.media_url));
+    return url && /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : null;
+}
+// Each ask waits at most LIST_WAIT_MS, as the Rundown's other reads (OPS-06): one that stalls or fails is "no picture".
+// It is one of the page's bounded reads (_pageRead, #1827): while one ask for a stream hangs, no second one is started
+// for it (a kept head's recheck, the head built again after it, the next visitor's): they are "no picture" at once.
+async function _picturePageRead(streamId) {
+    const r = await _pageRead(`rp:${streamId}`, async () => ({ url: await _pictureNow(streamId) }), LIST_WAIT_MS);
+    return r && r !== UNAVAILABLE && typeof r.url === 'string' ? r.url : null;
+}
+async function _episodePicture(d) {
+    if (!(d && d.episode && d.episode.picture_url && d.stream)) return null;
+    return await _picturePageRead(d.stream.id);
+}
 async function _rundownMeta(p, query, page = 1, includeToday = true) {
     const read = require('../rundown/read');
     const crumbs = [{ name: 'Home', url: '/' }, { name: 'The Rundown', url: '/rundown' }];
@@ -731,7 +761,10 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
         const who = d.stream.user ? (d.stream.user.display_name || d.stream.user.username) : 'A streamer';
         const title = d.episode ? d.episode.title : `${who}'s stream`;
         const desc = clean((d.episode && (d.episode.logline || d.episode.recap)) || `What ${who} talked about on stream.`, 200);
-        return { ...base, title: `${clean(title, 80)} — ${clean(who, 40)} | The Rundown`, description: desc, canonicalPath: `/rundown/e/${d.stream.id}`, robots: 'noindex,follow',
+        const picture = await _episodePicture(d);
+        const streamId = d.stream.id;
+        const recheck = picture ? async () => (await _picturePageRead(streamId)) === picture : undefined;
+        return { ...base, ...(picture ? { image: picture, recheck } : {}), title: `${clean(title, 80)} — ${clean(who, 40)} | The Rundown`, description: desc, canonicalPath: `/rundown/e/${d.stream.id}`, robots: 'noindex,follow',
             jsonLd: [_breadcrumb([...crumbs, { name: title, url: `/rundown/e/${d.stream.id}` }])] };
     }
     if ((m = p.match(/^\/rundown\/(?:s\/)?([A-Za-z0-9_.-]{1,64})$/))) {
@@ -1648,6 +1681,14 @@ function _youngEnough(time, s) {
     const age = Date.now() - time;
     return typeof time === 'number' && Number.isFinite(age) && age >= 0 && age <= s.maxAgeMs;
 }
+/**
+ * A kept page whose share image may have been taken down since (meta.recheck: a Rundown episode's picture, _pictureNow)
+ * is sent only when that check says it still stands: as a fresh kept page, as a newer one found after a wait, or as the
+ * last good copy. A check that fails or stalls says no. The check is awaited, so a withdrawal (invalidateRundown, a
+ * hide, an opt-out, an episode no longer Everyone's) or a newer render may land while it runs: the page is sent only
+ * when it is still the one kept under `key` once the check has answered, and otherwise the page is read again.
+ */
+const _stillShown = async (key, e) => !e.recheck || ((await e.recheck()) === true && _cache.get(key) === e);
 function _staleCopy(key, s) {
     const e = _cache.get(key);
     if (!e || !e.html || e.saysLive || e.noStaleCopy || !_youngEnough(_copyTime(e), s) || e.html.includes('"isLiveBroadcast":true') || _train(e) !== e.train) return null;
@@ -1811,7 +1852,10 @@ async function middleware(req, res, next) {
         // Check for a changed index.html before trusting the page cache: a cache hit would otherwise
         // skip the check and keep serving pages that point at the previous asset versions.
         _base();
-        const cached = noStore ? null : _cacheGet(key);
+        let cached = noStore ? null : _cacheGet(key);
+        // A kept head whose share image was taken down since (_pictureNow) is built again, never sent.
+        // One dropped or replaced while it was asked is not sent either (and a newer one kept meanwhile stays kept).
+        if (cached && !await _stillShown(key, cached)) { if (_cache.get(key) === cached) _cache.delete(key); cached = null; }
         if (cached) {
             if (!cached.html.includes('"isLiveBroadcast":true') && _train(cached) === cached.train && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
@@ -1843,7 +1887,7 @@ async function middleware(req, res, next) {
             const at = Date.now();
             const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
             const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, raced, unavailable: meta.unavailable === true, saysLive: meta.saysLive === true, noStaleCopy: meta.noStaleCopy === true, train, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) } };
+            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, raced, unavailable: meta.unavailable === true, saysLive: meta.saysLive === true, noStaleCopy: meta.noStaleCopy === true, train, recheck: meta.recheck, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) } };
         })();
         let done = stale ? await _within(rendering, staleSettings.afterMs) : await rendering;
         // A Rundown page or report whose one read hung or failed (meta.unavailable, its 503) is a failed render too: the
@@ -1862,9 +1906,9 @@ async function middleware(req, res, next) {
             // While this request waited, another may have cached a newer page, and the copy may have aged past
             // maxAgeMs: what is sent is read from the cache now, never the entry looked at before the wait.
             const newer = _cacheGet(key);
-            if (newer && !newer.html.includes('"isLiveBroadcast":true') && _train(newer) === newer.train && await send(newer, newer.ttl - (Date.now() - newer.at))) { refill(); return; }
+            if (newer && !newer.html.includes('"isLiveBroadcast":true') && _train(newer) === newer.train && await _stillShown(key, newer) && await send(newer, newer.ttl - (Date.now() - newer.at))) { refill(); return; }
             const copy = _staleCopy(key, staleSettings);
-            if (copy && await send(copy, 0, _copyTime(copy))) {
+            if (copy && await _stillShown(key, copy) && await send(copy, 0, _copyTime(copy))) {
                 refill();
                 console.warn('[SEO] render', done === _TIMED_OUT ? 'too slow' : unread ? 'unavailable' : 'failed', 'for', p, '- sent the copy from', new Date(_copyTime(copy)).toISOString());
                 return;
