@@ -3350,6 +3350,22 @@ async function deleteRobotStreamerIntegrationForSlot(userId, managedStreamId) {
     await run('DELETE FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ?', [userId, managedStreamId]);
 }
 
+// Discovery is allowed to refresh addresses for the row it read, but never to insert a
+// deleted slot or replace a newer binding or operator preference.
+async function refreshRobotStreamerIntegrationIfCurrent(saved, fields) {
+    return await get(
+        `UPDATE robotstreamer_integrations SET owner_id = ?, owner_name = ?, stream_name = ?,
+            chat_url = ?, control_url = ?, rtc_sfu_url = ?, last_validated_at = ?, updated_at = ov_now()
+         WHERE id = ? AND user_id = ? AND managed_stream_id = ? AND token = ? AND robot_id = ?
+           AND enabled IS NOT DISTINCT FROM ? AND mirror_chat IS NOT DISTINCT FROM ?
+           AND updated_at IS NOT DISTINCT FROM ?
+         RETURNING *`,
+        [fields.owner_id, fields.owner_name, fields.stream_name, fields.chat_url, fields.control_url,
+            fields.rtc_sfu_url, fields.last_validated_at, saved.id, saved.user_id, saved.managed_stream_id,
+            saved.token, saved.robot_id, saved.enabled, saved.mirror_chat, saved.updated_at],
+    );
+}
+
 async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = null) {
     const allowed = new Set([
         'enabled',
@@ -5264,7 +5280,7 @@ module.exports = {
     // RobotStreamer integration
     getRobotStreamerIntegrationByUserId, upsertRobotStreamerIntegration,
     getRobotStreamerIntegrationBySlot, getRobotStreamerIntegrationForStream,
-    deleteRobotStreamerIntegrationForSlot,
+    deleteRobotStreamerIntegrationForSlot, refreshRobotStreamerIntegrationIfCurrent,
     // Restream destinations
     getRestreamDestinationsByUserId, getRestreamDestinationById,
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,

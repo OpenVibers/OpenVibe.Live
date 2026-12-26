@@ -500,6 +500,16 @@ const session = (streamId, destId) => ({
     run('stopRsRestream(902)');
     assert.equal(take('/robotstreamer/restream/stop').body.stream_id, 902);
     assert.deepEqual(rsCalls, [['stop', 902], ['slot', null]], 'slot 2\'s Stop stops its publisher and frees the RS slot');
+    // A status read sent before that relay Stop settled must not put the stopped relay back on screen.
+    run('_lastRsServerStatuses = { 901: null, 902: { state: "live" } }');
+    const beforeStop = run('pollRestreamStatus()');
+    run('stopRsRestream(902)');
+    take('/robotstreamer/restream/stop').resolve({ ok: true });
+    await settle();
+    assert.equal(run('_lastRsServerStatuses[902]'), null, 'Stop clears the relay it stopped');
+    take('/restream/status').resolve({ ...answer(93, []), slots: { 901: 1, 902: 2 }, robotstreamer: { 902: { state: 'live' } } });
+    await beforeStop;
+    assert.equal(run('_lastRsServerStatuses[902]'), null, 'a read sent before the Stop settled does not bring its relay back');
 
     assert.equal(pending.length, 0, 'every request was answered');
     finished = true;

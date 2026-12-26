@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const owner = require('./fixtures/ai-viewers-replay/window-1.json');
-const { validateFixture, measure, runReplay } = require('../scripts/ai-viewers-replay');
+const { validateFixture, measure, runReplay, fakeClock } = require('../scripts/ai-viewers-replay');
 const tokens = (text) => String(text).normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu).join(' ');
 
 const unit = {
@@ -166,6 +166,18 @@ test('a speech moment cut by the plan cap stays open and is answered on a later 
     const { emitted } = await runReplay(crowded, { allowUnit: true });
     const texts = emitted.map((l) => l.text);
     for (const a of anchors) assert.equal(texts.filter((t) => t.endsWith(' ' + a)).length, 1, a + ' is answered exactly once: ' + JSON.stringify(texts));
+});
+
+test('monotonic time in the replay is the virtual clock, never real time', async () => {
+    const clock = fakeClock(1);
+    const { performance } = clock.globals;
+    assert.equal(performance.now(), 0);
+    let seen;
+    clock.add(250_000, () => { seen = performance.now(); });
+    await clock.until(300_000);
+    assert.equal(seen, 250_000, 'performance.now() inside a virtual timer reads virtual time');
+    assert.equal(performance.now(), 300_000);
+    assert.equal(clock.globals.Date.now() - performance.now(), performance.timeOrigin, 'wall and monotonic clocks agree');
 });
 
 test('the owner fixture answers both speech anchors through the real engine', async () => {

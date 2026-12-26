@@ -19,7 +19,13 @@ function section(src, startMarker, endMarker) {
     assert.ok(start >= 0 && end > start, startMarker);
     return src.slice(start, end);
 }
-const panel = section(read('js/broadcast.js'), 'const MARK_BUSY_16', '/* ── RobotStreamer Restream');
+const broadcast = read('js/broadcast.js');
+const panel = section(broadcast, 'const MARK_BUSY_16', '/* ── RobotStreamer Restream');
+// The status poll in the panel also orders RobotStreamer relay replies: the real counters and
+// state line come from broadcast.js too.
+const rsServerState = section(broadcast, 'let _rsServerActionVersion', '/** Ask the server to (re)start passthrough');
+// Each slot's RobotStreamer writes and reads are fenced by rsSlotIntent, at the top of broadcast.js.
+const rsSlotIntents = section(broadcast, 'const _rsSlotIntegrationCache', 'async function fetchSlotRsIntegration');
 const workspace = read('js/broadcast-workspace.js');
 const editor = section(workspace, 'const _wsRestreamPlatforms', '// ── Per-platform OAuth')
     + section(workspace, 'function _wsRenderRestreamConnect', '/** Open the OAuth popup')
@@ -61,6 +67,8 @@ document.addEventListener('ov-restream-issue-action', (e) => actions.push(e.deta
 const getActiveStreamState = () => ({ streamData: { managed_stream_id: currentSlot } });
 function canUseRobotStreamerRestream() { return false; }
 function updateRsRestreamSlotUI() {}
+function getRsRestreamSlotStreamId() { return null; }
+function setRobotStreamerStatus() {}
 function _glSyncRestreams() {}
 function toast(text, tone) { notices.push([text, tone]); }
 function _wsConnectPlatform() { calls.push({ url: 'unexpected-oauth-popup' }); }
@@ -104,6 +112,8 @@ async function api(url, opts) {
     throw new Error('Unexpected fixture request');
 }
 </script><script src="/issue.js"></script><script>
+${rsSlotIntents}
+${rsServerState}
 ${panel}
 ${editor}
 _wsRestreamDests = [studio, studioPaused];

@@ -4827,10 +4827,20 @@ const _wsRestreamPlatforms = {
 
 let _wsRestreamDests = []; // cached for current slot
 let _wsSlotRsIntegration = null; // slot-specific RobotStreamer config (null = none for this slot)
+let _wsRsSettingsVersion = 0;
+
+function _wsSetCurrentRsSettings(slotId, integration) {
+    if (_wsState.selectedId !== slotId) return false;
+    _wsRsSettingsVersion++;
+    _wsSlotRsIntegration = integration;
+    return true;
+}
 
 async function _wsLoadRestreamDests(managedStreamId) {
     const container = document.getElementById('bc-ws-restream-list');
     if (!container) return;
+    const rsVersion = _wsRsSettingsVersion;
+    const rsCurrent = rsSlotIntent(managedStreamId);
     try {
         const [data, rsData, places] = await Promise.all([
             api(`/restream/destinations?managed_stream_id=${managedStreamId}`),
@@ -4840,7 +4850,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
         ]);
         if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
         _wsRestreamDests = data.destinations || [];
-        _wsSlotRsIntegration = (rsData && rsData.exists) ? rsData.integration : null;
+        if (rsCurrent() && rsData && rsVersion === _wsRsSettingsVersion) _wsSlotRsIntegration = rsData.exists ? rsData.integration : null;
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
     } catch (err) {
@@ -4935,7 +4945,7 @@ function _wsRenderSlotRsCard() {
         </div>
         <div class="bc-ws-restream-card-info">
             <span class="muted" style="font-size:0.78rem">RobotStreamer WebSocket · Robot ${esc(rs.robot_id || '?')}${rs.owner_name ? ` · ${esc(rs.owner_name)}` : ''}</span>
-            <span class="muted" style="font-size:0.78rem">${rs.has_token ? 'Token saved for this slot' : 'No token — will inherit account default'}</span>
+            <span class="muted" style="font-size:0.78rem">${rs.has_token ? 'Token saved for this slot' : 'No token saved for this slot'}</span>
         </div>
     </div>`;
 }
@@ -5027,36 +5037,47 @@ function _wsEditSlotRs() {
 }
 
 async function _wsDeleteSlotRs() {
-    const confirmed = await _wsConfirmAction('The RobotStreamer config for this stream slot will be removed. The slot falls back to your account-level RobotStreamer settings (if any).', {
+    const slotId = _wsState.selectedId;
+    const confirmed = await _wsConfirmAction('The RobotStreamer config for this stream slot will be removed.', {
         title: 'Remove RobotStreamer from this slot?', okLabel: 'Remove', okClass: 'btn-danger'
     });
     if (!confirmed) return;
+    const intent = rsSlotIntent(slotId, true);
     try {
-        await api(`/robotstreamer/integration?managed_stream_id=${_wsState.selectedId}`, { method: 'DELETE' });
-        _wsSlotRsIntegration = null;
-        _wsApplySlotRsToLiveStreams(_wsState.selectedId, null);
-        _wsRenderRestreamList();
+        await api(`/robotstreamer/integration?managed_stream_id=${slotId}`, { method: 'DELETE' });
+        if (!intent()) return;
+        _wsApplySlotRsToLiveStreams(slotId, null);
+        if (_wsSetCurrentRsSettings(slotId, null)) _wsRenderRestreamList();
         toast('RobotStreamer removed from this slot', 'success');
     } catch (err) {
-        toast(err?.message || 'Failed to remove', 'error');
-    }
+        if (intent()) toast(err?.message || 'Failed to remove', 'error');
+    } finally { intent.finish(); }
 }
 
 /** Push an updated slot RS config into broadcast.js live-stream state and restart/stop the restream */
-function _wsApplySlotRsToLiveStreams(managedStreamId, integration) {
+function _wsApplySlotRsToLiveStreams(managedStreamId, integration, { bindingChanged = false, changed = true } = {}) {
     if (typeof broadcastState === 'undefined' || !managedStreamId) return;
+    const previous = typeof _rsSlotIntegrationCache === 'undefined' ? null : _rsSlotIntegrationCache.get(managedStreamId)?.integration;
     if (typeof _rsSlotIntegrationCache !== 'undefined') {
         _rsSlotIntegrationCache.set(managedStreamId, { fetchedAt: Date.now(), integration });
     }
     for (const [sid, sstate] of broadcastState.streams) {
         if (sstate.streamData?.managed_stream_id !== managedStreamId) continue;
+        const before = sstate._rsSlotIntegration || previous;
         sstate._rsSlotIntegration = integration;
-        if (!sstate.localStream) continue;
-        if (typeof stopRobotStreamerRestream !== 'function') continue;
+        if (!changed) continue;
+        const usable = typeof rsSlotIntegrationUsable === 'function'
+            && integration && rsSlotIntegrationUsable(integration) && !integration.passthrough;
+        const wasUsable = typeof rsSlotIntegrationUsable === 'function'
+            && before && rsSlotIntegrationUsable(before) && !before.passthrough;
+        if (!sstate.localStream || typeof stopRobotStreamerRestream !== 'function') continue;
+        const publisherChanged = bindingChanged || !!wasUsable !== !!usable
+            || (usable && String(before?.robot_id || '') !== String(integration.robot_id || ''));
+        if (!publisherChanged) continue;
+        const change = {};
+        sstate._wsRsBrowserChange = change;
         stopRobotStreamerRestream(sid, { quiet: true }).catch(() => {}).finally(() => {
-            if (integration && typeof rsSlotIntegrationUsable === 'function' && rsSlotIntegrationUsable(integration)) {
-                startRobotStreamerRestream(sid).catch(() => {});
-            }
+            if (usable && sstate._wsRsBrowserChange === change) startRobotStreamerRestream(sid).catch(() => {});
         });
     }
     if (typeof updateRsRestreamSlotUI === 'function') updateRsRestreamSlotUI();
@@ -5143,6 +5164,8 @@ async function _wsRsLogin(button, slot, signal) {
     }
     const isCurrent = () => button.isConnected && _wsState.selectedId === slot
         && document.getElementById('ws-rs-platform').value === 'robotstreamer';
+    // A Login is a write for this slot: an older read or write that answers later changes nothing.
+    const intent = rsSlotIntent(slot, true);
     button.disabled = true;
     _wsSetSlotRsStatus('Signing in to RobotStreamer…');
     try {
@@ -5152,10 +5175,14 @@ async function _wsRsLogin(button, slot, signal) {
             body: { user_name, password: password.value, managed_stream_id: slot },
         });
         password.value = '';
-        if (!isCurrent()) return;
+        if (!intent()) return;
         const integration = data.integration || {};
         const robots = data.available_robots || integration.available_robots || [];
-        _wsSlotRsIntegration = { ...integration, available_robots: robots, robot_list_available: data.robot_list_available };
+        const settings = { ...integration, available_robots: robots, robot_list_available: data.robot_list_available };
+        _wsApplySlotRsToLiveStreams(slot, settings, { bindingChanged: data.binding_changed === true, changed: data.changed !== false });
+        if (!_wsSetCurrentRsSettings(slot, settings)) return;
+        _wsRenderRestreamList();
+        if (!isCurrent()) return;
         const token = document.getElementById('ws-rs-rs-token');
         token.value = '';
         token.placeholder = 'Token saved for this slot';
@@ -5165,9 +5192,10 @@ async function _wsRsLogin(button, slot, signal) {
         _wsSetSlotRsStatus(`Signed in as ${data.user_name || user_name}.`, 'success');
         _wsShowSlotRsRosterStatus(_wsSlotRsIntegration);
     } catch (err) {
-        if (isCurrent()) _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
+        if (intent() && isCurrent()) _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
     } finally {
         button.disabled = false;
+        intent.finish();
     }
 }
 
@@ -5529,17 +5557,19 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             if (!body.token && body.robot_input === String(_wsSlotRsIntegration?.robot_id || '')) {
                 delete body.robot_input;
             }
-            const data = await api('/robotstreamer/integration', { method: 'PUT', body });
-            if (_wsState.selectedId === slot) {
+            // A Save is a write for this slot: a reply overtaken by a newer write changes nothing.
+            const intent = rsSlotIntent(slot, true);
+            try {
+                const data = await api('/robotstreamer/integration', { method: 'PUT', body });
+                if (!intent()) throw new Error('Newer RobotStreamer settings for this slot replaced this save.');
                 const integration = data.integration;
                 if (integration && integration.robot_list_available === null && _wsSlotRsIntegration) {
                     integration.available_robots = _wsSlotRsIntegration.available_robots;
                     integration.robot_list_available = _wsSlotRsIntegration.robot_list_available;
                 }
-                _wsSlotRsIntegration = integration || null;
-                _wsApplySlotRsToLiveStreams(slot, _wsSlotRsIntegration);
-                _wsRenderRestreamList();
-            }
+                _wsApplySlotRsToLiveStreams(slot, integration || null, { bindingChanged: data.binding_changed === true, changed: data.changed !== false });
+                if (_wsSetCurrentRsSettings(slot, integration || null)) _wsRenderRestreamList();
+            } finally { intent.finish(); }
             if (overlay.isConnected) close();
             toast('RobotStreamer configured for this stream slot', 'success');
             return;

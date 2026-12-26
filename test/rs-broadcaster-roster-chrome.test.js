@@ -18,6 +18,8 @@ const part = (text, first, last) => {
     return text.slice(a, b);
 };
 const methods = part(read('js/broadcast.js'), 'function setRobotStreamerStatus', '/* ── Broadcast Chat Helper');
+// The settings methods fence each slot's late replies with the real rsSlotIntent (top of broadcast.js).
+const intents = part(read('js/broadcast.js'), 'const _rsSlotIntents', 'async function fetchSlotRsIntegration');
 const controls = part(read('fragments/broadcast.html'), '<div class="bc-settings-group" id="bc-rs-settings-group">', '<!-- Video / Broadcast Settings -->');
 const fixture = [
     'const broadcastState = { streams: new Map(), robotStreamer: {} };',
@@ -53,7 +55,7 @@ const server = http.createServer((req, res) => {
     const palette = Object.entries(theme.variables).map(([k, v]) => k + ':' + v).join(';');
     res.writeHead(200, { 'content-type': 'text/html' }).end(
         '<!doctype html><html data-theme="' + theme.id + '" data-theme-mode="' + theme.mode + '"><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>:root{' + palette + '}</style><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/broadcast.css"></head><body><main>'
-        + controls + '</main><script>' + fixture + '\n' + methods + '\nvoid loadRobotStreamerIntegration();</script></body></html>');
+        + controls + '</main><script>' + fixture + '\n' + intents + '\n' + methods + '\nvoid loadRobotStreamerIntegration();</script></body></html>');
 });
 const state = '(() => {const s=document.querySelector("#bc-rsRobotSelect"),r=broadcastState.robotStreamer;return {slot:r.managedStreamId, selected:s.value, ids:[...s.options].slice(1).map(x=>x.value), label:s.options[0].textContent, available:r.robotListAvailable, mirror:r.mirrorChat, on:r.enabled};})()';
 async function verify(page, url) {

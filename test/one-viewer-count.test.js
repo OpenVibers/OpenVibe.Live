@@ -53,10 +53,16 @@ const path = require('path');
     const vtRs = require('../server/streaming/viewer-totals');
     rs._rsViewerCounts.set('1:11', { count: 2, fetchedAt: Date.now() - 5 * 60_000 });
     assert.deepStrictEqual(await vtRs.forStream(a), { native: 7, external: 4, ai: 0, total: 11, complete: false }, 'rs-unknown: a stale RobotStreamer count is a floor');
+    // rs-unknown-null (merge of main's hasRsViewerCount with PR #1671's unknown count): unknown is null from
+    // getRsViewerCount, never 0, so the RobotStreamer place row shows no number while the total is a floor.
+    assert.strictEqual(rs.hasRsViewerCount(1, 11), false, 'rs-unknown-null: a stale count is not a current one');
+    assert.strictEqual(rs.getRsViewerCount(1, 11), null, 'rs-unknown-null: a stale count reads as unknown, not 0');
+    assert.strictEqual((await vtRs.liveCounts(a)).rsVc, null, 'rs-unknown-null: the place row gets no number');
     rs._rsViewerCounts.delete('1:11');
     assert.strictEqual((await vtRs.forStream(a)).complete, false, 'rs-unknown: no RobotStreamer count yet is a floor');
     rs.setRsViewerCount(1, 0, 11);
     assert.deepStrictEqual(await vtRs.forStream(a), { native: 7, external: 4, ai: 0, total: 11, complete: true }, 'rs-unknown: RobotStreamer answering 0 is a count');
+    assert.strictEqual(rs.getRsViewerCount(1, 11), 0, 'rs-unknown-null: a checked zero stays 0');
     rs.setRsViewerCount(1, 2, 11);
 
     // The five-minute sample stores the caller's count, so "Watching" is compared with a like baseline.
