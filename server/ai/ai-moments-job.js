@@ -23,6 +23,7 @@ const media = require('../media-client');
 const frameVis = require('./frame-visibility');
 const registry = require('./moment-registry');
 const clipPolicy = require('./clip-policy');
+const lookups = require('../media-proxy/lookups');
 const dedupe = require('./clip-dedupe');
 const explicit = require('./explicit');
 const clipScore = require('./clip-score');
@@ -38,7 +39,15 @@ const SETTING = 'home_hero_moments';
 let _busy = false;
 
 async function _load() { try { return JSON.parse(await db.getState(SETTING) || '{}') || {}; } catch { return {}; } }
-async function _due() { const p = await _load(); return !p.updated_at || (Date.now() - p.updated_at) >= INTERVAL_MS; }
+/**
+ * A run is due every INTERVAL_MS, and at once while the stored set holds a moment made before freshUntil existed: no
+ * reader shows such a moment (its age is unknown), so waiting for the clock would leave the home without AI moments.
+ */
+async function _due() {
+    const p = await _load();
+    if (Array.isArray(p.moments) && p.moments.some((m) => m && !Number.isFinite(Number(m.freshUntil)))) return true;
+    return !p.updated_at || (Date.now() - p.updated_at) >= INTERVAL_MS;
+}
 
 const _ADJ = ['wild', 'epic', 'cursed', 'feral', 'unhinged', 'chaotic', 'legendary', 'peak', 'rogue', 'hazy', 'unreal', 'prime'];
 const _NOUN = ['moment', 'clip', 'frame', 'scene', 'vibe', 'snippet', 'flash', 'glimpse', 'beat', 'take'];
@@ -464,33 +473,53 @@ function _dedupePastes() { /* moved to Media — sig-dedup happens pre-post */ }
 // stream memories, filtered by the shared freshness policy (clip-policy.js): footage from the
 // last 48h normally; the archive only after 72h of site quietness, one archival clip per UTC day.
 // Media down → an empty pool (and never "quiet": an outage does not open the archive).
+let _poolAnswered = false;   // the last pool was built from a real list (an outage or a malformed answer judges nothing)
+
+/** Media's VOD list, or null when the answer is not a list: an unknown answer is not "no VODs". */
+function _listed(r) { return Array.isArray(r) ? r : (r && Array.isArray(r.vods) ? r.vods : null); }
+/** A VOD the home may show: listed for everyone and finished (media-proxy/lookups.js isPublic). */
+function _eligible(v) { return !!v && typeof v === 'object' && lookups.isPublic(v) && !v.is_recording && !v.clips_only; }
+/**
+ * Whether a VOD is its channel's newest eligible one, the only kind a quiet channel's archive exception allows: the first
+ * eligible VOD in Media's newest-first list for that channel, or another part of the same stream. A newer VOD that is
+ * private or unfinished does not count; a newer eligible one does, whichever stream it came from. No known newest VOD
+ * is not "newest". (Whether the channel is quiet comes from Live's streams: a channel live now is not.)
+ */
+function _channelNewest(v, { newestVod = null } = {}) {
+    if (!v || !newestVod) return false;
+    const sid = v.stream_id != null ? Number(v.stream_id) : null;
+    return Number(v.id) === Number(newestVod.id) || (sid != null && newestVod.stream_id != null && sid === Number(newestVod.stream_id));
+}
+
 async function _momentPool(limit) {
+    _poolAnswered = false;
     try {
         const now = Date.now();
-        const r = await media.listVods({ limit: Math.max(24, limit * 2), order: 'newest' });
-        const all = r?.vods || (Array.isArray(r) ? r : []);
+        const all = _listed(await media.listVods({ limit: Math.max(24, limit * 2), order: 'newest' }));
+        if (!all) return [];   // not a list: unknown, and nothing is judged on it
         const history = require('../streaming/stream-history');
         const site = clipPolicy.siteStatus({ now, ...await clipPolicy.siteActivity(db, { now }), upstreamHealthy: true });
         let clipLog = [];
         try { const l = JSON.parse(await db.getState('auto_clip_log') || '[]'); if (Array.isArray(l)) clipLog = l; } catch { /* */ }
-        // The newest listed VOD per channel gives us the row (for `newest`), but the channel's
+        // The newest eligible listed VOD per channel gives us the row (for `newest`), but the channel's
         // latest ACTIVITY comes from Live's streams: a channel can be live right now without a new
         // VOD, and that live stream must keep it out of the quiet/archive exception.
         const firstByUser = new Map();
-        for (const v of all) if (v.user_id != null && !firstByUser.has(v.user_id)) firstByUser.set(v.user_id, v);
+        for (const v of all) if (_eligible(v) && v.user_id != null && !firstByUser.has(v.user_id)) firstByUser.set(v.user_id, v);
         const channelByUser = new Map();
         for (const [userId, first] of firstByUser) {
             const latest = await clipPolicy.latestStreamForUser(db, userId);
             const lastAt = clipPolicy.streamActivityAt(latest, now);
             channelByUser.set(userId, {
                 quiet: clipPolicy.channelStatus({ now, lastStreamAt: lastAt }).quiet,
-                stream_id: latest ? latest.id : null, vod_id: first.id,
+                newestVod: first,
             });
         }
         const anyQuiet = site.quiet || [...channelByUser.values()].some((c) => c.quiet);
         const archivalAllowed = anyQuiet && clipPolicy.archiveAllowed(clipLog, now);
         const rows = [];
         for (const v of all) {
+            if (!_eligible(v)) continue;
             try { if (!await db.isAiDerivationEnabled(v.user_id)) continue; } catch { /* opt-out unreadable: keep it */ }
             let stream = null, part = null;
             if (v.stream_id) {
@@ -498,62 +527,227 @@ async function _momentPool(limit) {
                 try { part = await history.partForVod(v.id); } catch { /* no part row */ }
             }
             const ch = channelByUser.get(v.user_id);
-            const channel = ch ? { quiet: ch.quiet, newest: ch.stream_id ? v.stream_id === ch.stream_id : v.id === ch.vod_id } : null;
+            const channel = ch ? { quiet: ch.quiet, newest: _channelNewest(v, ch) } : null;
             const verdict = clipPolicy.classifySource({ vod: v, stream, part, now, site, channel });
             if (!verdict.ok || (verdict.archival && !archivalAllowed)) continue;
-            rows.push({ ...v, archival: verdict.archival, captured_at: verdict.capturedAt, age_hours: verdict.ageHours, peak_viewers: stream ? stream.peak_viewers : 0 });
+            rows.push({ ...v, archival: verdict.archival, captured_at: verdict.capturedAt, ended_at: verdict.endedAt, age_hours: verdict.ageHours, peak_viewers: stream ? stream.peak_viewers : 0 });
             if (rows.length >= limit) break;
         }
-        if (rows.length) {
-            return (await Promise.all(rows.map(async (v) => {
-                const state = (db.getVodAiState && await db.getVodAiState(v.id)) || {};
-                // Media's list names the owner by id only: the moment's footer and title name them by username
-                // (pastes read "@null's stream" without it).
-                let username = v.username || null;
-                if (!username && v.user_id) { try { username = (await db.getUserById(v.user_id))?.username || null; } catch { /* */ } }
-                let memory_count = 0;
-                if (v.stream_id) {
-                    try { memory_count = (await db.get('SELECT COUNT(*) AS c FROM stream_memories WHERE stream_id = ?', [v.stream_id]))?.c || 0; } catch { /* */ }
-                }
-                return {
-                    vod_id: v.id, stream_id: v.stream_id || null, user_id: v.user_id || null,
-                    username, title: v.title || '',
-                    ai_overview: state.ai_overview_short || v.ai_overview_short || '',
-                    ai_overview_short: state.ai_overview_short || v.ai_overview_short || '',
-                    view_count: Number(v.view_count) || 0,
-                    duration: Number(v.duration_seconds ?? v.duration) || 0,
-                    peak_viewers: Number(v.peak_viewers) || 0, created_at: v.created_at || null,
-                    clip_count: Number(v.clip_count) || 0,
-                    memory_count, archival: !!v.archival,
-                    captured_at: v.captured_at, age_hours: v.age_hours,
-                };
-            })));
-        }
-    } catch { /* Media down */ }
+        const out = await Promise.all(rows.map(async (v) => {
+            const state = (db.getVodAiState && await db.getVodAiState(v.id)) || {};
+            // Media's list names the owner by id only: the moment's footer and title name them by username
+            // (pastes read "@null's stream" without it).
+            let username = v.username || null;
+            if (!username && v.user_id) { try { username = (await db.getUserById(v.user_id))?.username || null; } catch { /* */ } }
+            let memory_count = 0;
+            if (v.stream_id) {
+                try { memory_count = (await db.get('SELECT COUNT(*) AS c FROM stream_memories WHERE stream_id = ?', [v.stream_id]))?.c || 0; } catch { /* */ }
+            }
+            return {
+                vod_id: v.id, stream_id: v.stream_id || null, user_id: v.user_id || null,
+                username, title: v.title || '',
+                ai_overview: state.ai_overview_short || v.ai_overview_short || '',
+                ai_overview_short: state.ai_overview_short || v.ai_overview_short || '',
+                view_count: Number(v.view_count) || 0,
+                duration: Number(v.duration_seconds ?? v.duration) || 0,
+                peak_viewers: Number(v.peak_viewers) || 0, created_at: v.created_at || null,
+                clip_count: Number(v.clip_count) || 0,
+                memory_count, archival: !!v.archival,
+                captured_at: v.captured_at, ended_at: v.ended_at, age_hours: v.age_hours,
+            };
+        }));
+        _poolAnswered = true;   // a real list, read to the end: an empty pool now means "nothing eligible"
+        return out;
+    } catch { /* Media down, or a read failed half way: unknown */ }
     return [];
 }
 
 /**
  * The hero set after a run: this run's moments first, then the last set's (not the same VOD), up to the target. A run
  * that found little or nothing used to replace the set with what it found, and the home hero went empty (11-03: a run
- * where the AI declined every VOD left 0 moments for six hours).
+ * where the AI declined every VOD left 0 moments for six hours). An earlier moment is carried only while `stillFresh`
+ * allows it (the run passes the set _rejudge confirmed); without that check nothing is carried.
  */
-function keepHeroFull(fresh, previous, target) {
+function keepHeroFull(fresh, previous, target, stillFresh) {
     const out = [...(fresh || [])];
     const vods = new Set(out.map((m) => m && m.vodId));
+    const keep = typeof stillFresh === 'function' ? stillFresh : () => false;
     for (const m of Array.isArray(previous) ? previous : []) {
         if (out.length >= target) break;
-        if (!m || vods.has(m.vodId)) continue;
+        if (!m || vods.has(m.vodId) || !keep(m)) continue;
         vods.add(m.vodId);
         out.push(m);
     }
     return out;
 }
 
+// How long a hero moment may be shown past its last confirmation. The job confirms the set every five minutes
+// (_refresh); a moment it could not confirm (Media or Community not answering) leaves every reader when this runs out,
+// and one it found withdrawn leaves at once. Readers never show a moment past its freshUntil (home/routes.js).
+const LEASE_MS = 15 * 60 * 1000;
+const HOUR_MS = 3600_000;
+
+/**
+ * The last instant the freshness policy allows a moment with this verdict, by time alone: 48 hours after its stream
+ * ended, or for an archive pick 90 days after its footage was captured. Null without a known age.
+ */
+function _policyDeadline(verdict) {
+    if (!verdict || !verdict.ok) return null;
+    if (!verdict.archival) return verdict.endedAt == null ? null : verdict.endedAt + clipPolicy.FRESH_HOURS * HOUR_MS;
+    const from = verdict.capturedAt != null ? verdict.capturedAt : verdict.endedAt;
+    return from == null ? null : from + clipPolicy.ARCHIVE_DAYS * 24 * HOUR_MS;
+}
+
+/**
+ * What a hero moment needs for the freshness policy to be asked again on a later run: when its stream ended, when its
+ * footage was captured, whether it was an archive pick, whose channel and which stream it is, and until when readers
+ * may show it (freshUntil: the policy's deadline, and never more than LEASE_MS past this confirmation).
+ */
+function heroStamp(m, v, now = Date.now()) {
+    const out = { ...m, endedAt: v && v.ended_at != null ? v.ended_at : null, capturedAt: v && v.captured_at != null ? v.captured_at : null,
+        archival: !!(v && v.archival), userId: v && v.user_id != null ? Number(v.user_id) : null,
+        streamId: v && v.stream_id != null ? Number(v.stream_id) : null };
+    const deadline = _policyDeadline({ ok: true, archival: out.archival, endedAt: out.endedAt, capturedAt: out.capturedAt });
+    out.freshUntil = deadline == null ? 0 : Math.min(deadline, now + LEASE_MS);
+    return out;
+}
+
+/** The policy's verdict on a stored moment (clip-policy.js classifySource), with the site and channel as given. */
+function _heroVerdict(m, { now = Date.now(), site = { quiet: false }, channel = null } = {}) {
+    return clipPolicy.classifySource({ vod: { captured_at: m.capturedAt }, stream: { ended_at: m.endedAt }, now, site, channel });
+}
+
+/** The channel's AI opt-out, read now: true (on), false (verified off) or null (unreadable). */
+async function _derivationState(userId) {
+    try {
+        const row = await db.get('SELECT ai_derivation_enabled FROM channels WHERE user_id = ?', [userId]);
+        return !row || row.ai_derivation_enabled == null || Number(row.ai_derivation_enabled) !== 0;
+    } catch { return null; }
+}
+
+/** Is the moment's VOD still published? true, false (verified withdrawn: private, gone, unfinished) or null (unknown). */
+async function _vodPublished(m) {
+    const vodId = Number(m.vodId);
+    if (m.streamId != null) {
+        // A fresh, side-effect-free list of the stream's public parts; a stream missing from the answer is not known,
+        // and neither is a VOD missing from a page that may not be the last one (Media's `incomplete`).
+        const sid = Number(m.streamId);
+        const parts = await lookups.publicPartsForStreams([sid], { requireFresh: true });
+        if (!parts.has(sid)) return null;
+        if (parts.get(sid).some((v) => Number(v.id) === vodId)) return true;
+        return parts.incomplete instanceof Set && !parts.incomplete.has(sid) ? false : null;
+    }
+    try {
+        const v = await media.getVod(vodId);
+        if (!v || typeof v !== 'object') return null;
+        return Number(v.id) === vodId && _eligible(v);
+    } catch (e) { return e && (e.status === 404 || e.status === 410) ? false : null; }
+}
+
+/** Is the moment's paste (its frame) still up? true, false (deleted, hidden or no longer public) or null (unknown). */
+async function _pasteUp(m) {
+    if (!m.pasteSlug) return true;   // no paste: nothing to withdraw (a frame without one is never drawn, home/routes.js)
+    try {
+        const p = await require('../pastes-client').getPaste(m.pasteSlug);
+        if (!p || typeof p !== 'object') return null;
+        return lookups.isPublic(p) && !p.hidden && !p.is_hidden && !p.deleted_at;
+    } catch (e) { return e && (e.status === 404 || e.status === 410) ? false : null; }
+}
+
+/** The channel's newest eligible VOD, from Media's newest-first list for it: the row, null (none) or undefined (unknown). */
+async function _newestVodOf(userId) {
+    try {
+        const list = _listed(await media.listVods({ user_id: userId, limit: 20, order: 'newest' }));
+        if (!list) return undefined;
+        return list.find((v) => _eligible(v) && Number(v.user_id) === Number(userId)) || null;
+    } catch { return undefined; }
+}
+
+/**
+ * Judge the stored hero set again, as the picker would judge it now, and confirm what it shows is still allowed:
+ * the freshness policy (time, the site's and the channel's quiet), the channel's AI opt-out, the VOD still published
+ * and the moment's paste still up. → the set to store:
+ *   - confirmed: kept with a new freshUntil (the policy's deadline, at most LEASE_MS from now);
+ *   - verified retired (stale, opted out, withdrawn, or no stamp): left out;
+ *   - not known this time (an outage, a malformed answer): kept as it was, its freshUntil not extended, so readers drop
+ *     it when it runs out. Unknown is never read as "none".
+ * `healthy`: Media answered a real list in this pass; without it the archive is not judged open or closed.
+ */
+async function _rejudge(moments, { now = Date.now(), healthy = false } = {}) {
+    const list = (Array.isArray(moments) ? moments : []).filter(Boolean);
+    if (!list.length) return [];
+    const activity = await clipPolicy.siteActivity(db, { now });
+    const site = clipPolicy.siteStatus({ now, ...activity, upstreamHealthy: healthy });
+    const siteKnown = healthy && activity.lastFootageAt != null && activity.lastHumanActivityAt != null;
+    const channels = new Map();   // userId → { quiet, newestVod: row | null (none eligible) | undefined (unknown) }
+    const out = [];
+    for (const m of list) {
+        if (m.vodId == null || m.endedAt == null || m.userId == null) continue;   // unstamped: unknown age, goes
+        // Past the 90-day archive too (the most the policy could ever allow): retired whatever the site's state.
+        if (!_heroVerdict(m, { now, site: { quiet: true } }).ok) continue;
+        const uid = Number(m.userId);
+        let verdict = _heroVerdict(m, { now, site });
+        let known = true;
+        if (!verdict.ok && m.archival && !site.quiet) {
+            // The quiet-channel exception: the channel still quiet, and this still its newest eligible VOD.
+            if (!channels.has(uid)) {
+                const latest = await clipPolicy.latestStreamForUser(db, uid);
+                const quiet = clipPolicy.channelStatus({ now, lastStreamAt: clipPolicy.streamActivityAt(latest, now) }).quiet;
+                const newestVod = quiet && healthy ? await _newestVodOf(uid) : null;
+                channels.set(uid, { quiet, newestVod });
+            }
+            const ch = channels.get(uid);
+            if (ch.quiet && ch.newestVod === undefined) known = false;
+            else verdict = _heroVerdict(m, { now, site, channel: { quiet: ch.quiet, newest: _channelNewest({ id: m.vodId, stream_id: m.streamId }, ch) } });
+        }
+        if (!verdict.ok && !siteKnown) known = false;   // only the archive could keep it, and the site's state is unknown
+        if (!verdict.ok && known) continue;              // verified retired
+        const optIn = await _derivationState(uid);
+        if (optIn === false) continue;                   // the channel turned the AI off
+        const published = verdict.ok && healthy ? await _vodPublished(m) : null;
+        if (published === false) continue;               // withdrawn
+        const pasteUp = verdict.ok ? await _pasteUp(m) : null;
+        if (pasteUp === false) continue;                 // the moment's paste is gone
+        const deadline = _policyDeadline(verdict);
+        if (verdict.ok && known && optIn && published && pasteUp && deadline != null && deadline > now) {
+            out.push({ ...m, archival: verdict.archival, freshUntil: Math.min(deadline, now + LEASE_MS) });
+        } else {
+            // Not confirmed this time: stored as it was, never extended, and never past what the policy allows.
+            const until = Number(m.freshUntil) || 0;
+            out.push({ ...m, freshUntil: deadline != null ? Math.min(until, deadline) : until });
+        }
+    }
+    return out;
+}
+
+/**
+ * Between runs (every five minutes): confirm the stored set again (_rejudge) and store what changed, so a moment past
+ * its 48 hours, withdrawn or opted out leaves the stored set too, and confirmed ones keep a current freshUntil.
+ */
+async function _refresh() {
+    if (_busy) return;
+    _busy = true;
+    try {
+        const prev = await _load();
+        if (!Array.isArray(prev.moments) || !prev.moments.length) return;
+        let healthy = false;
+        try { healthy = !!_listed(await media.listVods({ limit: 1, order: 'newest' })); } catch { healthy = false; }
+        const moments = await _rejudge(prev.moments, { healthy });
+        if (JSON.stringify(moments) !== JSON.stringify(prev.moments)) {
+            await db.setState(SETTING, JSON.stringify({ ...prev, moments }));
+            if (moments.length < prev.moments.length) console.log(`[AI-Moments] ${prev.moments.length - moments.length} moment(s) left the home`);
+        }
+    } catch (e) {
+        console.warn('[AI-Moments] refresh error:', e.message);
+    } finally { _busy = false; }
+}
+
 async function tick(opts = {}) {
     // opts: { force } bypass the daily gate, { fresh } ignore the recently-used log,
     // { target } how many moments, { vodPool } how many VODs to consider, { perUser } cap.
-    if (_busy || (!opts.force && !await _due())) return;
+    if (_busy) return;
+    // Not due: the stored set is still confirmed again, so nothing past its deadline, withdrawn or opted out stays.
+    if (!opts.force && !await _due()) return await _refresh();
     const TARGET_N = Math.max(1, opts.target || TARGET);
     const VOD_POOL = Math.max(TARGET_N, opts.vodPool || 120);
     const perUser = Math.max(1, opts.perUser || 1);
@@ -573,12 +767,25 @@ async function tick(opts = {}) {
         // The VOD pool comes from OpenVibe.Media (most-viewed public VODs), overlaid with
         // Live-owned AI state (vod_ai_state) + stream-memory counts; legacy local rows
         // fill in if Media is unreachable.
+        const pooledAt = Date.now();   // this run's moments were last confirmed published here (_momentPool)
         let vods = (await _momentPool(VOD_POOL))
             .filter(v => v.vod_id && (v.memory_count > 0 || (v.ai_overview && v.ai_overview.length > 20)));
+        const poolByVod = new Map(vods.map((v) => [v.vod_id, v]));
+        if (!_poolAnswered) { _busy = false; return; }   // Media down or no real list: nothing to pick from, nothing judged
         const totalEligible = vods.length;
         const freshVods = vods.filter(v => !usedVods.has(v.vod_id));
         if (freshVods.length >= TARGET_N) vods = freshVods;
-        if (!vods.length) { _busy = false; return; }
+        if (!vods.length) {
+            // Nothing to pick from: the earlier set is still judged again, and loses what the policy no longer allows
+            // (the run time stays, so the job keeps looking every few minutes).
+            const kept = await _rejudge(prev.moments, { healthy: true });
+            if (JSON.stringify(kept) !== JSON.stringify(Array.isArray(prev.moments) ? prev.moments : [])) {
+                await db.setState(SETTING, JSON.stringify({ ...prev, moments: kept }));
+                const gone = (Array.isArray(prev.moments) ? prev.moments.length : 0) - kept.length;
+                if (gone > 0) console.log(`[AI-Moments] no fresh source; ${gone} stale moment(s) left the home`);
+            }
+            _busy = false; return;
+        }
 
         const ranked = await _rankVods(vods, TARGET_N * 3 + 2);
 
@@ -747,7 +954,13 @@ async function tick(opts = {}) {
 
         const usedLog = [...newUsedVods, ...(prev.usedVods || [])].slice(0, 300);
         const found = moments.length;
-        const shown = keepHeroFull(moments, prev.moments, TARGET_N);
+        // This run's moments and the earlier set, judged again now (the picking can take minutes, and a VOD can be made
+        // private, its paste deleted or its channel opted out meanwhile): only what can still be shown is stored. A new
+        // moment's lease counts from when its VOD was last seen published (pooledAt) unless it is confirmed again now.
+        const picked = await _rejudge(moments.map((m) => heroStamp(m, poolByVod.get(m.vodId), pooledAt)), { healthy: true });
+        const carried = await _rejudge(prev.moments, { healthy: true });
+        const savedAt = Date.now();
+        const shown = keepHeroFull(picked, carried, TARGET_N, (m) => Number(m.freshUntil) > savedAt);
         await db.setState(SETTING, JSON.stringify({ moments: shown, usedVods: usedLog, rankCache: _rankCacheOut, updated_at: Date.now() }));
         console.log(`[AI-Moments] ${found} moment(s) from ${chosen.length}/${totalEligible} ranked VODs + pastes created${shown.length > found ? `; ${shown.length - found} kept from the last set` : ''}`);
     } catch (e) {
@@ -769,7 +982,7 @@ function start() {
     setInterval(() => { tick().catch(() => {}); }, 5 * 60 * 1000);
 }
 
-module.exports = { start, tick, findBestMoment: _findBestMoment, frameTooDark: _frameTooDark, makeSlug: _slug, publicTitle: _publicTitle, _internals: { nearestFrame: _nearestMemory, deJson: _deJson, groundedTitle: _groundedTitle, seenInFrame: _seenInFrame, NEAR_FRAME_SEC, rowsNear: _rowsNear, linesNear: _linesNear, momentPool: _momentPool, fallbackTitle: _fallbackTitle, captionTitle: _captionTitle, evidenceAt: _evidenceAt, keepHeroFull } };
+module.exports = { start, tick, findBestMoment: _findBestMoment, frameTooDark: _frameTooDark, makeSlug: _slug, publicTitle: _publicTitle, _internals: { nearestFrame: _nearestMemory, deJson: _deJson, groundedTitle: _groundedTitle, seenInFrame: _seenInFrame, NEAR_FRAME_SEC, rowsNear: _rowsNear, linesNear: _linesNear, momentPool: _momentPool, fallbackTitle: _fallbackTitle, captionTitle: _captionTitle, evidenceAt: _evidenceAt, keepHeroFull, heroStamp, rejudge: _rejudge, refresh: _refresh, channelNewest: _channelNewest, LEASE_MS } };
 
 // CLI: force a one-off regeneration, e.g. a whole-dataset "best of all-time" test run:
 //   node server/ai/ai-moments-job.js --fresh --target=6 --perUser=2
