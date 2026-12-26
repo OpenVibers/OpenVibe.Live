@@ -1155,7 +1155,8 @@ function clipAiWindow(clip) {
  * Record the window a clip's AI state describes (migration 0012). A clip trimmed in place keeps its id with another
  * window: when `window` differs from the recorded one, its overview and transcript describe footage it no longer has,
  * so they are cleared and transcript_attempts moves on (media.analyze's idempotency key names it, so the next analysis
- * is a new run, not a replay of the old one). A row with no window yet just records it. `seedOnly` records it only
+ * is a new run, not a replay of the old one). A held summary review (migration 0088) goes too: it judged the old cut, and
+ * a refusal of the new one is a review of its own. A row with no window yet just records it. `seedOnly` records it only
  * where none is recorded (the clip editor, before a trim, so a clip older than the column is compared too).
  * → true when the window changed and the state was cleared.
  */
@@ -1165,7 +1166,8 @@ async function setClipAiWindow(clipId, window, { seedOnly = false } = {}) {
     if (!seedOnly) {
         const r = await run(`UPDATE clip_ai_state SET ai_overview = NULL, ai_overview_short = NULL, ai_transcript_json = NULL,
             transcript_partial_json = NULL, transcript_progress_sec = 0, transcript_attempts = COALESCE(transcript_attempts, 0) + 1,
-            transcript_error = NULL, transcript_next_at = NULL, ai_window = ?
+            transcript_error = NULL, transcript_next_at = NULL, ai_window = ?,
+            ai_overview_review = NULL, ai_overview_review_rule = NULL, ai_overview_review_user = NULL
             WHERE clip_id = ? AND ai_window IS NOT NULL AND ai_window <> ?`, [window, clipId, window]);
         if (r && r.changes) return true;
     }
@@ -1187,7 +1189,9 @@ async function setVodAiOverview(vodId, text) {
     // Store the FULL overview alongside the derived short — the card expander swaps
     // the short teaser for this full text, so losing it makes expansion pointless.
     const full = (text || '').trim() || null;
-    return await run('UPDATE vod_ai_state SET ai_overview = ?, ai_overview_short = ? WHERE vod_id = ?', [full, _shortOverview(text), vodId]);
+    // A summary held for moderator review (migration 0088) gets no AI overview from any path until staff decide.
+    return await run(`UPDATE vod_ai_state SET ai_overview = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview END,
+        ai_overview_short = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_short END WHERE vod_id = ?`, [full, _shortOverview(text), vodId]);
 }
 async function setClipAiOverview(clipId, { overview = null, transcript = null, segments = null }) {
     void transcript; // full transcript text lives in the segments JSON now
@@ -1197,7 +1201,10 @@ async function setClipAiOverview(clipId, { overview = null, transcript = null, s
     // the same statement): an overview-only update leaves the stored transcript
     // -- and its valid retry proof -- untouched.
     const clearProof = Array.isArray(segments) ? ', ai_transcript_generation = NULL, ai_proof_attempt = NULL, ai_proof_plan = NULL, ai_proof_stamp = NULL, ai_proof_object_id = NULL, ai_analyzed_sha256 = NULL' : '';
-    return await run(`UPDATE clip_ai_state SET ai_overview = ?, ai_overview_short = ?, ai_transcript_json = COALESCE(?, ai_transcript_json)${clearProof} WHERE clip_id = ?`,
+    // A summary held for moderator review (migration 0088) gets no AI overview from any path; its transcript still lands.
+    return await run(`UPDATE clip_ai_state SET ai_overview = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview END,
+        ai_overview_short = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_short END,
+        ai_transcript_json = COALESCE(?, ai_transcript_json)${clearProof} WHERE clip_id = ?`,
         [full, _shortOverview(overview), _segJson(segments), clipId]);
 }
 function _segJson(segments) {
@@ -1259,6 +1266,54 @@ async function setClipTranscriptWithProof(clipId, transcript, segments, attemptN
         [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null),
             attemptNo, proof ? proof.plan : null, proof ? proof.stamp : null, proof ? proof.objectId : null, attemptNo, analyzedHash || null, clipId, attemptNo]);
 }
+/**
+ * Hold a refused summary for moderator review on the recording's AI state row (migration 0088). With `attempt` the
+ * write is guarded like the transcript's: it lands only while that analysis generation (a VOD's also by its frozen
+ * token) still owns the row, so a stale result holds nothing. The first hold of the current content keeps its review
+ * id, line and channel; a replay of that content finds it and keeps it. → { review, rule, user_id, fresh } or null
+ * (stale). Throws when the write fails: the caller publishes nothing and retries.
+ */
+async function holdOverviewReview(kind, id, { review, rule, userId = null, attempt = null, token = null }) {
+    const clip = kind === 'clip';
+    const table = clip ? 'clip_ai_state' : 'vod_ai_state';
+    const col = clip ? 'clip_id' : 'vod_id';
+    if (clip) await _ensureClipAiState(id); else await _ensureVodAiState(id);
+    const params = [review, rule, userId, id];
+    let guard = '';
+    if (attempt != null) {
+        guard = ' AND COALESCE(transcript_attempts, 0) = ?';
+        params.push(attempt);
+        if (!clip) { guard += ' AND ai_generation_attempt = ? AND ai_generation_token = ?'; params.push(attempt, token); }
+    }
+    // SET reads the row as it was: a review already held keeps its id, line and channel.
+    const row = await get(`UPDATE ${table} SET ai_overview_review = COALESCE(ai_overview_review, ?),
+            ai_overview_review_rule = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_review_rule END,
+            ai_overview_review_user = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_review_user END
+        WHERE ${col} = ?${guard}
+        RETURNING ai_overview_review AS review, ai_overview_review_rule AS rule, ai_overview_review_user AS user_id`, params);
+    return row ? { review: row.review, rule: row.rule, user_id: row.user_id == null ? null : Number(row.user_id), fresh: row.review === review } : null;
+}
+/** Held summary reviews whose queue row is missing (a failed write): → [{ kind, id, review, rule, user_id }]. */
+async function getHeldReviewsWithoutFlag(limit = 20) {
+    const out = [];
+    for (const [kind, table, col] of [['vod', 'vod_ai_state', 'vod_id'], ['clip', 'clip_ai_state', 'clip_id']]) {
+        const rows = await all(`SELECT ${col} AS id, ai_overview_review AS review, ai_overview_review_rule AS rule, ai_overview_review_user AS user_id
+            FROM ${table} s WHERE ai_overview_review IS NOT NULL AND NOT EXISTS (SELECT 1 FROM transcript_flags f
+                WHERE f.source = '${kind}:' || s.${col} || '#' || s.ai_overview_review AND f.start_sec = -1)
+            ORDER BY ${col} LIMIT ?`, [limit]);
+        for (const r of rows) out.push({ kind, id: String(r.id), review: r.review, rule: r.rule, user_id: r.user_id == null ? null : Number(r.user_id) });
+    }
+    return out;
+}
+/** The review each recording holds now ('vod'|'clip', ids) → Map '<kind>:<id>' → review id. */
+async function getHeldReviews(kind, ids) {
+    const nums = [...new Set((ids || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 200);
+    if (!nums.length) return new Map();
+    const clip = kind === 'clip';
+    const rows = await all(`SELECT ${clip ? 'clip_id' : 'vod_id'} AS id, ai_overview_review AS review FROM ${clip ? 'clip_ai_state' : 'vod_ai_state'}
+        WHERE ${clip ? 'clip_id' : 'vod_id'} IN (${nums.map(() => '?').join(', ')}) AND ai_overview_review IS NOT NULL`, nums);
+    return new Map(rows.map((r) => [`${kind}:${r.id}`, r.review]));
+}
 /** Persist the generation proof captured for one transcript attempt (#692): the
  *  plan/stamp/proven object frozen at first submission, or NULLs for a generation
  *  that must never stamp. Survives restarts so a rejoined queued run loads exactly
@@ -1279,8 +1334,9 @@ async function getVodsNeedingOverview(limit = 4) {
     // Also re-queue rows whose short was truncated ('…') but whose full text was never
     // stored (older builds threw it away) — once regenerated, ai_overview is set and the
     // row drops out of the queue.
+    // A summary held for moderator review (migration 0088) is settled: asking again only meets the same refusal.
     return await all(`SELECT vod_id AS id, s.* FROM vod_ai_state s
-        WHERE (ai_overview IS NULL OR ai_overview = '')
+        WHERE (ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
           AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY vod_id DESC LIMIT ?`, [limit]);
@@ -1297,7 +1353,7 @@ function getVodsNeedingTimeline(limit = 1) {
 }
 async function getClipsNeedingOverview(limit = 4) {
     return await all(`SELECT clip_id AS id, s.* FROM clip_ai_state s
-        WHERE (ai_overview IS NULL OR ai_overview = '')
+        WHERE (ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
           AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY clip_id DESC LIMIT ?`, [limit]);
@@ -1324,12 +1380,15 @@ async function getClipsNeedingTranscript(limit = 2) {
 }
 // In AI mode one workflow fills both fields. The transcript retry schedule also
 // throttles failed overview attempts, including rows with an older transcript.
+// A summary held for moderator review (migration 0088) needs no overview: the row
+// comes back only while its transcript is missing (speech-to-text is retried on
+// its own schedule), never every tick for the same refusal.
 async function getMediaNeedingAiAnalysis(kind, limit = 6) {
     const clip = kind === 'clip';
     const table = clip ? 'clip_ai_state' : 'vod_ai_state';
     const id = clip ? 'clip_id' : 'vod_id';
     return await all(`SELECT ${id} AS id, s.* FROM ${table} s
-        WHERE (ai_overview IS NULL OR ai_overview = '' OR ai_transcript_json IS NULL)
+        WHERE (((ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL) OR ai_transcript_json IS NULL)
           AND (transcript_next_at IS NULL OR transcript_next_at <= ov_now())
           AND (transcript_status IS NULL OR transcript_status <> 'processing')
         ORDER BY ${id} DESC LIMIT ?`, [limit]);
@@ -5048,7 +5107,7 @@ module.exports = {
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
-    getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
+    holdOverviewReview, getHeldReviewsWithoutFlag, getHeldReviews, getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
     setClipGenerationProof, setClipTranscriptWithProof,
     bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
