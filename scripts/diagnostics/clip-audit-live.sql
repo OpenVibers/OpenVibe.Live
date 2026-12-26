@@ -71,4 +71,40 @@ SELECT 'streams_30d' AS section,
 FROM streams
 WHERE started_at::timestamptz >= now() - interval '30 days';
 
+-- 7. Historical backfill runs per day (the list in auto_clip_backfill_runs, last 120 runs): how many ran, the clips
+--    they cut, and how many VODs they refused as weak (below the score bar) or as a duplicate (a repeat of a used
+--    moment), apart, with every other refusal together. Counts only. No list yet gives no rows.
+WITH runs AS (
+    SELECT r
+    FROM app_state s,
+         LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.value::jsonb) = 'array'
+                                           THEN s.value::jsonb ELSE '[]'::jsonb END) r
+    WHERE s.key = 'auto_clip_backfill_runs' AND jsonb_typeof(r -> 'at') = 'number'
+), refusals AS (
+    SELECT to_char(to_timestamp((r->>'at')::double precision / 1000), 'YYYY-MM-DD') AS bucket, x.key AS reason,
+           CASE WHEN jsonb_typeof(x.value) = 'number' THEN (x.value #>> '{}')::numeric ELSE 0 END AS n
+    FROM runs, LATERAL jsonb_each(CASE WHEN jsonb_typeof(r -> 'rejected') = 'object' THEN r -> 'rejected' ELSE '{}'::jsonb END) x
+)
+SELECT 'auto_clip_backfill_runs_per_day' AS section, d.bucket, d.runs, d.clips,
+       COALESCE((SELECT sum(n) FROM refusals f WHERE f.bucket = d.bucket AND f.reason = 'weak'), 0) AS weak,
+       COALESCE((SELECT sum(n) FROM refusals f WHERE f.bucket = d.bucket AND f.reason = 'duplicate'), 0) AS duplicate,
+       COALESCE((SELECT sum(n) FROM refusals f WHERE f.bucket = d.bucket AND f.reason NOT IN ('weak', 'duplicate')), 0) AS other_refused
+FROM (SELECT to_char(to_timestamp((r->>'at')::double precision / 1000), 'YYYY-MM-DD') AS bucket,
+             count(*) AS runs,
+             sum(CASE WHEN jsonb_typeof(r -> 'made') = 'number' THEN (r->>'made')::numeric ELSE 0 END) AS clips
+      FROM runs GROUP BY 1) d
+ORDER BY d.bucket;
+
+-- 8. The same refusals by reason over all kept runs (weak, duplicate, explicit, protected, unsupported, no moment, …).
+SELECT 'auto_clip_backfill_refusals_by_reason' AS section, x.key AS reason,
+       sum(CASE WHEN jsonb_typeof(x.value) = 'number' THEN (x.value #>> '{}')::numeric ELSE 0 END) AS refusals,
+       count(*) AS runs
+FROM app_state s,
+     LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.value::jsonb) = 'array'
+                                       THEN s.value::jsonb ELSE '[]'::jsonb END) r,
+     LATERAL jsonb_each(CASE WHEN jsonb_typeof(r -> 'rejected') = 'object' THEN r -> 'rejected' ELSE '{}'::jsonb END) x
+WHERE s.key = 'auto_clip_backfill_runs'
+GROUP BY x.key
+ORDER BY x.key;
+
 COMMIT;

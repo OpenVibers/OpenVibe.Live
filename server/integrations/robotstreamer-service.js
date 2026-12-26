@@ -6,7 +6,7 @@ const WebSocket = require('ws');
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
 const delivery = require('../chat/chat-delivery');
-const { authenticateWs } = require('../auth/auth');
+const { authenticateWs, wsTokenAllows } = require('../auth/auth');
 
 const API_HOST = 'api.robotstreamer.com';
 const API_PORT = 443;
@@ -31,7 +31,7 @@ async function rsFollowUps(stream, username, rawUsername, message, avatar, id, w
                 chatterName: username,
                 externalChatterId: `rs:${username}`,
                 message,
-                messageId: id ? `ov-${id}` : undefined,
+                messageId: pc.chatMessageId(id),
                 avatarUrl: avatar || undefined,
                 // Placeholder letter from the REAL name — "[RS] name"
                 // would otherwise render "[" for every RS chatter.
@@ -195,9 +195,17 @@ class RobotStreamerService {
      * Returns count if fresh (<120s), otherwise 0.
      */
     getRsViewerCount(userId, managedStreamId = null) {
+        if (!this.hasRsViewerCount(userId, managedStreamId)) return 0;
+        return this._rsViewerCounts.get(`${userId}:${managedStreamId || 0}`).count;
+    }
+
+    /**
+     * Whether RobotStreamer answered this slot's count in the last 120 s. Without one, getRsViewerCount's 0 is
+     * unknown, not nobody watching there (W3-USAGE-02 review: viewer-totals called such a total complete).
+     */
+    hasRsViewerCount(userId, managedStreamId = null) {
         const cached = this._rsViewerCounts.get(`${userId}:${managedStreamId || 0}`);
-        if (!cached || Date.now() - cached.fetchedAt > 120000) return 0;
-        return cached.count;
+        return !!cached && Date.now() - cached.fetchedAt <= 120000;
     }
 
     sanitizeIntegration(row, extras = {}) {
@@ -219,7 +227,6 @@ class RobotStreamerService {
                 // Whether the server relays the video (a property of this server, not of a row):
                 // the broadcast page needs it even before a slot has a RobotStreamer row.
                 passthrough: this._passthroughEnabledFor(null),
-                ...extras,
             };
         }
 
@@ -237,6 +244,7 @@ class RobotStreamerService {
             owner_name: row.owner_name || '',
             last_validated_at: row.last_validated_at || null,
             available_robots: extras.available_robots || [],
+            robot_list_available: extras.robot_list_available ?? null,
             passthrough: this._passthroughEnabledFor(row),
         };
     }
@@ -264,16 +272,32 @@ class RobotStreamerService {
     }
 
     normalizeRobotInput(input) {
-        const raw = String(input || '').trim();
-        if (!raw) return '';
+        if (typeof input !== 'string' && !Number.isSafeInteger(input)) return '';
+        const raw = String(input).trim();
+        if (/^\d{1,12}$/.test(raw) && Number(raw) > 0) return raw;
+        let pathname = raw.split(/[?#]/, 1)[0];
+        if (/^https?:\/\//i.test(raw)) {
+            try {
+                const url = new URL(raw);
+                if (url.username || url.password) return '';
+                pathname = url.pathname;
+            } catch { return ''; }
+        }
+        // Only the complete /robot/<id> segment is an ID. The URL itself is
+        // never fetched; validateConfiguration still verifies ownership with RS.
+        const route = /^\/?robot\/(\d{1,12})\/?$/i.exec(pathname);
+        return route && Number(route[1]) > 0 ? route[1] : '';
+    }
 
-        const urlMatch = raw.match(/robot\/(\d+)/i);
-        if (urlMatch) return urlMatch[1];
-
-        const idMatch = raw.match(/^(\d{1,12})$/);
-        if (idMatch) return idMatch[1];
-
-        return raw.replace(/[^0-9]/g, '');
+    submittedRobotId(payload) {
+        let target = '';
+        for (const input of [payload.robot_input, payload.robot_id]) {
+            if (input == null || (typeof input === 'string' && !input.trim())) continue;
+            const id = this.normalizeRobotInput(input);
+            if (!id || (target && id !== target)) throw new Error('Enter a valid RobotStreamer robot ID or stream URL.');
+            target = id;
+        }
+        return target;
     }
 
     decodeToken(token) {
@@ -286,25 +310,6 @@ class RobotStreamerService {
         } catch {
             return null;
         }
-    }
-
-    extractAvailableRobots(pageData) {
-        const robots = [];
-        const seen = new Set();
-        for (const owner of pageData?.robots || []) {
-            for (const robot of owner?.robots || []) {
-                const robotId = String(robot.robot_id || '').trim();
-                if (!robotId || seen.has(robotId)) continue;
-                seen.add(robotId);
-                robots.push({
-                    robot_id: robotId,
-                    robot_name: robot.robot_name || `Robot ${robotId}`,
-                    status: robot.status || 'offline',
-                    viewers: Number(robot.viewers || 0),
-                });
-            }
-        }
-        return robots;
     }
 
     parseEndpoints(pageData) {
@@ -323,7 +328,7 @@ class RobotStreamerService {
         return endpoints;
     }
 
-    async robotPageLoad(token, robotId) {
+    async robotPageLoad(token, robotId, { signal } = {}) {
         const body = JSON.stringify({
             token,
             robot_id: robotId,
@@ -336,6 +341,7 @@ class RobotStreamerService {
                 port: API_PORT,
                 path: '/v1/robot_page_load',
                 method: 'POST',
+                signal,
                 headers: {
                     'Content-Type': 'application/json',
                     'Content-Length': Buffer.byteLength(body),
@@ -372,7 +378,7 @@ class RobotStreamerService {
      * the token inside the JSON body (no Authorization header), so this is reused by
      * login/get_user_settings the same way robotPageLoad works.
      */
-    async _rsApiPost(apiPath, payload) {
+    async _rsApiPost(apiPath, payload, { signal } = {}) {
         const body = JSON.stringify(payload);
         return new Promise((resolve, reject) => {
             const req = https.request({
@@ -380,6 +386,7 @@ class RobotStreamerService {
                 port: API_PORT,
                 path: apiPath,
                 method: 'POST',
+                signal,
                 headers: {
                     'Content-Type': 'application/json',
                     'Content-Length': Buffer.byteLength(body),
@@ -422,43 +429,79 @@ class RobotStreamerService {
         const token = String(login.token);
         const resolvedName = login.user_name || name;
 
-        let streamKey = '';
-        const robots = [];
+        const account = { user_name: resolvedName, user_id: String(login.user_id ?? '') };
+        return { token, ...account, ...await this.getAccountRobots(token, account) };
+    }
+
+    async getAccountRobots(token, { user_name, robotId, pageData, signal } = {}) {
+        let settings;
         try {
-            const settings = await this._rsApiPost('/v1/get_user_settings', { user_name: resolvedName, token });
-            streamKey = String(settings?.stream_key || '');
-            for (const raw of (settings?.robots || [])) {
-                const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
-                if (!robot || robot.robot_id === undefined || robot.robot_id === null) continue;
-                robots.push({
-                    robot_id: String(robot.robot_id),
-                    robot_name: robot.robot_name || `Robot ${robot.robot_id}`,
-                    video_type: robot.video_type || '',
-                    status: 'offline',
-                    viewers: 0,
-                });
+            // The visible robot owner is only the username hint for the authenticated settings
+            // request. It does not show that a pasted token belongs to that account.
+            if (!user_name && robotId) pageData ??= await this.robotPageLoad(token, robotId, { signal });
+            const userName = String(user_name || pageData?.title_data?.owner_name || '').trim();
+            if (userName) {
+                settings = await this._rsApiPost('/v1/get_user_settings', { user_name: userName, token }, { signal });
             }
         } catch (err) {
-            // Non-fatal: the token is still valid even if the settings lookup hiccups.
             console.warn('[RobotStreamer] get_user_settings failed:', err.message);
         }
-
+        const rawRobots = settings && (settings.status == null || settings.status === 'ok' || settings.status === true)
+            && (!settings.error || (Array.isArray(settings.error) && !settings.error.length))
+            && Array.isArray(settings.robots) ? settings.robots : null;
+        const robots = new Map();
+        let targetRobot;
+        for (let i = 0; i < (rawRobots?.length || 0); i++) {
+            // The picker is capped; manual entry can still select any verified account robot.
+            if (i >= 100 && (!robotId || targetRobot)) break;
+            const raw = rawRobots[i];
+            const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
+            const id = String(robot?.robot_id ?? '').trim();
+            if (!/^\d+$/.test(id) || (i >= 100 && id !== robotId)) continue;
+            const candidate = { robot_id: id, robot_name: robot.robot_name || `Robot ${id}`,
+                video_type: robot.video_type || '', status: 'unknown', viewers: null };
+            if (id === robotId) targetRobot = candidate;
+            if (i < 100) robots.set(id, candidate);
+        }
+        if (robots.size || targetRobot) {
+            try {
+                const firstRobotId = robots.keys().next().value || targetRobot?.robot_id;
+                const page = pageData ?? await this.robotPageLoad(token, firstRobotId, { signal });
+                for (const owner of Array.isArray(page?.robots) ? page.robots.slice(0, 1000) : []) {
+                    for (const listed of Array.isArray(owner?.robots) ? owner.robots.slice(0, 100) : []) {
+                        const id = String(listed?.robot_id ?? '');
+                        const robot = robots.get(id) || (id === robotId ? targetRobot : null);
+                        if (!robot) continue;
+                        const status = String(listed.status || '').toLowerCase();
+                        if (status !== 'online' && status !== 'offline') continue;
+                        robot.status = status;
+                        if (Number.isSafeInteger(listed.viewers) && listed.viewers >= 0) robot.viewers = listed.viewers;
+                    }
+                }
+            } catch (err) {
+                console.warn('[RobotStreamer] robot availability lookup failed:', err.message);
+            }
+        }
         return {
-            token,
-            user_name: resolvedName,
-            user_id: login.user_id != null ? String(login.user_id) : '',
-            stream_key: streamKey,
-            robots,
+            robot_list_available: !!rawRobots && (rawRobots.length === 0 || robots.size > 0 || !!targetRobot),
+            robots: [...robots.values()],
+            targetRobot,
         };
+    }
+
+    isSameAccount(row, account) {
+        if (row?.owner_id && account.user_id) return String(row.owner_id) === String(account.user_id);
+        return !!row?.owner_name && !!account.user_name &&
+            row.owner_name.toLowerCase() === account.user_name.toLowerCase();
     }
 
     /**
      * Check a token + robot against robotstreamer.com. `opts.beforeUpstream()` runs only when the
-     * outbound call is about to happen (after the input checks), so a caller can bound real sign-in
+     * outbound calls are about to happen (after the input checks), so a caller can bound real sign-in
      * attempts there; it throws to refuse. A refusal payload from RobotStreamer (`{ error }`, or no
      * object at all) is a failed validation, never an empty success.
      */
-    async validateConfiguration({ token, robotInput }, opts = {}) {
+    async validateConfiguration({ token, robotInput, existing, login }, opts = {}) {
         const resolvedToken = String(token || '').trim();
         const robotId = this.normalizeRobotInput(robotInput);
         if (!resolvedToken) throw new Error('RobotStreamer token is required');
@@ -469,39 +512,52 @@ class RobotStreamerService {
         if (!pageData || typeof pageData !== 'object' || pageData.error) {
             throw new Error('RobotStreamer refused this token and robot — check them and try again');
         }
-        const tokenPayload = this.decodeToken(resolvedToken) || {};
-        const endpoints = this.parseEndpoints(pageData);
         const titleData = pageData?.title_data || {};
+        const savedToken = existing?.token === resolvedToken;
+        // A signed-in account comes from the provider's verified login. For a pasted
+        // cookie (opaque or JWT), only its authenticated settings can prove membership.
+        const userName = login?.user_name || titleData.owner_name || (savedToken ? existing.owner_name : '');
+        const listing = login || await this.getAccountRobots(resolvedToken, { user_name: userName, robotId, pageData });
+        const listed = listing.targetRobot || listing.robots.find(robot => robot.robot_id === robotId);
+        const fitsLogin = !login || (!titleData.owner_id && !titleData.owner_name) || this.isSameAccount(titleData, login);
+        const goodPage = pageData && (pageData.status == null || pageData.status === 'ok' || pageData.status === true);
+        if (!goodPage || !fitsLogin || !listing.robot_list_available || !listed) {
+            throw new Error(listing.robot_list_available
+                ? 'Choose a robot that belongs to this RobotStreamer account'
+                : 'RobotStreamer could not verify the account’s robot list. Try again.');
+        }
 
+        const endpoints = this.parseEndpoints(pageData);
         return {
             fields: {
                 token: resolvedToken,
                 robot_id: robotId,
-                owner_id: String(titleData.owner_id || tokenPayload.user_id || '').trim(),
-                stream_name: titleData.robot_name || '',
-                owner_name: titleData.owner_name || tokenPayload.user_name || '',
+                owner_id: String(login?.user_id || titleData.owner_id || '').trim(),
+                stream_name: titleData.robot_name || listed?.robot_name || '',
+                owner_name: userName || '',
                 chat_url: endpoints.chat_url || '',
                 control_url: endpoints.control_url || '',
                 rtc_sfu_url: endpoints.rtc_sfu_url || '',
                 last_validated_at: new Date().toISOString(),
             },
-            availableRobots: this.extractAvailableRobots(pageData),
+            availableRobots: listing.robots.includes(listed) ? listing.robots : [...listing.robots.slice(0, 99), listed],
+            robotListAvailable: listing.robot_list_available,
         };
     }
 
     /**
      * Save a slot's settings. RobotStreamer is asked again only when something it must check
-     * changed: a new token, a different robot, or enabling a slot that is not configured yet.
+     * changed: a submitted token, a different robot, or enabling a slot that is not configured yet.
      * Both settings forms resend the slot's current robot ID with every save, so an unchanged
-     * token or robot is a metadata save (enabled / mirror_chat), not a validation, unless the
-     * slot stays enabled with a pair never checked (no last_validated_at: Login stored a new token).
-     * `opts.revalidate` forces the check (the login route, which has just stored a fresh token);
+     * robot is a metadata save (enabled / mirror_chat), not a validation. (A sign-in to another
+     * account clears the slot's robot, so its next enabling save is a check.)
      * `opts.beforeUpstream` is passed to validateConfiguration. `validated` says whether the
      * check ran: `integration.available_robots` is only meaningful when it did.
      */
     async upsertIntegration(userId, payload = {}, managedStreamId = null, opts = {}) {
         const slotId = managedStreamId || null;
         if (!slotId) throw new Error('Choose a stream slot: RobotStreamer is set up per stream slot');
+        const providedRobot = this.submittedRobotId(payload);
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         const updates = {
             enabled: normalizeBoolean(payload.enabled, existing ? !!existing.enabled : false) ? 1 : 0,
@@ -509,28 +565,31 @@ class RobotStreamerService {
         };
 
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
-        const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
-        const needsValidation = !!opts.revalidate
-            || (!!providedToken && providedToken !== String(existing?.token || ''))
-            || (!!providedRobot && providedRobot !== String(existing?.robot_id || ''))
+        // Broadcaster and older clients echo the saved target when changing only preferences.
+        // Do not make those writes wait for the roster; a submitted token or new target still must validate.
+        const needsValidation = !!providedToken
+            || (!!providedRobot && providedRobot !== existing?.robot_id)
             || (!existing && updates.enabled)
-            || (!!updates.enabled && (!existing?.token || !existing?.robot_id || !existing?.last_validated_at));
+            || (!!updates.enabled && (!existing?.token || !existing?.robot_id));
 
         let availableRobots = [];
+        let robotListAvailable = null;
         if (needsValidation) {
             const validated = await this.validateConfiguration({
                 token: providedToken || existing?.token,
                 robotInput: providedRobot || existing?.robot_id,
+                existing,
             }, { beforeUpstream: opts.beforeUpstream });
             Object.assign(updates, validated.fields);
             availableRobots = validated.availableRobots;
+            robotListAvailable = validated.robotListAvailable;
         }
 
         const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
         return {
             row,
             validated: needsValidation,
-            integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),
+            integration: this.sanitizeIntegration(row, { available_robots: availableRobots, robot_list_available: robotListAvailable }),
         };
     }
 
@@ -539,7 +598,7 @@ class RobotStreamerService {
         if (!slotId) return null;   // per slot only: there is no account-level row to refresh
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         if (!existing?.token || !existing?.robot_id) return existing;
-        const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
+        const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id, existing });
         return await db.upsertRobotStreamerIntegration(userId, {
             ...validated.fields,
             enabled: existing.enabled,
@@ -795,7 +854,8 @@ class RobotStreamerService {
         const user = await authenticateWs(authToken);
         const stream = Number.isFinite(streamId) ? await db.getStreamById(streamId) : null;
 
-        if (!user || !stream || stream.user_id !== user.id) {
+        // Publishing is a stream write: an API token needs its `stream` scope (auth.wsTokenAllows).
+        if (!user || !wsTokenAllows(user, 'stream') || !stream || stream.user_id !== user.id) {
             socket.destroy();
             return true;
         }

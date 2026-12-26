@@ -74,7 +74,9 @@ async function _wsLoadManagedStreams() {
         // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;
-        _wsState.accountVis = { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' };
+        _wsState.channelKnown = !!ch;   // a failed read keeps {}: the AI card leaves out what it cannot know
+        // Unknown after a failed read: the menus then say "Account default" without guessing Public.
+        _wsState.accountVis = ch ? { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' } : null;
     } catch {
         _wsState.managedStreams = [];
     }
@@ -83,9 +85,9 @@ async function _wsLoadManagedStreams() {
 const _WS_VIS_NAME = { public: 'Public', unlisted: 'Unlisted (link only)', private: 'Private' };
 /** A slot's visibility menu: "Account default (…)" first (the slot follows the account), then its own choices. */
 function _wsVisOptions(own, kind) {
-    const account = (_wsState.accountVis && _wsState.accountVis[kind]) || 'public';
+    const account = _wsState.accountVis && _WS_VIS_NAME[_wsState.accountVis[kind]];
     const mine = own || '';
-    return [['', `Account default (${_WS_VIS_NAME[account] || 'Public'})`], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
+    return [['', account ? `Account default (${account})` : 'Account default'], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
         .map(([v, label]) => `<option value="${v}" ${mine === v ? 'selected' : ''}>${esc(label)}</option>`).join('');
 }
 
@@ -113,6 +115,7 @@ function _wsRenderSidebar() {
                 <i class="fa-solid fa-${_glMethodIcon(method, ms.browser_mode)}" aria-hidden="true"></i>
                 <span class="gl-slot-name">${esc(ms.title || 'Untitled')}</span>
                 ${isLive ? '<span class="gl-slot-live"><span class="gl-slot-live-dot" aria-hidden="true"></span>Live</span>' : ''}
+                ${ms.unlisted ? '<span class="gl-unlisted-chip">Unlisted</span>' : ''}
             </button>`;
     }).join('') + add;
 }
@@ -313,8 +316,9 @@ function _wsRenderPanel() {
     // Determine browser submode from managed stream or profile
     const browserMode = ms.browser_mode || p.browserMode || 'camera';
 
+    // An unlisted slot's address is its name only (its number counts up): none to show until the save names it.
     const link = currentUser?.username
-        ? `OpenVibe.Live${channelPath(_glAddressName(currentUser), ms.slug || ms.id)}`
+        ? (ms.slug || !ms.unlisted ? `OpenVibe.Live${channelPath(_glAddressName(currentUser), ms.slug || ms.id)}` : '')
         : (ms.slug ? `OpenVibe.Live/${ms.slug}` : `Stream #${ms.id}`);
     const isBrowser = method === 'browser';
     const endpoint = `            <div class="bc-ws-endpoint-section">
@@ -353,6 +357,7 @@ function _wsRenderPanel() {
             <div class="bc-ws-live-banner">
                 <div class="bc-ws-live-banner-left">
                     <span class="bc-live-badge"><i class="fa-solid fa-circle"></i> LIVE</span>
+                    <span class="gl-unlisted-chip" id="gl-live-unlisted" ${ms.unlisted ? '' : 'hidden'}>Unlisted</span>
                     <div class="bc-ws-uptime-wrap">
                         <i class="fa-solid fa-clock"></i>
                         <span id="bc-ws-uptime">${liveSessionId ? _wsFormatUptime(liveSessionData?.startedAt) : ''}</span>
@@ -505,6 +510,8 @@ function _wsRenderPanel() {
                      _goLiveMediaProblem): the cause, and what can be pressed. No stream was made. -->
                 <div class="gl-fix" id="gl-golive-fix" role="alert" hidden></div>
 
+                <!-- The AI card for someone who has never streamed (_glAiIntroLoad): before Go live, never over it. -->
+                <section class="gl-ai-intro" id="gl-ai-intro" aria-labelledby="gl-ai-intro-title" hidden></section>
                 <div class="gl-go-bar" id="gl-go-bar">
                 <button class="btn btn-primary btn-lg bc-ws-golive-btn${browserMode !== 'screen' && !window._glCameraAllowed ? ' is-waiting' : ''}"
                     onclick="goLiveFromWorkspace()" id="bc-ws-golive-btn">
@@ -526,6 +533,7 @@ function _wsRenderPanel() {
             </div>
             ` : `
             ${_glAppPickHTML(method)}
+            ${liveSessionId ? '' : '<section class="gl-ai-intro" id="gl-ai-intro" aria-labelledby="gl-ai-intro-title" hidden></section>'}
             <div class="gl-wait" id="bc-ws-golive-section"${liveSessionId ? ' style="display:none"' : ''}>
                 <span class="gl-wait-dot" aria-hidden="true"></span>
                 <div>
@@ -565,11 +573,11 @@ function _wsRenderPanel() {
                 <div class="gl-switches" role="group" aria-label="Who sees what">
                     <label class="ovk-set-row ovk-set-switch">
                         <span class="ovk-set-text"><b>AI summary in your About</b><small>The AI's write-up of your past streams, beside your own words</small></span>
-                        <input type="checkbox" class="ovk-switch" id="gl-ai-about" role="switch" ${_glChannelFlag('ai_about') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_about', this)">
+                        <input type="checkbox" class="ovk-switch" id="gl-ai-about" data-gl-flag="ai_about" role="switch" ${_glChannelFlag('ai_about') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_about', this)">
                     </label>
                     <label class="ovk-set-row ovk-set-switch">
                         <span class="ovk-set-text"><b>AI Moments from your streams</b><small>Highlights the AI finds and posts; off leaves it to your own clips</small></span>
-                        <input type="checkbox" class="ovk-switch" id="gl-ai-moments" role="switch" ${_glChannelFlag('ai_moments') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_moments', this)">
+                        <input type="checkbox" class="ovk-switch" id="gl-ai-moments" data-gl-flag="ai_moments" role="switch" ${_glChannelFlag('ai_moments') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_moments', this)">
                     </label>
                 </div>
                 </div>
@@ -584,7 +592,7 @@ function _wsRenderPanel() {
                     <div id="bc-ws-restream-list" class="bc-ws-restream-list">
                         <div class="bc-ws-loading">Loading your destinations…</div>
                     </div>
-                    <button class="btn btn-small btn-outline" style="margin-top:8px" onclick="_wsAddRestreamDest()">
+                    <button id="ws-add-restream-destination" class="btn btn-small btn-outline" style="margin-top:8px" onclick="_wsAddRestreamDest()">
                         <i class="fa-solid fa-plus"></i> Add Destination
                     </button>
                 </div>
@@ -807,11 +815,11 @@ function _wsRenderPanel() {
                 <!-- Chat Overlay -->
                 <details class="gl-fold">
                     <summary><i class="fa-solid fa-closed-captioning" aria-hidden="true"></i><span class="bc-sum-title">Chat overlay</span><small class="bc-sum-val">An OBS browser source</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
-                    <div class="bc-ws-slot-settings-inner gl-ov" data-ov-base="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
+                    <div class="bc-ws-slot-settings-inner gl-ov" data-ov-base="${esc(_glOverlayBase(ms))}">
                         <p class="gl-ov-lede">A browser source for OBS: this slot's chat, restream chat included, over your stream.</p>
                         <div class="gl-ov-url">
                             <input type="text" readonly id="bc-ws-overlay-url" aria-label="Chat overlay address"
-                                value="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
+                                value="${esc(_glOverlayBase(ms))}" placeholder="Making your link\u2026">
                             <button type="button" class="gl-ov-btn" onclick="_wsCopyOverlayUrl()" title="Copy the address" aria-label="Copy the address"><i class="fa-solid fa-copy" aria-hidden="true"></i></button>
                             <button type="button" class="gl-ov-btn" onclick="_wsPreviewOverlay()" title="Open it" aria-label="Open the overlay"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></button>
                         </div>
@@ -886,6 +894,31 @@ function _wsRenderPanel() {
                 <details class="gl-fold" id="bc-ws-aiv-details">
                     <summary><i class="fa-solid fa-robot" aria-hidden="true"></i><span class="bc-sum-title">AI chat viewers</span><small class="bc-sum-val">For this slot</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
                     <div class="bc-ws-slot-settings-inner"><div id="bc-ws-aiv" data-ms="${ms.id}"><span class="muted">Loading…</span></div></div>
+                </details>
+
+                <!-- Who finds this stream (migration 0078) -->
+                <details class="gl-fold">
+                    <summary><i class="fa-solid fa-eye" aria-hidden="true"></i><span class="bc-sum-title">Who finds it</span><small class="bc-sum-val" id="gl-listed-sum">${_glListedSummary(ms)}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
+                    <div class="bc-ws-slot-settings-inner">
+                        <div class="bc-ws-row">
+                            <div class="form-group" style="flex:1">
+                                <label class="bc-toggle-label">
+                                    <input type="checkbox" id="bc-ws-unlisted" ${ms.unlisted ? 'checked' : ''}
+                                        onchange="_wsSlotSettingChanged()">
+                                    Unlisted
+                                </label>
+                                <div class="gl-unlisted-link" id="gl-unlisted-link" ${ms.unlisted ? '' : 'hidden'}>
+                                    <code id="gl-unlisted-url">${esc(_glUnlistedLink(ms) || 'Making your link\u2026')}</code>
+                                    <button type="button" class="btn btn-small" id="gl-unlisted-copy" onclick="_glCopyUnlistedLink()" ${_glUnlistedLink(ms) ? '' : 'disabled'}>
+                                        <i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link
+                                    </button>
+                                </div>
+                                <p class="muted" style="font-size:0.78rem;margin:4px 0 0">
+                                    Only people with the link can watch. It stays off the front page, your channel page and search, nobody is notified, and the AI takes a break (no titles, descriptions, transcript, moments or AI viewers). Restreams and chat keep going.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
                 </details>
 
                 <!-- VOD / Clips Settings -->
@@ -1015,6 +1048,7 @@ function _wsRenderPanel() {
 
     // AI viewers per-slot section (async; the panel HTML above only holds the placeholder).
     try { const aiv = document.getElementById('bc-ws-aiv'); if (aiv && window.aivRenderSlotSection) window.aivRenderSlotSection(aiv, aiv.dataset.ms); } catch { /* */ }
+    _glAiIntroLoad();
 }
 
 /* ── The setup's one screen: summaries and chips (broadcast-workspace.js _wsRenderPanel) ── */
@@ -1099,9 +1133,46 @@ function _glRecSummary(ms) {
     const openre = _wsState.openreRecording;
     if (openre?.protocol === 'jsmpeg' || openre?.supported === false) return 'JSMPEG: live only';
     if (openre) return { vod: 'VOD on OpenRe.Stream', clips: 'Clips only', none: 'Off on OpenRe.Stream' }[openre.mode] || 'Set on OpenRe.Stream';
-    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis && _wsState.accountVis.vod) || 'public'] || 'public';
+    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis ? _wsState.accountVis.vod || 'public' : '')] || 'follow your account';
     if (ms.slot_vod_recording_enabled === 0) return ms.slot_clip_recording_enabled === 0 ? 'Off' : 'Clips only';
     return `VODs ${vis}${ms.slot_clip_recording_enabled === 0 ? ' · no clips' : ' · clips on'}`;
+}
+
+function _glListedSummary(ms) { return ms.unlisted ? 'Unlisted, link only' : 'Everybody'; }
+
+/** The link an unlisted slot is watched at: by its saved name only. Its number counts up, so it is never the link
+ *  offered; a slot turned unlisted gets a name nobody can guess when it is saved (db.updateManagedStream). */
+function _glUnlistedLink(ms) {
+    const name = String((ms && ms.slug) || '').trim();
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : '';
+    if (!ms || !ms.unlisted || !name || !user || typeof channelPath !== 'function') return '';
+    return `${location.origin}${channelPath(user, name)}`;
+}
+
+function _glSyncUnlisted(ms) {
+    const box = document.getElementById('gl-unlisted-link');
+    if (box) box.hidden = !ms.unlisted;
+    const link = _glUnlistedLink(ms);
+    const url = document.getElementById('gl-unlisted-url');
+    if (url) url.textContent = link || 'Making your link\u2026';
+    const copy = document.getElementById('gl-unlisted-copy');
+    if (copy) copy.disabled = !link;
+    const chip = document.getElementById('gl-live-unlisted');
+    if (chip) chip.hidden = !ms.unlisted;
+}
+
+/** The chat overlay's address for OBS: the slot by its saved name, else its number. An unlisted slot opens by its name
+ *  only once it has one (the number counts up), so until the save names it there is no address to give OBS. */
+function _glOverlayBase(ms) {
+    const name = String((ms && ms.slug) || '').trim();
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : '';
+    if (!ms || (ms.unlisted && !name)) return '';
+    return `${location.origin}/overlay/chat/${encodeURIComponent(user)}/${encodeURIComponent(name || String(ms.id))}`;
+}
+
+function _glCopyUnlistedLink() {
+    const link = _glUnlistedLink(_wsState.selectedMs);
+    if (link) _wsCopyText(link, 'Link copied');
 }
 
 function _glWeatherSummary(ms) {
@@ -1120,6 +1191,11 @@ function _glSyncSummaries() {
     const howIcon = document.querySelector('#gl-how > summary > i:first-child');
     if (howIcon) howIcon.className = `fa-solid fa-${_glMethodIcon(method, mode)}`;
     set('gl-rec-sum', _glRecSummary(ms));
+    set('gl-listed-sum', _glListedSummary(ms));
+    _glSyncUnlisted(ms);
+    // The chat overlay's address follows the saved slot: unlisted, its number would leave OBS waiting for chat.
+    const ov = document.querySelector('.gl-ov');
+    if (ov) { ov.dataset.ovBase = _glOverlayBase(ms); _glOverlayUrl(); }
     set('gl-weather-sum', _glWeatherSummary(ms));
     const pc = document.getElementById('bc-ws-powerchat-relay');
     if (pc) set('gl-pc-sum', pc.checked ? 'Relaying chat' : 'Not relaying');
@@ -1128,10 +1204,11 @@ function _glSyncSummaries() {
     const slug = (document.getElementById('bc-slug')?.value ?? ms.slug ?? '').trim().toLowerCase();
     const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? _glAddressName(currentUser) : '';
     if (user && typeof channelPath === 'function') {
-        const words = `OpenVibe.Live${channelPath(user, slug || ms.id)}`;
+        // Unlisted with no name yet: no address (its number would not open it once the save names it).
+        const words = slug || !ms.unlisted ? `OpenVibe.Live${channelPath(user, slug || ms.id)}` : '';
         set('gl-link', esc(words));
         const a = document.getElementById('gl-link');
-        if (a && a.tagName === 'A') a.href = `https://${words}`;
+        if (a && a.tagName === 'A') { if (words) a.href = `https://${words}`; else a.removeAttribute('href'); }
     }
 }
 
@@ -1195,7 +1272,7 @@ function _glAutoTitlePaint() {
     btn.setAttribute('aria-checked', _glAuto.enabled ? 'true' : 'false');
     btn.classList.toggle('is-on', !!_glAuto.enabled);
     if (state) state.textContent = _glAuto.enabled
-        ? (_glAuto.v2 === true ? (_glAuto.mode === 'lock' ? 'locked' : 'auto') : `every ${_glAuto.every_minutes || 10} min`)
+        ? (_glAuto.v2 === true ? (_glAuto.mode === 'lock' ? 'locked' : 'auto') : 'on')
         : 'off';
     // With Auto title on there is no title to type (12-15, the owner of the Go Live page, the title box circled: "no input
     // on auto title, pure vibes"): the AI names the stream when it goes live and keeps it named. Off, the box is back with
@@ -1204,6 +1281,9 @@ function _glAutoTitlePaint() {
     if (row) row.classList.toggle('is-auto', !!_glAuto.enabled);
     const field = document.getElementById('bc-title');
     if (field) field.disabled = !!_glAuto.enabled;
+    // An open "Your style" panel follows the state too (turned on or off while it is open, or a save the server refused).
+    const offNote = document.querySelector('#gl-ideas .gl-auto-off-note');
+    if (offNote) offNote.hidden = !!_glAuto.enabled;
     _glAutoLivePaint();
 }
 
@@ -1284,15 +1364,23 @@ function _glAutoLivePaint() {
     const box = document.getElementById('gl-auto-live');
     if (!box) return;
     const live = !!(_glAuto && _glAuto.v2 === true && _glAuto.msId && _wsState.selectedMs && _wsState.selectedMs.id === _glAuto.msId && _wsIsManagedStreamLive(_glAuto.msId));
-    if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); return; }
+    if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); delete box.dataset.paintKey; return; }
+    const hist0 = Array.isArray(_glAuto.history) ? _glAuto.history : [];
+    // A repaint with nothing new (the 15 s poll) leaves the card as it is, so a focused Undo keeps its focus.
+    const key = JSON.stringify([_glAutoCurrentTitle(), _glAuto.mode, hist0.slice(0, 8).map((h) => (h ? [h.title, h.source, h.at, h.reason] : null))]);
+    if (!box.hidden && box.dataset.paintKey === key && box.childNodes.length) return;
+    const had = document.activeElement && box.contains(document.activeElement) && document.activeElement.classList.contains('gl-auto-undo')
+        ? document.activeElement.dataset.title : null;
     box.hidden = false;
+    box.replaceChildren();   // a repaint (the 15 s poll, a mode change) replaces the card, never stacks a second copy
+    box.dataset.paintKey = key;
     const make = (tag, cls, text) => {
         const n = document.createElement(tag);
         if (cls) n.className = cls;
         if (text != null) n.textContent = text;
         return n;
     };
-    const hist = Array.isArray(_glAuto.history) ? _glAuto.history : [];
+    const hist = hist0;
     const title = _glAutoCurrentTitle() || 'Untitled stream';
     const latest = hist[0] || null;
     const aiSet = !!(latest && latest.title === title && (latest.source === 'auto' || latest.source === 'start'));
@@ -1303,7 +1391,8 @@ function _glAutoLivePaint() {
     head.appendChild(titleWrap);
     head.appendChild(make('span', 'gl-auto-live-mode', _glAuto.mode === 'lock' ? 'Lock' : 'Auto'));
     box.appendChild(head);
-    box.appendChild(make('p', 'gl-auto-live-hint', 'Updates when the stream moves on'));
+    // Lock keeps the title (docs/auto-title-v2.md: a locked slot supersedes the AI), so only Auto says it updates.
+    box.appendChild(make('p', 'gl-auto-live-hint', _glAuto.mode === 'lock' ? 'Locked: the title stays until you change it' : 'Updates when the stream moves on'));
     const reason = hist.find((h) => h && h.reason);
     if (reason) {
         const p = make('p', 'gl-auto-live-reason');
@@ -1336,11 +1425,17 @@ function _glAutoLivePaint() {
             const ic = document.createElement('i');
             ic.className = 'ovk-i'; ic.setAttribute('data-ov-icon', 'undo'); ic.setAttribute('aria-hidden', 'true');
             undo.append(ic, document.createTextNode('Undo'));
+            undo.dataset.title = String(h.title);
             undo.addEventListener('click', () => _glAutoTitleUndo(h.title));
             li.appendChild(undo);
             list.appendChild(li);
         });
         if (list.childNodes.length) box.appendChild(list);
+    }
+    // A changed card: the focus goes back to the same title's Undo when it is still listed.
+    if (had != null) {
+        const again = [...box.querySelectorAll('.gl-auto-undo')].find((b) => b.dataset.title === had);
+        if (again) again.focus({ preventScroll: true });
     }
 }
 
@@ -1390,6 +1485,23 @@ async function _glAutoTitleSave(patch) {
     return r;
 }
 
+/** One history line's small print, from only the parts the server really sent: an old row without a source or a
+ * time shows neither (never "null" or a 1970 date). */
+function _glAutoHistoryMeta(h, words) {
+    const bits = [];
+    const src = h && typeof h.source === 'string' ? (words[h.source] || '') : '';
+    if (src) bits.push(src);
+    const d = h && h.at ? new Date(h.at) : null;
+    if (d && Number.isFinite(d.getTime()) && d.getTime() > 0) bits.push(d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }));
+    return bits.join(' · ');
+}
+
+/** What the legacy writer really does (server/streaming/auto-title.js runFor): it checks on a timer and changes the
+ * title only when the stream moved on; the streamer's own edit holds for two checks; past titles are style examples. */
+function _glAutoLegacyCheckLine(min) {
+    return `Every ${min} min it checks what you say, what the camera shows and your chat. It changes the title only when the stream moved on, and waits two checks after you edit the title yourself.`;
+}
+
 function _glAutoTitleLegacyHow() {
     const box = document.getElementById('gl-ideas');
     const how = document.getElementById('gl-auto-how');
@@ -1399,23 +1511,39 @@ function _glAutoTitleLegacyHow() {
     if (how) how.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (!open) return;
     const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter(Boolean)); return n; };
-    const area = el('textarea', { id: 'gl-auto-instructions', rows: 3, maxLength: 600, placeholder: 'How your titles should sound, e.g. "short and funny, always say what game", "Polish", "no emoji"', value: _glAuto.instructions });
-    const every = el('select', { id: 'gl-auto-every', 'aria-label': 'How often' });
-    [5, 10, 15, 30, 60].forEach((m) => every.append(el('option', { value: String(m), textContent: `every ${m} min`, selected: m === _glAuto.every_minutes })));
-    const save = el('button', { type: 'button', className: 'ovk-btn', textContent: 'Save' });
+    const area = el('textarea', { id: 'gl-auto-instructions', rows: 3, maxLength: 600, placeholder: 'How your titles should sound, e.g. "short and funny, always say what game", "Polish", "no emoji"', value: _glAuto.instructions || '' });
+    const every = el('select', { id: 'gl-auto-every' });
+    const cur = Number(_glAuto.every_minutes) || 10;
+    const mins = [5, 10, 15, 30, 60].includes(cur) ? [5, 10, 15, 30, 60] : [5, 10, 15, 30, 60, cur].sort((a, b) => a - b);
+    mins.forEach((m) => every.append(el('option', { value: String(m), textContent: `${m} min`, selected: m === cur })));
+    const checkLine = el('p', { className: 'gl-ideas-note gl-auto-check', textContent: _glAutoLegacyCheckLine(cur) });
+    every.addEventListener('change', () => { checkLine.textContent = _glAutoLegacyCheckLine(Number(every.value) || cur); });
+    const offLine = el('p', { className: 'gl-ideas-note gl-auto-off-note', textContent: 'Auto title is off. Save keeps these for when you turn it on.', hidden: !!_glAuto.enabled });
+    const save = el('button', { type: 'button', className: 'ovk-btn gl-auto-legacy-save', textContent: 'Save style' });
+    const slotId = _glAuto.msId;
     save.onclick = async () => {
-        try { await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) }); toast('Saved: Auto title writes your next title this way', 'success'); }
-        catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
+        try {
+            const r = await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) });
+            if (!r || !_glAuto || _glAuto.msId !== slotId) return;   // another slot was picked meanwhile
+            // The words follow what the server confirmed, not what this panel last showed.
+            offLine.hidden = !!r.enabled;
+            toast(r.enabled ? 'Saved: the next check uses this style.' : 'Saved. Auto title is still off.', 'success');
+        } catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
     };
-    const when = (iso) => { try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch { return ''; } };
     const words = { streamer: 'you', start: 'Auto title, at the start', auto: 'Auto title' };
-    const list = el('ol', { className: 'gl-auto-history' }, ...(_glAuto.history || []).slice(0, 8).map((h) => el('li', {}, el('b', { textContent: h.title }), el('small', { textContent: ` · ${words[h.source] || h.source} · ${when(h.at)}` }))));
+    const hist = (_glAuto.history || []).filter((h) => h && typeof h.title === 'string' && h.title.trim()).slice(0, 8);
+    const list = el('ol', { className: 'gl-auto-history' }, ...hist.map((h) => {
+        const meta = _glAutoHistoryMeta(h, words);
+        return el('li', {}, el('b', { textContent: h.title }), meta ? el('small', { textContent: ` · ${meta}` }) : null);
+    }));
     box.replaceChildren(
         el('label', { className: 'gl-auto-k', htmlFor: 'gl-auto-instructions', textContent: 'Your style, in your words' }), area,
-        el('div', { className: 'gl-auto-row' }, every, save),
-        el('p', { className: 'gl-ideas-note', textContent: 'It reads what you say, what the camera shows and your chat, and writes in the style of your past titles. When you go live it starts from those titles.' }),
-        (_glAuto.history || []).length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
-        (_glAuto.history || []).length ? list : null,
+        el('div', { className: 'gl-auto-row' }, el('label', { className: 'gl-auto-k', htmlFor: 'gl-auto-every', textContent: 'Check every' }), every, save),
+        checkLine,
+        el('p', { className: 'gl-ideas-note gl-auto-style-note', textContent: 'Your past titles show it your style. It writes a new title from them, not a copy of an old one.' }),
+        offLine,
+        hist.length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
+        hist.length ? list : null,
     );
 }
 
@@ -1424,10 +1552,14 @@ async function _glAutoTitleToggle(btn) {
     if (!_glAuto || !_glAuto.msId || (btn && btn.getAttribute('aria-busy') === 'true')) return;
     if (_glAuto.v2 !== true) {
         if (btn) btn.setAttribute('aria-busy', 'true');
+        const slotId = _glAuto.msId;
+        const want = !_glAuto.enabled;
         try {
-            await _glAutoTitleSave({ enabled: !_glAuto.enabled });
-            toast(_glAuto.enabled
-                ? `Auto title is on: the AI names your stream in your style when you go live, then keeps the name up to date every ${_glAuto.every_minutes || 10} minutes.`
+            const r = await _glAutoTitleSave({ enabled: want });
+            if (!r || !_glAuto || _glAuto.msId !== slotId) return;   // another slot was picked meanwhile
+            if (!!r.enabled !== want) toast(`Auto title is still ${r.enabled ? 'on' : 'off'}: it did not change.`, 'error');
+            else toast(r.enabled
+                ? `Auto title is on: it names your stream when you go live, then checks every ${r.every_minutes || 10} min and changes the title only when the stream moved on.`
                 : 'Auto title is off: write your own title.', 'info');
         } catch (err) { toast((err && err.message) || 'Could not change Auto title', 'error'); }
         finally { if (btn) btn.removeAttribute('aria-busy'); }
@@ -1449,7 +1581,7 @@ async function _glAutoTitleToggle(btn) {
             || !_wsState.selectedMs || _wsState.selectedMs.id !== slotId) return;
         _glAutoMerge(r);
         _glAutoTitlePaint();
-        toast('Auto title is off: write your own title.', 'info');
+        toast(_glAuto.enabled ? 'Auto title is still on: it did not change.' : 'Auto title is off: write your own title.', _glAuto.enabled ? 'error' : 'info');
     } catch (err) {
         if (seq === _glAutoLoadSeq && _glAuto === owner && _wsState.selectedMs && _wsState.selectedMs.id === slotId) {
             toast((err && err.message) || 'Could not change Auto title', 'error');
@@ -1688,7 +1820,9 @@ async function _glAutoSaveSheet(state) {
         _glAutoMerge(r);
         _glAutoTitlePaint();
         state.close();
-        toast(mode === 'lock' ? 'Saved: this title is locked.' : 'Saved: Auto title updates when the stream moves on.', 'success');
+        // The words follow the state the server confirmed (merged above), not the one this sheet asked for.
+        toast(!_glAuto.enabled ? 'Saved. Auto title is still off.'
+            : (_glAuto.mode === 'lock' ? 'Saved: this title is locked.' : 'Saved: Auto title updates when the stream moves on.'), 'success');
     } catch (err) {
         state.errBox.hidden = false;
         state.errBox.textContent = err && err.status === 409
@@ -1808,7 +1942,9 @@ function _glOverlayUrl() {
     if (size !== '32') q.set('fontsize', size);
     if (bg) q.set('bg', '0b0f17b3');
     if (!outline) q.set('shadow', '0');
-    input.value = box.dataset.ovBase + (q.toString() ? `?${q}` : '');
+    const base = box.dataset.ovBase || '';
+    input.value = base ? base + (q.toString() ? `?${q}` : '') : '';
+    box.querySelectorAll('.gl-ov-url .gl-ov-btn').forEach((b) => { b.disabled = !base; });
     const mv = document.getElementById('gl-ov-max-v'); if (mv) mv.textContent = max;
     const sv = document.getElementById('gl-ov-size-v'); if (sv) sv.textContent = `${size} px`;
 }
@@ -1829,12 +1965,107 @@ async function _glSetChannelFlag(kind, input) {
     try {
         await api('/streams/channel', { method: 'PUT', body });
         Object.assign(_wsState.channel = _wsState.channel || {}, body);
+        document.querySelectorAll(`input[data-gl-flag="${kind}"]`).forEach((el) => { el.checked = on; });
         toast(kind === 'ai_about' ? (on ? 'The AI summary shows in your About' : 'The AI summary is hidden from your About')
             : (on ? 'The AI may make Moments from your streams' : 'No AI Moments from your streams'), 'success');
     } catch (err) {
         input.checked = !on;
         toast((err && err.message) || 'Could not save that', 'error');
     } finally { input.disabled = false; }
+}
+
+/* The AI card (the owner, change list 11): someone who has never streamed sees what the AI does for them before the Go
+   live button, never over it, each row with the switch that already stores it (Details: AI Moments and the AI summary;
+   Recording: Record VODs; the AI viewers fold: /api/ai-viewers/config). Gone after the first stream or one press on Got
+   it, kept on the account (server/streaming/ai-intro.js). A read that fails shows no card, and no row it cannot know. */
+async function _glAiIntroLoad() {
+    const box = document.getElementById('gl-ai-intro');
+    const uid = currentUser && currentUser.id;
+    const msId = _wsState.selectedId;
+    if (!box || !uid || _glAiIntroDismissed.has(String(uid)) || _glAiIntroAnyLive()) return;
+    try { if (!(await api('/streams/ai-intro')).show) return; } catch { return; }
+    let aiv = null;
+    // Only a status that answered "not switched off" offers the row: a failed status ({ error }) is not "allowed".
+    try { const d = await api('/ai-viewers/config'); if (d.status && d.status.kill_switch === false) aiv = !!(d.config && d.config.enabled); } catch { aiv = null; }
+    // The answers can come late: the card re-drawn, another slot picked, the account switched, a stream started on any
+    // slot (and maybe ended again: _glAiIntroGone keeps that), or Got it pressed (its save may still be on the way, or
+    // have failed) while the panel was drawn again.
+    if (!box.isConnected || currentUser?.id !== uid || _glAiIntroDismissed.has(String(uid)) || _wsState.selectedId !== msId || _glAiIntroAnyLive()) return;
+    const flags = _wsState.channelKnown === true;   // the channel read failed: AI Moments and the summary are not known
+    const rec = document.getElementById('bc-ws-vod-recording');
+    const row = (title, line, attrs, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span>`
+        + `<input type="checkbox" class="ovk-switch" role="switch" ${attrs}${on ? ' checked' : ''}></label>`;
+    box.dataset.uid = String(uid);
+    box.innerHTML = `<div class="gl-ai-intro-head"><i data-ov-icon="spark" aria-hidden="true"></i><div>
+            <h3 id="gl-ai-intro-title">Your stream comes with AI</h3><p>Built in, ready for your first stream.</p></div></div>
+        <div class="gl-ai-intro-rows" role="group" aria-label="AI on your stream">
+            ${flags ? row('Clips of your best moments', 'The AI cuts what chat goes wild for and posts it', 'data-gl-flag="ai_moments" onchange="_glAiIntroSet(\'ai_moments\', this)"', _glChannelFlag('ai_moments')) : ''}
+            ${flags ? row('What they missed, written up', 'A write-up of your streams in your About', 'data-gl-flag="ai_about" onchange="_glAiIntroSet(\'ai_about\', this)"', _glChannelFlag('ai_about')) : ''}
+            ${rec ? row('Searchable streams', 'Kept with every word written out, so people find you', 'id="gl-ai-intro-rec" onchange="_glAiIntroSet(\'rec\', this)"', rec.checked) : ''}
+            ${aiv === null ? '' : row('AI viewers in a quiet chat', 'They watch and talk, so nobody walks into an empty room', 'data-aiv-enabled onchange="_glAiIntroSet(\'aiv\', this)"', aiv)}
+        </div>
+        <div class="gl-ai-intro-foot"><span>Change any time here or in your dashboard</span>
+            <button type="button" class="btn btn-outline gl-ai-intro-ok" onclick="_glAiIntroDone()">Got it</button></div>`;
+    box.hidden = false;
+}
+
+/** Got it on this page, per account: the panel is drawn again on every method or source pick, and the server may not
+    have the save yet (or it failed), so the card must not come back from a fresh "show". */
+const _glAiIntroDismissed = new Set();
+
+/** A stream on any slot, not only the one picked: one from this browser, or one the server lists live (another
+    device, OBS). Any of them is the first stream, and the card is for someone who has never streamed. */
+function _glAiIntroAnyLive() {
+    if (typeof broadcastState !== 'undefined' && broadcastState?.streams && broadcastState.streams.size) return true;
+    return !!(typeof window !== 'undefined' && window._bcMyLive && window._bcMyLive.length);
+}
+
+/** Called whenever the live state changes (updateWorkspaceLiveStatus, the server's live list in broadcast.js): live on
+    any slot, the card goes, and stays gone on this page after that stream ends too. */
+function _glAiIntroGone() {
+    if (!_glAiIntroAnyLive()) return;
+    if (typeof currentUser !== 'undefined' && currentUser && currentUser.id) _glAiIntroDismissed.add(String(currentUser.id));
+    document.getElementById('gl-ai-intro')?.remove();
+}
+
+/** A card drawn for one account never changes another's: after a switch it just goes. */
+function _glAiIntroMine() {
+    const box = document.getElementById('gl-ai-intro');
+    if (box && box.dataset.uid && String(currentUser?.id || '') === box.dataset.uid) return true;
+    if (box) box.remove();
+    return false;
+}
+
+async function _glAiIntroSet(kind, input) {
+    if (!_glAiIntroMine()) return;
+    if (kind === 'ai_about' || kind === 'ai_moments') return _glSetChannelFlag(kind, input);
+    if (kind === 'rec') {
+        const el = document.getElementById('bc-ws-vod-recording');
+        if (!el) { input.checked = !input.checked; return; }
+        el.checked = input.checked;
+        _wsSlotSettingChanged();
+        return;
+    }
+    const on = !!input.checked;
+    input.disabled = true;
+    try {
+        await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } });
+        document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = on; });
+        const fold = document.getElementById('bc-ws-aiv');
+        if (fold && window.aivRenderSlotSection) window.aivRenderSlotSection(fold, fold.dataset.ms);
+        toast(on ? 'AI viewers join your next stream' : 'No AI viewers on your channel', 'success');
+    } catch (err) {
+        input.checked = !on;
+        toast((err && err.message) || 'Could not save that', 'error');
+    } finally { input.disabled = false; }
+}
+
+async function _glAiIntroDone() {
+    if (!_glAiIntroMine()) return;   // the card goes first, so a second press finds none
+    _glAiIntroDismissed.add(String(currentUser.id));
+    document.getElementById('gl-ai-intro')?.remove();
+    try { await api('/streams/ai-intro/done', { method: 'POST', body: {} }); }
+    catch { toast('Hidden for now. We could not save that, so it may show again.', 'error'); }
 }
 
 /* Video quality with the kit's controls (12-11, the owner: "The video quality section looks terrible. Redo that design
@@ -2098,6 +2329,8 @@ async function _glPreviewStart(key) {
         _glPv.failed = '';
         // Test privately was pressed before the camera was on: it records now that the preview has it.
         if (_glT.pending) { const what = _glT.pending; _glT.pending = false; setTimeout(what === 'preview' ? _glPreviewOpen : _glTestPrivately, 400); }
+        // A private test is open (Flip or Settings reopened the camera): its Mic and Camera choices hold on the new one.
+        _glTestHold(stream);
         const box = document.getElementById('gl-preview');
         const v = document.getElementById('gl-preview-video');
         if (v) {
@@ -2122,6 +2355,8 @@ async function _glPreviewStart(key) {
         _glPv.failed = key;
         const failedBox = document.getElementById('gl-preview');
         if (failedBox) failedBox.dataset.state = 'failed';
+        // Preview was waiting for this camera: it did not open, so the button comes back now (the note says why).
+        if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
         const note = document.getElementById('gl-pv-note');
         if (note) note.textContent = err && err.name === 'NotReadableError' ? 'Another app is using the camera. Close it, then try again.'
             : 'The camera did not open. Choose another camera or turn it on again.';
@@ -2262,12 +2497,18 @@ function _glPreviewSync() {
     if (want !== _glPv.key && want !== _glPv.failed) _glPreviewStart(want);
 }
 
+/** Place the preview again: its size (a phone held sideways), then its controls clear of what is fixed over its foot. */
+function _glPreviewFit() {
+    _glPreviewSize();
+    _glPreviewLift();
+}
+
 /** A phone held sideways (broadcast.css, "A phone held sideways"): the preview is sticky in the left column. Its size comes
  *  from the real bars on the screen (12-21 review: a fixed guess let the Go Live bar cover it under a Stream health card
  *  or a slot row that wrapped, and at 1180 px a scrolled page put it behind the navbar): it sticks under the navbar (or the
  *  top of the box that scrolls it, whichever is lower) and ends above the Go Live bar wherever it sits now. Under a tall
  *  health card it is short at the top of the page and grows to its full height as the page scrolls it up to the navbar. */
-function _glPreviewFit() {
+function _glPreviewSize() {
     const pv = document.getElementById('gl-preview');
     if (!pv || !pv.style || typeof getComputedStyle !== 'function') return;
     const off = () => { pv.style.removeProperty('--gl-pv-h'); pv.style.removeProperty('--gl-pv-top'); pv.removeAttribute('data-no-room'); };
@@ -2301,6 +2542,61 @@ function _glPreviewFit() {
     pv.style.setProperty('--gl-pv-h', `${h}px`);
     // a sliver is no picture: hidden until the page scrolls it room
     pv.toggleAttribute('data-no-room', h < 48);
+}
+
+/** The preview's own controls (Flip, Lens, Mic, More) and its device chips stay where a thumb can reach them (plan 70,
+ *  12-23). On a phone held upright the Go Live bar is fixed at the bottom, and on the first screen it covered the
+ *  preview's lower edge, the controls with it (at 390x844 Flip sat 726-765 under the bar's 693-762). Now each group rides
+ *  up to the lowest edge nothing covers over its own columns: the top of whatever is fixed at the bottom there (the Go
+ *  Live bar, the app bar, the Go live dock, the Dock's bubble) or the screen's own edge (above a keyboard), never closer
+ *  than 64 px to the preview's top (its eye and "Camera on" stay clear); with no room for that they wait at its foot.
+ *  With nothing over the preview they sit at its foot as before. The lift is each group's own --gl-pv-lift (broadcast.css adds it to their bottom). */
+function _glPreviewLift() {
+    const pv = document.getElementById('gl-preview');
+    if (!pv || typeof getComputedStyle !== 'function' || typeof pv.querySelectorAll !== 'function') return;
+    const parts = [...pv.querySelectorAll('.gl-pv-controls, .gl-pv-chips')];
+    const set = (el, px) => {
+        if (!el.style || (parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0) === px) return;
+        if (px > 0) el.style.setProperty('--gl-pv-lift', `${px}px`);
+        else el.style.removeProperty('--gl-pv-lift');
+    };
+    if (!pv.isConnected || !pv.getClientRects().length) return parts.forEach((el) => set(el, 0));
+    const r = pv.getBoundingClientRect();
+    // what is fixed at the bottom of the screen now, in its lower half (a bubble moved to a top corner is not under them)
+    const covers = [];
+    for (const el of [document.getElementById('gl-go-bar'), document.querySelector('.ovnav-appbar'), document.getElementById('bcs-golive'), document.querySelector('.ovdk-pill')]) {
+        if (!el || !el.getClientRects().length) continue;
+        const css = getComputedStyle(el);
+        if (css.position !== 'fixed' || css.visibility === 'hidden') continue;
+        const b = el.getBoundingClientRect();
+        if (b.width && b.height && b.top + b.height / 2 > window.innerHeight / 2) covers.push(b);
+    }
+    const vv = window.visualViewport;
+    const screen = vv && vv.height > 0 ? vv.offsetTop + vv.height : window.innerHeight;
+    // the controls first (the actions), then the chips (readouts): a chip that would land on a control waits, hidden,
+    // until the page gives both room (a narrow card stacks the chips over the controls)
+    const placed = [];
+    for (const el of parts.sort((a, b) => Number(b.classList.contains('gl-pv-controls')) - Number(a.classList.contains('gl-pv-controls')))) {
+        if (el.classList.contains('gl-pv-chips')) el.removeAttribute('data-crowded');
+        if (!el.getClientRects().length) { set(el, 0); continue; }
+        const b = el.getBoundingClientRect();
+        const lifted = parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0;
+        let edge = screen;
+        for (const c of covers) if (c.right > b.left && c.left < b.right) edge = Math.min(edge, c.top);
+        // the most it may rise (its own height above the preview's foot, 64 px clear of the top), and what it needs; a
+        // group that cannot clear the edge stays at the foot, wholly under it: half a button over Go Live is a press on Go Live
+        const most = Math.max(0, Math.floor(r.height - 64 - (r.bottom - b.top - lifted)));
+        const need = Math.max(0, Math.ceil(r.bottom - edge));
+        const lift = need <= most ? need : 0;
+        const at = { left: b.left, right: b.right, top: b.top + lifted - lift, bottom: b.bottom + lifted - lift };
+        if (placed.some((o) => o.right > at.left && o.left < at.right && o.bottom > at.top && o.top < at.bottom)) {
+            el.setAttribute('data-crowded', '');
+            set(el, 0);
+            continue;
+        }
+        placed.push(at);
+        set(el, lift);
+    }
 }
 
 /** A field that types: the keyboard comes up for it (a list, a box to tick or a button opens none). */
@@ -2344,6 +2640,10 @@ function _glPreviewFitWatch() {
             document.addEventListener('scroll', fit, { capture: true, passive: true });
             document.addEventListener('focusin', (e) => _glKeyboardSync(e.target), true);
             document.addEventListener('focusout', (e) => _glKeyboardSync(e.relatedTarget || null), true);
+            // the preview's pop-in and a bar or a dock sliding in move them with no resize and no scroll
+            const moved = (e) => { if (e.target && typeof e.target.matches === 'function' && e.target.matches('#gl-preview, #gl-go-bar, .ovnav-appbar, #bcs-golive, .ovdk-pill')) _glPreviewLift(); };
+            document.addEventListener('animationend', moved, true);
+            document.addEventListener('transitionend', moved, true);
         }
         if (typeof ResizeObserver === 'function') w.ro = new ResizeObserver(fit);
         if (typeof MutationObserver === 'function' && document.documentElement) {
@@ -2437,6 +2737,20 @@ function _glTestType(audioOnly) {
 
 function _glTestLabel(text) { const l = document.getElementById('gl-test-label'); if (l) l.textContent = text; }
 
+/* Preview (or the recorded test) pressed before the camera was on turns it on (the press is the person's own) and opens
+   once the card has the picture. 12-12 new-account walk at 390: a phone with no camera kept "Turning on the camera…"
+   while the card already said there was none. Now a turn-on that failed (no camera, a refusal, no camera API here)
+   gives the button back at once, and the card's fix box says why; one that worked but brought no picture, after 8 s. */
+function _glTurnOnThen(what) {
+    const ask = {};
+    _glT.pending = what;
+    _glT.ask = ask;
+    _glTestLabel('Turning on the camera…');
+    const giveBack = () => { if (_glT.ask === ask && _glT.pending) { _glT.pending = false; _glTestLabel('Preview'); } };
+    Promise.resolve().then(() => requestMediaPermissions())
+        .then((on) => { if (on === false) giveBack(); else setTimeout(giveBack, 8000); }, giveBack);
+}
+
 /* ── Preview (12-15, the owner: "The preview and test features suck … it shows a cropped and not full preview and doesn't
    show you how the stream will look nor loads the streams controls and layout, instead its within this page itself …
    redo that make it nicer and more elegant and less confusing"). One button on every screen, full screen: what viewers
@@ -2453,15 +2767,12 @@ function _glPreviewOpen() {
         // Pressed before the camera was on: this press turns it on, and the preview opens once the card has the picture.
         const perm = document.getElementById('bc-perm-btn');
         if (!_glPreviewOff() && perm && perm.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT.pending) {
-            _glT.pending = 'preview';
-            _glTestLabel('Turning on the camera…');
-            Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
-                if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
-            }, 8000));
+            _glTurnOnThen('preview');
             return;
         }
         const note = document.getElementById('gl-pv-note');
-        if (note) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to see how viewers see you.' : 'Allow the camera and microphone below to see how viewers see you.';
+        // A camera that was allowed but did not open keeps its own words (which camera, another app), not "Allow … below".
+        if (note && !(_glPv.failed && note.textContent)) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to see how viewers see you.' : 'Allow the camera and microphone below to see how viewers see you.';
         return;
     }
     _glViewerPreview(stream);
@@ -2563,9 +2874,36 @@ const _GL_TEST_SECONDS = 30;
 let _glTS = null;   // { root, video, timer, left, meter, poll }
 const _glTestOnPhone = () => !!(window.matchMedia && window.matchMedia('(max-width: 760px), (pointer: coarse) and (max-height: 520px)').matches);
 
+/** The open private test's Mic and Camera choices on `stream`'s tracks (plan 71): they belong to the test, not to one
+ *  camera, so a camera opened again (Flip, Settings, a new lens) keeps them. Once Go live now is pressed they are the
+ *  studio's (carried), and a camera that finishes opening then stays on for the readiness check (going live applies
+ *  them before anything is sent). */
+function _glTestHold(stream) {
+    if (!_glTS || _glTS.going || !stream) return;
+    for (const t of stream.getAudioTracks()) t.enabled = !_glTS.micOff;
+    for (const t of stream.getVideoTracks()) t.enabled = !_glTS.camOff;
+}
+
+/** The test's Mic and Camera choices go live with it (plan 71): one turned off here stays off from the first frame
+ *  sent. They wait in the studio for the stream this slot starts (a refusal's Try again included) and become that
+ *  stream's own switches, so another stream live from this browser keeps its own. The tracks come back on here, on this
+ *  device only, so the readiness check sees the real camera (a disabled one reads as giving nothing); going live turns
+ *  them off again before the stream exists (broadcast.js bcStudio.keep). From here the test's switches are fixed
+ *  (going). False: no studio to carry them. */
+function _glTestCarry(ts) {
+    ts.going = true;
+    const studio = window.bcStudio;
+    if (!studio || typeof studio.carry !== 'function') return false;
+    studio.carry({ micOff: !!ts.micOff, camOff: !!ts.camOff, slot: typeof _wsState !== 'undefined' ? _wsState.selectedId : null });
+    if (_glPv.stream) _glPv.stream.getTracks().forEach((t) => { t.enabled = true; });
+    return true;
+}
+
 function _glTestStudio() {
     if (_glTS) { _glTestStudioEnd(); return; }
     const stream = _glPv.stream;
+    // A new test starts with both on: choices kept from an earlier test's refused Go live now are forgotten.
+    if (window.bcStudio && typeof window.bcStudio.carry === 'function') window.bcStudio.carry(null);
     const e = (tag, attrs = {}, ...kids) => {
         const n = document.createElement(tag);
         Object.entries(attrs).forEach(([k, v]) => { if (k === 'text') n.textContent = v; else if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v); });
@@ -2585,8 +2923,16 @@ function _glTestStudio() {
         e('div', { class: 'bcs-top-r' },
             e('span', { class: 'bcs-pill bcs-test-lvl', title: 'Your microphone', 'aria-label': 'Microphone level' }, ic('fa-microphone'), e('span', { class: 'bcs-test-lvl-bar' }, level)),
             e('button', { type: 'button', class: 'bcs-end', onclick: () => _glTestStudioEnd() }, 'End test')));
-    const track = (kind) => (_glPv.stream ? (kind === 'audio' ? _glPv.stream.getAudioTracks() : _glPv.stream.getVideoTracks())[0] : null);
-    const toggle = (kind, b) => { const t = track(kind); if (!t) return; t.enabled = !t.enabled; b.classList.toggle('is-off', !t.enabled); };
+    // The choice is the test's own (_glTS.micOff/camOff), held on whichever camera is open (_glTestHold).
+    const toggle = (kind, b) => {
+        // Going live already carries the choices made before the press: a later one (a key or a screen reader reaches the
+        // dimmed rail) would show Mic off while the stream goes out with the mic on.
+        if (!_glTS || _glTS.going) return;
+        const k = kind === 'audio' ? 'micOff' : 'camOff';
+        _glTS[k] = !_glTS[k];
+        _glTestHold(_glPv.stream);
+        b.classList.toggle('is-off', _glTS[k]);
+    };
     const rail = e('div', { class: 'bcs-rail', role: 'toolbar', 'aria-label': 'Test controls', 'aria-orientation': 'vertical' },
         btn('flip', 'fa-camera-rotate', 'Flip', () => _glPreviewControl('flip')),
         btn('mic', 'fa-microphone', 'Mic', (ev) => toggle('audio', ev.currentTarget)),
@@ -2597,11 +2943,12 @@ function _glTestStudio() {
     const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Your studio, privately' }, top, rail, e('div', { class: 'bcs-test-foot' }, note, go));
     document.body.append(video, root);
     document.body.classList.add('bc-testing');
-    _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0 };
+    _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0, micOff: false, camOff: false };
     // The picture follows the card's camera (Flip and Settings reopen it); mirrored as the preview is.
     const follow = () => {
         if (!_glTS) return;
         if (video.srcObject !== _glPv.stream) {
+            _glTestHold(_glPv.stream);
             video.srcObject = _glPv.stream || null;
             video.play().catch(() => {});
             if (_glTS.meter) { try { _glTS.meter(); } catch { /* */ } _glTS.meter = null; }
@@ -2645,6 +2992,8 @@ async function _glTestGoLive() {
         if (c.width && c.height) { c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); v.poster = c.toDataURL('image/jpeg', 0.72); }
     } catch { /* the frame could not be kept: the screen goes dark for a moment */ }
     v.srcObject = null;
+    _glTestCarry(ts);
+    const before = new Set(typeof broadcastState !== 'undefined' && broadcastState.streams ? broadcastState.streams.keys() : []);
     const pill = ts.root.querySelector('.bcs-test-pill');
     if (pill) pill.replaceChildren(Object.assign(document.createElement('span'), { className: 'bcs-live-dot' }), document.createTextNode('Going live'));
     const button = ts.root.querySelector('.bcs-test-go');
@@ -2667,7 +3016,10 @@ async function _glTestGoLive() {
         done();
         throw err;
     }
-    const started = typeof broadcastState !== 'undefined' && broadcastState.streams && broadcastState.streams.size > 0;
+    // A stream that was not live before this press (another one from this browser may have been).
+    const started = typeof broadcastState !== 'undefined' && !!broadcastState.streams && [...broadcastState.streams.keys()].some((id) => !before.has(id));
+    // Nothing started (a refusal, no slot): back to the card, and the choices stay for Try again (or the next Go Live
+    // in this slot); a new test forgets them.
     if (studioOn() || !started) done();
 }
 
@@ -2699,14 +3051,10 @@ function _glTestPrivately() {
         // starts once the preview shows. If the camera cannot open, the card's fix box says why and the label comes back.
         const perm = document.getElementById('bc-perm-btn');
         if (!_glPreviewOff() && perm && perm.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT.pending) {
-            _glT.pending = true;
-            _glTestLabel('Turning on the camera…');
-            Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
-                if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
-            }, 8000));
+            _glTurnOnThen(true);
             return;
         }
-        if (note) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to record a test.' : 'Allow the camera and microphone below, then record a test.';
+        if (note && !(_glPv.failed && note.textContent)) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to record a test.' : 'Allow the camera and microphone below, then record a test.';
         return;
     }
     const audioOnly = !stream.getVideoTracks().length;
@@ -3022,7 +3370,8 @@ function _wsOpenPopoutChat() {
     // right window before going live too (never global chat).
     const liveSessionId = _wsGetLiveSessionId(ms.id) || null;
     const username = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) || null;
-    if (typeof popoutChat === 'function' && (username || liveSessionId)) { popoutChat('stream', liveSessionId, username); return; }
+    // An unlisted slot's name goes along: the pop-out finds a named unlisted stream by it, never by its number.
+    if (typeof popoutChat === 'function' && (username || liveSessionId)) { popoutChat('stream', liveSessionId, username, ms.unlisted ? (ms.slug || null) : null); return; }
     if (!username) return;
     window.open(`/popout/${encodeURIComponent(username)}`, `openvibe_chat_chan-${username}`, 'width=400,height=600,menubar=no,toolbar=no,resizable=yes');
 }
@@ -3700,6 +4049,7 @@ async function _wsSaveAll() {
             slot_vod_recording_enabled: ms.slot_vod_recording_enabled !== undefined ? ms.slot_vod_recording_enabled : 1,
             slot_clip_recording_enabled: ms.slot_clip_recording_enabled !== undefined ? ms.slot_clip_recording_enabled : 1,
             slot_clip_notify_enabled: ms.slot_clip_notify_enabled !== undefined ? ms.slot_clip_notify_enabled : 1,
+            unlisted: !!ms.unlisted,
             slot_powerchat_relay: ms.slot_powerchat_relay !== undefined ? ms.slot_powerchat_relay : 1,
             slot_powerchat_count_rs_views: ms.slot_powerchat_count_rs_views !== undefined ? ms.slot_powerchat_count_rs_views : 1,
             weather_zip: ms.weather_zip || null,
@@ -3741,6 +4091,9 @@ async function _wsSaveAll() {
 
         // Update local state
         if (updated.managed_stream) {
+            // The name the server gave an unlisted slot goes in the name box, so the next save sends it back.
+            const slugBox = document.getElementById('bc-slug');
+            if (slugBox && !slugBox.value.trim() && updated.managed_stream.slug) slugBox.value = updated.managed_stream.slug;
             _wsState.selectedMs = { ..._wsState.selectedMs, ...updated.managed_stream };
             const idx = _wsState.managedStreams.findIndex(m => m.id === _wsState.selectedId);
             if (idx !== -1) _wsState.managedStreams[idx] = { ..._wsState.managedStreams[idx], ...updated.managed_stream };
@@ -3857,11 +4210,13 @@ function _wsSlotSettingChanged() {
     { const el = document.getElementById('bc-ws-vod-recording'); if (el) ms.slot_vod_recording_enabled = el.checked ? 1 : 0; }
     { const el = document.getElementById('bc-ws-clip-recording'); if (el) ms.slot_clip_recording_enabled = el.checked ? 1 : 0; }
     ms.slot_clip_notify_enabled = document.getElementById('bc-ws-clip-notify')?.checked ? 1 : 0;
+    { const el = document.getElementById('bc-ws-unlisted'); if (el) ms.unlisted = el.checked; }
     { const pc = document.getElementById('bc-ws-powerchat-relay'); if (pc) ms.slot_powerchat_relay = pc.checked ? 1 : 0; }
     { const pv = document.getElementById('bc-ws-powerchat-rs-views'); if (pv) ms.slot_powerchat_count_rs_views = pv.checked ? 1 : 0; }
     ms.weather_zip = document.getElementById('bc-ws-weather-zip')?.value.trim() || null;
     ms.weather_detail = document.getElementById('bc-ws-weather-detail')?.value || 'basic';
     ms.weather_show_location = document.getElementById('bc-ws-weather-location')?.checked ? 1 : 0;
+    { const rec = document.getElementById('gl-ai-intro-rec'); if (rec) rec.checked = ms.slot_vod_recording_enabled !== 0; }
     _wsMarkDirty();
 }
 
@@ -4207,7 +4562,20 @@ async function startGoLiveFromWorkspace(accept = null) {
     }
 
     // What was just typed (the title above all) is saved before the stream starts.
+    const originId = _wsState.selectedId;
     await _wsFlushSave();
+    // Another slot was chosen while that saved (plan 71): this press was for the slot it left, whose settings, camera
+    // and private test's Mic and Camera choices are not the ones on screen now. Nothing goes live; the press is asked
+    // again on the slot that is shown.
+    if (_wsState.selectedId !== originId || !_wsState.selectedMs) {
+        toast('You switched slots while this one was saving. Press Go live again.', 'info');
+        return;
+    }
+    // A private test is still open and this press is not its Go live now (the card's Go Live behind it reached by a key,
+    // a guide, a press made before the test was opened and waiting on the save): the camera handed over below is the
+    // test's, with its Mic or Camera turned off, so its choices go live with it as Go live now's do (plan 71), and the
+    // test gives way. Without that the studio's switches started on and turned the test's muted mic back on.
+    if (_glTS && !_glTS.going && _glTestCarry(_glTS)) _glTestStudioEnd({ quiet: true });
     // The studio opens the camera itself: the preview lets go of it first (a phone cannot open one camera twice).
     // 12-13 (@savita, Android 10 / Chrome 138: closing the preview's camera and opening it again at once hung or failed
     // on 5 of 8 go-lives): a browser camera go-live takes the preview's open camera and mic as they are instead, when they
@@ -4300,6 +4668,7 @@ async function startGoLiveFromWorkspace(accept = null) {
 
 function updateWorkspaceLiveStatus() {
     _wsRenderSidebar();
+    _glAiIntroGone();   // gone after the first stream, on whichever slot it is
     if (!_wsState.selectedId) return;
     const liveSessionId = _wsGetLiveSessionId(_wsState.selectedId);
     const banner = document.getElementById('bc-ws-live-banner');
@@ -4459,42 +4828,23 @@ const _wsRestreamPlatforms = {
 let _wsRestreamDests = []; // cached for current slot
 let _wsSlotRsIntegration = null; // slot-specific RobotStreamer config (null = none for this slot)
 
-// The robot list the dropdown shows: the newest known list for one slot. Every RobotStreamer request
-// takes a number when it starts; its answer replaces the list only when it started after the one
-// shown, and only when its list is known. An answer that could not read the list (robots_unavailable),
-// or a slower one that started before a confirmed Validate/Login/Save list, never empties the dropdown.
-let _wsRsReqSeq = 0;
-let _wsSlotRsRobots = null; // { slotId, seq, robots }
-
-function _wsRsRobotsFor(slotId) {
-    return _wsSlotRsRobots && Number(_wsSlotRsRobots.slotId) === Number(slotId) ? _wsSlotRsRobots.robots : null;
-}
-
-/** Note an answer's robot list (request `seq`, for `slotId`); returns the list to show (null = unknown). */
-function _wsRsNoteRobots(slotId, seq, integration, robots = integration?.available_robots) {
-    const known = Array.isArray(robots) && !integration?.robots_unavailable;
-    const current = _wsRsRobotsFor(slotId) ? _wsSlotRsRobots : null;
-    if (known && (!current || seq > current.seq)) _wsSlotRsRobots = { slotId, seq, robots };
-    return _wsRsRobotsFor(slotId);
-}
-
 async function _wsLoadRestreamDests(managedStreamId) {
     const container = document.getElementById('bc-ws-restream-list');
     if (!container) return;
-    const rsSeq = ++_wsRsReqSeq;
     try {
         const [data, rsData, places] = await Promise.all([
             api(`/restream/destinations?managed_stream_id=${managedStreamId}`),
-            api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`).catch(() => null),
+            api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}&settings_only=1`).catch(() => null),
             api('/restream/places').catch(() => null),
             _wsLoadOAuthStatus(),
         ]);
+        if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
         _wsRestreamDests = data.destinations || [];
         _wsSlotRsIntegration = (rsData && rsData.exists) ? rsData.integration : null;
-        if (rsData) _wsRsNoteRobots(managedStreamId, rsSeq, rsData.integration);
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
     } catch (err) {
+        if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
         container.innerHTML = '<p class="muted" style="font-size:0.82rem"><i class="fa-solid fa-triangle-exclamation"></i> Failed to load restream destinations</p>';
     }
 }
@@ -4505,6 +4855,58 @@ function _wsShowRestreamPlaces(container, p) {
     if (!p || !p.text) { if (line) line.remove(); return; }
     if (!line) { line = document.createElement('p'); line.className = 'bc-ws-restream-places'; container.before(line); }
     line.textContent = p.text;
+    // Billing's quote for more places and a button to buy it, or the bought plan and a button to stop its renewal.
+    let box = container.parentElement.querySelector(':scope > .bc-ws-restream-more');
+    const more = p.more;
+    if (!more || !more.text) { if (box) box.remove(); return; }
+    if (!box) { box = document.createElement('div'); box.className = 'bc-ws-restream-more'; container.before(box); }
+    const say = document.createElement('span');
+    say.textContent = more.text;
+    box.replaceChildren(say);
+    const act = more.available && more.offer ? { label: 'Buy', run: () => _wsBuyRestreamPlaces(more, btn) }
+        : (more.can_stop ? { label: 'Stop renewing', run: () => _wsStopRestreamPlaces(btn) } : null);
+    if (!act) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `btn btn-small ${more.available ? 'btn-primary' : 'btn-outline'}`;
+    btn.textContent = act.label;
+    btn.addEventListener('click', act.run);
+    box.append(btn);
+}
+
+// One Idempotency-Key per purchase: a retry after no answer sends the same one, so Billing charges at most once.
+let _wsPlacesAttempt = null;
+async function _wsBuyRestreamPlaces(more, btn) {
+    const ok = await _wsConfirmAction(`${more.text} Paid from your Vibes to OpenVibe. It renews each month until you stop it.`,
+        { title: 'More restream places', okLabel: `Pay ${more.price_text}`, okClass: 'btn-primary' });
+    if (!ok) return;
+    const sig = JSON.stringify(more.offer);
+    if (!_wsPlacesAttempt || _wsPlacesAttempt.sig !== sig) {
+        _wsPlacesAttempt = { sig, key: `places-${window.crypto && crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}` };
+    }
+    await _wsPlacesCall('/restream/places/buy', { offer: more.offer }, _wsPlacesAttempt.key, btn, 'Could not buy places');
+}
+
+async function _wsStopRestreamPlaces(btn) {
+    const ok = await _wsConfirmAction('Your places stay until the month you paid for ends, then they stop.', { title: 'Stop renewing?', okLabel: 'Stop renewing' });
+    if (ok) await _wsPlacesCall('/restream/places/stop', {}, `places-stop-${Date.now().toString(36)}`, btn, 'Could not stop renewing');
+}
+
+async function _wsPlacesCall(path, body, key, btn, failed) {
+    btn.disabled = true;
+    try {
+        const out = await api(path, { method: 'POST', headers: { 'Idempotency-Key': key }, body });
+        if (path.endsWith('/buy')) _wsPlacesAttempt = null;
+        toast(out.text || 'Done', 'success');
+        if (window.OpenVibeNavbar && typeof window.OpenVibeNavbar.refreshWallet === 'function') window.OpenVibeNavbar.refreshWallet();
+    } catch (e) {
+        // A refusal (no Vibes, a changed price) ends the attempt; no answer may have charged: keep the key for a retry.
+        if (e && e.status >= 400 && e.status < 500) _wsPlacesAttempt = null;
+        toast((e && e.message) || failed, 'error');
+    } finally {
+        btn.disabled = false;
+    }
+    await _wsLoadRestreamDests(_wsState.selectedId);
 }
 
 function _wsRenderSlotRsCard() {
@@ -4602,14 +5004,17 @@ function _wsRenderRestreamList(container) {
 
 /** Clear a destination's failure cooldown and immediately retry the restream. */
 async function _wsRetryRestreamDest(id) {
+    let answer = null;
     try {
         // POST /start clears the cooldown server-side and bypasses the circuit breaker for this try.
-        await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
+        answer = await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
         toast('Retrying restream…', 'success');
     } catch (err) {
         // A failed request may not even have reached the server. Never promise a queued retry.
         toast(err?.message || 'Could not start the restream. Try again or check the destination settings.', 'error');
     }
+    // The Go Live panel shows nothing read before this Start (broadcast.js).
+    if (typeof _restreamIntentFence === 'function') _restreamIntentFence(answer, id);
     try { await _wsLoadRestreamDests(_wsState.selectedId); } catch { /* */ }
 }
 
@@ -4629,7 +5034,6 @@ async function _wsDeleteSlotRs() {
     try {
         await api(`/robotstreamer/integration?managed_stream_id=${_wsState.selectedId}`, { method: 'DELETE' });
         _wsSlotRsIntegration = null;
-        _wsSlotRsRobots = null;
         _wsApplySlotRsToLiveStreams(_wsState.selectedId, null);
         _wsRenderRestreamList();
         toast('RobotStreamer removed from this slot', 'success');
@@ -4658,88 +5062,112 @@ function _wsApplySlotRsToLiveStreams(managedStreamId, integration) {
     if (typeof updateRsRestreamSlotUI === 'function') updateRsRestreamSlotUI();
 }
 
-/** `robots` null: the list is unknown (RobotStreamer could not be read): say so, never an empty list. */
-function _wsPopulateSlotRsRobotSelect(robots = [], selectedRobotId = '') {
-    const select = document.getElementById('ws-rs-rs-robot-select');
-    if (!select) return;
-    select.innerHTML = robots === null
-        ? '<option value="">Robot list unavailable — Validate to reload</option>'
-        : '<option value="">Validate to load your robots</option>';
-    (Array.isArray(robots) ? robots : []).forEach((robot) => {
-        const option = document.createElement('option');
-        option.value = robot.robot_id;
-        const viewers = Number(robot.viewers || 0);
-        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${viewers} viewer${viewers === 1 ? '' : 's'}`;
-        select.appendChild(option);
-    });
-    if (selectedRobotId) select.value = String(selectedRobotId);
+function _wsPopulateSlotRsRobotCards(robots = [], integration = null) {
+    const list = document.getElementById('ws-rs-rs-robot-list');
+    const focusedId = list.contains(document.activeElement) ? document.activeElement.value : null;
+    const candidates = Array.isArray(robots) ? robots.filter(robot => robot?.robot_id) : [];
+    const status = (robot) => String(robot.status).toLowerCase();
+    const savedId = integration?.robot_id;
+    const saved = savedId && candidates.find(robot => String(robot.robot_id) === String(savedId));
+    if (savedId && !saved) candidates.unshift({ robot_id: savedId, robot_name: integration.stream_name });
+    const selected = saved || (savedId ? candidates[0] : candidates.find(robot => status(robot) === 'online') || candidates[0]);
+    list.replaceChildren();
+    list.closest('fieldset').hidden = !selected;
+    const visible = candidates.slice(0, 100);
+    if (selected && !visible.includes(selected)) visible[visible.length - 1] = selected;
+    for (const robot of visible) {
+        const card = document.createElement('label');
+        card.className = 'bc-restream-robot-card';
+        const input = document.createElement('input');
+        input.type = 'radio';
+        input.name = 'ws-rs-rs-robot';
+        input.value = robot.robot_id;
+        input.checked = robot === selected;
+        const name = document.createElement('span');
+        name.textContent = robot.robot_name || `Robot ${robot.robot_id}`;
+        const state = document.createElement('small');
+        const availability = status(robot);
+        state.textContent = availability === 'online' ? 'Online' : availability === 'offline' ? 'Offline' : 'Status unknown';
+        state.className = availability === 'online' ? 'bc-restream-robot-online' : 'muted';
+        card.append(input, name, state);
+        list.append(card);
+        if (input.value === focusedId) input.focus({ preventScroll: true });
+    }
+    if (candidates.length > visible.length) {
+        const hint = document.createElement('small');
+        hint.className = 'muted';
+        hint.textContent = 'Use Advanced to enter the ID of a robot outside this list.';
+        list.append(hint);
+    }
 }
 
-function _wsSetSlotRsStatus(message, tone = 'info') {
-    const el = document.getElementById('ws-rs-rs-status');
+function _wsSetStatusLine(id, message, tone) {
+    const el = document.getElementById(id);
     if (!el) return;
-    const colors = { success: 'var(--success, #22c55e)', error: 'var(--danger, #ef4444)', info: 'var(--text-secondary, #9ca3af)' };
+    el.dataset.tone = tone;
     el.textContent = message;
-    el.style.color = colors[tone] || colors.info;
 }
 
-function _wsGetSlotRsFormData() {
-    const selectRobot = document.getElementById('ws-rs-rs-robot-select')?.value || '';
-    const inputRobot = document.getElementById('ws-rs-rs-robot-input')?.value.trim() || '';
+// The footer line reports what the person did (sign in, Save, connect); the roster line
+// reports what the robot list says. A late roster read must never overwrite an action's
+// outcome ("Saving…", a refused Save), so the two never share an element.
+function _wsSetSlotRsStatus(message, tone = 'info') {
+    _wsSetStatusLine('ws-rs-rs-status', message, tone);
+}
+
+function _wsSetSlotRsRosterStatus(message, tone = 'info') {
+    _wsSetStatusLine('ws-rs-rs-roster-status', message, tone);
+}
+
+function _wsGetSlotRsFormData(slot) {
+    const field = (id) => document.getElementById(id);
+    const token = field('ws-rs-rs-token').value.trim();
+    const manualRobot = field('ws-rs-rs-robot-input').value.trim();
+    const selectedRobot = document.querySelector('[name="ws-rs-rs-robot"]:checked')?.value;
     return {
-        token: document.getElementById('ws-rs-rs-token')?.value.trim() || '',
-        robot_input: selectRobot || inputRobot,
-        enabled: !!document.getElementById('ws-rs-rs-enabled')?.checked,
-        mirror_chat: !!document.getElementById('ws-rs-rs-mirror-chat')?.checked,
-        managed_stream_id: _wsState.selectedId,
+        token,
+        robot_input: manualRobot || selectedRobot || _wsSlotRsIntegration?.robot_id || '',
+        enabled: field('ws-rs-rs-enabled').checked,
+        mirror_chat: field('ws-rs-rs-mirror-chat').checked,
+        managed_stream_id: slot,
     };
 }
 
-async function _wsRsLogin() {
-    const user_name = document.getElementById('ws-rs-rs-username')?.value.trim() || '';
-    const password = document.getElementById('ws-rs-rs-password')?.value || '';
-    if (!user_name || !password) {
+async function _wsRsLogin(button, slot, signal) {
+    const user = document.getElementById('ws-rs-rs-username');
+    const password = document.getElementById('ws-rs-rs-password');
+    const user_name = user.value.trim();
+    if (!user_name || !password.value) {
         _wsSetSlotRsStatus('Enter your RobotStreamer username and password.', 'error');
         return;
     }
-    _wsSetSlotRsStatus('Logging in to RobotStreamer…', 'info');
-    const slotId = _wsState.selectedId;
-    const rsSeq = ++_wsRsReqSeq;
+    const isCurrent = () => button.isConnected && _wsState.selectedId === slot
+        && document.getElementById('ws-rs-platform').value === 'robotstreamer';
+    button.disabled = true;
+    _wsSetSlotRsStatus('Signing in to RobotStreamer…');
     try {
         const data = await api('/robotstreamer/integration/login', {
             method: 'POST',
-            body: { user_name, password, managed_stream_id: slotId },
+            signal,
+            body: { user_name, password: password.value, managed_stream_id: slot },
         });
+        password.value = '';
+        if (!isCurrent()) return;
         const integration = data.integration || {};
-        _wsPopulateSlotRsRobotSelect(_wsRsNoteRobots(slotId, rsSeq, null, data.available_robots || integration.available_robots || []), integration.robot_id || '');
-        // Token is now stored server-side — clear the password and reflect it in the token field.
-        const pw = document.getElementById('ws-rs-rs-password'); if (pw) pw.value = '';
-        const tokenField = document.getElementById('ws-rs-rs-token');
-        if (tokenField) { tokenField.value = ''; tokenField.placeholder = '✓ Token fetched & stored — leave blank'; }
-        const n = data.robot_count ?? (data.available_robots || []).length;
-        if (n === 1 && integration.robot_id) {
-            _wsSetSlotRsStatus(`Logged in as ${data.user_name}. Selected robot ${integration.stream_name || integration.robot_id} — just click Save.`, 'success');
-        } else if (n > 1) {
-            _wsSetSlotRsStatus(`Logged in as ${data.user_name}. Pick your robot below, then Save.`, 'success');
-        } else {
-            _wsSetSlotRsStatus(`Logged in as ${data.user_name}, but no robots were found — create one on RobotStreamer first.`, 'error');
-        }
+        const robots = data.available_robots || integration.available_robots || [];
+        _wsSlotRsIntegration = { ...integration, available_robots: robots, robot_list_available: data.robot_list_available };
+        const token = document.getElementById('ws-rs-rs-token');
+        token.value = '';
+        token.placeholder = 'Token saved for this slot';
+        document.getElementById('ws-rs-rs-robot-input').value = '';
+        _wsPopulateSlotRsRobotCards(robots, integration);
+        if (data.robot_list_available !== false && robots.length) user.closest('details').open = false;
+        _wsSetSlotRsStatus(`Signed in as ${data.user_name || user_name}.`, 'success');
+        _wsShowSlotRsRosterStatus(_wsSlotRsIntegration);
     } catch (err) {
-        _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
-    }
-}
-
-async function _wsValidateSlotRs() {
-    const payload = _wsGetSlotRsFormData();
-    _wsSetSlotRsStatus('Validating RobotStreamer settings…', 'info');
-    const rsSeq = ++_wsRsReqSeq;
-    try {
-        const data = await api('/robotstreamer/integration/validate', { method: 'POST', body: payload });
-        const integration = data.integration || {};
-        _wsPopulateSlotRsRobotSelect(_wsRsNoteRobots(payload.managed_stream_id, rsSeq, integration), integration.robot_id);
-        _wsSetSlotRsStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`} as ${integration.owner_name || integration.owner_id || 'unknown owner'}.`, 'success');
-    } catch (err) {
-        _wsSetSlotRsStatus(err?.message || 'RobotStreamer validation failed', 'error');
+        if (isCurrent()) _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
+    } finally {
+        button.disabled = false;
     }
 }
 
@@ -4785,18 +5213,39 @@ function _wsSyncRestreamTransport() {
 
 function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     if (document.getElementById('ws-rs-platform')) return false;
+    const slot = _wsState.selectedId;
+    const trigger = document.activeElement;
+    const liveDest = trigger?.closest('[data-dest]')?.dataset.dest;
+    const liveAction = trigger?.dataset.ovri;
+    const studioDest = trigger?.closest('[data-restreamid]')?.dataset.restreamid;
+    const openerId = trigger?.id;
+    const restoreTrigger = () => {
+        let target = trigger?.isConnected && trigger !== document.body ? trigger : null;
+        if (!target && liveDest && liveAction) {
+            target = document.querySelector(`#bc-restream-control [data-dest="${CSS.escape(liveDest)}"] [data-ovri="${CSS.escape(liveAction)}"]`);
+        }
+        if (!target && studioDest) {
+            target = document.querySelector(`#bc-ws-restream-list [data-restreamid="${CSS.escape(studioDest)}"] button[title="Edit"]`);
+        }
+        if (!target && openerId) target = document.getElementById(openerId);
+        if (!target && !recovery) target = document.getElementById('ws-add-restream-destination');
+        target?.focus({ preventScroll: true });
+    };
     const isRsEdit = !!existing?.__rs;
     if (isRsEdit) existing = null; // RS config comes from _wsSlotRsIntegration, not a destination row
     _wsRestreamEditDestId = existing ? existing.id : null;
     const isEdit = !!existing;
     const overlay = document.createElement('div');
-    overlay.className = 'bc-ws-confirm-overlay';
+    overlay.className = 'bc-ws-confirm-overlay bc-restream-overlay';
 
-    const selPlatform = isRsEdit ? 'robotstreamer' : (existing?.platform || '');
+    const selPlatform = isRsEdit ? 'robotstreamer' : (existing?.platform || 'twitch');
     // The Go Live recovery editor edits this RTMP/SRT destination, never another slot's
     // RobotStreamer integration or OAuth connection.
     const plats = Object.entries(_wsRestreamPlatforms).filter(([, p]) => !recovery || !p.isRobotStreamer).map(([id, p]) =>
-        `<option value="${id}" ${selPlatform === id ? 'selected' : ''}>${esc(p.name)}</option>`
+        `<button type="button" class="bc-restream-platform-tile" data-restream-platform="${id}"
+            aria-pressed="${selPlatform === id}" style="--bc-platform-color:${p.color}">
+            <i class="${p.icon}" aria-hidden="true"></i><span>${esc(p.name)}</span>
+        </button>`
     ).join('');
 
     const qualityOpts = ['auto', 'low', 'medium', 'high', 'ultra', 'source'].map(q =>
@@ -4804,197 +5253,295 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     ).join('');
 
     overlay.innerHTML = `
-    <div class="bc-ws-confirm-dialog" style="max-width:480px">
-        <h3><i class="fa-solid fa-tower-broadcast"></i> ${isEdit ? 'Edit' : 'Add'} Restream Destination</h3>
-        <div class="form-group">
-            <label>Platform</label>
-            <select id="ws-rs-platform" class="form-input" onchange="_wsRestreamPlatformChanged()">
-                ${plats}
-            </select>
-        </div>
-        <div id="ws-rs-robotstreamer-fields" style="display:none">
-            <div style="background:rgba(74,158,255,0.1);border:1px solid rgba(74,158,255,0.3);border-radius:8px;padding:12px;margin:8px 0">
-                <p style="margin:0;font-size:0.82rem;color:var(--text-secondary)"><i class="fa-solid fa-robot" style="color:#4a9eff"></i> <strong>RobotStreamer</strong> uses a dedicated WebSocket connection (not RTMP). The token and robot below apply to <strong>this stream slot only</strong> — each slot can restream to a different robot.</p>
-            </div>
-            <div class="form-group">
-                <label><i class="fa-solid fa-sparkles" style="color:#4a9eff"></i> Easiest: log in with RobotStreamer</label>
-                <div style="display:flex;gap:8px">
-                    <input type="text" id="ws-rs-rs-username" class="form-input form-input-sm" style="flex:1" placeholder="RobotStreamer username" autocomplete="off">
-                    <input type="password" id="ws-rs-rs-password" class="form-input form-input-sm" style="flex:1" placeholder="Password" autocomplete="off">
-                </div>
-                <button class="btn btn-small btn-primary" type="button" style="margin-top:6px" onclick="_wsRsLogin()">
-                    <i class="fa-solid fa-right-to-bracket"></i> Log in &amp; fetch robots
-                </button>
-                <p class="muted" style="font-size:0.75rem;margin:6px 0 0">We log in to RobotStreamer to grab your token &amp; robots automatically. Your password is used once and never stored.</p>
-            </div>
-            <div style="text-align:center;color:var(--text-secondary);font-size:0.75rem;margin:2px 0 8px">— or paste your token manually —</div>
-            <div class="form-group">
-                <label>RobotStreamer Token</label>
-                <input type="password" id="ws-rs-rs-token" class="form-input form-input-sm" placeholder="Paste your robotstreamer-token cookie or JWT" autocomplete="off">
-            </div>
-            <div class="form-group">
-                <label>Robot</label>
-                <input type="text" id="ws-rs-rs-robot-input" class="form-input form-input-sm" placeholder="Robot ID or robotstreamer.com/robot/1234 URL">
-                <div style="display:flex;gap:8px;margin-top:6px">
-                    <select id="ws-rs-rs-robot-select" class="form-input" style="flex:1">
-                        <option value="">Validate to load your robots</option>
-                    </select>
-                    <button class="btn btn-small btn-outline" type="button" onclick="_wsValidateSlotRs()">
-                        <i class="fa-solid fa-circle-check"></i> Validate
-                    </button>
-                </div>
-            </div>
-            <div class="bc-ws-row" style="gap:16px">
-                <label class="bc-toggle-label" style="flex:1">
-                    <input type="checkbox" id="ws-rs-rs-enabled" checked>
-                    Auto-restream when live
-                </label>
-                <label class="bc-toggle-label" style="flex:1">
-                    <input type="checkbox" id="ws-rs-rs-mirror-chat" checked>
-                    <i class="fa-solid fa-comments"></i> Mirror RS chat
-                </label>
-            </div>
-            <p id="ws-rs-rs-status" class="muted" style="font-size:0.8rem;margin:8px 0 0"></p>
-        </div>
-        <div id="ws-rs-rtmp-fields">
-            ${recovery ? '' : '<div id="ws-rs-connect" style="display:none"></div>'}
-            <div class="form-group">
-                <label>Name</label>
-                <input type="text" id="ws-rs-name" class="form-input form-input-sm" value="${esc(existing?.name || '')}" placeholder="e.g. My Twitch" maxlength="50">
-            </div>
-            <div class="form-group">
-                <label>Server URL</label>
-                <input type="text" id="ws-rs-server-url" class="form-input form-input-sm" value="${esc(existing?.server_url || '')}" placeholder="rtmp://… rtmps://… or srt://host:port" oninput="_wsSyncRestreamTransport()">
-                <small class="muted" id="ws-rs-transport-hint"></small>
-            </div>
-            <div class="form-group">
-                <label id="ws-rs-stream-key-label">Stream Key</label>
-                <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : 'Paste stream key'}" autocomplete="off">
-            </div>
-            <div id="ws-rs-srt-fields" class="bc-ws-row" style="display:none;gap:8px">
-                <div class="form-group" style="flex:1;margin:0">
-                    <label style="font-size:0.78rem">SRT latency (ms)</label>
-                    <input type="number" id="ws-rs-srt-latency" class="form-input form-input-sm" value="${existing?.srt_latency_ms || ''}" placeholder="120" min="20" max="8000">
-                    <small class="muted">Receiver buffer. 120 ms same-continent; 300–600 ms across oceans or on Wi-Fi.</small>
-                </div>
-                <div class="form-group" style="flex:1;margin:0">
-                    <label style="font-size:0.78rem">SRT passphrase <span class="muted">(optional, 10–79 chars)</span></label>
-                    <input type="password" id="ws-rs-srt-passphrase" class="form-input form-input-sm" value="" placeholder="${existing?.has_srt_passphrase ? '•••••••• (saved — leave blank to keep)' : 'None (unencrypted)'}" autocomplete="off" minlength="10" maxlength="79">
-                    ${existing?.has_srt_passphrase ? '<label class="bc-toggle-label" style="font-size:0.75rem;margin-top:4px"><input type="checkbox" id="ws-rs-srt-clear-pass"> Remove passphrase</label>' : ''}
-                </div>
-            </div>
-            <div class="form-group">
-                <label>Channel URL <span class="muted">(for chat relay)</span></label>
-                <input type="text" id="ws-rs-channel-url" class="form-input form-input-sm" value="${esc(existing?.channel_url || '')}" placeholder="https://twitch.tv/username">
-            </div>
-            <div class="form-group">
-                <label>Quality Preset</label>
-                <select id="ws-rs-quality" class="form-input">${qualityOpts}</select>
-            </div>
-            <div class="bc-ws-toggle-group">
-                <div class="bc-ws-toggle-group-title"><i class="fa-solid fa-tower-broadcast"></i> Restream</div>
-                <div class="bc-ws-toggle-grid">
-                    <label class="bc-toggle-label bc-ws-toggle-chip">
-                        <input type="checkbox" id="ws-rs-enabled" ${existing ? (existing.enabled ? 'checked' : '') : 'checked'}>
-                        <span>Enabled</span>
+    <div class="bc-ws-confirm-dialog bc-restream-sheet" role="dialog" aria-modal="true" aria-labelledby="ws-rs-title" tabindex="-1">
+        <header class="bc-restream-sheet-header">
+            <h3 id="ws-rs-title">${isEdit || isRsEdit ? 'Edit' : 'Add'} Restream Destination</h3>
+        </header>
+        <div class="bc-restream-sheet-body">
+            <input type="hidden" id="ws-rs-platform" value="${esc(selPlatform)}">
+            <fieldset class="bc-restream-choices">
+                <legend>Platform</legend>
+                <div class="bc-restream-platform-tiles">${plats}</div>
+            </fieldset>
+            <div id="ws-rs-robotstreamer-fields" style="display:none">
+                <details class="bc-restream-disclosure" id="ws-rs-rs-sign-in" ${_wsSlotRsIntegration?.has_token ? '' : 'open'}>
+                    <summary>Sign in to RobotStreamer</summary>
+                    <div class="form-group">
+                        <label for="ws-rs-rs-username">Username</label>
+                        <input type="text" id="ws-rs-rs-username" class="form-input" autocomplete="username">
+                    </div>
+                    <div class="form-group">
+                        <label for="ws-rs-rs-password">Password</label>
+                        <input type="password" id="ws-rs-rs-password" class="form-input" autocomplete="current-password">
+                    </div>
+                    <button class="btn btn-primary" type="button" id="ws-rs-rs-login">Sign in</button>
+                </details>
+                <fieldset class="bc-restream-choices" hidden>
+                    <legend>Robots</legend>
+                    <div id="ws-rs-rs-robot-list" class="bc-restream-robot-list"></div>
+                </fieldset>
+                <p id="ws-rs-rs-roster-status" class="bc-restream-roster-status" role="status"></p>
+                <details class="bc-restream-disclosure">
+                    <summary>Advanced</summary>
+                    <div class="form-group">
+                        <label for="ws-rs-rs-token">RobotStreamer token</label>
+                        <input type="password" id="ws-rs-rs-token" class="form-input" autocomplete="off">
+                    </div>
+                    <div class="form-group">
+                        <label for="ws-rs-rs-robot-input">Robot ID or URL</label>
+                        <input type="text" id="ws-rs-rs-robot-input" class="form-input" placeholder="e.g. 1234">
+                    </div>
+                </details>
+                <div class="bc-ws-row" style="gap:16px">
+                    <label class="bc-toggle-label" style="flex:1">
+                        <input type="checkbox" id="ws-rs-rs-enabled" checked>
+                        Auto-restream when live
                     </label>
-                    <label class="bc-toggle-label bc-ws-toggle-chip">
-                        <input type="checkbox" id="ws-rs-auto-start" ${existing?.auto_start ? 'checked' : ''}>
-                        <i class="fa-solid fa-bolt"></i><span>Auto-start</span>
-                    </label>
-                    <label class="bc-toggle-label bc-ws-toggle-chip" title="Mirror this platform's chat into your OpenVibe chat">
-                        <input type="checkbox" id="ws-rs-chat-relay" ${existing?.chat_relay ? 'checked' : ''}>
-                        <i class="fa-solid fa-comments"></i><span>Chat relay</span>
+                    <label class="bc-toggle-label" style="flex:1">
+                        <input type="checkbox" id="ws-rs-rs-mirror-chat" checked>
+                        <i class="fa-solid fa-comments"></i> Mirror RobotStreamer chat
                     </label>
                 </div>
             </div>
-            <div class="bc-ws-toggle-group bc-ws-pc-only">
-                <div class="bc-ws-toggle-group-title"><i class="fa-solid fa-sparkles"></i> PowerChat overlay</div>
-                <div class="bc-ws-toggle-grid">
-                    <label class="bc-toggle-label bc-ws-toggle-chip" title="Forward this platform's relayed chat to your PowerChat overlay (needs Chat relay)">
-                        <input type="checkbox" id="ws-rs-powerchat-relay" ${(!existing || existing.powerchat_relay !== false) ? 'checked' : ''}>
-                        <i class="fa-solid fa-comment-dots"></i><span>Send chat</span>
-                    </label>
-                    <label class="bc-toggle-label bc-ws-toggle-chip" title="Include this platform's viewers in the total viewer count sent to PowerChat">
-                        <input type="checkbox" id="ws-rs-powerchat-views" ${(!existing || existing.powerchat_count_views !== false) ? 'checked' : ''}>
-                        <i class="fa-solid fa-user-group"></i><span>Count viewers</span>
-                    </label>
+            <div id="ws-rs-rtmp-fields">
+                ${recovery ? '' : '<div id="ws-rs-connect" style="display:none"></div>'}
+                <div class="form-group">
+                    <label for="ws-rs-name">Name</label>
+                    <input type="text" id="ws-rs-name" class="form-input form-input-sm" value="${esc(existing?.name || '')}" placeholder="e.g. My Twitch" maxlength="50">
                 </div>
-            </div>
-            <details style="margin-top:8px">
-                <summary style="font-size:0.82rem;color:var(--text-secondary);cursor:pointer"><i class="fa-solid fa-sliders"></i> Custom Encoding Overrides</summary>
-                <div class="bc-ws-row" style="margin-top:8px">
+                <div class="form-group">
+                    <label for="ws-rs-server-url">Server URL</label>
+                    <input type="text" id="ws-rs-server-url" class="form-input form-input-sm" value="${esc(existing?.server_url || '')}" placeholder="rtmp://… rtmps://… or srt://host:port" oninput="_wsSyncRestreamTransport()">
+                    <small class="muted" id="ws-rs-transport-hint"></small>
+                </div>
+                <div class="form-group">
+                    <label id="ws-rs-stream-key-label" for="ws-rs-stream-key">Stream Key</label>
+                    <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : 'Paste stream key'}" autocomplete="off">
+                </div>
+                <div id="ws-rs-srt-fields" class="bc-ws-row" style="display:none;gap:8px">
                     <div class="form-group" style="flex:1;margin:0">
-                        <label style="font-size:0.78rem">Video Bitrate (kbps)</label>
-                        <input type="number" id="ws-rs-video-bitrate" class="form-input form-input-sm" value="${existing?.custom_video_bitrate || ''}" placeholder="Auto" min="500" max="50000">
+                        <label style="font-size:0.78rem">SRT latency (ms)</label>
+                        <input type="number" id="ws-rs-srt-latency" class="form-input form-input-sm" value="${existing?.srt_latency_ms || ''}" placeholder="120" min="20" max="8000">
+                        <small class="muted">Receiver buffer. 120 ms same-continent; 300–600 ms across oceans or on Wi-Fi.</small>
                     </div>
                     <div class="form-group" style="flex:1;margin:0">
-                        <label style="font-size:0.78rem">Audio Bitrate (kbps)</label>
-                        <input type="number" id="ws-rs-audio-bitrate" class="form-input form-input-sm" value="${existing?.custom_audio_bitrate || ''}" placeholder="Auto" min="32" max="512">
-                    </div>
-                    <div class="form-group" style="flex:1;margin:0">
-                        <label style="font-size:0.78rem">FPS</label>
-                        <input type="number" id="ws-rs-fps" class="form-input form-input-sm" value="${existing?.custom_fps || ''}" placeholder="Auto" min="15" max="120">
-                    </div>
-                    <div class="form-group" style="flex:1;margin:0">
-                        <label style="font-size:0.78rem" title="x264 speed/quality trade-off. Faster presets use less CPU (safer with several destinations); slower ones look better at the same bitrate.">Encoder speed</label>
-                        <select id="ws-rs-encoder-preset" class="form-input form-input-sm">
-                            ${['', 'ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow'].map(v => `<option value="${v}" ${(existing?.custom_encoder_preset || '') === v ? 'selected' : ''}>${v ? v : 'Auto (per preset)'}</option>`).join('')}
-                        </select>
+                        <label style="font-size:0.78rem">SRT passphrase <span class="muted">(optional, 10–79 chars)</span></label>
+                        <input type="password" id="ws-rs-srt-passphrase" class="form-input form-input-sm" value="" placeholder="${existing?.has_srt_passphrase ? '•••••••• (saved — leave blank to keep)' : 'None (unencrypted)'}" autocomplete="off" minlength="10" maxlength="79">
+                        ${existing?.has_srt_passphrase ? '<label class="bc-toggle-label" style="font-size:0.75rem;margin-top:4px"><input type="checkbox" id="ws-rs-srt-clear-pass"> Remove passphrase</label>' : ''}
                     </div>
                 </div>
-                <p class="muted" style="font-size:.75rem;margin:6px 0 0">Browser and WHIP sources are re-encoded on the server with these settings; an OBS/RTMP source is forwarded as-is (codec copy), so only the destination sees them.</p>
-            </details>
+                <div class="form-group">
+                    <label for="ws-rs-channel-url">Channel URL <span class="muted">(for chat relay)</span></label>
+                    <input type="text" id="ws-rs-channel-url" class="form-input form-input-sm" value="${esc(existing?.channel_url || '')}" placeholder="https://twitch.tv/username">
+                </div>
+                <div class="form-group">
+                    <label for="ws-rs-quality">Quality Preset</label>
+                    <select id="ws-rs-quality" class="form-input">${qualityOpts}</select>
+                </div>
+                <div class="bc-ws-toggle-group">
+                    <div class="bc-ws-toggle-group-title"><i class="fa-solid fa-tower-broadcast"></i> Restream</div>
+                    <div class="bc-ws-toggle-grid">
+                        <label class="bc-toggle-label bc-ws-toggle-chip">
+                            <input type="checkbox" id="ws-rs-enabled" ${existing ? (existing.enabled ? 'checked' : '') : 'checked'}>
+                            <span>Enabled</span>
+                        </label>
+                        <label class="bc-toggle-label bc-ws-toggle-chip">
+                            <input type="checkbox" id="ws-rs-auto-start" ${existing?.auto_start ? 'checked' : ''}>
+                            <i class="fa-solid fa-bolt"></i><span>Auto-start</span>
+                        </label>
+                        <label class="bc-toggle-label bc-ws-toggle-chip" title="Mirror this platform's chat into your OpenVibe chat">
+                            <input type="checkbox" id="ws-rs-chat-relay" ${existing?.chat_relay ? 'checked' : ''}>
+                            <i class="fa-solid fa-comments"></i><span>Chat relay</span>
+                        </label>
+                    </div>
+                </div>
+                <div class="bc-ws-toggle-group bc-ws-pc-only">
+                    <div class="bc-ws-toggle-group-title"><i class="fa-solid fa-sparkles"></i> PowerChat overlay</div>
+                    <div class="bc-ws-toggle-grid">
+                        <label class="bc-toggle-label bc-ws-toggle-chip" title="Forward this platform's relayed chat to your PowerChat overlay (needs Chat relay)">
+                            <input type="checkbox" id="ws-rs-powerchat-relay" ${(!existing || existing.powerchat_relay !== false) ? 'checked' : ''}>
+                            <i class="fa-solid fa-comment-dots"></i><span>Send chat</span>
+                        </label>
+                        <label class="bc-toggle-label bc-ws-toggle-chip" title="Include this platform's viewers in the total viewer count sent to PowerChat">
+                            <input type="checkbox" id="ws-rs-powerchat-views" ${(!existing || existing.powerchat_count_views !== false) ? 'checked' : ''}>
+                            <i class="fa-solid fa-user-group"></i><span>Count viewers</span>
+                        </label>
+                    </div>
+                </div>
+                <details style="margin-top:8px">
+                    <summary style="font-size:0.82rem;color:var(--text-secondary);cursor:pointer"><i class="fa-solid fa-sliders"></i> Custom encoding</summary>
+                    <div class="bc-ws-row" style="margin-top:8px">
+                        <div class="form-group" style="flex:1;margin:0">
+                            <label style="font-size:0.78rem">Video Bitrate (kbps)</label>
+                            <input type="number" id="ws-rs-video-bitrate" class="form-input form-input-sm" value="${existing?.custom_video_bitrate || ''}" placeholder="Auto" min="500" max="50000">
+                        </div>
+                        <div class="form-group" style="flex:1;margin:0">
+                            <label style="font-size:0.78rem">Audio Bitrate (kbps)</label>
+                            <input type="number" id="ws-rs-audio-bitrate" class="form-input form-input-sm" value="${existing?.custom_audio_bitrate || ''}" placeholder="Auto" min="32" max="512">
+                        </div>
+                        <div class="form-group" style="flex:1;margin:0">
+                            <label style="font-size:0.78rem">FPS</label>
+                            <input type="number" id="ws-rs-fps" class="form-input form-input-sm" value="${existing?.custom_fps || ''}" placeholder="Auto" min="15" max="120">
+                        </div>
+                        <div class="form-group" style="flex:1;margin:0">
+                            <label style="font-size:0.78rem" title="x264 speed/quality trade-off. Faster presets use less CPU (safer with several destinations); slower ones look better at the same bitrate.">Encoder speed</label>
+                            <select id="ws-rs-encoder-preset" class="form-input form-input-sm">
+                                ${['', 'ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow'].map(v => `<option value="${v}" ${(existing?.custom_encoder_preset || '') === v ? 'selected' : ''}>${v ? v : 'Auto (per preset)'}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                    <p class="muted" style="font-size:.75rem;margin:6px 0 0">Browser and WHIP sources are re-encoded on the server with these settings; an OBS/RTMP source is forwarded as-is (codec copy), so only the destination sees them.</p>
+                </details>
+            </div>
         </div>
-        <div class="bc-ws-confirm-actions" style="margin-top:16px">
-            <button class="btn btn-small" id="ws-rs-cancel">Cancel</button>
-            <button class="btn btn-small btn-primary" id="ws-rs-save">
-                <i class="fa-solid fa-floppy-disk"></i> ${isEdit ? 'Save' : 'Add'}
-            </button>
-        </div>
+        <footer class="bc-restream-sheet-footer">
+            <p id="ws-rs-rs-status" role="status"></p>
+            <div class="bc-ws-confirm-actions">
+                <button type="button" class="btn" id="ws-rs-cancel">Cancel</button>
+                <button type="button" class="btn btn-primary" id="ws-rs-save">Save</button>
+            </div>
+        </footer>
     </div>`;
 
     document.body.appendChild(overlay);
-    _wsSyncRestreamTransport();
-
-    // Apply platform-specific UI on open
-    _wsRestreamPlatformChanged();
-    // Load OAuth connection status, then render the per-platform Connect UI
-    if (!recovery) _wsLoadOAuthStatus().then(() => {
-        _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
+    const field = (id) => document.getElementById(id);
+    const platformField = field('ws-rs-platform');
+    const login = field('ws-rs-rs-login');
+    const save = field('ws-rs-save');
+    const cancel = field('ws-rs-cancel');
+    const dialog = overlay.querySelector('.bc-restream-sheet');
+    const holdFocus = (button) => {
+        const moved = document.activeElement === button;
+        if (moved) cancel.focus({ preventScroll: true });
+        return () => moved && document.activeElement === cancel;
+    };
+    let saving = false;
+    const loginController = new AbortController();
+    const syncSave = () => {
+        let ready;
+        if (_wsRestreamPlatforms[platformField.value]?.isRobotStreamer) {
+            const payload = _wsGetSlotRsFormData(slot);
+            ready = !login.disabled && !!payload.robot_input && !!(payload.token || _wsSlotRsIntegration?.has_token);
+        } else {
+            const hasKey = field('ws-rs-stream-key').value.trim() || existing?.has_key || existing?.stream_key;
+            ready = !!(field('ws-rs-name').value.trim() && field('ws-rs-server-url').value.trim() && hasKey);
+        }
+        save.disabled = saving || _wsState.selectedId !== slot || !ready;
+    };
+    let rosterRequest;
+    const loadRsRoster = () => {
+        const source = _wsSlotRsIntegration;
+        if (platformField.value !== 'robotstreamer' || !source?.has_token || source.robot_list_available != null
+            || rosterRequest?.source === source) return;
+        const request = rosterRequest = { source };
+        const applyRoster = (fresh) => {
+            if (rosterRequest !== request || !overlay.isConnected || _wsState.selectedId !== slot
+                || platformField.value !== 'robotstreamer' || _wsSlotRsIntegration !== source) return;
+            if (fresh && (fresh.owner_id !== source.owner_id || fresh.owner_name !== source.owner_name
+                || fresh.robot_id !== source.robot_id)) return;
+            source.available_robots = fresh?.available_robots || [];
+            source.robot_list_available = fresh?.robot_list_available ?? false;
+            _wsPopulateSlotRsRobotCards(source.available_robots, source);
+            _wsShowSlotRsRosterStatus(source);
+            syncSave();
+        };
+        api(`/robotstreamer/integration?managed_stream_id=${slot}`)
+            .then(({ integration }) => applyRoster(integration), () => applyRoster(null));
+    };
+    const close = () => {
+        loginController.abort();
+        overlay.remove();
+        restoreTrigger();
+    };
+    const tiles = overlay.querySelectorAll('[data-restream-platform]');
+    tiles.forEach(tile => tile.addEventListener('click', () => {
+        const previous = platformField.value;
+        const next = tile.dataset.restreamPlatform;
+        if (previous === next || saving || login.disabled) return;
+        const previousPlatform = _wsRestreamPlatforms[previous];
+        if (!isEdit && field('ws-rs-name').value === previousPlatform?.name) field('ws-rs-name').value = '';
+        if (!isEdit && field('ws-rs-server-url').value === previousPlatform?.defaultUrl) field('ws-rs-server-url').value = '';
+        platformField.value = next;
+        tiles.forEach(item => item.setAttribute('aria-pressed', String(item === tile)));
+        _wsSetSlotRsStatus('');
+        _wsSetSlotRsRosterStatus('');
+        rosterRequest = null;
+        _wsRestreamPlatformChanged();
+        loadRsRoster();
+        _wsSyncRestreamTransport();
+        syncSave();
+    }));
+    login.addEventListener('click', async () => {
+        if (saving || _wsState.selectedId !== slot) return;
+        rosterRequest = null;
+        const restoreFocus = holdFocus(login);
+        const pending = _wsRsLogin(login, slot, loginController.signal);
+        syncSave();
+        await pending;
+        if (overlay.isConnected) {
+            syncSave();
+            if (restoreFocus()) {
+                const target = field('ws-rs-rs-sign-in').open ? login : overlay.querySelector('[name="ws-rs-rs-robot"]:checked');
+                target?.focus({ preventScroll: true });
+            }
+        }
+    });
+    overlay.addEventListener('input', syncSave);
+    overlay.addEventListener('change', (event) => {
+        if (event.target.name === 'ws-rs-rs-robot') field('ws-rs-rs-robot-input').value = '';
+        syncSave();
+    });
+    cancel.onclick = close;
+    overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
+    overlay.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+            event.stopPropagation();
+            close();
+        }
+        if (event.key !== 'Tab') return;
+        const focusable = Array.from(overlay.querySelectorAll('button, input, select, summary'))
+            .filter(element => !element.disabled && element.getClientRects().length
+                && (element.type !== 'radio' || element.checked));
+        const first = focusable[0];
+        const last = focusable.at(-1);
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
+            event.preventDefault();
+            last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first?.focus();
+        }
     });
 
-    overlay.querySelector('#ws-rs-cancel').onclick = () => overlay.remove();
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
+    _wsRestreamPlatformChanged();
+    loadRsRoster();
+    _wsSyncRestreamTransport();
+    syncSave();
+    if (!recovery) _wsLoadOAuthStatus().then(() => {
+        if (overlay.isConnected) _wsRenderRestreamConnect(platformField.value);
+    });
 
-    overlay.querySelector('#ws-rs-save').onclick = async () => {
-        const platform = document.getElementById('ws-rs-platform').value;
-        const plat = _wsRestreamPlatforms[platform];
-
-        // RobotStreamer — saved as a per-slot integration, not an RTMP destination row
-        if (plat && plat.isRobotStreamer) {
-            const payload = _wsGetSlotRsFormData();
-            if (!payload.token && !_wsSlotRsIntegration?.has_token) {
-                toast('Paste your RobotStreamer token first', 'error');
-                return;
+    const submit = async () => {
+        const platform = platformField.value;
+        // RobotStreamer is a per-slot integration.
+        if (_wsRestreamPlatforms[platform]?.isRobotStreamer) {
+            const body = _wsGetSlotRsFormData(slot);
+            if (!body.token && body.robot_input === String(_wsSlotRsIntegration?.robot_id || '')) {
+                delete body.robot_input;
             }
-            if (!payload.robot_input && !_wsSlotRsIntegration?.robot_id) {
-                toast('Enter or select a robot', 'error');
-                return;
-            }
-            const rsSeq = ++_wsRsReqSeq;
-            try {
-                const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
-                _wsSlotRsIntegration = data.integration || null;
-                if (data.integration) _wsRsNoteRobots(payload.managed_stream_id, rsSeq, data.integration);
-                _wsApplySlotRsToLiveStreams(_wsState.selectedId, _wsSlotRsIntegration);
+            const data = await api('/robotstreamer/integration', { method: 'PUT', body });
+            if (_wsState.selectedId === slot) {
+                const integration = data.integration;
+                if (integration && integration.robot_list_available === null && _wsSlotRsIntegration) {
+                    integration.available_robots = _wsSlotRsIntegration.available_robots;
+                    integration.robot_list_available = _wsSlotRsIntegration.robot_list_available;
+                }
+                _wsSlotRsIntegration = integration || null;
+                _wsApplySlotRsToLiveStreams(slot, _wsSlotRsIntegration);
                 _wsRenderRestreamList();
-                overlay.remove();
-                toast('RobotStreamer configured for this stream slot', 'success');
-            } catch (err) {
-                _wsSetSlotRsStatus(err?.message || 'Failed to save RobotStreamer settings', 'error');
-                toast(err?.message || 'Failed to save RobotStreamer settings', 'error');
             }
+            if (overlay.isConnected) close();
+            toast('RobotStreamer configured for this stream slot', 'success');
             return;
         }
 
@@ -5016,45 +5563,57 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             custom_encoder_preset: document.getElementById('ws-rs-encoder-preset')?.value || null,
             srt_latency_ms: parseInt(document.getElementById('ws-rs-srt-latency')?.value) || null,
         };
-        if (!isEdit) body.managed_stream_id = _wsState.selectedId;
+        if (!isEdit) body.managed_stream_id = slot;
         // Passphrase: blank keeps the saved one; the checkbox removes it; text replaces it.
         const passEl = document.getElementById('ws-rs-srt-passphrase');
         if (document.getElementById('ws-rs-srt-clear-pass')?.checked) body.srt_passphrase = '';
         else if (passEl && passEl.value) body.srt_passphrase = passEl.value;
         if (body.srt_passphrase && (body.srt_passphrase.length < 10 || body.srt_passphrase.length > 79)) {
-            toast('SRT passphrase must be 10–79 characters', 'error');
-            return;
+            throw new Error('SRT passphrase must be 10–79 characters');
         }
 
-        if (!body.stream_key) {
-            if (!isEdit || !(existing.has_key || existing.stream_key)) {
-                toast('Stream key is required', 'error');
-                return;
-            }
-            delete body.stream_key;  // keep the saved key; never send the masked display string back
-        }
-
-        try {
+        if (!body.stream_key) delete body.stream_key; // Keep the saved key.
+        const url = isEdit ? `/restream/destinations/${existing.id}` : '/restream/destinations';
+        const data = await api(url, { method: isEdit ? 'PUT' : 'POST', body });
+        if (_wsState.selectedId === slot) {
             if (isEdit) {
-                const data = await api(`/restream/destinations/${existing.id}`, { method: 'PUT', body });
                 const idx = _wsRestreamDests.findIndex(d => d.id === existing.id);
                 if (idx >= 0) _wsRestreamDests[idx] = data.destination;
             } else {
-                const data = await api('/restream/destinations', { method: 'POST', body });
                 _wsRestreamDests.push(data.destination);
             }
             _wsRenderRestreamList();
-            overlay.remove();
-            toast(isEdit ? 'Destination updated' : 'Destination added', 'success');
-            if (recovery && typeof loadRestreamDestinations === 'function') {
+        }
+        if (!recovery && overlay.isConnected) close();
+        toast(isEdit ? 'Destination updated' : 'Destination added', 'success');
+        if (recovery && typeof loadRestreamDestinations === 'function') {
+            try {
                 await loadRestreamDestinations();
                 if (typeof pollRestreamStatus === 'function') await pollRestreamStatus();
+            } finally {
+                if (overlay.isConnected) close();
             }
+        } else if (overlay.isConnected) close();
+    };
+    save.onclick = async () => {
+        if (saving || _wsState.selectedId !== slot) return;
+        const restoreFocus = holdFocus(save);
+        saving = true;
+        syncSave();
+        _wsSetSlotRsStatus('Saving…');
+        try {
+            await submit();
         } catch (err) {
-            toast(err?.message || 'Failed to save', 'error');
+            if (overlay.isConnected) _wsSetSlotRsStatus(err?.message || 'Failed to save', 'error');
+        } finally {
+            saving = false;
+            if (overlay.isConnected) {
+                syncSave();
+                if (restoreFocus() && !save.disabled) save.focus({ preventScroll: true });
+            }
         }
     };
-    if (recovery) overlay.querySelector('#ws-rs-name')?.focus({ preventScroll: true });
+    (recovery ? field('ws-rs-name') : dialog).focus({ preventScroll: true });
     return true;
 }
 
@@ -5153,7 +5712,13 @@ function _wsConnectPlatform(platform) {
     const left = window.screenX + Math.max(0, (window.outerWidth - w) / 2);
     const top = window.screenY + Math.max(0, (window.outerHeight - h) / 2);
     const popup = window.open(url, 'restream_oauth', `width=${w},height=${h},left=${left},top=${top}`);
-    if (!popup) { toast('Popup blocked — allow popups to connect your account', 'error'); return; }
+    const connectBox = document.getElementById('ws-rs-connect');
+    const showError = (message) => {
+        if (connectBox?.isConnected && document.getElementById('ws-rs-platform').value === platform) {
+            _wsSetSlotRsStatus(message, 'error');
+        }
+    };
+    if (!popup) { showError('Allow popups to connect your account.'); return; }
 
     // Snapshot the current connection so polling only finalizes on a real change
     // (avoids prematurely finishing when the user is already connected).
@@ -5190,7 +5755,7 @@ function _wsConnectPlatform(platform) {
         finished = true;
         cleanup();
         if (payload && payload.ok === false) {
-            toast(payload.error || 'Connection failed', 'error');
+            showError(payload.error || 'Connection failed');
             _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
             return;
         }
@@ -5251,13 +5816,14 @@ function _wsConnectPlatform(platform) {
             return;
         }
         // Popup closed without a new connection (cancel or an error the message channels missed) → stop waiting and say so.
-        if (popup && popup.closed && polls >= 2 && !finished) { cleanup(); finished = true; toast('The sign-in window closed before it finished — try again.', 'error'); return; }
-        if (polls >= 120 && !finished) { cleanup(); finished = true; toast('The sign-in window timed out — try again.', 'error'); } // ~4 min safety cap
+        if (popup && popup.closed && polls >= 2 && !finished) { cleanup(); finished = true; showError('The sign-in window closed before it finished. Try again.'); return; }
+        if (polls >= 120 && !finished) { cleanup(); finished = true; showError('The sign-in window timed out. Try again.'); } // ~4 min safety cap
     }, 2000);
 }
 
 /** Re-run the linked account's stream-key fetch without a new login (e.g. after enabling YouTube live streaming). */
 async function _wsRetryPlatform(platform, destId = null) {
+    const status = document.getElementById('ws-rs-rs-status');
     try {
         const r = await api(`/restream/oauth/${platform}/retry`, { method: 'POST', body: destId != null ? { destination_id: destId } : {} });
         await _wsLoadOAuthStatus();
@@ -5272,18 +5838,36 @@ async function _wsRetryPlatform(platform, destId = null) {
         if (dest && document.querySelector('.bc-ws-confirm-overlay')) _wsShowRestreamForm(dest);
         toast(`${platform === 'youtube' ? 'YouTube' : platform} stream key updated`, 'success');
     } catch (err) {
-        toast(err?.message || 'Could not fetch the stream key', 'error');
+        const message = err?.message || 'Could not fetch the stream key';
+        if (status?.isConnected) _wsSetSlotRsStatus(message, 'error');
+        else if (!status) toast(message, 'error');
     }
 }
 
 async function _wsDisconnectPlatform(platform) {
+    const status = document.getElementById('ws-rs-rs-status');
     try {
         await api(`/restream/oauth/${platform}/connection`, { method: 'DELETE' });
         await _wsLoadOAuthStatus();
         _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
         toast(`Disconnected ${platform}`, 'success');
     } catch (err) {
-        toast(err?.message || 'Failed to disconnect', 'error');
+        const message = err?.message || 'Failed to disconnect';
+        if (status?.isConnected) _wsSetSlotRsStatus(message, 'error');
+        else if (!status) toast(message, 'error');
+    }
+}
+
+function _wsShowSlotRsRosterStatus(rs) {
+    const saved = rs?.robot_id ? `Saved for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.` : '';
+    if (rs?.robot_list_available === false) {
+        _wsSetSlotRsRosterStatus(`${saved ? saved + ' ' : ''}RobotStreamer could not load the robot list. Try signing in again.`, 'error');
+    } else if (saved) {
+        _wsSetSlotRsRosterStatus(saved);
+    } else if (rs?.robot_list_available === true && !rs.available_robots?.length) {
+        _wsSetSlotRsRosterStatus('No robots found. Create one on RobotStreamer, then sign in again.', 'error');
+    } else {
+        _wsSetSlotRsRosterStatus('');
     }
 }
 
@@ -5308,7 +5892,6 @@ function _wsRestreamPlatformChanged() {
         // Prefill from the slot's existing RS config (if any)
         const rs = _wsSlotRsIntegration;
         const tokenEl = document.getElementById('ws-rs-rs-token');
-        const robotEl = document.getElementById('ws-rs-rs-robot-input');
         const enabledEl = document.getElementById('ws-rs-rs-enabled');
         const mirrorEl = document.getElementById('ws-rs-rs-mirror-chat');
         if (tokenEl) {
@@ -5317,15 +5900,10 @@ function _wsRestreamPlatformChanged() {
                 ? 'Token saved for this slot — paste a new one only to replace it'
                 : 'Paste your robotstreamer-token cookie or JWT';
         }
-        if (robotEl && rs?.robot_id && !robotEl.value) robotEl.value = rs.robot_id;
         if (enabledEl && rs) enabledEl.checked = !!rs.enabled;
         if (mirrorEl && rs) mirrorEl.checked = rs.mirror_chat !== false;
-        // The newest known list for this slot; unknown (null) only when a saved robot's list could not be read.
-        const robots = _wsRsRobotsFor(_wsState.selectedId);
-        _wsPopulateSlotRsRobotSelect(robots ?? (rs?.robot_id ? null : []), rs?.robot_id || '');
-        _wsSetSlotRsStatus(rs
-            ? `Configured for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.`
-            : 'This config applies only to the current stream slot.', 'info');
+        _wsPopulateSlotRsRobotCards(rs?.available_robots, rs);
+        _wsShowSlotRsRosterStatus(rs);
     } else {
         if (plat && urlInput && !urlInput.value) {
             urlInput.value = plat.defaultUrl || '';
@@ -5338,12 +5916,12 @@ function _wsRestreamPlatformChanged() {
 
 function _wsCopyOverlayUrl() {
     const input = document.getElementById('bc-ws-overlay-url');
-    if (!input) return;
+    if (!input || !input.value) return;
     copyWords(input.value).then((ok) => { if (ok) toast('Overlay URL copied!', 'success'); else prompt('Copy manually:', input.value); });
 }
 
 function _wsPreviewOverlay() {
     const input = document.getElementById('bc-ws-overlay-url');
-    if (!input) return;
+    if (!input || !input.value) return;
     window.open(input.value, '_blank', 'noopener');
 }

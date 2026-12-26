@@ -8,56 +8,73 @@ const robotStreamerService = require('./robotstreamer-service');
 
 const router = express.Router();
 
-// Robot lists are cached per person+token+robot for 5 minutes (plan-restream-accounts A2): opening the
-// sheet or reloading a slot must not pound robotstreamer.com. The key carries only a token hash, never
-// the token. Identical cold reads share one upstream call; only successful responses are cached (a
-// valid empty list is a success; an error payload or a rejection is not). A list written by Validate,
-// Save or Login is authoritative: it supersedes any read still in flight for the same key, so a slow
-// GET that finishes later never puts its older answer back, and one that fails answers that newer list.
-// A list that could not be read is answered as `robots_unavailable: true` (with an empty list for older
-// pages), never as a confirmed empty list.
+// Robot lists are cached per person+token+account name+robot for 5 minutes (plan-restream-accounts A2):
+// opening the sheet or reloading a slot must not pound robotstreamer.com. The key carries only a hash
+// of the token, never the token. Identical cold reads share one upstream call. Only a list RobotStreamer
+// confirmed is cached (`robot_list_available: true`; a confirmed empty list counts): a list that could
+// not be read is answered as `robot_list_available: false`, never as an empty list, and is not kept.
+// What Validate, Save or Login read is authoritative: it supersedes any read still in flight for the
+// same key, so a slow GET that finishes later never puts its older answer back, and one that fails
+// answers that newer list (a sign-in that found the list unreadable drops the cached one).
 const ROBOTS_CACHE_MS = 5 * 60 * 1000;
 const ROBOTS_CACHE_MAX = 500;
-const robotsCache = new Map(); // `${userId}:${sha256(token).slice(0,16)}:${robotId}` -> { at, robots }
+const ROBOTS_READ_MS = 12000;
+const robotsCache = new Map(); // `${userId}:${sha256(token, owner).slice(0,16)}:${robotId}` -> { at, listing }
 const robotsInflight = new Map(); // same key -> { promise, superseded }
-const robotsKey = (userId, token, robotId) => `${userId}:${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}:${robotId}`;
-function storeRobots(key, robots) {
+const robotsKey = (userId, token, ownerName, robotId) => {
+    const hash = crypto.createHash('sha256').update(`${token}\n${String(ownerName || '').toLowerCase()}`).digest('hex').slice(0, 16);
+    return `${userId}:${hash}:${robotId || ''}`;
+};
+function storeRobots(key, listing) {
     robotsCache.delete(key); // re-insert so the newest write is the last to be evicted
-    robotsCache.set(key, { at: Date.now(), robots });
+    robotsCache.set(key, { at: Date.now(), listing });
     while (robotsCache.size > ROBOTS_CACHE_MAX) robotsCache.delete(robotsCache.keys().next().value);
 }
-function rememberRobots(userId, token, robotId, robots) {
-    if (!token || !robotId || !Array.isArray(robots)) return;
-    const key = robotsKey(userId, token, robotId);
+/**
+ * Note what Validate, Save or Login just read for a token + account + robot. A confirmed list
+ * replaces the cached one; a sign-in that could not read the list (`listAvailable === false`) is the
+ * newest word too, so the older cached list is dropped rather than answered as current.
+ */
+function rememberRobots(userId, { token, owner_name: ownerName, robot_id: robotId } = {}, robots, listAvailable) {
+    if (!token || typeof listAvailable !== 'boolean') return;
+    const confirmed = listAvailable && Array.isArray(robots);
+    const key = robotsKey(userId, token, ownerName, robotId);
     const flight = robotsInflight.get(key);
     if (flight) { flight.superseded = true; robotsInflight.delete(key); }
-    storeRobots(key, robots);
+    if (confirmed) storeRobots(key, { robots, robot_list_available: true });
+    else robotsCache.delete(key);
 }
-async function cachedRobots(userId, token, robotId) {
-    const key = robotsKey(userId, token, robotId);
+/** The slot row's robot list ({ robots, robot_list_available }), from the cache or one shared read. */
+async function cachedRobots(userId, row) {
+    const key = robotsKey(userId, row.token, row.owner_name, row.robot_id);
     const hit = robotsCache.get(key);
-    if (hit && Date.now() - hit.at < ROBOTS_CACHE_MS) return hit.robots;
+    if (hit && Date.now() - hit.at < ROBOTS_CACHE_MS) return hit.listing;
     if (hit) robotsCache.delete(key);
     const joined = robotsInflight.get(key);
     if (joined) return joined.promise;
     const flight = { superseded: false, promise: null };
     flight.promise = (async () => {
         try {
-            let robots;
+            let listing = null;
             try {
-                const pageData = await robotStreamerService.robotPageLoad(token, robotId);
-                if (!pageData || typeof pageData !== 'object' || pageData.error) throw new Error('RobotStreamer read failed');
-                robots = robotStreamerService.extractAvailableRobots(pageData);
-            } catch (err) {
-                // A list confirmed while this read was in flight is newer than anything this read
-                // could have said: answer it rather than an unavailable (empty) list.
-                const confirmed = flight.superseded ? robotsCache.get(key) : null;
-                if (confirmed) return confirmed.robots;
-                throw err;
+                // Its optional provider work has one deadline, not up to two sequential 15 second waits.
+                listing = await robotStreamerService.getAccountRobots(row.token, {
+                    user_name: row.owner_name, robotId: row.robot_id, signal: AbortSignal.timeout(ROBOTS_READ_MS),
+                });
+            } catch {
+                listing = null;
             }
-            if (flight.superseded) return robotsCache.get(key)?.robots || robots;
-            storeRobots(key, robots);
-            return robots;
+            // An answer noted while this read was in flight is newer than anything this read could say:
+            // its confirmed list, or (a sign-in that could not read it) unknown. Either way this read keeps nothing.
+            if (flight.superseded) {
+                const confirmed = robotsCache.get(key);
+                if (confirmed) return confirmed.listing;
+                throw new Error('RobotStreamer robot list unavailable');
+            }
+            if (listing?.robot_list_available !== true) throw new Error('RobotStreamer robot list unavailable');
+            const kept = { robots: listing.robots, robot_list_available: true };
+            storeRobots(key, kept);
+            return kept;
         } finally {
             if (robotsInflight.get(key) === flight) robotsInflight.delete(key);
         }
@@ -80,6 +97,9 @@ function rsAuthAllowed(userId, now = Date.now()) {
     authHits.set(userId, hits);
     return true;
 }
+/** Tests only: forget every sign-in bucket and cached list (a new scenario starts cold). */
+router._resetRobotStreamerLimits = () => { authHits.clear(); robotsCache.clear(); robotsInflight.clear(); };
+
 /** A beforeUpstream hook for validateConfiguration: throws a 429 error when the bucket is full. */
 const authGate = (userId) => () => {
     if (!rsAuthAllowed(userId)) throw Object.assign(new Error(AUTH_LIMIT_MESSAGE), { status: 429 });
@@ -133,25 +153,24 @@ router.get('/integration', requireAuth, async (req, res) => {
         const slotId = await resolveSlotId(req, res);
         if (slotId === false) return;
 
-        const row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
-        let availableRobots = [];
-        let robotsUnavailable = false;
-
-        // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
-        // (cached 5 minutes per person+token: a reload inside the window makes no outbound call).
-        if (row?.token && row?.robot_id) {
-            try {
-                availableRobots = await cachedRobots(req.user.id, row.token, row.robot_id);
-            } catch {
-                // Non-fatal, but not an empty list: say the list is unknown so a page keeps the list
-                // it already has (or shows it as unavailable) instead of emptying its dropdown.
-                robotsUnavailable = true;
+        let row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
+        let extras;
+        if (row?.token && req.query.settings_only !== '1') {
+            // Keep the previous combined response for older clients. The list comes from the
+            // 5-minute cache (a reload inside the window makes no outbound call); one that could
+            // not be read is robot_list_available: false, never a confirmed empty list.
+            const robots = await cachedRobots(req.user.id, row).catch(() => null);
+            const current = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+            if (current?.token === row.token && current.robot_id === row.robot_id && current.owner_name === row.owner_name) {
+                extras = { available_robots: robots?.robots || [], robot_list_available: robots?.robot_list_available ?? false };
             }
+            row = current;
         }
 
-        const integration = robotStreamerService.sanitizeIntegration(row, { available_robots: availableRobots });
-        if (robotsUnavailable) integration.robots_unavailable = true;
-        res.json({ integration, exists: !!row });
+        res.set('Cache-Control', 'no-store').json({
+            integration: robotStreamerService.sanitizeIntegration(row, extras),
+            exists: !!row,
+        });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load RobotStreamer settings' });
     }
@@ -166,14 +185,14 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
         const token = typeof req.body.token === 'string' && req.body.token.trim()
             ? req.body.token.trim()
             : existing?.token;
-        const robotInput = req.body.robot_input || req.body.robot_id || existing?.robot_id;
-        const validated = await robotStreamerService.validateConfiguration({ token, robotInput }, { beforeUpstream: authGate(req.user.id) });
-        rememberRobots(req.user.id, validated.fields.token, validated.fields.robot_id, validated.availableRobots);
+        const robotInput = robotStreamerService.submittedRobotId(req.body) || existing?.robot_id;
+        const validated = await robotStreamerService.validateConfiguration({ token, robotInput, existing }, { beforeUpstream: authGate(req.user.id) });
+        rememberRobots(req.user.id, validated.fields, validated.availableRobots, validated.robotListAvailable);
 
         // Cache RS viewer count for this user's active robot
         const robotId = robotStreamerService.normalizeRobotInput(robotInput);
         const activeRobot = validated.availableRobots.find(r => String(r.robot_id) === String(robotId));
-        if (activeRobot) {
+        if (Number.isSafeInteger(activeRobot?.viewers)) {
             robotStreamerService.setRsViewerCount(req.user.id, activeRobot.viewers, slotId);
         }
 
@@ -185,7 +204,7 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
                 mirror_chat: existing?.mirror_chat ?? 1,
                 token,
                 ...validated.fields,
-            }, { available_robots: validated.availableRobots }),
+            }, { available_robots: validated.availableRobots, robot_list_available: validated.robotListAvailable }),
         });
     } catch (err) {
         res.status(err.status === 429 ? 429 : 400).json({ error: err.message || 'Failed to validate RobotStreamer settings' });
@@ -194,57 +213,75 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
 
 // Log in with RobotStreamer username + password to auto-fetch the token + robots,
 // as an easier alternative to pasting the token manually. The password is never stored.
+const pendingLogins = new Map();
+
 router.post('/integration/login', requireAuth, async (req, res) => {
+    let key;
+    const attempt = {};
     try {
         const slotId = await requireSlotId(req, res);
-        if (slotId === false) return;
-        // Only a real attempt (both fields present, so loginWithCredentials will call out) counts.
-        const attempt = !!String(req.body?.user_name || '').trim() && !!String(req.body?.password || '');
-        if (attempt && !rsAuthAllowed(req.user.id)) return res.status(429).json({ error: AUTH_LIMIT_MESSAGE });
+        if (slotId === false || res.destroyed) return;
+        // Only a real attempt (both fields present, so loginWithCredentials will call out) counts,
+        // and one refused here supersedes no sign-in still running for the slot.
+        const signsIn = !!String(req.body?.user_name || '').trim() && !!String(req.body?.password || '');
+        if (signsIn && !rsAuthAllowed(req.user.id)) return res.status(429).json({ error: AUTH_LIMIT_MESSAGE });
+        key = `${req.user.id}:${slotId}`;
+        pendingLogins.set(key, attempt);
+        const isCurrent = () => !res.destroyed && pendingLogins.get(key) === attempt;
 
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
-
-        // Persist the fetched token (write-only) so the user never has to paste it. A token other
-        // than the stored one was never checked with the slot's robot: clear last_validated_at so
-        // the next enabling save asks RobotStreamer about the new pair (the forms resend the
-        // unchanged robot, which alone would not count as a change).
-        const before = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-        await db.upsertRobotStreamerIntegration(req.user.id, {
+        const existing = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        const sameAccount = robotStreamerService.isSameAccount(existing, login);
+        const updates = {
             token: login.token,
-            owner_id: login.user_id || undefined,
-            owner_name: login.user_name || undefined,
-            last_validated_at: String(before?.token || '') === String(login.token) ? undefined : null,
-        }, slotId);
-
-        // If the account has exactly one robot, fully configure + validate it now so
-        // the user only has to hit Save (or nothing, if they enable it). The token was just
-        // stored, so the robot may look unchanged: revalidate explicitly (this login already
-        // counted once against the sign-in bucket) and cache the fresh list.
-        let integration = null;
-        if (login.robots.length === 1) {
+            owner_id: login.user_id,
+            owner_name: login.user_name,
+        };
+        if (!sameAccount) {
+            Object.assign(updates, {
+                robot_id: '', stream_name: '', chat_url: '', control_url: '', rtc_sfu_url: '', last_validated_at: null,
+            });
+        }
+        // The single robot's check belongs to this sign-in, which already counted once against the bucket.
+        if ((!sameAccount || !existing?.robot_id) && login.robots.length === 1) {
             try {
-                const result = await robotStreamerService.upsertIntegration(
-                    req.user.id, { robot_input: login.robots[0].robot_id }, slotId, { revalidate: true });
-                rememberRobots(req.user.id, result.row?.token, result.row?.robot_id, result.integration?.available_robots);
-                integration = result.integration;
+                const validated = await robotStreamerService.validateConfiguration({
+                    token: login.token, robotInput: login.robots[0].robot_id, login,
+                });
+                Object.assign(updates, validated.fields);
             } catch (err) {
                 console.warn('[RS] Auto-select single robot failed:', err.message);
             }
         }
-        if (!integration) {
-            const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-            integration = robotStreamerService.sanitizeIntegration(row, { available_robots: login.robots });
+        if (!isCurrent()) {
+            if (!res.destroyed) res.status(409).json({ error: 'A newer RobotStreamer sign-in replaced this one' });
+            return;
         }
-
-        res.json({
-            success: true,
-            user_name: login.user_name,
-            robot_count: login.robots.length,
-            available_robots: login.robots,
-            integration,
-        });
+        const saved = await db.upsertRobotStreamerIntegration(req.user.id, updates, slotId);
+        rememberRobots(req.user.id, saved, login.robots, login.robot_list_available);
+        if (!sameAccount && existing?.robot_id) {
+            for (const stream of await liveStreamsForConfig(req.user.id, slotId)) {
+                robotStreamerService.stopForStream(stream.id);
+            }
+        }
+        if (isCurrent()) {
+            res.json({
+                success: true,
+                user_name: login.user_name,
+                robot_count: login.robots.length,
+                robot_list_available: login.robot_list_available,
+                available_robots: login.robots,
+                integration: robotStreamerService.sanitizeIntegration(saved, {
+                    available_robots: login.robots, robot_list_available: login.robot_list_available,
+                }),
+            });
+        } else if (!res.destroyed) {
+            res.status(409).json({ error: 'A newer RobotStreamer sign-in replaced this one' });
+        }
     } catch (err) {
         res.status(400).json({ error: err.message || 'RobotStreamer login failed' });
+    } finally {
+        if (pendingLogins.get(key) === attempt) pendingLogins.delete(key);
     }
 });
 
@@ -254,17 +291,11 @@ router.put('/integration', requireAuth, async (req, res) => {
         if (slotId === false) return;
         // A save counts against the sign-in bucket only when upsertIntegration really asks
         // RobotStreamer (the gate runs right before that call). Metadata saves, including the forms'
-        // resent unchanged robot ID, never count and keep the slot's robot list.
+        // resent unchanged robot ID, never count and never wait for the roster (robot_list_available
+        // stays null: the pages keep the list they show).
         const result = await robotStreamerService.upsertIntegration(req.user.id, req.body || {}, slotId, { beforeUpstream: authGate(req.user.id) });
         if (result.validated) {
-            rememberRobots(req.user.id, result.row?.token, result.row?.robot_id, result.integration?.available_robots);
-        } else if (result.row?.token && result.row?.robot_id) {
-            try {
-                result.integration.available_robots = await cachedRobots(req.user.id, result.row.token, result.row.robot_id);
-            } catch {
-                // Non-fatal, as on GET: the list is unknown, not empty
-                result.integration.robots_unavailable = true;
-            }
+            rememberRobots(req.user.id, result.row, result.integration?.available_robots, result.integration?.robot_list_available);
         }
         const affected = await liveStreamsForConfig(req.user.id, slotId);
 
