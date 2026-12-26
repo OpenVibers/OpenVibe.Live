@@ -99,7 +99,7 @@ neither, as does a paid failure; a streamer's own key and a run's ceiling still 
 `rundown_episode` with `RUNDOWN_EPISODE_BATCH`), each model shows its completed runs, their cost, cost per run and cost per
 million tokens by tier. `batch_vs_standard.saving_share` is the least saving of the batch runs against the ordinary
 runs of the same model, whatever that model's input and output prices (a batch run that only read a longer input is
-no saving, though it costs less per token), and stays `null` (with `why`) until each side has 5 completed runs that carry tokens (`token_runs`; a completed row with no tokens shows in `runs` but is no sample). Turning a batch switch on in production
+no saving, though it costs less per token), and stays `null` (with `why`) until each side has 5 completed runs that carry tokens (`token_runs`; a completed row with no tokens shows in `runs` but is no sample, and its cost sets no ordinary price). Turning a batch switch on in production
 is the desktop's call; this read only reports.
 
 ## What is kept, and what never is

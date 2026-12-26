@@ -219,6 +219,17 @@ const ai = http.createServer((req, res) => {
         for (let i = 0; i < 4; i++) await zero('standard', 1000, 1000, 0.006);
         report = await savings.compare(30);
         assert.deepStrictEqual(report.workflows.find((w) => w.kind === 'rundown_zero').batch_vs_standard, { saving_share: 0.5, why: sure });
+        // A zero-token ordinary row that still cost something bought no tokens: it is shown in the ordinary cost but does
+        // not make ordinary tokens dearer, so the saving stays the real half (counted, it would read 0.9).
+        await zero('standard', 0, 0, 0.12);
+        report = await savings.compare(30);
+        const z2 = report.workflows.find((w) => w.kind === 'rundown_zero');
+        assert.strictEqual(z2.tiers.find((t) => t.tier === 'standard').cost_usd, 0.15, 'the zero-token cost is still shown');
+        assert.deepStrictEqual(z2.batch_vs_standard, { saving_share: 0.5, why: sure });
+        // A zero-token batch row that cost something is a batch cost all the same: it lowers the saving.
+        await zero('batch', 0, 0, 0.0075);
+        report = await savings.compare(30);
+        assert.deepStrictEqual(report.workflows.find((w) => w.kind === 'rundown_zero').batch_vs_standard, { saving_share: 0.25, why: sure });
 
         // ── 11. A failed read is an error, never "no saving" ──
         const all = db.all;

@@ -28,6 +28,7 @@ async function compare(days = 30) {
     const window = `-${Math.min(365, Math.max(1, Math.floor(Number(days)) || 30))} days`;
     const rows = await db.all(`SELECT kind, COALESCE(model, '') AS model, COALESCE(service_tier, 'not reported') AS tier, COUNT(*)::int AS runs,
             SUM(CASE WHEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) > 0 THEN 1 ELSE 0 END)::int AS token_runs,
+            COALESCE(SUM(CASE WHEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) > 0 THEN cost_usd ELSE 0 END), 0)::float8 AS token_cost_usd,
             COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd, COALESCE(SUM(input_tokens), 0)::float8 AS input_tokens, COALESCE(SUM(output_tokens), 0)::float8 AS output_tokens
         FROM ai_usage a
         WHERE created_at >= substr(datetime('now', ?), 1, 10) AND COALESCE(provider, 'shared') <> 'byo'
@@ -40,7 +41,7 @@ async function compare(days = 30) {
         const key = `${r.kind}\u0000${r.model}`;
         if (!groups.has(key)) groups.set(key, { kind: r.kind, model: r.model || null, tiers: [], sums: new Map() });
         const tokens = Number(r.input_tokens) + Number(r.output_tokens);
-        groups.get(key).sums.set(r.tier, { runs: Number(r.runs), tokenRuns: Number(r.token_runs), cost: Number(r.cost_usd), input: Number(r.input_tokens), output: Number(r.output_tokens) });
+        groups.get(key).sums.set(r.tier, { runs: Number(r.runs), tokenRuns: Number(r.token_runs), cost: Number(r.cost_usd), tokenCost: Number(r.token_cost_usd), input: Number(r.input_tokens), output: Number(r.output_tokens) });
         groups.get(key).tiers.push({
             tier: r.tier, runs: Number(r.runs), token_runs: Number(r.token_runs), cost_usd: round(Number(r.cost_usd)), input_tokens: Number(r.input_tokens), output_tokens: Number(r.output_tokens),
             cost_per_run: round(per(Number(r.cost_usd), Number(r.runs))), cost_per_mtok: round(per(Number(r.cost_usd) * 1e6, tokens)),
@@ -65,10 +66,13 @@ function verdict(batch, ordinary) {
     // `runs` but is no sample of what a write-up costs, so five of them never open a verdict.
     if (!batch || batch.tokenRuns < MIN_RUNS) return { saving_share: null, why: `fewer than ${MIN_RUNS} completed batch runs with tokens of this model` };
     if (!ordinary || ordinary.tokenRuns < MIN_RUNS) return { saving_share: null, why: `fewer than ${MIN_RUNS} completed ordinary runs with tokens of this model` };
-    if (!(ordinary.cost > 0)) return { saving_share: null, why: 'no ordinary cost to compare with' };
+    // The ordinary rates come only from the ordinary runs with tokens: a zero-token row's cost bought no tokens, and
+    // counted in it would make ordinary tokens look dearer and the saving larger. Every batch cost counts, with tokens or
+    // without, so the side that would shrink the saving is never left out.
+    if (!(ordinary.tokenCost > 0)) return { saving_share: null, why: 'no ordinary cost to compare with' };
     const atOrdinary = [];
-    if (ordinary.input > 0) atOrdinary.push(ordinary.cost * batch.input / ordinary.input);
-    if (ordinary.output > 0) atOrdinary.push(ordinary.cost * batch.output / ordinary.output);
+    if (ordinary.input > 0) atOrdinary.push(ordinary.tokenCost * batch.input / ordinary.input);
+    if (ordinary.output > 0) atOrdinary.push(ordinary.tokenCost * batch.output / ordinary.output);
     const least = atOrdinary.length ? Math.min(...atOrdinary) : 0;
     if (!(least > 0)) return { saving_share: null, why: 'the ordinary runs cannot price the batch runs\' input and output' };
     return { saving_share: round(1 - batch.cost / least, 3), why: 'the least saving whatever the input and output prices, batch against ordinary, same model' };
