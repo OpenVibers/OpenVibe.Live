@@ -329,8 +329,13 @@ async function _rdTopic(root, slug) {
 }
 
 // ── An episode ───────────────────────────────────────────────
+// Every route teardown (stopRundownPage) starts a new visit: an answer asked for in an earlier one is not drawn, so a
+// page left while it loaded never mounts its open marker on a hidden Rundown, nor over the page drawn on coming back.
+let _rdVisit = 0;
 async function _rdEpisode(root, id) {
+    const visit = _rdVisit;
     const d = await api(`/rundown/e/${encodeURIComponent(id)}`);
+    if (visit !== _rdVisit) return false;
     const e = d.episode, s = d.stream, u = s.user;
     _rdOwner = d.mine && u ? String(u.username).toLowerCase() : null;
     _rdPreset = u ? { key: 'streamer', value: u.username, label: _rdName(u) } : null;
@@ -1243,6 +1248,7 @@ function _rdAddBar(root) {
  * no new open. With it gone, ov-views.js stops that page's clock now, and coming back draws the page again: the next open.
  */
 function stopRundownPage() {
+    _rdVisit += 1;   // an episode still loading is not drawn when its answer comes (_rdEpisode)
     const root = document.getElementById('rundown-root');
     if (root) for (const el of root.querySelectorAll('[data-ov-view-open]')) el.removeAttribute('data-ov-view-open');
 }
@@ -1253,6 +1259,7 @@ async function loadRundownPage(segments = []) {
     const [, first, second] = segments;
     _rdPreset = null;
     _rdOwner = null;
+    const visit = _rdVisit;
     try {
         if (first === 'topics') await _rdTopics(root, new URLSearchParams(location.search));
         else if (first === 't' && second) await _rdTopic(root, decodeURIComponent(second));
@@ -1260,9 +1267,11 @@ async function loadRundownPage(segments = []) {
         else if (first === 's' && second) await _rdStreamer(root, decodeURIComponent(second));
         else if (first) await _rdStreamer(root, decodeURIComponent(first));
         else await _rdBrowse(root, _rdPathState('/rundown', new URLSearchParams(location.search)));
+        if (visit !== _rdVisit) return;   // left while it loaded: the page it was for is gone
         // The browse view draws its own bar; every other Rundown page gets it added on top (once).
         if (!root.querySelector('.rd-bar')) _rdAddBar(root);
     } catch (err) {
+        if (visit !== _rdVisit) return;
         const missing = err && err.status === 404;
         root.innerHTML = _rdEmpty(missing ? 'fa-magnifying-glass' : 'fa-plug-circle-xmark', _rdEsc(missing ? 'Nothing here. It may have been taken down, or it never existed.' : (err && err.message) || 'The Rundown could not load.'), _rdA('/rundown', 'Back to The Rundown', 'btn btn-primary'));
     }
