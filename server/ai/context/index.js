@@ -479,8 +479,8 @@ async function viewerPlanAudio(stream, settings, off, hearOk = false) {
     return { transcript: transcript.slice(-6), lastSpeech, latestSound: latest ? { label: latest.label, at: latest.start_sec, confidence: latest.confidence } : null };
 }
 
-async function viewerPlanRundown(userId, stream, settings, off, hearOk = false) {
-    if (!hearOk || !stream?.id || !userId || settings.hear_enabled !== true || !Number.isFinite(off)) return [];
+// The takes' one query: a window of the stream (selection) or the ids already chosen (the re-check right before the send).
+async function rundownRows(userId, stream, { from = null, to, ids = null }) {
     // Public changes immediately: use the current owner/share join, never the
     // guest fallback. The recording job stamps its VOD id on takes while the stream
     // is still live, so a linked take stays in only when Live has recorded that the
@@ -488,8 +488,12 @@ async function viewerPlanRundown(userId, stream, settings, off, hearOk = false) 
     // updated by every visibility change). The slot's or channel's current default
     // is not evidence: it may have changed since the recording was created, so a
     // linked take with no recorded audience is left out. No quotes, speakers or IDs leave.
+    // end_sec is an integer column and the stream offset is not: whole seconds only (a fractional bound fails the
+    // statement, which would read as "no takes").
+    const chosen = Array.isArray(ids) ? ids.filter((id) => Number.isSafeInteger(id) && id > 0) : null;
+    if (chosen && !chosen.length) return [];
     const rows = await db.all(`
-        SELECT rt.title AS topic, rs.take, rs.score
+        SELECT rs.id, rt.title AS topic, rs.take, rs.score, COALESCE(rs.vod_id, re.vod_id) AS linked_vod
         FROM rundown_segments rs
         JOIN streams st ON st.id = rs.stream_id AND st.user_id = rs.user_id
             AND st.is_live = 1 AND COALESCE(st.is_nsfw, 0) = 0 AND ${db.listedSql('st')}
@@ -509,13 +513,40 @@ async function viewerPlanRundown(userId, stream, settings, off, hearOk = false) 
                 WHEN rs.vod_id IS NULL AND re.vod_id IS NULL THEN TRUE
                 ELSE FALSE END)
             AND NOT EXISTS (SELECT 1 FROM arena_opt_outs ao WHERE ao.user_id = st.user_id)
-            AND rs.end_sec BETWEEN ? AND ?
+            AND ${chosen ? `rs.id IN (${chosen.map(() => '?').join(', ')}) AND rs.end_sec <= ?` : 'rs.end_sec BETWEEN ? AND ?'}
         ORDER BY rs.end_sec DESC, rs.id DESC LIMIT 3
-    `, [stream.id, userId, Math.max(0, off - 180), off]).catch(() => []);
-    return (rows || []).map((row) => ({
-        topic: clip(row.topic, 100), take: clip(row.take, 180),
-        salience: Number(row.score) >= 1 && Number(row.score) <= 5 ? Number(row.score) / 5 : null,
-    })).filter((row) => row.topic);
+    `, [stream.id, userId, ...(chosen ? [...chosen, Math.floor(to)] : [Math.ceil(from), Math.floor(to)])]).catch(() => []);
+    // rundown_visibility is one row per stream, and it keeps the audience of the stream's FIRST recorded part
+    // (rundown/visibility.js seedVodVisibility): a reconnect's part made private, or a recording changed a moment ago
+    // with Media's event still on its way, is not in it. So each take's own recording is asked of Media, fresh, every
+    // time (ai/frame-visibility.js, the same rule frames follow); a recording Media does not call public (private,
+    // link, people, or no answer) takes its takes out.
+    const linked = [...new Set((rows || []).map((row) => row.linked_vod).filter((v) => v != null).map(String))];
+    const states = new Map();
+    if (linked.length) {
+        const frames = require('../frame-visibility');
+        await Promise.all(linked.map(async (vodId) => {
+            let state = 'unknown';
+            try { state = await frames.itemNow('vod', vodId); } catch { state = 'unknown'; }
+            states.set(vodId, state);
+        }));
+    }
+    return (rows || []).filter((row) => row.linked_vod == null || states.get(String(row.linked_vod)) === 'public');
+}
+
+const rundownGate = (userId, stream, settings, off, hearOk) =>
+    hearOk && stream?.id && userId && settings.hear_enabled === true && Number.isFinite(off);
+
+async function viewerPlanRundown(userId, stream, settings, off, hearOk = false) {
+    if (!rundownGate(userId, stream, settings, off, hearOk)) return [];
+    const rows = await rundownRows(userId, stream, { from: Math.max(0, off - 180), to: off });
+    return rows.map((row) => ({
+        id: Number(row.id),
+        entry: {
+            topic: clip(row.topic, 100), take: clip(row.take, 180),
+            salience: Number(row.score) >= 1 && Number(row.score) <= 5 ? Number(row.score) / 5 : null,
+        },
+    })).filter((row) => row.entry.topic);
 }
 
 /** A director-only snapshot: human chat stays local (fresh-chat counts only); the roster's own lines may leave. */
@@ -531,7 +562,7 @@ async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId
     const owner = stream?.user_id ?? userId;
     const hearOk = settings.hear_enabled === true && localOnly.inUse('hear', settings) && await localOnly.allowsNow(owner, 'hear');
     const seeOk = localOnly.inUse('see', settings) && await localOnly.allowsNow(owner, 'see');
-    const [audio, rundown, seen, open] = await Promise.all([
+    const [audio, picked, seen, open] = await Promise.all([
         viewerPlanAudio(stream, settings, off, hearOk),
         viewerPlanRundown(userId, stream, settings, off, hearOk),
         seeOk && stream?.id ? db.getLatestStreamMemory(stream.id).catch(() => null) : null,
@@ -540,6 +571,7 @@ async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId
     const fresh = rows.filter((row) => row && Number(row.id) > sinceChatId && stream?.id != null && String(row.stream_id) === String(stream.id));
     const chatMaxId = fresh.reduce((max, row) => Math.max(max, Number(row.id) || 0), sinceChatId);
     const threads = (open || []).filter((row) => stream?.id != null && String(row.stream_id) === String(stream.id) && row.awaiting).map(() => ({ awaiting: true }));
+    const rundown = picked.map((row) => row.entry);
     const data = viewerPlan.payload({
         chat, transcript: audio.transcript, rundown,
         recentSound: settings.react_to_sounds ? audio.latestSound?.label : null, intents, mode, linesAllowed, botShare,
@@ -555,11 +587,34 @@ async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId
         // What the senses allowed when this was built (a highlight, rated on speech and frames, needs both), and what
         // of them is in it: the run's fence refuses it if the switch goes on or a sense goes off before it leaves.
         senses: { hear: hearOk, see: seeOk },
+        // The takes again, right before each send (director.plan refreshContext, the 401 retry too): a take whose
+        // share was revoked, whose episode was hidden, whose recording turned private (Media, fresh) or whose owner
+        // opted out since this tail was built leaves the plan. It only ever narrows, and a failed read keeps none.
+        recheck: async (current) => recheckRundown(current, picked, { userId, stream, settings, owner, hearOk, started }),
         carries: [
             ...(audio.transcript.length || audio.latestSound || rundown.length ? ['hear'] : []),
             ...(seen ? ['see'] : []),
         ],
     };
+}
+
+/** A tail's data with only the takes that are still eligible now (viewerPlanTail recheck). */
+async function recheckRundown(current, picked, { userId, stream, settings, owner, hearOk, started }) {
+    if (!current) return null;
+    const had = Array.isArray(current.rundown) ? current.rundown : [];
+    if (!had.length) return current;
+    const off = Number.isFinite(started) && Date.now() >= started ? (Date.now() - started) / 1000 : NaN;
+    let still = new Set();
+    // The hearing switch read now as well: "Nothing leaves this computer" turned on rests the takes with the speech.
+    const hear = hearOk && settings.hear_enabled === true && localOnly.inUse('hear', settings)
+        && await localOnly.allowsNow(owner, 'hear').catch(() => false);
+    if (rundownGate(userId, stream, settings, off, hear)) {
+        const mine = picked.filter((row) => had.includes(row.entry));
+        const rows = await rundownRows(userId, stream, { ids: mine.map((row) => row.id), to: off });
+        still = new Set(rows.map((row) => Number(row.id)));
+    }
+    const kept = new Set(picked.filter((row) => still.has(row.id)).map((row) => row.entry));
+    return { ...current, rundown: had.filter((entry) => kept.has(entry)) };
 }
 
 /** The senses a heardBlock / seenBlock pair put in a prompt (ai-run.js refuses them once the switch is on). */

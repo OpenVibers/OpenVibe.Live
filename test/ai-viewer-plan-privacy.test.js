@@ -35,12 +35,13 @@ let providerOutput;
 let db;
 let timelineReads = 0;
 let rundownReads = 0;
+let timelineTo = 600;   // the stream offset the timeline is read up to
 let aiConfig = {};   // the channel's AI viewer config row ("Nothing leaves this computer" is its settings_json.local_only)
 function standIn(path, exports) { require.cache[require.resolve(path)] = { id: path, loaded: true, exports }; }
 standIn('../server/db/database', {
     getTimeline: async (_stream, q) => {
         timelineReads++;
-        assert.equal(q.to, 600);
+        assert.equal(q.to, timelineTo);
         assert.ok(q.from >= 540);
         return [
             { kind: 'speech', start_sec: 539, end_sec: 541, text: 'STALE_TRANSCRIPT' },
@@ -67,6 +68,16 @@ standIn('../server/ai/viewers/ai-run', { viewerRun: async (workflow, input, opts
     calls.push({ workflow, input, opts });
     return { output: providerOutput, usage: { input: 0, output: 0, cached: 0 }, cost: 0, model: 'fixture' };
 } });
+// Media, stubbed at its client: what each recording is now (a fresh read), by id. undefined = no answer.
+let vodState = { 500: 'public' };
+const mediaReads = [];
+const media = require('../server/media-client');
+media.getVod = async (id, opts = {}) => {
+    mediaReads.push({ id: String(id), fresh: opts.headers && opts.headers['x-ov-fresh-read'] === '1' });
+    const v = vodState[id];
+    if (v instanceof Error) throw v;
+    return v ? { id: Number(id), visibility: v } : null;
+};
 const context = require('../server/ai/context');
 const director = require('../server/ai/viewers/director');
 
@@ -131,6 +142,34 @@ const director = require('../server/ai/viewers/director');
         assert.deepEqual(await takes(), [], 'the recorder seeded it private at creation: still out');
         await db.exec("UPDATE rundown_visibility SET vod_audience='public'");
         assert.deepEqual(await takes(), kept, 'the recording is recorded as public');
+        // A live offset is almost never a whole second, and end_sec is an integer column: the bounds are whole seconds.
+        timelineTo = 600.25;
+        assert.deepEqual((await context.viewerPlanTail({ ...args, now: now + 250 })).data.rundown.map((r) => r.take), kept,
+            'a fractional stream offset still reads the takes');
+        timelineTo = 600;
+        // A reconnect (Live #1568 review): the stream's one mirror row keeps the audience of its FIRST part
+        // (rundown/visibility.js seedVodVisibility), so a second part created private is not in it. Each take's own
+        // recording is asked of Media, fresh.
+        await db.exec("INSERT INTO rundown_segments VALUES (4,11,7,2,'Second part take',3,'live',597,501,'unused')");
+        vodState = { 500: 'public', 501: 'private' };
+        mediaReads.length = 0;
+        assert.deepEqual(await takes(), kept, "the private reconnect part's take stays out");
+        assert.deepEqual(await takes(), kept, 'on the next pass too');
+        assert.deepEqual([...new Set(mediaReads.map((r) => r.id))].sort(), ['500', '501'], 'each linked recording is asked about');
+        assert.ok(mediaReads.every((r) => r.fresh), 'fresh, never a cached answer');
+        vodState = { 500: 'public', 501: 'public' };
+        assert.deepEqual(await takes(), ['The small change worked', 'Second part take'], 'both parts public: both takes');
+        vodState = { 500: 'public' };
+        assert.deepEqual(await takes(), kept, 'a part Media does not answer for is not public');
+        vodState = { 500: new Error('media down'), 501: 'public' };
+        assert.deepEqual(await takes(), ['Second part take'], 'nor one whose read failed');
+        vodState = { 500: 'link', 501: 'public' };
+        assert.deepEqual(await takes(), ['Second part take'], 'the first part made link-only a moment ago, its event still on its way');
+        await db.exec("UPDATE rundown_segments SET vod_id = NULL WHERE id = 4");
+        vodState = { 500: 'private' };
+        assert.deepEqual(await takes(), [], "a take with no part of its own follows its episode's recording");
+        await db.exec("DELETE FROM rundown_segments WHERE id = 4");
+        vodState = { 500: 'public' };
         for (const audience of ['private', 'link', 'people', null]) {
             await db.query('UPDATE rundown_visibility SET vod_audience = $1', [audience]);
             assert.deepEqual(await takes(), [], `a recording heard as ${audience} hides it`);
@@ -235,6 +274,39 @@ const director = require('../server/ai/viewers/director');
         const count = calls.length;
         assert.equal((await director.plan({ ...planInput, maxLines: 0 })).plan.skip, true);
         assert.equal(calls.length, count, 'zero budget does not call an AI transport');
+        // Revoked after selection (Live #1568 review): the takes are read again on every dispatch (the 401 retry calls
+        // prepareInput again, ai-service.js) and once more as the last check before the POST.
+        {
+            await db.exec("DELETE FROM arena_opt_outs; UPDATE rundown_segments SET vod_id = 500 WHERE id = 1; INSERT INTO rundown_visibility VALUES (11,'public')");
+            vodState = { 500: 'public' };
+            const picked = await context.viewerPlanTail(args);
+            assert.deepEqual(picked.data.rundown.map((r) => r.take), kept);
+            let during = async () => {};
+            providerOutput = { skip: true, lines: [] };
+            await director.plan({ stableText: stable, contextData: picked.data, refreshContext: picked.recheck,
+                prepareVolatile: async (text, last) => { await during(); return await last() ? text : null; } });
+            const dispatch = calls[calls.length - 1].opts.prepareInput;
+            const yes = async () => true;
+            assert.match((await dispatch(yes)).volatile, /The small change worked/, 'the take goes while it is public');
+            await db.exec("UPDATE shares SET audience='only_me' WHERE resource_id='11'");
+            const retried = await dispatch(yes);
+            assert.ok(retried, 'the plan still goes');
+            assert.doesNotMatch(retried.volatile, /The small change worked/, 'without the take whose share was revoked');
+            assert.deepEqual(JSON.parse(retried.volatile).rundown, []);
+            await db.exec("UPDATE shares SET audience='public' WHERE resource_id='11'");
+            assert.match((await dispatch(yes)).volatile, /The small change worked/);
+            vodState = { 500: 'private' };
+            assert.doesNotMatch((await dispatch(yes)).volatile, /The small change worked/, 'nor once Media says its recording is private');
+            vodState = { 500: 'public' };
+            during = async () => { await db.exec("UPDATE shares SET audience='only_me' WHERE resource_id='11'"); };
+            assert.equal(await dispatch(yes), null, 'a share revoked while the rest of the dispatch was prepared withdraws the run');
+            during = async () => {};
+            await db.exec("UPDATE shares SET audience='public' WHERE resource_id='11'; INSERT INTO arena_opt_outs VALUES (7)");
+            assert.deepEqual(JSON.parse((await dispatch(yes)).volatile).rundown, [], 'an opt-out since selection takes it out too');
+            await db.exec("DELETE FROM arena_opt_outs");
+            const db0 = db; db = { query: async () => { throw new Error('db down'); } };
+            try { assert.deepEqual(JSON.parse((await dispatch(yes)).volatile).rundown, [], 'a failed re-read keeps no take'); } finally { db = db0; }
+        }
         console.log('ai viewer planner: privacy projection, current scoped public Rundown (recorded takes included), independent opt-outs, and real 0–8 cap');
     } finally { await db.close(); }
 })().catch((e) => { console.error(e.stack || e); process.exitCode = 1; });

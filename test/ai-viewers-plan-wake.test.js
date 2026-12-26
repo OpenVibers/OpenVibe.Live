@@ -31,8 +31,10 @@ const dbFns = {
 };
 standIn('../server/db/database', new Proxy(dbFns, { get: (o, k) => (k in o ? o[k] : async () => null) }));
 standIn('../server/chat/chat-reads', { channelMessagesPeek: () => [], channelMaxIdPeek: () => 0, channelMaxId: async () => 0 });
+let runFails = false;   // the run's answer: AI unreachable / refused (null), else a quiet plan
 standIn('../server/ai/viewers/ai-run', { viewerRun: async (workflow, input, opts = {}) => {
-    calls.push({ workflow, input, volatile: JSON.parse(input.volatile), carries: opts.carries });
+    calls.push({ workflow, input, volatile: JSON.parse(input.volatile), carries: opts.carries, prepareInput: opts.prepareInput });
+    if (runFails) return null;
     return { output: { skip: true, lines: [] }, usage: { input: 0, output: 0, cached: 0 }, cost: 0, model: 'fixture' };
 } });
 
@@ -163,6 +165,65 @@ const lastVolatile = () => calls[calls.length - 1].volatile;
         await engine._tick(w);
         assert.deepEqual(lastVolatile().moment, { source: 'manual', kind: 'nudge', salience: null }, "the owner's nudge wakes a live pass");
         assert.equal(w.nudgedAt, null, 'and is answered once');
+
+        // ── Live #1568 review 3: a highlight alone wakes a pass with nothing else new, and only a run AI answered
+        // uses it up ──
+        const tick = async () => { const n = calls.length; await engine._tick(w); clearTimeout(w.tickTimer); w.tickTimer = null; return calls.length - n; };
+        assert.equal(await tick(), 0, 'nothing new: no pass');
+        const usedAt = w.lastHighlightAt;
+        assert.ok(engine.noteHighlight({ id: 11 }, { verdict: 'public', score: 0.91 }, { at: usedAt + 1 }));
+        engine._aiGuard = () => async () => false;   // the admission holds this pass (a Pause landed, a Kill)
+        assert.equal(await tick(), 0, 'held by the admission: nothing sent');
+        assert.equal(w.lastHighlightAt, usedAt, 'and the highlight is not used up');
+        engine._aiGuard = () => async () => true;
+        runFails = true;
+        assert.equal(await tick(), 1, 'the highlight wakes an unchanged pass on its own');
+        assert.deepEqual(lastVolatile().moment, { source: 'highlight', kind: 'salient', salience: 0.91 });
+        assert.equal(w.lastHighlightAt, usedAt, 'a run AI did not answer does not use it up');
+        runFails = false;
+        assert.equal(await tick(), 1, 'so the next pass carries it again');
+        assert.deepEqual(lastVolatile().moment, { source: 'highlight', kind: 'salient', salience: 0.91 });
+        assert.equal(w.lastHighlightAt, usedAt + 1, 'an answered run uses it up');
+        assert.equal(await tick(), 0, 'and it wakes nothing more');
+
+        // ── Review 4: "Nudged the director" always gets its pass, even with nothing new ──
+        assert.equal(await engine.onModCommand(7, 11, ['nudge']), 'Nudged the director.');
+        clearTimeout(w.tickTimer); w.tickTimer = null;
+        assert.equal(await tick(), 1, 'the chat nudge plans with nothing else new');
+        assert.deepEqual(lastVolatile().moment, { source: 'manual', kind: 'nudge', salience: null });
+        assert.equal(w.nudgedAt, null);
+        await engine.onModCommand(7, 11, ['nudge']);
+        clearTimeout(w.tickTimer); w.tickTimer = null;
+        runFails = true;
+        assert.equal(await tick(), 1);
+        assert.ok(w.nudgedAt, 'a nudge whose run failed still waits');
+        runFails = false;
+        assert.equal(await tick(), 1, 'and gets the next pass');
+        assert.equal(w.nudgedAt, null);
+        assert.equal(await tick(), 0);
+        w.paused = true;
+        assert.equal(await engine.onModCommand(7, 11, ['nudge']), 'AI viewers are paused: resume them to nudge the director.', 'a paused owner is told, not promised a plan');
+        assert.equal(w.nudgedAt, null);
+        assert.equal(w.tickTimer, null, 'and no pass is scheduled');
+        w.paused = false;
+
+        // ── Review 2: live ticks and Preview read the Rundown takes again at every dispatch (the 401 retry too) ──
+        let shared = true;
+        const take = { id: 1, topic: 'Compiler success', take: 'The small change worked', score: 4, linked_vod: 500 };
+        dbFns.all = async (sql) => (/FROM rundown_segments rs/.test(sql) && shared ? [take] : []);
+        dbFns.getCurrentViewerDirectorStream = async () => ({ id: 11, started_at: stream.started_at, broadcast_id: 1, style_allowed: false });
+        require('../server/media-client').getVod = async () => ({ id: 500, visibility: 'public' });
+        for (const [where, run] of [['live tick', tick], ['Preview', () => engine.preview(7)]]) {
+            shared = true;
+            await run();
+            const dispatch = calls[calls.length - 1].prepareInput;
+            assert.deepEqual(lastVolatile().rundown.map((r) => r.take), ['The small change worked'], `${where}: the take was selected`);
+            assert.match((await dispatch(async () => true)).volatile, /The small change worked/, `${where}: sent while public`);
+            shared = false;   // the owner revoked the episode's public share after selection
+            const again = await dispatch(async () => true);
+            assert.ok(again, `${where}: the plan still goes`);
+            assert.doesNotMatch(again.volatile, /The small change worked/, `${where}: without the revoked take`);
+        }
         console.log('ai viewers director: thread continuations, paused Preview, wake moments and banned topics in ticks and Preview');
     } finally {
         w.stopped = true;

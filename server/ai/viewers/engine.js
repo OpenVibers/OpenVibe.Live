@@ -30,6 +30,7 @@ const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
 const HIGHLIGHT_FRESH_MS = 2 * 60 * 1000;   // a highlight older than this no longer wakes a pass
+const NUDGE_FRESH_MS = 2 * 60 * 1000;       // nor an owner's nudge that no answered run used up
 const SPEECH_FRESH_SEC = 20;                // the latest transcript line only wakes a pass while this recent
 const STYLE_CHAT_FRESH_MS = 2000; // a Chat style confirmation older than this at dispatch is stale: unstyled
 const VISION_WAIT_MS = 12000;     // an addressed look waits this long for the frame, counted from the capture's start
@@ -184,7 +185,7 @@ class AiViewersEngineV3 {
         if (sceneChanged) return { moment: { source: 'vision', kind: 'scene_change', salience: null }, mark: {} };
         const sound = s.react_to_sounds && tail && tail.delta ? tail.delta.latestSound : null;
         if (sound && sound.at != null && sound.at !== w.lastSoundAt) return { moment: { source: 'audio', kind: 'sound', salience: null }, mark: { lastSoundAt: sound.at } };
-        if (w.nudgedAt || preview) return { moment: { source: 'manual', kind: 'nudge', salience: null }, mark: { nudgedAt: null } };
+        if (this._nudgeFresh(w, now) || preview) return { moment: { source: 'manual', kind: 'nudge', salience: null }, mark: {} };
         return { moment: null, mark: {} };
     }
     /** Topics the room has already worn out (novelty's topic fatigue over the bots' own posted lines). */
@@ -735,7 +736,13 @@ class AiViewersEngineV3 {
                     }
                     case 'mute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); if (!n) return 'Usage: /ai mute <viewer>'; if (!runtime.muted.includes(n)) runtime.muted.push(n); await save(); return `Muted ${n}.`; }
                     case 'unmute': { const n = String(rest[0] || '').replace(/^@/, '').toLowerCase(); runtime.muted = runtime.muted.filter(x => x !== n); await save(); return `Unmuted ${n}.`; }
-                    case 'nudge': if (w) { this._scheduleTick(w, 500); return 'Nudged the director.'; } return 'AI viewers are not running right now.';
+                    case 'nudge': {
+                        if (!w) return 'AI viewers are not running right now.';
+                        // The same nudge as the control panel's: the pass it schedules runs even when nothing else is new.
+                        if (w.paused) return 'AI viewers are paused: resume them to nudge the director.';
+                        this._nudgeWorker(w);
+                        return 'Nudged the director.';
+                    }
                     default: {
                         if (!w) return `AI viewers: ${runtime.paused ? 'paused' : 'not running for a live stream'}${runtime.muted.length ? `, muted: ${runtime.muted.join(', ')}` : ''}.`;
                         return `AI viewers: ${w.paused ? 'paused' : 'running'} · ${this.activeViewerCount(w.streamId)} viewers · mode ${w.mode} · ${w.stats.lines} lines this stream${runtime.muted.length ? ` · muted: ${runtime.muted.join(', ')}` : ''}. Commands: pause, resume, mute <name>, unmute <name>, nudge.`;
@@ -867,14 +874,18 @@ class AiViewersEngineV3 {
             const awaiting = tail.threads.some(t => t.awaiting);
             const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
             const changed = tail.hash !== w.lastVolatileHash;
-            if (!changed && !w.intents.length && !awaiting && !sceneChanged) { this._logSkip(w, 'nothing new'); return; }
-            if (!tail.delta.newChat && !tail.delta.speechLines && !w.intents.length && !awaiting && !sceneChanged && w.scheduler.pending()) { this._logSkip(w, 'lines still queued'); return; }
+            // The offered intents stay queued until a plan renders them (below); the moment is read from them. It is
+            // read before the skips: a fresh highlight or the owner's nudge wakes a pass on its own, with nothing else new.
+            const wake = this._wakeMoment(w, { consumed: offered, tail, sceneChanged });
+            const nudged = this._nudgeFresh(w);
+            const woke = nudged || (wake.moment && wake.moment.source === 'highlight');
+            if (!changed && !w.intents.length && !awaiting && !sceneChanged && !woke) { this._logSkip(w, 'nothing new'); return; }
+            if (!tail.delta.newChat && !tail.delta.speechLines && !w.intents.length && !awaiting && !sceneChanged && !woke && w.scheduler.pending()) { this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
-            // The offered intents stay queued until a plan renders them (below); the moment is read from them.
-            const wake = this._wakeMoment(w, { consumed: offered, tail, sceneChanged });
-            Object.assign(w, wake.mark);
-            w.nudgedAt = null;   // this pass answers the owner's nudge whichever moment woke it
+            // The moment (and the nudge) are used up only by a run AI answered (below): one held by the admission, a
+            // refusal wait, a withdrawn dispatch or a failed call wakes the next pass again.
+            const consume = () => { if (!this._isCurrent(w)) return; Object.assign(w, wake.mark); if (w.nudgedAt === nudged) w.nudgedAt = null; };
             if (!await this._stillOwned(w)) return;
             const provider = await this._providerFor(w);
             if (!await this._stillOwned(w)) return;
@@ -894,9 +905,11 @@ class AiViewersEngineV3 {
                 moment: wake.moment, bannedTopics: this._bannedTopics(w),
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; },
                 carries: planCarries(stable, tail, wake.moment),
+                refreshContext: tail.recheck,
                 prepareVolatile: (text, fence) => this._prepareDirectorText(w, text, () => this._maySendFor(w), admit, fence),
             });
             const waitMs = this._settleRun(w, ticket, attempt);
+            if (res) consume();
             if (!await this._stillOwned(w) || !await allowed()) return;
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
@@ -1372,7 +1385,7 @@ class AiViewersEngineV3 {
             stableText: stable.text, contextData: tail.data, maxLines: s.lines_per_tick, moment: wake.moment, bannedTopics: this._bannedTopics(w),
             provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
             carries: planCarries(stable, tail, wake.moment),
-            guard: live, prepareVolatile: async (text, fence) => {
+            guard: live, refreshContext: tail.recheck, prepareVolatile: async (text, fence) => {
                 const prepared = await this._prepareDirectorText(w, text, live, null, fence);
                 volatileText = prepared ?? text;
                 styled = prepared != null && prepared !== text;
@@ -1382,7 +1395,13 @@ class AiViewersEngineV3 {
         return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: volatileText.length, sources: { ...tail.sources, chatStyle: styled } }, stable_preview: stable.text.slice(0, 1200), volatile_preview: volatileText.slice(0, 1500) };
     }
 
-    nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; w.nudgedAt = Date.now(); this._scheduleTick(w, 500); return true; }
+    nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; this._nudgeWorker(w); return true; }
+    _nudgeWorker(w) { w.nudgedAt = Date.now(); this._scheduleTick(w, 500); }
+    /** The owner's nudge still waiting for a pass AI answered (its time, or null once it is older than NUDGE_FRESH_MS). */
+    _nudgeFresh(w, now = Date.now()) {
+        const at = w && w.nudgedAt;
+        return at && now - at <= NUDGE_FRESH_MS ? at : null;
+    }
 }
 
 module.exports = new AiViewersEngineV3();

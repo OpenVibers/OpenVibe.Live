@@ -50,14 +50,30 @@ function readPlan(output, maxLines, evidence) {
  */
 // prepareVolatile(volatile, fence): the director's own context text, rebuilt right before the POST with the channel's
 // consented real-chat style (engine.js _prepareDirectorText); null = send nothing. It awaits fence last.
-async function plan({ stableText, contextData, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, moment = null, bannedTopics = [], carries = null, onOutcome = null, prepareVolatile = null }) {
+// refreshContext(data): the context read again (context.viewerPlanTail recheck: the Rundown takes still eligible now);
+// null = send nothing. Called on every dispatch (the 401 retry too, ai-service.js), so the text sent is built from it,
+// never from the snapshot taken when the pass began, and once more as the very last check before the POST: a take
+// that left meanwhile withdraws the run.
+async function plan({ stableText, contextData, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, moment = null, bannedTopics = [], carries = null, onOutcome = null, prepareVolatile = null, refreshContext = null }) {
     const cap = limitOf(maxLines);
     if (!cap) return { plan: quietPlan('no lines allowed'), usage: { input: 0, output: 0, cached: 0 }, model: null, cost: 0, latencyMs: 0 };
     const evidence = plannerEvidence(moment, bannedTopics);
-    const volatile = JSON.stringify(directorData(contextData, evidence));
-    const input = { stable: clip(stableText, 40000), volatile: clip(volatile, 60000), max_lines: cap, temperature };
-    const prepareInput = prepareVolatile && (async (fence) => {
-        const text = await prepareVolatile(input.volatile, fence);
+    const volatileOf = (data) => clip(JSON.stringify(directorData(data, evidence)), 60000);
+    const input = { stable: clip(stableText, 40000), volatile: volatileOf(contextData), max_lines: cap, temperature };
+    const takes = (data) => (data && Array.isArray(data.rundown) ? data.rundown.length : 0);
+    const prepareInput = (prepareVolatile || refreshContext) && (async (fence) => {
+        let data = contextData;
+        let last = fence;
+        if (refreshContext) {
+            data = await refreshContext(contextData);
+            if (data == null) return null;
+            last = async () => {
+                const again = await refreshContext(data);
+                return again != null && takes(again) === takes(data) && (!fence || await fence());
+            };
+        }
+        const volatile = volatileOf(data);
+        const text = prepareVolatile ? await prepareVolatile(volatile, last) : (!last || await last() ? volatile : null);
         return text == null ? null : { ...input, volatile: clip(text, 60000) };
     });
     const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onOutcome, prepareInput });
