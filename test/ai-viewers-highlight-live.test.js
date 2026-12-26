@@ -3083,5 +3083,31 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         } finally { cap.restore(); }
     }
     console.log('✓ fast/director one reservation, confirmed vs unknown admission, next observation, and admitted queue capacity');
+
+    // ── Main's low novelty backoff (#1789) on this PR's tick: every pass that clears the stream and budget gates
+    //    reads the site switch ai_viewers_novelty_backoff onto the worker; unset or unreadable stays off ──
+    {
+        const fx = createTickFixture({ streamId: 9790 });
+        try {
+            const w = fx.addWorker();
+            let switchValue = 'true';
+            fx.db.getSetting = async (key) => {
+                if (key !== 'ai_viewers_novelty_backoff') return null;
+                if (switchValue === 'throw') throw new Error('settings read failed');
+                return switchValue;
+            };
+            await fx.engine._tick(w);
+            assert.strictEqual(w.noveltyBackoff, true, 'the tick reads the switch on');
+            switchValue = null;
+            await fx.engine._tick(w);
+            assert.strictEqual(w.noveltyBackoff, false, 'unset: off');
+            switchValue = 'true';
+            await fx.engine._tick(w);
+            switchValue = 'throw';
+            await fx.engine._tick(w);
+            assert.strictEqual(w.noveltyBackoff, false, 'unreadable: off');
+        } finally { fx.restore(); }
+    }
+    console.log('✓ the tick reads the low novelty backoff switch after its stream and budget gates');
     console.log('ai-viewers-highlight-live: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

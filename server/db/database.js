@@ -1354,8 +1354,10 @@ async function freezeVodGeneration(vodId, attempt, token, proof) {
         WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ?`, [vodId, attempt, attempt]);
 }
 async function setVodTranscriptWithProof(vodId, transcript, segments, attempt, token, proof) {
+    // New words drop the old pass's language: recordCaptionPublish names theirs right after (card 67), and until
+    // then, or when the run names none, GET /api/vods/:id says no language rather than the replaced words' one.
     return await run(`UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0,
-        ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
+        caption_publish_lang = NULL, ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
         WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ? AND ai_generation_token = ?`,
     [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), proof?.objectId || null, proof?.revision || null,
         proof?.hash || null, vodId, attempt, attempt, token]);
@@ -1660,9 +1662,11 @@ async function cleanupMalformedAiText() {
     if (fixed) console.log(`[AI] Cleaned ${fixed} malformed JSON AI text value(s)`);
     return fixed;
 }
-async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0, cached_tokens = 0, cost_usd = 0, owner_user_id = null, source = null, role = null, provider = null, latency_ms = null }) {
-    return await run('INSERT INTO ai_usage (kind, model, input_tokens, output_tokens, cached_tokens, cost_usd, owner_user_id, source, role, provider, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
-        [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms)]);
+// service_tier: the tier OpenVibe.AI says the run really ran on (never the class it was asked for); anything else is NULL.
+const _aiTier = (t) => (typeof t === 'string' && /^[a-z][a-z-]{0,19}$/.test(t.trim().toLowerCase()) ? t.trim().toLowerCase() : null);
+async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0, cached_tokens = 0, cost_usd = 0, owner_user_id = null, source = null, role = null, provider = null, latency_ms = null, service_tier = null }) {
+    return await run('INSERT INTO ai_usage (kind, model, input_tokens, output_tokens, cached_tokens, cost_usd, owner_user_id, source, role, provider, latency_ms, service_tier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+        [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms), _aiTier(service_tier)]);
 }
 /**
  * Hold one run's ceiling in ai_usage before the run is sent (migration 0086): cost_usd = the ceiling, so every daily-cap
@@ -1861,7 +1865,7 @@ async function getTimelineCoverage(streamId) {
 /** Timeline rows for a finished VOD (set by linkTimelineToVod when the recording lands). */
 async function getTimelineByVod(vodId, { strict = false } = {}) {
     try {
-        return await all(`SELECT kind, start_sec, end_sec, text, label, confidence
+        return await all(`SELECT kind, start_sec, end_sec, text, label, confidence, lang
                     FROM stream_timeline_events WHERE vod_id = ? ORDER BY start_sec ASC LIMIT 20000`, [vodId]);
     } catch (e) { if (strict) throw e; return []; }   // strict: a failed read is not an empty timeline
 }
