@@ -579,15 +579,17 @@ app.use('/api/vods/clips', uploadLimiter);
 // ── Ban page + owner exemption ───────────────────────────────
 const escBanHtml = (t) => String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const DEFAULT_BAN_REASON = 'Repeated disrespect toward the owner of this site. Permanent.';
+// Ban enforcement runs on every request, including side-effect-free GET/HEAD reads (e.g. Media's transcript alias):
+// the identity is resolved read-only, so it never creates/links an account or touches an API token's last_used_at.
 /** The signed-in user for an HTTP request (token cookie / Bearer / API token), null for none; throws when it could not be read. */
 async function readRequestUser(req) {
-    const { extractToken, verifyToken, resolveNetworkUser, authenticateApiToken } = require('./auth/auth');
+    const { extractToken, verifyToken, resolveNetworkUserReadOnly, authenticateApiTokenReadOnly } = require('./auth/auth');
     const token = extractToken(req);
     if (!token) return null;
-    const apiUser = await authenticateApiToken(token);
+    const apiUser = await authenticateApiTokenReadOnly(token);
     if (apiUser) return apiUser;
     const decoded = await verifyToken(token);
-    return decoded ? await resolveNetworkUser(decoded) : null;
+    return decoded ? await resolveNetworkUserReadOnly(decoded) : null;
 }
 /** Resolve the signed-in user for an HTTP request, cached per request; a read that fails counts as signed out. */
 async function banRequestUser(req) {
