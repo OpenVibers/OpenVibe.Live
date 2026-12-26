@@ -30,10 +30,12 @@ const cut = (from, to) => {
     assert.ok(a > 0 && b > a, `${from} is in chat.js`);
     return src.slice(a, b);
 };
+// With the helpers it calls for a list's last row (a list can also hold Shared ov-scroll's parts).
+const rows = src.slice(src.indexOf('/* ── Chat rows beside the Shared scroll parts ── */'), src.indexOf('/* ── end of chat rows beside the Shared scroll parts ── */'));
 const roomKey = cut('function _chatRoomKey(', '\n}\n') + '\n}\n';
 const delivery = cut('let _chatStaging = null;', 'let _fcwHistoryBuffer');
 const slice = 'let chatStreamId = null, chatChannelUserId = null;\n' + parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3)
-    + roomKey + delivery + src.slice(start, end);
+    + rows + roomKey + delivery + src.slice(start, end);
 const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
 <div id="chat"></div>
 <script>

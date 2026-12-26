@@ -578,6 +578,9 @@
             return left <= 0;
         }
         for (const row of chatList.children) {
+            // Shared ov-scroll's rail and "Jump to the end" live in the list too (data-ov-scroll="overlay end"):
+            // they are controls, not rows, and never age out.
+            if (row.classList.contains('ovs-rail') || row.classList.contains('ovs-end')) continue;
             if (row.classList.contains('chat-stream-ev')) {
                 let allAged = true;
                 for (const event of row.children) {
