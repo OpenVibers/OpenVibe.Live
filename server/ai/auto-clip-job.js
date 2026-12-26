@@ -228,13 +228,22 @@ const _counts = (rejected) => {
     }
     return out;
 };
-// The first entry of a list not stored yet: the run a state from before the list describes (its lastRejected, when it
-// has one); a state without one starts it empty. A state this release wrote says so (`runs: 1`) and never seeds: its
-// run was added to the list before that state was written (a run adds itself first), so seeding from it would count it
-// twice and lose the earlier run (two runs at once: A writes, B takes A for the earlier run, A adds itself again).
-function _backfillRuns(state) {
-    if (state && !state.runs && state.lastRejected && Number(state.updated_at) > 0) return [{ at: Number(state.updated_at), made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected) }];
-    return [];
+// What a stored state still owes the run history: `seed`, the entries that start a list not stored yet, and `runs`,
+// the runs that are in no list yet. A state from before the list (no `runs` mark) owes its own run as the seed (its
+// lastRejected, when it has one). A state this release wrote says so (`runs: 1`): its run was added to the list before
+// that state was written (a run adds itself first), so it owes nothing more, unless that add failed. Then the state
+// carries what the history still lacks (`seed`: the earlier run of a list that was never started; `unrecorded`: the
+// run that wrote it and any before it that were not added either) and the next run adds them with its own, so a
+// history write that fails once loses neither the earlier run nor the one that could not add itself.
+const _validRun = (r) => !!r && typeof r === 'object' && Number(r.at) > 0;
+function _owedRuns(state) {
+    if (!state || typeof state !== 'object') return { seed: [], runs: [] };
+    if (!state.runs) {
+        const seed = state.lastRejected && Number(state.updated_at) > 0 ? [{ at: Number(state.updated_at), made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected) }] : [];
+        return { seed, runs: [] };
+    }
+    const list = (v) => (Array.isArray(v) ? v.filter(_validRun) : []).slice(-BACKFILL_RUNS_KEPT);
+    return { seed: list(state.seed), runs: list(state.unrecorded) };
 }
 // The stored state. A read that fails throws (an empty answer would wipe the skip list and the run history at the
 // next write); a value that is not JSON is unusable either way and counts as empty.
@@ -374,10 +383,15 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
     const now = Date.now();
     // The run is added to the list before the state is written: until then the stored state is still the earlier run's
     // (or another run's that has already added itself, and says so), so a run beside this one that starts the list
-    // seeds it from the earlier run, never from this one.
-    try { await db.appendStateList(BACKFILL_RUNS_SETTING, { at: now, made, rejected: _counts(rejected) }, BACKFILL_RUNS_KEPT, _backfillRuns(latest)); }
-    catch (e) { console.warn('[AutoClip] backfill run not added to the run history:', e.message); }
-    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: now, lastMade: made, lastRejected: rejected, skip: mergedSkip, runs: 1 })); } catch { /* */ }
+    // seeds it from the earlier run, never from this one. Runs an earlier failed add left owing go in first, in order.
+    const owed = _owedRuns(latest);
+    const added = [...owed.runs, { at: now, made, rejected: _counts(rejected) }].slice(-BACKFILL_RUNS_KEPT);
+    let recorded = false;
+    try { await db.appendStateList(BACKFILL_RUNS_SETTING, added, BACKFILL_RUNS_KEPT, owed.seed); recorded = true; }
+    catch (e) { console.warn('[AutoClip] backfill run not added to the run history, kept for the next run:', e.message); }
+    const summary = { updated_at: now, lastMade: made, lastRejected: rejected, skip: mergedSkip, runs: 1 };
+    if (!recorded) { if (owed.seed.length) summary.seed = owed.seed; summary.unrecorded = added; }
+    try { await db.setState(BACKFILL_SETTING, JSON.stringify(summary)); } catch { /* */ }
     const why = Object.entries(rejected).map(([reason, ids]) => `${ids.length} ${reason.replace(/_/g, ' ')} (VOD ${ids.join(', ')})`).join(', ');
     if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped${why ? `: ${why}` : ''}`);
     return made;

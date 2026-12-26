@@ -11,6 +11,8 @@
  *   - Two runs at once while no list exists yet: the earlier run starts it, and each run is counted once, whichever
  *     of the two writes first (first-history-concurrent-bootstrap).
  *   - A state read that fails leaves the run for later: nothing is cut and nothing is overwritten.
+ *   - A history add that fails keeps the earlier run and the failed run in the state, and the next run adds them
+ *     (first-history-append-failure).
  *   - The list keeps the last 120 runs; a broken list does not break the audit.
  *
  *   node test/backfill-refusal-history.test.js
@@ -208,6 +210,46 @@ console.warn = () => {};
     assert.strictEqual(bootB.length, 3, 'A stopped before its first write: three runs');
     assert.deepStrictEqual(bootB[0], { weak: 2 }, 'the earlier run first');
     assert.deepStrictEqual(bootB.slice(1).sort((x, y) => Object.keys(y).length - Object.keys(x).length), [{ weak: 1 }, {}], 'A and B once each');
+
+    // first-history-append-failure: no list yet, a state from the release before (L), and the first run's history add
+    // fails once (a connection reset) while its state write works. Its state must not drop L or itself: the next run
+    // that adds to the history adds L, the failed run and itself, each once, and its state then owes nothing.
+    const failingAppend = (times) => { let left = times; db.appendStateList = async (...args) => { if (left-- > 0) throw new Error('connection reset'); return realAppend(...args); }; };
+    picks[908] = { offset: 160, title: 'Porch Rain', desc: 'Rain falls on an empty porch while a radio plays somewhere inside the house', speech: 'listen to that rain on the roof', evidence: thin };
+    await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: earlier, lastMade: 0, lastRejected: { weak: [700, 701] }, skip: [700, 701] }));
+    await db.deleteState('auto_clip_backfill_runs');
+    failingAppend(1);
+    try {
+        listed = [vod(908, await mkStream())];             // the failed run refuses one weak moment
+        await autoClip.backfillVodClips({ limit: 3, force: true });
+        assert.strictEqual(await db.getState('auto_clip_backfill_runs'), null, 'the failed add stored no list');
+        assert.ok((await state()).skip.includes(908), 'the failed run still stores its skips');
+        listed = [];                                       // the next run refuses nothing
+        await autoClip.backfillVodClips({ limit: 3, force: true });
+    } finally { db.appendStateList = realAppend; }
+    h = await history();
+    assert.deepStrictEqual(h.map((r) => r.rejected), [{ weak: 2 }, { weak: 1 }, {}], 'first-history-append-failure: [L, failed run, next run], each once');
+    assert.strictEqual(h[0].at, earlier, 'L keeps its time');
+    assert.ok(h[1].at <= h[2].at, 'the failed run before the next');
+    let after = await state();
+    assert.ok(after.runs === 1 && after.seed === undefined && after.unrecorded === undefined, 'once added, the state owes nothing');
+
+    // Two failed adds in a row on a list that exists: both runs are added by the third, in order, and the list is kept.
+    const stored = await history();
+    failingAppend(2);
+    try {
+        listed = [vod(909, await mkStream())];
+        picks[909] = { offset: 170, title: 'Kettle', desc: 'A kettle boils on a stove in a dim kitchen while the streamer waits quietly', speech: 'tea is almost ready', evidence: thin };
+        await autoClip.backfillVodClips({ limit: 3, force: true });
+        listed = [];
+        await autoClip.backfillVodClips({ limit: 3, force: true });
+        assert.deepStrictEqual(await history(), stored, 'failed adds leave the stored list as it was');
+        await autoClip.backfillVodClips({ limit: 3, force: true });
+    } finally { db.appendStateList = realAppend; }
+    h = await history();
+    assert.deepStrictEqual(h.map((r) => r.rejected), [...stored.map((r) => r.rejected), { weak: 1 }, {}, {}], 'the list, then both failed runs and the third, each once');
+    after = await state();
+    assert.ok(after.seed === undefined && after.unrecorded === undefined, 'and the state owes nothing');
 
     await db.run("DELETE FROM app_state WHERE key IN ('auto_clip_backfill', 'auto_clip_backfill_runs', 'auto_clip_log')");
     registry._reset();
