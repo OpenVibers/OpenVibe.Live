@@ -123,6 +123,8 @@ test('same unit input and seed exercise real old-main behavior deterministically
     assert.deepEqual(first, second, 'same inputs and seed produce identical real-engine output');
     assert.equal(first.report.is_baseline_input, false);
     assert.ok(first.report.planner_calls >= 2, 'the real engine asked the stub director');
+    // The stub reads the input the engine rebuilt at dispatch (its last Live snapshot), as the real AI run sends it.
+    assert.equal(first.report.planner_inputs_prepared, first.report.planner_calls, 'each plan went through the dispatch-time input');
     assert.ok(first.report.metrics.lines > 1, 'the real engine posted scheduled lines');
     assert.ok(first.report.metrics.repeated_topics.count > 0, 'fixed plans exercise the old repetitive purple-lighting behavior');
     // Every fixed plan offers a bot-to-bot agreement. Older engines post some (scored as echoes); since the
