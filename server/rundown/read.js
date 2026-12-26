@@ -211,6 +211,30 @@ async function countedFor(streamIds) {
     } catch { return new Set(); }
 }
 
+/**
+ * The ref a counted take or episode is seen and counted under in OpenVibe.Media's view store: live:take:<key> or
+ * live:episode:<key>, where the key is a keyed hash of the item (Live's JWT secret), not its number. Media answers any
+ * ref it is asked for without asking Live (its views API reads counts by ref alone), so the ref must not be
+ * something a reader can make up from a stream or take id: the read hands it out only while the item is counted
+ * (Everyone), and nothing on Live counts under it once the item is narrowed, so an episode made private cannot be
+ * looked up by its number, and nothing seen while it is private is ever added. A production server without its own
+ * secret hands out none (nothing is counted, never a guessable ref).
+ */
+const VIEW_KINDS = new Set(['take', 'episode']);
+function viewRef(kind, id) {
+    const n = Number(id);
+    if (!VIEW_KINDS.has(kind) || !Number.isSafeInteger(n) || n <= 0) return null;
+    const secret = String((config.jwt && config.jwt.secret) || '');
+    if (!secret || (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || secret === 'openvibelive-dev-secret-change-me'))) return null;
+    const key = require('crypto').createHmac('sha256', secret).update(`rundown-view-ref:${kind}:${n}`).digest('base64url').slice(0, 24);
+    return `live:${kind}:${key}`;
+}
+/** The fields a read item carries for its views: counted, and the ref only when it is. */
+function viewFields(kind, id, isCounted) {
+    const ref = isCounted ? viewRef(kind, id) : null;
+    return { counted: !!ref, view_ref: ref };
+}
+
 /** Segments as the pages show them, with their people, topics and reactions resolved in three queries. */
 async function segmentsOut(rows, voter) {
     if (!rows.length) return [];
@@ -233,7 +257,7 @@ async function segmentsOut(rows, voter) {
             mentions: (r.mentions || []).map((id) => ppl.get(Number(id))).filter(Boolean),
             stream_id: Number(r.stream_id), vod_id: r.vod_id ? Number(r.vod_id) : null, sec: inVod(r, r.start_sec),
             said_at: r.said_at, reactions: rx.counts.get(Number(r.id)) || {}, my_reaction: rx.mine.get(Number(r.id)) || null,
-            audience: a.audience || 'public', audience_chip: a.chip || null, counted: counted.has(Number(r.stream_id)),
+            audience: a.audience || 'public', audience_chip: a.chip || null, ...viewFields('take', r.id, counted.has(Number(r.stream_id))),
         };
     });
 }
@@ -258,7 +282,7 @@ async function episodesOut(rows, voter) {
             aired_at: r.aired_at, topics: byStream.get(Number(r.stream_id)) || [],
             reactions: rx.counts.get(Number(r.stream_id)) || {}, my_reaction: rx.mine.get(Number(r.stream_id)) || null,
             audience: a.audience || 'public', audience_chip: a.chip || null,
-            following_vod: !!a.following_vod, following_vod_label: a.following_vod_label || null, counted: counted.has(Number(r.stream_id)),
+            following_vod: !!a.following_vod, following_vod_label: a.following_vod_label || null, ...viewFields('episode', r.stream_id, counted.has(Number(r.stream_id))),
         };
     });
 }
@@ -399,7 +423,7 @@ async function streamsFeed({ before = null, limit = STREAMS_PAGE, viewer = null,
     for (const t of await segmentsOut(chosen, v.key)) { const l = takes.get(t.stream_id) || []; l.push(t); takes.set(t.stream_id, l); }
     const eps = new Map((await episodesOut(await db.all(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')}
         WHERE r.status = 'live' AND r.stream_id = ANY(@ids) AND ${VISIBLE('r')}`, { ids, viewer: v.userId }), v.key))
-        .map((e) => [e.stream_id, { title: e.title, logline: e.logline, minutes: e.minutes, aired_at: e.aired_at, picture_url: e.picture_url, topics: e.topics, reactions: e.reactions, my_reaction: e.my_reaction, audience: e.audience, audience_chip: e.audience_chip, counted: e.counted }]));
+        .map((e) => [e.stream_id, { title: e.title, logline: e.logline, minutes: e.minutes, aired_at: e.aired_at, picture_url: e.picture_url, topics: e.topics, reactions: e.reactions, my_reaction: e.my_reaction, audience: e.audience, audience_chip: e.audience_chip, counted: e.counted, view_ref: e.view_ref }]));
     const streams = new Map((await db.all(`SELECT s.id, s.user_id, s.title, s.is_live, s.started_at, s.ended_at, s.duration_seconds,
             s.is_nsfw, s.thumbnail_url, COALESCE(c.force_nsfw, 0) AS channel_force_nsfw
         FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id WHERE s.id = ANY(@ids)`, { ids })).map((s) => [Number(s.id), s]));
@@ -539,8 +563,9 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     }
     // The page's own decision (the recording asked again, the agent stream, a failed read: Only me) is the last word on
     // whether this stream's episode and takes are counted here.
-    const segments = (await segmentsOut(segs, v.key)).map((x) => ({ ...x, counted: x.counted && eff.audience === 'public' }));
-    if (episodeOut) episodeOut.counted = episodeOut.counted && eff.audience === 'public';
+    const open = eff.audience === 'public';
+    const segments = (await segmentsOut(segs, v.key)).map((x) => ({ ...x, ...viewFields('take', x.id, x.counted && open) }));
+    if (episodeOut) Object.assign(episodeOut, viewFields('episode', stream.id, episodeOut.counted && open));
     const out = { mine, episode: episodeOut, stream: { id: Number(stream.id), title: stream.title || null, is_live: !!Number(stream.is_live), started_at: stream.started_at, ended_at: stream.ended_at, user: ppl.get(Number(stream.user_id)) || null },
         segments, more: await episodesOut(others, v.key) };
     // Authority proof (06:13): claimed only when this read actually bypassed the
@@ -676,5 +701,5 @@ async function setOptOut(userId, out) {
 
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
-module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, who, REACTIONS, KINDS, person,
+module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, who, REACTIONS, KINDS, person,
     forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };

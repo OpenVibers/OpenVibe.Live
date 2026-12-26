@@ -92,15 +92,16 @@ function _rdWatch(vodId, sec, label = 'Watch') { return vodId ? _rdA(videoHref('
 function _rdParas(text) { return String(text || '').split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).map((p) => `<p>${_rdEsc(p)}</p>`).join(''); }
 function _rdMe() { return (typeof currentUser !== 'undefined' && currentUser) ? currentUser : null; }
 /**
- * Views (the owner, 12-25: "add the views feature to everything else"). A take is live:take:<id>, an episode
- * live:episode:<stream id>, the same ref wherever it is shown. Only what the server says everyone may see (`counted`:
- * Everyone, not adults-only, read just now) is counted when seen and says its number; openvibe-shared's ov-views.js
- * counts the impression, draws the eye and the number into the place, and opens the page that names one.
+ * Views (the owner, 12-25: "add the views feature to everything else"). A take and an episode are counted under the
+ * ref the server hands out with it (`view_ref`, live:take:<key> or live:episode:<key>, a keyed hash and never the
+ * item's number, server/rundown/read.js viewRef), the same ref wherever it is shown. Only what the server says everyone
+ * may see (`counted`: Everyone, not adults-only, read just now) is counted when seen and says its number; openvibe-shared's
+ * ov-views.js counts the impression, draws the eye and the number into the place, and opens the page that names one.
  */
 function _rdRef(kind, item) {
     if (!item || item.counted !== true) return '';
-    const id = String(kind === 'episode' ? item.stream_id : item.id);
-    return /^\d{1,15}$/.test(id) ? `live:${kind}:${id}` : '';
+    const ref = String(item.view_ref || '');
+    return ref.startsWith(`live:${kind}:`) && /^live:(?:take|episode):[A-Za-z0-9_-]{16,64}$/.test(ref) ? ref : '';
 }
 function _rdTracked() { return !(typeof ovViewsOptedOut === 'function' && ovViewsOptedOut()); }
 /** The card's impression ref (or, `open`, the page's), left off for a browser that asked not to be tracked. */
@@ -217,9 +218,9 @@ function _rdIssue(g) {
     const href = `/rundown/e/${g.stream_id}`;
     const e = g.episode;
     const title = (e && e.title) || g.title || `${_rdName(g.user)}'s stream`;
-    const when = g.live ? '<span class="rd-live-tag">Live now</span>' : _rdWhen(`<time datetime="${_rdEsc(g.started_at)}">${_rdEsc(_rdDay(g.started_at))}${g.minutes ? ` · ${_rdLength(g.minutes)}` : ''}</time>`, 'episode', e && { ...e, stream_id: g.stream_id });
+    const when = g.live ? '<span class="rd-live-tag">Live now</span>' : _rdWhen(`<time datetime="${_rdEsc(g.started_at)}">${_rdEsc(_rdDay(g.started_at))}${g.minutes ? ` · ${_rdLength(g.minutes)}` : ''}</time>`, 'episode', e);
     const more = g.takes_total - g.takes.length;
-    return `<section class="rd-issue${g.live ? ' is-live' : ''}" aria-labelledby="rd-issue-${g.stream_id}"${g.live ? '' : _rdViewAttr('episode', e && { ...e, stream_id: g.stream_id })}>
+    return `<section class="rd-issue${g.live ? ' is-live' : ''}" aria-labelledby="rd-issue-${g.stream_id}"${g.live ? '' : _rdViewAttr('episode', e)}>
         <header class="rd-issue-head">${_rdAv(g.user, 44)}<div class="rd-issue-id">
             <p class="rd-issue-meta">${_rdUser(g.user)} · ${when}</p>
             <h3 class="rd-h3" id="rd-issue-${g.stream_id}">${_rdA(href, _rdEsc(title))}</h3>
@@ -1235,6 +1236,17 @@ function _rdAddBar(root) {
     const state = _rdState(new URLSearchParams(location.search));
     root.insertAdjacentHTML('afterbegin', _rdBar(state, _rdPreset) + '<div id="rd-active-host">' + _rdActiveChips(state, _rdPreset) + '</div>');
 }
+/**
+ * Leaving the Rundown for another page (app.js teardownRoute). The section is only hidden, not taken out, so the
+ * episode page's open marker is taken off here: ov-views.js treats every marker in the document as open, and a marker
+ * left on a hidden page would go on counting the time spent on Home as time on the episode, and coming back would be
+ * no new open. With it gone, ov-views.js stops that page's clock now, and coming back draws the page again: the next open.
+ */
+function stopRundownPage() {
+    const root = document.getElementById('rundown-root');
+    if (root) for (const el of root.querySelectorAll('[data-ov-view-open]')) el.removeAttribute('data-ov-view-open');
+}
+
 async function loadRundownPage(segments = []) {
     const root = document.getElementById('rundown-root');
     if (!root) return;

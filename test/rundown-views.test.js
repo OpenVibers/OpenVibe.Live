@@ -5,14 +5,19 @@
  *
  *   read path   a take and an episode everyone may see are `counted`; one kept to a link, one whose recording is
  *               private, an adults-only one and one whose check failed are not (an error is never "public")
- *   cards       every take and episode card carries its ref (live:take:<id>, live:episode:<stream id>) and the place
- *               for its number beside its time; one that is not counted carries neither
+ *   the refs    a counted item is counted under the ref the read hands out with it (view_ref: live:take:<key>,
+ *               live:episode:<key>), a keyed hash and never its number, the same on every page; Media answers any ref
+ *               it is asked for, so a ref made up from an id must lead nowhere, and an item narrowed after it was
+ *               public is handed out with no ref again; a production server with no secret of its own counts nothing
+ *   cards       every take and episode card carries its ref and the place for its number beside its time; one that
+ *               is not counted carries neither
  *   the page    an episode's page says it is open (data-ov-view-open), not for a private one, nor for a browser that
  *               asked not to be tracked, which still sees the numbers
  *   in a page   the pinned openvibe-shared ov-views.js itself, on a real DOM (linkedom) with Media faked: a card mounted
  *               after it loaded gets its number (a folded take too; one Media does not know stays empty, never 0), a
  *               card on screen counts once, an episode page is opened once per navigation and stops when it is left,
- *               and a browser that asked not to be tracked sends nothing and still gets the numbers
+ *               also for Home with the Rundown's section still in the page (app.js teardownRoute, the real one), and
+ *               a browser that asked not to be tracked sends nothing and still gets the numbers
  *
  *   node test/rundown-views.test.js
  */
@@ -103,6 +108,16 @@ async function seed() {
     return { ids, goose, linky };
 }
 
+// app.js's own route teardown (every in-app move and Back runs it), with only what it reaches for.
+function routeTeardown(win) {
+    const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
+    const at = app.indexOf('function teardownRoute(');
+    assert.ok(at >= 0, 'app.js has its route teardown');
+    const ctx = vm.createContext({ window: win, ovClearStrandedOverlays() {}, clearInterval() {}, uptimeInterval: 0, console });
+    vm.runInContext(app.slice(at, app.indexOf('\n}\n', at) + 2) + '\nthis.teardownRoute = teardownRoute;', ctx);
+    return ctx.teardownRoute;
+}
+
 // rundown.js as the page runs it, with only what app.js would give it.
 function page() {
     const ctx = vm.createContext({
@@ -137,13 +152,58 @@ function page() {
     const ep = await read.episode(pub);
     assert.strictEqual(ep.episode.counted, true);
     assert.ok(ep.segments.length && ep.segments.every((s) => s.counted === true), 'its takes on its page are counted');
+
+    // ── the refs: a keyed hash, never the item's number ──
+    const REF = /^live:(take|episode):[A-Za-z0-9_-]{24}$/;
+    const tRef = ep.segments[0].view_ref, eRef = ep.episode.view_ref;
+    assert.ok(REF.test(tRef) && tRef.startsWith('live:take:') && REF.test(eRef) && eRef.startsWith('live:episode:'), 'a counted take and episode come with their refs');
+    assert.ok(!tRef.includes(String(ep.segments[0].id)) && eRef !== `live:episode:${pub}` && !eRef.endsWith(`:${pub}`), 'neither is made from the item\'s number, so none can be made up from an id');
+    assert.strictEqual(read.viewRef('episode', pub), eRef, 'the ref is the item\'s own');
+    assert.notStrictEqual(read.viewRef('episode', ids.adult), eRef, 'and every item has another');
+    assert.strictEqual(issue.episode.view_ref, eRef, 'the same on the front page');
+    assert.strictEqual(found.episodes.find((x) => x.stream_id === pub).view_ref, eRef, 'and in the gathered pages');
+    assert.strictEqual(found.takes.find((x) => x.stream_id === pub).view_ref, tRef, 'a take\'s too');
+    assert.strictEqual(mineGoose.episodes.find((x) => x.stream_id === pub).view_ref, eRef, 'and on the streamer\'s page');
+    for (const x of [...mineGoose.episodes, ...mineLink.episodes, ...found.episodes, ...found.takes]) {
+        if (!x.counted) assert.strictEqual(x.view_ref, null, `an item not counted (${x.stream_id}) has no ref to hand out`);
+    }
+    // Made private after it was public: the read hands its refs out no more, so no page counts under them again.
+    await db.run("INSERT INTO rundown_visibility (stream_id, vod_audience) VALUES (?, 'private')", [pub]);
+    try {
+        const narrowed = await read.episode(pub, owner(goose));
+        assert.ok(narrowed.episode.view_ref === null && narrowed.segments.every((x) => x.view_ref === null && x.counted === false), 'an episode made private comes with no ref, nor do its takes');
+        const gathered = await browse.browse({ streamer: NAME });
+        assert.ok(!JSON.stringify(gathered).includes(eRef) && !JSON.stringify(gathered).includes(tRef), 'and no gathered page hands its refs out');
+        assert.ok(!JSON.stringify(await read.streamer(NAME, owner(goose))).includes(eRef), 'nor its streamer\'s page');
+    } finally { await db.run('DELETE FROM rundown_visibility WHERE stream_id = ?', [pub]); }
+    assert.strictEqual((await read.episode(pub)).episode.view_ref, eRef, 'public again, it is counted under its own ref again');
+    {
+        const cfg = require('../server/config');
+        const was = { env: process.env.NODE_ENV, jwt: process.env.JWT_SECRET, secret: cfg.jwt.secret };
+        try {
+            cfg.jwt.secret = 'another-secret-for-this-test';
+            assert.notStrictEqual(read.viewRef('episode', pub), eRef, 'the key is Live\'s secret: another server\'s refs are others');
+            process.env.NODE_ENV = 'production';
+            delete process.env.JWT_SECRET;
+            assert.strictEqual(read.viewRef('episode', pub), null, 'a production server with no secret of its own hands out no ref');
+            process.env.JWT_SECRET = cfg.jwt.secret = 'openvibelive-dev-secret-change-me';
+            assert.strictEqual(read.viewRef('episode', pub), null, 'nor one on the development secret');
+            assert.strictEqual((await read.episode(pub)).episode.counted, false, 'and then nothing is counted');
+        } finally {
+            if (was.env === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = was.env;
+            if (was.jwt === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = was.jwt;
+            cfg.jwt.secret = was.secret;
+        }
+    }
     const priv = await read.episode(ids.vodprivate, owner(goose));
     assert.ok(priv && priv.episode.counted === false && priv.segments.every((s) => s.counted === false), 'a private recording\'s episode and takes are not counted, even on its owner\'s own page');
+    assert.ok(priv.episode.view_ref === null && priv.segments.every((s) => s.view_ref === null), 'and come with no ref');
     const all = db.all;
     db.all = async (sql, ...rest) => { if (/agent_streams av/.test(sql)) throw new Error('down'); return all.call(db, sql, ...rest); };
     try {
         const failed = await read.episode(pub);
         assert.ok(failed.episode.counted === false && failed.segments.every((s) => s.counted === false), 'a check that failed counts nothing');
+        assert.ok(failed.episode.view_ref === null && failed.segments.every((s) => s.view_ref === null), 'and hands out no ref');
     } finally { db.all = all; }
     // The page's own check (its share row read again) failed: Only me for its owner, so nothing on it is counted.
     const get = db.get;
@@ -151,13 +211,18 @@ function page() {
     try {
         const unsure = await read.episode(pub, owner(goose));
         assert.ok(unsure && unsure.episode.counted === false && unsure.segments.every((s) => s.counted === false), 'the page\'s own failed check counts nothing on it');
+        assert.ok(unsure.episode.view_ref === null && unsure.segments.every((s) => s.view_ref === null), 'nor hands out its refs');
     } finally { db.get = get; }
 
     // ── the cards ──
     const ui = page();
     const take = ep.segments[0], episode = ep.episode;
     const off = { ...take, counted: false }, offEp = { ...episode, counted: false };
-    const takeRef = `live:take:${take.id}`, epRef = `live:episode:${pub}`;
+    const takeRef = take.view_ref, epRef = episode.view_ref;
+    const idOf = (ref) => ref.split(':')[2];
+    assert.ok(!ui._rdTake({ ...take, view_ref: `live:take:${take.id}` }).includes('data-ov-view'), 'a card never counts under a ref made from a number');
+    assert.ok(!ui._rdTake({ ...take, view_ref: epRef }).includes('data-ov-view'), 'nor under another kind\'s ref');
+    assert.ok(!ui._rdTake({ ...take, counted: true, view_ref: null }).includes('data-ov-view'), 'nor without one');
     const cards = [
         ['a take', ui._rdTake(take), ui._rdTake(off), takeRef],
         ['the top take', ui._rdLead(take), ui._rdLead(off), takeRef],
@@ -184,8 +249,9 @@ function page() {
     assert.ok(root.innerHTML.includes(`data-ov-view-count="${epRef}"`), 'and says its number by its author and date');
     ui.api = async () => priv;
     await ui._rdEpisode(root, String(ids.vodprivate));
-    const privRefs = new RegExp(`live:(?:episode:${ids.vodprivate}|take:(?:${priv.segments.map((x) => x.id).join('|')}))"`);
-    assert.ok(!/data-ov-view-open/.test(root.innerHTML) && !privRefs.test(root.innerHTML), 'a private episode\'s page is not opened, nor it or its takes counted');
+    const others = new Set((priv.more || []).map((x) => x.view_ref).filter(Boolean));
+    const onPage = root.innerHTML.match(/live:(?:take|episode):[A-Za-z0-9_-]+/g) || [];
+    assert.ok(!/data-ov-view-open/.test(root.innerHTML) && onPage.every((r) => others.has(r)), 'a private episode\'s page is not opened, nor it or its takes counted');
     assert.ok(root.innerHTML.includes(` data-ov-view="${epRef}"`), 'its owner\'s public episode under it still is');
     ui.navigator.globalPrivacyControl = true;
     ui.api = async () => ep;
@@ -196,12 +262,13 @@ function page() {
     // A folded take in a found episode carries its ref and the place for its number too; one not counted neither.
     const fresh = page();
     const found1 = fresh._rdEpisodeResult({ ...episode, takes: [take], takes_total: 1 });
-    assert.ok(/<div class="rd-mini" data-ov-view="live:take:\d+">[\s\S]*<span class="rd-seen" data-ov-view-count="live:take:\d+"><\/span>/.test(found1.replace(/ data-ov-view="live:episode:\d+"/, '')), 'a folded take is counted and says its number');
+    const mini = found1.slice(found1.indexOf('<div class="rd-mini"'));
+    assert.ok(mini.startsWith(`<div class="rd-mini" data-ov-view="${takeRef}">`) && mini.includes(`<span class="rd-seen" data-ov-view-count="${takeRef}"></span>`), 'a folded take is counted and says its number');
     assert.ok(!/live:take:/.test(fresh._rdEpisodeResult({ ...offEp, takes: [off], takes_total: 1 })), 'a folded take that is not counted carries neither');
 
     // ── in a page: the pinned ov-views.js draws the numbers and sends the opens ──
     const shown = (scope, sel) => { const el = scope.querySelector(sel); assert.ok(el, `${sel} is there`); const n = el.querySelector('.ov-view-num'); return n ? n.textContent : ''; };
-    const unknown = { ...take, id: 987654321 };
+    const unknown = { ...take, id: 987654321, view_ref: read.viewRef('take', 987654321) };
     {
         const nav = {};
         const b = viewsPage(nav);
@@ -217,7 +284,7 @@ function page() {
         assert.strictEqual(shown(b.app, `#rd-episode-${pub} .rd-card-top .rd-seen`), '1.2k', 'a found episode gets its number');
         assert.strictEqual(shown(b.app, `#rd-take-${unknown.id} .rd-seen`), '', 'a number Media does not know is left out, never shown as 0');
         assert.strictEqual(b.asked.length, 1, 'the numbers are asked for in one call');
-        assert.deepStrictEqual([...new Set(b.asked[0].refs)].sort(), [epRef, `live:take:${unknown.id}`, takeRef].sort(), 'only counted items are asked for');
+        assert.deepStrictEqual([...new Set(b.asked[0].refs)].sort(), [epRef, unknown.view_ref, takeRef].sort(), 'only counted items are asked for');
         assert.ok(b.asked.every((a) => !a.auth && a.credentials === 'omit'), 'asked for without credentials');
         // A card drawn later (the next page of a list) gets its number too.
         const later = b.document.createElement('div');
@@ -231,32 +298,65 @@ function page() {
         await b.settle();
         b.onScreen(card);
         await b.settle();
-        const impressions = b.posted.filter((x) => x.how === 'impression' && x.ref.kind === 'take' && x.ref.id === String(take.id));
+        const impressions = b.posted.filter((x) => x.how === 'impression' && x.ref.kind === 'take' && x.ref.id === idOf(takeRef));
         assert.strictEqual(impressions.length, 1, 'a take card on screen is counted once');
-        assert.ok(!b.posted.some((x) => x.ref.id === String(unknown.id) && x.how !== 'impression') && !b.posted.some((x) => x.how === 'open'), 'no card opens anything');
+        assert.ok(!b.posted.some((x) => x.ref.id === idOf(unknown.view_ref) && x.how !== 'impression') && !b.posted.some((x) => x.how === 'open'), 'no card opens anything');
+        assert.ok(b.posted.every((x) => x.ref.id !== String(take.id) && x.ref.id !== String(pub)), 'nothing is sent under an item\'s number');
 
         // ── the episode page, navigation by navigation ──
+        // The shell as index.html has it: each page a section, the Rundown's drawn into #rundown-root.
+        b.app.innerHTML = '<section id="page-rundown" class="page active"><div id="rundown-root"></div></section><section id="page-home" class="page"></section>';
+        const rdSection = b.document.getElementById('page-rundown'), homeSection = b.document.getElementById('page-home');
+        const rdRoot = b.document.getElementById('rundown-root');
+        v.document = b.document;
+        await b.settle();
         b.posted.length = 0;
-        const starts = () => b.posted.filter((x) => x.how === 'open' && x.seconds === 0 && x.ref.kind === 'episode' && x.ref.id === String(pub)).length;
+        const starts = () => b.posted.filter((x) => x.how === 'open' && x.seconds === 0 && x.ref.kind === 'episode' && x.ref.id === idOf(epRef)).length;
         v.api = async () => ep;
-        await v._rdEpisode(b.app, String(pub));
+        await v._rdEpisode(rdRoot, String(pub));
         await b.settle(2100);   // past the 2 s batch, so what was sent is posted
         assert.strictEqual(starts(), 1, 'opening the episode page sends one open');
         assert.strictEqual(shown(b.app, '.rd-by .rd-seen'), '1.2k', 'and its number by its author and date');
         assert.strictEqual(shown(b.app, `#rd-take-${take.id} .rd-seen`), '7', 'and its takes\' numbers');
-        await v._rdEpisode(b.app, String(pub));   // drawn again in place (a reaction, a reload of the same page)
+        await v._rdEpisode(rdRoot, String(pub));   // drawn again in place (a reaction, a reload of the same page)
         await b.settle(2100);
         assert.strictEqual(starts(), 1, 'the same page drawn again is no second open');
         v.api = async () => priv;
-        await v._rdEpisode(b.app, String(ids.vodprivate));   // the next page, without a load
+        await v._rdEpisode(rdRoot, String(ids.vodprivate));   // the next page, without a load
         await b.settle(10000);
-        const left = b.posted.filter((x) => x.how === 'open' && x.ref.id === String(pub) && x.seconds > 0);
+        const left = b.posted.filter((x) => x.how === 'open' && x.ref.id === idOf(epRef) && x.seconds > 0);
         assert.deepStrictEqual(left.map((x) => x.seconds), [4], 'leaving the page stops its clock at the swap: 4 s seen, no 5 s mark after');
-        assert.ok(!b.posted.some((x) => x.how === 'open' && x.ref.id === String(ids.vodprivate)), 'a private episode\'s page is not opened');
+        assert.ok(!b.posted.some((x) => x.how === 'open' && x.ref.id !== idOf(epRef)), 'a private episode\'s page is not opened');
         v.api = async () => ep;
-        await v._rdEpisode(b.app, String(pub));
+        await v._rdEpisode(rdRoot, String(pub));
         await b.settle(2100);
         assert.strictEqual(starts(), 2, 'coming back is the next open: one per navigation');
+
+        // To Home and back, as the app moves: its route teardown runs and the Rundown's section is only hidden, the
+        // episode page still in it. The episode's clock stops at the move, two minutes on Home add nothing to it, and
+        // coming back is exactly one new open.
+        const teardownRoute = routeTeardown({ stopRundownPage: () => v.stopRundownPage() });
+        b.posted.length = 0;
+        teardownRoute('/');
+        rdSection.classList.remove('active');
+        homeSection.classList.add('active');
+        homeSection.innerHTML = '<h1>Home</h1>';
+        await b.settle(120000);
+        assert.ok(rdRoot.querySelector('.rd-page') && rdSection.isConnected !== false, 'the episode page is still in the document, only hidden');
+        const away = b.posted.filter((x) => x.how === 'open' && x.ref.id === idOf(epRef));
+        assert.deepStrictEqual(away.map((x) => x.seconds), [2], 'leaving for Home stops the episode\'s clock at the move (2 s seen); no 5 s or 60 s mark comes from Home');
+        assert.ok(!b.posted.some((x) => x.ref.id !== idOf(epRef)), 'nothing else is counted while on Home');
+        b.posted.length = 0;
+        teardownRoute(`/rundown/e/${pub}`);
+        homeSection.classList.remove('active');
+        rdSection.classList.add('active');
+        await v._rdEpisode(rdRoot, String(pub));
+        await b.settle(2100);
+        assert.strictEqual(starts(), 1, 'coming back from Home is exactly one new open');
+        assert.strictEqual(b.posted.filter((x) => x.how === 'open').length, 1, 'and nothing else');
+        await v._rdEpisode(rdRoot, String(pub));   // a reaction draws it again in place: still that one open
+        await b.settle(2100);
+        assert.strictEqual(starts(), 1, 'a redraw after coming back is no second open');
     }
     {
         // A browser that asked not to be tracked: nothing is sent, the numbers are still drawn.
