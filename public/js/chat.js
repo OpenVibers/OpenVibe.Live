@@ -3039,9 +3039,23 @@ if (typeof document !== 'undefined') _chatLinkTerms(document);
  * timestamp or hover actions, with opts.prefixHtml as its source badge) — so they all get the
  * same badges, cosmetics, reply headers, translations and the tap-for-menu username.
  */
+// The room a line was said in: a line from another slot or stream (source_stream_id) is not this room's. A guest's
+// label names a guest in one room only, so moderation on a line goes to the line's room (chatLineRoomFor).
+function chatLineRoom(msg) {
+    const id = msg && (msg.source_stream_id || msg.stream_id || msg.streamId);
+    return id ? String(id) : '';
+}
+// The room the menu's actions on a guest go to: the clicked line's (a forwarded line carries its own, '' when it was
+// said in no stream room), else the room on screen.
+function chatLineRoomFor(msgEl) {
+    if (msgEl && msgEl.dataset && msgEl.dataset.room !== undefined) return msgEl.dataset.room;
+    return chatStreamId ? String(chatStreamId) : '';
+}
+
 function buildChatMessageEl(msg, opts = {}) {
     const el = document.createElement('div');
     el.className = 'chat-msg';
+    if (chatLineRoom(msg)) el.dataset.room = chatLineRoom(msg);
 
     // Attach message ID for reply targeting
     if (msg.id) el.dataset.msgId = msg.id;
@@ -3238,7 +3252,8 @@ function buildChatMessageEl(msg, opts = {}) {
             text = `<span class="channel-sound-pill" style="display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:12px;background:color-mix(in srgb,var(--accent,#e0a44a) 18%,transparent);color:var(--accent,#e0a44a);font-weight:600;font-size:0.92em"><i class="fa-solid fa-volume-high"></i> ${label}${modBadges}</span>`;
         }
     }
-    const isAnon = displayName.startsWith('anon');
+    // A guest gets the guest menu: also a Guest-XXXXX line with no anon_id (Chat's guest labels, plan 139).
+    const isAnon = displayName.startsWith('anon') || OpenVibeChat.isGuestLine(msg);
 
     // Mention highlighting
     const currentUsername = getCurrentUsername();
@@ -5331,6 +5346,7 @@ function showChatContextMenu(event) {
     menu.dataset.msgId = msgId || '';
     menu.dataset.isRelay = isRelay ? '1' : '';
     menu.dataset.sourcePlatform = sourcePlatform;
+    menu.dataset.room = chatLineRoomFor(msgEl);
     // The basic card at once (the name, Message, Channel), upgraded when the profile arrives: a click never waits on a
     // "Loading..." box (11-03: Maticus's sat for minutes while Chat restarted in a deploy round).
     menu.innerHTML = basicContextCard(username);
@@ -5521,7 +5537,7 @@ function renderSystemContextMenu(menu, username) {
 function renderAnonContextMenu(menu, username, userId) {
     // Markup lives in chat-shared.js (OpenVibeChat.buildUserMenu) — shared with the /kiosk page.
     menu.innerHTML = OpenVibeChat.buildUserMenu({
-        kind: 'anon', username, userId,
+        kind: 'anon', username, userId, room: menu.dataset.room,
         msgId: menu.dataset.msgId, replyMsgId: menu.dataset.replyMsgId,
         ctx: { currentUser, chatStreamId, currentStreamData, canMod: canModerateCurrentStream() },
     });
@@ -5645,11 +5661,15 @@ function canModerateCurrentStream() {
     return false;
 }
 
-function ctxStreamBan(username, userId, anonId) {
+const _roomOr = (room) => (room === undefined || room === null ? (chatStreamId ? String(chatStreamId) : '') : String(room));
+
+function ctxStreamBan(username, userId, anonId, room) {
     dismissContextMenu();
-    if (!chatStreamId) return toast('Not in a stream chat', 'error');
-    if (!confirm(`Ban ${username} from this stream?`)) return;
-    const body = { stream_id: chatStreamId, reason: 'Banned via chat' };
+    const streamId = _roomOr(room);
+    if (!streamId) return toast('Not in a stream chat', 'error');
+    const where = streamId === String(chatStreamId || '') ? 'this stream' : 'the stream this line came from';
+    if (!confirm(`Ban ${username} from ${where}?`)) return;
+    const body = { stream_id: streamId, reason: 'Banned via chat' };
     if (userId) body.user_id = userId;
     if (anonId) body.anon_id = anonId;
     api('/mod/stream-ban', { method: 'POST', body })
@@ -5670,11 +5690,19 @@ function ctxGlobalBan(username, userId) {
         .catch(e => toast(e.message || 'Ban failed', 'error'));
 }
 
-function ctxGlobalBanAnon(anonName) {
+// A guest's address lookup. A guest label (Guest-XXXXX) names a guest in one room only, so it goes with the room the
+// clicked line was said in (room; undefined: the room on screen).
+function anonIpPath(anonName, room) {
+    const sid = _roomOr(room);
+    const q = sid ? `?stream_id=${encodeURIComponent(sid)}` : '';
+    return `/mod/ip/anon/${encodeURIComponent(anonName)}${q}`;
+}
+
+function ctxGlobalBanAnon(anonName, room) {
     dismissContextMenu();
     if (!confirm(`⚠️ GLOBAL BAN: Ban ${anonName} from the entire site? This will IP-ban them and all associated accounts.`)) return;
     // Look up anon IP first, then ban-all on that IP
-    api(`/mod/ip/anon/${encodeURIComponent(anonName)}`)
+    api(anonIpPath(anonName, room))
         .then(data => {
             if (!data.current_ip) {
                 toast('Could not determine IP for this anonymous user.', 'error');
@@ -5780,13 +5808,14 @@ function ctxDeleteAllUserMessages(userId) {
         .catch(e => toast(e.message || 'Delete failed', 'error'));
 }
 
-function ctxDeleteAllAnonMessages(anonId) {
+function ctxDeleteAllAnonMessages(anonId, room) {
     dismissContextMenu();
     if (!anonId) return;
     const scope = currentUser?.capabilities?.moderate_global ? 'globally' : 'from this stream';
     if (!confirm(`Delete ALL messages from ${anonId} ${scope}?`)) return;
     const body = { anon_id: anonId };
-    if (chatStreamId) body.stream_id = chatStreamId;
+    const streamId = _roomOr(room);
+    if (streamId) body.stream_id = streamId;
     api('/mod/delete-user-messages', { method: 'POST', body })
         .then(r => { removeUserMessagesFromDom({ username: anonId }); toast(`Deleted ${r.count || 0} message(s)`, 'success'); })
         .catch(e => toast(e.message || 'Delete failed', 'error'));
@@ -5920,7 +5949,7 @@ function renderRelayContextMenu(menu, username, sourcePlatform) {
  * Open the Admin Tools modal for a user or anon.
  * Shows: IP info, GeoIP, IP history, linked accounts (alts), ban controls.
  */
-async function ctxAdminTools(username, userId, anonId) {
+async function ctxAdminTools(username, userId, anonId, room) {
     dismissContextMenu();
     closeModal();
 
@@ -5947,7 +5976,7 @@ async function ctxAdminTools(username, userId, anonId) {
     try {
         let data;
         if (isAnon) {
-            data = await api(`/mod/ip/anon/${encodeURIComponent(anonId || username)}`);
+            data = await api(anonIpPath(anonId || username, room));
             renderAdminToolsAnon(content.querySelector('.admin-tools-body'), data, username);
         } else {
             data = await api(`/mod/ip/user/${encodeURIComponent(userId)}`);
@@ -6743,6 +6772,7 @@ function _buildCrossfeedEl(msg) {
     const hasStreamChannel = !!msg.stream_channel;
     const el = document.createElement('div');
     el.className = 'chat-msg chat-msg-crossfeed';
+    el.dataset.room = chatLineRoom(msg);   // always: a forwarded line is never the viewed room's by default
     let sourceBadge = '';
     if (hasStreamChannel) {
         // Real anchor so middle-click / ctrl-click opens the stream in a new tab; left-click stays SPA.
