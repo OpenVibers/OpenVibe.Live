@@ -398,6 +398,9 @@ async function forwardFollow(streamerUserId, { followerName, externalId } = {}) 
 
 // ── subscriptions:write ──────────────────────────────────────
 // A paid OpenVibe channel subscription → PowerChat sub alert + goal/subathon credit.
+// The externalId of a subscription Billing settled: one id per Billing transaction, whichever Live path
+// (the subscribe route, or Billing's settled event) sends it, so PowerChat shows one alert even when both do.
+const billingExternalId = (transactionId) => `billing:${transactionId}`;
 async function forwardSubscription(streamerUserId, { subscriberName, externalId, tier, isResub, isGift, giftCount } = {}) {
     if (!subscriberName) return;
     const conn = await _connFor(streamerUserId, 'subscriptions:write');
@@ -647,7 +650,7 @@ async function sendCustomAlert(streamerUserId, { actorName, message, amountCents
 module.exports = {
     slotRelayEnabled, channelRelayEnabled, destRelayEnabled, totalViewersForStream,
     CURRENCY_KEY, TIP_CURRENCY_KEY, PLATFORM_SCOPES, siteScopeGap, chatMessageId,
-    forwardChat, forwardFollow, forwardSubscription, forwardTip,
+    forwardChat, forwardFollow, forwardSubscription, forwardTip, billingExternalId,
     sendViewCount, startViewerCountSweeper,
     sendCurrencyRedemption, queueCurrencyEarn, startCurrencyEarnFlusher, sendCustomAlert,
     startChatVerifier, chatRelayStats,
