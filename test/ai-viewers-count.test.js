@@ -48,6 +48,8 @@ const path = require('path');
     const db = require('../server/db/database');
     await db.initDb();
     const raw = db.getDb();
+    require('../server/media-client').viewCounts = async () => ({});
+    require('../server/openre/destination-viewers').destinationsForSlot = async () => ({ destinations: [], complete: true });
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (950, 'aitest', 'AI Test', ?)`)
         .run('aitest'.padEnd(32, 'k'));
     await db.ensureChannel(950);
@@ -96,8 +98,9 @@ const path = require('path');
     app.use('/api/streams', require('../server/streaming/routes'));
     const server = http.createServer(app).listen(0);
     if (!server.listening) await new Promise((r) => server.once('listening', r));
-    const getJson = (p) => new Promise((resolve, reject) => {
-        http.get({ port: server.address().port, path: p }, (res) => {
+    const getJson = (p, token) => new Promise((resolve, reject) => {
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        http.get({ port: server.address().port, path: p, headers }, (res) => {
             let body = '';
             res.on('data', (c) => { body += c; });
             res.on('end', () => { try { resolve({ status: res.statusCode, body: JSON.parse(body), text: body }); } catch (e) { reject(new Error(`${p}: ${res.statusCode} ${body.slice(0, 200)}`)); } });
@@ -110,6 +113,27 @@ const path = require('path');
     assert.strictEqual(Number(listed.ai_viewer_count), 12, 'list carries ai_viewer_count');
     assert.strictEqual(Number(listed.total_viewer_count), 20, 'list total includes AI');
     assert.deepStrictEqual(listed.viewer_counts, { native: 5, external: 3, ai: 12, total: 20 }, 'list exposes native/external/ai/total');
+    assert.strictEqual(listed.viewer_count_complete, true, 'the list marks a verified total');
+    await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE
+        VALUES (951, 'aivisitor', 'AI Test Visitor', ?)`).run('visitor'.padEnd(32, 'k'));
+    for (const userId of [950, 951]) {
+        const { token } = await db.createApiToken(userId, 'Public stream count test', ['read']);
+        const signedIn = await getJson('/api/streams', token);
+        assert.strictEqual(signedIn.status, 200);
+        assert.deepStrictEqual(signedIn.body, list.body, 'broadcaster and visitor see the same public list');
+    }
+    const readDestinations = restream.getExternalViewerCountsForUser;
+    restream.getExternalViewerCountsForUser = async () => ({ ...await readDestinations(), complete: false });
+    try {
+        const partial = await getJson('/api/streams');
+        assert.strictEqual(partial.status, 200);
+        const stream = partial.body.streams.find((s) => Number(s.id) === 9500);
+        assert.strictEqual(stream.total_viewer_count, 20, 'existing cards still receive the known subtotal');
+        assert.strictEqual(stream.viewer_count_complete, false, 'the list flags an incomplete subtotal');
+    } finally {
+        restream.getExternalViewerCountsForUser = readDestinations;
+    }
+    assert.strictEqual((await getJson('/api/streams?tag=invalid%21tag')).status, 400, 'invalid request is still refused');
     const chan = await getJson('/api/streams/channel/aitest?pollOnly=1');
     assert.strictEqual(chan.status, 200, chan.text.slice(0, 300));
     const live = (chan.body.streams || []).find((s) => Number(s.id) === 9500);

@@ -393,6 +393,14 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         const updated = await db.updateRestreamDestination(dest.id, updates);
+        const changed = (key) => updates[key] !== undefined && updates[key] !== dest[key];
+        const relayRetargeted = changed('channel_url') || changed('managed_stream_id');
+        const relayDisabled = changed('chat_relay') && updates.chat_relay === 0;
+        if (updates.enabled === 0 || relayDisabled || relayRetargeted) chatRelayService.stopForDestination(dest.id);
+        if (updates.enabled === 0 || relayRetargeted || changed('server_url') || changed('stream_key')
+            || (dest.platform === 'kick' && relayDisabled)) {
+            restreamManager.clearDestinationViewerCount(dest.id);
+        }
 
         // Fixing a broken destination (new stream key, or re-enabling it) is the streamer's signal
         // that it should work now — lift any failure cooldown so it retries on the next go-live.
@@ -414,10 +422,10 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         // If chat_relay or channel_url changed, sync relay bridges for live streams
-        if (updates.chat_relay !== undefined || updates.channel_url !== undefined || updates.enabled !== undefined) {
-            try { chatRelayService.syncForUser(req.user.id); } catch (err) {
+        if (updates.chat_relay !== undefined || relayRetargeted || updates.enabled !== undefined) {
+            chatRelayService.syncForUser(req.user.id).catch((err) => {
                 console.warn('[ChatRelay] Sync after update failed:', err.message);
-            }
+            });
         }
 
         res.json({ destination: sanitizeDest(updated) });
@@ -444,6 +452,7 @@ router.delete('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         await db.deleteRestreamDestination(dest.id);
+        restreamManager.clearDestinationViewerCount(dest.id);
         res.json({ ok: true });
     } catch (err) {
         console.error('[Restream] Delete destination error:', err.message);
