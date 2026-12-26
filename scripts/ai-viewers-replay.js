@@ -237,7 +237,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const bots = BOTS.map((username, i) => ({ id: i + 1, username, display_name: username, is_active: true,
         source: 'fixture', persona_json: '{}', brain_json: '{}' }));
     const stream = { id: 1, user_id: 1, protocol: 'rtmp', is_live: true, started_at: new Date(EPOCH).toISOString() };
-    let seq = 0, planCalls = 0, quickCalls = 0, memoryReads = 0, ignoredControlCommands = 0;
+    let seq = 0, planCalls = 0, preparedPlans = 0, quickCalls = 0, memoryReads = 0, ignoredControlCommands = 0;
     const topics = new Map();
     const answered = new Set();
     let speechReplies = 0;
@@ -253,9 +253,10 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
         isAiDerivationEnabled: async () => true,
-        // The director's per-dispatch broadcast snapshot (engine._prepareDirectorText). Channel style needs Chat's
-        // real messages, which a replay does not have: the stream is current and its prompt goes unstyled.
-        getCurrentViewerDirectorStream: async (sid) => (sid === stream.id ? { ...stream, broadcast_id: stream.id, style_allowed: false } : null),
+        // The director's dispatch-time snapshot: the same broadcast, still current, no Kill. Style from real
+        // chat stays off, so a plan carries exactly the volatile text the engine built.
+        getCurrentViewerDirectorStream: async (sid, uid) => (Number(sid) === stream.id && Number(uid) === stream.user_id
+            ? { id: stream.id, started_at: stream.started_at, broadcast_id: null, style_allowed: false } : null),
         getLatestStreamMemory: async () => { memoryReads++; return memories.at(-1) || null; },
         // The scene producer's reads (scene-moments.js): the current part and its latest live-captured memory.
         getCurrentSceneStream: async (sid) => (sid === stream.id ? { ...stream, broadcast_id: stream.id,
@@ -276,6 +277,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         ['server/db/database.js', db],
         ['server/chat/chat-reads.js', { channelMaxIdPeek: zero, channelMaxId: zero,
             channelMessagesPeek: (_uid, limit = 40) => chat.slice(-limit), firstChatPeek: no }],
+        // Chat's style sample is an outbound read: the replay has no Chat, so it answers no messages.
         ['server/chat/chat-client.js', { readViewerStyleMessages: async () => ({ ok: true, messages: [] }) }],
         ['server/chat/insight-client.js', { peekGlobal: () => null, peekUser: () => null, peekAnon: () => null, peekRelay: () => null }],
         ['server/ai/viewers/roster.js', { ensureRoster: async () => bots }],
@@ -294,8 +296,12 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
             },
             after: (value, cb) => value.then(cb),
         }],
-        ['server/ai/viewers/ai-run.js', { viewerRun: async (task, input, { guard } = {}) => {
+        ['server/ai/viewers/ai-run.js', { viewerRun: async (task, queued, { guard, prepareInput } = {}) => {
             if (guard && !await guard()) return null;
+            // As the real viewerAttempt: the input sent is the one prepared right before the POST; null sends nothing.
+            const input = prepareInput ? await prepareInput(async () => !guard || await guard()) : queued;
+            if (input == null) return null;
+            if (prepareInput) preparedPlans++;
             const res = { usage: { input: 0, cached: 0, output: 0 }, cost: 0, latencyMs: 0, model: 'fixed-purple-loop-v1' };
             if (task === 'live.viewers.reply') return { ...res, output: { text: PURPLE[quickCalls++ % PURPLE.length] } };
             if (task !== 'live.viewers.plan') { denied.push(task); throw new Error('Unexpected model task: ' + task); }
@@ -334,8 +340,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         'server/ai/viewers/engine.js', 'server/ai/viewers/director.js', 'server/ai/viewers/mention.js',
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
         'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
-        'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
-        'server/ai/viewers/style-guide.js', 'server/ai/viewers/scene-moments.js',
+        'server/ai/viewers/style-guide.js', 'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
+        'server/ai/viewers/scene-moments.js',
         'server/streaming/category.js',
     ]);
     const sandbox = vm.createContext({ ...clock.globals, URL,
@@ -353,7 +359,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         modules.set(file, mod);
         const req = (name) => {
             if (name === 'crypto' || name === 'node:crypto') return crypto;
-            // Monotonic time follows the virtual clock, like Date and the timers.
+            // Monotonic time runs on the virtual clock too, or a replay would mix real and virtual time.
             if (name === 'perf_hooks' || name === 'node:perf_hooks') return { performance: { now: () => clock.now() } };
             if (!name.startsWith('.')) { denied.push(name); throw new Error('Replay refuses dependency ' + name); }
             const candidate = path.posix.normalize(path.posix.join(path.posix.dirname(file), name));
@@ -423,7 +429,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         model_stub: 'fixed-purple-loop-v1', seed, duration_ms: fixture.duration_ms, input_counts: stats,
         source_coverage: fixture.coverage || null,
         latency_clock: 'virtual source onset to delivered line; completed segments enter at end, excludes capture/classifier/network time',
-        virtual_model_calls: planCalls + quickCalls, planner_calls: planCalls, timeline_memory_reads: memoryReads,
+        virtual_model_calls: planCalls + quickCalls, planner_calls: planCalls, planner_inputs_prepared: preparedPlans, timeline_memory_reads: memoryReads,
         ignored_historical_control_commands: ignoredControlCommands,
         engine_skipped_lines: Object.fromEntries(Object.entries(skipped).sort(([a], [b]) => a.localeCompare(b))),
         metrics: measure(fixture, emitted),
