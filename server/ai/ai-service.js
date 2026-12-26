@@ -484,6 +484,7 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
         shared: !o.credentialSubject,
         latencyMs: Date.now() - started,
         cost: (r.usage && r.usage.cost_usd) || 0,
+        serviceTier: r.service_tier || null,   // the tier AI says the run really ran on (ai_usage.service_tier)
         runId: r.id,
         workflow: r.workflow && r.workflow.key,
     };

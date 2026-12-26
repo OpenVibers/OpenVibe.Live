@@ -457,17 +457,29 @@ const waitFor = async (pred, what, ms = 3000) => {
         const legacyTitledId = await createLegacy('Old placeholder with a title edit');
         const migrationsDir = path.join(__dirname, '..', 'migrations');
         const copiedFile = fs.readdirSync(migrationsDir).find((f) => /^\d{4,}_stream_media_seen_copied\.sql$/.test(f));
-        // The ledger production has when this release boots: every other migration applied (main's 0081 among them). The
-        // SDK's runner refuses a file numbered below an applied one, so this migration must come after all of them.
+        // The ledger production has when this release boots: every migration numbered below this one applied (main's 0081
+        // among them). The SDK's runner refuses a file numbered below an applied one, so this migration must come after all
+        // of them. Only the files numbered below it are copied: a migration added later numbers after it and is that
+        // change's own to prove.
         {
+            const sql = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
             const before = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-chatctx-mig-'));
-            for (const f of fs.readdirSync(migrationsDir)) if (f.endsWith('.sql') && f !== copiedFile) fs.copyFileSync(path.join(migrationsDir, f), path.join(before, f));
+            const upTo = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-chatctx-mig-'));
+            for (const f of sql.filter((f) => f < copiedFile)) {
+                fs.copyFileSync(path.join(migrationsDir, f), path.join(before, f));
+                fs.copyFileSync(path.join(migrationsDir, f), path.join(upTo, f));
+            }
+            fs.copyFileSync(path.join(migrationsDir, copiedFile), path.join(upTo, copiedFile));
             const { createTestDb } = require('openvibe-sdk/testing');
             const prod = await createTestDb({ migrations: before, store: 'pglite', service: 'live', max: 1 });
             try {
-                const out = await prod.db.migrate({ dir: migrationsDir, log: {} });
+                const out = await prod.db.migrate({ dir: upTo, log: {} });
                 assert.deepStrictEqual(out.applied.map((m) => `${m.id}_${m.name}.sql`), [copiedFile], 'the chat archive migration applies on top of every migration already run');
-            } finally { await prod.close(); fs.rmSync(before, { recursive: true, force: true }); }
+            } finally {
+                await prod.close();
+                fs.rmSync(before, { recursive: true, force: true });
+                fs.rmSync(upTo, { recursive: true, force: true });
+            }
         }
         const migrationCopied = fs.readFileSync(path.join(migrationsDir, copiedFile), 'utf8')
             .replace(/^--.*$/gm, '').split(';').map((q) => q.trim()).filter(Boolean);

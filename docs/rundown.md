@@ -90,6 +90,18 @@ slot goes unlisted while the answer is being written. The stream is not finished
 writes it up anew. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
 open row as a topic.
 
+**Before claiming a batch saving** (plan 237), read `GET /api/admin/ai/batch-savings?days=30` (admin;
+`server/ai/batch-savings.js`). Every metered run keeps the tier OpenVibe.AI says it really ran on
+(`ai_usage.service_tier`, migration `0091`): `batch` only for an answer from a provider's own batch API. A run that
+was asked for batch but re-routed, or the one fallback after an expired batch, ran ordinary and counts as `standard`.
+Rows that name no tier (from before this release, or an AI that did not say) show as `not reported` and count as
+neither, as does a paid failure; a streamer's own key and a run's ceiling still held (migration `0086`) are left out. For each workflow kind that has a batch run (`rundown_topic`, and
+`rundown_episode` with `RUNDOWN_EPISODE_BATCH`), each model shows its completed runs, their cost, cost per run and cost per
+million tokens by tier. `batch_vs_standard.saving_share` is the least saving of the batch runs against the ordinary
+runs of the same model, whatever that model's input and output prices (a batch run that only read a longer input is
+no saving, though it costs less per token), and stays `null` (with `why`) until each side has 5 completed runs that carry tokens (`token_runs`; a completed row with no tokens shows in `runs` but is no sample, and its cost sets no ordinary price). Turning a batch switch on in production
+is the desktop's call; this read only reports.
+
 ## What is kept, and what never is
 
 Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "quote of the day" was League of Legends' announcer ("You have slain an enemy"), credited to a streamer. The desk's rules (`server/rundown/filters.js` and the prompts in OpenVibe.AI):
@@ -378,7 +390,7 @@ When an episode is written within 6 hours of its stream ending, it is announced 
 | `ai_timeline_enabled` | `false` | the speech-to-text the desk reads: must be on |
 | `RUNDOWN_TOPIC_BATCH` (environment) | off | `on` queues topic page rewrites in OpenVibe.AI's batch class (above) |
 
-Tests: `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, typed refusals and waits, work still running, the claim fence, paid work counted once, every ask booked before it goes out and one open at a time, unknown outcomes kept under their key, measured and unmeasured costs, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
+Tests: `test/ai-batch-savings.test.js` (the tier each run really ran on is metered on the batch, ordinary and `llm.complete` paths; asked-for batch, no tier, old rows and own keys never count as batch; per kind and model, a 5-run floor, a failed read is an error), `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, typed refusals and waits, work still running, the claim fence, paid work counted once, every ask booked before it goes out and one open at a time, unknown outcomes kept under their key, measured and unmeasured costs, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
 
 ## The bar: search and filters
 
