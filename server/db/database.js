@@ -1030,6 +1030,61 @@ async function resolveStreamBroadcastId(stream, { onlyCurrent = false, persist =
     return stored?.broadcast_id == null ? null : Number(stored.broadcast_id);
 }
 
+// The merge dry run (scripts/broadcast-merge-dryrun.js, R1220-0803-3) reads, never writes. It checks
+// each part against the same proof resolveStreamBroadcastId issues from: native and OpenRestream
+// clocks, end markers, intervening parts and unresolved sessions, followed from this part even when
+// its ID was already issued, so a stored join is verified rather than trusted. The root is what the
+// walk proves: the first issued ancestor's ID, else the oldest proved part; a part with no proved
+// predecessor is its own root whatever it stores.
+const MERGE_DRYRUN_COLS = 's.id, s.user_id, s.managed_stream_id, s.broadcast_id, s.started_at, s.ended_at, s.created_at, s.end_reason, s.deliberate_end';
+async function previewBroadcastProof(streamId) {
+    const rows = await all(`${broadcastPath(true)}
+        SELECT p.id, p.depth, p.openre_bound,
+               CASE WHEN oldest.depth = 0 THEN oldest.id ELSE COALESCE(oldest.broadcast_id, oldest.id) END AS root_id,
+               oldest.openre_session_id IS NOT NULL AND oldest.openre_state NOT IN ('ended', 'failed') AS awaiting,
+               oldest.depth = ${BROADCAST_MAX_HOPS} AND oldest.broadcast_id IS NULL AS capped
+          FROM path p CROSS JOIN oldest ORDER BY p.depth`, [streamId]);
+    if (!rows.length) return null;
+    const last = rows[rows.length - 1];
+    return {
+        id: Number(rows[0].id),
+        predecessorId: rows.length > 1 ? Number(rows[1].id) : null,
+        rootId: Number(last.root_id),
+        path: rows.map((r) => Number(r.id)),
+        awaiting: Boolean(last.awaiting),
+        capped: Boolean(last.capped),
+        // A mirrored edge can be proved even when this report does not carry both occurrence endpoints.
+        timingBasis: rows[0].openre_bound === false ? 'stream-row' : 'unavailable',
+    };
+}
+/**
+ * Parts in the window, compared as UTC instants (timestamps are text in two shapes, and naive text
+ * sorts before ISO within a day): anything created, started or ended since the cutoff, anything still
+ * open however old, and anything whose OpenRestream session started, ended or is still unresolved since.
+ */
+async function broadcastMergeWindowRows(since) {
+    return await all(`SELECT ${MERGE_DRYRUN_COLS} FROM streams s
+        WHERE s.ended_at IS NULL OR ov_ts(s.created_at) >= ov_ts(?) OR ov_ts(s.started_at) >= ov_ts(?) OR ov_ts(s.ended_at) >= ov_ts(?)
+           OR EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id
+                AND (o.state NOT IN ('ended', 'failed') OR ov_ts(o.started_at) >= ov_ts(?) OR ov_ts(o.ended_at) >= ov_ts(?)))
+        ORDER BY s.id`, [since, since, since, since, since]);
+}
+async function broadcastMergeRowsByIds(ids) {
+    const want = [...new Set((ids || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    let out = [];
+    for (let i = 0; i < want.length; i += 500) {
+        const chunk = want.slice(i, i + 500);
+        out = out.concat(await all(`SELECT ${MERGE_DRYRUN_COLS} FROM streams s WHERE s.id IN (${chunk.map(() => '?').join(',')}) ORDER BY s.id`, chunk));
+    }
+    return out;
+}
+/** The parts the proof fences on: same person and slot, strictly between two linked or proved parts. */
+async function broadcastMergeRowsBetween(userId, managedStreamId, afterId, beforeId) {
+    return await all(`SELECT ${MERGE_DRYRUN_COLS} FROM streams s
+        WHERE s.user_id = ? AND s.managed_stream_id IS NOT DISTINCT FROM ?::bigint AND s.id > ? AND s.id < ? ORDER BY s.id`,
+    [userId, managedStreamId, afterId, beforeId]);
+}
+
 /**
  * Retire older duplicates only if the keeper is still this slot's active part.
  * A delayed publisher must never end the successor that overtook it.
@@ -5283,7 +5338,7 @@ module.exports = {
     getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedBroadcast, lockCurrentPublishedBroadcast, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentPublishedBroadcast, lockCurrentPublishedBroadcast, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, discardStreamMemory, hasStreamMemoryFrame, canReadStreamMemoryFrame, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     holdOverviewReview, getHeldReviewsWithoutFlag, getHeldReviews, getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
