@@ -8,6 +8,8 @@
  *   - The previous release, which writes auto_clip_backfill whole and knows no list, runs beside this one: the list
  *     and its skips are kept.
  *   - Two runs that end together are both kept.
+ *   - Two runs at once while no list exists yet: the earlier run starts it, and each run is counted once, whichever
+ *     of the two writes first (first-history-concurrent-bootstrap).
  *   - A state read that fails leaves the run for later: nothing is cut and nothing is overwritten.
  *   - The list keeps the last 120 runs; a broken list does not break the audit.
  *
@@ -163,6 +165,49 @@ console.warn = () => {};
     assert.deepStrictEqual(brokenDay.map((r) => [Number(r.runs), Number(r.clips), Number(r.weak), Number(r.duplicate)]), [[2, 0, 0, 1]], 'unreadable fields count as nothing');
     await db.setState('auto_clip_backfill_runs', JSON.stringify({ runs: 'none' }));
     assert.strictEqual((await audit()).filter((r) => /^auto_clip_backfill_/.test(r.section)).length, 0, 'a list that is not a list gives no rows');
+
+    // first-history-concurrent-bootstrap: no list yet, a state from the release before (L), and two runs at once. Run A
+    // stops after its first write (and, in the second case, before it), run B runs whole meanwhile, then A finishes.
+    // B must not take A's own state for the earlier run: L is kept, and A and B are each counted once.
+    picks[907] = { offset: 150, title: 'Garden Talk', desc: 'Someone waters the tomato plants in a small garden and talks about rain', speech: 'the tomatoes really need the rain this week', evidence: thin };
+    const realSet = db.setState;
+    const realAppend = db.appendStateList;
+    const bootstrap = async (pauseAfterFirstWrite) => {
+        await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: earlier, lastMade: 0, lastRejected: { weak: [700, 701] }, skip: [700, 701] }));
+        await db.deleteState('auto_clip_backfill_runs');
+        let gate = null;
+        let reached;
+        const atGate = new Promise((r) => { reached = r; });
+        let release;
+        const open = new Promise((r) => { release = r; });
+        const pausing = (write) => async (...args) => {
+            const own = args[0] === 'auto_clip_backfill' || args[0] === 'auto_clip_backfill_runs';
+            if (!own || gate) return write(...args);
+            gate = 'used';
+            if (!pauseAfterFirstWrite) { reached(); await open; return write(...args); }
+            const out = await write(...args);
+            reached(); await open;
+            return out;
+        };
+        db.setState = pausing(realSet);
+        db.appendStateList = pausing(realAppend);
+        try {
+            listed = [vod(907, await mkStream())];             // A refuses one weak moment
+            const a = autoClip.backfillVodClips({ limit: 3, force: true });
+            await atGate;
+            listed = [];                                       // B refuses nothing
+            await autoClip.backfillVodClips({ limit: 3, force: true });
+            release();
+            await a;
+        } finally { db.setState = realSet; db.appendStateList = realAppend; }
+        return (await history()).map((r) => r.rejected);
+    };
+    const bootA = await bootstrap(true);
+    assert.deepStrictEqual(bootA, [{ weak: 2 }, { weak: 1 }, {}], 'A stopped after its first write: [L, A, B], each once');
+    const bootB = await bootstrap(false);
+    assert.strictEqual(bootB.length, 3, 'A stopped before its first write: three runs');
+    assert.deepStrictEqual(bootB[0], { weak: 2 }, 'the earlier run first');
+    assert.deepStrictEqual(bootB.slice(1).sort((x, y) => Object.keys(y).length - Object.keys(x).length), [{ weak: 1 }, {}], 'A and B once each');
 
     await db.run("DELETE FROM app_state WHERE key IN ('auto_clip_backfill', 'auto_clip_backfill_runs', 'auto_clip_log')");
     registry._reset();

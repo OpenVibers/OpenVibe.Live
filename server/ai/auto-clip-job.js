@@ -229,9 +229,11 @@ const _counts = (rejected) => {
     return out;
 };
 // The first entry of a list not stored yet: the run a state from before the list describes (its lastRejected, when it
-// has one); a state without one starts it empty.
+// has one); a state without one starts it empty. A state this release wrote says so (`runs: 1`) and never seeds: its
+// run was added to the list before that state was written (a run adds itself first), so seeding from it would count it
+// twice and lose the earlier run (two runs at once: A writes, B takes A for the earlier run, A adds itself again).
 function _backfillRuns(state) {
-    if (state && state.lastRejected && Number(state.updated_at) > 0) return [{ at: Number(state.updated_at), made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected) }];
+    if (state && !state.runs && state.lastRejected && Number(state.updated_at) > 0) return [{ at: Number(state.updated_at), made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected) }];
     return [];
 }
 // The stored state. A read that fails throws (an empty answer would wipe the skip list and the run history at the
@@ -370,9 +372,12 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
     try { latest = await _readBackfill(); } catch { /* the start-of-run state */ }
     const mergedSkip = [...new Set([...(latest.skip || []), ...(prev.skip || []), ...newSkip])].slice(-2000);
     const now = Date.now();
-    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: now, lastMade: made, lastRejected: rejected, skip: mergedSkip })); } catch { /* */ }
+    // The run is added to the list before the state is written: until then the stored state is still the earlier run's
+    // (or another run's that has already added itself, and says so), so a run beside this one that starts the list
+    // seeds it from the earlier run, never from this one.
     try { await db.appendStateList(BACKFILL_RUNS_SETTING, { at: now, made, rejected: _counts(rejected) }, BACKFILL_RUNS_KEPT, _backfillRuns(latest)); }
     catch (e) { console.warn('[AutoClip] backfill run not added to the run history:', e.message); }
+    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: now, lastMade: made, lastRejected: rejected, skip: mergedSkip, runs: 1 })); } catch { /* */ }
     const why = Object.entries(rejected).map(([reason, ids]) => `${ids.length} ${reason.replace(/_/g, ' ')} (VOD ${ids.join(', ')})`).join(', ');
     if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped${why ? `: ${why}` : ''}`);
     return made;
