@@ -11,6 +11,8 @@
  *   GET  /t/:slug               one topic and every take on it
  *   GET  /e/:streamId           one stream as an episode, with its segments
  *   GET  /s/:username           a streamer's episodes, topics, lines and crossovers
+ *   POST /views/check {refs}    which of these view refs are still counted now (read.js stillCounted): asked right
+ *                                before a page lets a card be counted, and again while one stays counted on it
  *   POST /react {type, id, reaction}     one per reader per item (fire, lol, dead, cap, facts); the same again takes it back
  *   POST /hide {type, id}       staff: take a segment, episode or topic down
  *   GET|PUT /opt-out {out}      signed in: keep yourself out of the Rundown (or come back)
@@ -135,6 +137,12 @@ async function streamerPage(req, res) {
         return res.json(result);
     } catch (err) { return fail(res, err, 'Failed to load the streamer'); }
 }
+router.post('/views/check', async (req, res) => {
+    // The same answer for every reader: nobody's account changes what everyone may see. A failure answers none.
+    res.set('Cache-Control', 'no-store');
+    const refs = req.body && Array.isArray(req.body.refs) ? req.body.refs : [];
+    res.json({ counted: [...await read.stillCounted(refs)] });
+});
 router.post('/react', optionalAuth, async (req, res) => {
     try { const b = req.body || {}; res.json(await read.react(String(b.type || ''), b.id, await voterKey(req), String(b.reaction || ''))); }
     catch (err) { fail(res, err, 'Failed to react'); }

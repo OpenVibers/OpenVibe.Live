@@ -90,6 +90,18 @@ slot goes unlisted while the answer is being written. The stream is not finished
 writes it up anew. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
 open row as a topic.
 
+**Before claiming a batch saving** (plan 237), read `GET /api/admin/ai/batch-savings?days=30` (admin;
+`server/ai/batch-savings.js`). Every metered run keeps the tier OpenVibe.AI says it really ran on
+(`ai_usage.service_tier`, migration `0091`): `batch` only for an answer from a provider's own batch API. A run that
+was asked for batch but re-routed, or the one fallback after an expired batch, ran ordinary and counts as `standard`.
+Rows that name no tier (from before this release, or an AI that did not say) show as `not reported` and count as
+neither, as does a paid failure; a streamer's own key and a run's ceiling still held (migration `0086`) are left out. For each workflow kind that has a batch run (`rundown_topic`, and
+`rundown_episode` with `RUNDOWN_EPISODE_BATCH`), each model shows its completed runs, their cost, cost per run and cost per
+million tokens by tier. `batch_vs_standard.saving_share` is the least saving of the batch runs against the ordinary
+runs of the same model, whatever that model's input and output prices (a batch run that only read a longer input is
+no saving, though it costs less per token), and stays `null` (with `why`) until each side has 5 completed runs that carry tokens (`token_runs`; a completed row with no tokens shows in `runs` but is no sample, and its cost sets no ordinary price). Turning a batch switch on in production
+is the desktop's call; this read only reports.
+
 ## What is kept, and what never is
 
 Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "quote of the day" was League of Legends' announcer ("You have slain an enemy"), credited to a streamer. The desk's rules (`server/rundown/filters.js` and the prompts in OpenVibe.AI):
@@ -185,6 +197,14 @@ the feed; until it exists (or when it is refused) the card has no picture rather
   the last finished picture shown until the new one is done; words re-judged as unpicturable show none, and an NSFW
   stream or channel shows none, as with its thumbnail.
   `test/rundown-episode-picture-chrome.test.js` checks it at 390 and 1280 px in a light and a dark theme.
+- **The share image.** The picture the episode's cards show is also the `og:image` (and `twitter:image`) of its page,
+  `/rundown/e/:id`, so a link posted in a chat or a feed shows the episode; a remake keeps the last picture until the
+  new one is done. The Rundown's generic card stays when there is no picture, when the words were refused, when the
+  stream or its channel is NSFW, or when that check fails or stalls. A kept page head asks again on every hit, and so
+  does its last good copy (`LIVE_SEO_STALE`) before it is sent, so a stream marked NSFW later, a refused remake or a
+  new picture changes it at once; while one such check for an episode hangs, no second one is started (no picture
+  until it answers). A withdrawal that lands while that check runs wins: the kept head or copy is not sent, the page
+  is read again. An episode a stranger may not open has no page head at all.
 
 The owner's controls are in the admin panel (OpenVibe.Network `/admin#ai`, "The Rundown's episode pictures") and in
 Live's API, owner-only:
@@ -217,6 +237,8 @@ The pages that put many people's items together show Everyone items and nothing 
 - **the after-show report follows the same setting** (`/recap/:streamId`, `server/recap/routes.js`): a list of reports shows Everyone ones plus the streamer's own, and `GET /api/recap/:streamId` answers 404 to a reader the episode is not shared with.
 
 Who may open one episode: Everyone and Anyone with the link are open to anybody; Specific people is the people on the list; Only me is the streamer.
+
+**Views.** A take and an episode say how often they were seen, in OpenVibe.Media's one view store (openvibe-shared `ov-views.js`, 4.532.0 or later, which fills `data-ov-view-count` and sends `data-ov-view-open` by itself): a card on screen for a second counts once, the episode page counts as opened once per visit, and the eye and the number stand beside the time (a folded take's at the end of its line). Only items the read marks `counted` take part: Everyone, a recording that is not stricter, no agent stream kept to its owner, not adults-only (`countedFor` in `server/rundown/read.js`, one query, a failed one counts nothing). The episode page's own audience check has the last word on its episode and takes. A counted item comes with its ref (`view_ref`: `live:take:<key>`, `live:episode:<key>`), a random key made the first time the item is counted and kept in `rundown_view_refs` (`viewRefsFor`), never its number: Media answers a count for any ref it is asked without asking Live, so a ref must not be one a reader can make up from an id. Being kept rather than derived from a secret, an item's ref, and the total Media keeps under it, outlive any rotation of Live's secrets. An item narrowed to fewer people comes with no ref and nothing on Live counts under its old one; a failed read of the refs hands out none and counts nothing. What Media still answers for an old ref somebody kept is the number the item had while it was public (the owner's decision of 12-26). A page drawn while the item was public does not keep adding to it, because Media counts any ref it is sent: no card is drawn counting. Each carries its ref as `data-rd-view`. When it comes on screen, the page asks Live again (`POST /api/rundown/views/check`, `stillCounted`: the read's rule, now), and only a ref still counted gets the `data-ov-view` that ov-views.js counts. A card that leaves the screen, or whose tab is hidden, within its second is taken back and asked about again the next time. One whose impression was sent counts no more on that page. While anything on a page counts, and when its tab comes back, the page asks again every 20 s; what is no longer counted loses its markers at once (`_rdViewsOn` in `public/js/rundown.js`). So a folded take opened later, or a card scrolled to later, adds nothing after the change. An episode page left open after the change sends only what ov-views.js sends before the next check (20 s at most, such as its 5 s mark) and the closing event when its marker is taken off; nothing after that. A check that fails counts nothing. Leaving the Rundown for another page takes the episode page's open marker off (`stopRundownPage`, from app.js `teardownRoute`; the section is only hidden), so its clock stops at the move and coming back is one new open; an episode still loading when the reader leaves is not drawn when its answer comes, so it mounts no marker after the move. A browser that asks not to be tracked sends nothing and still sees the numbers.
 
 ## The recording decides first
 
@@ -378,7 +400,7 @@ When an episode is written within 6 hours of its stream ending, it is announced 
 | `ai_timeline_enabled` | `false` | the speech-to-text the desk reads: must be on |
 | `RUNDOWN_TOPIC_BATCH` (environment) | off | `on` queues topic page rewrites in OpenVibe.AI's batch class (above) |
 
-Tests: `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, typed refusals and waits, work still running, the claim fence, paid work counted once, every ask booked before it goes out and one open at a time, unknown outcomes kept under their key, measured and unmeasured costs, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
+Tests: `test/ai-batch-savings.test.js` (the tier each run really ran on is metered on the batch, ordinary and `llm.complete` paths; asked-for batch, no tier, old rows and own keys never count as batch; per kind and model, a 5-run floor, a failed read is an error), `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, typed refusals and waits, work still running, the claim fence, paid work counted once, every ask booked before it goes out and one open at a time, unknown outcomes kept under their key, measured and unmeasured costs, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
 
 ## The bar: search and filters
 

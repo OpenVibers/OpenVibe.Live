@@ -189,6 +189,102 @@ async function audiencesFor(streamIds) {
     return out;
 }
 
+/**
+ * The streams whose takes and episode are counted as seen and say their views (the owner, 12-25: "add the views feature
+ * to everything else"): only what everyone may see. The episode's own setting and its recording are Everyone (TAKE_SHOWN's
+ * rule), it is no agent stream kept to its owner, and neither the stream nor its channel is adults-only. One query, asked
+ * when the page is read; a failed one counts nothing, never "public".
+ */
+async function countedFor(streamIds) {
+    const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!ids.length) return new Set();
+    try {
+        const rows = await db.all(`SELECT s.id FROM streams s
+            LEFT JOIN channels c ON c.user_id = s.user_id
+            LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+            LEFT JOIN agent_streams av ON av.managed_stream_id = ms.id
+            WHERE s.id = ANY(?) AND COALESCE(s.is_nsfw, 0) = 0 AND COALESCE(c.force_nsfw, 0) = 0
+              AND (ms.kind IS DISTINCT FROM 'agent' OR av.visibility = 'public')
+              AND ${visibility.OWN_AUDIENCE_SQL('s.id', 's.user_id')} = 'public'
+              AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = s.id AND rv.vod_audience <> 'public')`, [ids]);
+        return new Set(rows.map((r) => Number(r.id)));
+    } catch { return new Set(); }
+}
+
+/**
+ * The refs counted takes and episodes are seen and counted under in OpenVibe.Media's view store: live:take:<key> or
+ * live:episode:<key>. The key is random (144 bits), made the first time the item is counted and kept in
+ * rundown_view_refs, so it is not the item's number: Media answers any ref it is asked for without asking Live (its
+ * views API reads counts by ref alone), so the ref must not be something a reader can make up from a stream or take id.
+ * Kept, not derived from a secret, so rotating Live's secrets leaves every ref, and the total Media keeps under it, as it
+ * was. The read hands a ref out only while the item is counted (Everyone); nothing on Live counts under it once the item
+ * is narrowed, so nothing seen while it is private is ever added. A failed read or write hands out none (nothing is
+ * counted, never a guessable ref). → Map(item id → ref)
+ */
+const VIEW_KINDS = new Set(['take', 'episode']);
+const VIEW_KEY_RE = /^[A-Za-z0-9_-]{24}$/;
+async function viewRefsFor(kind, itemIds) {
+    const ids = [...new Set((itemIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    const out = new Map();
+    if (!VIEW_KINDS.has(kind) || !ids.length) return out;
+    const take = (rows) => { for (const r of rows) if (VIEW_KEY_RE.test(String(r.ref_key))) out.set(Number(r.item_id), `live:${kind}:${r.ref_key}`); };
+    const crypto = require('crypto');
+    try {
+        const ask = (list) => db.all('SELECT item_id, ref_key FROM rundown_view_refs WHERE kind = ? AND item_id = ANY(?)', [kind, list]);
+        take(await ask(ids));
+        const missing = ids.filter((id) => !out.has(id));
+        if (missing.length) {
+            // Two reads at once make one key: the first insert stands, the other is dropped and both read the one kept.
+            for (let i = 0; i < missing.length; i += 200) {
+                const part = missing.slice(i, i + 200);
+                await db.run(`INSERT INTO rundown_view_refs (kind, item_id, ref_key) VALUES ${part.map(() => '(?, ?, ?)').join(', ')} ON CONFLICT DO NOTHING`,
+                    part.flatMap((id) => [kind, id, crypto.randomBytes(18).toString('base64url')]));
+            }
+            take(await ask(missing));
+        }
+        return out;
+    } catch { return new Map(); }
+}
+/**
+ * Which of these refs are still counted now (POST /api/rundown/views/check). A page asks this just before it lets a
+ * card be counted, and again while an item stays counted on it (public/js/rundown.js _rdViewsOn). A page drawn while an
+ * episode was public must not go on counting under its refs once it is not, and Media counts any ref sent to it
+ * without asking Live. The same rule as the read: the item is still live and KEPT, and its stream is counted
+ * (countedFor). Only refs Live keeps answer. Anything that fails answers none: the page then counts nothing.
+ * → Set of refs
+ */
+const VIEW_REF_RE = /^live:(take|episode):([A-Za-z0-9_-]{24})$/;
+async function stillCounted(refs) {
+    const asked = new Map();   // ref key → { kind, ref }
+    for (const raw of (Array.isArray(refs) ? refs : []).slice(0, 100)) {
+        const m = VIEW_REF_RE.exec(String(raw || ''));
+        if (m) asked.set(m[2], { kind: m[1], ref: m[0] });
+    }
+    const out = new Set();
+    if (!asked.size) return out;
+    try {
+        const rows = (await db.all('SELECT kind, item_id, ref_key FROM rundown_view_refs WHERE ref_key = ANY(?)', [[...asked.keys()]]))
+            .filter((r) => asked.has(String(r.ref_key)) && asked.get(String(r.ref_key)).kind === r.kind);
+        const ids = (kind) => rows.filter((r) => r.kind === kind).map((r) => Number(r.item_id));
+        const takeIds = ids('take'), episodeIds = ids('episode');
+        const takes = takeIds.length ? await db.all(`SELECT s.id, s.stream_id FROM rundown_segments s
+            WHERE s.id = ANY(?) AND s.status = 'live' AND ${KEPT('s')}`, [takeIds]) : [];
+        const episodes = episodeIds.length ? await db.all(`SELECT r.stream_id FROM rundown_episodes r
+            WHERE r.stream_id = ANY(?) AND r.status = 'live' AND ${KEPT('r')}`, [episodeIds]) : [];
+        const streamOf = new Map([...takes.map((t) => [`take:${Number(t.id)}`, Number(t.stream_id)]), ...episodes.map((e) => [`episode:${Number(e.stream_id)}`, Number(e.stream_id)])]);
+        const counted = await countedFor([...streamOf.values()]);
+        for (const r of rows) {
+            const stream = streamOf.get(`${r.kind}:${Number(r.item_id)}`);
+            if (stream && counted.has(stream)) out.add(asked.get(String(r.ref_key)).ref);
+        }
+        return out;
+    } catch { return new Set(); }
+}
+/** One item's ref (made if it has none yet), or null. */
+async function viewRef(kind, id) { return (await viewRefsFor(kind, [id])).get(Number(id)) || null; }
+/** The fields a read item carries for its views: counted, and the ref only when it is. */
+function viewFields(ref) { return { counted: !!ref, view_ref: ref || null }; }
+
 /** Segments as the pages show them, with their people, topics and reactions resolved in three queries. */
 async function segmentsOut(rows, voter) {
     if (!rows.length) return [];
@@ -196,6 +292,8 @@ async function segmentsOut(rows, voter) {
     const tps = await topicsById(rows.map((r) => r.topic_id));
     const rx = await reactionsFor('segment', rows.map((r) => r.id), voter);
     const aud = await audiencesFor(rows.map((r) => r.stream_id));
+    const counted = await countedFor(rows.map((r) => r.stream_id));
+    const refs = await viewRefsFor('take', rows.filter((r) => counted.has(Number(r.stream_id))).map((r) => r.id));
     // Segment and quote times are stream time; `sec` links into vod_id, which for a stream recorded in parts (its
     // broadcaster reconnected) starts later than the stream (streaming/stream-history.js).
     const history = require('../streaming/stream-history');
@@ -210,7 +308,7 @@ async function segmentsOut(rows, voter) {
             mentions: (r.mentions || []).map((id) => ppl.get(Number(id))).filter(Boolean),
             stream_id: Number(r.stream_id), vod_id: r.vod_id ? Number(r.vod_id) : null, sec: inVod(r, r.start_sec),
             said_at: r.said_at, reactions: rx.counts.get(Number(r.id)) || {}, my_reaction: rx.mine.get(Number(r.id)) || null,
-            audience: a.audience || 'public', audience_chip: a.chip || null,
+            audience: a.audience || 'public', audience_chip: a.chip || null, ...viewFields(refs.get(Number(r.id))),
         };
     });
 }
@@ -220,6 +318,8 @@ async function episodesOut(rows, voter) {
     const rx = await reactionsFor('episode', rows.map((r) => r.stream_id), voter);
     const ids = rows.map((r) => Number(r.stream_id));
     const aud = await audiencesFor(ids);
+    const counted = await countedFor(ids);
+    const refs = await viewRefsFor('episode', ids.filter((id) => counted.has(id)));
     const topicRows = ids.length ? await db.all(`SELECT DISTINCT ON (s.stream_id, t.id) s.stream_id, t.slug, t.title FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id
         WHERE s.stream_id = ANY(?) AND s.status = 'live' AND t.status = 'live' ORDER BY s.stream_id, t.id`, [ids]) : [];
     const byStream = new Map();
@@ -234,7 +334,7 @@ async function episodesOut(rows, voter) {
             aired_at: r.aired_at, topics: byStream.get(Number(r.stream_id)) || [],
             reactions: rx.counts.get(Number(r.stream_id)) || {}, my_reaction: rx.mine.get(Number(r.stream_id)) || null,
             audience: a.audience || 'public', audience_chip: a.chip || null,
-            following_vod: !!a.following_vod, following_vod_label: a.following_vod_label || null,
+            following_vod: !!a.following_vod, following_vod_label: a.following_vod_label || null, ...viewFields(refs.get(Number(r.stream_id))),
         };
     });
 }
@@ -375,7 +475,7 @@ async function streamsFeed({ before = null, limit = STREAMS_PAGE, viewer = null,
     for (const t of await segmentsOut(chosen, v.key)) { const l = takes.get(t.stream_id) || []; l.push(t); takes.set(t.stream_id, l); }
     const eps = new Map((await episodesOut(await db.all(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')}
         WHERE r.status = 'live' AND r.stream_id = ANY(@ids) AND ${VISIBLE('r')}`, { ids, viewer: v.userId }), v.key))
-        .map((e) => [e.stream_id, { title: e.title, logline: e.logline, minutes: e.minutes, aired_at: e.aired_at, picture_url: e.picture_url, topics: e.topics, reactions: e.reactions, my_reaction: e.my_reaction, audience: e.audience, audience_chip: e.audience_chip }]));
+        .map((e) => [e.stream_id, { title: e.title, logline: e.logline, minutes: e.minutes, aired_at: e.aired_at, picture_url: e.picture_url, topics: e.topics, reactions: e.reactions, my_reaction: e.my_reaction, audience: e.audience, audience_chip: e.audience_chip, counted: e.counted, view_ref: e.view_ref }]));
     const streams = new Map((await db.all(`SELECT s.id, s.user_id, s.title, s.is_live, s.started_at, s.ended_at, s.duration_seconds,
             s.is_nsfw, s.thumbnail_url, COALESCE(c.force_nsfw, 0) AS channel_force_nsfw
         FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id WHERE s.id = ANY(@ids)`, { ids })).map((s) => [Number(s.id), s]));
@@ -513,8 +613,13 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
         episodeOut.audience = eff.audience;
         episodeOut.audience_chip = eff.audience === 'public' ? null : visibility.label(eff.audience, eff.member_count);
     }
+    // The page's own decision (the recording asked again, the agent stream, a failed read: Only me) is the last word on
+    // whether this stream's episode and takes are counted here.
+    const open = eff.audience === 'public';
+    const segments = (await segmentsOut(segs, v.key)).map((x) => (open ? x : { ...x, ...viewFields(null) }));
+    if (episodeOut && !open) Object.assign(episodeOut, viewFields(null));
     const out = { mine, episode: episodeOut, stream: { id: Number(stream.id), title: stream.title || null, is_live: !!Number(stream.is_live), started_at: stream.started_at, ended_at: stream.ended_at, user: ppl.get(Number(stream.user_id)) || null },
-        segments: await segmentsOut(segs, v.key), more: await episodesOut(others, v.key) };
+        segments, more: await episodesOut(others, v.key) };
     // Authority proof (06:13): claimed only when this read actually bypassed the
     // cache and Media answered -- never on a warmed or unavailable answer.
     Object.defineProperty(out, '_freshProof', { value: Boolean(fresh && recheck && recheck.audience != null), enumerable: false });
@@ -648,5 +753,5 @@ async function setOptOut(userId, out) {
 
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
-module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, who, REACTIONS, KINDS, person,
+module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
     forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };

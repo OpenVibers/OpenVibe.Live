@@ -2844,8 +2844,8 @@ async function loadHomePastes(opts) {
                     ? `<div class="home-paste-media"><img src="${esc(ovImgW(p.screenshot_url, 480))}" data-full="${esc(p.screenshot_url)}" alt="${esc(p.title || 'Screenshot paste')}" loading="lazy" onerror="${OV_IMG_RETRY}"><span class="home-paste-type">Image</span></div>`
                     : `<div class="home-paste-media"><div class="home-paste-snippet">${preview || esc(p.title || 'Untitled paste')}</div><div class="home-paste-icon"><i class="fa-solid ${icon}"></i></div><span class="home-paste-type">${p.language && p.language !== 'plaintext' ? esc(p.language) : 'Text'}</span></div>`;
                 return `
-                <a class="home-paste-card" href="${esc(pasteHref(p.slug))}">
-                    ${media}
+                <a class="home-paste-card" href="${esc(pasteHref(p.slug))}"${pasteViewAttr(p)}>
+                    ${media.replace(/<\/div>$/, `${ovViewsBadge(p.views)}</div>`)}
                     <div class="home-paste-body">
                     <div class="home-paste-info">
                         <div class="home-paste-title">${esc(p.title || 'Untitled')}</div>
