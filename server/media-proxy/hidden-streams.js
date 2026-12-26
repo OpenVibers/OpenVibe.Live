@@ -16,7 +16,8 @@
  *
  * Hidden: its slot is unlisted (migration 0078), live or over; the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
  * is gone. A stream that never had a recording is as public as it was, and one that is live now is being watched.
- * Answers are kept 60 s per person (a `fresh` ask, for a reader let in by link or by name, neither uses nor keeps one). When Media does not answer, the person's streams tell nothing until it does: an
+ * Answers are kept 60 s per person (a `fresh` ask, for a reader let in by link or by name, neither uses nor keeps one), and
+ * dropped at once when Live hears that one of the person's recordings changed who may see it (forgetRecording). When Media does not answer, the person's streams tell nothing until it does: an
  * older answer is not served again, since a recording may have gone private since (2026-12-23 review).
  */
 const db = require('../db/database');
@@ -168,4 +169,22 @@ async function pictureGate(req, res, next) {
 /** A person's streams changed who may see them (the unlisted switch): the next reader asks again. */
 const forget = (userId) => { kept.delete(Number(userId)); };
 
-module.exports = { forUser, isHidden, overviewFor, overviewShown, hidesOverview, pictureGate, forget, _reset: () => { kept.clear(); askedAgain.clear(); } };
+/**
+ * A recording changed who may see it (rundown/visibility.js noteVodChange: Media's event, Live's own pages, an agent
+ * stream made private): its owner's kept answer goes, so a moment's picture, transcript or overview of that stream is
+ * not served for up to 60 s more on the old answer (#1655 review of c4a19b70, point 6). The owner is the stream's, else
+ * the one of the stream whose part the recording is; when neither can be read, every kept answer goes (never "nobody").
+ */
+async function forgetRecording(vodId, streamId) {
+    let uid = null;
+    try {
+        const sid = idOf(streamId), vid = idOf(vodId);
+        const row = (sid && await db.get('SELECT user_id FROM streams WHERE id = ?', [sid]))
+            || (vid && await db.get(`SELECT s.user_id FROM stream_history h JOIN streams s ON s.id = h.stream_id
+                WHERE h.kind = 'part' AND h.vod_id = ? LIMIT 1`, [vid]));
+        uid = row ? idOf(row.user_id) : null;
+    } catch { uid = null; }
+    if (uid) kept.delete(uid); else kept.clear();
+}
+
+module.exports = { forUser, isHidden, overviewFor, overviewShown, hidesOverview, pictureGate, forget, forgetRecording, _reset: () => { kept.clear(); askedAgain.clear(); } };

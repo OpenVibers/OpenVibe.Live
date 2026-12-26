@@ -1301,7 +1301,7 @@ class AiViewersEngineV3 {
         const res = await director.plan({
             stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w),
             ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
-            carries: [...new Set([...(stable.carries || ['hear', 'see']), ...tailCarries])],
+            carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
             guard: live, prepareVolatile: async (fence) => {
                 const prepared = await this._prepareDirectorText(w, tail.text, live, null, fence);
                 volatileText = prepared ?? tail.text;
