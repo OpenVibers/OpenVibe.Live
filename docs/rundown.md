@@ -37,7 +37,9 @@ restart loses nothing; each tick collects the answers first and applies each onc
 A batch that ends without an answer, or is still unanswered 30 minutes past its deadline, falls back once to the
 ordinary call (its own idempotency key: a restart during it replays that run, never a second, and it is metered once,
 after the desk claims it); a run AI answers it no longer knows (`run.not_found`) falls back at once; a batch AI refuses
-at the door is the ordinary call at once. A topic with an open batch is not due again. Deleted is deleted: deleting a
+at the door is the ordinary call at once. A batch ask whose answer is lost (no answer, a timeout, a 5xx) may have been
+queued anyway, so no second run starts: the next tick asks again under the same key and AI hands back the run it made;
+only the third such ask in a row falls back to the ordinary call. A topic with an open batch is not due again. Deleted is deleted: deleting a
 take, an episode, all of a streamer's Rundown or a VOD cancels the kept work of the topics it touched (its input blanked
 at once); the next tick asks AI to cancel the run (a run not yet handed to a provider is never charged), meters it only
 if it was charged anyway, and never applies it or sends it again. An answer written from a take that is gone since (by
@@ -65,6 +67,28 @@ rendered for anonymous readers, and once more when the change commits if it was 
 the words in its description; a page read while one of those landed is read again, and never
 kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control `private, max-age=0, must-revalidate`; the first page no-store),
 since only Live can drop its copy at once. A finished row keeps no input, and goes with its topic.
+
+**Episodes in the batch class** (`RUNDOWN_EPISODE_BATCH=on`; off by default). An episode write-up waits the same way
+(a row of kind `episode`, keyed by the stream), with the same deadline, collection, one fallback and metering. While it
+waits the stream is not read again, and nothing shows: the episode, its picture and its chat announcement all come from
+the answer, so they appear when it lands, together. The announcement keeps its rule (once, within 6 hours of the
+stream's end); the 3 hour deadline and its 30 minute grace fit inside that. Deleting the episode, all of a streamer's
+Rundown or its VOD cancels it for good; deleting one take cancels it and the desk asks again from the takes that are
+left. Each run is attributed to the streamer, as the ordinary call is. An answer written from a take gone or taken
+down since (the fallback does not send it either; the desk asks again from what is shown), for a streamer who opted out since, or for a write-up deleted since is
+dropped, even when the delete lands while the answer is being written. One still waiting when staff hide one of its
+takes or its episode, when its streamer opts out, or when its stream is erased is cancelled like a deleted one: its
+words are blanked at once, never sent again, and AI is asked to cancel the run; after a hide the desk asks again from
+the takes still shown. As for a topic page, the takes are asked about again right before each run is POSTed (and before
+its one retry), so a take hidden or an opt-out while a batch ask awaited its refusal is not sent by the ordinary call.
+An episode is its streamer's own page, shown with its own audience, so it is written from takes whose episode or
+recording is not Everyone too (only an Everyone episode is announced). An opt-out while AI writes the episode keeps
+nothing, and the desk is done with that stream. An unlisted stream gets no AI and is announced to nobody (migration
+`0078`). So when a stream's slot goes unlisted while its write-up waits, the write-up is cancelled the same way: the
+words are blanked, nothing is sent, written or announced, and AI is asked to cancel the run. That holds even when the
+slot goes unlisted while the answer is being written. The stream is not finished, so if it is listed again the desk
+writes it up anew. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
+open row as a topic.
 
 ## What is kept, and what never is
 
