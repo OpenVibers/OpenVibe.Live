@@ -80,6 +80,14 @@ async function check(name, fn) {
     media.generateThumbnail = async () => ({ url: '/t/x.jpg' });
     media.createClip = async () => ({ id: 999, status: 'processing' });
     media.updateVod = async () => ({});
+    // A private clip's bytes are signed (Media's unsigned /c/:id is its missing-clip 404). Media signs any clip it has;
+    // a refused or failed signing is "try again" on the clip page, never the plain URL, so the stub signs like Media.
+    const signedClips = [];
+    media.signedMediaUrl = async (kind, id, ttl) => {
+        if (kind === 'clip' && !CLIPS[Number(id)]) throw missing('Clip');
+        signedClips.push([kind, Number(id), ttl]);
+        return { url: `/c/${id}?exp=9999999999&sig=stub`, expires_at: '9999-01-01T00:00:00Z' };
+    };
     // The object-id projection's resolver (M41): owning-tenant v2 reads by legacy ref.
     const OBJECT_IDS = { 'legacy:live:vod:100': 'med_01M41V0D100ABJECT000000001', 'legacy:live:vod:101': 'med_01M41V0D101ABJECT000000002', 'legacy:live:vod:102': 'med_01M41V0D102ABJECT000000006', 'legacy:live:vod:103': 'med_01M41V0D103ABJECT000000003', 'legacy:live:clip:200': 'med_01M41C11P200ABJECT00000004', 'legacy:live:clip:201': 'med_01M41C11P201ABJECT00000005' };
     let objectResolveFails = false;
@@ -252,7 +260,10 @@ async function check(name, fn) {
             const r = await call('GET', '/api/clips/201', user);
             assert.strictEqual(r.status, 200, `user ${user}`);
             assert.strictEqual(r.json.clip.title, 'Secret clip');
+            assert.ok(/[?&]sig=stub/.test(r.json.clip.playback_url) && /[?&]sig=stub/.test(r.json.clip.file_url),
+                `user ${user}: the private clip's player gets the signed URL, not Media's missing-clip /c/:id`);
         }
+        assert.ok(signedClips.length && signedClips.every(([kind, id]) => kind === 'clip' && id === 201), 'only the private clip is signed');
         const pub = await call('GET', '/api/clips/200', 7);
         assert.strictEqual(pub.status, 200);
         assert.strictEqual(pub.json.clip.vod_available, true);
