@@ -12,7 +12,7 @@
  *   GET  /users/:id/follows                  → { streamer_ids }
  *   GET  /subscriber?user_id|subject&streamer_id → { subscriber } (an active channel subscription: sub-only chat)
  *   GET  /users/profile?username&viewer_id   → the /api/chat/user/:username/profile card
- *   GET  /streams?after_id&limit, /streams/active, /streams/:id (every stream; each row says unlisted 1/0)
+ *   GET  /streams?after_id&limit, /streams/active, /streams/:id (every stream; each row says unlisted 1/0, and carries archive_public computed from actual public publication: unpublished OpenRestream reservations, private/unlisted agent streams, unlisted slots and their kept sessions, withdrawn accounts and rows with no publication evidence (first media, a signed binding, or speech/sound Live heard) are 0; active/ended listed public streams with that evidence are 1)
  *   GET  /managed-streams?after_id&limit (unlisted 1/0), /channels?after_id&limit, /channels/by-user/:userId
  *   GET  /channels/:id/policy                → { channel, settings, moderator_ids, language }
  *   GET  /channels/:id/approved-ip?ip        → { approved }
@@ -54,12 +54,52 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
     FROM users u
     LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
     LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
+// Archive eligibility is separate from the stream projection itself. Require publication
+// evidence for this row and a known, currently public classification, including for ended streams.
+const ARCHIVE_PUBLIC_SQL = `CASE WHEN
+    NOT EXISTS (SELECT 1 FROM stream_openre_reservations r WHERE r.stream_id = s.id AND r.published_at IS NULL)
+    AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.deleted_at IS NULL AND u.is_banned = 0 AND u.is_test = 0)
+    -- An unlisted slot (0078), or the kept switch of a deleted one (0079), is told to nobody: its chat is not archived.
+    AND ${db.listedSql('s')}
+    AND (
+        EXISTS (SELECT 1 FROM stream_openre_reservations r
+                WHERE r.stream_id = s.id AND ov_ts(r.published_at) IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM openre_sessions os
+                   WHERE os.stream_id = s.id AND os.managed_stream_id = s.managed_stream_id
+                     AND os.state IN ('live', 'ended', 'failed') AND ov_ts(os.confirmed_at) IS NOT NULL)
+        -- The ingest's first-media stamp, even in the second the stream started (an RTMP publish stamps both).
+        -- Migration 0058 copied started_at into older rows: 0090 marks that copy, and a copy is not evidence.
+        OR (s.media_seen_at IS NOT NULL AND s.media_seen_copied IS FALSE)
+        -- Older streams keep their history when Live's own audio capture heard them: timeline-job writes
+        -- speech and sound rows only from the stream's media, decoded on the server.
+        OR EXISTS (SELECT 1 FROM stream_timeline_events te
+                   WHERE te.stream_id = s.id AND te.kind IN ('speech', 'sound'))
+    )
+    AND (
+        -- Native personal-key sessions may have no slot. Only the protocols that are
+        -- not agent protocols identify these rows; an untyped WebRTC row stays unknown.
+        (s.managed_stream_id IS NULL AND s.protocol IN ('rtmp', 'jsmpeg'))
+        OR EXISTS (
+            SELECT 1 FROM managed_streams ms
+            WHERE ms.id = s.managed_stream_id AND ms.user_id = s.user_id
+              AND (
+                  (ms.kind = 'normal' AND NOT EXISTS (
+                      SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = ms.id))
+                  OR (ms.kind = 'agent' AND EXISTS (
+                      SELECT 1 FROM agent_streams a
+                      JOIN stream_dataset_eligibility prior ON prior.stream_id = s.id
+                      WHERE a.managed_stream_id = ms.id AND a.visibility = 'public' AND a.curtain_up = 0
+                        AND prior.eligible_at_start IS TRUE AND prior.public_whole_session IS TRUE))
+              )
+        )
+    )
+ THEN 1 ELSE 0 END`;
 // broadcast_id joins resumed stream parts into one broadcast; Chat's event chain needs it.
 // unlisted (1/0, migration 0078) is the slot's switch, read fresh on every row, and kept on its sessions when an unlisted
 // slot is deleted (0079): the rooms, relays and read aloud keep every stream, and Chat's public places (the count, the
 // cards, the room list, its page, llms.txt) leave out a 1.
-const STREAM_SQL = `SELECT id, user_id, channel_id, managed_stream_id, broadcast_id, title, is_live, started_at, ended_at, created_at,
-        CASE WHEN ${db.listedSql('streams')} THEN 0 ELSE 1 END AS unlisted FROM streams`;
+const STREAM_SQL = `SELECT s.id, s.user_id, s.channel_id, s.managed_stream_id, s.broadcast_id, s.title, s.is_live, s.started_at, s.ended_at, s.created_at,
+        CASE WHEN ${db.listedSql('s')} THEN 0 ELSE 1 END AS unlisted, ${ARCHIVE_PUBLIC_SQL} AS archive_public FROM streams s`;
 const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at, CASE WHEN unlisted THEN 1 ELSE 0 END AS unlisted FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 
@@ -449,6 +489,8 @@ effectsRouter.post('/chat-message', async (req, res) => {
                     chatterName: c.chatterName,
                     externalChatterId: c.externalChatterId,
                     message: c.message,
+                    // The stored line's id: a repeated effect is deduped, not shown twice.
+                    messageId: pc.chatMessageId(b.msg_id),
                     avatarUrl: c.avatarUrl || undefined,
                     isModerator: !!c.isModerator,
                     isSubscriber: isSub,

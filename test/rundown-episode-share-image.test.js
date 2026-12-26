@@ -15,6 +15,9 @@
  *   - a stale copy whose picture was taken down since is never sent when the render fails; one whose picture still
  *     stands is, as main sends any Rundown page's copy;
  *   - a picture check that stalls holds neither a kept head nor a fresh render: the generic card, in a bounded time
+ * Merge of main's bounded Rundown page reads (#1827):
+ *   - a failed episode read sends the last good copy when its picture still stands, and the 503 when it was taken down;
+ *   - while a picture check hangs, no second one is started for that stream (it is one of the page's bounded reads)
  *
  *   node test/rundown-episode-share-image.test.js
  */
@@ -230,8 +233,8 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
     };
     let release = () => {};
     try {
-        // A failed episode read is "not found" (no copy, main's rule); a stalled one gets the copy after afterMs. The
-        // stalled read answers "not found" once the request has decided (release), so nothing is left hanging.
+        // A stalled episode read gets the copy after afterMs. The stalled read answers "not found" once the request has
+        // decided (release), so nothing is left hanging.
         const stall = () => { read.episode = () => new Promise((resolve) => { release = () => { read.episode = realEpisode; resolve(null); }; }); };
         // The copy of a head whose picture still stands is sent, marked stale, when the render stalls.
         const standing = await episode(goose, { picture: 'https://openvibe.media/f/rundown-s1.jpg' });
@@ -260,15 +263,44 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
         assert.ok(!r.body.includes('rundown-s2.jpg'), 'the copy of a head whose picture was taken down is not sent');
         assert.ok(!r.body.includes('data-ov-stale'), 'no copy is sent');
 
+        // Main's rule (#1827): a read that fails is the page's 503, and with LIVE_SEO_STALE its last good copy is sent
+        // instead. A copy whose picture still stands is; one whose picture was taken down since is not (the 503 is).
+        const failRead = () => { read.episode = () => Promise.reject(new Error('db down')); };
+        const failing = await episode(goose, { picture: 'https://openvibe.media/f/rundown-s4.jpg' });
+        assert.strictEqual((await page(failing)).image, 'https://openvibe.media/f/rundown-s4.jpg', 'kept with its picture');
+        shift += 6 * 60_000;
+        failRead();
+        try { r = await page(failing); } finally { read.episode = realEpisode; }
+        assert.ok(r.body.includes('data-ov-stale'), 'a failed episode read sends the last good copy');
+        assert.strictEqual(r.image, 'https://openvibe.media/f/rundown-s4.jpg', 'with its picture, which still stands');
+        const failingGone = await episode(goose, { picture: 'https://openvibe.media/f/rundown-s5.jpg' });
+        assert.strictEqual((await page(failingGone)).image, 'https://openvibe.media/f/rundown-s5.jpg', 'kept with its picture');
+        await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ?', [failingGone]);
+        shift += 6 * 60_000;
+        failRead();
+        let status;
+        try {
+            const res = await fetch(`http://127.0.0.1:${server.address().port}/rundown/e/${failingGone}`, { signal: AbortSignal.timeout(8000) });
+            status = res.status;
+            r = { body: await res.text() };
+        } finally { read.episode = realEpisode; }
+        assert.ok(!r.body.includes('rundown-s5.jpg'), 'the copy of a head whose picture was taken down is not sent on a failed read');
+        assert.strictEqual(status, 503, 'the failed read is main\'s 503 instead');
+
         // The picture check stalls: a kept head is built again, and the new head has the generic card, in bounded time.
+        // While the check hangs no second one is started for that stream (main's bounded page reads, #1827): the kept
+        // head's recheck is the only one, and the head built after it is "no picture" at once.
         const stalled = await episode(goose, { picture: 'https://openvibe.media/f/rundown-s3.jpg' });
         assert.strictEqual((await page(stalled)).image, 'https://openvibe.media/f/rundown-s3.jpg', 'kept with its picture');
         const get = db.get;
-        db.get = (sql, params) => (pictureCheck(sql) ? new Promise(() => {}) : get.call(db, sql, params));
+        let asked = 0;
+        const hanging = [];
+        db.get = (sql, params) => (pictureCheck(sql) ? (asked++, new Promise((resolve) => hanging.push(() => resolve(null)))) : get.call(db, sql, params));
         try {
             r = await page(stalled);
             assert.strictEqual(r.image, GENERIC, 'a stalled check on a kept head gives the generic card, not a held page');
-        } finally { db.get = get; }
+            assert.strictEqual(asked, 1, 'one picture check per stream while it hangs, not one more for the head built after it');
+        } finally { db.get = get; for (const done of hanging) done(); }
     } finally {
         release();
         read.episode = realEpisode;

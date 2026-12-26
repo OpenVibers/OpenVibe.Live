@@ -25,6 +25,7 @@ const MIN_CUE_SEC = 2;
 const MAX_CUE_SEC = 8;
 const GAP_PAD_SEC = 0.35;      // air either side of speech, so a cue never starts on the last syllable
 const MAX_SHIFT_SEC = 20;      // a note waits for the next real silence, but not across the whole video
+const MIN_SPEECH_SEC = 0.2;    // the shortest a spoken line is taken to be (speechSpans)
 
 /** JSON-wrapped model text and stray markup become one plain line of cue text. */
 function plainText(value) {
@@ -48,7 +49,7 @@ function speechSpans(rows) {
     const out = [];
     for (const r of (Array.isArray(rows) ? rows : [])) {
         const start = Math.max(0, Number(r.start) || 0);
-        const end = Math.max(start + 0.2, Number(r.end == null ? r.end_sec : r.end) || start + 2);
+        const end = Math.max(start + MIN_SPEECH_SEC, Number(r.end == null ? r.end_sec : r.end) || start + 2);
         const last = out[out.length - 1];
         if (last && start <= last.end + 0.5) last.end = Math.max(last.end, end);
         else out.push({ start, end });
@@ -61,8 +62,12 @@ function speechSpans(rows) {
  * Gaps are between speech spans (with GAP_PAD either side); a note that falls inside speech waits
  * for the next gap, and if there is none near it the caller drops the cue rather than speak over
  * the person.
+ *
+ * `bounds` ({ earliest, latest }, absolute start times) bounds where the cue may start: only a start inside it counts,
+ * so a closer gap outside the window can never hide one inside it (a sound caption may start at most 1 s early and
+ * 8 s late, sound-captions.js fitToSpeech). Without it the nearest gap wins, as the descriptions track places notes.
  */
-function gapStart(at, length, spans, duration, minStart = 0) {
+function gapStart(at, length, spans, duration, minStart = 0, bounds = null) {
     const gaps = [];
     let cursor = Math.max(0, Number(minStart) || 0);
     for (const s of (spans || [])) {
@@ -73,6 +78,20 @@ function gapStart(at, length, spans, duration, minStart = 0) {
     if (duration - cursor >= length) gaps.push({ start: cursor, end: duration });
     const note = Math.max(0, Number(at) || 0);
     const place = (g) => Math.min(g.end - length, Math.max(g.start, note));
+    if (bounds) {
+        const lo = Number.isFinite(Number(bounds.earliest)) ? Number(bounds.earliest) : -Infinity;
+        const hi = Number.isFinite(Number(bounds.latest)) ? Number(bounds.latest) : Infinity;
+        let inside = null, insideD = Infinity;
+        for (const g of gaps) {
+            const from = Math.max(g.start, lo);
+            const to = Math.min(Math.min(g.end, duration) - length, hi);   // never past the video's end
+            if (!(to >= from - 1e-6)) continue;   // a start on the window's edge is inside it (float error aside)
+            const start = Math.max(Math.min(to, Math.max(from, note)), g.start);
+            const d = Math.abs(start - note);
+            if (d < insideD || (d === insideD && start > inside)) { insideD = d; inside = start; }
+        }
+        return inside == null ? null : Math.round(inside * 1000) / 1000;
+    }
     // Prefer a gap at or after the note (a scene is described as it appears, or just after), and only
     // fall back to the last silence before it when nothing later can hold the line.
     let best = null, bestD = Infinity;
@@ -159,32 +178,116 @@ function buildVtt(cues) {
     return lines.join('\n');
 }
 
+/**
+ * The VOD's timeline rows in stream time: its linked timeline or the stream's own. The two are views of the same
+ * audio and either can be the more complete (late-transcribed spool rows land after the vod.ready link). Take the
+ * one with more speech, exactly as the transcript endpoint does, so a cue never talks over a line only one view knows.
+ */
+async function vodTimeline(vod) {
+    let linked = [], streamRows = [];
+    try { linked = await db.getTimelineByVod(vod.id) || []; } catch { linked = []; }
+    try { streamRows = await db.getTimeline(Number(vod.stream_id), { limit: 20000 }) || []; } catch { streamRows = []; }
+    const spoken = (list) => list.reduce((n, r) => n + (r.kind === 'speech' ? String(r.text || '').trim().length : 0), 0);
+    return spoken(linked) >= spoken(streamRows) && linked.length ? linked : streamRows;
+}
+
+/** A timing value, or null when the row has none (Number(null) would read as second 0). */
+function timeOf(v) {
+    if (v == null || String(v).trim() === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * The VOD's speech as [{ start, end }] in the video's own time: [] only when it is known that nobody spoke, null when
+ * the speech is not known (a timeline read failed or hit its row cap, a spoken line has no start or end, or the clock
+ * mapping cannot place it). A caller fitting cues between the lines treats null as "unknown", never as silence.
+ *
+ * Both views of the audio count: the VOD's linked rows and the stream's own can each hold lines the other lacks
+ * (late-transcribed spool rows land after the vod.ready link), so their union is the speech, not the larger one.
+ * `mapping` is the caller's one resolution (vod-time.js resolveMapping), so cues and speech move by the same parts.
+ */
+async function vodSpeech(vod, { mapping } = {}) {
+    if (!vod || vod.stream_id == null) return null;
+    const CAP = 20000;
+    let linked, streamRows;
+    try {
+        linked = await db.getTimelineByVod(vod.id, { strict: true }) || [];
+        streamRows = await db.getTimeline(Number(vod.stream_id), { kind: 'speech', limit: CAP, strict: true }) || [];
+    } catch { return null; }
+    if (linked.length >= CAP || streamRows.length >= CAP) return null;
+    const spans = [];
+    for (const r of linked.filter((row) => row && row.kind === 'speech').concat(streamRows)) {
+        const start = timeOf(r.start_sec), end = timeOf(r.end_sec);
+        if (start == null || end == null || start < 0 || end < start) return null;
+        // A line that ends where it starts was still said (Parakeet's one-token sentence of zero duration, a whisper
+        // line rounded to one instant): it is speech of the shortest length speechSpans gives a line, never "unknown"
+        // (one such line made a whole VOD unknown for good) and never dropped as an empty interval.
+        spans.push({ start, end: Math.max(end, start + MIN_SPEECH_SEC) });
+    }
+    if (!spans.length) return [];
+    const vodTime = require('../media-proxy/vod-time');
+    const map = mapping || await vodTime.resolveMapping(vod, { strict: true }).catch(() => null);
+    if (!map) return null;
+    return vodTime.spansInVodTime(vod, spans, map);
+}
+
 /** The VOD's rows in its own time: speech from its linked timeline (or the stream's), scene notes from the stream. */
 async function vodVtt(vod) {
     if (!vod || vod.stream_id == null) return '';
     const streamId = Number(vod.stream_id);
-    // The linked timeline and the stream's own are two views of the same audio and either can be the more
-    // complete (late-transcribed spool rows land after the vod.ready link). Take the one with more speech,
-    // exactly as the transcript endpoint does, so a description never talks over a line only one view knows.
-    let linked = [], streamRows = [];
-    try { linked = await db.getTimelineByVod(vod.id) || []; } catch { linked = []; }
-    try { streamRows = await db.getTimeline(streamId, { limit: 20000 }) || []; } catch { streamRows = []; }
-    const spoken = (list) => list.reduce((n, r) => n + (r.kind === 'speech' ? String(r.text || '').trim().length : 0), 0);
-    const rows = spoken(linked) >= spoken(streamRows) && linked.length ? linked : streamRows;
+    const rows = await vodTimeline(vod);
     let memories = [];
     try { memories = await db.getStreamMemories(streamId) || []; } catch { memories = []; }
-    const duration = Number(vod.duration_seconds || vod.duration) || (rows.concat(memories.map((m) => ({ start_sec: m.offset_seconds }))).reduce((max, r) => Math.max(max, Number(r.start_sec || r.offset_seconds) || 0), 0) + 10);
-    if (!memories.length || !(duration > 0)) return '';
-    const { inVodTime } = require('../media-proxy/vod-time');
-    let shiftedRows = rows;
-    let shiftedNotes = memories;
-    try {
-        shiftedRows = await inVodTime(vod, rows, 'start_sec', { round: false });
-        shiftedNotes = await inVodTime(vod, memories.map((m) => ({ ...m, at: Number(m.offset_seconds) || 0 })), 'at', { round: false });
-    } catch { /* a broken part lookup: keep stream time rather than lose the track */ }
-    const speech = shiftedRows.filter((r) => r.kind === 'speech').map((r) => ({ start: r.start_sec, end: r.end_sec }));
-    const notes = shiftedNotes.filter((m) => Number(m.offset_seconds) >= 0).map((m) => ({ at: m.at != null ? m.at : m.offset_seconds, text: m.description }));
-    return buildVtt(cueList(notes, speech, duration));
+    if (!memories.length) return '';
+    const { resolveMapping, vodSegments, spansInVodTime } = require('../media-proxy/vod-time');
+    // ONE clock for the notes, the speech and the placement (Live review). A lookup that fails
+    // answers no track (the player asks again): stream time on a part VOD is minutes off.
+    let clock;
+    try { clock = await resolveMapping(vod); } catch { return ''; }
+    const segments = vodSegments(vod, clock);
+    if (!segments.length) return '';
+    // Notes are instants: each lands in the one segment that played it (half-open; a note in a
+    // gap or past the end of the file is in none).
+    const notes = [];
+    for (const m of memories) {
+        const at = Number(m.offset_seconds);
+        if (!Number.isFinite(at) || at < 0) continue;
+        const seg = segments.find((sg) => at >= sg.stream && at < sg.stream + (sg.end - sg.start));
+        if (seg) notes.push({ at: Math.round((seg.start + at - seg.stream) * 1000) / 1000, text: m.description });
+    }
+    // Speech is spans: BOTH endpoints map, cut at every cut. A start-only map left a part VOD's
+    // ends in stream time (silence read as speech: no track) and dropped a line that began
+    // before the part (a description over the person).
+    const speech = spansInVodTime(vod, rows.filter((r) => r.kind === 'speech').map((r) => {
+        const start = Number(r.start_sec) || 0;
+        const end = Number(r.end_sec == null ? start + 2 : r.end_sec);
+        return { start, end: Math.max(start + 0.2, Number.isFinite(end) ? end : start + 2) };
+    }), clock.parts ? { parts: clock.parts.filter((pt) => pt.stream_offset_sec != null) } : clock);
+    // A part with no offset has no segment, so no cue is placed there and its speech is not needed. Speech the
+    // clock still cannot place is unknown, never silence: no track.
+    if (speech == null) return '';
+    // An explicit note anywhere in this video: no track at all (cueList's rule, over every part).
+    if (notes.some((n) => isExplicit(plainText(n.text)))) return '';
+    // Each cue is placed inside its own segment, so none crosses a cut or the end of the file.
+    const fallbackEnd = notes.concat(speech.map((sp) => ({ at: sp.end }))).reduce((max, n) => Math.max(max, Number(n.at) || 0), 0) + 10;
+    const seen = new Set();
+    const cues = [];
+    for (const seg of segments) {
+        const end = Number.isFinite(seg.end) ? seg.end : Math.max(seg.start, fallbackEnd);
+        const local = (t) => t - seg.start;
+        const segNotes = notes.filter((n) => n.at >= seg.start && n.at < end).map((n) => ({ at: local(n.at), text: n.text }));
+        if (!segNotes.length) continue;
+        const segSpeech = speech.filter((sp) => sp.end > seg.start && sp.start < end)
+            .map((sp) => ({ start: local(Math.max(sp.start, seg.start)), end: local(Math.min(sp.end, end)) }));
+        for (const c of cueList(segNotes, segSpeech, end - seg.start)) {
+            const key = c.text.toLowerCase();
+            if (seen.has(key) || cues.length >= 120) continue;
+            seen.add(key);
+            cues.push({ start: Math.round((c.start + seg.start) * 1000) / 1000, end: Math.round((c.end + seg.start) * 1000) / 1000, text: c.text });
+        }
+    }
+    return buildVtt(cues);
 }
 
 /** A clip's window of its source stream, in the clip's own time. */
@@ -208,4 +311,4 @@ async function clipVtt(clip) {
     return buildVtt(cueList(notes, speech, duration));
 }
 
-module.exports = { cueList, buildVtt, vodVtt, clipVtt, plainText, gapStart, timestamp };
+module.exports = { cueList, buildVtt, vodVtt, vodSpeech, clipVtt, plainText, gapStart, speechSpans, timestamp };
