@@ -9,6 +9,10 @@
  *               for its number beside its time; one that is not counted carries neither
  *   the page    an episode's page says it is open (data-ov-view-open), not for a private one, nor for a browser that
  *               asked not to be tracked, which still sees the numbers
+ *   in a page   the pinned openvibe-shared ov-views.js itself, on a real DOM (linkedom) with Media faked: a card mounted
+ *               after it loaded gets its number (a folded take too; one Media does not know stays empty, never 0), a
+ *               card on screen counts once, an episode page is opened once per navigation and stops when it is left,
+ *               and a browser that asked not to be tracked sends nothing and still gets the numbers
  *
  *   node test/rundown-views.test.js
  */
@@ -17,6 +21,58 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const db = require('../server/db/database');
+
+// linkedom is a declared dependency of openvibe-shared; resolved the way the home-page tests do.
+function loadLinkedom() {
+    try { return require('linkedom'); }
+    catch { return require(require.resolve('linkedom', { paths: [path.dirname(require.resolve('openvibe-shared/package.json'))] })); }
+}
+const VIEWS_JS = fs.readFileSync(require.resolve('openvibe-shared/ov-views'), 'utf8');
+
+/**
+ * A page with the pinned ov-views.js running in it, as the navbar loads it: a real DOM, a clock the test moves (no
+ * sleeps), Media's view store answering from `known` and keeping every event posted to it.
+ */
+function viewsPage(nav) {
+    const { window, document } = loadLinkedom().parseHTML('<!doctype html><html><head></head><body><main id="app"></main></body></html>');
+    let clock = 1e12, nextId = 1;
+    const timers = new Map();
+    const setT = (fn, ms) => { const id = nextId++; timers.set(id, { fn, at: clock + Math.max(0, Number(ms) || 0) }); return id; };
+    const clearT = (id) => { timers.delete(id); };
+    class FakeDate extends Date { static now() { return clock; } }
+    const known = new Map(), posted = [], asked = [], watchers = [];
+    const key = (r) => `${r.service}:${r.kind}:${r.id}`;
+    async function fetch(url, opts = {}) {
+        if (opts.method === 'POST') { posted.push(...JSON.parse(opts.body).events); return { ok: true, json: async () => ({ results: [] }) }; }
+        const refs = JSON.parse(new URL(url).searchParams.get('refs'));
+        asked.push({ refs: refs.map(key), auth: !!(opts.headers && opts.headers.Authorization), credentials: opts.credentials });
+        const counts = {};
+        for (const r of refs) if (known.has(key(r))) counts[key(r)] = { views: known.get(key(r)) };
+        return { ok: true, json: async () => ({ counts }) };
+    }
+    class IO { constructor(cb) { this.cb = cb; this.els = new Set(); watchers.push(this); } observe(el) { this.els.add(el); } unobserve(el) { this.els.delete(el); } disconnect() { this.els.clear(); } takeRecords() { return []; } }
+    const win = { document, navigator: nav, location: { hostname: 'openvibe.live' }, sessionStorage: { getItem: () => null, setItem() {} },
+        fetch, IntersectionObserver: IO, MutationObserver: window.MutationObserver, addEventListener() {}, removeEventListener() {}, crypto: require('crypto').webcrypto };
+    vm.runInNewContext(VIEWS_JS, { window: win, document, setTimeout: setT, clearTimeout: clearT, Date: FakeDate, console });
+    assert.ok(win.OpenVibeViews, 'ov-views.js ran');
+    /** Lets the page's own work run: mutation records and Media's answers, then every timer due within `ms`. */
+    async function settle(ms = 3000) {
+        const until = clock + ms;
+        for (;;) {
+            await new Promise((r) => setImmediate(r));
+            let next = null;
+            for (const [id, t] of timers) if (t.at <= until && (!next || t.at < next[1].at)) next = [id, t];
+            if (!next) break;
+            timers.delete(next[0]);
+            clock = Math.max(clock, next[1].at);
+            next[1].fn();
+        }
+        clock = until;
+    }
+    /** At least half the element on screen, as the browser's IntersectionObserver says it. */
+    function onScreen(el) { for (const io of watchers) if (io.els.has(el)) io.cb([{ target: el, isIntersecting: true, intersectionRatio: 1 }]); }
+    return { document, app: document.getElementById('app'), known, posted, asked, settle, onScreen };
+}
 
 const NAME = 'rdviews' + Date.now().toString(36);
 
@@ -136,6 +192,94 @@ function page() {
     await ui._rdEpisode(root, String(pub));
     assert.ok(!/data-ov-view(?:-open)?="/.test(root.innerHTML) && root.innerHTML.includes(`data-ov-view-count="${epRef}"`), 'a browser that asked not to be tracked sends nothing and still sees the numbers');
     assert.ok(!ui._rdTake(take).includes(' data-ov-view="'), 'nor are its cards counted');
+
+    // A folded take in a found episode carries its ref and the place for its number too; one not counted neither.
+    const fresh = page();
+    const found1 = fresh._rdEpisodeResult({ ...episode, takes: [take], takes_total: 1 });
+    assert.ok(/<div class="rd-mini" data-ov-view="live:take:\d+">[\s\S]*<span class="rd-seen" data-ov-view-count="live:take:\d+"><\/span>/.test(found1.replace(/ data-ov-view="live:episode:\d+"/, '')), 'a folded take is counted and says its number');
+    assert.ok(!/live:take:/.test(fresh._rdEpisodeResult({ ...offEp, takes: [off], takes_total: 1 })), 'a folded take that is not counted carries neither');
+
+    // ── in a page: the pinned ov-views.js draws the numbers and sends the opens ──
+    const shown = (scope, sel) => { const el = scope.querySelector(sel); assert.ok(el, `${sel} is there`); const n = el.querySelector('.ov-view-num'); return n ? n.textContent : ''; };
+    const unknown = { ...take, id: 987654321 };
+    {
+        const nav = {};
+        const b = viewsPage(nav);
+        const v = page();
+        v.navigator = nav;
+        b.known.set(takeRef, 7);
+        b.known.set(epRef, 1234);
+        // Mounted after ov-views.js loaded, as the Rundown draws itself.
+        b.app.innerHTML = v._rdTake(take) + v._rdTake(unknown) + v._rdTake(off) + v._rdEpisodeResult({ ...episode, takes: [take], takes_total: 1 });
+        await b.settle();
+        assert.strictEqual(shown(b.app, `#rd-take-${take.id} .rd-seen`), '7', 'a take card mounted on the page gets its number');
+        assert.strictEqual(shown(b.app, '.rd-mini .rd-seen'), '7', 'a folded take gets its number');
+        assert.strictEqual(shown(b.app, `#rd-episode-${pub} .rd-card-top .rd-seen`), '1.2k', 'a found episode gets its number');
+        assert.strictEqual(shown(b.app, `#rd-take-${unknown.id} .rd-seen`), '', 'a number Media does not know is left out, never shown as 0');
+        assert.strictEqual(b.asked.length, 1, 'the numbers are asked for in one call');
+        assert.deepStrictEqual([...new Set(b.asked[0].refs)].sort(), [epRef, `live:take:${unknown.id}`, takeRef].sort(), 'only counted items are asked for');
+        assert.ok(b.asked.every((a) => !a.auth && a.credentials === 'omit'), 'asked for without credentials');
+        // A card drawn later (the next page of a list) gets its number too.
+        const later = b.document.createElement('div');
+        later.innerHTML = v._rdBrief(take);
+        b.app.appendChild(later);
+        await b.settle();
+        assert.strictEqual(shown(later, '.rd-seen'), '7', 'a take drawn later in a stream gets its number');
+        // On screen for a second: counted once.
+        const card = b.app.querySelector(`#rd-take-${take.id}`);
+        b.onScreen(card);
+        await b.settle();
+        b.onScreen(card);
+        await b.settle();
+        const impressions = b.posted.filter((x) => x.how === 'impression' && x.ref.kind === 'take' && x.ref.id === String(take.id));
+        assert.strictEqual(impressions.length, 1, 'a take card on screen is counted once');
+        assert.ok(!b.posted.some((x) => x.ref.id === String(unknown.id) && x.how !== 'impression') && !b.posted.some((x) => x.how === 'open'), 'no card opens anything');
+
+        // ── the episode page, navigation by navigation ──
+        b.posted.length = 0;
+        const starts = () => b.posted.filter((x) => x.how === 'open' && x.seconds === 0 && x.ref.kind === 'episode' && x.ref.id === String(pub)).length;
+        v.api = async () => ep;
+        await v._rdEpisode(b.app, String(pub));
+        await b.settle(2100);   // past the 2 s batch, so what was sent is posted
+        assert.strictEqual(starts(), 1, 'opening the episode page sends one open');
+        assert.strictEqual(shown(b.app, '.rd-by .rd-seen'), '1.2k', 'and its number by its author and date');
+        assert.strictEqual(shown(b.app, `#rd-take-${take.id} .rd-seen`), '7', 'and its takes\' numbers');
+        await v._rdEpisode(b.app, String(pub));   // drawn again in place (a reaction, a reload of the same page)
+        await b.settle(2100);
+        assert.strictEqual(starts(), 1, 'the same page drawn again is no second open');
+        v.api = async () => priv;
+        await v._rdEpisode(b.app, String(ids.vodprivate));   // the next page, without a load
+        await b.settle(10000);
+        const left = b.posted.filter((x) => x.how === 'open' && x.ref.id === String(pub) && x.seconds > 0);
+        assert.deepStrictEqual(left.map((x) => x.seconds), [4], 'leaving the page stops its clock at the swap: 4 s seen, no 5 s mark after');
+        assert.ok(!b.posted.some((x) => x.how === 'open' && x.ref.id === String(ids.vodprivate)), 'a private episode\'s page is not opened');
+        v.api = async () => ep;
+        await v._rdEpisode(b.app, String(pub));
+        await b.settle(2100);
+        assert.strictEqual(starts(), 2, 'coming back is the next open: one per navigation');
+    }
+    {
+        // A browser that asked not to be tracked: nothing is sent, the numbers are still drawn.
+        const nav = { globalPrivacyControl: true };
+        const b = viewsPage(nav);
+        const v = page();
+        v.navigator = nav;
+        b.known.set(takeRef, 7);
+        b.known.set(epRef, 1234);
+        v.api = async () => ep;
+        await v._rdEpisode(b.app, String(pub));
+        const more = b.document.createElement('div');
+        more.innerHTML = v._rdTake(take) + v._rdEpisodeResult({ ...episode, takes: [take], takes_total: 1 });
+        b.app.appendChild(more);
+        await b.settle();
+        for (const el of b.app.querySelectorAll('article, .rd-mini')) b.onScreen(el);
+        await b.settle(70000);
+        assert.deepStrictEqual(b.posted, [], 'an opted-out browser sends no open and no impression');
+        assert.strictEqual(shown(b.app, '.rd-by .rd-seen'), '1.2k', 'and still sees the episode\'s number');
+        assert.strictEqual(shown(more, `#rd-take-${take.id} .rd-seen`), '7', 'and a take\'s');
+        assert.strictEqual(shown(more, '.rd-mini .rd-seen'), '7', 'and a folded take\'s');
+        assert.ok(b.asked.length && b.asked.every((a) => !a.auth), 'asking for numbers carries no sign-in');
+    }
 
     console.log('rundown-views: public takes and episodes carry their refs and numbers; private, link, adults-only and unchecked ones neither');
     process.exit(0);

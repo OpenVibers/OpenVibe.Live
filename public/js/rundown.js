@@ -788,10 +788,11 @@ function _rdTakeResult(s) {
         '<div class="rd-card-foot">' + _rdReactions('segment', s.id, s.reactions, s.my_reaction) + _rdOwnX(s) + '</div>' +
     '</article>';
 }
-// One take inside an episode: a line, with the moment it was said.
+// One take inside an episode: a line, with the moment it was said and, for a counted take, its views (it is counted
+// as seen like any take card, once it is unfolded and on screen).
 function _rdTakeMini(s) {
-    return '<div class="rd-mini">' + _rdAv(s.user, 22) + '<span class="rd-mini-title">' + _rdEsc(s.title) + '</span>' +
-        (s.topic ? _rdTopicFilter(s.topic) : '') +
+    return '<div class="rd-mini"' + _rdViewAttr('take', s) + '>' + _rdAv(s.user, 22) + '<span class="rd-mini-title">' + _rdEsc(s.title) + '</span>' +
+        (s.topic ? _rdTopicFilter(s.topic) : '') + _rdSeen('take', s) +
         (s.vod_id ? _rdA(videoHref('vod', s.vod_id, s.sec), '<i class="fa-solid fa-play" aria-hidden="true"></i> <span class="rd-stamp">' + _rdStamp(s.sec) + '</span>', 'rd-brief-play') : '') +
     '</div>';
 }

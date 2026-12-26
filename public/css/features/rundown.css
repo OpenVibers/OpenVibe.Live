@@ -327,6 +327,7 @@ a.rd-use:hover b { color: var(--accent); }
 .rd-mini { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px dashed var(--border); }
 .rd-mini:first-child { border-top: 0; }
 .rd-mini-title { flex: 1; min-width: 0; font-size: 0.94rem; font-weight: 700; }
+.rd-mini .rd-seen { flex: none; font-size: 0.78rem; color: var(--text-muted); white-space: nowrap; }
 .rd-fold { margin: 6px 0 0; }
 .rd-fold-btn { display: block; width: 100%; margin-top: 6px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border);
   background: var(--bg-tertiary); color: var(--text-primary); font: inherit; font-size: 0.88rem; font-weight: 700; cursor: pointer; }
