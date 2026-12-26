@@ -91,10 +91,12 @@ function _rdTopicChip(t, extra = '') {
 function _rdWatch(vodId, sec, label = 'Watch') { return vodId ? _rdA(videoHref('vod', vodId, Math.max(0, Math.floor(sec || 0))), `<i class="fa-solid fa-play" aria-hidden="true"></i> ${_rdEsc(label)}${sec ? ` <span class="rd-stamp">${_rdStamp(sec)}</span>` : ''}`, 'rd-watch') : ''; }
 function _rdParas(text) { return String(text || '').split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).map((p) => `<p>${_rdEsc(p)}</p>`).join(''); }
 function _rdMe() { return (typeof currentUser !== 'undefined' && currentUser) ? currentUser : null; }
-// Views (the owner, 12-25: "add the views feature to everything else"). A take is live:take:<id>, an episode
-// live:episode:<stream id>, the same ref wherever it is shown. Only what the server says everyone may see (`counted`:
-// Everyone, not adults-only, read just now) is counted when seen and says its number; openvibe-shared's ov-views.js
-// counts the impression, draws the eye and the number into the place, and opens the page that names one.
+/**
+ * Views (the owner, 12-25: "add the views feature to everything else"). A take is live:take:<id>, an episode
+ * live:episode:<stream id>, the same ref wherever it is shown. Only what the server says everyone may see (`counted`:
+ * Everyone, not adults-only, read just now) is counted when seen and says its number; openvibe-shared's ov-views.js
+ * counts the impression, draws the eye and the number into the place, and opens the page that names one.
+ */
 function _rdRef(kind, item) {
     if (!item || item.counted !== true) return '';
     const id = String(kind === 'episode' ? item.stream_id : item.id);
