@@ -1561,34 +1561,66 @@ class AiViewersEngineV3 {
             // planning: they happen below, only for lines the scheduler actually accepted —
             // a novelty-rejected line must neither open a thread nor suppress later lines.
             lastBot = bot.username;
-            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId: null, threadSpec: raw.thread || null, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
+            const spec = raw.thread || null;
+            const threadId = spec && /^\d+$/.test(String(spec)) ? parseInt(spec, 10) : null;
+            out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId, threadSpec: spec, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
         const accepted = out.length ? w.scheduler.enqueue(out) : [];
+        // Thread creation is a side effect only for lines the scheduler accepted, and a line with
+        // `thread: new` must not be posted before its thread exists (the scheduler may fire in
+        // 250 ms while the DB lookup is slow). Attach a ready promise to each accepted new-thread
+        // line synchronously, serially so max_open_threads is honored, and have _post await it.
+        const pendingThreads = [];
+        let threadChain = Promise.resolve();
         for (const item of accepted) {
             const n = norm(item.text);
             w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
-            try {
-                if (item.threadSpec === 'new') {
-                    const kind = item.target === 'bot' ? 'bot_bot' : item.target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
-                    const openRows = await db.getOpenAiViewerThreads(w.userId, 10, this._threadScope(w)) || [];
-                    const open = openRows.filter((t) => this._threadInCurrentSession(w, t));
-                    if (open.length < (s.max_open_threads || 3)) {
-                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [item.bot, item.replyTo].filter(Boolean), topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.target === 'bot' ? item.replyTo : null });
-                        item.threadId = t && t.id;
-                    }
-                } else if (item.threadSpec && /^\d+$/.test(String(item.threadSpec))) {
-                    const candidateId = parseInt(item.threadSpec, 10);
+            if (item.threadSpec === 'new' && item.threadId == null) {
+                const prev = threadChain;
+                const ready = prev.then(async () => {
+                    try {
+                        const kind = item.target === 'bot' ? 'bot_bot' : item.target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
+                        // Only this channel's open threads of the current broadcast/session count
+                        // toward max_open_threads.
+                        const openRows = await db.getOpenAiViewerThreads(w.userId, 10, this._threadScope(w)) || [];
+                        const open = openRows.filter((t) => this._threadInCurrentSession(w, t));
+                        if (open.length < (s.max_open_threads || 3)) {
+                            const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [item.bot, item.replyTo].filter(Boolean), topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.target === 'bot' ? item.replyTo : null });
+                            item.threadId = t && t.id;
+                        }
+                    } catch { item.threadId = null; }
+                });
+                threadChain = ready.catch(() => {});
+                item.threadReady = ready.catch(() => {});
+                pendingThreads.push(item.threadReady);
+            } else if (item.threadId != null) {
+                // A numeric thread id from the plan is kept only if that thread is an open thread
+                // of this channel's current broadcast/session; _post waits for this check, so a
+                // line never posts into another channel's or an old session's thread.
+                const candidateId = item.threadId;
+                const ready = (async () => {
                     let candidate = null;
                     try { candidate = typeof db.getAiViewerThread === 'function' ? await db.getAiViewerThread(candidateId) : null; } catch { candidate = null; }
-                    if (this._threadInCurrentSession(w, candidate)) item.threadId = candidateId;
-                }
-            } catch { item.threadId = null; }
+                    let ok = false;
+                    try { ok = this._threadInCurrentSession(w, candidate); } catch { ok = false; }
+                    if (!ok && item.threadId === candidateId) item.threadId = null;
+                })();
+                item.threadReady = ready.catch(() => { item.threadId = null; });
+                pendingThreads.push(item.threadReady);
+            }
         }
+        if (pendingThreads.length) await Promise.all(pendingThreads);
         return accepted.length;
     }
 
     async _post(w, line) {
         if (!w || w.stopped || w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused)) return;
+        // A `thread: new` line waits here until its thread row exists, so a slow DB lookup by
+        // _acceptPlan can never let the scheduler post it with thread_id null.
+        if (line && line.threadReady) {
+            try { await line.threadReady; } catch { /* none */ }
+            if (w.stopped || w.paused) return;
+        }
         // Recheck the owner's pause state right before sending: a pause may have landed after this worker registered
         // (or while a line was queued), without this worker's cached settings knowing.
         try {
