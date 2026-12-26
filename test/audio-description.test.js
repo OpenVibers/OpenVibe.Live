@@ -35,6 +35,12 @@ const VODS = {
             { vod_id: 109, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 70000 }] } },
     110: { id: 110, app_id: 'live', user_id: 3, stream_id: 508, title: 'Still recording', visibility: 'public', is_public: 1, status: 'recording', is_recording: 1, duration_seconds: 30 },
     111: { id: 111, app_id: 'live', user_id: 3, stream_id: 509, title: 'Tail pending', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
+    // A recording joined at a 2 s reconnect (stream 0-50 s, then 52-92 s): a laugh at part 1's end and one at part 2's
+    // opening, within a burst's 4 s of each other.
+    113: { id: 113, app_id: 'live', user_id: 3, stream_id: 511, title: 'Laugh at the join', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 90,
+        recording: { id: 'rec-113', vod_id: 113, hls_url: 'joined.m3u8', parts: [
+            { vod_id: 113, start_ms: 0, duration_ms: 50000, stream_offset_ms: 0 },
+            { vod_id: 114, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 52000 }] } },
     // A spoken line that ends where it starts (a one-token sentence the transcriber gave no duration).
     112: { id: 112, app_id: 'live', user_id: 3, stream_id: 510, title: 'One instant', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
 };
@@ -68,7 +74,7 @@ function cuesOf(vtt) {
     const alice = 3;
     for (const [id, title] of [[500, 'Described stream'], [501, 'Explicit stream'], [502, 'Two views'], [503, 'Re-pointed'],
         [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end'], [507, 'Joined'], [508, 'Still recording'], [509, 'Tail pending'],
-        [510, 'One instant']]) {
+        [510, 'One instant'], [511, 'Laugh at the join']]) {
         await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'irl', 'rtmp', 1, ov_now())`)
             .run(id, alice, title);
     }
@@ -122,6 +128,8 @@ function cuesOf(vtt) {
         { stream_id: 510, user_id: alice, kind: 'speech', start_sec: 0, end_sec: 4, text: 'So that is the plan.' },
         { stream_id: 510, user_id: alice, kind: 'speech', start_sec: 5.5, end_sec: 5.5, text: 'Yes.' },
         { stream_id: 510, user_id: alice, kind: 'sound', start_sec: 2, end_sec: 3, label: 'Laughter', confidence: 0.9 },
+        { stream_id: 511, user_id: alice, kind: 'sound', start_sec: 48, end_sec: 49.5, label: 'Laughter', confidence: 0.9 },
+        { stream_id: 511, user_id: alice, kind: 'sound', start_sec: 52, end_sec: 53, label: 'Laughter', confidence: 0.9 },
     ]);
 
     // ── The cue builder on its own: gaps, no overlap, dedupe, and the explicit fail-closed rule ──
@@ -283,6 +291,14 @@ function cuesOf(vtt) {
     assert.strictEqual(across.fit, 'speech');
     assert.deepStrictEqual(across.cues, [], 'no silence left in part 1 after the laugh: dropped, not moved into part 2');
     assert.deepStrictEqual(vodTime.playableParts(VODS[108], await vodTime.resolveMapping(VODS[108])), [{ start: 0, end: 50 }, { start: 50, end: 90 }]);
+
+    // Fitted cues are merged inside their own recorded part first, as the unfitted answer is: the laugh at part 1's end
+    // used to swallow part 2's opening laugh (one stream-wide burst from 48 s, clipped at the join), so part 2 had none.
+    const seamAsHeard = JSON.parse((await get('/api/vods/113/sounds')).body).cues;
+    assert.deepStrictEqual(seamAsHeard.map((c) => [c.start, c.end]), [[48, 49.5], [50, 51.5]], 'as heard: one cue per part');
+    const seamFit = await fitOf(113);
+    assert.strictEqual(seamFit.fit, 'speech');
+    assert.deepStrictEqual(seamFit.cues.map((c) => [c.start, c.end]), [[48, 49.5], [50, 51.5]], 'fitted: part 2 keeps its opening laugh');
 
     // Speech still being written is not known speech: the laugh used to be fitted at 10.15 s, on audio not transcribed yet.
     const recording = await fitOf(110);

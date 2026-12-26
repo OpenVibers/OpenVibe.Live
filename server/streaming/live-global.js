@@ -18,7 +18,7 @@
  * One attempt per broadcast: a resumed part or a restart asks again and gets the same attempt. Only Chat's persisted
  * id is a post; an unanswered send is retried (RETRY_MS) under the same key until Chat acknowledges it, refuses it for
  * good, or the broadcast's 30-minute window (from its go-live) closes. The settled attempt is recorded on the
- * broadcast's root row (broadcast_global_settled_at, migration 0090), so a restart recovers only unsettled ones
+ * broadcast's root row (broadcast_global_settled_at, migration 0091), so a restart recovers only unsettled ones
  * (recover()) and an expired broadcast stays expired.
  */
 
