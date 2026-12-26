@@ -864,16 +864,11 @@ app.post('/internal/openre-events', require('./openre/mirror').webhookHandler);
 
 // Internal (server-to-server) routes — allow openvibe.network to call into this service
 // Summary numbers for the Network's navigation service (ordering sites by real use).
-// A service token with live.analytics.read (loopback only); returns totals, never rows.
+// A service token with live.analytics.read (loopback only); totals and opt-in aggregate daily counts, never raw events.
 // The window's totals from the daily rollups, one computation per window per 10 minutes (./analytics/summary-cache).
-const { createSummaryCache, rollupSummary } = require('./analytics/summary-cache');
-const analyticsSummary = createSummaryCache(async (days) => ({ summary: await rollupSummary(db.getDb(), { days }) }));
-app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), async (req, res) => {
-    try {
-        const days = Math.min(parseInt(req.query.days, 10) || 7, 90);
-        res.json({ ok: true, summary: await analyticsSummary(days) });
-    } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
-});
+const { createSummaryCache, rollupSummary, createSummaryHandler } = require('./analytics/summary-cache');
+const analyticsSummary = createSummaryCache((days) => rollupSummary(db.getDb(), { days, daily: true }));
+app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), createSummaryHandler(analyticsSummary));
 
 // OpenVibe.Chat reads Live data and asks for side effects here, with Network service tokens
 // (server/chat/live-context-routes.js); mounted before the X-Internal-Key routes below.
