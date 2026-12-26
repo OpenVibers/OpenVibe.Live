@@ -8,10 +8,12 @@
 // stays off unless AI_ACTIVITY_PUBLISH=on. A failing outbox never breaks clipping.
 // What Live asked for is not what Media made (review of 5dfe1b3f): the event waits for Media to
 // confirm a ready, public clip, in its answer or its clip.ready event, and each clip counts once.
+// A clip.ready applied before the AI's log entry (review of 9f07cc27: the cut answered processing, its ready word
+// came first and was spent) is caught by reading the clip from Media again once the log names it.
 //   node --import ./test/helpers/pg-preload.mjs test/ai-activity-live.test.js
 const assert = require('assert');
 const crypto = require('crypto');
-const { EVENT_TYPE, minuteFloor, activityEnabled, envelopeFor, emitAiClipActivity, onClipReady } = require('../server/ai/ai-activity');
+const { EVENT_TYPE, minuteFloor, activityEnabled, envelopeFor, emitAiClipActivity, settleAiCut, onClipReady } = require('../server/ai/ai-activity');
 
 const READY = (id, extra = {}) => ({ id, status: 'ready', visibility: 'public', audience: 'public', is_public: true, auto_generated: true, ...extra });
 
@@ -173,6 +175,29 @@ const READY = (id, extra = {}) => ({ id, status: 'ready', visibility: 'public', 
         assert.strictEqual(await onClipReady(READY(70), { ...deps, getState: async () => { throw new Error('db down'); } }), false, 'never throws');
     }
 
+    // settleAiCut (the cut path, after the log write): a cut answered `processing` reads the clip from Media again.
+    {
+        const reads = [];
+        const { sent, events, inbox, receipts } = rig();
+        const deps = (answer) => ({ events, inbox, enabled: true, getClip: async (id) => { reads.push(id); if (answer instanceof Error) throw answer; return answer; } });
+        assert.strictEqual(await settleAiCut({ clip: READY(80), requested: 'public' }, deps(null)), true, 'ready at once: settled on the answer');
+        assert.deepStrictEqual(reads, [], 'no second read for a clip ready at once');
+        assert.strictEqual(await settleAiCut({ clip: { id: 81, status: 'processing' }, requested: 'public' }, deps(READY(81))), true, 'its clip.ready came first: Media says ready now');
+        assert.deepStrictEqual(reads, [81]);
+        assert.strictEqual(await settleAiCut({ clip: { id: 81, status: 'processing' }, requested: 'public' }, deps(READY(81))), false, 'still once per clip');
+        assert.strictEqual(await settleAiCut({ clip: { id: 82, status: 'processing' }, requested: 'public' }, deps({ id: 82, status: 'processing' })), false, 'still processing: clip.ready will settle it');
+        assert.ok(!receipts.has('live-ai-activity|clip:82'), 'and no receipt is claimed for it');
+        assert.strictEqual(await settleAiCut({ clip: { id: 83, status: 'processing' }, requested: 'public' }, deps(READY(83, { visibility: 'private', audience: 'private', is_public: false }))), false, 'Media made it private');
+        assert.strictEqual(await settleAiCut({ clip: { id: 84, status: 'processing' }, requested: 'public' }, deps(READY(99))), false, 'an answer about another clip');
+        assert.strictEqual(await settleAiCut({ clip: { id: 85, status: 'processing' }, requested: 'public' }, deps(new Error('media down'))), false, 'a failed read never throws');
+        reads.length = 0;
+        assert.strictEqual(await settleAiCut({ clip: { id: 86, status: 'processing' }, requested: 'unlisted' }, deps(READY(86))), false, 'asked unlisted');
+        assert.strictEqual(await settleAiCut({ clip: { id: 87, status: 'processing', deduplicated: true }, requested: 'public' }, deps(READY(87))), false, 'someone else\'s cut');
+        assert.strictEqual(await settleAiCut({ clip: { id: 88, status: 'processing' }, requested: 'public' }, { ...deps(READY(88)), enabled: false }), false, 'switch off');
+        assert.deepStrictEqual(reads, [], 'no Media read when nothing could come of it');
+        assert.strictEqual(sent.length, 2);
+    }
+
     // End to end on the real database: clip.ready deliveries through Live's media outcomes, the receipt in
     // idempotency_receipts, the event in the same transaction (a savepoint of the delivery's).
     {
@@ -221,5 +246,71 @@ const READY = (id, extra = {}) => ({ id, status: 'ready', visibility: 'public', 
         }
     }
 
-    console.log('ai-activity (Live producer): internal service envelope, off-by-default switch, Media-confirmed ready public clips only, once per clip, failure-safe emit');
+    // ai-activity-live::ready-before-cut-log (review of 9f07cc27): the clip's clip.ready is applied while the cut request
+    // is still out, before the AI's log names the clip, and the cut answers `processing`. One event, not none.
+    {
+        const db = require('../server/db/database');
+        const outcomes = require('../server/media-proxy/outcomes');
+        const streamEvents = require('../server/events/stream-events');
+        const media = require('../server/media-client');
+        const aiService = require('../server/ai/ai-service');
+        const ai = require('../server/ai/ai-analysis');
+        const registry = require('../server/ai/moment-registry');
+        const autoClip = require('../server/ai/auto-clip-job');
+        const real = { enqueue: streamEvents.enqueue, kick: streamEvents.kick, createClip: media.createClip, getClip: media.getClip, getVod: media.getVod, listClips: media.listClips, structured: aiService.structured, budget: ai.bulkWithinBudget, log: console.log };
+        const sent = [];
+        streamEvents.enqueue = async (e) => { sent.push(e); return e; };
+        streamEvents.kick = () => {};
+        const saved = process.env.AI_ACTIVITY_PUBLISH;
+        process.env.AI_ACTIVITY_PUBLISH = 'on';
+        const A = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+        const evt = () => `evt_${Array.from({ length: 26 }, () => A[crypto.randomInt(32)]).join('')}`;
+        const ready = (data) => outcomes.handle({ event: 'clip.ready', data: { app_id: 'live', stream_id: null, ...data }, eventId: evt() });
+        media.getVod = async () => ({ visibility: 'public' });
+        media.listClips = async () => ({ clips: [] });
+        aiService.structured = async (name) => (name === 'live.moments.verify' ? { verdict: 'supported', unsupported: [], why: 'it happens' } : null);
+        ai.bulkWithinBudget = async () => true;
+        console.log = () => {};
+        let mediaSays = null;
+        media.getClip = async (id) => mediaSays(id);
+        const cut = (vodId, title, desc) => autoClip.clipVodMoment({
+            vod: { vod_id: vodId, id: vodId, user_id: 3, stream_id: vodId, visibility: 'public' }, offset: 300, title, desc,
+            evidence: { picked_by: 'ai', spike: { peak: 22, avg: 1.5 }, chatters: 7, sounds: [], speechWords: 25 },
+        });
+        try {
+            await db.setState('auto_clip_log', '[]');
+            await registry._clear();
+            // Media's clip.ready lands first; then the cut answers processing.
+            media.createClip = async (body) => {
+                assert.strictEqual(body.visibility, 'public');
+                assert.strictEqual((await ready(READY(9201))).applied, true);
+                assert.strictEqual(sent.length, 0, 'the early clip.ready finds no AI cut yet');
+                return { id: 9201, status: 'processing', job_id: 1 };
+            };
+            mediaSays = (id) => READY(id);
+            assert.ok(await cut(601, 'The room lost it', 'The streamer trips over the cable mid-sentence'), 'the clip was cut');
+            assert.strictEqual(sent.length, 1, 'ready before the cut log: one event, not zero');
+            assert.strictEqual(sent[0].visibility, 'internal');
+            await ready(READY(9201));
+            assert.strictEqual(sent.length, 1, 'a later clip.ready never counts it again');
+            // The usual order: the cut answers processing, Media still says processing, clip.ready comes after the log.
+            media.createClip = async () => ({ id: 9202, status: 'processing', job_id: 2 });
+            mediaSays = (id) => ({ id, status: 'processing', visibility: 'public' });
+            assert.ok(await cut(602, 'A cat on the keyboard', 'A grey cat walks across the keyboard and types gibberish into chat'), 'the second clip was cut');
+            assert.strictEqual(sent.length, 1, 'nothing until Media says ready');
+            await ready(READY(9202));
+            assert.strictEqual(sent.length, 2, 'clip.ready after the log settles it');
+            await ready(READY(9202));
+            assert.strictEqual(sent.length, 2, 'once');
+        } finally {
+            Object.assign(streamEvents, { enqueue: real.enqueue, kick: real.kick });
+            Object.assign(media, { createClip: real.createClip, getClip: real.getClip, getVod: real.getVod, listClips: real.listClips });
+            aiService.structured = real.structured; ai.bulkWithinBudget = real.budget; console.log = real.log;
+            if (saved === undefined) delete process.env.AI_ACTIVITY_PUBLISH; else process.env.AI_ACTIVITY_PUBLISH = saved;
+            await db.setState('auto_clip_log', '[]').catch(() => {});
+            await registry._clear().catch(() => {});
+        }
+    }
+
+    console.log('ai-activity (Live producer): internal service envelope, off-by-default switch, Media-confirmed ready public clips only, once per clip, also when clip.ready beats the cut log, failure-safe emit');
 })().catch((err) => { console.error(err); process.exit(1); });

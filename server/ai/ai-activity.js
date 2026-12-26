@@ -11,10 +11,11 @@
  * recording's (an owner who makes the recording private after Live read it gets a private
  * clip), and a cut answered `processing` can still fail. So the event waits for Media to
  * confirm the clip: a ready, public clip, in Media's own answer (a virtual clip is ready
- * at once) or in its clip.ready event (media-proxy/outcomes.js). The first ready word
- * decides, once per clip (an inbox receipt keyed by the clip): a later clip.ready (a trim,
- * a restored cut) never counts the clip again, and one that was ready but not public
- * never becomes AI activity because a person published it later.
+ * at once) or in its clip.ready event (media-proxy/outcomes.js); a clip.ready applied before the
+ * AI's log entry landed is caught by reading the clip again after the log write (settleAiCut).
+ * The first ready word decides, once per clip (an inbox receipt keyed by the clip): a later
+ * clip.ready (a trim, a restored cut) never counts the clip again, and one that was ready but
+ * not public never becomes AI activity because a person published it later.
  *
  * Raw ai.activity events are never public (pinned ai.activity@1: never publish or replay
  * them publicly): a public envelope would reach every realtime viewer, developer apps and
@@ -131,6 +132,30 @@ async function emitAiClipActivity({ clip, requested, at } = {}, deps = {}) {
 }
 
 /**
+ * The cut path (auto-clip-job.js), after the AI's log entry is written: settle the clip on Media's answer to the cut.
+ * When that answer is not ready yet (`processing`), Media's clip.ready may already have been applied before the log
+ * entry landed: onClipReady found no AI cut then and its delivery's receipt is spent, so Events never sends it again.
+ * So the clip is read from Media once more, now that the log names it: ready there means its clip.ready came (or is
+ * coming) and settles it here; still processing means clip.ready has not been sent yet and will find the log entry.
+ * Either way the clip's receipt keeps it to one event. Never throws. Returns whether an event was queued.
+ */
+async function settleAiCut({ clip, requested, at } = {}, deps = {}) {
+    try {
+        const enabled = deps.enabled != null ? !!deps.enabled : activityEnabled();
+        if (!enabled || !clip || clip.id == null || clip.deduplicated) return false;
+        const settle = (c) => emitAiClipActivity({ clip: c, requested, at }, { ...deps, enabled: true });
+        if (clip.status === 'ready' || requested !== 'public' || !envelopeFor({ clipId: clip.id })) return await settle(clip);
+        const getClip = deps.getClip || ((id) => require('../media-client').getClip(id, { timeoutMs: 10_000, headers: { 'x-ov-fresh-read': '1' } }));
+        const now = await getClip(clip.id);
+        if (!now || typeof now !== 'object' || (now.id != null && String(now.id) !== String(clip.id))) return false;
+        return await settle({ ...now, id: clip.id });
+    } catch (e) {
+        console.warn('[AI-Activity] cut settle failed:', e.message);
+        return false;
+    }
+}
+
+/**
  * clip.ready from Media (media-proxy/outcomes.js, inside its inbox transaction): an AI clip the cut
  * answered `processing` for is settled here, on Media's payload. A clip that is not in the AI's log
  * (a person's, or one whose log write has not landed) is left alone.
@@ -148,4 +173,4 @@ async function onClipReady(data, deps = {}) {
     }
 }
 
-module.exports = { EVENT_TYPE, CONSUMER, minuteFloor, activityEnabled, envelopeFor, confirmedPublic, aiCutOf, emitAiClipActivity, onClipReady };
+module.exports = { EVENT_TYPE, CONSUMER, minuteFloor, activityEnabled, envelopeFor, confirmedPublic, aiCutOf, emitAiClipActivity, settleAiCut, onClipReady };
