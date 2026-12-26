@@ -45,15 +45,18 @@ const { parseHTML } = require('linkedom');
     }
     media.rundownSourceAuthority = async (stream, vod) =>
         streams.get(vod) === stream ? { exists: true, visibility } : null;
+    // Stamped by the moments job (freshUntil: until when it may be shown). A pick without its owner's id is not shown at
+    // all (its channel's AI opt-out cannot be read), whatever its stored handle says.
+    const freshUntil = Date.now() + 3600_000;
     await db.setState('home_hero_moments', JSON.stringify({ moments: [
-        { vodId: 11, title: 'Kitchen Fog Apocalypse', thumbnail: 'https://img.example/a.jpg', username: 'ALEXDN', userId: 7701, offset: 40 },
-        { vodId: 12, title: 'Laptop Tumble', thumbnail: 'https://img.example/b.jpg', username: 'plainbob', userId: 7702, offset: 5 },
-        { vodId: 13, title: 'Old Handle', thumbnail: 'https://img.example/c.jpg', username: 'oldcarl', userId: 7703, offset: 9 },
-        { vodId: 14, title: 'Before ids', thumbnail: 'https://img.example/d.jpg', username: 'alexdn', offset: 1 },
-        { vodId: 15, title: 'No owner', thumbnail: 'https://img.example/e.jpg', username: 'oldcarl', offset: 2 },
+        { vodId: 11, title: 'Kitchen Fog Apocalypse', thumbnail: 'https://img.example/a.jpg', username: 'ALEXDN', userId: 7701, offset: 40, freshUntil },
+        { vodId: 12, title: 'Laptop Tumble', thumbnail: 'https://img.example/b.jpg', username: 'plainbob', userId: 7702, offset: 5, freshUntil },
+        { vodId: 13, title: 'Old Handle', thumbnail: 'https://img.example/c.jpg', username: 'oldcarl', userId: 7703, offset: 9, freshUntil },
+        { vodId: 14, title: 'Before ids', thumbnail: 'https://img.example/d.jpg', username: 'alexdn', offset: 1, freshUntil },
+        { vodId: 15, title: 'No owner', thumbnail: 'https://img.example/e.jpg', username: 'oldcarl', offset: 2, freshUntil },
     ] }));
     const credits = async () => (await home.heroMoments()).map((m) => m.display_name);
-    assert.deepEqual(await credits(), Array(5).fill(null), 'private VODs grant no current name for stored or legacy owners');
+    assert.deepEqual(await credits(), [], 'a private recording\'s moments are not shown, so they name nobody; picks without an owner id are not shown');
     assert.equal(details, 0, 'public credits never call the VOD detail handler');
     visibility = 'public';
     const moments = await home.heroMoments();
@@ -61,21 +64,21 @@ const { parseHTML } = require('linkedom');
         ['alexdn', 'Alex D'],               // case of the stored handle does not matter
         ['plainbob', 'plainbob'],           // no name set: the username
         ['renamedcarl', 'Carl Now'],        // renamed: the credit follows the person, not the old handle's new holder
-        ['alexdn', 'Alex D'],               // an older pick: its owner from its recording
-        [null, null],                       // owner unknown: nobody is credited (never the handle's current holder)
-    ], 'every AI Moment names its owner as they set it');
+    ], 'every AI Moment names its owner as they set it (one without an owner id or a known recording is not shown)');
 
     const authority = media.rundownSourceAuthority;
     for (const proof of [{ exists: true, visibility: 'link' }, { exists: true, visibility: 'people' }, { visibility: 'public' }]) {
         media.rundownSourceAuthority = async () => proof;
-        assert.deepEqual(await credits(), Array(5).fill(null), 'only a confirmed public recording names its owner');
+        assert.deepEqual(await credits(), [], 'only a confirmed public recording is shown and names its owner');
     }
+    media.rundownSourceAuthority = authority;
+    assert.equal((await credits()).length, 3);
     media.rundownSourceAuthority = async () => null;
     const outage = await home.heroMoments();
-    assert.ok(outage.slice(0, 4).every((m) => m.display_name === null && m.credit_status === 'unavailable'));
+    assert.equal(outage.length, 3, 'an outage keeps recently confirmed moments');
+    assert.ok(outage.every((m) => m.display_name === null && m.credit_status === 'unavailable'));
     media.rundownSourceAuthority = async () => ({ exists: false, visibility: null });
-    const absent = await home.heroMoments();
-    assert.ok(absent.slice(0, 4).every((m) => m.display_name === null && m.credit_status !== 'unavailable'));
+    assert.deepEqual(await home.heroMoments(), [], 'a recording Media says is gone is not shown');
     media.rundownSourceAuthority = authority;
     assert.deepEqual(await credits(), moments.map((m) => m.display_name));
     await db.run('UPDATE streams SET user_id = 7704 WHERE id = ?', [streams.get(11)]);
