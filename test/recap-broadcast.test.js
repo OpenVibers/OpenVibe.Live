@@ -9,7 +9,10 @@ const express = require('express');
 const db = require('../server/db/database');
 const recap = require('../server/recap/recap');
 
-const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().replace('T', ' ').slice(0, 19);
+// Every stamp comes from one reading of the clock: read per call, a second boundary between A's start and B's (the
+// inserts run in between) made B start 2401 s after A and the restart gap read 601 s.
+const NOW = Date.now();
+const ts = (minsAgo) => new Date(NOW - minsAgo * 60000).toISOString().replace('T', ' ').slice(0, 19);
 
 (async () => {
     await db.initDb();
