@@ -220,6 +220,10 @@ let server;
 
     // Only the provider doubles know whether a submitted opaque credential owns a robot.
     // The visible robot-page owner is a hint; it must not confirm a token by itself.
+    // Each scenario below starts cold: an empty sign-in bucket (10 a minute per person) and no
+    // robot list cached (5 minutes), so every case's provider reads are its own.
+    const freshRs = () => require('../server/integrations/routes')._resetRobotStreamerLimits();
+    freshRs();
     const base = '/api/robotstreamer/integration';
     const target = (id, token) => ({ managed_stream_id: a3, robot_input: String(id), ...(token ? { token } : {}) });
     let rosterReads = 0, targetPageReads = 0, holdSettings, holdPage, explicitFailure = false;
@@ -272,6 +276,7 @@ let server;
     assert.deepStrictEqual([verdict.status, verdict.json.integration.robot_id, verdict.json.integration.owner_name], [200, '31', 'robot-owner']);
     assert.ok(!JSON.stringify(verdict.json).includes('opaque-initial'));
     for (const credential of [undefined, 'opaque-updated']) {
+        freshRs();
         for (const [id, currentMode, hasError] of [[71, 'ready', false], [32, 'down', false], [32, 'ready', true]]) {
             mode = currentMode;
             explicitFailure = hasError;
@@ -320,6 +325,7 @@ let server;
         ['empty', [], false, [true, []]],
         ['unavailable', [], true, [false, []]],
     ]) {
+        freshRs();
         ownerRobots = robotIds;
         mode = isDown ? 'down' : 'ready';
         const before = rosterReads;
@@ -354,6 +360,7 @@ let server;
     mode = 'ready';
     ownerRobots = [31];
     for (const phase of ['settings', 'availability']) {
+        freshRs();
         const gate = deferred();
         if (phase === 'settings') holdSettings = gate;
         else holdPage = gate;
@@ -375,6 +382,7 @@ let server;
 
     // Echoing the saved target is not an ownership change. An explicit token, including
     // one submitted with the same target, still has to prove the selected robot belongs to it.
+    freshRs();
     ownerRobots = [32];
     mode = 'down';
     const previousTarget = savedTarget(await db.getRobotStreamerIntegrationBySlot(1, a3));
