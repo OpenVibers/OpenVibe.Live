@@ -15,7 +15,7 @@
  *   moderate(action, fields)       Chat's /moderation actions → Promise<Chat's answer | null>
  *   logModeration(entry)           a moderation-log row (Chat's moderation_actions shape)
  *   disconnect({ userId, ip, streamId })
- *   invalidate(hint)               a cache hint ({ user, user_data, approvals, bans, channel })
+ *   invalidate(hint)               a cache hint ({ user, user_data, decor, approvals, bans, channel })
  *   after(value, fn)               fn(value) now for a plain value, after it resolves for a promise
  *
  * The pushes Live's modules used to make on the chat server keep their names here — broadcastToStream,
