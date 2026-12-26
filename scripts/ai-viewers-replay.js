@@ -253,7 +253,14 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
         isAiDerivationEnabled: async () => true,
+        // The director's per-dispatch broadcast snapshot (engine._prepareDirectorText). Channel style needs Chat's
+        // real messages, which a replay does not have: the stream is current and its prompt goes unstyled.
+        getCurrentViewerDirectorStream: async (sid) => (sid === stream.id ? { ...stream, broadcast_id: stream.id, style_allowed: false } : null),
         getLatestStreamMemory: async () => { memoryReads++; return memories.at(-1) || null; },
+        // The scene producer's reads (scene-moments.js): the current part and its latest live-captured memory.
+        getCurrentSceneStream: async (sid) => (sid === stream.id ? { ...stream, broadcast_id: stream.id,
+            ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false } : null),
+        getLatestLiveStreamMemory: async (sid) => (sid === stream.id ? memories.at(-1) || null : null),
         getTimeline: async (_sid, { from = 0, to = Infinity, limit = 80 } = {}) =>
             timeline.filter((e) => e.start_sec >= from && e.start_sec <= to).slice(-limit),
         addAiViewerLog: async (row) => {
@@ -269,6 +276,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         ['server/db/database.js', db],
         ['server/chat/chat-reads.js', { channelMaxIdPeek: zero, channelMaxId: zero,
             channelMessagesPeek: (_uid, limit = 40) => chat.slice(-limit), firstChatPeek: no }],
+        ['server/chat/chat-client.js', { readViewerStyleMessages: async () => ({ ok: true, messages: [] }) }],
         ['server/chat/insight-client.js', { peekGlobal: () => null, peekUser: () => null, peekAnon: () => null, peekRelay: () => null }],
         ['server/ai/viewers/roster.js', { ensureRoster: async () => bots }],
         ['server/ai/viewers/budget.js', { status: async () => ({ active: true, mode: 'normal' }), byoProvider: no }],
@@ -327,6 +335,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
         'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
+        'server/ai/viewers/style-guide.js', 'server/ai/viewers/scene-moments.js',
         'server/streaming/category.js',
     ]);
     const sandbox = vm.createContext({ ...clock.globals, URL,
@@ -344,6 +353,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         modules.set(file, mod);
         const req = (name) => {
             if (name === 'crypto' || name === 'node:crypto') return crypto;
+            // Monotonic time follows the virtual clock, like Date and the timers.
+            if (name === 'perf_hooks' || name === 'node:perf_hooks') return { performance: { now: () => clock.now() } };
             if (!name.startsWith('.')) { denied.push(name); throw new Error('Replay refuses dependency ' + name); }
             const candidate = path.posix.normalize(path.posix.join(path.posix.dirname(file), name));
             const resolved = [candidate, candidate + '.js', candidate + '/index.js'].find((f) => mocked.has(f) || permitted.has(f));
@@ -369,7 +380,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
                 label: SOUND_LABEL[label] || label, confidence: e.confidence ?? 1,
                 start_sec: e.at_ms / 1000, end_sec: (e.end_ms ?? e.at_ms) / 1000 });
         } else if (e.type === 'vision' || e.type === 'highlight') {
-            memories.push({ id: ++memoryId, description: e.text, offset_seconds: e.at_ms / 1000, tags: JSON.stringify(e.tags || []) });
+            memories.push({ id: ++memoryId, stream_id: stream.id, description: e.text, offset_seconds: e.at_ms / 1000, tags: JSON.stringify(e.tags || []),
+                source: 'live', captured_at: new Date(EPOCH + e.at_ms).toISOString(), scene_broadcast_id: stream.id });
         } else if (e.type === 'chat') {
             const username = e.actor || 'viewer';
             const bot = username.startsWith('historical-bot');
