@@ -196,7 +196,11 @@ async function announceResolved(db, job, stream, onlyCurrent = false) {
     emitLive(stream, job.streamer, repeat, broadcastId);
     console.log(`[LiveEvents] Announced go-live: ${(job.streamer && job.streamer.username) || stream.username} (${clients.size} subscribers)`);
     if (!repeat) await postLiveLink(stream, job.streamer, broadcastId);
-    else if (broadcastId !== job.id) await postResumeCard(stream, job.streamer, broadcastId, db);
+    else if (broadcastId !== job.id) {
+        await postResumeCard(stream, job.streamer, broadcastId, db);
+        // A resumed part (early or late, within the broadcast chain) gets the same single global attempt.
+        try { require('./live-global').schedule(stream.id, broadcastId); } catch (e) { console.warn('[LiveEvents] global go-live line:', e.message); }
+    }
 }
 
 /**
@@ -231,7 +235,7 @@ async function postLiveLink(stream, streamer, broadcastId) {
         }), () => {});
     } catch (e) { console.warn('[LiveEvents] live link line failed:', e.message); }
     // Live's global chat hears it too, a minute later if the stream is still live (plan §H.14; live-global.js).
-    try { require('./live-global').schedule(stream.id); } catch (e) { console.warn('[LiveEvents] global go-live line:', e.message); }
+    try { require('./live-global').schedule(stream.id, broadcastId); } catch (e) { console.warn('[LiveEvents] global go-live line:', e.message); }
 }
 
 function stampMs(v) {
@@ -384,11 +388,14 @@ async function retryPendingResumeCards({ limit = 50 } = {}) {
 }
 
 let started = false;
-/** Start the bounded pending-card retry job (normal boot only; never in restore drill mode). */
+/** Start the bounded pending-card retry job and the global card's restart recovery (normal boot only; never in restore drill mode). */
 function start() {
     if (started || require('../drill').enabled) return;
     started = true;
     require('../utils/jobs').every('broadcast-resume-cards', 30_000, () => retryPendingResumeCards(), { initialDelayMs: 15_000, jitterMs: 5_000 });
+    // A restart drops the global go-live card's pending timer and retries: the broadcasts still live and unsettled get
+    // their one attempt back (live-global.js recover; the root row records a settled attempt, so none repeats).
+    require('../utils/jobs').every('live-global-recover', 60_000, () => require('./live-global').recover(), { initialDelayMs: 20_000, jitterMs: 5_000 });
 }
 
 
