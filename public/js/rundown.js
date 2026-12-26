@@ -91,6 +91,22 @@ function _rdTopicChip(t, extra = '') {
 function _rdWatch(vodId, sec, label = 'Watch') { return vodId ? _rdA(videoHref('vod', vodId, Math.max(0, Math.floor(sec || 0))), `<i class="fa-solid fa-play" aria-hidden="true"></i> ${_rdEsc(label)}${sec ? ` <span class="rd-stamp">${_rdStamp(sec)}</span>` : ''}`, 'rd-watch') : ''; }
 function _rdParas(text) { return String(text || '').split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).map((p) => `<p>${_rdEsc(p)}</p>`).join(''); }
 function _rdMe() { return (typeof currentUser !== 'undefined' && currentUser) ? currentUser : null; }
+// Views (the owner, 12-25: "add the views feature to everything else"). A take is live:take:<id>, an episode
+// live:episode:<stream id>, the same ref wherever it is shown. Only what the server says everyone may see (`counted`:
+// Everyone, not adults-only, read just now) is counted when seen and says its number; openvibe-shared's ov-views.js
+// counts the impression, draws the eye and the number into the place, and opens the page that names one.
+function _rdRef(kind, item) {
+    if (!item || item.counted !== true) return '';
+    const id = String(kind === 'episode' ? item.stream_id : item.id);
+    return /^\d{1,15}$/.test(id) ? `live:${kind}:${id}` : '';
+}
+function _rdTracked() { return !(typeof ovViewsOptedOut === 'function' && ovViewsOptedOut()); }
+/** The card's impression ref (or, `open`, the page's), left off for a browser that asked not to be tracked. */
+function _rdViewAttr(kind, item, attr = 'data-ov-view') { const ref = _rdRef(kind, item); return ref && _rdTracked() ? ` ${attr}="${ref}"` : ''; }
+/** The place for its number, named by its own ref, so it shows also where nothing is counted. */
+function _rdSeen(kind, item) { const ref = _rdRef(kind, item); return ref ? `<span class="rd-seen" data-ov-view-count="${ref}"></span>` : ''; }
+/** The time with the number beside it, kept together on one line. */
+function _rdWhen(time, kind, item) { const seen = _rdSeen(kind, item); return seen ? `<span class="rd-when">${time}${seen}</span>` : time; }
 function _rdEmpty(icon, text, action = '') { return `<div class="rd-empty"><i class="fa-solid ${icon}" aria-hidden="true"></i><p>${text}</p>${action}</div>`; }
 
 function _rdSpeakBtn(text, user) { return user ? `<button type="button" class="rd-speak" data-rd-speak="${_rdEsc(text)}" data-rd-voice="${_rdEsc(user.username)}" aria-label="Hear it in ${_rdEsc(_rdName(user))}'s chat voice"><i class="fa-solid fa-volume-high" aria-hidden="true"></i></button>` : ''; }
@@ -120,8 +136,8 @@ function _rdQuote(q, user, vodId) {
 }
 function _rdTake(s, { topic = true, user = true } = {}) {
     const mentions = (s.mentions || []).map(_rdUser).join(', ');
-    return `<article class="rd-card rd-take" id="rd-take-${s.id}">
-        <div class="rd-card-top">${topic ? _rdTopicChip(s.topic) : ''}<time datetime="${_rdEsc(s.said_at)}">${_rdEsc(_rdAgo(s.said_at))}</time></div>
+    return `<article class="rd-card rd-take" id="rd-take-${s.id}"${_rdViewAttr('take', s)}>
+        <div class="rd-card-top">${topic ? _rdTopicChip(s.topic) : ''}${_rdWhen(`<time datetime="${_rdEsc(s.said_at)}">${_rdEsc(_rdAgo(s.said_at))}</time>`, 'take', s)}</div>
         <div class="rd-take-body">
             ${user ? `<div class="rd-take-who">${_rdAv(s.user, 40)}</div>` : ''}
             <div class="rd-take-text">
@@ -148,8 +164,8 @@ function _rdPicture(e, cls = '') {
 function _rdEpisodeCard(e, { user = true } = {}) {
     const href = `/rundown/e/${e.stream_id}`;
     const chapters = (e.chapters || []).slice(0, 4);
-    return `<article class="rd-card rd-episode">
-        <div class="rd-card-top"><span class="rd-kicker">Episode</span>${_rdAudChip(e)}<time datetime="${_rdEsc(e.aired_at)}">${_rdEsc(_rdDay(e.aired_at))}${e.minutes ? ` · ${_rdLength(e.minutes)}` : ''}</time></div>
+    return `<article class="rd-card rd-episode"${_rdViewAttr('episode', e)}>
+        <div class="rd-card-top"><span class="rd-kicker">Episode</span>${_rdAudChip(e)}${_rdWhen(`<time datetime="${_rdEsc(e.aired_at)}">${_rdEsc(_rdDay(e.aired_at))}${e.minutes ? ` · ${_rdLength(e.minutes)}` : ''}</time>`, 'episode', e)}</div>
         ${_rdPicture(e)}
         <div class="rd-take-body">
             ${user ? `<div class="rd-take-who">${_rdAv(e.user, 48)}</div>` : ''}
@@ -167,11 +183,11 @@ function _rdEpisodeCard(e, { user = true } = {}) {
 // The front page's top take: the quote leads, set large.
 function _rdLead(s) {
     const q = (s.quotes || [])[0];
-    return `<article class="rd-lead" id="rd-take-${s.id}">
+    return `<article class="rd-lead" id="rd-take-${s.id}"${_rdViewAttr('take', s)}>
         <div class="rd-card-top"><span class="rd-kicker">Top take</span>${_rdTopicChip(s.topic)}</div>
         ${q ? `<blockquote class="rd-lead-quote"><p>“${_rdEsc(q.text)}”</p>${q.en ? `<p class="rd-quote-en">${_rdEsc(q.en)}</p>` : ''}</blockquote>` : ''}
         <h3 class="rd-lead-title">${_rdEsc(s.title)}</h3>
-        <p class="rd-lead-by">${_rdAv(s.user, 28)} ${_rdUser(s.user)} <time datetime="${_rdEsc(s.said_at)}">${_rdEsc(_rdAgo(s.said_at))}</time>${q ? ` ${_rdSpeakBtn(q.text, s.user)}` : ''}</p>
+        <p class="rd-lead-by">${_rdAv(s.user, 28)} ${_rdUser(s.user)} ${_rdWhen(`<time datetime="${_rdEsc(s.said_at)}">${_rdEsc(_rdAgo(s.said_at))}</time>`, 'take', s)}${q ? ` ${_rdSpeakBtn(q.text, s.user)}` : ''}</p>
         <p class="rd-what">${_rdEsc(s.what)}</p>
         ${s.quip ? `<p class="rd-quip"><span class="rd-desk">The desk</span> ${_rdEsc(s.quip)}</p>` : ''}
         <div class="rd-card-foot">${_rdReactions('segment', s.id, s.reactions, s.my_reaction)}${_rdWatch(s.vod_id, q ? q.sec : s.sec)}</div>
@@ -182,8 +198,8 @@ function _rdBrief(s) {
     const q = (s.quotes || [])[0];
     const mentions = (s.mentions || []).map(_rdUser).join(', ');
     const stamp = `<span class="rd-stamp">${_rdStamp(s.sec)}</span>`;
-    return `<article class="rd-brief" id="rd-take-${s.id}">
-        <div class="rd-brief-when">${s.vod_id ? _rdA(videoHref('vod', s.vod_id, s.sec), `<i class="fa-solid fa-play" aria-hidden="true"></i>${stamp}`, 'rd-brief-play', `Watch from ${_rdStamp(s.sec)}`) : stamp}</div>
+    return `<article class="rd-brief" id="rd-take-${s.id}"${_rdViewAttr('take', s)}>
+        <div class="rd-brief-when">${s.vod_id ? _rdA(videoHref('vod', s.vod_id, s.sec), `<i class="fa-solid fa-play" aria-hidden="true"></i>${stamp}`, 'rd-brief-play', `Watch from ${_rdStamp(s.sec)}`) : stamp}${_rdSeen('take', s)}</div>
         <div class="rd-brief-body">
             ${s.topic ? `<div class="rd-brief-chip">${_rdTopicChip(s.topic)}</div>` : ''}
             <h4 class="rd-brief-title">${_rdEsc(s.title)}</h4>
@@ -199,9 +215,9 @@ function _rdIssue(g) {
     const href = `/rundown/e/${g.stream_id}`;
     const e = g.episode;
     const title = (e && e.title) || g.title || `${_rdName(g.user)}'s stream`;
-    const when = g.live ? '<span class="rd-live-tag">Live now</span>' : `<time datetime="${_rdEsc(g.started_at)}">${_rdEsc(_rdDay(g.started_at))}</time>${g.minutes ? ` · ${_rdLength(g.minutes)}` : ''}`;
+    const when = g.live ? '<span class="rd-live-tag">Live now</span>' : _rdWhen(`<time datetime="${_rdEsc(g.started_at)}">${_rdEsc(_rdDay(g.started_at))}${g.minutes ? ` · ${_rdLength(g.minutes)}` : ''}</time>`, 'episode', e && { ...e, stream_id: g.stream_id });
     const more = g.takes_total - g.takes.length;
-    return `<section class="rd-issue${g.live ? ' is-live' : ''}" aria-labelledby="rd-issue-${g.stream_id}">
+    return `<section class="rd-issue${g.live ? ' is-live' : ''}" aria-labelledby="rd-issue-${g.stream_id}"${g.live ? '' : _rdViewAttr('episode', e && { ...e, stream_id: g.stream_id })}>
         <header class="rd-issue-head">${_rdAv(g.user, 44)}<div class="rd-issue-id">
             <p class="rd-issue-meta">${_rdUser(g.user)} · ${when}</p>
             <h3 class="rd-h3" id="rd-issue-${g.stream_id}">${_rdA(href, _rdEsc(title))}</h3>
@@ -316,10 +332,10 @@ async function _rdEpisode(root, id) {
     _rdOwner = d.mine && u ? String(u.username).toLowerCase() : null;
     _rdPreset = u ? { key: 'streamer', value: u.username, label: _rdName(u) } : null;
     const title = e ? e.title : (s.is_live ? `${_rdName(u)} is live` : `${_rdName(u)}'s stream`);
-    root.innerHTML = `<article class="rd-page">
+    root.innerHTML = `<article class="rd-page"${_rdViewAttr('episode', e, 'data-ov-view-open')}>
         <p class="rd-crumbs">${_rdA('/rundown', 'The Rundown')} / ${u ? _rdA(_rdUserHref(u), _rdEsc(_rdName(u))) : ''}</p>
         <header class="rd-page-head rd-ep-head">
-            <div class="rd-ep-who">${_rdAv(u, 56)}<div><span class="rd-kicker">${s.is_live ? '<span class="rd-dot" aria-hidden="true"></span> On air now' : 'Episode'}</span>${e && !d.mine ? _rdAudChip(e) : ''}<p class="rd-by">${_rdUser(u)} · ${_rdEsc(_rdDay(s.started_at))}${e && e.minutes ? ` · ${_rdLength(e.minutes)}` : ''}</p></div></div>
+            <div class="rd-ep-who">${_rdAv(u, 56)}<div><span class="rd-kicker">${s.is_live ? '<span class="rd-dot" aria-hidden="true"></span> On air now' : 'Episode'}</span>${e && !d.mine ? _rdAudChip(e) : ''}<p class="rd-by">${_rdUser(u)} · ${_rdWhen(`${_rdEsc(_rdDay(s.started_at))}${e && e.minutes ? ` · ${_rdLength(e.minutes)}` : ''}`, 'episode', e)}</p></div></div>
             <h1 class="rd-h1">${_rdEsc(title)}</h1>
             ${e && e.logline ? `<p class="rd-deck">${_rdEsc(e.logline)}</p>` : ''}
             ${e ? _rdPicture(e, 'rd-ep-pic-big') : ''}
@@ -764,9 +780,9 @@ function _rdSheetPanel(state) {
 // A take card: the streamer, the topic chip, the title, the quote, the moment and the reactions.
 function _rdTakeResult(s) {
     const q = (s.quotes || [])[0];
-    return '<article class="rd-card rd-take" id="rd-take-' + s.id + '">' +
+    return '<article class="rd-card rd-take" id="rd-take-' + s.id + '"' + _rdViewAttr('take', s) + '>' +
         '<div class="rd-compact-top">' + _rdAv(s.user, 28) + '<span class="rd-compact-who">' + _rdUser(s.user) + '</span>' +
-        (s.topic ? _rdTopicFilter(s.topic) : '') + '<time datetime="' + _rdEsc(s.said_at) + '">' + _rdEsc(_rdAgo(s.said_at)) + '</time>' + _rdWatch(s.vod_id, s.sec) + '</div>' +
+        (s.topic ? _rdTopicFilter(s.topic) : '') + _rdWhen('<time datetime="' + _rdEsc(s.said_at) + '">' + _rdEsc(_rdAgo(s.said_at)) + '</time>', 'take', s) + _rdWatch(s.vod_id, s.sec) + '</div>' +
         '<h3 class="rd-h3">' + _rdEsc(s.title) + '</h3>' +
         (q ? '<blockquote class="rd-quote"><p>“' + _rdEsc(q.text) + '”</p></blockquote>' : '<p class="rd-what">' + _rdEsc(s.what) + '</p>') +
         '<div class="rd-card-foot">' + _rdReactions('segment', s.id, s.reactions, s.my_reaction) + _rdOwnX(s) + '</div>' +
@@ -789,9 +805,9 @@ function _rdEpisodeResult(e, compact = false) {
         ? '<button type="button" class="rd-fold-btn" data-rd-fold="' + e.stream_id + '" data-rd-count="' + hidden + '">More takes (' + hidden + ')</button>' +
           '<div class="rd-fold-more" data-rd-fold-body="' + e.stream_id + '" hidden>' + rest.map(_rdTakeMini).join('') + '</div>'
         : '';
-    return '<article class="rd-card rd-episode" id="rd-episode-' + e.stream_id + '">' +
+    return '<article class="rd-card rd-episode" id="rd-episode-' + e.stream_id + '"' + _rdViewAttr('episode', e) + '>' +
         '<div class="rd-card-top"><span class="rd-kicker">Episode</span>' + _rdAudChip(e) + '<span class="rd-ep-count">' + (e.takes_total || takes.length) + ' take' + ((e.takes_total || takes.length) === 1 ? '' : 's') + '</span>' +
-        '<time datetime="' + _rdEsc(e.aired_at) + '">' + _rdEsc(_rdDay(e.aired_at)) + '</time></div>' +
+        _rdWhen('<time datetime="' + _rdEsc(e.aired_at) + '">' + _rdEsc(_rdDay(e.aired_at)) + '</time>', 'episode', e) + '</div>' +
         _rdPicture(e) +
         '<h3 class="rd-h3">' + _rdA('/rundown/e/' + e.stream_id, _rdEsc(e.title)) + '</h3>' +
         (e.logline ? '<p class="rd-logline">' + _rdEsc(e.logline) + '</p>' : '') +

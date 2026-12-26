@@ -230,6 +230,8 @@ The pages that put many people's items together show Everyone items and nothing 
 
 Who may open one episode: Everyone and Anyone with the link are open to anybody; Specific people is the people on the list; Only me is the streamer.
 
+**Views.** A take (`live:take:<id>`) and an episode (`live:episode:<stream id>`) say how often they were seen, in OpenVibe.Media's one view store (openvibe-shared `ov-views.js`): a card on screen for a second counts once, the episode page counts as opened, and the eye and the number stand beside the time. Only items the read marks `counted` take part: Everyone, a recording that is not stricter, no agent stream kept to its owner, not adults-only (`countedFor` in `server/rundown/read.js`, one query, a failed one counts nothing). The episode page's own audience check has the last word on its episode and takes. A browser that asks not to be tracked sends nothing and still sees the numbers.
+
 ## The recording decides first
 
 An episode is the write-up of one stream, and its VOD is that same stream. They must not disagree in the direction that leaks, so **the recording decides first**.
