@@ -9,7 +9,8 @@
  *   - a hidden amount: a tip alert with no amount in it, never retried on a 5xx;
  *   - a tip paid on PowerChat is not sent back;
  *   - Tips' view is read again right before the send: hidden, reversed or amount hidden since, or a failed read,
- *     sends nothing.
+ *     sends nothing; nor does a supporter gone anonymous (or renamed) since, or a changed amount: the earlier
+ *     public name never leaves.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/tips-events-powerchat.test.js
  */
@@ -132,6 +133,36 @@ const SID = { bob: 'usr_01JAB2C3D4E5F6G7H8J9K0MNB2', ann: 'usr_01JAB2C3D4E5F6G7H
     tips.set(t7, then(view(), () => { throw new Error('Tips answered 503'); }));
     await apply(ready(t7), { read });
     assert.strictEqual(sent.length, 0, 'hidden, reversed, amount hidden since, or a failed re-read: nothing sent');
+
+    // anonymised-before-delivery: the supporter goes Anonymous after the first read; the earlier public name never
+    // leaves, neither on a Vibes tip nor on an amount-hidden alert, nor when Tips still shows the old name with the
+    // anonymous flag set. A changed amount is not sent either.
+    const anon = view({ privacy: { anonymous: true, hide_amount: false, private_message: false }, supporter: null }, { supporter_name: 'Anonymous' });
+    const t8 = `tint_${ulid()}`;
+    tips.set(t8, then(view(), anon));
+    assert.strictEqual(await apply(ready(t8), { read }), 'applied');
+    const t9 = `tint_${ulid()}`;
+    const hiddenAmt = { amount: null, amount_hidden: true };
+    tips.set(t9, then(view({}, hiddenAmt), view({ privacy: { anonymous: true, hide_amount: true, private_message: false }, supporter: null }, { ...hiddenAmt, supporter_name: 'Anonymous' })));
+    await apply(ready(t9), { read });
+    const t10 = `tint_${ulid()}`;
+    tips.set(t10, then(view(), view({ privacy: { anonymous: true, hide_amount: false, private_message: false } })));
+    await apply(ready(t10), { read });
+    const t11 = `tint_${ulid()}`;
+    tips.set(t11, then(view(), view({}, { supporter_name: 'Ann B' })));
+    await apply(ready(t11), { read });
+    const t12 = `tint_${ulid()}`;
+    tips.set(t12, then(view(), view({}, { amount: 200 })));
+    await apply(ready(t12), { read });
+    assert.ok(!sent.some((s) => /Ann/.test(JSON.stringify(s.body))), 'the earlier public name never reaches PowerChat');
+    assert.strictEqual(sent.length, 0, 'anonymised, renamed or a changed amount since the first read: withheld');
+
+    // Still the same public identity on the re-read: it goes as before.
+    const t13 = `tint_${ulid()}`;
+    tips.set(t13, then(view(), view()));
+    await apply(ready(t13), { read });
+    assert.strictEqual(sent.length, 1, 'unchanged since the first read: sent');
+    assert.strictEqual(sent[0].body.tipperName, 'Ann');
 
     quiet('tips events → PowerChat: all checks passed');
     process.exit(0);
