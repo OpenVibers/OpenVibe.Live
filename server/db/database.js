@@ -554,15 +554,23 @@ async function fireStreamLifecycle(kind, streamId) {
     try { await getDb().tx(() => streamLifecycleHook(kind, streamId)); } catch (err) { console.warn(`[Events] stream ${kind} event for ${streamId} not queued:`, err.message); }
 }
 
+// Serialize scene persistence with native and mirrored publications on the
+// same managed slot. Acquire this before writing the part or its binding.
+async function lockManagedStreamPublication(slotId) {
+    // created_at: the mirror copies only a picked category (streaming/category.js pickedCategory), and an old slot's
+    // untouched 'irl' default is told apart by its age.
+    return slotId == null ? undefined : await get(`SELECT id, user_id, ingest_authority, title, description, category,
+        is_nsfw, content_labels, created_at FROM managed_streams WHERE id = ? FOR NO KEY UPDATE`, [slotId]);
+}
+
 async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null, awaitOpenrePublication = false }) {
     const result = await getDb().tx(async () => {
+        // Slot before lifecycle, the order the OpenRestream mirror takes them (lockManagedStreamPublication, then
+        // withBroadcastLifecycle): the reverse order here could deadlock a native start against a mirrored one.
+        const slot = await lockManagedStreamPublication(managed_stream_id || null);
         await lockBroadcastLifecycle(user_id);
         // The live session starts with the slot's creator labels; the AI's suggestions stay on the session.
-        let labels = content_labels;
-        if (!labels && managed_stream_id) {
-            const slot = await get('SELECT content_labels FROM managed_streams WHERE id = ?', [managed_stream_id]);
-            if (slot && slot.content_labels) labels = slot.content_labels;
-        }
+        const labels = content_labels || slot?.content_labels;
         const labelJson = typeof labels === 'string' ? labels : JSON.stringify(labels || { labels: [], suggested: [] });
         const result = await run(
             `INSERT INTO streams (user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels, place_name, place_url, is_live, started_at)
@@ -588,7 +596,7 @@ function pingStreamStarted(userId) {
 
 /**
  * Release a reserved row once actual native media or its signed mirror binding is persisted.
- * Call inside the same transaction, after locking/filling the stream row.
+ * Call inside the same transaction, after locking the slot and filling the stream row.
  * Keep the reservation's origin even after publication (also used for ancestry).
  */
 async function confirmOpenrePublication(streamId, { native = false, afterPublication } = {}) {
@@ -619,10 +627,13 @@ async function noteStreamMedia(streamId, { afterPublication } = {}) {
     if (!Number.isInteger(id) || id <= 0) return false;
     try {
         return await getDb().tx(async () => {
-            const owner = await get('SELECT user_id FROM streams WHERE id = ?', [id]);
+            const owner = await get('SELECT user_id, managed_stream_id, media_seen_at FROM streams WHERE id = ?', [id]);
             if (!owner) return false;
+            if (owner.media_seen_at != null) return 'already';
             // First native media publishes a waiting reservation and can supersede an older part. Serialize it with
+            // scene persistence and mirrored publications on the slot, then (in that order, like the mirror) with
             // broadcast device/event transactions, endings and successor creation under the same lifecycle lock.
+            await lockManagedStreamPublication(owner.managed_stream_id);
             await lockBroadcastLifecycle(owner.user_id);
             // A native rollback can use an unmarked row. If the previous source's End arrived
             // before this payload, its wake skipped this then-empty part. The first payload
@@ -791,6 +802,50 @@ async function getCurrentBroadcastAnnounceStream(streamId) {
         FROM streams s JOIN users u ON u.id = s.user_id
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         WHERE s.id = ? AND ${CURRENT_ANNOUNCE}`, [streamId]);
+}
+// Scene provenance and consent are authoritative at the current stream part, not a cached worker snapshot.
+// `unlisted` is the slot's switch (migration 0078) or the session's kept copy (0079): no AI looks at an unlisted stream.
+async function getCurrentSceneStream(streamId) {
+    return await get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.started_at, s.managed_stream_id,
+            COALESCE(s.broadcast_id, s.id) AS broadcast_id,
+            COALESCE(c.ai_derivation_enabled, 1) AS ai_derivation_enabled,
+            COALESCE(c.ai_derivation_generation, 1) AS ai_derivation_generation,
+            (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted
+        FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+        WHERE s.id = ? AND ${CURRENT_ANNOUNCE}`, [streamId]);
+}
+/**
+ * In one transaction, lock the managed slot before the exact stream and consent, then re-read
+ * the current-part predicate. A newer part can otherwise become public while only the old
+ * stream row is locked. Unbound streams do not share a slot lock.
+ */
+async function lockCurrentSceneStream(streamId, { broadcastId = null, startedAt = null, consentGeneration = null, managedStreamId } = {}) {
+    const eb = broadcastId == null || String(broadcastId).trim() === '' ? null : broadcastId;
+    const es = startedAt == null || String(startedAt).trim() === '' ? null : String(startedAt).trim();
+    const ec = consentGeneration == null || String(consentGeneration).trim() === '' ? null : consentGeneration;
+    const part = await get('SELECT managed_stream_id FROM streams WHERE id = ?', [streamId]);
+    if (!part || (managedStreamId !== undefined && String(part.managed_stream_id) !== String(managedStreamId))) return null;
+    // The slot's lock also holds its unlisted switch (migration 0078) until the commit: an unlisted slot gets no scene.
+    if (part.managed_stream_id != null && !await get('SELECT id FROM managed_streams WHERE id = ? AND NOT COALESCE(unlisted, false) FOR SHARE', [part.managed_stream_id])) return null;
+    const s = await get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.started_at, s.managed_stream_id,
+            COALESCE(s.broadcast_id, s.id) AS broadcast_id
+        FROM streams s
+        WHERE s.id = ? AND s.managed_stream_id IS NOT DISTINCT FROM ?::bigint AND ${CURRENT_ANNOUNCE} AND NOT s.kept_unlisted
+          AND (?::bigint IS NULL OR COALESCE(s.broadcast_id, s.id) = ?::bigint)
+          AND (?::text IS NULL OR ov_ts(s.started_at) = ov_ts(?::text))
+        FOR SHARE`, [streamId, part.managed_stream_id, eb, eb, es, es]);
+    if (!s) return null;
+    const c = await get(`SELECT COALESCE(ai_derivation_enabled, 1) AS ai_derivation_enabled,
+            COALESCE(ai_derivation_generation, 1) AS ai_derivation_generation
+        FROM channels WHERE user_id = ? FOR SHARE`, [s.user_id]);
+    const generation = c ? Number(c.ai_derivation_generation) : 1;
+    if (ec != null && generation !== Number(ec)) return null;
+    return {
+        ...s,
+        ai_derivation_enabled: c ? Number(c.ai_derivation_enabled) : 1,
+        ai_derivation_generation: generation,
+    };
 }
 async function claimBroadcastAnnounce(streamId, { onlyCurrent = false } = {}) {
     return await get(`UPDATE streams AS s SET broadcast_announced_at = ov_now(),
@@ -1099,20 +1154,114 @@ async function endOtherLiveStreamsForSlot(managedStreamId, keepStreamId) {
 }
 
 // ── AI analysis helpers ──────────────────────────────────────
-async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, description, tags = null, thumbnail_url = null, transcript_json = null }) {
+const STREAM_MEMORY_LIVE_MAX_AGE_MS = 5 * 60 * 1000;
+const STREAM_MEMORY_LIVE_FUTURE_SKEW_MS = 60 * 1000;
+function _memoryCapturedAt(value) {
+    if (value === undefined || value === null) return null;
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+    if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString();
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    return null;
+}
+async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, description, tags = null, thumbnail_url = null, transcript_json = null, source = null, live = undefined, captured_at, capturedAt, sceneTags = null, broadcastId = null, startedAt = null, consentGeneration = null, managedStreamId }) {
     // OR IGNORE against idx_stream_memories_moment_unique: re-analysing a stream must not
     // store a second description of a moment already captured.
-    return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url, transcript_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`,
-        [stream_id, user_id, Math.max(0, Math.round(offset_seconds || 0)), description || '',
-         tags ? (typeof tags === 'string' ? tags : JSON.stringify(tags)) : null, thumbnail_url,
-         (transcript_json && typeof transcript_json !== 'string') ? JSON.stringify(transcript_json) : (transcript_json || null)]);
+    let memorySource = source;
+    if (memorySource == null && (live === true || live === 1)) memorySource = 'live';
+    if (memorySource != null) {
+        memorySource = typeof memorySource === 'string' ? memorySource.trim().toLowerCase().slice(0, 40) : null;
+        if (!memorySource) memorySource = null;
+    }
+    const hasCaptured = captured_at !== undefined || capturedAt !== undefined;
+    const rawCaptured = captured_at !== undefined ? captured_at : capturedAt;
+    const capturedValue = _memoryCapturedAt(rawCaptured);
+    const tagsValue = tags ? (typeof tags === 'string' ? tags : JSON.stringify(tags)) : null;
+    const transcriptValue = (transcript_json && typeof transcript_json !== 'string')
+        ? JSON.stringify(transcript_json) : (transcript_json || null);
+    const offsetValue = Math.max(0, Math.round(offset_seconds || 0));
+    const expectBroadcast = broadcastId == null || String(broadcastId).trim() === '' ? null : broadcastId;
+    const expectStart = startedAt == null || String(startedAt).trim() === '' ? null : String(startedAt).trim();
+    const expectConsent = consentGeneration == null || String(consentGeneration).trim() === ''
+        ? null : consentGeneration;
+    const isLiveSource = memorySource === 'live';
+    // A live capture, and a cached capture guarded by the active scene part, commits only while that
+    // exact part (broadcast + start), observation clock, and consent generation still match. A
+    // stopped, replaced or superseded capture inserts zero rows instead of writing an unverified
+    // memory or feeding downstream work.
+    const guarded = isLiveSource || (memorySource === 'cached'
+        && (expectBroadcast != null || expectStart != null || expectConsent != null || managedStreamId !== undefined));
+    if (guarded) {
+        const verifiedTags = isLiveSource && Array.isArray(sceneTags)
+            && sceneTags.every(tag => typeof tag === 'string' && tag.trim())
+            ? JSON.stringify(sceneTags) : null;
+        const insertSql = `INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url,
+                    transcript_json, source, captured_at, scene_tags, scene_broadcast_id)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    CASE WHEN ?::boolean AND COALESCE(c.ai_derivation_enabled, 1) = 1 THEN ?::text ELSE NULL END,
+                    CASE WHEN ?::boolean THEN COALESCE(s.broadcast_id, s.id) ELSE NULL END
+                FROM streams s
+                LEFT JOIN channels c ON c.user_id = s.user_id
+                WHERE s.id = ? AND ${CURRENT_ANNOUNCE}
+                    AND (?::bigint IS NULL OR COALESCE(s.broadcast_id, s.id) = ?::bigint)
+                    AND (?::text IS NULL OR ov_ts(s.started_at) = ov_ts(?::text))
+                    AND (?::bigint IS NULL OR COALESCE(c.ai_derivation_generation, 1) = ?::bigint)
+                    AND (?::boolean IS NOT TRUE OR ?::text IS NULL OR ov_ts(s.started_at) <= ov_ts(?::text))
+                ON CONFLICT DO NOTHING RETURNING id`;
+        const insertParams = [
+            stream_id, user_id, offsetValue, description || '', tagsValue, thumbnail_url, transcriptValue,
+            memorySource, capturedValue, isLiveSource, verifiedTags, isLiveSource, stream_id,
+            expectBroadcast, expectBroadcast, expectStart, expectStart, expectConsent, expectConsent,
+            isLiveSource, capturedValue, capturedValue,
+        ];
+        return await tx(async () => {
+            // Slot -> part -> consent, before the INSERT takes a foreign-key lock on the
+            // stream. Otherwise a mirror holding the slot and ending this part can deadlock.
+            const locked = await lockCurrentSceneStream(stream_id, {
+                broadcastId: expectBroadcast, startedAt: expectStart, consentGeneration: expectConsent, managedStreamId,
+            });
+            if (!locked) return { changes: 0, rows: [], lastInsertRowid: null };
+            return await run(insertSql, insertParams);
+        });
+    }
+    const params = [stream_id, user_id, offsetValue, description || '', tagsValue, thumbnail_url, transcriptValue, memorySource];
+    if (hasCaptured) params.push(capturedValue);
+    return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url, transcript_json, source, captured_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${hasCaptured ? '?' : 'ov_now()'}) ON CONFLICT DO NOTHING RETURNING id`, params);
+}
+async function setStreamMemoryThumbnail(memoryId, thumbnailUrl, { streamId = null } = {}) {
+    if (streamId != null) {
+        return await run('UPDATE stream_memories SET thumbnail_url = ? WHERE id = ? AND stream_id = ?', [thumbnailUrl || null, memoryId, streamId]);
+    }
+    return await run('UPDATE stream_memories SET thumbnail_url = ? WHERE id = ?', [thumbnailUrl || null, memoryId]);
 }
 async function getStreamMemories(streamId) {
     return await all('SELECT * FROM stream_memories WHERE stream_id = ? ORDER BY offset_seconds ASC', [streamId]);
 }
 async function getLatestStreamMemory(streamId) {
     return await get('SELECT * FROM stream_memories WHERE stream_id = ? ORDER BY offset_seconds DESC LIMIT 1', [streamId]);
+}
+/**
+ * Latest verified scene in the current live part. Match the observation's broadcast and capture
+ * time rather than its commit/offset. The general latest-by-offset reader above is unchanged.
+ */
+async function getLatestLiveStreamMemory(streamId, { maxAgeMs = STREAM_MEMORY_LIVE_MAX_AGE_MS, nowMs = Date.now(), maxFutureMs = STREAM_MEMORY_LIVE_FUTURE_SKEW_MS } = {}) {
+    let now = Number(nowMs);
+    if (!Number.isFinite(now)) now = Date.now();
+    let age = Number(maxAgeMs);
+    if (!Number.isFinite(age) || age < 0) age = STREAM_MEMORY_LIVE_MAX_AGE_MS;
+    let future = Number(maxFutureMs);
+    if (!Number.isFinite(future) || future < 0) future = STREAM_MEMORY_LIVE_FUTURE_SKEW_MS;
+    const from = new Date(now - age).toISOString();
+    const to = new Date(now + future).toISOString();
+    return await get(`SELECT m.* FROM stream_memories m JOIN streams s ON s.id = m.stream_id
+        LEFT JOIN channels c ON c.user_id = s.user_id
+        WHERE m.stream_id = ? AND m.source = 'live' AND m.scene_tags IS NOT NULL
+          AND ${CURRENT_ANNOUNCE} AND COALESCE(c.ai_derivation_enabled, 1) = 1
+          AND m.scene_broadcast_id = COALESCE(s.broadcast_id, s.id)
+          AND ov_ts(m.captured_at) >= ov_ts(s.started_at)
+          AND ov_ts(m.captured_at) >= ov_ts(?::text)
+          AND ov_ts(m.captured_at) <= ov_ts(?::text)
+        ORDER BY ov_ts(m.captured_at) DESC, m.id DESC LIMIT 1`, [streamId, from, to]);
 }
 // AI text shown publicly is one paragraph of prose: a model that answered with a
 // list, headings or bold labels ("- Streamer handle: x (@x).") has its headings
@@ -5242,8 +5391,8 @@ module.exports = {
     getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getCurrentViewerDirectorStream, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
-    addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
+    createStream, noteStreamMedia, confirmOpenrePublication, lockManagedStreamPublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentSceneStream, getCurrentPublishedStyleBroadcast, getCurrentViewerDirectorStream, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    addStreamMemory, setStreamMemoryThumbnail, lockCurrentSceneStream, getStreamMemories, getLatestStreamMemory, getLatestLiveStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     holdOverviewReview, getHeldReviewsWithoutFlag, getHeldReviews, getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,

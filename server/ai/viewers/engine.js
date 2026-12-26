@@ -24,6 +24,7 @@ const mention = require('./mention');
 const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
 const { createRefusalBackoff } = require('./refusal');
+const { createSceneMomentSource } = require('./scene-moments');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
@@ -166,6 +167,8 @@ class AiViewersEngineV3 {
     async _killSwitch() { const v = await db.getSetting('ai_viewers_enabled'); return v === false || v === 'false' || v === 0 || v === '0'; }
     /** The global Kill switch, failing closed if its setting cannot be read. */
     async _killActive() { try { return await this._killSwitch(); } catch { return true; } }
+    /** The worker's own scene-change producer (its baseline leaves with the worker). */
+    _sceneSource(w) { return w.scenes || (w.scenes = createSceneMomentSource()); }
     /** Whether this exact worker still owns its stream slot. */
     _isCurrent(w) { return !!w && !w.stopped && this.workers.get(w.streamId) === w; }
     /** Stop only the worker we still own (a delayed old result never stops a replacement). */
@@ -789,13 +792,19 @@ class AiViewersEngineV3 {
             });
             if (!await this._stillOwned(w)) return;
             const awaiting = tail.threads.some(t => t.awaiting);
-            const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
+            // A new memory row is not a new picture: the vision pass writes one every capture, the same scene included.
+            // Only the scene producer's cue (scene-moments.js: the live frame's description and tags changed since the
+            // last one this worker saw, the first one a silent baseline) invites a reaction. Asked only while the tail
+            // carries a memory, so 'see' off or resting (context.seenBlock) never looks.
+            const sceneChanged = !!(s.react_to_scene_changes && tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId
+                && await this._sceneSource(w).poll(w.stream));
+            if (!await this._stillOwned(w)) return;
             const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
             const changed = tail.hash !== w.lastVolatileHash;
             if (!changed && !w.intents.length && !awaiting && !sceneChanged) { this._logSkip(w, 'nothing new'); return; }
             if (!tail.delta.newChat && !tail.delta.speechLines && !w.intents.length && !awaiting && !sceneChanged && w.scheduler.pending()) { this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
-            if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
+            if (tail.delta.memoryId) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
             if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
             if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;

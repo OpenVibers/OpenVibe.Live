@@ -151,13 +151,15 @@ async function overviewShown(userId) {
 }
 
 /**
- * Express: a picture under /data/ai-moments/<stream>/<offset>.jpg leaves with its stream. Only that exact shape passes:
- * the static server after it decodes the path and resolves `..` inside its root, so `/71/../72/20.jpg` (or `%2e%2e`,
- * `%2f`) would be checked as stream 71 and serve stream 72's picture (2026-12-23 review). Every frame is named so
- * (ai/stream-memory-job.js), so nothing else is ever served here.
+ * Express: a picture under /data/ai-moments/<stream>/<file> leaves with its stream. Only the two exact names a frame
+ * has pass: <offset>.jpg (older moments) and <offset>-<uuid>.jpg (ai/stream-memory-job.js names each capture so, one
+ * file per capture). The static server after it decodes the path and resolves `..` inside its root, so `/71/../72/20.jpg`
+ * (or `%2e%2e`, `%2f`) would be checked as stream 71 and serve stream 72's picture (2026-12-23 review); neither name
+ * holds a dot, a slash or a percent sign, so nothing else is ever served here.
  */
+const PICTURE = /^\/(\d+)\/\d+(?:-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jpg$/;
 async function pictureGate(req, res, next) {
-    const m = /^\/(\d+)\/\d+\.jpg$/.exec(req.path);
+    const m = PICTURE.exec(req.path);
     if (m && !(await isHidden(m[1]).catch(() => true))) return next();
     res.set('Cache-Control', 'no-store');
     return res.status(404).end();

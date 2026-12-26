@@ -300,8 +300,20 @@ console.warn = () => {};
     assert.ok(/db\.withActiveBroadcastPart\(stream\.id, stream\.user_id/.test(routes) && /broadcastEvents\.allow\(broadcastKey, event\.kind\)/.test(routes), 'event ownership, device write and quota claim run under the active-part transaction');
     assert.ok(!/setBroadcastDeviceIfActive\(|isActiveBroadcastPart\(/.test(routes), 'no separate active-part check or device write remains in the routes');
     assert.ok(/lockBroadcastLifecycle\(user_id\)/.test(database) && /lockBroadcastLifecycle\(owner\.user_id\)/.test(database), 'stream start and end take the same lifecycle lock as active-part writes');
-    assert.ok(/const owner = await get\('SELECT user_id FROM streams WHERE id = \?', \[id\]\);/.test(database.slice(database.indexOf('async function noteStreamMedia'), database.indexOf('async function endStream')))
+    assert.ok(/const owner = await get\('SELECT user_id(, [a-z_]+)* FROM streams WHERE id = \?', \[id\]\);/.test(database.slice(database.indexOf('async function noteStreamMedia'), database.indexOf('async function endStream')))
         && /lockBroadcastLifecycle\(owner\.user_id\)/.test(database.slice(database.indexOf('async function noteStreamMedia'), database.indexOf('async function endStream'))), 'first native media takes the lifecycle lock before publishing or superseding a part');
+    {
+        // The slot row lock (scene fence) and the lifecycle lock are taken in one order everywhere: slot first, as the
+        // OpenRestream mirror's started path does. A native start or first media taking them the other way round could
+        // deadlock against a mirrored publication on the same slot (PGlite serializes, so only the order shows it here).
+        const mirrorSrc = require('fs').readFileSync(require('path').join(__dirname, '../server/openre/mirror.js'), 'utf8');
+        const body = (src, from, to) => src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
+        const slotFirst = (src) => src.indexOf('lockManagedStreamPublication(') >= 0
+            && src.indexOf('lockManagedStreamPublication(') < src.search(/lockBroadcastLifecycle\(|withBroadcastLifecycle\(/);
+        assert.ok(slotFirst(body(database, 'async function createStream', 'function pingStreamStarted')), 'stream start locks the slot before the lifecycle');
+        assert.ok(slotFirst(body(database, 'async function noteStreamMedia', 'async function endStream')), 'first native media locks the slot before the lifecycle');
+        assert.ok(slotFirst(body(mirrorSrc, "if (type === 'openre.session.started')", 'const rowProtocol')), 'a mirrored start locks the slot before the lifecycle');
+    }
     assert.ok(/const CURRENT_INGEST = CURRENT_SLOT_PART;/.test(database) && /const CURRENT_ANNOUNCE = `\$\{CURRENT_SLOT_PART\}/.test(database), 'native ingest admits an eligible waiting reservation while announcements still wait for publication');
     assert.ok(/resolveStreamBroadcastId\(stream/.test(routes) && !/fall back to the stream row/.test(routes), 'a transient identity lookup does not fall back to a row key for writes');
     assert.ok(/broadcast_device_pending/.test(routes) && /proof && proof\.awaiting/.test(routes), 'attachBroadcastDevice marks an awaiting OpenRestream predecessor as a pending device baseline');

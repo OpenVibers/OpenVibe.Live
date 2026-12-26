@@ -27,6 +27,7 @@ const db = require('../server/db/database');
     await db.ensureChannel(61);
     const channel = await db.getChannelByUserId(61);
     const pictures = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-private-ai-'));
+    const FRAME_UUID = '3f2b8c1e-9a4d-4e7b-8c21-5d6f7a8b9c0d';
     const stream = async (title, vodId) => {
         const id = Number((await db.createStream({ user_id: 61, channel_id: channel.id, title, protocol: 'rtmp' })).lastInsertRowid);
         if (title !== 'LIVE NOW') await db.endStream(id);
@@ -35,6 +36,8 @@ const db = require('../server/db/database');
             [id, `MEMORY OF ${title}`, '[]', `/data/ai-moments/${id}/20.jpg`, JSON.stringify([{ start: 1, end: 4, text: `WORDS OF ${title}` }])]);
         fs.mkdirSync(path.join(pictures, String(id)));
         fs.writeFileSync(path.join(pictures, String(id), '20.jpg'), 'jpeg');
+        // The name stream-memory-job gives a new capture's frame: <offset>-<uuid>.jpg.
+        fs.writeFileSync(path.join(pictures, String(id), `20-${FRAME_UUID}.jpg`), 'jpeg');
         return id;
     };
     const ids = {
@@ -99,11 +102,17 @@ const db = require('../server/db/database');
     for (const key of HIDDEN) {
         const t = await get(`/api/chat-ai/transcript/${ids[key]}`), p = await get(`/data/ai-moments/${ids[key]}/20.jpg`);
         assert.deepStrictEqual([JSON.parse(t.text), p.status, t.cache, p.cache], [{ streamId: ids[key], vodId: null, parts: [], segments: [], events: [], coverageSec: 0 }, 404, 'no-store', 'no-store'], key);
+        const n = await get(`/data/ai-moments/${ids[key]}/20-${FRAME_UUID}.jpg`);
+        assert.deepStrictEqual([n.status, n.cache], [404, 'no-store'], `${key}: a new capture's frame leaves with its stream too`);
     }
     for (const key of SHOWN) {
         const t = await get(`/api/chat-ai/transcript/${ids[key]}`), p = await get(`/data/ai-moments/${ids[key]}/20.jpg`);
         assert.deepStrictEqual([t.status, p.status, t.text.includes('WORDS')], [200, 200, true], key);
         assert.ok(/max-age=300\b/.test(p.cache) && !/immutable/.test(p.cache), 'no cache keeps a picture for a month');
+        // A new capture's frame (review of d0f417b4, point 1: every one answered 404).
+        const n = await get(`/data/ai-moments/${ids[key]}/20-${FRAME_UUID}.jpg`);
+        assert.deepStrictEqual([n.status, n.text], [200, 'jpeg'], `${key}: a new capture's frame is served`);
+        assert.ok(/max-age=300\b/.test(n.cache) && !/immutable/.test(n.cache), 'nor a new capture\'s');
     }
     const unknown = await get('/api/chat-ai/transcript/999999');
     assert.deepStrictEqual([unknown.status, JSON.parse(unknown.text).segments], [200, []], 'an unknown stream');
@@ -116,9 +125,14 @@ const db = require('../server/db/database');
         }).on('error', reject);
     });
     assert.strictEqual((await rawGet(`/data/ai-moments/${ids.open}/20.jpg`)).status, 200, 'the plain path still serves');
+    assert.strictEqual((await rawGet(`/data/ai-moments/${ids.open}/20-${FRAME_UUID}.jpg`)).status, 200, 'and a new capture\'s');
     for (const p of [`${ids.open}/../${ids.closed}/20.jpg`, `${ids.open}/%2e%2e/${ids.closed}/20.jpg`, `${ids.open}/%2E%2E/${ids.closed}/20.jpg`,
         `${ids.open}/..%2f${ids.closed}%2f20.jpg`, `${ids.open}/./../${ids.closed}/20.jpg`, `${ids.open}/x/../../${ids.closed}/20.jpg`,
-        `${ids.open}%2f..%2f${ids.closed}/20.jpg`, `${ids.open}/20.jpg/../../${ids.closed}/20.jpg`, `${ids.open}/../${ids.live}/../${ids.closed}/20.jpg`]) {
+        `${ids.open}%2f..%2f${ids.closed}/20.jpg`, `${ids.open}/20.jpg/../../${ids.closed}/20.jpg`, `${ids.open}/../${ids.live}/../${ids.closed}/20.jpg`,
+        `${ids.open}/../${ids.closed}/20-${FRAME_UUID}.jpg`, `${ids.open}/%2e%2e/${ids.closed}/20-${FRAME_UUID}.jpg`,
+        // Only the exact two names: no other suffix, no capitals, no short or long uuid, no dotted name.
+        `${ids.open}/20-${FRAME_UUID.toUpperCase()}.jpg`, `${ids.open}/20-${FRAME_UUID.slice(1)}.jpg`, `${ids.open}/20-${FRAME_UUID}0.jpg`,
+        `${ids.open}/20-x.jpg`, `${ids.open}/20-.jpg`, `${ids.open}/-${FRAME_UUID}.jpg`, `${ids.open}/20-${FRAME_UUID}.jpg.jpg`, `${ids.open}/.frame-x/frame.jpg`]) {
         const r = await rawGet(`/data/ai-moments/${p}`);
         assert.deepStrictEqual([r.status, r.text, r.cache], [404, '', 'no-store'], p);
     }

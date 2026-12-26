@@ -121,14 +121,24 @@ function _payer(payer, gate = null) {
  * guard is the requester's check (stream-memory-job's 'see'), awaited by the run right before its request leaves, after
  * the frame's conversion and the service token: a frame withdrawn while it was converted never reaches OpenVibe.AI.
  */
-async function analyzeStreamFrame(image, payer = null, { guard = null } = {}) {
+async function analyzeStreamFrame(image, payer = null, { includeSceneTags = false, guard = null } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
     const pay = _payer(payer, guard);
     if (!await pay.ready()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
     const o = img ? await pay.spend((settled, slot) => aiService.structured('live.stream.describe_frame', { image: img }, { ...pay.opts('stream_memory', 'vision', slot), onSettled: settled }), 'vision') : null;
-    return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
+    if (!o || !o.description) return null;
+    const result = { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' };
+    if (includeSceneTags) {
+        // The legacy workflow tags are clipped and sometimes inferred from malformed model output.
+        // Only an explicitly validated complete set is scene evidence. Older, malformed or
+        // truncated output is unknown, even if it carries an empty/partial array.
+        const raw = o.scene_tags;
+        result.sceneTags = o.scene_tags_status === 'valid' && Array.isArray(raw) && raw.every(tag => typeof tag === 'string')
+            ? require('./viewers/scene-moments').normalizeTags(raw) : null;
+    }
+    return result;
 }
 
 /** Fixed category taxonomy the AI picks from (matches the go-live selector). */
