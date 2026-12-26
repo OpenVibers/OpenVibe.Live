@@ -189,7 +189,8 @@ function fakeClock(seed) {
     };
     return {
         now: () => ms, size: () => tasks.size, add: (at, fn) => put(fn, at - ms, []),
-        globals: { Date: FakeDate, Math: math,
+        // Monotonic time follows the same virtual clock, so elapsed bounds stay deterministic.
+        globals: { Date: FakeDate, Math: math, performance: Object.freeze({ now: () => ms, timeOrigin: EPOCH }),
             setTimeout: (fn, delay, ...args) => put(fn, delay, args), clearTimeout: clear,
             setInterval: (fn, delay, ...args) => put(fn, delay, args, Math.max(1, Number(delay) || 1)), clearInterval: clear },
         async until(end) {
@@ -253,6 +254,9 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
         isAiDerivationEnabled: async () => true,
+        // The replay's broadcast stays current; an offline fixture never consents to live Chat style reads.
+        getCurrentViewerDirectorStream: async (id, userId) => Number(id) === stream.id && Number(userId) === stream.user_id
+            ? { id: stream.id, started_at: stream.started_at, broadcast_id: null, style_allowed: false } : null,
         getLatestStreamMemory: async () => { memoryReads++; return memories.at(-1) || null; },
         getTimeline: async (_sid, { from = 0, to = Infinity, limit = 80 } = {}) =>
             timeline.filter((e) => e.start_sec >= from && e.start_sec <= to).slice(-limit),
@@ -269,6 +273,9 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         ['server/db/database.js', db],
         ['server/chat/chat-reads.js', { channelMaxIdPeek: zero, channelMaxId: zero,
             channelMessagesPeek: (_uid, limit = 40) => chat.slice(-limit), firstChatPeek: no }],
+        ['server/chat/chat-client.js', { readViewerStyleMessages: async () => {
+            denied.push('chat.readViewerStyleMessages'); throw new Error('Replay forbids live Chat reads');
+        } }],
         ['server/chat/insight-client.js', { peekGlobal: () => null, peekUser: () => null, peekAnon: () => null, peekRelay: () => null }],
         ['server/ai/viewers/roster.js', { ensureRoster: async () => bots }],
         ['server/ai/viewers/budget.js', { status: async () => ({ active: true, mode: 'normal' }), byoProvider: no }],
@@ -325,7 +332,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const permitted = new Set([
         'server/ai/viewers/engine.js', 'server/ai/viewers/director.js', 'server/ai/viewers/mention.js',
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
-        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
+        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/style-guide.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
         'server/streaming/category.js',
     ]);
@@ -344,6 +351,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         modules.set(file, mod);
         const req = (name) => {
             if (name === 'crypto' || name === 'node:crypto') return crypto;
+            if (name === 'perf_hooks' || name === 'node:perf_hooks') return { performance: clock.globals.performance };
             if (!name.startsWith('.')) { denied.push(name); throw new Error('Replay refuses dependency ' + name); }
             const candidate = path.posix.normalize(path.posix.join(path.posix.dirname(file), name));
             const resolved = [candidate, candidate + '.js', candidate + '/index.js'].find((f) => mocked.has(f) || permitted.has(f));
@@ -429,4 +437,4 @@ if (require.main === module) {
         console.log(JSON.stringify(report, null, 2));
     })().catch((err) => { console.error(err.message); process.exitCode = 1; });
 }
-module.exports = { validateFixture, measure, runReplay };
+module.exports = { validateFixture, measure, runReplay, fakeClock };
