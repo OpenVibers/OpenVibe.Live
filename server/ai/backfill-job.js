@@ -32,11 +32,24 @@ async function _gone(kind, id, err) {
 
 // Resolve Media metadata for a state row ({id} = Media id). Returns a vod/clip-shaped
 // object the ai-analysis functions understand, or null (→ retry later; a 404 drops the row).
+// A recording or clip of an unlisted slot (migration 0078) costs no AI, however its row came to be here (a trimmed clip, a
+// slot unlisted after the recording was queued). It steps out of the queues for a day, so it never holds up what is behind
+// it; a slot listed again gets its AI at the next look. A read that fails is asked again in ten minutes, not paid for.
+async function _unlisted(kind, id, item) {
+    const sid = Number(item.stream_id);
+    if (!(sid > 0)) return false;
+    const hidden = await db.isStreamUnlisted(sid).catch(() => null);
+    if (hidden === false) return false;
+    const wait = kind === 'vod' ? db.setVodTranscriptStatus : db.setClipTranscriptStatus;
+    try { await wait(id, 'retry', db.UNLISTED_WAIT, hidden ? 24 * 60 : 10); } catch { /* asked again next time */ }
+    return true;
+}
 async function _vodMeta(row) {
     try {
         const v = await media.getVod(row.id);
         if (!v) return null;
         if (v.status && String(v.status) === 'recording') return null; // still growing
+        if (await _unlisted('vod', row.id, v)) return null;
         return { ...v, id: row.id, duration_seconds: v.duration_seconds ?? v.duration ?? 0 };
     } catch (e) { await _gone('vod', row.id, e).catch(() => {}); return null; }
 }
@@ -49,6 +62,7 @@ async function _clipMeta(row) {
             try { await db.setClipTranscriptStatus(row.id, 'retry', 'the clip is being cut', 5); } catch { /* */ }
             return null;
         }
+        if (await _unlisted('clip', row.id, c)) return null;
         return { ...c, id: row.id, duration_seconds: c.duration_seconds ?? c.duration ?? 0 };
     } catch (e) { await _gone('clip', row.id, e).catch(() => {}); return null; }
 }
@@ -59,6 +73,9 @@ async function tick() {
     try {
         let anyLive = false;
         try { anyLive = ((db.getLiveStreams && await db.getLiveStreams()) || []).length > 0; } catch { /* */ }
+        // A refused summary is held on its AI state row (migration 0088); a queue row its analysis could not write is
+        // written here, from the hold, without analysing anything again.
+        try { await require('../admin/transcript-flags').repairSummaryReviews(20); } catch (e) { console.warn('[AI backfill] summary review queue:', e.message); }
         if (remote.enabled()) {
             for (const [kind, metadata] of [['vod', _vodMeta], ['clip', _clipMeta]]) {
                 try {

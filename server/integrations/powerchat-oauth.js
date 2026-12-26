@@ -259,7 +259,9 @@ async function getValidAccessToken(userId, { force = false } = {}) {
 // terminal. `retry: false` disables the 429/5xx loop for callers that must not block.
 const retryPolicy = require('./powerchat-retry');
 const _rateWarned = new Map(); // `${userId}:${path}` → last warn (1/min so a burst logs once)
-async function apiRequest(userId, { method = 'GET', path, username, body, query, root = false, idempotent = true, retry = true } = {}) {
+// guard: the caller's own check, awaited right before every attempt leaves (the first, the 401 retry, each backoff
+// retry); when it refuses or throws, nothing is sent and the call rejects with err.refused (not an API error).
+async function apiRequest(userId, { method = 'GET', path, username, body, query, root = false, idempotent = true, retry = true, guard = null } = {}) {
     const c = await getConfig();
     const conn = await db.getPowerchatConnection(userId);
     const uname = username || (conn && conn.powerchat_username) || c.sandboxUsername;
@@ -273,6 +275,11 @@ async function apiRequest(userId, { method = 'GET', path, username, body, query,
     // generation") force a token refresh and retry exactly once.
     const attempt = async (force) => {
         const token = await getValidAccessToken(userId, { force });
+        if (guard) {
+            let ok = false;
+            try { ok = !!await guard(); } catch { ok = false; }
+            if (!ok) { const e = new Error('PowerChat request withdrawn before it was sent'); e.refused = true; throw e; }
+        }
         const res = await fetch(url, {
             method,
             headers: {
@@ -323,7 +330,7 @@ async function fetchProfile(userId, username) {
 
 // ── Self-diagnosis: GET /me ──────────────────────────────────────────────────
 // Needs no scope. Returns the streamer the token belongs to and the scopes ACTUALLY
-// granted — the grant is the truth; the dashboard's registered-scope list is only the
+// granted (null when the answer carries no scope list at all, which is not an empty grant) — the grant is the truth; the dashboard's registered-scope list is only the
 // ceiling. The #1 integration failure ("registered a scope but never REQUESTED it in
 // /oauth/authorize", or a streamer switching a capability off later) shows up only
 // here — every intake call just 403s.
@@ -337,7 +344,8 @@ async function fetchMe(userId) {
         displayName: d.displayName || null,
         tipPageUrl: d.tipPageUrl || null,
         appId: d.appId || null,
-        scopes: _scopeList(d.scopes),
+        // null = PowerChat named no scope list (unknown); [] = it named an empty grant.
+        scopes: d.scopes == null ? null : _scopeList(d.scopes),
     };
 }
 // Normalize a scope set from a space/comma-delimited string or an array.

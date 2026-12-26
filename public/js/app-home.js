@@ -62,7 +62,8 @@ async function apiSWR(path, onData, { ttl = 120000, onFresh, isCurrent, cachePat
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
     if (cached && (cached.v !== _SWR_SCHEMA || typeof cached.at !== 'number' || !cached.d)) cached = null;
     const fresh = cached && (Date.now() - (cached.at || 0)) < ttl;
-    if (fresh) { try { onData(cached.d, true); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
+    // The third argument is when the kept answer was received, for data that says how long it may be shown (AI moments).
+    if (fresh) { try { onData(cached.d, true, cached.at); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
     try {
         const live = await api(path);
         if (isCurrent && !isCurrent()) return;
@@ -706,21 +707,54 @@ function _renderHeroStats(stats) {
  * backs off when a request fails so a server having a bad minute does not get hammered.
  */
 let _heroStatsTimer = null, _heroStatsBackoff = 0;
+const HERO_CHAT_COUNT_KEYS = ['weeklyActive', 'chatMessages', 'prevWeeklyActive'];
 function _acceptHeroStatsResult(view, request) {
     if (!_heroSlogansCurrent(view) || request <= view.statsApplied) return false;
     view.statsApplied = request;
     return true;
 }
 
-function _markHeroChatStatsStale(wrap, stale) {
+function _heroStatsObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function _rememberHeroChatStats(view, stats, latest) {
+    const outages = HERO_CHAT_COUNT_KEYS.filter(key => {
+        const value = stats[key];
+        return !Object.hasOwn(stats, key) || (value !== null && !Number.isFinite(value))
+            || (Array.isArray(stats.chatCountOutages) && stats.chatCountOutages.includes(key));
+    });
+    for (const key of HERO_CHAT_COUNT_KEYS) {
+        if (!outages.includes(key) && (latest || !Object.hasOwn(view.chatCounts, key))) {
+            view.chatCounts[key] = stats[key];
+        }
+    }
+    if (!outages.includes('chatMessages') && Object.hasOwn(stats.recent || {}, 'messages')
+        && (latest || view.recentMessages === undefined)) {
+        view.recentMessages = stats.recent.messages;
+    }
+    if (latest) view.chatCountOutages = outages;
+}
+
+function _setHeroStatDelta(wrap, key, html) {
+    wrap.querySelectorAll(`[data-stat="${key}"]`).forEach(chip => {
+        const pill = chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)');
+        if (!html) pill?.remove();
+        else if (!pill) chip.insertAdjacentHTML('beforeend', html);
+        else if (pill.outerHTML !== html) pill.outerHTML = html;
+    });
+}
+
+function _markHeroChatStatsStale(wrap, outages) {
     const suffix = ' — last confirmed count';
     wrap?.querySelectorAll('[data-stat="weeklyActive"], [data-stat="chatMessages"]').forEach(chip => {
         const number = chip.querySelector('.hero-stat-num');
-        const mark = stale && !!number && number.textContent !== '—';
+        const mark = outages.includes(chip.getAttribute('data-stat')) && !!number && number.textContent !== '—';
         if (mark === chip.hasAttribute('data-stat-stale')) return;
         chip.toggleAttribute('data-stat-stale', mark);
         const label = chip.getAttribute('aria-label');
         if (mark) {
+            chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
             chip.insertAdjacentHTML('beforeend', '<span class="hero-stat-delta is-flat hero-stat-stale-note" title="Last confirmed count">Stale</span>');
             if (label) chip.setAttribute('aria-label', label + suffix);
         } else {
@@ -744,31 +778,29 @@ function _startHeroStatsLive() {
         const next = (ms) => { if (_heroStatsTimer === timer) schedule(ms); };
         try {
             const d = await api('/home/stats-live?chat=fresh');
-            if (!d || !Object.hasOwn(d, 'chatMessages')) throw new Error('Missing live stats');
+            if (!_heroStatsObject(d)) throw new Error('Missing live stats');
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
             _heroStatsBackoff = 0;
-            const counts = _heroChatStats(d);
-            view.liveStats = counts;
-            view.statsStale = false;
-            _markHeroChatStatsStale(wrap, false);
+            view.liveStats = d;
+            _rememberHeroChatStats(view, d, true);
+            const counts = { ...d, ...view.chatCounts };
+            const outages = view.chatCountOutages;
 
             // Deltas move too — refresh them in place rather than rebuilding the chip.
             const DELTA_FOR = {
                 users: counts.recent?.users, anons: counts.recent?.anons,
-                chatMessages: counts.recent?.messages,
                 streamers: counts.recent?.streamers,
                 liveSessions: counts.recent?.sessions,
                 hoursWatched: counts.recent?.hoursWatched,
             };
             // Keep the same chip and focus in both views. One unknown window hides the comparison
             // without hiding a verified count; a later complete pair can restore the pill.
-            const comparison = _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
-            wrap.querySelectorAll('[data-stat="weeklyActive"]').forEach(chip => {
-                const pill = chip.querySelector('.hero-stat-delta');
-                if (!comparison) pill?.remove();
-                else if (!pill) chip.insertAdjacentHTML('beforeend', comparison);
-                else if (pill.outerHTML !== comparison) pill.outerHTML = comparison;
-            });
+            const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
+                ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+            _setHeroStatDelta(wrap, 'weeklyActive', comparison);
+            const messageDelta = outages.includes('chatMessages') || !Number.isFinite(counts.chatMessages)
+                ? '' : _heroRecentDeltaHTML(view.recentMessages);
+            _setHeroStatDelta(wrap, 'chatMessages', messageDelta);
             // The two instantaneous readings are re-rendered whole: their pill is a percentage
             // against a moving baseline, not a running total, so patching one number isn't enough.
             const cc = d.concurrency || {};
@@ -782,12 +814,13 @@ function _startHeroStatsLive() {
                 });
             }
             for (const [key, rec] of Object.entries(DELTA_FOR)) {
+                if (outages.includes(key)) continue;
                 const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
                 if (!html) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
             }
             for (const [key, value] of Object.entries(counts)) {
-                if (key === 'recent') continue;
+                if (key === 'recent' || key === 'chatCountOutages' || outages.includes(key)) continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
                     if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
                         delete el.dataset.n;
@@ -795,7 +828,7 @@ function _startHeroStatsLive() {
                         el.classList.remove('ovnum', 'is-up', 'is-down');
                         el.setAttribute('aria-label', 'Unavailable');
                         if (el.textContent !== '—') el.textContent = '—';
-                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta')?.remove();
+                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
                         return;
                     }
                     el.removeAttribute('aria-label');
@@ -804,6 +837,7 @@ function _startHeroStatsLive() {
                     el.dataset.n = String(value);
                 });
             }
+            _markHeroChatStatsStale(wrap, outages);
             // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
             // disclosure follow the same poll, not just the first render.
             const aiNow = Number(d.aiViewersNow) || 0;
@@ -824,8 +858,8 @@ function _startHeroStatsLive() {
             next(BASE);
         } catch {
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
-            view.statsStale = true;
-            _markHeroChatStatsStale(wrap, true);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(wrap, view.chatCountOutages);
             _heroStatsBackoff = Math.min(6, _heroStatsBackoff + 1);
             next(BASE * (1 + _heroStatsBackoff));
         }
@@ -967,9 +1001,10 @@ function renderHeroBackground(media, moments) {
 
 function renderHeroCollage(media) {
     const wrap = document.getElementById('hero-collage');
-    if (!wrap || !Array.isArray(media) || !media.length) return;
+    if (!wrap || !Array.isArray(media)) return;
     if (_heroCollageTimer) { clearInterval(_heroCollageTimer); _heroCollageTimer = null; }
     wrap.innerHTML = '';
+    if (!media.length) return;   // nothing left to show (the last moment retired): no card stays from before
     const reduce = window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off');
     const w = window.innerWidth || 1200;
     const count = Math.min(media.length, w < 640 ? 5 : w < 1024 ? 8 : 12);
@@ -1116,21 +1151,13 @@ function _applyHeroSlogans(view, input) {
     return true;
 }
 
-function _heroChatStats(stats) {
-    return {
-        ...stats,
-        weeklyActive: stats.weeklyActive ?? null,
-        prevWeeklyActive: stats.prevWeeklyActive ?? null,
-        chatMessages: stats.chatMessages ?? null,
-    };
-}
-
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
     const view = _heroSloganView = {
-        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null, statsStale: false,
+        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null,
+        chatCounts: {}, chatCountOutages: [], recentMessages: undefined,
         loading: true, clock: null, retry: null, overdue: null,
     };
     _mountHeroCopy(view);
@@ -1142,10 +1169,11 @@ async function loadHeroData() {
     // The cached collage can paint immediately. Stats from an earlier visit must
     // not override this page's confirmed counts or turn unavailable into a number.
     const request = ++view.statsRequest;
+    const ask = ++_heroAsked;   // this request's place among the hero's (_renderHeroData)
     let receivedStats = false;
     try {
-        await apiSWR('/home/hero?chat=fresh', (data, cached) => {
-            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments });
+        await apiSWR('/home/hero?chat=fresh', (data, cached, at) => {
+            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments }, at);
         }, {
             ttl: 15 * 60 * 1000,
             // The cached collage is compatible with earlier responses.
@@ -1153,21 +1181,33 @@ async function loadHeroData() {
             // Even a byte-identical fresh response confirms the current counts.
             onFresh: (data) => {
                 if (!_heroSlogansCurrent(view)) return;
-                receivedStats = data?.stats != null && Object.hasOwn(data.stats, 'chatMessages');
-                let stats = receivedStats ? _heroChatStats(data.stats) : null;
-                if (stats) {
-                    // Only the full response can build the board. A newer poll still owns its
-                    // live counts and outage state, so overlay those before mounting the board.
-                    if (_acceptHeroStatsResult(view, request)) {
-                        view.liveStats = null;
-                        view.statsStale = false;
-                    } else if (view.liveStats) {
-                        const live = view.liveStats;
-                        stats = { ...stats, ...live, recent: { ...stats.recent, ...live.recent } };
+                receivedStats = _heroStatsObject(data?.stats);
+                let stats = null;
+                if (receivedStats) {
+                    const full = data.stats;
+                    const latest = _acceptHeroStatsResult(view, request);
+                    if (latest) view.liveStats = null;
+                    _rememberHeroChatStats(view, full, latest);
+
+                    // The full response builds the board. A delayed build may fill a field that
+                    // never had a confirmation, even when newer polls reported it as stale.
+                    const live = view.liveStats;
+                    stats = { ...full, ...live, recent: { ...full.recent, ...live?.recent } };
+                    const wrap = page.querySelector('#hero-stats');
+                    for (const key of HERO_CHAT_COUNT_KEYS) {
+                        if (Object.hasOwn(view.chatCounts, key)) {
+                            stats[key] = view.chatCounts[key];
+                        } else {
+                            const number = Number(wrap?.querySelector(`[data-stat="${key}"] .hero-stat-num`)?.dataset.n);
+                            stats[key] = Number.isFinite(number) ? number : null;
+                        }
                     }
+                    const outages = view.chatCountOutages;
+                    if (outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')) stats.prevWeeklyActive = null;
+                    stats.recent.messages = outages.includes('chatMessages') ? null : view.recentMessages;
                 }
-                _renderHeroData({ ...data, stats });
-                if (stats && view.statsStale) _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+                _renderHeroData({ ...data, stats }, undefined, ask);
+                if (stats) _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
                 _applyHeroSlogans(view, data?.slogans);
             },
         });
@@ -1176,8 +1216,8 @@ async function loadHeroData() {
         view.loading = false;
         // A cached collage can make apiSWR resolve even when the fresh request failed.
         if (!receivedStats && _acceptHeroStatsResult(view, request)) {
-            view.statsStale = true;
-            _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
         }
         // Recover the SSR counts through the live stats endpoint, even when the
         // initial hero request failed and no cached stats were rendered.
@@ -1188,14 +1228,52 @@ async function loadHeroData() {
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';
-function _renderHeroData(data) {
+// Each request whose answer may draw the hero's pictures is numbered when it is sent (_heroAsked); an answer that lands
+// after a later one was drawn (_heroDrawn) does not draw them again: it could put back a moment the later one left out.
+let _heroAsked = 0, _heroDrawn = 0;
+// The two timers of the hero's moments and of the pulse's picks: [retire at the deadline, ask again a minute before].
+const _heroDue = [], _pulseDue = [];
+/**
+ * The AI moments that may still be painted. Each says how long it may be shown (expires_in, ms after the answer that
+ * was received at `at`; server/home/routes.js heroMoments): one past it, or without it (a copy kept from before), is
+ * never painted, from last visit's copy or on a page left open.
+ */
+function _liveMoments(list, at) {
+    return (list || []).filter((m) => m?.expires_in > 0 && at + m.expires_in > Date.now());
+}
+/**
+ * At the first deadline of the moments in `list` (what has no expires_in is not a moment), `retire` draws them again
+ * (that one is left out); a minute before it, the home still open, `renew` asks the server again, so a moment it still
+ * shows stays without a redraw. `t` holds the two timers, replaced each time.
+ */
+function _momentsDue(t, list, at, retire, renew) {
+    t.map(clearTimeout);
+    const left = Math.min(...list.map((m) => m?.expires_in || Infinity)) + at - Date.now();
+    if (left < Infinity) {
+        t[0] = setTimeout(retire, left + 1);
+        t[1] = setTimeout(() => document.querySelector('#page-home.active') && renew(), left - 60_000);
+    }
+}
+function _renderHeroData(data, at = Date.now(), ask) {
     if (data && data.stats) renderHeroStats(data.stats);
     if (data && data.media) {
+        if (ask < _heroDrawn) return;
+        if (ask) _heroDrawn = ask;
+        const moments = _liveMoments(data.moments, at);
+        const media = data.media.filter((m) => m?.kind !== 'moment' || _liveMoments([m], at)[0]);
+        // The same pictures are the same collage, whatever their remaining time says.
         let key = '';
-        try { key = JSON.stringify([data.media, data.moments || null]); } catch { key = String(Date.now()); }
+        try { key = JSON.stringify([media, moments], (k, v) => (k === 'expires_in' ? undefined : v)); } catch { key = String(Date.now()); }
         const drawn = document.querySelector('#hero-collage > *');   // a rebuilt page has an empty collage: draw it
-        if (key !== _heroMediaKey || !drawn) { _heroMediaKey = key; renderHeroBackground(data.media, data.moments); renderHeroCollage(data.media); }
+        if (key !== _heroMediaKey || !drawn) { _heroMediaKey = key; renderHeroBackground(media, moments); renderHeroCollage(media); }
+        // A moment leaves the page at its deadline, and the hero is asked again a minute before it (_heroRenewMoments).
+        _momentsDue(_heroDue, [...moments, ...media], at,
+            () => _renderHeroData({ ...data, stats: null }, at), () => _heroRenewMoments());
     }
+}
+/** A minute before a hero moment's deadline, the home still open: the hero's pictures asked again (_momentsDue). */
+function _heroRenewMoments(ask = ++_heroAsked) {   // numbered when it is sent
+    api('/home/hero').then((d) => _renderHeroData({ ...d, stats: null }, undefined, ask)).catch(() => {});
 }
 
 // Playful countdown and one bounded recovery loop for the current home view.
@@ -1969,17 +2047,18 @@ async function loadHomePulse() {
     // 12-21 review: an older reply could land after a newer one and put back a name the newer one withheld, and a failed
     // request after the kept copy expired left the last visit's credit up. Only the latest request may draw, and until it
     // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
+    // A kept copy is drawn with the time it was received, so a pick past its expires_in is not drawn from it.
     const request = ++_homePulseRequest;
     const latest = () => request === _homePulseRequest;
     const row = document.getElementById('home-moments-row');
     homeMomentsWithhold(row);
     try {
-        await apiSWR('/home/pulse', (pulse, cached) => {
-            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
+        await apiSWR('/home/pulse', (pulse, cached, at) => {
+            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) }, at);
         }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
     } catch { /* keep the cached activity; the picks stay without a name */ }
 }
-function _renderHomePulse(p) {
+function _renderHomePulse(p, at = Date.now()) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
      *  and the ink that reads on it: white or near-black, whichever keeps 4.5:1 on both ends of the face's gradient (the
      *  colour, and the colour 22 % darker); a colour where neither does is darkened until white does (12-20 review: white
@@ -2096,7 +2175,9 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
+    // A total is the count only when every place reported (viewer-totals.js complete); anything else, the totals read
+    // failing included, is a floor.
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [p.liveNow.viewer_count_complete !== true ? 'at least this many watching' : Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2115,7 +2196,15 @@ function _renderHomePulse(p) {
     }
     if (p.chatDay) add('CHAT TODAY', { name: 'Stream chat' }, p.chatDay.messages, `messages from ${plural(Number(p.chatDay.chatters) || 0, 'person', 'people')}`, '/chat', { icon: 'chat' });
     if (p.topStreamer) add('TOP STREAMER THIS WEEK', p.topStreamer, p.topStreamer.hours, 'hours streamed · peak ' + Number(p.topStreamer.peak_viewers || 0) + ' viewers', '/@' + encodeURIComponent(p.topStreamer.username));
-    if (p.busiestChat) add('BUSIEST CHAT', p.busiestChat, p.busiestChat.messages_per_minute, 'messages a minute · ' + p.busiestChat.window, '/@' + encodeURIComponent(p.busiestChat.username));
+    // The last hour's card is the hour's actual count, never a rate rounded to a whole minute (40 messages is not "1 a
+    // minute"); a stored pulse from before `messages` has no count to show for its hour, so it has no card.
+    const chatty = p.busiestChat;
+    if (chatty && chatty.window === 'last hour') {
+        const n = Number(chatty.messages);
+        if (Number.isSafeInteger(n) && n > 0) add('BUSIEST CHAT', chatty, n, `${n === 1 ? 'message' : 'messages'} in the last hour`, '/@' + encodeURIComponent(chatty.username));
+    } else if (chatty && Number(chatty.messages_per_minute) > 0) {
+        add('BUSIEST CHAT', chatty, chatty.messages_per_minute, 'messages a minute · ' + chatty.window, '/@' + encodeURIComponent(chatty.username));
+    }
     if (p.topFan) add('TOP FANS THIS WEEK', p.topFan, p.topFan.points, 'channel points earned', '/@' + encodeURIComponent(p.topFan.username));
     const fresh = p.newChannels;
     if (fresh && fresh.newest && fresh.newest.username) {
@@ -2133,9 +2222,13 @@ function _renderHomePulse(p) {
     }
     // 12-16 (the owner: "maybe add new user stats … and more cool metrics to this"): the week's people and watching,
     // each beside the week before where there is one.
+    // A week is compared with the one before only when both are known: before null (the server could not tell) shows
+    // no comparison, and a known zero before says so instead of a made-up percentage. A pulse without priorsVerified
+    // (a stored or cached one from before it) may carry an unknown as 0, so none of its weeks is compared.
     const versus = (now, before) => {
-        const a = Number(now) || 0, b = Number(before) || 0;
-        if (!b) return '';
+        if (p.priorsVerified !== true || before == null || before === '' || !Number.isFinite(Number(before))) return '';
+        const a = Number(now) || 0, b = Number(before);
+        if (!b) return a > 0 ? 'none last week' : '';
         const pct = Math.round(((a - b) / b) * 100);
         return pct === 0 ? 'same as last week' : `${pct > 0 ? 'up' : 'down'} ${Math.abs(pct)}% on last week`;
     };
@@ -2149,7 +2242,8 @@ function _renderHomePulse(p) {
     const watchedWeek = p.watchedWeek;
     if (watchedWeek && Number(watchedWeek.hours) > 0) {
         add('WATCHED THIS WEEK', { name: 'Viewers' }, Number(watchedWeek.hours),
-            ['hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
+            // Hours the sampler did not fully cover are a floor (watchedWeek.complete), as LIVE NOW's partial total is.
+            [watchedWeek.complete === true ? 'hours of live watched' : 'at least this many hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
             { icon: 'eye', big: new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(Number(watchedWeek.hours)) });
     }
     const peakHour = p.busiestHour;
@@ -2228,7 +2322,12 @@ function _renderHomePulse(p) {
     const momentsRow = document.getElementById('home-moments-row');
     const momentsSection = document.getElementById('home-moments-section');
     if (momentsRow && momentsSection) {
-        const ms = (p.moments || []).filter(m => m.thumbnail);
+        // Only the picks that may still be shown (_liveMoments); the row is drawn again at the first one's deadline,
+        // after asking the pulse again a minute before it (loadHomePulse: only its latest answer draws, and names).
+        const ms = _liveMoments(p.moments, at).filter(m => m.thumbnail);
+        const drawnBy = _homePulseRequest;
+        // A newer request still waiting at the deadline: the picks stay without a name until it answers (homeMomentsWithhold).
+        _momentsDue(_pulseDue, ms, at, () => _renderHomePulse(drawnBy === _homePulseRequest ? p : { ...p, moments: (p.moments || []).map((m) => ({ ...m, username: null, display_name: null })) }, at), loadHomePulse);
         homeMomentsPicks(momentsRow, ms);
         momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail)') || ms.length ? '' : 'none';
         // Hidden scrollbar, snap, arrows, position bar (public/js/ov-rail.js). Idempotent.
@@ -2722,8 +2821,9 @@ async function loadHomeClips(opts) {
             homeRailLoaded(rail, offset, clips.length, data.total);
             renderHomePagination('home-clips-pagination', rail);
         };
-        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail).
-        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0`, render, { ttl: 180000 });
+        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail). spread=recording: at
+        // most two clips of one recording in the first eight, the same order on every page (server/media-proxy/clip-spread.js).
+        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0&spread=recording`, render, { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -3486,6 +3586,7 @@ function renderHomePagination(containerId, rail) {
 }
 
 /** Home "Recent Changes": Live's deployed changes grouped by day, drawn by the shared view. */
+const HOME_BUMP_TITLE = /^(?:openvibe-[a-z][a-z0-9-]* v\d+\.\d+\.\d+[0-9A-Za-z.+-]* \(was [^()]+\)|CI: pin the OpenVibe\.Shared security workflow at [0-9a-f]{7,40})(?: \(#\d+\))?$/;
 async function loadHomeChangelog() {
     const container = document.getElementById('home-changelog');
     if (!container) return;
@@ -3493,9 +3594,14 @@ async function loadHomeChangelog() {
     if (!shipped) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
     shipped.scan(document);   // the hero one-liner
     try {
-        const res = await fetch(`${shipped.API}?service=live&limit=15`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
-        const data = res.ok ? await res.json() : null;
-        const entries = data && Array.isArray(data.entries) ? data.entries : [];
+        const res = await fetch(`${shipped.API}?service=live&limit=40`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
+        if (!res.ok) throw new Error(`changelog ${res.status}`);   // a failed read is "not available", never "no changes"
+        const data = await res.json();
+        // Library bumps ("openvibe-sdk v0.243.0 (was v0.242.0)") are not news (the owner, 12-24): an entry the feed marks
+        // internal, or whose whole title is a pin bot's (server/chat/deploy-notice.js BUMP_TITLE, the chat line's rule),
+        // is left out. A title that goes on past the bump is a real change; /updates keeps every commit.
+        const bump = (e) => Boolean(e && (e.kind === 'internal' || HOME_BUMP_TITLE.test(String(e.subject || '').trim())));
+        const entries = (data && Array.isArray(data.entries) ? data.entries : []).filter((e) => !bump(e)).slice(0, 15);
         container.textContent = '';
         if (!entries.length) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">No recent changes.</p>'; return; }
         container.classList.add('ov-shipped-log');

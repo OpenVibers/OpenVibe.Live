@@ -31,7 +31,7 @@ function createStore({ db, minMs, freshMs, allowedOwnerIds = null }) {
     const all = (sql,...params) => db.prepare(sql).all(...params);
     const run = (sql,...params) => db.prepare(sql).run(...params);
     const config = (msId,userId,lock = false) => get(`SELECT * FROM stream_auto_title WHERE managed_stream_id = ? AND user_id = ? ${lock ? 'FOR UPDATE' : ''}`,msId,userId);
-    const slot = (msId,userId,lock = false) => get(`SELECT id,user_id,title FROM managed_streams WHERE id = ? AND user_id = ? ${lock ? 'FOR UPDATE' : ''}`,msId,userId);
+    const slot = (msId,userId,lock = false) => get(`SELECT id,user_id,title,COALESCE(unlisted,false) AS unlisted FROM managed_streams WHERE id = ? AND user_id = ? ${lock ? 'FOR UPDATE' : ''}`,msId,userId);
     const live = (msId,userId,lock = false) => get(`SELECT id,user_id,managed_stream_id,title,started_at FROM streams
         WHERE managed_stream_id = ? AND user_id = ? AND is_live = 1 ORDER BY id DESC LIMIT 1 ${lock ? 'FOR UPDATE' : ''}`,msId,userId);
     const configBase = (row) => ({
@@ -42,7 +42,7 @@ function createStore({ db, minMs, freshMs, allowedOwnerIds = null }) {
         const inserted = await run(`INSERT INTO stream_auto_title_signal (stream_id, kind, source_id, observed_ms, category, confidence, fingerprint, label)
             SELECT s.id, ?, ?, ?, ?, ?, ?, ? FROM streams s
             JOIN stream_auto_title a ON a.managed_stream_id = s.managed_stream_id AND a.user_id = s.user_id
-            JOIN managed_streams m ON m.id = s.managed_stream_id AND m.user_id = s.user_id
+            JOIN managed_streams m ON m.id = s.managed_stream_id AND m.user_id = s.user_id AND NOT COALESCE(m.unlisted,false)
             WHERE s.id = ? AND s.is_live = 1${ownerFilter} AND a.v2_enabled AND a.v2_mode = 'auto' AND ? > GREATEST(a.v2_manual_ms,a.v2_last_run_ms)
               AND s.id = (SELECT max(other.id) FROM streams other WHERE other.managed_stream_id = s.managed_stream_id AND other.is_live = 1)
             ON CONFLICT (stream_id, kind, source_id) DO NOTHING`,s.kind,s.sourceId,s.atMs,s.category,s.confidence,s.fingerprint,s.label,s.streamId,s.atMs);
@@ -51,6 +51,7 @@ function createStore({ db, minMs, freshMs, allowedOwnerIds = null }) {
     const READY = `FROM stream_auto_title a JOIN streams s ON s.managed_stream_id = a.managed_stream_id AND s.user_id = a.user_id
             JOIN stream_auto_title_signal x ON x.stream_id = s.id
             WHERE s.is_live = 1${ownerFilter} AND a.v2_enabled AND a.v2_mode = 'auto' AND NOT x.consumed
+                AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = s.managed_stream_id AND unl.unlisted)
                 AND x.observed_ms >= ? AND x.observed_ms > GREATEST(a.v2_manual_ms,a.v2_last_run_ms)
                 AND s.id = (SELECT max(other.id) FROM streams other WHERE other.managed_stream_id = s.managed_stream_id AND other.is_live = 1)
                 AND (x.confidence = 'confirmed' OR EXISTS (
@@ -80,7 +81,8 @@ function createStore({ db, minMs, freshMs, allowedOwnerIds = null }) {
             if (!a?.v2_enabled || a.v2_mode !== 'auto' || now-Number(a.v2_last_run_ms) < minMs || now-Number(a.v2_manual_ms) < minMs) return null;
             const current = await live(row.managed_stream_id,row.user_id);
             const m = await slot(row.managed_stream_id,row.user_id);
-            if (!current || !m || !same(current.id,streamId)) return null;
+            // An unlisted slot (migration 0078): no AI writes its title.
+            if (!current || !m || m.unlisted || !same(current.id,streamId)) return null;
             // Serialize with the same config row as the cadence, settings and
             // admission updates. Check before even loading or consuming evidence.
             const budget = await get(`SELECT ${hourFloor('?')} AS due_ms`,streamId);
@@ -120,7 +122,7 @@ function createStore({ db, minMs, freshMs, allowedOwnerIds = null }) {
                 const m = await slot(claim.msId,claim.userId,true);
                 const a = await config(claim.msId,claim.userId,true);
                 const s = await live(claim.msId,claim.userId,true);
-                if (!m || !s || !a?.v2_enabled || a.v2_mode !== 'auto' || a.v2_run_key !== claim.key || !same(a.v2_version,claim.version) ||
+                if (!m || m.unlisted || !s || !a?.v2_enabled || a.v2_mode !== 'auto' || a.v2_run_key !== claim.key || !same(a.v2_version,claim.version) ||
                     !same(s.id,claim.streamId) || m.title !== claim.slotTitle || s.title !== claim.streamTitle) return false;
                 const nextSeen = same(a.v2_seen_stream_id,claim.streamId) ? { ...a.v2_seen } : {};
                 for (const item of result.accepted) nextSeen[item.category] = { fingerprint: item.fingerprint, decision: result.title ? 'accepted' : 'held' };

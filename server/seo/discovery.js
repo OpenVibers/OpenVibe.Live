@@ -39,7 +39,7 @@ async function buildSitemap(liveStreams = []) {
     // 12-15 (the owner: "anything not offered to search engines is offered"): the Rundown's topic list, Go live and the
     // site's own policy and update pages were indexable but in no sitemap.
     const statics = [['/', 'daily', 1.0], ['/content', 'hourly', 0.9], ['/moments', 'hourly', 0.7], ['/vods', 'hourly', 0.8], ['/clips', 'hourly', 0.8], ['/pastes', 'hourly', 0.7], ['/chat', 'daily', 0.5], ['/rundown', 'hourly', 0.7],
-        ['/rundown/topics', 'daily', 0.6], ['/glossary', 'weekly', 0.5], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/tos', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
+        ['/rundown/topics', 'daily', 0.6], ['/glossary', 'weekly', 0.5], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/terms', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
     // Rendered docs (server/docs/routes.js): /docs is the index (README.md), the rest by file name.
     try {
         for (const f of fs.readdirSync(DOCS_DIR)) {
@@ -129,7 +129,7 @@ async function buildSitemap(liveStreams = []) {
     return seo.sitemapXml(urls);
 }
 async function sitemapHandler(req, res) {
-    const liveStreams = await db.getLiveStreams();
+    const liveStreams = await db.getListedStreams();
     const liveSignature = liveStreams.filter(s => s && s.is_live && !s.is_nsfw).map(s => `${s.id}:${s.started_at}`).sort().join('|');
     const liveChanged = liveSignature !== _sitemapLiveSignature;
     if (!_sitemap || (Date.now() - _sitemapAt) > SITEMAP_TTL_MS || liveChanged) {
