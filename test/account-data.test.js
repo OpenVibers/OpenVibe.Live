@@ -233,6 +233,15 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id IN (?, ?)', QUINN, QUINN_OLD), 0, 'her reminders go on the retry, under both subjects');
         assert.strictEqual(sent[sent.length - 1].body.erased.agent_schedule_reminders, 2, JSON.stringify(sent[sent.length - 1].body.erased));
 
+        // A deleted subject with no Live account at all (a reminder from before the link check) still loses their
+        // reminders: the erase by the event's own subject runs even when there is no Live user to erase.
+        const LONE = ids.newId('user');
+        await d.prepare('INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES (?, ?)').run(SCD, LONE);
+        const delL = envelope('network.account.deleted', { deletion_id: `del_${ulid()}`, subject: LONE, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
+        assert.strictEqual(await accountData.apply(delL, { send }), 'erased');
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', LONE), 0, 'a subject without a Live account loses their reminders');
+        assert.deepStrictEqual(sent[sent.length - 1].body.erased, { agent_schedule_reminders: 1 }, 'only the reminder, no account');
+
         // A reminder whose subject the route read before the person's deletion applied is refused: a deleted person is
         // not put back on the list. A linked person still sets theirs.
         const schedules = require('../server/agent-streams/schedules');
