@@ -6,7 +6,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const db = require('../db/database');
 const media = require('../media-client');
 const aiService = require('./ai-service');
-const { inVodTime, clockMapping } = require('../media-proxy/vod-time');
+const { inVodTime, clockMapping, vodSegments } = require('../media-proxy/vod-time');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision, mediaPlanOf, verifiedSourceRevision } = require('../media-proxy/source-revision');
 
 const inFlight = new Set();
@@ -310,6 +310,23 @@ async function vodStampBody(item, proof, objectId) {
         ? { source_revision: proof.revision } : {};
 }
 
+// One descriptions write per Media object at a time (Live review): the generation check and the
+// POST run under this object's turn, so an older generation whose write is still in flight lands
+// BEFORE a newer generation checks and writes, never after it. AI's last write wins; this order
+// makes the last write the latest generation's. (Live runs as one process: openvibe-live.service.)
+const descriptionTurns = new Map();
+async function descriptionTurn(objectId, fn) {
+    const prev = descriptionTurns.get(objectId) || Promise.resolve();
+    let release;
+    const mine = prev.then(() => new Promise((resolve) => { release = resolve; }));
+    descriptionTurns.set(objectId, mine);
+    await prev;
+    try { return await fn(); } finally {
+        release();
+        if (descriptionTurns.get(objectId) === mine) descriptionTurns.delete(objectId);
+    }
+}
+
 /**
  * Register the VOD's sound events as its descriptions track in OpenVibe.AI (M34): the
  * timeline's classifier events (stream time), mapped into the VOD's own time, capped at
@@ -324,35 +341,61 @@ async function publishDescriptions(kind, item, lang, isCurrent = null) {
     const shaped = events
         .filter((e) => e && Number.isFinite(Number(e.start_sec)) && String(e.label || '').trim())
         .map((e) => ({ start: Number(e.start_sec), end: Number(e.end_sec ?? e.start_sec), label: String(e.label), confidence: Number(e.confidence) || 0 }));
-    if (!shaped.length) return 'skip';
-    // Never publish raw stream times (Review 8): without a verified mapping this is a
-    // retry — the bounded sweep re-attempts once history/recording metadata lands. ONE
-    // resolution verifies and maps (22:21): two reads could straddle a finalized recording
-    // and publish stream times verified against a different parts list.
-    let mapping = null;
-    try { mapping = await clockMapping(item); } catch { mapping = null; }
-    if (!mapping) return 'retry';
-    let mapped;
-    try { mapped = await inVodTime(item, shaped, 'start', { round: false, mapping }); } catch { return 'retry'; }
-    // Cap AFTER the recording filter: inVodTime already dropped gap/outside cues, so the
-    // confidence cap spends only on events that will actually publish.
-    const evts = mapped
-        .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0))
-        .slice(0, MAX_DESCRIPTION_EVENTS)
-        .sort((a, b) => Number(a.start) - Number(b.start))
-        .map((e) => ({ start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence }));
-    if (!evts.length) return 'skip';
+    // This generation's events, fitted to the item's own clock. Empty is an answer too (Live
+    // review): a refit that keeps nothing CLEARS the stored sound cues below, so an older
+    // generation's cues never outlive it.
+    let evts = [];
+    let duration = null;
+    if (shaped.length) {
+        // Never publish raw stream times (Review 8): without a verified mapping this is a
+        // retry — the bounded sweep re-attempts once history/recording metadata lands. ONE
+        // resolution verifies and maps (22:21): two reads could straddle a finalized recording
+        // and publish stream times verified against a different parts list.
+        let mapping = null;
+        try { mapping = await clockMapping(item); } catch { mapping = null; }
+        if (!mapping) return 'retry';
+        let mapped;
+        try { mapped = await inVodTime(item, shaped, 'start', { round: false, mapping }); } catch { return 'retry'; }
+        // Cap AFTER the recording filter: inVodTime already dropped gap/outside cues, so the
+        // confidence cap spends only on events that will actually publish.
+        const capped = mapped
+            .sort((a, b) => (Number(b.confidence) || 0) - (Number(a.confidence) || 0))
+            .slice(0, MAX_DESCRIPTION_EVENTS)
+            .sort((a, b) => Number(a.start) - Number(b.start));
+        if (capped.length) {
+            // Cue clock, duration and object come from the SAME clock (Live review). The track lands on
+            // this item's own object in this item's own time: Media serves a joined recording from its
+            // first part's object (source and translated tracks alike read the descriptions stored there,
+            // in the source language), so a joined first part publishes the whole recording in joined
+            // time at the joined length, and a part VOD publishes its own part at its verified length.
+            // AI pads and merges without clamping, so the events are fitted until every cue AI makes of
+            // them stays inside one segment (sound-captions.fitToSegments).
+            const segments = vodSegments(item, mapping);
+            if (!segments.length || !segments.every((sg) => Number.isFinite(sg.end))) return 'retry';
+            duration = segments[segments.length - 1].end;
+            evts = require('./sound-captions').fitToSegments(capped.map((e) => ({
+                start_sec: Number(e.start), end_sec: Number(e.end ?? e.start), label: e.label, confidence: e.confidence,
+            })), segments);
+        }
+    }
+    // The generation is rechecked at every handoff: after the timeline and clock reads, after
+    // the object lookup, and inside the object's write turn right before the write -- a
+    // replacement landing during any of them never publishes the older words' track.
+    if (isCurrent && !await isCurrent()) return 'stale';
     const objectId = await resolveObjectId(kind, item);
     if (!objectId) return 'retry';
-    const duration = Number(item.duration_seconds) || evts.reduce((m, e) => Math.max(m, e.end_sec), 0);
-    if (isCurrent && !await isCurrent()) return 'stale';
-    // These cues come from Live's sound timeline, not from AI's verified file input.
-    const r = await aiService.postAudioRoute('/v1/audio/descriptions', { object_id: objectId, lang, duration, events: evts }).catch(() => ({ status: 0 }));
-    const status = (r && r.status) || 0;
-    if (status === 200 || status === 201 || status === 202) return 'done';
-    if (status === 0 || status === 429 || status >= 500) return 'retry';
-    console.warn(`[AI media] ${kind} ${item.id}: descriptions registration refused (${status}); not retrying`);
-    return 'skip';
+    return descriptionTurn(objectId, async () => {
+        if (isCurrent && !await isCurrent()) return 'stale';
+        // These cues come from Live's sound timeline, not from AI's verified file input. An empty
+        // list replaces the stored sound cues with none (AI keeps the owner's scene cues).
+        const body = { object_id: objectId, lang, ...(duration ? { duration } : {}), events: evts };
+        const r = await aiService.postAudioRoute('/v1/audio/descriptions', body).catch(() => ({ status: 0 }));
+        const status = (r && r.status) || 0;
+        if (status === 200 || status === 201 || status === 202) return 'done';
+        if (status === 0 || status === 429 || status >= 500) return 'retry';
+        console.warn(`[AI media] ${kind} ${item.id}: descriptions registration refused (${status}); not retrying`);
+        return 'skip';
+    });
 }
 
 /** Both pipeline tracks (captions + descriptions, M33+M34) under one persisted outcome:
@@ -450,6 +493,30 @@ async function publishDueRetries(kind) {
     return tried;
 }
 
+/**
+ * The summary step's verdict on a media.analyze run: the hard-floor line its overview was refused under, or null.
+ * Read before anything checks the run is complete, so a refusal is a moderator review whatever else the run lacks:
+ *  - the whole run refused (failed, typed policy.floor_refused): there is no output at all;
+ *  - the overview names its line (overview.floor.rule), its text blank or not;
+ *  - the summary step's own gap: a model asked for the overview refused (AI's "The local model did not answer
+ *    (policy.floor_refused)" / "The paid provider did not answer (…)"), and no model wrote one after it: AI then falls
+ *    back to an extractive overview that quotes the transcript.
+ * A refusal elsewhere (speech-to-text's or the picture's windows) is not the summary's: the speech path handles it.
+ * An overview a model did write (the paid route after a local refusal) passed the floor. → 'minors' | … | 'floor' | null
+ */
+const SUMMARY_REFUSED_GAP = /^The (?:local model|paid provider) did not answer \(policy\.floor_refused\b/;
+const lineOf = (rule) => String(rule || '').replace(/[^a-z_]/g, '').slice(0, 32) || 'floor';
+function refusedSummary(out, run = null) {
+    if (run && run.status === 'failed') {
+        const whole = aiService.refusalRule(run);
+        if (whole) return lineOf(whole);
+    }
+    const ov = out && out.overview;
+    if (ov && ov.floor && ov.floor.rule) return lineOf(ov.floor.rule);
+    if (ov && (ov.source === 'local_model' || ov.source === 'paid') && typeof ov.text === 'string' && ov.text.trim()) return null;
+    return out && Array.isArray(out.gaps) && out.gaps.some(g => SUMMARY_REFUSED_GAP.test(String(g))) ? 'floor' : null;
+}
+
 async function analyze(kind, item) {
     if (!item || !item.id || !['vod', 'clip'].includes(kind)) return null;
     const key = `${kind}:${item.id}`;
@@ -530,10 +597,22 @@ async function analyze(kind, item) {
             return null;
         }
         const out = aiService.usable(run);
-        if (!out || !out.overview || typeof out.overview.text !== 'string' || !out.overview.text.trim() || !out.transcript || !Array.isArray(out.transcript.segments)) {
+        // The summary step's verdict first: a refused summary (the whole run, a blank overview, or the summary's own
+        // gap) is a moderator review, not an incomplete run to retry for ever.
+        const refusedRule = refusedSummary(out, run);
+        const hasTranscript = !!(out && out.transcript && Array.isArray(out.transcript.segments));
+        if (!refusedRule && (!out || !out.overview || typeof out.overview.text !== 'string' || !out.overview.text.trim() || !hasTranscript)) {
             throw new Error((run && run.error && (run.error.code || run.error.detail)) || (run && run.status) || 'no usable media.analyze result');
         }
         if (await superseded()) return null;
+        if (refusedRule) {
+            // Held on the state row by this generation (a stale result holds nothing and stores nothing); the queue row
+            // follows, and a failed queue write is repaired from the hold. A failed hold throws: nothing is published.
+            const held = await require('../admin/transcript-flags').holdSummary({ kind, id: item.id, userId: item.user_id,
+                rule: refusedRule, src: mediaUrl, attempt: attemptNo, token: vodGeneration ? vodGeneration.token : null });
+            if (!held) return null;
+            console.warn(`[AI media] ${kind} ${item.id}: the model refused to summarise it (${refusedRule}); overview held for moderator review${held.fresh ? '' : ' (already held)'}`);
+        }
         // The state setters derive ai_overview_short and store segments in the
         // existing [{start,end,text}] JSON format. AI signals/highlights have no
         // corresponding state columns; keep all other Live state untouched.
@@ -541,21 +620,30 @@ async function analyze(kind, item) {
         // these exact bytes. The streaming result is unstamped even if its
         // response unexpectedly includes a matching hash.
         const analyzedHash = !streamedFallback && expectIngestHash &&
-            validAnalyzedHash(out.media_sha256) === expectIngestHash ? expectIngestHash : null;
+            validAnalyzedHash(out && out.media_sha256) === expectIngestHash ? expectIngestHash : null;
         const completedVodProof = vodProof && analyzedHash === vodProof.hash ? vodProof : null;
-        const overview = out.overview.text.trim();
-        const segments = out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text }));
+        const overview = out && out.overview && typeof out.overview.text === 'string' ? out.overview.text.trim() : '';
+        const segments = hasTranscript ? out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text })) : [];
+        // A refused summary is not published (AI's fallback quotes the transcript), nor is any overview of content whose
+        // summary is held for review: staff decide. The transcript and its tracks go on as usual.
+        const overviewHeld = !!refusedRule || !!(state && state.ai_overview_review);
         // An overview Live already has (a model's, or a person's edit) is kept: AI's fills only a missing one.
-        if (!state || !String(state.ai_overview || '').trim()) {
+        if (!overviewHeld && overview && (!state || !String(state.ai_overview || '').trim())) {
             if (kind === 'vod') await db.setVodAiOverview(item.id, overview);
             else {
                 await db.setClipAiOverview(item.id, { overview });
                 await require('./explicit').guardAutoClip(item, overview);
                 require('./clip-title').soon(item.id);
             }
+        } else if (overviewHeld && overview && kind === 'clip' && (!state || !String(state.ai_overview || '').trim())) {
+            // Held, not published, but still judged: an AI-made clip whose text is sex acts goes private, and the hard
+            // line is quarantined and reported (explicit.js), exactly as when the overview is stored.
+            await require('./explicit').guardAutoClip(item, overview);
         }
-        const partialSpeech = Array.isArray(out.gaps) && out.gaps.some(g => /^Speech-to-text failed/i.test(String(g)));
-        if (out.transcript.available && !partialSpeech) {
+        const partialSpeech = !!out && Array.isArray(out.gaps) && out.gaps.some(g => /^Speech-to-text failed/i.test(String(g)));
+        // Speech is settled on its own: a refused summary with no (or a partial) transcript still retries speech-to-text
+        // on the transcript's schedule.
+        if (hasTranscript && out.transcript.available && !partialSpeech) {
             const hasSpeech = !!(segments.length || String(out.transcript.text || '').trim());
             const wroteWords = hasSpeech || !state || !state.ai_transcript_json;
             if (wroteWords) {
@@ -580,7 +668,7 @@ async function analyze(kind, item) {
             await recordCaptionPublish(kind, item.id, publishOutcome, wroteWords ? out.transcript.language : null);
             if (kind === 'clip' && publishOutcome !== 'retry') clipGenerations.delete(clipGenerationKey(item.id, attemptNo));
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
-        } else if (out.streams && out.streams.audio === false) {
+        } else if (out && out.streams && out.streams.audio === false) {
             if (!state || !state.ai_transcript_json) {
                 if (kind === 'vod') {
                     const stored = await db.setVodTranscriptWithProof(item.id, ' ', [], attemptNo, vodGeneration.token, null);
@@ -591,9 +679,9 @@ async function analyze(kind, item) {
             await status(item.id, state && state.ai_transcript_json ? 'done' : 'empty', 'no audio stream');
         } else if (!state || !state.ai_transcript_json) {
             const attempt = await bump(item.id);
-            await status(item.id, 'retry', partialSpeech ? 'AI speech-to-text incomplete' : 'AI speech-to-text unavailable', retryMinutes(attempt));
+            await status(item.id, 'retry', partialSpeech ? 'AI speech-to-text incomplete' : (out ? 'AI speech-to-text unavailable' : 'the analysis was refused; speech-to-text retried'), retryMinutes(attempt));
         }
-        return out;
+        return out || { refused: refusedRule };
     } catch (e) {
         if (await superseded().catch(() => false)) return null;
         const attempt = await bump(item.id);
@@ -607,4 +695,4 @@ async function analyze(kind, item) {
     }
 }
 
-module.exports = { enabled, analyze, publishSourceCaptions, publishDescriptions, publishTracks, recordCaptionPublish, publishDueRetries, resolveObjectId, registerMetrics, stats: () => ({ failures }) };
+module.exports = { enabled, analyze, refusedSummary, publishSourceCaptions, publishDescriptions, publishTracks, recordCaptionPublish, publishDueRetries, resolveObjectId, registerMetrics, stats: () => ({ failures }) };

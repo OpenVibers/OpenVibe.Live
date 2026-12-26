@@ -79,15 +79,20 @@ async function request(method, path, { body, idempotencyKey, trace, assertion, r
         const kind = !write || connectionNeverMade(err) ? 'unavailable' : 'unknown';
         throw new BillingCallError(kind, { detail: `${method} ${path}: ${err.name === 'TimeoutError' ? 'timed out' : err.message}`, cause: err });
     }
-    const text = await res.text().catch(() => '');
-    let json = null;
-    try { json = text ? JSON.parse(text) : {}; } catch { /* not JSON */ }
+    let json = null, unread = null;
+    try { const text = await res.text(); json = text ? JSON.parse(text) : {}; }
+    catch (err) { unread = err; /* the answer broke off, or is not JSON */ }
     if (res.status === 401 && !retried) {           // token rotated/expired under us: once more with a fresh one
         principal.invalidate(AUDIENCE);
         return await request(method, path, { body, idempotencyKey, trace, assertion, retried: true });
     }
     if (res.ok) {
-        const out = json || {};
+        // Billing did it, but its receipt never arrived whole: a write is "unknown" (the same key gets the receipt again),
+        // never "done" without the transaction it made, which a refund could not find.
+        if (unread || !json || typeof json !== 'object') {
+            throw new BillingCallError(write ? 'unknown' : 'unavailable', { status: 502, code: 'billing.receipt_unread', detail: `${method} ${path}: the answer could not be read`, cause: unread });
+        }
+        const out = json;
         if (res.headers.get('idempotent-replayed') === 'true') Object.defineProperty(out, '_replayed', { value: true });
         return out;
     }
@@ -198,6 +203,8 @@ const api = {
     entitlement: async (subject, streamer, o) => await request('GET', `/entitlements/${enc(subject)}?streamer=${enc(streamer)}`, o),
     // Every entitlement a person holds now, a membership among them (kind 'membership', scope = the plan; 12-08).
     entitlements: async (subject, o) => await request('GET', `/entitlements/${enc(subject)}`, o),
+    // What more restream places cost this person now, or why they cannot be bought (Billing's restream places plan, 12-22).
+    restreamPlaces: async (subject, o) => await request('GET', `/restream-places/${enc(subject)}?site=live`, o),
     // A creator's tier prices (contracts 0.201.0): Live sells tier 1, at the creator's price when they set one on VIP.
     tiers: async (streamer, o) => await request('GET', `/tiers/${enc(streamer)}`, o),
     // Network-wide money counts with no person in them, for the home (billing.stats.read, contracts 0.203.0).

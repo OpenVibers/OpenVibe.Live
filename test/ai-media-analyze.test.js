@@ -8,6 +8,7 @@ const principal = require('../server/net/network-principal');
 const local = require('../server/ai/ai-analysis');
 const remote = require('../server/ai/ai-media-analyze');
 const backfill = require('../server/ai/backfill-job');
+const { aiStoredCues, insideSegments } = require('./helpers/ai-sound-cues');
 
 process.env.LIVE_MEDIA_ANALYSIS = 'ai';
 let calls = [];
@@ -518,6 +519,33 @@ const server = http.createServer((req, res) => {
             assert.strictEqual(desc993.length, 0, 'no finite positive bound: no descriptions publish');
             db.getTimeline = realGetTimeline;
 
+            // Standalone exact Media bound: an 8.3 s part (duration_seconds rounds to 8) with an
+            // open history row keeps its playable tail at duration 8.3, half-open at the end. Media's
+            // detail has no top-level duration_ms: the exact length is recording.this_part.duration_ms.
+            // AI pads every event to >= 1.5 s and never clamps: a laugh 0.1 s before the end would be
+            // stored to 9.7 s, so it cannot be sent; one that fits is.
+            await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail, created_at)
+                VALUES (${histStream}, 'part', 0, NULL, 992, '{"part":1}', '2026-01-01 00:00:00')`);
+            db.getTimeline = async () => ([
+                { start_sec: 7.9, end_sec: 8.2, label: 'TailStraddle', confidence: 0.99 },
+                { start_sec: 8.3, end_sec: 8.5, label: 'AtExactEnd', confidence: 0.9 },
+                { start_sec: 6.5, end_sec: 6.9, label: 'Applause', confidence: 0.9 },
+                { start_sec: 8.2, end_sec: 8.25, label: 'Laughter', confidence: 0.9 },
+            ]);
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (992)');
+            const before992 = calls.length;
+            await remote.analyze('vod', { id: 992, status: 'ready', user_id: 7, duration_seconds: 8, stream_id: histStream, object_id: 'med_desc000000000000000017',
+                recording: { id: 'med_rec992', vod_id: 994, parts: [{ seq: 1, vod_id: 994, start_ms: 0, duration_ms: 4000 }, { seq: 2, vod_id: 992, start_ms: 4000, duration_ms: 8300 }],
+                    this_part: { seq: 2, vod_id: 992, start_ms: 4000, duration_ms: 8300 } } });
+            const desc992 = calls.slice(before992).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc992.length, 1, 'the standalone exact-ms fixture publishes');
+            assert.strictEqual(desc992[0].object_id, 'med_desc000000000000000017', 'on its own object');
+            assert.strictEqual(desc992[0].duration, 8.3, 'published at the exact Media duration, not rounded seconds');
+            assert.deepStrictEqual(desc992[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[6.5, 6.9, 'Applause'], [7.9, 8.2, 'TailStraddle']], 'playable tail kept; the exact-end start and the unfittable laugh drop');
+            assert.ok(insideSegments(aiStoredCues(desc992[0].events), [{ start: 0, end: 8.3 }]), 'every cue AI stores ends by 8.3 s');
+            db.getTimeline = realGetTimeline;
+
             // Read failure is not verified-empty (04:36): with the timeline table
             // unreadable, the strict read throws and a caption run keeps the
             // descriptions retry owed instead of clearing it as completed-empty.
@@ -565,30 +593,34 @@ const server = http.createServer((req, res) => {
             await remote.analyze('vod', { id: 919, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000005',
                 recording: { vod_id: 919, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 919 }, { vod_id: 921 }] } });
             const desc919 = calls.slice(before919).filter((c) => c && Array.isArray(c.events));
-            assert.strictEqual(desc919.length, 1, 'the joined recording publishes');
-            assert.deepStrictEqual(desc919[0].events.map((e) => e.start_sec), [50, 120], 'gap dropped, part 2 at joined time');
+            // Media serves the joined recording (source and translated tracks) from its first part's
+            // object, so the whole recording lands there in joined time at the joined length.
+            assert.strictEqual(desc919.length, 1, 'the joined recording publishes one track');
+            assert.deepStrictEqual([desc919[0].object_id, desc919[0].duration, desc919[0].events.map((e) => e.start_sec)],
+                ['med_desc000000000000000005', 200, [50, 120]], 'first part object, joined length, gap dropped, part 2 at joined time');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 
-            // Rounding revalidation (04:46): a short cue at a part join must not round
-            // into a zero-length cue on the boundary; a cue surviving rounding keeps
-            // its place.
+            // Revalidate at millisecond precision: keep a playable 3 ms cue, but
+            // never publish one that still collapses to zero length after rounding.
             recordings.presentParts = async () => ([
                 { vod_id: 923, start_sec: 0, duration_sec: 100, stream_offset_sec: 0 },
                 { vod_id: 921, start_sec: 100, duration_sec: 100, stream_offset_sec: 130 },
             ]);
             db.getTimeline = async () => ([
                 { start_sec: 99.996, end_sec: 99.999, label: 'Edge', confidence: 0.99 },
+                { start_sec: 99.9991, end_sec: 99.9993, label: 'SubMs', confidence: 0.99 },
                 { start_sec: 98.2, end_sec: 99.4, label: 'NearEdge', confidence: 0.9 },
             ]);
             await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (923)');
             const before923 = calls.length;
-            await remote.analyze('vod', { id: 923, status: 'ready', user_id: 7, duration_seconds: 200, stream_id: 55, object_id: 'med_desc000000000000000016',
-                recording: { vod_id: 923, hls_url: 'https://example.test/hls.m3u8', parts: [{ vod_id: 923 }, { vod_id: 921 }] } });
+            await remote.analyze('vod', { id: 923, status: 'ready', user_id: 7, duration_seconds: 100, stream_id: 55, object_id: 'med_desc000000000000000016',
+                recording: { vod_id: 923, hls_url: 'https://example.test/hls.m3u8', duration_ms: 200000, parts: [{ vod_id: 923 }, { vod_id: 921 }] } });
             const desc923 = calls.slice(before923).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc923.length, 1, 'the join-rounding fixture publishes');
-            assert.deepStrictEqual(desc923[0].events.map((e) => [e.start_sec, e.end_sec, e.label]), [[98.2, 99.4, 'NearEdge']],
-                'the edge cue rounds to zero-length on the boundary and drops; the near-edge cue keeps its place');
+            assert.strictEqual(desc923[0].duration, 200, 'the joined clock, its joined length and its first part object together');
+            assert.deepStrictEqual(desc923[0].events.map((e) => [e.start_sec, e.end_sec, e.label]),
+                [[98.2, 99.4, 'NearEdge'], [99.99, 100, 'Edge']], 'the sub-ms cue collapses and drops; Edge sits on AI\'s 0.01 s grid inside part 1');
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
 
@@ -779,6 +811,125 @@ const server = http.createServer((req, res) => {
             const desc970 = calls.slice(before970).filter((c) => c && Array.isArray(c.events));
             assert.strictEqual(desc970.length, 1, 'descriptions publish for the gapped recording');
             assert.deepStrictEqual(desc970[0].events.map((e) => [e.start_sec, e.end_sec]), [[98, 100], [123, 128]], 'the pre-gap cue clips at its part boundary (100), never across the gap');
+            recordings.presentParts = realPresent;
+            db.getTimeline = realGetTimeline;
+
+            // Joined seam, real tags (Live review): AI would merge a part-1 tail laugh with part 2's
+            // opening laugh and pad it across the cut. One track on the first part's object; part 2's
+            // opening keeps its own cue; every cue AI stores stays inside its part.
+            const joined975 = { id: 975, status: 'ready', user_id: 7, duration_seconds: 16, stream_id: 55, object_id: 'med_desc000000000000000018',
+                recording: { vod_id: 975, hls_url: 'https://example.test/hls.m3u8', duration_ms: 15803, parts: [{ vod_id: 975 }, { vod_id: 976 }] } };
+            await db.run('INSERT INTO vod_ai_state (vod_id) VALUES (975)');
+            recordings.presentParts = async () => ([
+                { vod_id: 975, start_sec: 0, duration_sec: 8.303, stream_offset_sec: 0 },
+                { vod_id: 976, start_sec: 8.303, duration_sec: 7.5, stream_offset_sec: 20 },
+            ]);
+            db.getTimeline = async () => ([
+                { start_sec: 2, end_sec: 2.5, label: 'Applause', confidence: 0.9 },
+                { start_sec: 7.5, end_sec: 8.3, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 20, end_sec: 20.7, label: 'Laughter', confidence: 0.9 },
+            ]);
+            const before975 = calls.length;
+            await remote.analyze('vod', joined975);
+            const desc975 = calls.slice(before975).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc975.length, 1, 'one joined track');
+            assert.deepStrictEqual([desc975[0].object_id, desc975[0].duration], ['med_desc000000000000000018', 15.803], 'first part object, exact joined length');
+            assert.deepStrictEqual(desc975[0].events.map((e) => [e.start_sec, e.end_sec, e.label]), [[2, 2.5, 'Applause'], [8.31, 9, 'Laughter']],
+                'the part-1 tail that AI would carry across the cut drops; part 2 opens with its own laugh');
+            assert.ok(insideSegments(aiStoredCues(desc975[0].events), [{ start: 0, end: 8.303 }, { start: 8.303, end: 15.803 }]), 'no stored cue crosses the cut');
+
+            // The generation is rechecked at every handoff (Live review): a replacement that lands
+            // while the object id is looked up publishes nothing.
+            let current975 = true;
+            const realObject975 = media.getObjectV2;
+            media.getObjectV2 = async (ref) => { current975 = false; return realObject975(ref); };
+            const before975s = calls.length;
+            const stale975 = await remote.publishDescriptions('vod', { ...joined975, object_id: undefined }, 'en', async () => current975);
+            media.getObjectV2 = realObject975;
+            assert.strictEqual(stale975, 'stale', 'a generation change during the object lookup is stale');
+            assert.strictEqual(calls.slice(before975s).filter((c) => c && Array.isArray(c.events)).length, 0, 'and writes nothing');
+
+            // Seam keeps both fitting cues (Live review): an 8.303 s join, ordinary music and
+            // laughter just after the seam, a laugh burst in part 1. Dropping the burst's tail
+            // (4.65 s) is enough for the 3.3 s laugh to stay its own cue beside part 2's 9 s
+            // laugh; dropping the burst's opener lost every part-1 laugh. Source and translated
+            // tracks read this one stored track, so what AI stores is what both show.
+            const joined977 = { id: 977, status: 'ready', user_id: 7, duration_seconds: 16, stream_id: 55, object_id: 'med_desc000000000000000019',
+                recording: { vod_id: 977, hls_url: 'https://example.test/hls.m3u8', duration_ms: 15803, parts: [{ vod_id: 977 }, { vod_id: 978 }] } };
+            recordings.presentParts = async () => ([
+                { vod_id: 977, start_sec: 0, duration_sec: 8.303, stream_offset_sec: 0 },
+                { vod_id: 978, start_sec: 8.303, duration_sec: 7.5, stream_offset_sec: 20 },
+            ]);
+            const seam977 = [{ start: 0, end: 8.303 }, { start: 8.303, end: 15.803 }];
+            const fitting977 = [
+                { start_sec: 0.5, end_sec: 0.9, label: 'Music', confidence: 0.9 },
+                { start_sec: 3.3, end_sec: 3.6, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 4.65, end_sec: 5, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 20.007, end_sec: 20.4, label: 'Music', confidence: 0.9 },
+                { start_sec: 20.7, end_sec: 21.2, label: 'Laughter', confidence: 0.9 },
+            ];
+            db.getTimeline = async () => fitting977.map((e) => ({ ...e }));
+            const before977 = calls.length;
+            assert.strictEqual(await remote.publishDescriptions('vod', joined977, 'en'), 'done');
+            const desc977 = calls.slice(before977).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc977.length, 1, 'one joined track');
+            const stored977 = aiStoredCues(desc977[0].events);
+            assert.deepStrictEqual(stored977.map((c) => [c.sound, c.start, c.end]),
+                [['music', 0.5, 3.5], ['laughter', 3.3, 4.8], ['music', 8.31, 11.31], ['laughter', 9, 10.5]],
+                'music and laughter in part 1 and right after the seam in part 2, each its own cue');
+            assert.ok(insideSegments(stored977, seam977), 'no stored cue crosses the cut');
+
+            // seam-empty-refit-both-orders (Live review): the newer generation's refit keeps
+            // nothing (its only sound is a part-1 tail that cannot fit), so it CLEARS the stored
+            // sound cues; and an older generation's write still in flight lands before the newer
+            // one writes, never after. A fake AI store: last write wins, as AI's does.
+            const tail977 = [{ start_sec: 7.5, end_sec: 8.3, label: 'Laughter', confidence: 0.9 }];
+            const store977 = new Map();
+            let held977 = null;
+            const aiService = require('../server/ai/ai-service');
+            const realPost977 = aiService.postAudioRoute;
+            aiService.postAudioRoute = async (path, body) => {
+                if (held977) { const h = held977; held977 = null; h.started(); await h.landing; }
+                store977.set(body.object_id, aiStoredCues(body.events));
+                return { status: 200, body: {} };
+            };
+            const storedNow = () => store977.get(joined977.object_id);
+            try {
+                // Order 1: the older write lands first, then the newer empty refit.
+                let gen = 1;
+                db.getTimeline = async () => fitting977.map((e) => ({ ...e }));
+                assert.strictEqual(await remote.publishDescriptions('vod', joined977, 'en', async () => gen === 1), 'done');
+                assert.strictEqual(storedNow().length, 4, 'the older generation stored its cues');
+                gen = 2;
+                db.getTimeline = async () => tail977.map((e) => ({ ...e }));
+                assert.strictEqual(await remote.publishDescriptions('vod', joined977, 'en', async () => gen === 2), 'done', 'the empty refit is a write');
+                assert.deepStrictEqual(storedNow(), [], 'the empty refit cleared the older cues');
+
+                // Order 2: the older write is still in flight when the newer generation lands.
+                store977.clear();
+                gen = 1;
+                db.getTimeline = async () => fitting977.map((e) => ({ ...e }));
+                let landOlder;
+                const olderStarted = new Promise((started) => {
+                    held977 = { started, landing: new Promise((resolve) => { landOlder = resolve; }) };
+                });
+                const olderP = remote.publishDescriptions('vod', joined977, 'en', async () => gen === 1);
+                await olderStarted;   // the older generation passed its check; its write is on the wire
+                gen = 2;
+                db.getTimeline = async () => tail977.map((e) => ({ ...e }));
+                let newerChecked;
+                const newerAtTurn = new Promise((resolve) => { newerChecked = resolve; });
+                const newerP = remote.publishDescriptions('vod', joined977, 'en', async () => { newerChecked(); return gen === 2; });
+                await Promise.race([newerAtTurn, newerP]);
+                for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+                assert.strictEqual(store977.has(joined977.object_id), false, 'the newer write waits for the older one in flight');
+                landOlder();
+                assert.strictEqual(await olderP, 'done');
+                assert.strictEqual(await newerP, 'done');
+                assert.deepStrictEqual(storedNow(), [], 'the latest generation prevails: no older cue survives');
+            } finally {
+                aiService.postAudioRoute = realPost977;
+            }
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
         }

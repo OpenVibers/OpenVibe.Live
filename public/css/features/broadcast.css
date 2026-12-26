@@ -2570,8 +2570,11 @@ body.bc-studio-on .bc-mobile-chat-fab,
 body.bc-studio-on #navbar-mount,
 body.bc-studio-on .navbar,
 body.bc-studio-on .ovnav-appbar { display: none !important; }
+body.bc-studio-on .ovnav-callout { display: none !important; }
 /* The app's bottom bar (openvibe-shared appbar.js) sat over the studio's rail and cut off its last buttons (moosely,
-   2026-10-31): the studio is a full screen of its own, as a camera app is. */
+   2026-10-31): the studio is a full screen of its own, as a camera app is. The Dock's bubble ("An agent is waiting for
+   your answer", openvibe-shared dock.js, 6.5 s on top of everything) points at the menu button the studio hides: going
+   live under it left it over the studio's "No microphone" warning, and a tap on it asks for the menu (12-22). */
 html:has(body.bc-studio-on) { --ovnav-appbar-h: 0px; }
 
 /* The stream chat over the picture: newest at the bottom, fading out upward, input at the very bottom. */
@@ -2789,7 +2792,8 @@ body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !importan
 }
 /* On its side (12-12, Maticus, GrassBot 2:54: "full screen video with chat/USERS visable"): the picture stays full
    screen; the chat is a see-through column down the right under the top bar, with Chat and Viewers tabs at its head;
-   the controls move to the left edge, Flip nearest it. Upright, nothing changes. */
+   the controls move to the left edge, Flip nearest it. Upright, nothing changes. The Chat and Viewers tabs are 44 px
+   touch targets (12-22: at 844x390 they were 40 px, the only studio control under 44). */
 .bcs-side-tabs { display: none; }
 @media (orientation: landscape) and (max-height: 520px) {
     body.bc-studio-on #bc-chat-sidebar {
@@ -2805,7 +2809,7 @@ body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !importan
     body.bc-studio-on #bc-chat-messages .chat-msg { max-width: 100%; }
     .bcs-side-tabs { display: flex; gap: 4px; padding: 0 10px 6px 18px; flex: none; }
     .bcs-side-tab {
-        display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; border-radius: 999px;
+        display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px; border-radius: 999px;
         border: 1px solid rgba(255,255,255,0.2); background: rgba(0,0,0,0.45); color: #fff; font: inherit; font-size: .82rem; font-weight: 700; cursor: pointer;
     }
     .bcs-side-tab[aria-selected="true"] { background: #fff; color: #111; border-color: transparent; }
@@ -2838,7 +2842,7 @@ body.bcs-columns.bc-studio-on #bc-chat-messages {
 body.bcs-columns.bc-studio-on #bc-chat-messages .chat-msg { max-width: 100%; }
 body.bcs-columns .bcs-side-tabs { display: flex; gap: 4px; padding: 0 10px 6px 18px; flex: none; }
 body.bcs-columns .bcs-side-tab {
-        display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; border-radius: 999px;
+        display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px; border-radius: 999px;
         border: 1px solid rgba(255,255,255,0.2); background: rgba(0,0,0,0.45); color: #fff; font: inherit; font-size: .82rem; font-weight: 700; cursor: pointer;
     }
 body.bcs-columns .bcs-side-tab[aria-selected="true"] { background: #fff; color: #111; border-color: transparent; }
@@ -3447,6 +3451,13 @@ html[data-ov-motion=off] .bcs-gl-burst{display: none}
 .gl-slot-live-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: gl-live-dot 1.6s ease-in-out infinite; }
 @keyframes gl-live-dot { 0%, 100% { opacity: 1; scale: 1; } 50% { opacity: .45; scale: .7; } }
 html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
+/* An unlisted slot (migration 0078): a small quiet chip beside Live, and its link with a copy button under the switch. */
+.gl-unlisted-chip { flex: none; padding: 2px 7px; border-radius: 999px; font-size: .72rem; font-weight: 700; color: var(--text-secondary); background: var(--bg-hover); border: 1px solid var(--border); }
+.gl-unlisted-chip[hidden] { display: none; }
+.gl-unlisted-link { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0; min-width: 0; }
+.gl-unlisted-link[hidden] { display: none; }
+.gl-unlisted-link code { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; font-size: .8rem; color: var(--text-primary); }
+.gl-unlisted-link .btn { min-height: 44px; }
 .gl-slot.is-live { color: var(--text-primary); border-color: color-mix(in srgb, var(--live-red, #e11d48) 70%, var(--border)); background: color-mix(in srgb, var(--live-red, #e11d48) 10%, var(--bg-card)); }
 .gl-slot.is-live i { color: var(--live-red, #e11d48); }
 .gl-slot.is-live.is-on { border-color: var(--live-red, #e11d48); background: color-mix(in srgb, var(--live-red, #e11d48) 18%, var(--bg-card)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--live-red, #e11d48) 22%, transparent); }
@@ -3522,6 +3533,25 @@ html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
 .gl-wait-dot { flex: none; width: 10px; height: 10px; margin-top: 6px; border-radius: 50%; background: var(--accent);
     box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent); animation: gl-breathe 2.4s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes gl-breathe { 50% { opacity: 0.4; } }
+/* The AI card for someone who has never streamed (broadcast-workspace.js _glAiIntroLoad): before Go live, in the flow,
+   never over it. One column on a phone, two once there is room (a phone sideways, a laptop). Theme tokens only. */
+.gl-ai-intro { margin: 12px 0; padding: 14px; border-radius: 14px; min-width: 0;
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-card)); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.gl-ai-intro[hidden] { display: none; }
+.gl-ai-intro-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 10px; color: var(--accent); }
+.gl-ai-intro-head h3 { margin: 0; font-size: 1.05rem; color: var(--text-primary); }
+.gl-ai-intro-head p { margin: 2px 0 0; font-size: .85rem; color: var(--text-secondary); }
+.gl-ai-intro-rows { display: grid; grid-template-columns: minmax(0, 1fr); border-radius: 12px; overflow: hidden; border: 1px solid var(--border); background: var(--bg-card); }
+.gl-ai-intro-rows .ovk-set-row { min-height: 52px; }
+.gl-ai-intro-rows .ovk-set-row:first-child { border-top: 0; }
+@media (min-width: 640px) {
+    .gl-ai-intro-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .gl-ai-intro-rows .ovk-set-row:nth-child(2) { border-top: 0; }
+    .gl-ai-intro-rows .ovk-set-row:nth-child(odd) { border-right: 1px solid var(--border); }
+}
+.gl-ai-intro-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 10px;
+    font-size: .85rem; color: var(--text-secondary); }
+.gl-ai-intro-ok { min-height: 44px; min-width: 96px; }
 .gl-card .bc-ws-endpoint-section, .gl-fold .bc-ws-endpoint-section { margin: 0; padding: 0; border: 0; border-radius: 0; background: none; }
 
 /* The folds: one row each, what it holds on the right, opened in place. */
@@ -3676,6 +3706,10 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 
 /* Restream places (12-08): the line above the destinations that says how many and why. */
 .bc-ws-restream-places { margin: 0 0 8px; font-size: .82rem; color: var(--text-muted); }
+/* More places (12-22): Billing's quote and its button, wrapping under each other on a phone. */
+.bc-ws-restream-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; font-size: .82rem; color: var(--text-secondary, var(--text-muted)); }
+.bc-ws-restream-more span { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
+@media (pointer: coarse) { .bc-ws-restream-more .btn { min-height: 44px; min-width: 44px; } }
 
 /* The Go live card on a phone (UI note #182; Codex 12-09 at 320x568: the title clipped beside Suggest, the address cut
    off, and the floating Go Live over the details): the title has a row of its own with Suggest under it, the address
@@ -3700,6 +3734,10 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-auto-panel textarea { width: 100%; box-sizing: border-box; min-height: 72px; resize: vertical; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); padding: 8px 10px; font: inherit; }
 .gl-auto-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .gl-auto-k { margin: 2px 0 0; font-size: .78rem; font-weight: 700; color: var(--text-secondary); }
+.gl-auto-row > .gl-auto-k { margin: 0; }
+.gl-auto-row select { min-height: 44px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
+.gl-auto-row .ovk-btn { min-height: 44px; }
+.gl-auto-history li { overflow-wrap: anywhere; }
 .gl-auto-history { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: .82rem; }
 .gl-auto-history small { color: var(--text-muted); }
 /* Auto title v2 (D20, task Z): the live summary in the card, the start sheet, and its suggestion chips. Shared
@@ -3890,11 +3928,20 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 
 /* The preview's overlays never collide (12-11, the owner circled them: "shitty design"): the device chips stack at the
    bottom left, the round controls sit at the bottom right. */
-.gl-preview .gl-pv-chips { right: auto; bottom: 10px; left: 10px; max-width: calc(100% - 210px); flex-direction: column; flex-wrap: nowrap; align-items: flex-start; gap: 4px; }
+.gl-preview .gl-pv-chips { right: auto; bottom: calc(10px + var(--gl-pv-lift, 0px)); left: 10px; max-width: calc(100% - 210px); flex-direction: column; flex-wrap: nowrap; align-items: flex-start; gap: 4px; }
 .gl-preview .gl-pv-chip { max-width: 100%; }
-.gl-preview .gl-pv-controls { left: auto; right: 8px; bottom: 8px; transform: none; gap: 4px; }
+.gl-preview .gl-pv-controls { left: auto; right: 8px; bottom: calc(8px + var(--gl-pv-lift, 0px)); transform: none; gap: 4px; }
 .gl-preview .gl-pv-controls button { width: 40px; height: 40px; }
 @container (max-width: 360px) { .gl-preview .gl-pv-chips { max-width: calc(100% - 190px); } }
+/* On a touch screen Flip, Lens, Mic and More are 44 px to tap (12-23, plan 70: they were 40), and the chips keep clear of
+   the wider row: beside it, or above it where the card is narrow. --gl-pv-lift (broadcast-workspace.js _glPreviewLift)
+   raises both above a Go Live bar or an app bar fixed over the preview's foot. */
+@media (pointer: coarse) {
+    .gl-preview .gl-pv-controls button { width: 44px; height: 44px; }
+    .gl-preview .gl-pv-chips { max-width: calc(100% - 222px); }
+    @container (max-width: 360px) { .gl-preview .gl-pv-chips { bottom: calc(64px + var(--gl-pv-lift, 0px)); max-width: calc(100% - 20px); } }
+}
+.gl-preview .gl-pv-chips[data-crowded] { visibility: hidden; }
 
 /* What viewers will get: one line, the explanation only where there is room. */
 .gl-card .bc-preflight { margin: 8px 0 0; padding: 8px 12px; border-style: solid; border-radius: 12px; }
@@ -3966,7 +4013,7 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 /* The camera sheet opens over the test. */
 body.bc-testing #bc-device-selects { z-index: 1300; }
 /* The test owns the screen, as the live studio does. */
-body.bc-testing #navbar-mount, body.bc-testing .navbar, body.bc-testing .ovnav-appbar, body.bc-testing .gl-go-bar { display: none !important; }
+body.bc-testing #navbar-mount, body.bc-testing .navbar, body.bc-testing .ovnav-appbar, body.bc-testing .ovnav-callout, body.bc-testing .gl-go-bar { display: none !important; }
 
 /* The chat overlay (12-11): its address as a field with two buttons, and how it looks as kit rows. */
 .gl-ov { display: grid; gap: 10px; }
@@ -4164,13 +4211,15 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
    one column (an OBS slot has no #gl-preview at all). */
 @media (orientation: landscape) and (max-height: 540px) and (pointer: coarse) {
     #bc-stream-manager { position: relative; }
-    #bc-stream-manager > h1 {
+    /* 12-22 recheck: laid over the slot row only. With a Stream health card, the Active Streams tabs or a guest's sign-in
+       card at the top, it covered their top right corner: there it is a slim row of its own, Streamer setup at its end */
+    #bc-stream-manager > h1 { margin: 0 0 4px; font-size: 0; }
+    #bc-stream-manager:not(.bc-guest):not(:has(> #bc-stream-health:not([hidden]), > #bc-top-tabs:not([style*="none"]))) > h1 {
         position: absolute;
         top: 4px;
         right: 8px;
         z-index: 3;
         margin: 0;
-        font-size: 0;
     }
     #bc-stream-manager > h1 > i { display: none; }
     #bc-stream-manager > h1 .glw-open-btn { font-size: 14px; min-height: 44px; max-width: 176px; padding: 0 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -4179,7 +4228,8 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
     /* the slot row ends before Streamer setup (a margin, not a padding: a long row scrolls inside its own box). 12-21
        review: stretched, not fit-content (above 680 px the sidebar is align-self: flex-start), or long slot titles widen
        it past the margin and New slot slides under Streamer setup */
-    .bc-ws-sidebar.gl-slots { align-self: stretch; width: auto; margin-right: 188px; min-width: 0; }
+    .bc-ws-sidebar.gl-slots { align-self: stretch; width: auto; min-width: 0; }
+    #bc-stream-manager:not(:has(> #bc-stream-health:not([hidden]), > #bc-top-tabs:not([style*="none"]))) .bc-ws-sidebar.gl-slots { margin-right: 188px; }
     /* 12-22: one scrolling row here too when the screen is 640 px wide or less. The upright phone's wrapping stacked long
        titles four rows high, and New slot sat under the bottom bar (first seen where the text is wider). */
     #page-broadcast .gl-slots .bc-ws-list { flex-wrap: nowrap; overflow-x: auto; }

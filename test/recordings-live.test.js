@@ -103,25 +103,26 @@ async function check(name, fn) {
     }
     await raw.prepare(`INSERT INTO vod_ai_state (vod_id, ai_transcript_json, caption_publish_lang) VALUES (7025, ?, 'en'), (7026, ?, 'es')`)
         .run(JSON.stringify([{ start: 10, end: 12, text: 'hello from part one' }]), JSON.stringify([{ start: 5, end: 7, text: 'and part two' }]));
-    let joined = true;
-    const REC = () => ({ id: 'med_REC', key: `stream:${sid}`, vod_id: 7025, duration_ms: 1899000, ...(joined ? { hls_url: 'https://openvibe.media/o/med_REC/master.m3u8' } : {}),
-        parts: [{ seq: 1, vod_id: 7025, start_ms: 0, duration_ms: 678000, gap_before_ms: 0, stream_offset_ms: 28000 },
-            { seq: 2, vod_id: 7026, start_ms: 678000, duration_ms: 1221000, gap_before_ms: 3000, stream_offset_ms: 709000 }] });
+    let joined = true, firstPartMs = 678000;
+    const REC = () => ({ id: 'med_REC', key: `stream:${sid}`, vod_id: 7025, duration_ms: firstPartMs + 1221000, ...(joined ? { hls_url: 'https://openvibe.media/o/med_REC/master.m3u8' } : {}),
+        parts: [{ seq: 1, vod_id: 7025, start_ms: 0, duration_ms: firstPartMs, gap_before_ms: 0, stream_offset_ms: 28000 },
+            { seq: 2, vod_id: 7026, start_ms: firstPartMs, duration_ms: 1221000, gap_before_ms: 3000, stream_offset_ms: 709000 }] });
     const VODS = {
         7025: { id: 7025, user_id: 90, stream_id: sid, title: 'BIRD DRAMA', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 678 },
         7026: { id: 7026, user_id: 90, stream_id: sid, title: 'BIRD DRAMA (Part 2)', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 1221 },
     };
-    media.getVod = async (id) => ({ ...VODS[Number(id)], recording: { ...REC(), this_part: REC().parts.find((p) => p.vod_id === Number(id)) } });
+    media.getVod = async (id) => (VODS[Number(id)].recording ? { ...VODS[Number(id)] }
+        : { ...VODS[Number(id)], recording: { ...REC(), this_part: REC().parts.find((p) => p.vod_id === Number(id)) } });
     media.listClips = async () => ({ clips: [] });
     const express = require('express');
     const app = express();
     app.use(express.json());
     app.use('/api/vods', require('../server/media-proxy/vods'));
-    const server = http.createServer(app).listen(0);
+    const server = http.createServer(app).listen(0, '127.0.0.1');
     if (!server.listening) await new Promise((r) => server.once('listening', r));
     let ip = 0;
     const call = (p) => new Promise((resolve, reject) => {
-        http.get({ port: server.address().port, path: p, headers: { 'cf-connecting-ip': `10.3.0.${++ip}` } }, (res) => {
+        http.get({ host: '127.0.0.1', port: server.address().port, path: p, headers: { 'cf-connecting-ip': `10.3.0.${++ip}` } }, (res) => {
             let text = '';
             res.on('data', (c) => { text += c; });
             res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* */ } resolve({ status: res.statusCode, json, text }); });
@@ -144,6 +145,198 @@ async function check(name, fn) {
     await check('its chapters are every part\'s, in the video\'s time', async () => {
         const m = await call('/api/vods/7025/memories');
         assert.deepStrictEqual(m.json.memories.map((x) => [x.offset_seconds, x.description]), [[72, 'birds in part one'], [869, 'robot in part two']]);
+    });
+
+    await check('chapters, sounds and descriptions keep fractional Media joins and their half-open bounds', async () => {
+        const oldMemories = db.getStreamMemories, oldTimeline = db.getTimeline, oldLinked = db.getTimelineByVod;
+        // The first part's source rows can start at e.g. PTS 2s; Media returns
+        // its actual length (max end - min start), not either PTS or rounded duration.
+        // Part 1 plays stream [28,706.303), part 2 [709,1930); the gap is not played.
+        firstPartMs = 678303;
+        db.getStreamMemories = async () => [
+            [706.302, 'Last frame in part one'], [706.303, 'Exact end of part one'],
+            [707, 'Unrecorded gap'], [709, 'Part two opens'], [900, 'Later in part two'],
+            [1930, 'Exact recording end'],
+        ].map(([offset_seconds, description]) => ({ offset_seconds, description }));
+        db.getTimelineByVod = async () => [];
+        db.getTimeline = async () => [
+            { start_sec: 706.302, end_sec: 707, label: 'Laughter', confidence: 0.99 },
+            { start_sec: 706.303, end_sec: 707, label: 'Applause', confidence: 0.99 },
+            { start_sec: 707, end_sec: 708, label: 'Bark', confidence: 0.99 },
+            { start_sec: 709, end_sec: 709.5, label: 'Music', confidence: 0.99 },
+            { start_sec: 1930, end_sec: 1932, label: 'Siren', confidence: 0.99 },
+        ];
+        try {
+            const chapters = async (id) => {
+                const r = await call(`/api/vods/${id}/memories`);
+                assert.strictEqual(r.status, 200, r.text);
+                return r.json.memories.map((m) => [m.offset_seconds, m.description]);
+            };
+            const sounds = async (id) => {
+                const r = await call(`/api/vods/${id}/sounds`);
+                assert.strictEqual(r.status, 200, r.text);
+                return r.json.cues.map((c) => [c.start, c.end, c.text]);
+            };
+            assert.deepStrictEqual(await chapters(7025), [
+                [678.302, 'Last frame in part one'], [678.303, 'Part two opens'], [869.303, 'Later in part two'],
+            ]);
+            assert.deepStrictEqual(await chapters(7026), [[0, 'Part two opens'], [191, 'Later in part two']]);
+            assert.deepStrictEqual(await sounds(7025), [
+                [678.302, 678.303, '[laughter]'], [678.303, 681.303, '[music]'],
+            ]);
+            assert.deepStrictEqual(await sounds(7026), [[0, 3, '[music]']]);
+            firstPartMs = 678300;
+            assert.deepStrictEqual(await chapters(7025), [[678.3, 'Part two opens'], [869.3, 'Later in part two']]);
+            firstPartMs = 678303;
+            // With only an opening note and no speech, the on-demand description
+            // must start at the same millisecond as the chapter, with no generated text.
+            db.getStreamMemories = async () => [{ offset_seconds: 709, description: 'The blue door opens' }];
+            db.getTimeline = async () => [];
+            const vtt = await call('/api/vods/7025/descriptions.vtt');
+            assert.strictEqual(vtt.status, 200, vtt.text);
+            assert.match(vtt.text, /00:11:18\.303 --> 00:11:20\.303\nThe blue door opens/);
+            const partVtt = await call('/api/vods/7026/descriptions.vtt');
+            assert.strictEqual(partVtt.status, 200, partVtt.text);
+            assert.match(partVtt.text, /00:00:00\.000 --> 00:00:02\.000\nThe blue door opens/);
+        } finally {
+            firstPartMs = 678000;
+            db.getStreamMemories = oldMemories;
+            db.getTimeline = oldTimeline;
+            db.getTimelineByVod = oldLinked;
+        }
+    });
+
+    await check('sounds partition at the join; a standalone 8.3 s part keeps its tail', async () => {
+        const oldMemories = db.getStreamMemories, oldTimeline = db.getTimeline, oldLinked = db.getTimelineByVod;
+        firstPartMs = 678303;
+        db.getStreamMemories = async () => [];
+        db.getTimelineByVod = async () => [];
+        db.getTimeline = async () => [
+            { start_sec: 705.5, end_sec: 706.2, label: 'Laughter', confidence: 0.99 },
+            { start_sec: 709, end_sec: 709.8, label: 'Laughter', confidence: 0.99 },
+        ];
+        try {
+            const sounds = async (id) => {
+                const r = await call(`/api/vods/${id}/sounds`);
+                assert.strictEqual(r.status, 200, r.text);
+                return r.json.cues.map((c) => [c.start, c.end, c.text]);
+            };
+            assert.deepStrictEqual(await sounds(7025), [
+                [677.5, 678.303, '[laughter]'], [678.303, 679.803, '[laughter]'],
+            ], 'part 2 opens with its own cue, not swallowed across the gap');
+            // Standalone exact-ms tail: part 3 plays 8.3 s while duration_seconds rounds to 8. Media's
+            // detail has no top-level duration_ms: the exact length is recording.this_part.duration_ms.
+            await history.partStarted(stream, { vodId: 7027, part: 3, atMs: startMs + 2000000 });
+            await history.partEnded(sid, 7027, startMs + 2008300);
+            VODS[7027] = { id: 7027, user_id: 90, stream_id: sid, title: 'Tail', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 8,
+                recording: { id: 'med_REC3', vod_id: 7028, parts: [{ seq: 1, vod_id: 7028, start_ms: 0, duration_ms: 4000 }, { seq: 2, vod_id: 7027, start_ms: 4000, duration_ms: 8300 }],
+                    this_part: { seq: 2, vod_id: 7027, start_ms: 4000, duration_ms: 8300 } } };
+            db.getStreamMemories = async () => [[2000, 'Opens'], [2008.2, 'Tail chapter'], [2008.3, 'Exact end']]
+                .map(([offset_seconds, description]) => ({ offset_seconds, description }));
+            db.getTimeline = async () => [{ start_sec: 2008.1, end_sec: 2009, label: 'Applause', confidence: 0.99 }];
+            const memories = (await call('/api/vods/7027/memories')).json.memories.map((m) => [m.offset_seconds, m.description]);
+            assert.deepStrictEqual(memories, [[0, 'Opens'], [8.2, 'Tail chapter']], 'standalone: playable tail kept at the exact Media bound');
+            assert.deepStrictEqual(await sounds(7027), [[8.1, 8.3, '[applause]']], 'standalone sound clamped to the exact end, not dropped');
+        } finally {
+            firstPartMs = 678000;
+            db.getStreamMemories = oldMemories;
+            db.getTimeline = oldTimeline;
+            db.getTimelineByVod = oldLinked;
+            delete VODS[7027];
+        }
+    });
+
+    await check('a spoken line spanning the gap is speech in both parts (descriptions)', async () => {
+        const oldMemories = db.getStreamMemories, oldTimeline = db.getTimeline, oldLinked = db.getTimelineByVod;
+        firstPartMs = 678303;
+        db.getTimelineByVod = async () => [];
+        db.getTimeline = async () => [{ kind: 'speech', start_sec: 705, end_sec: 709.5, text: 'across the gap' }];
+        db.getStreamMemories = async () => [
+            { offset_seconds: 709.2, description: 'The door opens' },
+            { offset_seconds: 715, description: 'Birds sing' },
+        ];
+        try {
+            const vtt = await call('/api/vods/7025/descriptions.vtt');
+            assert.strictEqual(vtt.status, 200, vtt.text);
+            const sec = (h, m, s2, ms) => Number(h) * 3600 + Number(m) * 60 + Number(s2) + Number(ms) / 1000;
+            const cues = [...vtt.text.matchAll(/^(\d\d):(\d\d):(\d\d)\.(\d\d\d) --> (\d\d):(\d\d):(\d\d)\.(\d\d\d)\n(.+)$/gm)]
+                .map((m) => ({ start: sec(m[1], m[2], m[3], m[4]), end: sec(m[5], m[6], m[7], m[8]), text: m[9] }));
+            // The line's part-2 piece is joined speech [678.303, 678.803]: no description may
+            // talk over it, and the valid note in real silence after it must still be placed.
+            const door = cues.find((c) => c.text === 'The door opens');
+            assert.ok(!door || door.start >= 678.803, `a description never talks over the next part's opening speech (got ${door && door.start})`);
+            assert.ok(cues.some((c) => c.text === 'Birds sing'), 'valid VTT in real silence survives the spanning line');
+        } finally {
+            firstPartMs = 678000;
+            db.getStreamMemories = oldMemories;
+            db.getTimeline = oldTimeline;
+            db.getTimelineByVod = oldLinked;
+        }
+    });
+
+    await check('a failed clock lookup never answers sounds merged before partitioning', async () => {
+        const oldMemories = db.getStreamMemories, oldTimeline = db.getTimeline, oldLinked = db.getTimelineByVod, oldPresent = recordings.presentParts;
+        firstPartMs = 678303;
+        db.getTimelineByVod = async () => [];
+        db.getTimeline = async () => [
+            { start_sec: 705.5, end_sec: 706.2, label: 'Laughter', confidence: 0.99 },
+            { start_sec: 709, end_sec: 709.8, label: 'Laughter', confidence: 0.99 },
+        ];
+        // The first parts lookup fails, every later one answers: a route that recovers by merging
+        // stream-wide and then mapping through a second lookup swallows part 2's opening.
+        let fail = 1;
+        recordings.presentParts = async (...a) => { if (fail-- > 0) throw new Error('parts lookup down'); return oldPresent(...a); };
+        try {
+            const want = [[677.5, 678.303, '[laughter]'], [678.303, 679.803, '[laughter]']];
+            const first = await call('/api/vods/7025/sounds');
+            if (first.status === 200) assert.deepStrictEqual(first.json.cues.map((c) => [c.start, c.end, c.text]), want, 'one verified clock or no answer');
+            const again = await call('/api/vods/7025/sounds');
+            assert.strictEqual(again.status, 200, again.text);
+            assert.deepStrictEqual(again.json.cues.map((c) => [c.start, c.end, c.text]), want, 'the retry partitions and maps on one clock');
+        } finally {
+            recordings.presentParts = oldPresent;
+            firstPartMs = 678000;
+            db.getStreamMemories = oldMemories;
+            db.getTimeline = oldTimeline;
+            db.getTimelineByVod = oldLinked;
+        }
+    });
+
+    await check('descriptions VTT: speech ends mapped on a part VOD, cues never cross a cut', async () => {
+        const oldMemories = db.getStreamMemories, oldTimeline = db.getTimeline, oldLinked = db.getTimelineByVod;
+        firstPartMs = 678303;
+        db.getTimelineByVod = async () => [];
+        const sec = (h, m, s2, ms) => Number(h) * 3600 + Number(m) * 60 + Number(s2) + Number(ms) / 1000;
+        const cuesOf = (text) => [...text.matchAll(/^(\d\d):(\d\d):(\d\d)\.(\d\d\d) --> (\d\d):(\d\d):(\d\d)\.(\d\d\d)\n(.+)$/gm)]
+            .map((m) => ({ start: sec(m[1], m[2], m[3], m[4]), end: sec(m[5], m[6], m[7], m[8]), text: m[9] }));
+        try {
+            // Part 2 standalone (stream [709, 1930)): a 5 s line at 720 and a note in the silence
+            // at 760. Its end must map too, or the line reads as speech to minute 12 and no track.
+            db.getTimeline = async () => [{ kind: 'speech', start_sec: 720, end_sec: 725, text: 'a short line' }];
+            db.getStreamMemories = async () => [{ offset_seconds: 760, description: 'Rain on the window' }];
+            const quiet = await call('/api/vods/7026/descriptions.vtt');
+            assert.strictEqual(quiet.status, 200, `a note in real silence is described (got ${quiet.status})`);
+            assert.deepStrictEqual(cuesOf(quiet.text).map((c) => [c.start, c.text]), [[51, 'Rain on the window']]);
+            // A line that began in the gap and runs into part 2 is speech at part 2's opening.
+            db.getTimeline = async () => [{ kind: 'speech', start_sec: 707, end_sec: 712, text: 'into part two' }];
+            db.getStreamMemories = async () => [{ offset_seconds: 710, description: 'A cat walks in' }];
+            const over = cuesOf((await call('/api/vods/7026/descriptions.vtt')).text);
+            const cat = over.find((c) => c.text === 'A cat walks in');
+            assert.ok(!cat || cat.start >= 3, `never over the opening speech [0, 3) (got ${cat && cat.start})`);
+            // Joined: a note at part 1's last second must not run over the cut at 678.303.
+            db.getTimeline = async () => [];
+            db.getStreamMemories = async () => [{ offset_seconds: 706, description: 'The lights go down' }, { offset_seconds: 709.1, description: 'Part two begins' }];
+            const joinedCues = cuesOf((await call('/api/vods/7025/descriptions.vtt')).text);
+            assert.ok(joinedCues.length >= 1, 'the joined track has cues');
+            for (const c of joinedCues) {
+                assert.ok(c.end <= 678.303 || c.start >= 678.303, `${c.text} [${c.start}, ${c.end}] stays in its part`);
+            }
+        } finally {
+            firstPartMs = 678000;
+            db.getStreamMemories = oldMemories;
+            db.getTimeline = oldTimeline;
+            db.getTimelineByVod = oldLinked;
+        }
     });
 
     await check('a later part says where it starts in the whole', async () => {
