@@ -13,6 +13,8 @@ const { requireAuth } = require('../auth/auth');
 const restreamManager = require('./restream-manager');
 const restreamIssues = require('./restream-issues');
 const restreamPlaces = require('./restream-places');
+const billingActions = require('../monetization/billing-actions');
+const money = require('../monetization/money-authority');
 const chatRelayService = require('../integrations/chat-relay-service');
 
 const router = express.Router();
@@ -209,11 +211,43 @@ router.get('/destinations', requireAuth, async (req, res) => {
 router.get('/places', requireAuth, async (req, res) => {
     try {
         const allowance = await restreamPlaces.allowanceOf(req.user.id, Date.now(), { take: false });
-        res.json({ ...allowance, text: restreamPlaces.say(allowance) });
+        const more = await restreamPlaces.offerFor(req.user.id, allowance, { trace: req.headers });
+        res.json({ ...allowance, more, text: restreamPlaces.say(allowance) });
     } catch (err) {
         console.error('[Restream] places error:', err.message);
         res.status(500).json({ error: 'Failed to read your restream places' });
     }
+});
+
+// ── POST /places/buy — more places at the offer the person saw; POST /places/stop — no renewal ───
+// Billing sells them (its restream places plan, off until the owner prices it) and charges only that offer: a changed
+// price answers 409 and charges nothing. The places count in the limit once Billing grants them.
+const placesError = (res, err) => {
+    if (billingActions.sendError(res, err, { insufficientStatus: 402, insufficient: 'Not enough Vibes for more places. Nothing was charged.' })) return;
+    // Not Billing's answer: it may have come after Billing acted (Live's journal), so it never says nothing was charged.
+    console.error('[Restream] places purchase error:', err.message);
+    res.status(500).json({ error: 'Your places could not be changed right now. Check your places and your Vibes before trying again.' });
+};
+// Billing has acted: the answer is ok whatever Live's summary does (a retry would only replay the purchase).
+const placesAnswer = async (req, res, out) => {
+    const plan = (out && out.plan) || null;
+    let summary;
+    try {
+        const allowance = await restreamPlaces.allowanceOf(req.user.id, Date.now(), { take: false });
+        summary = { ...allowance, more: await restreamPlaces.offerFor(req.user.id, allowance, { trace: req.headers }), text: restreamPlaces.say(allowance) };
+    } catch (err) {
+        console.error('[Restream] places summary error:', err.message);
+        summary = { text: 'Done. Reload the page to see your places.' };
+    }
+    res.json({ ok: true, plan, ...summary });
+};
+router.post('/places/buy', requireAuth, money.guardWrite, async (req, res) => {
+    const offer = restreamPlaces.offerFromBody(req.body && req.body.offer);
+    if (!offer) return res.status(400).json({ error: 'Show the price again, then buy.', code: 'invalid_offer' });
+    try { await placesAnswer(req, res, await restreamPlaces.buy(req, offer)); } catch (err) { placesError(res, err); }
+});
+router.post('/places/stop', requireAuth, money.guardWrite, async (req, res) => {
+    try { await placesAnswer(req, res, await restreamPlaces.stop(req)); } catch (err) { placesError(res, err); }
 });
 
 // ── POST /destinations — create a new restream destination ───
@@ -252,9 +286,11 @@ router.post('/destinations', requireAuth, async (req, res) => {
         // 3 and 2; what a slot had on launch day is kept until 2027-03-08 (server/streaming/restream-places.js).
         const allowance = await restreamPlaces.allowanceOf(req.user.id);
         if (existing.length >= allowance.limit) {
+            // Billing's quote, with the button on Go live to buy it (restream-places.js offerFor).
+            const more = await restreamPlaces.offerFor(req.user.id, allowance, { trace: req.headers });
             return res.status(402).json({
-                error: `${restreamPlaces.say(allowance)} This stream already sends to ${existing.length}. More places for $5 a month are coming; a membership includes 5.`,
-                code: 'restream.places', places: allowance,
+                error: `${restreamPlaces.say(allowance)} This stream already sends to ${existing.length}.${more && more.text ? ` ${more.text}` : ''}`,
+                code: 'restream.places', places: { ...allowance, more },
             });
         }
 
@@ -417,6 +453,9 @@ router.delete('/destinations/:id', requireAuth, async (req, res) => {
 
 // ── POST /destinations/:id/start — start restream ────────────
 router.post('/destinations/:id/start', requireAuth, async (req, res) => {
+    // Taken as the request arrives: a Stop of this destination or the End of its stream while the lines below are
+    // still reading the database cancels this start (startRestream refuses a stale ticket).
+    const ticket = restreamManager.startTicket();
     try {
         const dest = await db.getRestreamDestinationById(parseInt(req.params.id));
         if (!dest || dest.user_id !== req.user.id) {
@@ -463,12 +502,16 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
             protocol: stream.protocol,
             streamKey,
             forceIgnoreCooldown: true,
-        });
+        }, { ticket });
 
-        res.json({ ok: true, status: session?.status || 'starting' });
+        // The attempt this Start made (or joined) and the point at which it took effect: the page shows no status
+        // read before it and no older attempt of this destination.
+        res.json({ ok: true, status: session?.status || 'starting', attempt: session?.attempt || null, ...restreamManager.statusSample() });
     } catch (err) {
         console.error('[Restream] Start restream error:', err.message);
         res.status(500).json({ error: 'Could not start the restream. Try again or check the destination settings.' });
+    } finally {
+        restreamManager.releaseTicket(ticket);
     }
 });
 
@@ -486,7 +529,8 @@ router.post('/destinations/:id/stop', requireAuth, async (req, res) => {
             restreamManager.stopRestream(stream.id, dest.id);
         }
 
-        res.json({ ok: true });
+        // The point at which the Stop took effect: a status read before it would put the stopped run back on screen.
+        res.json({ ok: true, ...restreamManager.statusSample() });
     } catch (err) {
         console.error('[Restream] Stop restream error:', err.message);
         res.status(500).json({ error: err.message || 'Failed to stop restream' });
@@ -499,13 +543,19 @@ router.get('/status', requireAuth, async (req, res) => {
         const liveStreams = await db.getLiveStreamsByUserId(req.user.id) || [];
         const allStatuses = {};
         const robotstreamer = {};
+        // Each live stream's slot, so a destination's row shows only its own slot's attempt (never one borrowed from
+        // a second slot or an unbound older row), and the server's clock, so retry countdowns use the same clock.
+        const slots = {};
+        // Everything below is read without a pause, so this one sample orders the whole answer.
+        const sample = restreamManager.statusSample();
         for (const stream of liveStreams) {
             allStatuses[stream.id] = restreamManager.getStreamStatus(stream.id);
+            slots[stream.id] = stream.managed_stream_id || null;
             // Server-side RobotStreamer passthrough state for the same streams (null = no session).
             try { robotstreamer[stream.id] = require('../integrations/rs-passthrough-relay').status(stream.id); } catch { robotstreamer[stream.id] = null; }
         }
         res.set('Cache-Control', 'no-store');
-        res.json({ statuses: allStatuses, robotstreamer });
+        res.json({ statuses: allStatuses, robotstreamer, slots, serverTime: Date.now(), ...sample });
     } catch (err) {
         console.error('[Restream] Status error:', err.message);
         res.status(500).json({ error: 'Failed to get restream status' });

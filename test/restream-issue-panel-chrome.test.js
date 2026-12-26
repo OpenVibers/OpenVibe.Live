@@ -72,10 +72,11 @@ async function api(url, opts) {
     if (url === '/restream/destinations?managed_stream_id=1') return { destinations: [studio, studioPaused] };
     if (url === '/restream/status') {
         polls++;
-        return { statuses: { 901: [
-            { destId: 22, status: 'error', issue: connection, nextRestartAt: retryAt - (polls - 1) * 5000 },
-            { destId: 24, status: 'failed', issue: relinkIssue }
-        ] } };
+        // Stream 902 is live on slot 1 with a run for destination 22: the slot-2 panel must not borrow its Live or Stop.
+        return { boot: 1, sample: polls, slots: { 901: 2, 902: 1 }, serverTime: Date.now(), statuses: { 901: [
+            { destId: 22, status: 'error', issue: connection, nextRestartAt: retryAt - (polls - 1) * 5000, attempt: 3 },
+            { destId: 24, status: 'failed', issue: relinkIssue, attempt: 4 }
+        ], 902: [{ destId: 22, status: 'live', attempt: 9 }] } };
     }
     if (url === '/robotstreamer/integration?managed_stream_id=1&settings_only=1') return { exists: true, integration: { ...persisted } };
     if (url === '/robotstreamer/integration?managed_stream_id=1') {
@@ -140,6 +141,8 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             const relink = '#bc-restream-control [data-dest="24"] [data-ovri="relink"]';
             const q = (sel) => 'document.querySelector(' + JSON.stringify(sel) + ')';
             await h.eventually(async () => assert.ok(await p.evaluate('!!' + q(edit))), { timeout: 7000 });
+            assert.equal(await p.evaluate(`document.querySelector('#bc-restream-control [data-dest="22"] .bc-restream-status-badge').textContent.trim()`),
+                'Error', 'the slot 2 row shows its own attempt, not slot 1\'s Live');
             assert.ok(await p.evaluate(`!document.body.innerText.includes('old raw diagnostic fixture') &&
                 !document.querySelector('#bc-ws-restream-list .ovri-auto') &&
                 !document.querySelector('#bc-restream-control [data-dest="23"] .ovri-auto')`));
@@ -371,7 +374,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await p.close();
             await ctx.dispose();
         }
-        console.log('restream-issue-panel-chrome: real 390/1280 poll, focus, exact destination editor and owner actions');
+        console.log('restream-issue-panel-chrome: real 390/1280 poll, focus, exact destination editor and owner actions; no Live borrowed from another slot');
     } finally {
         await browser.close();
         server.close();

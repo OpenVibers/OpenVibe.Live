@@ -123,11 +123,7 @@ console.log('chat event cards: ok');
     const glob = _chatEventOf({ id: 91705, message_type: 'system', is_global: 1, message: '\u{1F4FC} Alex saved a broadcast: \u201cAdeept\u201d (37 min) at https://openvibe.live/vod/6872',
         metadata: { kind: 'vod_link', url: 'https://openvibe.live/vod/6872' } });
     assert.strictEqual(chan.key, glob.key, 'the channel copy and the Global copy share a key');
-    const card = src.slice(src.indexOf('function renderChatEventCard('), src.indexOf('function renderChatEventCard(') + 1200);
-    assert.ok(/ev\.kind !== 'live' && container\.querySelector\(`\[data-ev-key=/.test(card), 'a second card with the same key is skipped');
-    const hist = src.slice(src.indexOf('for (const it of combined)'), src.indexOf('for (const it of combined)') + 400);
-    assert.ok(/_chatEventOf\(it\.m\)/.test(hist) && /renderChatEventCard\(ev/.test(hist), 'history: a Global notice is a card');
-    const liveCf = src.slice(src.indexOf('const el = _buildCrossfeedEl(msg);') - 400, src.indexOf('const el = _buildCrossfeedEl(msg);'));
-    assert.ok(/_chatEventOf\(msg\)/.test(liveCf) && /renderChatEventCard\(ev/.test(liveCf), 'live: a Global notice is a card');
+    // The shared key is exercised through real live/history rendering by
+    // chat-hydrate-removals-chrome.test.js, not source-window offsets.
 }
 console.log('chat event cards: one card per recording ok');

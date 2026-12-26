@@ -283,6 +283,17 @@ function hasBotSignal(row, meta) {
     return false;
 }
 
+/**
+ * True when a chat row carries any AI viewer, bot or Vibe assistant provenance, or an ambiguous bot flag: the same
+ * set classifyRow() keeps out of the real side. Moment feeders (server/ai/viewers/moments.js) use it so a viewer's own
+ * line never wakes the director.
+ */
+function hasAiChatProvenance(row) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+    const meta = parseMetadata(row);
+    return isAssistantRow(row, meta) || hasAmbiguousSignal(row, meta) || hasBotSignal(row, meta);
+}
+
 function hasSenderIdentity(row) {
     if (cleanText(row.username)) return true;
     if (cleanText(row.anon_id)) return true;
@@ -731,4 +742,4 @@ async function readRealismWindows(channelUserId, options = {}) {
     }
 }
 
-module.exports = { buildRealismWindows, readRealismWindows };
+module.exports = { buildRealismWindows, readRealismWindows, hasAiChatProvenance };

@@ -52,12 +52,48 @@ function who(viewer) {
 }
 
 /**
- * Who may see an item on a gathered page: the reader's own items, or items that are Everyone. "Everyone" means the
- * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first).
+ * An item still kept on the Rundown by its owner and by staff, whatever its own status says: its streamer is not
+ * keeping themself out (an opt-out that raced the item's insert leaves it 'live'), and staff have not hidden the
+ * episode of its stream (that episode's takes go with it; ones from before that rule, or inserted while the hide
+ * landed, are still 'live').
  */
-const VISIBLE = (alias) => `(${alias}.user_id = @viewer OR (COALESCE(sh.audience, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'))`;
+const KEPT = (a) => `NOT EXISTS (SELECT 1 FROM arena_opt_outs ko WHERE ko.user_id = ${a}.user_id)
+    AND NOT EXISTS (SELECT 1 FROM rundown_episodes ke WHERE ke.stream_id = ${a}.stream_id AND ke.status = 'hidden')`;
+
+/**
+ * Who may see an item on a gathered page: the reader's own items, or items that are Everyone. "Everyone" means the
+ * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first). An
+ * episode with no share row yet (its registration failed) has its streamer's default audience
+ * (visibility.DEFAULT_SQL), never Everyone by default. Either way only an item still KEPT: nobody, its streamer
+ * included, sees what an opt-out or a staff hide took down.
+ */
+const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, ${visibility.DEFAULT_SQL(`${alias}.user_id`)}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public')))`;
 const AUDIENCE_JOINS = (alias) => `LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${alias}.stream_id AS text)
     LEFT JOIN rundown_visibility v ON v.stream_id = ${alias}.stream_id`;
+
+/**
+ * A take everyone may see, the only kind a topic page is written from: live (not hidden by staff, not 'out'), still
+ * KEPT (its streamer not keeping themself out, its episode not hidden by staff), and its episode and recording both
+ * Everyone (VISIBLE above, for an anonymous reader; no share row yet, the streamer's default decides). The desk asks
+ * it before it sends, applies or falls back (server/rundown/desk.js); the pages ask it through PAGE_SHOWN.
+ */
+const TAKE_SHOWN = (a) => `${a}.status = 'live'
+    AND ${KEPT(a)}
+    AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'
+    AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = ${a}.stream_id AND rv.vod_audience <> 'public')`;
+
+/**
+ * A topic's page (headline, summary) is shown while every take it was written from (rundown_topic_summary_takes,
+ * included) is still one everyone may see. An episode or recording made non-public after the page was written (the
+ * Share sheet, Media's event: neither goes through the desk), or a page an earlier release wrote from such a take, is
+ * not shown to anyone; the topic and its public takes stay. A page with no record of its takes (written before 12-17)
+ * is shown only while every take on the topic is.
+ */
+const PAGE_SHOWN = (t) => `(CASE WHEN EXISTS (SELECT 1 FROM rundown_topic_summary_takes pc WHERE pc.topic_id = ${t}.id AND pc.included)
+    THEN NOT EXISTS (SELECT 1 FROM rundown_topic_summary_takes pc JOIN rundown_segments ps ON ps.id = pc.take_id WHERE pc.topic_id = ${t}.id AND pc.included AND NOT (${TAKE_SHOWN('ps')}))
+    ELSE NOT EXISTS (SELECT 1 FROM rundown_segments ps WHERE ps.topic_id = ${t}.id AND NOT (${TAKE_SHOWN('ps')})) END)`;
+/** The page's columns, empty when PAGE_SHOWN says no. */
+const PAGE_COLS = (t) => `CASE WHEN ${PAGE_SHOWN(t)} THEN ${t}.headline END AS headline, CASE WHEN ${PAGE_SHOWN(t)} THEN ${t}.summary END AS summary`;
 
 /**
  * stream id → card picture. A live stream shows its live frame; an ended one asks Media for its public VOD's
@@ -124,18 +160,23 @@ async function audiencesFor(streamIds) {
     const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
     const out = new Map();
     if (!ids.length) return out;
-    let own = [], vod = [];
+    let own = [], vod = [], defaults = [];
     try {
         own = await db.all("SELECT resource_id, audience FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ANY(?)",
             [ids.map((n) => String(n))]);
     } catch { own = []; }
+    // No share row yet: the streamer's default (visibility.DEFAULT_SQL), as the pages decide it.
+    try {
+        defaults = await db.all('SELECT s.id, p.default_audience FROM streams s JOIN rundown_prefs p ON p.user_id = s.user_id WHERE s.id = ANY(?)', [ids]);
+    } catch { defaults = []; }
     try {
         vod = await db.all('SELECT stream_id, vod_audience FROM rundown_visibility WHERE stream_id = ANY(?)', [ids]);
     } catch { vod = []; }
     const ownBy = new Map(own.map((r) => [Number(r.resource_id), r.audience]));
     const vodBy = new Map(vod.map((r) => [Number(r.stream_id), r.vod_audience]));
+    const defaultBy = new Map(defaults.map((r) => [Number(r.id), r.default_audience]));
     for (const id of ids) {
-        const o = ownBy.get(id) || visibility.DEFAULT_AUDIENCE;
+        const o = ownBy.get(id) || defaultBy.get(id) || visibility.DEFAULT_AUDIENCE;
         const w = vodBy.get(id) || visibility.DEFAULT_AUDIENCE;
         const audience = visibility.stricter(o, w);
         out.set(id, {
@@ -148,6 +189,102 @@ async function audiencesFor(streamIds) {
     return out;
 }
 
+/**
+ * The streams whose takes and episode are counted as seen and say their views (the owner, 12-25: "add the views feature
+ * to everything else"): only what everyone may see. The episode's own setting and its recording are Everyone (TAKE_SHOWN's
+ * rule), it is no agent stream kept to its owner, and neither the stream nor its channel is adults-only. One query, asked
+ * when the page is read; a failed one counts nothing, never "public".
+ */
+async function countedFor(streamIds) {
+    const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!ids.length) return new Set();
+    try {
+        const rows = await db.all(`SELECT s.id FROM streams s
+            LEFT JOIN channels c ON c.user_id = s.user_id
+            LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+            LEFT JOIN agent_streams av ON av.managed_stream_id = ms.id
+            WHERE s.id = ANY(?) AND COALESCE(s.is_nsfw, 0) = 0 AND COALESCE(c.force_nsfw, 0) = 0
+              AND (ms.kind IS DISTINCT FROM 'agent' OR av.visibility = 'public')
+              AND ${visibility.OWN_AUDIENCE_SQL('s.id', 's.user_id')} = 'public'
+              AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = s.id AND rv.vod_audience <> 'public')`, [ids]);
+        return new Set(rows.map((r) => Number(r.id)));
+    } catch { return new Set(); }
+}
+
+/**
+ * The refs counted takes and episodes are seen and counted under in OpenVibe.Media's view store: live:take:<key> or
+ * live:episode:<key>. The key is random (144 bits), made the first time the item is counted and kept in
+ * rundown_view_refs, so it is not the item's number: Media answers any ref it is asked for without asking Live (its
+ * views API reads counts by ref alone), so the ref must not be something a reader can make up from a stream or take id.
+ * Kept, not derived from a secret, so rotating Live's secrets leaves every ref, and the total Media keeps under it, as it
+ * was. The read hands a ref out only while the item is counted (Everyone); nothing on Live counts under it once the item
+ * is narrowed, so nothing seen while it is private is ever added. A failed read or write hands out none (nothing is
+ * counted, never a guessable ref). → Map(item id → ref)
+ */
+const VIEW_KINDS = new Set(['take', 'episode']);
+const VIEW_KEY_RE = /^[A-Za-z0-9_-]{24}$/;
+async function viewRefsFor(kind, itemIds) {
+    const ids = [...new Set((itemIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    const out = new Map();
+    if (!VIEW_KINDS.has(kind) || !ids.length) return out;
+    const take = (rows) => { for (const r of rows) if (VIEW_KEY_RE.test(String(r.ref_key))) out.set(Number(r.item_id), `live:${kind}:${r.ref_key}`); };
+    const crypto = require('crypto');
+    try {
+        const ask = (list) => db.all('SELECT item_id, ref_key FROM rundown_view_refs WHERE kind = ? AND item_id = ANY(?)', [kind, list]);
+        take(await ask(ids));
+        const missing = ids.filter((id) => !out.has(id));
+        if (missing.length) {
+            // Two reads at once make one key: the first insert stands, the other is dropped and both read the one kept.
+            for (let i = 0; i < missing.length; i += 200) {
+                const part = missing.slice(i, i + 200);
+                await db.run(`INSERT INTO rundown_view_refs (kind, item_id, ref_key) VALUES ${part.map(() => '(?, ?, ?)').join(', ')} ON CONFLICT DO NOTHING`,
+                    part.flatMap((id) => [kind, id, crypto.randomBytes(18).toString('base64url')]));
+            }
+            take(await ask(missing));
+        }
+        return out;
+    } catch { return new Map(); }
+}
+/**
+ * Which of these refs are still counted now (POST /api/rundown/views/check). A page asks this just before it lets a
+ * card be counted, and again while an item stays counted on it (public/js/rundown.js _rdViewsOn). A page drawn while an
+ * episode was public must not go on counting under its refs once it is not, and Media counts any ref sent to it
+ * without asking Live. The same rule as the read: the item is still live and KEPT, and its stream is counted
+ * (countedFor). Only refs Live keeps answer. Anything that fails answers none: the page then counts nothing.
+ * → Set of refs
+ */
+const VIEW_REF_RE = /^live:(take|episode):([A-Za-z0-9_-]{24})$/;
+async function stillCounted(refs) {
+    const asked = new Map();   // ref key → { kind, ref }
+    for (const raw of (Array.isArray(refs) ? refs : []).slice(0, 100)) {
+        const m = VIEW_REF_RE.exec(String(raw || ''));
+        if (m) asked.set(m[2], { kind: m[1], ref: m[0] });
+    }
+    const out = new Set();
+    if (!asked.size) return out;
+    try {
+        const rows = (await db.all('SELECT kind, item_id, ref_key FROM rundown_view_refs WHERE ref_key = ANY(?)', [[...asked.keys()]]))
+            .filter((r) => asked.has(String(r.ref_key)) && asked.get(String(r.ref_key)).kind === r.kind);
+        const ids = (kind) => rows.filter((r) => r.kind === kind).map((r) => Number(r.item_id));
+        const takeIds = ids('take'), episodeIds = ids('episode');
+        const takes = takeIds.length ? await db.all(`SELECT s.id, s.stream_id FROM rundown_segments s
+            WHERE s.id = ANY(?) AND s.status = 'live' AND ${KEPT('s')}`, [takeIds]) : [];
+        const episodes = episodeIds.length ? await db.all(`SELECT r.stream_id FROM rundown_episodes r
+            WHERE r.stream_id = ANY(?) AND r.status = 'live' AND ${KEPT('r')}`, [episodeIds]) : [];
+        const streamOf = new Map([...takes.map((t) => [`take:${Number(t.id)}`, Number(t.stream_id)]), ...episodes.map((e) => [`episode:${Number(e.stream_id)}`, Number(e.stream_id)])]);
+        const counted = await countedFor([...streamOf.values()]);
+        for (const r of rows) {
+            const stream = streamOf.get(`${r.kind}:${Number(r.item_id)}`);
+            if (stream && counted.has(stream)) out.add(asked.get(String(r.ref_key)).ref);
+        }
+        return out;
+    } catch { return new Set(); }
+}
+/** One item's ref (made if it has none yet), or null. */
+async function viewRef(kind, id) { return (await viewRefsFor(kind, [id])).get(Number(id)) || null; }
+/** The fields a read item carries for its views: counted, and the ref only when it is. */
+function viewFields(ref) { return { counted: !!ref, view_ref: ref || null }; }
+
 /** Segments as the pages show them, with their people, topics and reactions resolved in three queries. */
 async function segmentsOut(rows, voter) {
     if (!rows.length) return [];
@@ -155,6 +292,8 @@ async function segmentsOut(rows, voter) {
     const tps = await topicsById(rows.map((r) => r.topic_id));
     const rx = await reactionsFor('segment', rows.map((r) => r.id), voter);
     const aud = await audiencesFor(rows.map((r) => r.stream_id));
+    const counted = await countedFor(rows.map((r) => r.stream_id));
+    const refs = await viewRefsFor('take', rows.filter((r) => counted.has(Number(r.stream_id))).map((r) => r.id));
     // Segment and quote times are stream time; `sec` links into vod_id, which for a stream recorded in parts (its
     // broadcaster reconnected) starts later than the stream (streaming/stream-history.js).
     const history = require('../streaming/stream-history');
@@ -169,7 +308,7 @@ async function segmentsOut(rows, voter) {
             mentions: (r.mentions || []).map((id) => ppl.get(Number(id))).filter(Boolean),
             stream_id: Number(r.stream_id), vod_id: r.vod_id ? Number(r.vod_id) : null, sec: inVod(r, r.start_sec),
             said_at: r.said_at, reactions: rx.counts.get(Number(r.id)) || {}, my_reaction: rx.mine.get(Number(r.id)) || null,
-            audience: a.audience || 'public', audience_chip: a.chip || null,
+            audience: a.audience || 'public', audience_chip: a.chip || null, ...viewFields(refs.get(Number(r.id))),
         };
     });
 }
@@ -179,6 +318,8 @@ async function episodesOut(rows, voter) {
     const rx = await reactionsFor('episode', rows.map((r) => r.stream_id), voter);
     const ids = rows.map((r) => Number(r.stream_id));
     const aud = await audiencesFor(ids);
+    const counted = await countedFor(ids);
+    const refs = await viewRefsFor('episode', ids.filter((id) => counted.has(id)));
     const topicRows = ids.length ? await db.all(`SELECT DISTINCT ON (s.stream_id, t.id) s.stream_id, t.slug, t.title FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id
         WHERE s.stream_id = ANY(?) AND s.status = 'live' AND t.status = 'live' ORDER BY s.stream_id, t.id`, [ids]) : [];
     const byStream = new Map();
@@ -193,14 +334,18 @@ async function episodesOut(rows, voter) {
             aired_at: r.aired_at, topics: byStream.get(Number(r.stream_id)) || [],
             reactions: rx.counts.get(Number(r.stream_id)) || {}, my_reaction: rx.mine.get(Number(r.stream_id)) || null,
             audience: a.audience || 'public', audience_chip: a.chip || null,
-            following_vod: !!a.following_vod, following_vod_label: a.following_vod_label || null,
+            following_vod: !!a.following_vod, following_vod_label: a.following_vod_label || null, ...viewFields(refs.get(Number(r.stream_id))),
         };
     });
 }
 
 // The columns are qualified: the audience joins bring a second table with the same names.
 const SEGMENT_COLS = 's.id, s.stream_id, s.user_id, s.topic_id, s.start_sec, s.title, s.what, s.take, s.quip, s.score, s.quotes_json, s.mentions, s.vod_id, s.said_at';
-const EPISODE_COLS = 'r.stream_id, r.user_id, r.title, r.logline, r.recap, r.chapters_json, r.vod_id, r.minutes, r.aired_at, (SELECT p.media_url FROM rundown_pictures p WHERE p.stream_id = r.stream_id AND p.status = \'done\') AS picture_url';
+// The episode's own finished picture. A remake (or a retry after it) puts the row back to pending but keeps the last
+// stored picture, which stays shown until the new one replaces it; words that cannot be pictured show none. It is cut
+// from the stream's frames, so an NSFW stream or channel gets none, as with its thumbnail (thumbnailsFor).
+const EPISODE_COLS = 'r.stream_id, r.user_id, r.title, r.logline, r.recap, r.chapters_json, r.vod_id, r.minutes, r.aired_at, (SELECT p.media_url FROM rundown_pictures p WHERE p.stream_id = r.stream_id AND p.media_url IS NOT NULL AND p.status <> \'refused\''
+    + ' AND NOT EXISTS (SELECT 1 FROM streams st LEFT JOIN channels ch ON ch.user_id = st.user_id WHERE st.id = r.stream_id AND (COALESCE(st.is_nsfw, 0) <> 0 OR COALESCE(ch.force_nsfw, 0) <> 0))) AS picture_url';
 
 async function onAir() {
     const rows = await db.all(`SELECT s.id AS stream_id, s.user_id, s.title AS stream_title, s.is_nsfw, s.thumbnail_url,
@@ -209,7 +354,7 @@ async function onAir() {
             (SELECT t.slug FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id WHERE g.stream_id = s.id AND g.status = 'live' ORDER BY g.start_sec DESC LIMIT 1) AS topic_slug,
             (SELECT t.title FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id WHERE g.stream_id = s.id AND g.status = 'live' ORDER BY g.start_sec DESC LIMIT 1) AS topic_title
         FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id
-        WHERE s.is_live = 1 AND s.user_id NOT IN (SELECT user_id FROM arena_opt_outs) ORDER BY s.viewer_count DESC NULLS LAST LIMIT 12`);
+        WHERE s.is_live = 1 AND ${db.listedSql('s')} AND s.user_id NOT IN (SELECT user_id FROM arena_opt_outs) ORDER BY s.viewer_count DESC NULLS LAST LIMIT 12`);
     const ppl = await people(rows.map((r) => r.user_id));
     const thumbs = await thumbnailsFor(rows.map((r) => ({ stream_id: r.stream_id, is_live: 1, is_nsfw: r.is_nsfw, channel_force_nsfw: r.channel_force_nsfw, thumbnail_url: r.thumbnail_url })));
     return rows.map((r) => ({ stream_id: Number(r.stream_id), user: ppl.get(Number(r.user_id)) || null, stream_title: r.stream_title || null, thumbnail_url: thumbs.get(Number(r.stream_id)) || null, talking_about: r.talking_about || null, topic: r.topic_slug ? { slug: r.topic_slug, title: r.topic_title } : null })).filter((r) => r.user);
@@ -217,7 +362,7 @@ async function onAir() {
 
 /** Trending topics: only what everyone may see is counted. */
 async function trending(limit = 12, days = 7) {
-    const rows = await db.all(`SELECT t.id, t.slug, t.title, t.kind, t.headline, t.summary, t.last_seen_at,
+    const rows = await db.all(`SELECT t.id, t.slug, t.title, t.kind, ${PAGE_COLS('t')}, t.last_seen_at,
             COUNT(s.id) AS week_takes, COUNT(DISTINCT s.user_id) AS week_streamers, array_agg(DISTINCT s.user_id) AS users
         FROM rundown_topics t JOIN rundown_segments s ON s.topic_id = t.id AND s.status = 'live' AND s.said_at >= @since
         ${AUDIENCE_JOINS('s')}
@@ -226,6 +371,57 @@ async function trending(limit = 12, days = 7) {
     const ppl = await people(rows.flatMap((r) => (r.users || []).slice(0, 4)));
     return rows.map((r) => ({ slug: r.slug, title: r.title, kind: r.kind, headline: r.headline || null, summary: r.summary || null, last_seen_at: r.last_seen_at,
         takes: Number(r.week_takes), streamers: Number(r.week_streamers), people: (r.users || []).slice(0, 4).map((id) => ppl.get(Number(id))).filter(Boolean) }));
+}
+
+// The public listing's historical defaults are not permission to send a topic to AI. Only takes still KEPT: one of an
+// episode staff hid is still 'live' and still Everyone, but never sent.
+const SLOGAN_SOURCE_LIMIT = 12;
+async function sloganTakeTitles() {
+    const since = daysAgo(7);
+    const read = () => db.all(`WITH recent_topics AS (
+            SELECT s.topic_id, COUNT(DISTINCT s.user_id) AS recent_streamers, COUNT(*) AS recent_takes, MAX(s.said_at) AS latest
+            FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id AND t.status = 'live'
+            WHERE s.status = 'live' AND s.said_at >= @since
+            GROUP BY s.topic_id
+        )
+        SELECT r.topic_id,
+            (array_agg(s.title ORDER BY s.said_at DESC, s.id DESC))[1] AS title,
+            jsonb_agg(DISTINCT jsonb_build_array(CAST(s.stream_id AS text), CAST(s.vod_id AS text))) AS sources
+        FROM recent_topics r JOIN rundown_segments s ON s.topic_id = r.topic_id
+        LEFT JOIN streams st ON st.id = s.stream_id AND st.user_id = s.user_id
+        LEFT JOIN rundown_deleted d ON d.stream_id = s.stream_id
+        LEFT JOIN arena_opt_outs ao ON ao.user_id = s.user_id
+        ${AUDIENCE_JOINS('s')}
+        GROUP BY r.topic_id, r.recent_streamers, r.recent_takes, r.latest
+        HAVING COUNT(DISTINCT (s.stream_id, s.vod_id)) <= @limit AND bool_and(s.status = 'live' AND st.id IS NOT NULL AND d.stream_id IS NULL AND ao.user_id IS NULL
+            AND s.vod_id IS NOT NULL AND sh.audience IS NOT DISTINCT FROM 'public'
+            AND v.vod_audience IS NOT DISTINCT FROM 'public' AND ${KEPT('s')})
+        ORDER BY r.recent_streamers DESC, r.recent_takes DESC, r.latest DESC, r.topic_id LIMIT @limit`, { since, limit: SLOGAN_SOURCE_LIMIT });
+
+    const candidates = await read();
+    const media = require('../media-client');
+    const checks = new Map();
+    const keys = (row) => row.sources.map(([stream, vod]) => `${stream}:${vod}`);
+    const eligible = [];
+    for (const row of candidates) {
+        const missing = keys(row).filter((key) => !checks.has(key));
+        if (checks.size + missing.length > SLOGAN_SOURCE_LIMIT) continue;
+        for (const key of missing) {
+            const [streamId, vodId] = key.split(':').map(Number);
+            checks.set(key, Promise.resolve().then(() => media.rundownSourceAuthority(streamId, vodId))
+                .then((p) => !!p && typeof p === 'object' && !Array.isArray(p) && Object.keys(p).length === 2
+                    && p.exists === true && p.visibility === 'public', () => false));
+        }
+        eligible.push(row);
+    }
+    if (!eligible.length) return [];
+    const proven = new Set((await Promise.all([...checks].map(async ([key, check]) => await check ? key : null))).filter(Boolean));
+    // Local sharing, moderation and membership may have changed while Media answered.
+    // Use the take's own title, never the shared topic name that another source can seed.
+    const checkedTopics = new Set(eligible.map((r) => String(r.topic_id)));
+    const { publicOk } = require('../ai/hero-copy');
+    return [...new Set((await read()).filter((r) => checkedTopics.has(String(r.topic_id)) && keys(r).every((key) => proven.has(key)))
+        .map((r) => String(r.title || '').replace(/\s+/g, ' ').trim().slice(0, 65)).filter((title) => title && publicOk(title)))].slice(0, 4);
 }
 
 /** Who's been talking: only what everyone may see is counted. */
@@ -279,7 +475,7 @@ async function streamsFeed({ before = null, limit = STREAMS_PAGE, viewer = null,
     for (const t of await segmentsOut(chosen, v.key)) { const l = takes.get(t.stream_id) || []; l.push(t); takes.set(t.stream_id, l); }
     const eps = new Map((await episodesOut(await db.all(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')}
         WHERE r.status = 'live' AND r.stream_id = ANY(@ids) AND ${VISIBLE('r')}`, { ids, viewer: v.userId }), v.key))
-        .map((e) => [e.stream_id, { title: e.title, logline: e.logline, minutes: e.minutes, aired_at: e.aired_at, picture_url: e.picture_url, topics: e.topics, reactions: e.reactions, my_reaction: e.my_reaction, audience: e.audience, audience_chip: e.audience_chip }]));
+        .map((e) => [e.stream_id, { title: e.title, logline: e.logline, minutes: e.minutes, aired_at: e.aired_at, picture_url: e.picture_url, topics: e.topics, reactions: e.reactions, my_reaction: e.my_reaction, audience: e.audience, audience_chip: e.audience_chip, counted: e.counted, view_ref: e.view_ref }]));
     const streams = new Map((await db.all(`SELECT s.id, s.user_id, s.title, s.is_live, s.started_at, s.ended_at, s.duration_seconds,
             s.is_nsfw, s.thumbnail_url, COALESCE(c.force_nsfw, 0) AS channel_force_nsfw
         FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id WHERE s.id = ANY(@ids)`, { ids })).map((s) => [Number(s.id), s]));
@@ -314,7 +510,7 @@ const KINDS = ['news', 'games', 'tech', 'life', 'music', 'sports', 'money', 'int
 async function topics({ sort = 'recent', kind = null, limit = 60, offset = 0 } = {}) {
     const order = sort === 'most' ? 'streamers DESC, takes DESC, last_seen_at DESC' : 'last_seen_at DESC';
     const k = KINDS.includes(kind) ? kind : null;
-    const rows = await db.all(`SELECT t.id, t.slug, t.title, t.kind, t.headline, t.summary, t.first_seen_at, t.last_seen_at,
+    const rows = await db.all(`SELECT t.id, t.slug, t.title, t.kind, ${PAGE_COLS('t')}, t.first_seen_at, t.last_seen_at,
             COUNT(s.id) AS takes, COUNT(DISTINCT s.user_id) AS streamers, array_agg(DISTINCT s.user_id) AS users
         FROM rundown_topics t JOIN rundown_segments s ON s.topic_id = t.id AND s.status = 'live' ${AUDIENCE_JOINS('s')}
         WHERE t.status = 'live' AND ${VISIBLE('s')} AND (@kind::text IS NULL OR t.kind = @kind)
@@ -328,7 +524,7 @@ async function topics({ sort = 'recent', kind = null, limit = 60, offset = 0 } =
 /** One topic and the takes on it that everyone may see. */
 async function topic(slug, { viewer = null } = {}) {
     const v = who(viewer);
-    const t = await db.get("SELECT id, slug, title, kind, headline, summary, takes, streamers, first_seen_at, last_seen_at FROM rundown_topics WHERE slug = ? AND status = 'live'", [String(slug || '').slice(0, 80)]);
+    const t = await db.get(`SELECT t.id, t.slug, t.title, t.kind, ${PAGE_COLS('t')}, t.takes, t.streamers, t.first_seen_at, t.last_seen_at FROM rundown_topics t WHERE t.slug = ? AND t.status = 'live'`, [String(slug || '').slice(0, 80)]);
     if (!t) return null;
     const rows = await db.all(`SELECT ${SEGMENT_COLS} FROM rundown_segments s ${AUDIENCE_JOINS('s')}
         WHERE s.topic_id = @topic AND s.status = 'live' AND ${VISIBLE('s')} ORDER BY s.said_at DESC LIMIT 100`, { topic: t.id, viewer: v.userId });
@@ -349,7 +545,9 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     const id = parseInt(streamId, 10);
     if (!(id > 0)) return null;
     const v = who(viewer);
-    const e = await db.get(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')} WHERE r.stream_id = @id AND r.status = 'live'`, { id });
+    // Only what is still KEPT (an opt-out that raced the episode's insert leaves it 'live'), for every reader, the
+    // streamer included, as on the gathered pages.
+    const e = await db.get(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')} WHERE r.stream_id = @id AND r.status = 'live' AND ${KEPT('r')}`, { id });
     const stream = await db.get('SELECT id, user_id, title, is_live, started_at, ended_at FROM streams WHERE id = ?', [id]);
     if (!stream) return null;
     // Until Media's event lands, the episode page re-checks the recording (cached 60 s). The same Media row carries
@@ -366,7 +564,10 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
         // intersect -- exactly as effective() composes the noted state.
         const own = await visibility.ownAudience(id);
         if (own == null) return null;   // local shares lookup failed: withhold body and proof (06:42)
-        const audience = visibility.stricter(own, recheck.audience);
+        // An agent stream that is not public is Only me here, as in effective(); a failed read withholds it too.
+        const agent = await visibility.agentAudience(id);
+        if (agent == null) return null;
+        const audience = visibility.stricter(visibility.stricter(own, recheck.audience), agent);
         let members = [];
         if (audience === 'people') {
             const ownList = own === 'people' ? await visibility.memberSubjects(id) : null;
@@ -379,17 +580,26 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     } else {
         eff = await visibility.effective(id);
     }
+    // What the parts that answered said counts on this request too, whatever was kept (06:26 floor): a part that
+    // says Specific people while another cannot be asked, or past the parts Media is asked about, or whose note
+    // failed to save, keeps a reader the parts did not name out, on the fresh path and the ordinary one alike.
+    if (recheck && recheck.floor) eff = visibility.narrow(eff, recheck.floor);
     const ownerUserId = e ? e.user_id : stream.user_id;
     if (!sharing.maySee(eff, { ownerUserId, viewer: v })) return null;
     const mine = v.userId != null && Number(v.userId) === Number(ownerUserId);
-    // An episode written up before the sharing system has no share row, and the Share sheet answers 404 for it. Its
-    // audience was Everyone, so the owner's first visit registers it as Everyone: nothing changes for anybody else.
+    // An episode with no share row (written up before the sharing system, or its registration failed) gets none from
+    // the Share sheet, which answers 404 for it. The owner's first visit registers it with the audience it already
+    // has (its streamer's default, visibility.ownAudience; Everyone when they chose none): nothing changes for anybody
+    // else, and an "Only me" default is never widened to Everyone by the visit. A failed read registers nothing.
     if (mine && e) {
         let subject = v.subject;
         if (!subject) { try { subject = await require('../auth/identity-sync').subjectOf(ownerUserId); } catch { subject = null; } }
-        await sharing.register(id, subject, 'public');
+        const own = await visibility.ownAudience(id);
+        if (own) await sharing.register(id, subject, own);
     }
-    const segs = await db.all(`SELECT ${SEGMENT_COLS} FROM rundown_segments s WHERE s.stream_id = @id AND s.status = 'live' ORDER BY s.start_sec ASC LIMIT 60`, { id });
+    // The takes too: one of an episode staff hid before its takes went with it, or one an opt-out's sweep missed, is
+    // still 'live' but never shown here (nor, with no episode left, the page at all).
+    const segs = await db.all(`SELECT ${SEGMENT_COLS} FROM rundown_segments s WHERE s.stream_id = @id AND s.status = 'live' AND ${KEPT('s')} ORDER BY s.start_sec ASC LIMIT 60`, { id });
     if (!e && !segs.length) return null;
     const others = await db.all(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')}
         WHERE r.user_id = @user AND r.status = 'live' AND r.stream_id <> @id AND ${VISIBLE('r')} ORDER BY r.aired_at DESC LIMIT 6`, { user: stream.user_id, id, viewer: v.userId });
@@ -403,8 +613,13 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
         episodeOut.audience = eff.audience;
         episodeOut.audience_chip = eff.audience === 'public' ? null : visibility.label(eff.audience, eff.member_count);
     }
+    // The page's own decision (the recording asked again, the agent stream, a failed read: Only me) is the last word on
+    // whether this stream's episode and takes are counted here.
+    const open = eff.audience === 'public';
+    const segments = (await segmentsOut(segs, v.key)).map((x) => (open ? x : { ...x, ...viewFields(null) }));
+    if (episodeOut && !open) Object.assign(episodeOut, viewFields(null));
     const out = { mine, episode: episodeOut, stream: { id: Number(stream.id), title: stream.title || null, is_live: !!Number(stream.is_live), started_at: stream.started_at, ended_at: stream.ended_at, user: ppl.get(Number(stream.user_id)) || null },
-        segments: await segmentsOut(segs, v.key), more: await episodesOut(others, v.key) };
+        segments, more: await episodesOut(others, v.key) };
     // Authority proof (06:13): claimed only when this read actually bypassed the
     // cache and Media answered -- never on a warmed or unavailable answer.
     Object.defineProperty(out, '_freshProof', { value: Boolean(fresh && recheck && recheck.audience != null), enumerable: false });
@@ -450,12 +665,68 @@ async function react(type, id, voter, reaction) {
     return { reactions: rx.counts.get(itemId) || {}, mine: rx.mine.get(itemId) || null };
 }
 
+/**
+ * Takes left the page (staff hid them, or their streamer keeps themself out; clear): each topic they were filed under is
+ * recounted, its kept rewrite cancelled (server/rundown/delete.js cancelTopicJobs: never applied, never sent again) and
+ * its page cleared, as a delete does. A page written from those takes must not stay up quoting them while one other
+ * take keeps the topic public; the desk writes it again from what is left (two takes or more) or leaves it empty.
+ * Takes that came back (clear: false) are only recounted.
+ */
+async function recountTopicPages(rows, { clear = true } = {}) {
+    const ids = [...new Set((rows || []).map((r) => r && r.topic_id).filter((t) => t != null).map(Number))];
+    if (!ids.length) return 0;
+    if (clear) await require('./delete').cancelTopicJobs(ids);
+    // The topics first: this takes the rows the desk locks while it writes a page (desk.js applyTopic), so a page
+    // being written is committed before it is cleared here, and its record goes after it, never before.
+    await db.run(`UPDATE rundown_topics t SET
+        takes = (SELECT COUNT(*) FROM rundown_segments s WHERE s.topic_id = t.id AND s.status = 'live'),
+        streamers = (SELECT COUNT(DISTINCT s.user_id) FROM rundown_segments s WHERE s.topic_id = t.id AND s.status = 'live')
+        ${clear ? ', headline = NULL, summary = NULL, summary_takes = 0, summary_at = NULL' : ''}
+        WHERE t.id = ANY(?)`, [ids]);
+    // The cleared page's record of its takes goes too: the takes left are uncovered, so the desk writes the page
+    // again from them (two or more), as it does for a topic never written.
+    if (clear) await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ANY(?)', [ids]);
+    return ids.length;
+}
+
+/**
+ * Something left the public Rundown (a hide, an opt-out, an episode or recording no longer Everyone, a deleted VOD):
+ * the server-rendered Rundown pages kept for anonymous readers (server/seo/pages.js, five minutes) are dropped, so
+ * none of them keeps the words in its description. Called inside a transaction (Media's vod.ready seeding a private
+ * recording, server/media-proxy/outcomes.js), the change is not readable yet: a page rendered after this drop and
+ * before the commit reads the takes as public and is kept. So they are dropped once more when it commits.
+ */
+function forgetRenderedPages() {
+    const drop = () => {
+        try { require('../seo/pages').invalidateRundown(); } catch (e) { console.warn('[Rundown] rendered pages not dropped:', e.message); }
+    };
+    drop();
+    try {
+        const handle = db.getDb();
+        if (handle && typeof handle.inTransaction === 'function' && handle.inTransaction()) handle.afterCommit(drop);
+    } catch (e) { console.warn('[Rundown] rendered pages not dropped after the commit:', e.message); }
+}
+
 /** Staff take an item down (status hidden); a hidden topic leaves every list. */
 async function hide(type, id) {
-    if (type === 'segment') await db.run("UPDATE rundown_segments SET status = 'hidden' WHERE id = ?", [parseInt(id, 10)]);
-    else if (type === 'episode') await db.run("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ?", [parseInt(id, 10)]);
+    if (type === 'segment') {
+        const rows = await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE id = ? RETURNING topic_id, stream_id", [parseInt(id, 10)]);
+        await recountTopicPages(rows);
+        // An episode write-up kept for later from it is cancelled, as for a deleted take: never applied, its words
+        // never sent again; the desk writes the episode again from what is left.
+        await require('./delete').cancelEpisodeJobs(rows.map((r) => r.stream_id));
+    }
+    else if (type === 'episode') {
+        // The episode's takes go with it: they are its parts, and a topic page written from one is cleared as for a
+        // take hidden on its own (the desk stores later takes of that stream hidden too, desk.js keepSegments).
+        const streamId = parseInt(id, 10);
+        const hid = await db.all("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ? RETURNING stream_id", [streamId]);
+        if (hid.length) await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE stream_id = ? AND status = 'live' RETURNING topic_id", [streamId]));
+        await require('./delete').cancelEpisodeJobs([streamId]);
+    }
     else if (type === 'topic') await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE slug = ?", [String(id)]);
     else throw Object.assign(new Error('Unknown item'), { status: 400 });
+    forgetRenderedPages();
     return { hidden: true };
 }
 
@@ -464,17 +735,23 @@ async function optedOut(userId) { return !!await db.get('SELECT 1 FROM arena_opt
 async function setOptOut(userId, out) {
     if (out) {
         await db.run('INSERT INTO arena_opt_outs (user_id) VALUES (?) ON CONFLICT DO NOTHING', [userId]);
-        await db.run("UPDATE rundown_segments SET status = 'out' WHERE user_id = ? AND status = 'live'", [userId]);
+        await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'out' WHERE user_id = ? AND status = 'live' RETURNING topic_id", [userId]));
         await db.run("UPDATE rundown_episodes SET status = 'out' WHERE user_id = ? AND status = 'live'", [userId]);
+        // Their episode write-ups kept for later are cancelled now (their words blanked, never sent again).
+        const held = await db.all(`SELECT j.item_id FROM rundown_ai_jobs j JOIN streams st ON st.id = j.item_id
+            WHERE j.kind = 'episode' AND j.status IN ('pending', 'fallback') AND st.user_id = ?`, [userId]);
+        await require('./delete').cancelEpisodeJobs(held.map((h) => h.item_id));
     } else {
         await db.run('DELETE FROM arena_opt_outs WHERE user_id = ?', [userId]);
-        await db.run("UPDATE rundown_segments SET status = 'live' WHERE user_id = ? AND status = 'out'", [userId]);
+        // Back: their takes count again (recounted; the pages are written again from them on the desk's next passes).
+        await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'live' WHERE user_id = ? AND status = 'out' RETURNING topic_id", [userId]), { clear: false });
         await db.run("UPDATE rundown_episodes SET status = 'live' WHERE user_id = ? AND status = 'out'", [userId]);
     }
+    forgetRenderedPages();
     return { opted_out: !!out };
 }
 
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
-module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, voices, onAir, audiencesFor, who, REACTIONS, KINDS, person,
-    VISIBLE, AUDIENCE_JOINS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };
+module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
+    forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };

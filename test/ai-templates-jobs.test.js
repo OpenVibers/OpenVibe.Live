@@ -63,8 +63,24 @@ const last = (wf) => runs.filter((r) => r.workflow === wf).pop();
         assert.strictEqual(await star._aiPick(cands, new Set(['bob']), 'bob'), null, 'a recent star is refused');
 
         // The slogans: data in, Live's rules on the lists.
-        answers['live.hero.slogans'] = { audiences: Array.from({ length: 8 }, (_, i) => `crouton fans ${i}`).concat(['free snacks', 'live streaming for coders']), quips: Array.from({ length: 8 }, (_, i) => `quip number ${i}`) };
-        await require('../server/ai/slogan-job').tick();
+        const legacy = { audiences: Array.from({ length: 8 }, (_, i) => `crouton fans ${i}`).concat(['free snacks', 'live streaming for coders']), quips: Array.from({ length: 8 }, (_, i) => `quip number ${i}`) };
+        const rundown = require('../server/rundown/read');
+        const { trending, sloganTakeTitles } = rundown;
+        rundown.trending = async () => [{ title: 'Unproven topic label', summary: 'topic summary not passed' }];
+        // The native-DB rundown-slogan-titles suite tests exact public provenance. Here assert
+        // only the sourced take titles reach the existing versioned template input.
+        rundown.sloganTakeTitles = async () => ['Robot racing challenges', 'Electronics repair'];
+        const job = require('../server/ai/slogan-job');
+        // Existing generation and state work against an AI which has no activities field yet.
+        answers['live.hero.slogans'] = legacy;
+        await job.tick();
+        const getPool = async () => JSON.parse(await db.getState('home_hero_slogans'));
+        assert.ok(!Object.hasOwn(await getPool(), 'activities'), 'do not invent activities for a legacy answer');
+
+        // Clean authorized inputs, prefer new evidence to yesterday's batch, and deduplicate.
+        await db.setState('home_hero_slogans', JSON.stringify({ ...legacy, activities: ['LIVE CODING', 'Night rides', 'TikTok reactions', 'free streaming'] }));
+        answers['live.hero.slogans'] = { ...legacy, activities: ['live coding', '  robot  racing ', 'LATE-NIGHT CHATting', 'YouTube videos', 'naked kids', 'Every word here is long', { name: 'No' }] };
+        try { await job.tick(); } finally { Object.assign(rundown, { trending, sloganTakeTitles }); }
         const sl = last('live.hero.slogans');
         assert.deepStrictEqual(Object.keys(sl.input).sort(), ['count', 'global', 'streamers', 'usernames', 'users', 'vods']);
         assert.strictEqual(sl.input.count, 20);
@@ -72,6 +88,14 @@ const last = (wf) => runs.filter((r) => r.workflow === wf).pop();
         const pool = JSON.parse(await db.getState('home_hero_slogans'));
         assert.ok(pool.audiences.includes('crouton fans 0') && !pool.audiences.some((a) => /free/.test(a)), 'the no-free rule still applies');
         assert.ok(pool.audiences.includes('coders'), '"live streaming for" is stripped');
+        assert.match(sl.input.global, /Public Rundown takes: Robot racing challenges · Electronics repair/);
+        assert.doesNotMatch(sl.input.global, /topic summary not passed|Unproven topic label/);
+        assert.ok(sl.input.global.length <= 1800, 'prompt context stays bounded');
+        assert.deepStrictEqual(pool.activities, ['Live coding', 'Robot racing', 'Late-night chatting', 'Night rides']);
+
+        answers['live.hero.slogans'] = legacy;
+        await job.tick();
+        assert.deepStrictEqual((await getPool()).activities, pool.activities, 'a later legacy answer preserves the last known good activities');
         // The chat-AI job and its live.chat.global / live.chat.profile data shaping moved to
         // OpenVibe.Chat with the six chat tables (roadmap T3).
     } finally {

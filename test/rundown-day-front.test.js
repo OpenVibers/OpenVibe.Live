@@ -38,3 +38,106 @@ const rails = js.slice(js.indexOf('function _rdRails(d) {'), js.indexOf('// ─�
 assert.ok(rails.includes('<b class="rd-rank-n" aria-hidden="true">${i + 1}</b>') && rails.includes("${t.streamers} streamer") && rails.includes("${t.takes} take"), 'a ranked row says its place and what it rests on');
 assert.ok(css.includes('.rd-rank {') && /\.rd-rank \{[^}]*min-height: 52px/.test(css), 'and is a full touch target');
 console.log('rundown day on the front page: OK');
+
+// ── warm-deletion-visibility: a take deleted after the front page was drawn (and cached) leaves it at once ──
+// The server-rendered /rundown and GET /api/rundown/day/today, both warm, then the streamer deletes the take: neither
+// the page cache (server/seo/pages.js) nor the Today card (server/rundown/today.js) nor a stored HTTP copy keeps it.
+(async () => {
+    const http = require('http');
+    const express = require('express');
+    const quiet = console.log;
+    console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
+    console.warn = () => {};
+    const db = require('../server/db/database');
+    const authMod = require('../server/auth/auth');
+    authMod.optionalAuth = (req, res, next) => next();
+    const media = require('../server/media-client');
+    media.request = async () => { throw new media.MediaApiError('stubbed', 0, null); };
+    await db.initDb();
+    await db.createUser({ username: 'warmgoose', email: 'warmgoose@x', password_hash: 'x', display_name: 'warmgoose', stream_key: 'warmgoose'.padEnd(32, '0') });
+    const uid = Number((await db.get('SELECT id FROM users WHERE username = ?', ['warmgoose'])).id);
+    await db.ensureChannel(uid);
+    const sid = Number((await db.createStream({ user_id: uid, title: 'Warm', category: 'Just Chatting', protocol: 'rtmp' })).lastInsertRowid);
+    const now = Date.now();
+    const at = new Date(now - 60000).toISOString().replace('T', ' ').slice(0, 19);
+    const add = async (text) => Number((await db.get(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        VALUES (?, ?, NULL, 10, 60, ?, ?, ?, 4, '[]', NULL, ?, 'live') RETURNING id`, [sid, uid, text, `${text}.`, text, at])).id);
+    await add('A warm take that stays');
+    const secret = await add('WARMSECRET fridge code');
+    const today = require('../server/rundown/today');
+    const card = await today.refresh(today.utcDay(now), { now, force: true, ai: async (_w, input) => ({
+        headline: 'A warm day', summary: input.takes.map((t) => `${t.streamer} said ${t.take}.`).join(' '),
+        highlights: input.takes.map((t) => ({ take_id: t.take_id, line: t.take })),
+    }) });
+    assert.match(JSON.stringify(card), /WARMSECRET/);
+    // Thirty newer takes put the secret on /rundown?page=2: /rundown itself is never cached (no-store), its later pages
+    // are (server/seo/pages.js), so that is where a warm copy could outlive the delete.
+    const newer = new Date(now - 30000).toISOString().replace('T', ' ').slice(0, 19);
+    for (let i = 0; i < 30; i++) await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        VALUES (?, ?, NULL, 10, 60, ?, 'Filler.', 'Filler', 4, '[]', NULL, ?, 'live')`, [sid, uid, `Filler take ${i}`, newer]);
+
+    const app = express();
+    app.use('/api/rundown', require('../server/rundown/routes'));
+    require('../server/seo').register(app);
+    const server = http.createServer(app).listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const get = async (p) => { const r = await fetch(base + p); return { cache: r.headers.get('cache-control') || '', body: await r.text() }; };
+    // Asked again before every use (no-store, no-cache, or max-age=0 with must-revalidate), and never public: no shared
+    // cache keeps a Rundown page (main's rule, #1785).
+    const unstored = (cache, what) => assert.ok((/no-store|no-cache/.test(cache) || (/\bmax-age=0\b/.test(cache) && /must-revalidate/.test(cache)))
+        && !/\bpublic\b/.test(cache) && !/stale-while-revalidate/.test(cache) && !/max-age=[1-9]/.test(cache), `${what}: no copy may be served without asking again (${cache})`);
+    try {
+        for (let i = 0; i < 2; i++) {   // the second read is the warm one, from the page cache
+            const page = await get('/rundown');
+            assert.match(page.body, /WARMSECRET/, 'the take and its card are on the page before the delete');
+            unstored(page.cache, '/rundown');
+            const dayRes = await get('/api/rundown/day/today?limit=100');
+            assert.match(dayRes.body, /WARMSECRET/);
+            unstored(dayRes.cache, 'the day');
+            const later = await get('/rundown?page=2');
+            assert.match(later.body, /WARMSECRET/, 'the take is on the second page before the delete');
+            unstored(later.cache, '/rundown?page=2');
+        }
+        await require('../server/rundown/delete').deleteTake(secret, { id: uid });
+        assert.doesNotMatch((await get('/rundown')).body, /WARMSECRET/, 'the warm page forgets the deleted take at once');
+        assert.doesNotMatch((await get('/rundown?page=2')).body, /WARMSECRET/, 'and so does the warm, cached second page');
+        assert.doesNotMatch((await get('/api/rundown/day/today?limit=100')).body, /WARMSECRET/, 'and so does the day, its Today card included');
+        // ── warm-withdrawal-visibility (review of 2ea7ca79, point 4): a takedown that is not a delete leaves the cached
+        // second page at once too, not after the cache's five minutes.
+        const hidden = await add('HIDESECRET moderated take');
+        require('../server/seo/pages').invalidateRundown();   // the page cached after the delete predates this take
+        for (let i = 0; i < 2; i++) assert.match((await get('/rundown?page=2')).body, /HIDESECRET/, 'the take is on the warm second page');
+        await require('../server/rundown/read').hide('segment', hidden);
+        assert.doesNotMatch((await get('/rundown?page=2')).body, /HIDESECRET/, 'a staff takedown leaves the warm, cached page at once');
+        // Every other withdrawal empties the Rundown page cache the same way: an opt-out, a recording made private, an
+        // episode's audience narrowed from My Rundown or from the Share sheet.
+        const pages = require('../server/seo/pages');
+        const realInvalidate = pages.invalidateRundown;
+        let emptied = 0;
+        pages.invalidateRundown = () => { emptied++; return realInvalidate(); };
+        try {
+            await require('../server/rundown/read').setOptOut(uid, true);
+            assert.strictEqual(emptied, 1, 'an opt-out empties the page cache');
+            await require('../server/rundown/read').setOptOut(uid, false);
+            emptied = 0;
+            await require('../server/rundown/visibility').noteVodChange(null, sid, 'private', []);
+            assert.strictEqual(emptied, 1, 'a recording made private empties it');
+            const sharing = require('../server/rundown/sharing');
+            const { EventEmitter } = require('events');
+            const res = (status) => Object.assign(new EventEmitter(), { statusCode: status });
+            const ok = res(200), read = res(200);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', url: `/api/v1/rundown-episode/${sid}/share` }, ok), true);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'GET', url: `/api/v1/rundown-episode/${sid}/share` }, read), false);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', url: '/api/v1/agent-stream/x/share' }, res(200)), false);
+            emptied = 0;
+            ok.emit('finish');
+            assert.strictEqual(emptied, 1, 'a Share sheet change to an episode empties it');
+            assert.ok(fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8').includes("require('./rundown/sharing').watchShareWrite(req, res);"), 'the Share sheet router is watched');
+            const settings = fs.readFileSync(path.join(__dirname, '../server/rundown/sharing.js'), 'utf8');
+            assert.match(settings.slice(settings.indexOf('async function applyAudience'), settings.indexOf('async function audienceOf')), /forgetRenderedPages\(\)/, 'and so is My Rundown\'s apply-to-all');
+        } finally { pages.invalidateRundown = realInvalidate; }
+    } finally { server.close(); }
+    quiet('rundown day front: a deleted take leaves the warm page and the day at once: OK');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
