@@ -85,21 +85,22 @@ class Scheduler {
         this.lastBot = null;
         this.timer = null;
         this.stopped = false;
-        this.lastPass = null;           // { checked, dropped } novelty counts of the last director pass
-        this.lowNoveltyPasses = 0;      // director passes in a row where most checked lines were dropped
         this.burstSeq = 0;
         this.cooldownUntil = 0;
         this._sending = false;   // an async post is in flight: spacing/cooldown advance at settle, not at send start
+        this.lastPass = null;           // { checked, dropped } novelty counts of the last director pass
+        this.lowNoveltyPasses = 0;      // director passes in a row where most checked lines were dropped
     }
 
     settings() { return this.worker.settings || {}; }
 
     /**
-     * Queue planned lines. Burst lines are one moment's reaction. Returns the queued items accepted
-     * (novelty-rejected and trim-evicted lines excluded). `pass: true` marks a director pass:
-     * its novelty drops are counted for the interval backoff (a quick reply is not a pass).
-     * `repeats` is how many of the pass's lines the caller already dropped as word-for-word repeats
-     * of recent lines: they are not new either, so they count as checked and dropped.
+     * Queue planned lines (from a director pass). Burst lines are one moment's reaction.
+     * Returns the queued items accepted (novelty-rejected and trim-evicted lines excluded).
+     * `pass: true` marks a director pass: its novelty drops are counted for the interval backoff
+     * (a quick reply is not a pass). `repeats` is how many of the pass's lines the caller already
+     * dropped as word-for-word repeats of recent lines: they are not new either, so they count as
+     * checked and dropped.
      */
     enqueue(lines, { basePrio = 1, burst = false, pass = false, repeats = 0 } = {}) {
         const now = this.now();

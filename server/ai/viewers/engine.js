@@ -701,9 +701,11 @@ class AiViewersEngineV3 {
         if (w.mode === 'economy') ms *= 1.5;
         if (w.mode === 'replies_only') ms *= 2;
         // Most of the recent passes' lines were not new: ask the director less often (1 when the switch is off).
-        if (w.scheduler && typeof w.scheduler.intervalFactor === 'function') ms *= w.scheduler.intervalFactor();
+        ms *= this._noveltyFactor(w);
         return Math.max(ms, this._refusal(w).remainingMs());
     }
+    /** The low novelty backoff's factor (1 when the switch is off, or for a scheduler without the backoff). */
+    _noveltyFactor(w) { return w.scheduler && typeof w.scheduler.intervalFactor === 'function' ? w.scheduler.intervalFactor() : 1; }
     /** A one-off timer that never keeps the process alive (the held closing fold). */
     _later(fn, ms) { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; }
     /** The worker's wait after a refused AI run (created on first use for workers built elsewhere). */
@@ -883,13 +885,12 @@ class AiViewersEngineV3 {
             const threadId = spec && /^\d+$/.test(String(spec)) ? parseInt(spec, 10) : null;
             out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId, threadSpec: spec, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
+        const passed = out.length || repeats;
+        const accepted = passed ? w.scheduler.enqueue(out, { pass: true, repeats }) : [];
+        // This pass's own counts for its tick receipt, read right after the enqueue and before any await,
+        // so a second pass running at the same time cannot put its numbers on this receipt.
         const sch = w.scheduler;
-        const novelty = typeof sch.intervalFactor === 'function';   // a scheduler without the backoff counts nothing
-        const passed = out.length || (novelty && repeats);
-        const accepted = passed ? sch.enqueue(out, { pass: true, repeats }) : [];
-        const factor = passed && novelty ? sch.intervalFactor() : 1;
-        if (passed && novelty && sch.lastPass) receipt.pass = { ...sch.lastPass, factor, would: sch.backoffFactor(), on: w.noveltyBackoff === true };
-        const lowNotice = factor > 1 && sch.lastPassLowNovelty() ? sch.lastPass : null;
+        if (passed && sch.lastPass && typeof sch.backoffFactor === 'function') receipt.pass = { ...sch.lastPass, factor: this._noveltyFactor(w), would: sch.backoffFactor(), on: w.noveltyBackoff === true };
         // Thread creation is a side effect only for lines the scheduler accepted, and a line with
         // `thread: new` must not be posted before its thread exists (the scheduler may fire in
         // 250 ms while the DB lookup is slow). Attach a ready promise to each accepted new-thread
@@ -916,10 +917,14 @@ class AiViewersEngineV3 {
                 pendingThreads.push(item.threadReady);
             }
         }
+        // The backoff note is logged only after every accepted new-thread line has its ready
+        // promise: awaiting the log earlier could let the scheduler post such a line first.
+        const factor = passed ? this._noveltyFactor(w) : 1;
+        if (factor > 1 && w.scheduler.lastPassLowNovelty()) {
+            const p = w.scheduler.lastPass;
+            await poster.log(w, { event: 'info', reason: `${p.dropped} of ${p.checked} planned line(s) were not new; the director now waits ${factor}x longer` });
+        }
         if (pendingThreads.length) await Promise.all(pendingThreads);
-        // The backoff note is written only after every accepted line holds its thread promise (an await
-        // before that would let the scheduler post a `thread: new` line with no thread).
-        if (lowNotice) await poster.log(w, { event: 'info', reason: `${lowNotice.dropped} of ${lowNotice.checked} planned line(s) were not new; the director now waits ${factor}x longer` });
         return accepted.length;
     }
 
@@ -1184,7 +1189,7 @@ class AiViewersEngineV3 {
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
             ai_refused_wait_ms: this._refusal(w).remainingMs(),
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
-            novelty_interval_factor: typeof w.scheduler.intervalFactor === 'function' ? w.scheduler.intervalFactor() : 1,
+            novelty_interval_factor: this._noveltyFactor(w),
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
 

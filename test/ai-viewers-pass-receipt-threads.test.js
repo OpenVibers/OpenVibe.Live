@@ -69,8 +69,14 @@ const poster = require('../server/ai/viewers/poster');
     const r2 = {};
     assert.strictEqual(await engine._acceptPlan(w2, plan, bots, [], r2), 1);
     assert.strictEqual(r2.pass, undefined, 'no receipt counts without the backoff');
-    const w3 = makeWorker({ enqueue(lines) { calls++; return lines; } });
-    assert.strictEqual(await engine._acceptPlan(w3, { lines: plan.lines.slice(0, 2) }, bots, [], {}), 0);
-    assert.strictEqual(calls, 1, 'a repeats-only plan is not enqueued on a scheduler that counts nothing');
+    // Main's rule (#1789): a plan of repeats alone still reaches the scheduler as a pass (with no lines),
+    // so it counts as not new; a scheduler without the backoff accepts nothing and gives no receipt.
+    let lastOpts = null;
+    const w3 = makeWorker({ enqueue(lines, opts) { calls++; lastOpts = opts; return lines; } });
+    const r3 = {};
+    assert.strictEqual(await engine._acceptPlan(w3, { lines: plan.lines.slice(0, 2) }, bots, [], r3), 0);
+    assert.strictEqual(calls, 2, 'a repeats-only plan is enqueued as a pass, as on main');
+    assert.deepStrictEqual(lastOpts, { pass: true, repeats: 2 });
+    assert.strictEqual(r3.pass, undefined, 'no receipt counts without the backoff');
     console.log('ai-viewers pass receipt: the backoff note never lets a new-thread line post before its thread');
 })().catch((err) => { console.error(err); process.exit(1); });
