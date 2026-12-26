@@ -54,6 +54,12 @@ const ulid = () => ids.ulid();
     await d.prepare("INSERT INTO bans (stream_id, ip_address, anon_id, reason, banned_by) VALUES (1, '203.0.113.8', 'anon-guest-9', 'flood', 20)").run();
     const danaChannel = (await d.prepare('INSERT INTO channels (user_id) VALUES (20) RETURNING id').get()).id;
     await d.prepare("INSERT INTO approved_ips (channel_id, ip_address, approved_by, source) VALUES (?, '192.0.2.5', 20, 'manual')").run(danaChannel);
+    // Rows that name dana by her Network subject, not her user id: her reminder on xena's agent stream schedule (beside
+    // another follower's), and the projection of her Network profile.
+    const OTHER = ids.newId('user');
+    await d.prepare("INSERT INTO agent_stream_schedules (id, user_id, title, task, starts_at) VALUES ('scd_xena', 21, 'xena agent', '{}', now() + interval '1 day')").run();
+    await d.prepare('INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES (?, ?), (?, ?)').run('scd_xena', DANA, 'scd_xena', OTHER);
+    await d.prepare("INSERT INTO subject_projection (subject_id, revision, username, role) VALUES (?, 1, 'dana', 'user')").run(DANA);
 
     const app = express();
     app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
@@ -85,9 +91,12 @@ const ulid = () => ids.ulid();
             exempt.share_transfers = 'sharing: offers by subject, erased by subject (eraseSharing)';
             exempt.agent_view_tickets = 'agent streams: view tickets carry the viewer\'s subject; the rows go with the stream (managed_streams cascade)';
             exempt.agent_sandbox_workers = 'agent streams: the sandbox worker registry names the person it works for; the row goes when the worker stops (it is not an account row)';
-            // Every other table with a person column is handled by the schema-driven export and erase below.
-            const handled = [...cols.keys()].filter((t) => !chatTables.includes(t));
-            const missing = await uncovered(d, { taskKeyed: handled, exempt });
+            exempt.subject_projection = 'a copy of the person\'s Network profile (Network exports the original); erased by subject in the same deletion';
+            // Every other table with a person column is handled by the schema-driven export and erase below, and the
+            // subject-keyed ones by subject: Live's own export and erase (server/auth/account-data.js), so bare names in
+            // tables (openvibe-sdk 0.249 refuses bare names in taskKeyed).
+            const handled = [...cols.keys()].filter((t) => !chatTables.includes(t)).concat(accountData.SUBJECT_TABLES.map(([t]) => t));
+            const missing = await uncovered(d, { tables: handled, exempt });
             assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
         }
         for (const t of accountData.FROZEN) assert.ok(!cols.has(t), `${t} is never touched`);
@@ -110,6 +119,7 @@ const ulid = () => ids.ulid();
             assert.ok(exportTables.has(name.replace(/\.json$/, '')), `account export references missing table ${name}`);
         }
         assert.strictEqual(byName['profile.json'].username, 'dana');
+        assert.deepStrictEqual((byName['agent_schedule_reminders.json'] || []).map((r) => [r.schedule_id, r.subject_id]), [['scd_xena', DANA]], 'her schedule reminders, and nobody else\'s, are in her export');
         assert.deepStrictEqual(byName['follows.json'].map((f) => [f.follower_id, f.streamer_id]).sort(), [[20, 21], [22, 20]]);
         assert.ok(byName['coin_transactions.json'], 'points history is theirs to see (money history is OpenVibe.Billing\'s)');
         const text = JSON.stringify(part);
@@ -137,6 +147,9 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM follows WHERE follower_id = 20 OR streamer_id = 20'), 0, 'follows both ways');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM channel_points WHERE user_id = 20 OR streamer_id = 20'), 0, 'channel points both ways');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM follows'), 1, "others' follows stay");
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', DANA), 0, 'her schedule reminders are erased by subject');
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', OTHER), 1, "another follower's reminder stays");
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM subject_projection WHERE subject_id = ?', DANA), 0, 'the projection of her Network profile is erased');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM streams WHERE user_id = 20'), 0);
         assert.strictEqual((await n('SELECT COUNT(*) AS n FROM managed_streams WHERE user_id = 20')) + (await n('SELECT COUNT(*) AS n FROM api_tokens WHERE user_id = 20')) + (await n("SELECT COUNT(*) AS n FROM linked_accounts WHERE user_id = 20")), 0);
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM coin_transactions WHERE user_id = 20'), 2, 'points history kept');
@@ -147,7 +160,7 @@ const ulid = () => ids.ulid();
         const conf = sent[2];
         assert.strictEqual(conf.path, `/internal/account-deletions/${del.payload.deletion_id}/confirmations`);
         assert.ok(validate('network.account-deletion-confirmation@1', conf.body).valid, JSON.stringify(validate('network.account-deletion-confirmation@1', conf.body).errors));
-        assert.ok(conf.body.erased.follows >= 2 && conf.body.erased.streams === 1 && conf.body.erased.accounts === 1, JSON.stringify(conf.body.erased));
+        assert.ok(conf.body.erased.follows >= 2 && conf.body.erased.streams === 1 && conf.body.erased.accounts === 1 && conf.body.erased.agent_schedule_reminders === 1, JSON.stringify(conf.body.erased));
         assert.ok(conf.body.retained.coin_transactions === 2 && !('transactions' in conf.body.retained), JSON.stringify(conf.body.retained));
         assert.strictEqual(await accountData.apply(del, { send }), 'unchanged');
         assert.strictEqual(sent.length, 3);
