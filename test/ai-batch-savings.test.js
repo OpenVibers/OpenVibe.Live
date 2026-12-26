@@ -12,12 +12,12 @@ const { serviceAuth } = require('openvibe-contracts');
 const fs = require('fs');
 const path = require('path');
 
-// The migration that adds ai_usage.service_tier has a number no other migration has (main took 0077 and then 0085 to 0089 meanwhile;
+// The migration that adds ai_usage.service_tier has a number no other migration has (main took 0077 and then 0085 to 0090 meanwhile;
 // openvibe-sdk's migrator refuses a duplicate at startup), and it only adds the column.
 {
     const files = fs.readdirSync(path.join(__dirname, '..', 'migrations')).filter((f) => /^\d{4}_.+\.sql$/.test(f));
     const tier = files.filter((f) => /ADD COLUMN IF NOT EXISTS service_tier\b/.test(fs.readFileSync(path.join(__dirname, '..', 'migrations', f), 'utf8')));
-    assert.deepStrictEqual(tier, ['0090_ai_usage_service_tier.sql'], 'one migration adds service_tier, numbered after main\'s');
+    assert.deepStrictEqual(tier, ['0091_ai_usage_service_tier.sql'], 'one migration adds service_tier, numbered after main\'s');
     assert.deepStrictEqual(files.filter((f) => f.slice(0, 4) === tier[0].slice(0, 4)), tier, 'no other migration shares its number');
     assert.match(fs.readFileSync(path.join(__dirname, '..', 'migrations', tier[0]), 'utf8'), /^-- phase: expand\n/, 'an expand migration');
 }
@@ -134,7 +134,7 @@ const ai = http.createServer((req, res) => {
         assert.deepStrictEqual(topicRow.tiers.map((t) => [t.tier, t.runs]), [['batch', 1], ['not reported', 2], ['standard', 2]]);
         assert.strictEqual(topicRow.tiers.find((t) => t.tier === 'batch').cost_per_mtok, 1);
         assert.strictEqual(topicRow.tiers.find((t) => t.tier === 'standard').cost_per_mtok, 2);
-        assert.deepStrictEqual(topicRow.batch_vs_standard, { saving_share: null, why: 'fewer than 5 completed batch runs of this model' });
+        assert.deepStrictEqual(topicRow.batch_vs_standard, { saving_share: null, why: 'fewer than 5 completed batch runs with tokens of this model' });
         assert.ok(!report.workflows.some((w) => w.kind === 'tier_probe'), 'a kind with no batch run is not compared');
 
         // ── 7. Enough runs: the saving per million tokens, same model only ──
@@ -155,7 +155,7 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual(m1.batch_vs_standard.saving_share, 0.75);
         assert.strictEqual(m1.tiers.find((t) => t.tier === 'batch').cost_per_run, 0.004, 'cost per run is shown too (byo left out)');
         const cheap = report.workflows.find((w) => w.kind === 'rundown_episode' && w.model === 'm-cheap');
-        assert.deepStrictEqual(cheap.batch_vs_standard, { saving_share: null, why: 'fewer than 5 completed ordinary runs of this model' });
+        assert.deepStrictEqual(cheap.batch_vs_standard, { saving_share: null, why: 'fewer than 5 completed ordinary runs with tokens of this model' });
         assert.strictEqual(report.min_runs, 5);
         assert.strictEqual(report.days, 30);
 
@@ -191,7 +191,7 @@ const ai = http.createServer((req, res) => {
             'a held ceiling is no completed run and no cost');
         assert.strictEqual(await db.settleAiUsageHold(held, { cost_usd: 0.001, model: 'same-price', input_tokens: 10, output_tokens: 10 }), true);
         report = await savings.compare(30);
-        assert.deepStrictEqual(mixed('same-price').tiers.find((t) => t.tier === 'not reported'), { tier: 'not reported', runs: 1, cost_usd: 0.001, input_tokens: 10, output_tokens: 10, cost_per_run: 0.001, cost_per_mtok: 50 },
+        assert.deepStrictEqual(mixed('same-price').tiers.find((t) => t.tier === 'not reported'), { tier: 'not reported', runs: 1, token_runs: 1, cost_usd: 0.001, input_tokens: 10, output_tokens: 10, cost_per_run: 0.001, cost_per_mtok: 50 },
             'a settled hold is shown with its known cost');
         const failed = { id: 'run_failed_paid', status: 'failed', synthetic: false, workflow: { key: 'live.rundown.mix' }, provenance: { model: 'same-price' }, usage: { tokens_in: 1000, tokens_out: 1000, cost_usd: 0.9 }, service_tier: 'standard' };
         assert.strictEqual(await aiService.meter(failed, { kind: 'rundown_mix', role: 'chat', source: 'rundown', paidFailures: true }), true, 'the paid failure is metered');
@@ -200,7 +200,27 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual(mixed('same-price').tiers.find((t) => t.tier === 'standard').runs, 5, 'a paid failure is no completed ordinary run');
         assert.ok(mixed('same-price').batch_vs_standard.saving_share <= 0, 'and it inflates no saving');
 
-        // ── 10. A failed read is an error, never "no saving" ──
+        // ── 10. zero-token-rows-not-samples: a completed row with no tokens is shown in `runs` but is no sample for the
+        // floor. One run with tokens and four with none on each side is one sample a side, so no saving is claimed. ──
+        const zero = (tier, input, output, cost) => meter({ kind: 'rundown_zero', model: 'z1', service_tier: tier, input_tokens: input, output_tokens: output, cost_usd: cost });
+        await zero('standard', 1000, 1000, 0.006);
+        await zero('batch', 1000, 1000, 0.003);
+        for (let i = 0; i < 4; i++) { await zero('standard', 0, 0, 0); await zero('batch', 0, 0, 0); }
+        report = await savings.compare(30);
+        const z1 = report.workflows.find((w) => w.kind === 'rundown_zero' && w.model === 'z1');
+        assert.deepStrictEqual(z1.tiers.map((t) => [t.tier, t.runs, t.token_runs]), [['batch', 5, 1], ['standard', 5, 1]]);
+        assert.deepStrictEqual(z1.batch_vs_standard, { saving_share: null, why: 'fewer than 5 completed batch runs with tokens of this model' });
+        // Four more batch runs with tokens: the ordinary side, still one sample, holds the verdict back.
+        for (let i = 0; i < 4; i++) await zero('batch', 1000, 1000, 0.003);
+        report = await savings.compare(30);
+        assert.deepStrictEqual(report.workflows.find((w) => w.kind === 'rundown_zero').batch_vs_standard,
+            { saving_share: null, why: 'fewer than 5 completed ordinary runs with tokens of this model' });
+        // Four more ordinary runs with tokens: five a side, and the saving is the real half.
+        for (let i = 0; i < 4; i++) await zero('standard', 1000, 1000, 0.006);
+        report = await savings.compare(30);
+        assert.deepStrictEqual(report.workflows.find((w) => w.kind === 'rundown_zero').batch_vs_standard, { saving_share: 0.5, why: sure });
+
+        // ── 11. A failed read is an error, never "no saving" ──
         const all = db.all;
         db.all = async () => { throw new Error('connection reset'); };
         await assert.rejects(() => savings.compare(30), /connection reset/);
@@ -210,6 +230,6 @@ const ai = http.createServer((req, res) => {
         network.close();
         ai.close();
     }
-    console.log('ai-batch-savings: the tier AI reports is metered on the batch, ordinary and llm.complete paths; asked-for batch, no tier, junk, old rows and byo are never counted as batch; the comparison is per kind and model with a 5-run floor; a failed read throws: passed');
+    console.log('ai-batch-savings: the tier AI reports is metered on the batch, ordinary and llm.complete paths; asked-for batch, no tier, junk, old rows and byo are never counted as batch; the comparison is per kind and model with a 5-run floor of runs that carry tokens; a failed read throws: passed');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

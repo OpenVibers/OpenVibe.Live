@@ -2,7 +2,7 @@
 /**
  * Batch against ordinary: what completed runs really cost, before anyone claims a saving (plan 237).
  *
- * Every metered run keeps the tier OpenVibe.AI says it really ran on (ai_usage.service_tier, migration 0090): 'batch'
+ * Every metered run keeps the tier OpenVibe.AI says it really ran on (ai_usage.service_tier, migration 0091): 'batch'
  * for an answer from a provider's own batch API, 'standard' for the ordinary path, and so on. What a caller asked
  * for decides nothing: a batch that AI re-routed, or that expired and fell back, ran ordinary and counts as ordinary.
  * A row that names no tier (metered before this release, or by an AI that did not say) is counted as neither, only
@@ -27,6 +27,7 @@ const round = (x, d = 6) => (x == null ? null : Math.round(x * 10 ** d) / 10 ** 
 async function compare(days = 30) {
     const window = `-${Math.min(365, Math.max(1, Math.floor(Number(days)) || 30))} days`;
     const rows = await db.all(`SELECT kind, COALESCE(model, '') AS model, COALESCE(service_tier, 'not reported') AS tier, COUNT(*)::int AS runs,
+            SUM(CASE WHEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) > 0 THEN 1 ELSE 0 END)::int AS token_runs,
             COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd, COALESCE(SUM(input_tokens), 0)::float8 AS input_tokens, COALESCE(SUM(output_tokens), 0)::float8 AS output_tokens
         FROM ai_usage a
         WHERE created_at >= substr(datetime('now', ?), 1, 10) AND COALESCE(provider, 'shared') <> 'byo'
@@ -39,9 +40,9 @@ async function compare(days = 30) {
         const key = `${r.kind}\u0000${r.model}`;
         if (!groups.has(key)) groups.set(key, { kind: r.kind, model: r.model || null, tiers: [], sums: new Map() });
         const tokens = Number(r.input_tokens) + Number(r.output_tokens);
-        groups.get(key).sums.set(r.tier, { runs: Number(r.runs), cost: Number(r.cost_usd), input: Number(r.input_tokens), output: Number(r.output_tokens) });
+        groups.get(key).sums.set(r.tier, { runs: Number(r.runs), tokenRuns: Number(r.token_runs), cost: Number(r.cost_usd), input: Number(r.input_tokens), output: Number(r.output_tokens) });
         groups.get(key).tiers.push({
-            tier: r.tier, runs: Number(r.runs), cost_usd: round(Number(r.cost_usd)), input_tokens: Number(r.input_tokens), output_tokens: Number(r.output_tokens),
+            tier: r.tier, runs: Number(r.runs), token_runs: Number(r.token_runs), cost_usd: round(Number(r.cost_usd)), input_tokens: Number(r.input_tokens), output_tokens: Number(r.output_tokens),
             cost_per_run: round(per(Number(r.cost_usd), Number(r.runs))), cost_per_mtok: round(per(Number(r.cost_usd) * 1e6, tokens)),
         });
     }
@@ -60,8 +61,10 @@ async function compare(days = 30) {
  * one; with the same mix of input and output on both sides it is the exact saving.
  */
 function verdict(batch, ordinary) {
-    if (!batch || batch.runs < MIN_RUNS) return { saving_share: null, why: `fewer than ${MIN_RUNS} completed batch runs of this model` };
-    if (!ordinary || ordinary.runs < MIN_RUNS) return { saving_share: null, why: `fewer than ${MIN_RUNS} completed ordinary runs of this model` };
+    // The floor counts runs that carry tokens: a completed row with no tokens (a run that reported none) shows in
+    // `runs` but is no sample of what a write-up costs, so five of them never open a verdict.
+    if (!batch || batch.tokenRuns < MIN_RUNS) return { saving_share: null, why: `fewer than ${MIN_RUNS} completed batch runs with tokens of this model` };
+    if (!ordinary || ordinary.tokenRuns < MIN_RUNS) return { saving_share: null, why: `fewer than ${MIN_RUNS} completed ordinary runs with tokens of this model` };
     if (!(ordinary.cost > 0)) return { saving_share: null, why: 'no ordinary cost to compare with' };
     const atOrdinary = [];
     if (ordinary.input > 0) atOrdinary.push(ordinary.cost * batch.input / ordinary.input);

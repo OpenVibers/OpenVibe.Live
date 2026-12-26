@@ -92,14 +92,14 @@ open row as a topic.
 
 **Before claiming a batch saving** (plan 237), read `GET /api/admin/ai/batch-savings?days=30` (admin;
 `server/ai/batch-savings.js`). Every metered run keeps the tier OpenVibe.AI says it really ran on
-(`ai_usage.service_tier`, migration `0090`): `batch` only for an answer from a provider's own batch API. A run that
+(`ai_usage.service_tier`, migration `0091`): `batch` only for an answer from a provider's own batch API. A run that
 was asked for batch but re-routed, or the one fallback after an expired batch, ran ordinary and counts as `standard`.
 Rows that name no tier (from before this release, or an AI that did not say) show as `not reported` and count as
 neither, as does a paid failure; a streamer's own key and a run's ceiling still held (migration `0086`) are left out. For each workflow kind that has a batch run (`rundown_topic`, and
 `rundown_episode` with `RUNDOWN_EPISODE_BATCH`), each model shows its completed runs, their cost, cost per run and cost per
 million tokens by tier. `batch_vs_standard.saving_share` is the least saving of the batch runs against the ordinary
 runs of the same model, whatever that model's input and output prices (a batch run that only read a longer input is
-no saving, though it costs less per token), and stays `null` (with `why`) until each side has 5 completed runs. Turning a batch switch on in production
+no saving, though it costs less per token), and stays `null` (with `why`) until each side has 5 completed runs that carry tokens (`token_runs`; a completed row with no tokens shows in `runs` but is no sample). Turning a batch switch on in production
 is the desktop's call; this read only reports.
 
 ## What is kept, and what never is
