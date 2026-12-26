@@ -537,11 +537,16 @@ async function topic(slug, { viewer = null } = {}) {
         takes: await segmentsOut(rows, v.key), related: related.map((r) => ({ slug: r.slug, title: r.title })) };
 }
 
+/** The absence of a visible row is not proof that no write-up exists. */
+async function hasRundownMaterial(id) {
+    return !!await db.get('SELECT 1 FROM rundown_episodes WHERE stream_id = ? UNION ALL SELECT 1 FROM rundown_segments WHERE stream_id = ? LIMIT 1', [id, id]);
+}
+
 /**
  * One stream written up: the episode, its segments and the streamer's other episodes. The episode's own audience
  * decides who may open it: anybody with the link, the people it is shared with, or the streamer.
  */
-async function episode(streamId, { viewer = null, fresh = false } = {}) {
+async function episode(streamId, { viewer = null, fresh = false, allowEmpty = false } = {}) {
     const id = parseInt(streamId, 10);
     if (!(id > 0)) return null;
     const v = who(viewer);
@@ -552,13 +557,19 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     if (!stream) return null;
     // Until Media's event lands, the episode page re-checks the recording (cached 60 s). The same Media row carries
     // the watch id the episode's chapters and Report's links are addressed by.
-    const recheck = await visibility.recheck(id, { fresh });
+    // Only a truly unwritten stream can answer empty: a hidden, removed, draft or opted-out
+    // write-up must keep its old missing-page response. For a new empty answer, read the
+    // actual source recordings fresh, not just the write-up's (absent) VOD references.
+    const emptyCandidate = allowEmpty && !e && !await optedOut(stream.user_id) && !await hasRundownMaterial(id);
+    const sourceParts = emptyCandidate ? await visibility.sourceVodIdsFor(id) : null;
+    const currentRead = fresh || emptyCandidate;
+    const recheck = await visibility.recheck(id, { fresh: currentRead, sourceParts });
     // One read decides and proves (06:26): when the fresh recheck answered, the access
     // decision is built from THAT audience and membership, combined with the episode's
     // own share -- not from a second effective() read a concurrent normal read could
     // have re-cached in between. The normal path keeps effective() as before.
     let eff;
-    if (fresh && recheck && recheck.audience != null) {
+    if (currentRead && recheck && recheck.audience != null) {
         // ownAudience returns the audience STRING (06:36). Apply the episode owner's
         // rule to the validated snapshot: stricter wins, and restricted lists
         // intersect -- exactly as effective() composes the noted state.
@@ -600,7 +611,22 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     // The takes too: one of an episode staff hid before its takes went with it, or one an opt-out's sweep missed, is
     // still 'live' but never shown here (nor, with no episode left, the page at all).
     const segs = await db.all(`SELECT ${SEGMENT_COLS} FROM rundown_segments s WHERE s.stream_id = @id AND s.status = 'live' AND ${KEPT('s')} ORDER BY s.start_sec ASC LIMIT 60`, { id });
-    if (!e && !segs.length) return null;
+    if (!e && !segs.length) {
+        if (!emptyCandidate) return null;
+        const ppl = await people([stream.user_id]);
+        if (await optedOut(stream.user_id) || await hasRundownMaterial(id)) return null;
+        const currentParts = await visibility.sourceVodIdsFor(id);
+        if (currentParts.length !== sourceParts.length || currentParts.some((part, i) => part !== sourceParts[i])) return null;
+        // An absent or unavailable recording is not proof of an empty public episode.
+        // A currently live stream without any recording can answer an ordinary read,
+        // but only a confirmed current source can answer a fresh authority read.
+        if (recheck?.audience == null && (fresh || sourceParts.length || !Number(stream.is_live))) return null;
+        // The browser also uses stream.user when the episode is null (the
+        // live stream page already supports that shape).
+        const out = { mine, episode: null, stream: { id: Number(stream.id), title: stream.title || null, is_live: !!Number(stream.is_live), started_at: stream.started_at, ended_at: stream.ended_at, user: ppl.get(Number(stream.user_id)) || null }, segments: [], more: [] };
+        Object.defineProperty(out, '_freshProof', { value: Boolean(fresh && recheck?.audience != null), enumerable: false });
+        return out;
+    }
     const others = await db.all(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')}
         WHERE r.user_id = @user AND r.status = 'live' AND r.stream_id <> @id AND ${VISIBLE('r')} ORDER BY r.aired_at DESC LIMIT 6`, { user: stream.user_id, id, viewer: v.userId });
     const ppl = await people([stream.user_id]);
