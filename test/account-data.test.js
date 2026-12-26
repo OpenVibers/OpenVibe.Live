@@ -81,26 +81,32 @@ const ulid = () => ids.ulid();
         assert.ok(NETWORK_TOPICS.includes('network.account.export_requested') && NETWORK_TOPICS.includes('network.account.deleted'), 'the subscription asks for both');
         const cols = await accountData.personColumns(d);
         {
-            // Covered column by column, as export and erase handle them: never a bare table name. openvibe-sdk 0.249
-            // checks every person column (subject_id too) and takes the 'table.column' exemptions as they are.
+            // Covered column by column, as export and erase handle them: never a bare table name. openvibe-sdk 0.252+
+            // checks every person column (subject_id too), wants each table Live's own code handles named with the
+            // owner columns it goes by ({ table, handles }), and takes the 'table.column' exemptions as they are.
             const cov = await accountData.coverage(d);
             assert.deepStrictEqual(cov.taskKeyed, [], 'no bare task-keyed names');
-            for (const e of cov.tables) assert.deepStrictEqual(Object.keys(e).sort(), ['subject', 'table'], `${JSON.stringify(e)}: { table, subject }`);
+            for (const e of cov.tables) {
+                assert.deepStrictEqual(Object.keys(e).sort(), ['handles', 'table'], `${JSON.stringify(e)}: { table, handles }`);
+                assert.ok(Array.isArray(e.handles) && e.handles.length, `${e.table}: handles names its owner columns`);
+            }
+            assert.strictEqual(new Set(cov.tables.map((e) => e.table)).size, cov.tables.length, 'one entry per table');
             for (const [k, why] of Object.entries(cov.exempt)) assert.ok(typeof why === 'string' && why.trim().length > 15, `${k}: an exemption says why`);
             assert.match(cov.exempt.search_doc_pushes || '', /OpenVibe\.Search/, 'the Search push record is kept for its removal, not as a ledger');
             const missing = await uncovered(d, cov);
             assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
             // Direct (a foreign key), two roles on one table, and subject_id each count as their own column.
-            const has = (t, c) => cov.tables.some((e) => e.table === t && e.subject === c);
+            const has = (t, c) => cov.tables.some((e) => e.table === t && e.handles.includes(c));
             assert.ok(has('streams', 'user_id') && has('follows', 'follower_id') && has('follows', 'streamer_id'), 'direct and two-role');
             assert.ok(has('agent_schedule_reminders', 'subject_id'), 'a subject_id table is covered by its column');
             // Controls: the reminder entry forgotten, a role left out or a misnamed owner column is reported, a column
             // exemption is needed, and a non-person table is never reported.
-            const drop = (t, c) => ({ ...cov, tables: cov.tables.filter((e) => !(e.table === t && e.subject === c)) });
+            const drop = (t, c) => ({ ...cov, tables: cov.tables.map((e) => (e.table === t ? { ...e, handles: e.handles.filter((h) => h !== c) } : e)).filter((e) => e.handles.length) });
             assert.deepStrictEqual(await uncovered(d, drop('agent_schedule_reminders', 'subject_id')), ['agent_schedule_reminders'], 'a forgotten subject_id table is reported');
             assert.deepStrictEqual(await uncovered(d, drop('follows', 'streamer_id')), [], 'streamer_id is no guarded name, so its entry is what covers it');
             assert.deepStrictEqual(await uncovered(d, drop('channel_points', 'user_id')), ['channel_points'], 'one role out of two is reported');
-            assert.deepStrictEqual(await uncovered(d, { ...cov, tables: [...cov.tables, { table: 'streams', subject: 'owner_user' }] }), ['streams'], 'an owner column the table lacks');
+            const misnamed = { ...cov, tables: cov.tables.map((e) => (e.table === 'streams' ? { ...e, handles: [...e.handles, 'owner_user'] } : e)) };
+            assert.deepStrictEqual(await uncovered(d, misnamed), ['streams'], 'an owner column the table lacks');
             const noColumns = { ...cov.exempt };
             for (const k of Object.keys(noColumns)) if (k.includes('.')) delete noColumns[k];
             assert.deepStrictEqual(await uncovered(d, { ...cov, exempt: noColumns }), ['linked_accounts', 'robotstreamer_integrations'], 'each column exemption is needed');
@@ -181,6 +187,7 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM subject_projection WHERE subject_id = ?', DANA), 0, 'the projection of her Network profile is erased');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM streams WHERE user_id = 20'), 0);
         assert.strictEqual((await n('SELECT COUNT(*) AS n FROM managed_streams WHERE user_id = 20')) + (await n('SELECT COUNT(*) AS n FROM api_tokens WHERE user_id = 20')) + (await n("SELECT COUNT(*) AS n FROM linked_accounts WHERE user_id = 20")), 0);
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM linked_accounts WHERE subject_id = ?', DANA), 0, 'no link still names her Network subject');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM coin_transactions WHERE user_id = 20'), 2, 'points history kept');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id IN (?, ?)', DANA, DANA_OLD), 0, 'her reminders go, under both subjects');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', XENA), 1, "others' reminders stay");
@@ -197,13 +204,13 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await accountData.apply(del, { send }), 'unchanged');
         assert.strictEqual(sent.length, 3);
 
-        // Migration 0090: a reminder left by a deletion applied before this release goes; anyone else's stays.
+        // Migration 0093: a reminder left by a deletion applied before this release goes; anyone else's stays.
         const GONE = ids.newId('user');
         await d.prepare("INSERT INTO account_data_events (id, kind, subject, outcome, sent_at) VALUES (?, 'deletion', ?, '{}', ov_now())").run(`del_${ulid()}`, GONE);
         await d.prepare("INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES ('scd_toy2', ?), ('scd_toy2', ?)").run(GONE, XENA);
-        const sql0089 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0090_erase_deleted_reminders.sql'), 'utf8');
-        assert.match(sql0089, /^-- phase: migrate\n/);
-        for (let i = 0; i < 2; i++) await d.exec(sql0089);
+        const sql0093 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0093_erase_deleted_reminders.sql'), 'utf8');
+        assert.match(sql0093, /^-- phase: migrate\n/);
+        for (let i = 0; i < 2; i++) await d.exec(sql0093);
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', GONE), 0);
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', XENA), 2, "others' reminders stay");
 

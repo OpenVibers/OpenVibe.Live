@@ -82,11 +82,11 @@ const EXEMPT = Object.freeze({
 const RETAIN_WHY = Object.freeze({
     search_doc_pushes: 'kept so the channel\'s removal is still sent to OpenVibe.Search (server/events/search-documents.js); no profile in it',
 });
-// One person-shaped column left out on purpose, 'table.column' → why (openvibe-sdk 0.249 takes these in `exempt`). The
-// rest of the table stays guarded.
+// One person-shaped column beside the user_id the erase goes by, not a second owner, 'table.column' → why (openvibe-sdk
+// takes these in `exempt`). The rest of the table stays guarded.
 const EXEMPT_COLUMNS = Object.freeze({
-    'linked_accounts.subject_id': 'the same person as user_id on the same row: the row is exported and erased by user_id',
-    'robotstreamer_integrations.owner_id': 'RobotStreamer\'s own id of the robot\'s owner, not an OpenVibe person: the row is exported and erased by user_id',
+    'linked_accounts.subject_id': 'the Network subject of the row\'s own user_id: deletion finds the user by it (liveUserOf) and deletes the row by user_id',
+    'robotstreamer_integrations.owner_id': 'RobotStreamer\'s own id for the robot owner (from its token), not an OpenVibe person; the row goes by user_id',
 });
 
 const q = (name) => `"${String(name).replace(/"/g, '""')}"`;
@@ -139,18 +139,21 @@ async function personColumns(d) {
 }
 
 /**
- * The coverage this module gives, for openvibe-sdk's uncovered() → { tables, taskKeyed, exempt }, passed as it is. Each
- * `tables` entry is one person column export and erase really use ({ table, subject: column }), read from the same
- * scan, so a table with a second person column nobody handles is not covered by its name. Live declares no task
- * children. `exempt` holds the whole tables and the single columns ('table.column') left out, each with its reason.
+ * The coverage this module gives, for openvibe-sdk's uncovered() → { tables, taskKeyed, exempt }, passed as it is.
+ * Live's own export and erase handle every table, so each `tables` entry is { table, handles: [...] }: the person
+ * columns that code finds a person's rows by, read from the same scan (openvibe-sdk 0.252 refuses a bare name), so a
+ * table with a second person column nobody handles is not covered by its name. Live declares no task children.
+ * `exempt` holds the whole tables and the single columns ('table.column') left out, each with its reason.
  */
 async function coverage(d) {
-    const tables = [];
+    const handles = new Map();   // table → the owner columns export and erase go by
+    const add = (t, c) => { if (!handles.has(t)) handles.set(t, []); if (!handles.get(t).includes(c)) handles.get(t).push(c); };
     for (const [t, list] of await personColumns(d)) {
         if (CHAT_TABLES.has(t)) continue;   // Chat's: exempted below, never touched here
-        for (const c of list) tables.push({ table: t, subject: c.col });
+        for (const c of list) add(t, c.col);
     }
-    for (const e of BY_SUBJECT) tables.push({ table: e.table, subject: e.subject });
+    for (const e of BY_SUBJECT) add(e.table, e.subject);
+    const tables = [...handles].map(([table, cols]) => ({ table, handles: cols }));
     const exempt = { ...EXEMPT };
     for (const t of FROZEN) exempt[t] = 'a frozen table Media or Community owns and erases itself';
     for (const t of RETAIN) exempt[t] = RETAIN_WHY[t] || 'a ledger the law keeps: points, moderation or an audit trail';

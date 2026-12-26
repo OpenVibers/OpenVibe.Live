@@ -63,7 +63,7 @@ process.env.NODE_ENV = 'test';
         const resumedRow = await db.getStreamById(502);
         assert.strictEqual(Number(resumedRow.broadcast_resume_pending), 0, 'Chat acknowledgement clears the pending marker');
         assert.ok(resumedRow.broadcast_resume_sent_at, 'Chat acknowledgement is recorded');
-        assert.deepStrictEqual(scheduled, [501], 'global chat is asked once, for the first go-live only');
+        assert.deepStrictEqual(scheduled, [501, 502], 'global chat is asked for the first go-live and its resumed part (live-global keeps one attempt per broadcast)');
     });
 
     await check('the studio shows /@name/studio, which opens the studio for its owner and the channel for anyone else', async () => {
