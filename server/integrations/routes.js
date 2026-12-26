@@ -122,27 +122,26 @@ router.get('/integration', requireAuth, async (req, res) => {
     try {
         const slotId = await resolveSlotId(req, res);
         if (slotId === false) return;
-        if (!slotId) return res.json({ integration: robotStreamerService.sanitizeIntegration(null), exists: false });
+        if (!slotId) return res.set('Cache-Control', 'no-store').json({ integration: robotStreamerService.sanitizeIntegration(null), exists: false });
 
-        const userId = req.user.id;
-        await withSlotRequest(userId, slotId, 'read', async (op) => {
-            const row = await op.run(() => db.getRobotStreamerIntegrationBySlot(userId, slotId));
-            let availableRobots = [], rosterError;
-            if (row?.token && row.robot_id) {
-                try { availableRobots = await robotStreamerService.availableRobots(row.token, row.robot_id); }
-                catch (err) { rosterError = err; }
+        let row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        let extras;
+        if (row?.token && req.query.settings_only !== '1') {
+            // Keep the previous combined response for older clients. Its optional provider
+            // work has one deadline, not up to two sequential 15 second waits.
+            const robots = await robotStreamerService.getAccountRobots(row.token, {
+                user_name: row.owner_name, robotId: row.robot_id, signal: AbortSignal.timeout(12000),
+            }).catch(() => null);
+            const current = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+            if (current?.token === row.token && current.robot_id === row.robot_id && current.owner_name === row.owner_name) {
+                extras = { available_robots: robots?.robots || [], robot_list_available: robots?.robot_list_available ?? false };
             }
-            await op.run(async () => {
-                const current = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
-                op.check();
-                expectSameBinding(row, current);
-                if (rosterError) {
-                    const extra = { integration: robotStreamerService.sanitizeIntegration(current, { available_robots: null }), exists: true };
-                    if (sendRsRetry(res, rosterError, extra)) return;
-                    return sendRsRetry(res, { code: 'robotstreamer.roster_unavailable', message: 'RobotStreamer robot list is unavailable. Try again shortly.' }, extra);
-                }
-                res.json({ integration: robotStreamerService.sanitizeIntegration(current, { available_robots: availableRobots }), exists: !!current });
-            });
+            row = current;
+        }
+
+        res.set('Cache-Control', 'no-store').json({
+            integration: robotStreamerService.sanitizeIntegration(row, extras),
+            exists: !!row,
         });
     } catch (err) {
         if (!sendStaleSettings(res, err)) res.status(500).json({ error: 'Failed to load RobotStreamer settings' });
@@ -156,23 +155,31 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
         const userId = req.user.id;
         await withSlotRequest(userId, slotId, 'validate', async (op) => {
             const existing = await op.run(() => db.getRobotStreamerIntegrationBySlot(userId, slotId));
-            const token = typeof req.body.token === 'string' && req.body.token.trim() ? req.body.token.trim() : existing?.token;
-            const robotInput = req.body.robot_input || req.body.robot_id || existing?.robot_id;
-            const validated = await robotStreamerService.validateConfiguration({ token, robotInput });
+            const token = typeof req.body.token === 'string' && req.body.token.trim()
+                ? req.body.token.trim()
+                : existing?.token;
+            const robotInput = robotStreamerService.submittedRobotId(req.body) || existing?.robot_id;
+            const validated = await robotStreamerService.validateConfiguration({ token, robotInput, existing });
             await op.run(async () => {
                 const current = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
                 op.check();
                 expectSameBinding(existing, current);
+                // Cache the RS viewer count only for the slot's saved robot.
                 const robotId = validated.fields.robot_id;
-                const active = validated.availableRobots?.find(r => String(r.robot_id) === String(robotId));
-                if (current && current.token === token && String(current.robot_id) === robotId && active?.viewers != null) {
+                const active = validated.availableRobots.find(r => String(r.robot_id) === String(robotId));
+                if (current && current.token === token && String(current.robot_id) === robotId && Number.isSafeInteger(active?.viewers)) {
                     robotStreamerService.setRsViewerCount(userId, active.viewers, slotId);
                 }
-                res.json({ integration: robotStreamerService.sanitizeIntegration({
-                    ...(current || {}), managed_stream_id: slotId,
-                    enabled: current?.enabled || 0, mirror_chat: current?.mirror_chat ?? 1,
-                    ...validated.fields,
-                }, { available_robots: validated.availableRobots }) });
+                res.json({
+                    integration: robotStreamerService.sanitizeIntegration({
+                        ...(current || {}),
+                        managed_stream_id: slotId,
+                        enabled: current?.enabled || 0,
+                        mirror_chat: current?.mirror_chat ?? 1,
+                        token,
+                        ...validated.fields,
+                    }, { available_robots: validated.availableRobots, robot_list_available: validated.robotListAvailable }),
+                });
             });
         });
     } catch (err) {
@@ -180,55 +187,90 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
     }
 });
 
-// The password only goes to the provider's Login request; it is not stored.
+// Log in with RobotStreamer username + password to auto-fetch the token + robots,
+// as an easier alternative to pasting the token manually. The password only goes to the
+// provider's Login request; it is never stored.
+const pendingLogins = new Map();
+
 router.post('/integration/login', requireAuth, async (req, res) => {
+    let key;
+    const attempt = {};
     try {
         const slotId = await requireSlotId(req, res);
-        if (slotId === false) return;
+        if (slotId === false || res.destroyed) return;
         const userId = req.user.id;
+        key = `${userId}:${slotId}`;
+        pendingLogins.set(key, attempt);
+        const isCurrent = () => !res.destroyed && pendingLogins.get(key) === attempt;
+        const replaced = () => {
+            if (!res.destroyed) res.status(409).json({ error: 'A newer RobotStreamer sign-in replaced this one' });
+        };
+
         await withSlotRequest(userId, slotId, 'write', async (op) => {
-            const existing = await op.run(() => db.getRobotStreamerIntegrationBySlot(userId, slotId));
             const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
-            op.check();
-            const existingOwner = String(existing?.owner_id || '');
-            const sameAccount = existing && ((login.user_id && existingOwner && login.user_id === existingOwner)
-                || (existing.token === login.token && (!existingOwner || !login.user_id)));
-            const retained = sameAccount && login.robots.find(robot => robot.robot_id === String(existing.robot_id));
-            const selection = retained || (login.robots.length === 1 ? login.robots[0] : null);
-            const sync = result => syncActiveStreams(userId, slotId, result);
-            let result, robots = login.robots;
-            if (selection) {
-                result = await robotStreamerService.upsertIntegration(userId,
-                    { token: login.token, robot_input: selection.robot_id }, slotId, { ...op, sync });
-                const verified = new Map((result.integration.available_robots || []).map(robot => [robot.robot_id, robot]));
-                robots = robots.map(robot => verified.get(robot.robot_id) || robot);
-            } else {
-                result = await op.run(async () => {
-                    const current = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
-                    op.check();
-                    expectSameBinding(existing, current);
-                    // A genuine empty/unselected roster has no old account selection.
-                    const changed = !current || current.token !== login.token || !!current.robot_id || !!current.enabled;
-                    const row = changed ? await db.upsertRobotStreamerIntegration(userId, {
-                        token: login.token, owner_id: login.user_id || '', owner_name: login.user_name || '',
-                        enabled: 0, robot_id: null, stream_name: null, chat_url: null, control_url: null,
-                        rtc_sfu_url: null, last_validated_at: null,
-                    }, slotId) : current;
-                    if (changed) robotStreamerService.setRsViewerCount(userId, null, slotId);
-                    const saved = { row, changed, bindingChanged: changed };
-                    await sync(saved);
-                    return saved;
+            if (!isCurrent()) return replaced();
+            const existing = await op.run(() => db.getRobotStreamerIntegrationBySlot(userId, slotId));
+            const sameAccount = robotStreamerService.isSameAccount(existing, login);
+            const updates = {
+                token: login.token,
+                owner_id: login.user_id,
+                owner_name: login.user_name,
+            };
+            if (!sameAccount) {
+                Object.assign(updates, {
+                    robot_id: '', stream_name: '', chat_url: '', control_url: '', rtc_sfu_url: '', last_validated_at: null,
                 });
             }
+            if ((!sameAccount || !existing?.robot_id) && login.robots.length === 1) {
+                try {
+                    const validated = await robotStreamerService.validateConfiguration({
+                        token: login.token, robotInput: login.robots[0].robot_id, login,
+                    });
+                    Object.assign(updates, validated.fields);
+                } catch (err) {
+                    // Busy is not a refusal of the robot: answer 429 and keep the saved binding as it is.
+                    if (err.code === robotStreamerService.RS_CAPACITY_CODE) throw err;
+                    console.warn('[RS] Auto-select single robot failed:', err.message);
+                }
+            }
+            const result = await op.run(async () => {
+                const current = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
+                op.check();
+                expectSameBinding(existing, current);
+                if (!isCurrent()) return null;
+                // A sign-in that changes nothing does not rewrite the row.
+                const changed = !current || Object.entries(updates).some(([field, value]) => String(current[field] ?? '') !== String(value ?? ''));
+                const row = changed ? await db.upsertRobotStreamerIntegration(userId, updates, slotId) : current;
+                // Another account's robot, or a different robot, is a new binding: its streams stop
+                // (and restart on the new robot when it is enabled), and the old viewer count goes.
+                const bindingChanged = String(current?.robot_id || '') !== String(row?.robot_id || '')
+                    || (!sameAccount && !!current?.robot_id);
+                const saved = { row, changed, bindingChanged };
+                if (bindingChanged) {
+                    robotStreamerService.setRsViewerCount(userId, null, slotId);
+                    await syncActiveStreams(userId, slotId, saved);
+                }
+                return saved;
+            });
+            if (!result || !isCurrent()) return replaced();
             op.check();
             res.json({
-                success: true, changed: result.changed, binding_changed: result.bindingChanged,
-                user_name: login.user_name, robot_count: robots.length, available_robots: robots,
-                integration: robotStreamerService.sanitizeIntegration(result.row, { available_robots: robots }),
+                success: true,
+                changed: result.changed,
+                binding_changed: result.bindingChanged,
+                user_name: login.user_name,
+                robot_count: login.robots.length,
+                robot_list_available: login.robot_list_available,
+                available_robots: login.robots,
+                integration: robotStreamerService.sanitizeIntegration(result.row, {
+                    available_robots: login.robots, robot_list_available: login.robot_list_available,
+                }),
             });
         });
     } catch (err) {
         if (!sendStaleSettings(res, err) && !sendRsRetry(res, err)) res.status(400).json({ error: err.message || 'RobotStreamer login failed' });
+    } finally {
+        if (pendingLogins.get(key) === attempt) pendingLogins.delete(key);
     }
 });
 

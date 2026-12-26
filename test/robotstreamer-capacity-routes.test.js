@@ -41,6 +41,7 @@ class FixtureSocket extends EventEmitter { close() {} }
 FixtureSocket.Server = EventEmitter;
 stub('ws', FixtureSocket);
 const reads = [], logins = [];
+const FIXTURE_ROBOTS = ['42', '43', '44', '51', '52', '53', '54', '77', '81', '100', '131', '333'];
 let nextLogin = { token: 'new-fixture-token', robots: ['77'] };
 let mode = 'normal';
 let rejectPage = null, holdProvider = null;
@@ -59,10 +60,10 @@ const holdNext = (path, token) => {
 };
 const holdNextPage = token => holdNext('/v1/robot_page_load', token);
 const pageOf = (robotId, count) => ({
-    robots: [{ robots: [{ robot_id: robotId, robot_name: `Fixture robot ${robotId}`, viewers: count }] }],
+    robots: [{ robots: [{ robot_id: robotId, robot_name: `Fixture robot ${robotId}`, status: 'online', viewers: count }] }],
     chat_service: { host: 'chat.example.invalid', port: 443 },
     rtc_sfu: { host: 'video.example.invalid', port: 443 },
-    title_data: { owner_id: '7', robot_name: `Fixture robot ${robotId}` },
+    title_data: { owner_id: '7', owner_name: 'fixture-user', robot_name: `Fixture robot ${robotId}` },
 });
 https.request = (options, respond) => {
     assert.equal(options.hostname, 'api.robotstreamer.com', 'the fixture can only stand in for RobotStreamer');
@@ -80,7 +81,7 @@ https.request = (options, respond) => {
             if (String(body.robot_id) === rejectPage) { res.statusCode = 502; answer = {}; break; }
             if (mode === 'empty') { answer = { robots: [] }; break; }
             if (mode === 'provider-error') { answer = { status: false, robots: [] }; break; }
-            const viewer = String(body.robot_id) === '131' ? 9 : String(body.robot_id) === '100' ? 0 : String(body.robot_id) === '333' ? undefined : '2';
+            const viewer = String(body.robot_id) === '131' ? 9 : String(body.robot_id) === '100' ? 0 : String(body.robot_id) === '333' ? undefined : 2;
             answer = pageOf(body.robot_id, viewer);
             if (mode === 'missing') delete answer.robots;
             if (mode === 'malformed') answer.robots = [{ robots: [{ viewers: 2 }] }];
@@ -91,12 +92,13 @@ https.request = (options, respond) => {
             logins.push(options.path);
             answer = { status: 'ok', token: nextLogin.token, user_name: 'fixture-user', user_id: nextLogin.userId ?? 7 };
             break;
-        case '/v1/get_user_settings':
+        case '/v1/get_user_settings': {
+            // The account roster comes from the signed-in settings (main's #1668); other tokens own every fixture robot.
             logins.push(options.path);
-            answer = nextLogin.robots === null
-                ? { status: false, robots: [] }
-                : { robots: nextLogin.robots.map(robot_id => ({ robot_id })) };
+            const robots = body.token === nextLogin.token ? nextLogin.robots : FIXTURE_ROBOTS;
+            answer = robots === null ? { status: false, robots: [] } : { robots: robots.map(robot_id => ({ robot_id })) };
             break;
+        }
         default: throw new Error('unexpected fixture endpoint ' + options.path);
         }
         if (holdProvider?.path === options.path && (holdProvider.token === undefined || holdProvider.token === body.token)) {
@@ -166,27 +168,37 @@ const unavailable = (r, after) => {
     const at = (slotId, fields = {}) => ({ managed_stream_id: slotId, ...fields });
     const warm = await call('GET', int(primary));
     assert.equal(warm.status, 200);
-    assert.equal(warm.body.integration.available_robots[0].robot_id, '42');
+    assert(warm.body.integration.available_robots.some(robot => robot.robot_id === '42'));
+    assert.equal(warm.body.integration.robot_list_available, true);
     assert.equal(reads.length, 1);
     await fill();
     assert.equal(reads.length, 30);
-    const cacheHit = await call('GET', int(primary));
-    assert.equal(cacheHit.status, 200);
-    assert.equal(cacheHit.body.integration.available_robots?.[0]?.robot_id, '42', 'a fresh cached roster stays usable at capacity');
+    // At capacity the account's robots still come from its settings; only their status waits for capacity.
+    const busyGet = await call('GET', int(primary));
+    assert.equal(busyGet.status, 200);
+    assert.equal(busyGet.body.integration.robot_list_available, true);
+    assert(busyGet.body.integration.available_robots.some(robot => robot.robot_id === '42'), 'the account roster stays usable at capacity');
+    assert(busyGet.body.integration.available_robots.every(robot => robot.status === 'unknown'), 'a refused status read is unknown, not offline');
     unavailable(await call('POST', '/integration/validate', at(primary, { robot_input: '42' })), 60);
+    // Main's rule: the settings read never waits on or fails for the roster; busy says the list is not available.
     const coldGet = await call('GET', int(cold));
-    unavailable(coldGet, 60);
+    assert.equal(coldGet.status, 200);
     assert.equal(coldGet.body.integration.robot_id, '43');
-    assert.equal(coldGet.body.integration.available_robots, null, 'busy is not a confirmed empty roster');
+    assert.equal(coldGet.body.integration.robot_list_available, false, 'busy is not a confirmed empty roster');
+    assert.deepStrictEqual(coldGet.body.integration.available_robots, []);
     assert(!Object.hasOwn(coldGet.body.integration, 'token'));
 
     unavailable(await call('PUT', '/integration', at(primary, { robot_input: '77', token: 'new-fixture-token' })), 60);
     assert.deepStrictEqual(await snapshot(primary), saved);
+    const loginsBefore = logins.length;
     unavailable(await call('POST', '/integration/login', at(primary, { user_name: 'fixture', password: 'fixture-only' })), 60);
     assert.deepStrictEqual(await snapshot(primary), saved, 'a refused one-robot relink cannot replace the token, robot, endpoints or settings');
-    assert.equal(logins.length, 2);
+    assert.deepStrictEqual(logins.slice(loginsBefore), ['/v1/login', '/v1/get_user_settings']);
 
-    const noop = await call('PUT', '/integration', at(primary, { robot_input: '42', token: 'old-fixture-token', enabled: 1, mirror_chat: 1 }));
+    // A submitted token is always checked again (main's #1668), so at capacity it is refused and nothing changes.
+    unavailable(await call('PUT', '/integration', at(primary, { robot_input: '42', token: 'old-fixture-token', enabled: 1, mirror_chat: 1 })), 60);
+    assert.deepStrictEqual(await snapshot(primary), saved);
+    const noop = await call('PUT', '/integration', at(primary, { robot_input: '42', enabled: 1, mirror_chat: 1 }));
     assert.equal(noop.status, 200);
     assert.deepStrictEqual(await snapshot(primary), saved, 'an unchanged save does not rewrite the row');
     assert.equal((await call('PUT', '/integration', at(cold, { robot_input: '43', mirror_chat: false }))).status, 200);
@@ -214,9 +226,9 @@ const unavailable = (r, after) => {
     }
     assert.equal((await call('POST', '/restream/start', { stream_id: 92 })).status, 200, 'a saved chat endpoint can start at capacity');
     assert.equal((await call('POST', '/restream/start', { stream_id: 92 })).status, 200, 'a repeated Start uses the existing bridge');
-    assert.equal(reads.length, 30, 'refusals, cached reads, disabled Start and unchanged settings spent no outbound attempts');
+    assert.equal(reads.length, 30, 'refusals, disabled Start and unchanged settings spent no outbound attempts');
     now += 44000;
-    unavailable(await call('GET', int(start)), 16);
+    unavailable(await call('POST', '/integration/validate', at(start)), 16);
 
     newWindow();
     assert.equal((await call('POST', '/restream/start', { stream_id: 91 })).status, 200, 'fresh capacity starts chat');
@@ -237,17 +249,20 @@ const unavailable = (r, after) => {
     assert.deepEqual(relink.body.available_robots, relink.body.integration.available_robots);
     if (rs._startingStreams.has(92)) await rs._startingStreams.get(92);
     assert.equal(rs.chatBridges.get(92)?.robotId, '77', 'successful relink switches the active bridge to the new binding');
+    // Main's rule: an unreadable roster is said (robot_list_available false), and the same account keeps its robot.
     nextLogin = { token: 'pending-fixture', robots: null };
     const failedRoster = await call('POST', '/integration/login', at(primary, { user_name: 'fixture', password: 'fixture-only' }));
-    assert.equal(failedRoster.status, 503);
-    assert.deepStrictEqual(await snapshot(primary), linked);
+    assert.equal(failedRoster.status, 200, JSON.stringify(failedRoster.body));
+    assert.equal(failedRoster.body.robot_list_available, false, 'a refused roster is not an empty account');
+    assert.deepStrictEqual(failedRoster.body.available_robots, []);
+    assert.equal(failedRoster.body.binding_changed, false);
+    assert.equal((await snapshot(primary)).robot_id, '77', 'the same account keeps its robot while the roster is unreadable');
     nextLogin = { token: 'pending-fixture', robots: ['70', '71'] };
     const pending = await call('POST', '/integration/login', at(primary, { user_name: 'fixture', password: 'fixture-only' }));
     assert.equal(pending.status, 200);
     assert.equal(pending.body.robot_count, 2);
-    assert.equal((await snapshot(primary)).robot_id, null, 'an unselected account cannot inherit a different account’s robot');
-    assert.equal((await snapshot(primary)).enabled, 0);
-    assert.deepEqual(pending.body.available_robots.map(r => r.viewers), [null, null], 'identities alone prove no viewer count');
+    assert.equal(pending.body.changed, false, 'a sign-in that changes nothing does not rewrite the row');
+    assert.deepEqual(pending.body.available_robots.map(r => r.viewers), [2, null], 'only the robot page proves a viewer count; a listed identity alone does not');
     console.log('RobotStreamer routes: 429/retry, binding preservation and recovery, cached and no-op paths passed');
 
     newWindow();
@@ -260,7 +275,8 @@ const unavailable = (r, after) => {
     assert.equal(renewed.body.integration.enabled, true);
     assert.equal(renewed.body.integration.mirror_chat, false);
     assert.deepEqual(renewed.body.available_robots.map(r => r.viewers), [0, null], 'checked zero and unknown stay distinct');
-    assert.equal(renewed.body.binding_changed, true);
+    assert.equal(renewed.body.changed, true);
+    assert.equal(renewed.body.binding_changed, false, 'a renewed token for the same robot is not a new binding');
     const fresh = await snapshot(renewal);
     nextLogin = { token: 'renewed-fixture', robots: ['100', '333'] };
     const same = await call('POST', '/integration/login', at(renewal, { user_name: 'fixture', password: 'fixture-only' }));
@@ -268,8 +284,8 @@ const unavailable = (r, after) => {
     assert.deepEqual(await snapshot(renewal), fresh);
     nextLogin = { token: 'renewed-fixture', robots: ['333', '88'] };
     const absent = await call('POST', '/integration/login', at(renewal, { user_name: 'fixture', password: 'fixture-only' }));
-    assert.equal(absent.body.integration.robot_id, '', 'a former robot genuinely missing from the roster is not preserved');
-    assert.equal(absent.body.integration.enabled, false);
+    assert.equal(absent.body.integration.robot_id, '100', 'the same account keeps its saved robot (main: preserve the saved target)');
+    assert.equal(absent.body.integration.enabled, true);
     nextLogin = { token: 'unknown-count-fixture', robots: ['333'] };
     const unknown = await call('POST', '/integration/login', at(renewal, { user_name: 'fixture', password: 'fixture-only' }));
     assert.equal(unknown.status, 200);
@@ -347,15 +363,26 @@ const unavailable = (r, after) => {
         () => confirmCurrentCount(call('PUT', '/integration', at(intentSlot, { token: 'new-save', robot_input: '100' }))));
     assert.equal((await snapshot(intentSlot)).token, 'new-save', 'late Login does not replace Save');
     assert.equal(rs.getRsViewerCount(1, intentSlot), 0, 'verified zero remains after a stale Login');
-    nextLogin = { token: 'new-login', robots: ['131'] };
+    nextLogin = { token: 'new-login', robots: ['131', '100'] };
     await superseded('/v1/robot_page_load', 'old-save',
         () => call('PUT', '/integration', at(intentSlot, { token: 'old-save', robot_input: '51' })),
         () => confirmCurrentCount(call('POST', '/integration/login', at(intentSlot, loginBody))));
     assert.equal((await snapshot(intentSlot)).token, 'new-login', 'late Save does not replace Login');
-    assert.equal(rs.getRsViewerCount(1, intentSlot), 9);
-    await superseded('/v1/robot_page_load', 'new-login',
-        () => call('GET', int(intentSlot)),
-        () => call('PUT', '/integration', at(intentSlot, { token: 'replace-get', robot_input: '100' })));
+    assert.equal((await snapshot(intentSlot)).robot_id, '100', 'the same account keeps its robot');
+    assert.equal(rs.getRsViewerCount(1, intentSlot), 0);
+    {
+        // Main's rule for a late settings read: it answers the current row, without the older binding's roster.
+        const hold = holdNextPage('new-login');
+        const pending = call('GET', int(intentSlot));
+        await hold.entered;
+        try { assert.equal((await call('PUT', '/integration', at(intentSlot, { token: 'replace-get', robot_input: '100' }))).status, 200); }
+        finally { hold.release(); }
+        const late = await pending;
+        assert.equal(late.status, 200, JSON.stringify(late.body));
+        assert.equal(late.body.integration.robot_id, '100');
+        assert.equal(late.body.integration.robot_list_available, null, 'a late roster is not attached to the newer binding');
+        assert.deepStrictEqual(late.body.integration.available_robots, []);
+    }
     await superseded('/v1/robot_page_load', 'replace-get',
         () => call('POST', '/integration/validate', at(intentSlot)),
         () => confirmCurrentCount(call('PUT', '/integration', at(intentSlot, { token: 'replace-validate', robot_input: '131' }))));
@@ -374,8 +401,10 @@ const unavailable = (r, after) => {
         const result = await call('POST', '/integration/validate', at(intentSlot));
         if (roster === 'provider-error') assert.equal(result.status, 400);
         else {
+            // The list comes from the account's settings; an unreadable robot page leaves its status unknown.
             assert.equal(result.status, 200);
-            assert.deepEqual(result.body.integration.available_robots, roster === 'empty' ? [] : null);
+            assert.equal(result.body.integration.robot_list_available, true);
+            assert.equal(result.body.integration.available_robots.find(robot => robot.robot_id === '131')?.status, 'unknown');
         }
         assert.equal(rs.getRsViewerCount(1, intentSlot), 6, roster + ' did not provide a fresh count');
     }
@@ -419,14 +448,14 @@ const unavailable = (r, after) => {
     newWindow();
     mode = 'provider-error';
     const invalidRoster = await call('GET', int(start));
-    assert.equal(invalidRoster.status, 503);
-    assert.equal(invalidRoster.body.integration.available_robots, null);
+    assert.equal(invalidRoster.status, 200);
+    assert(invalidRoster.body.integration.available_robots.every(robot => robot.status === 'unknown'));
     mode = 'empty';
     const empty = await call('GET', int(start));
     assert.equal(empty.status, 200);
-    assert.deepStrictEqual(empty.body.integration.available_robots, []);
-    assert.deepStrictEqual((await call('GET', int(start))).body.integration.available_robots, []);
-    assert.equal(reads.length, 2, 'bad roster was not cached; explicitly empty successful roster was');
+    assert.equal(empty.body.integration.robot_list_available, true);
+    assert.equal((await call('GET', int(start))).body.integration.robot_list_available, true);
+    assert.equal(reads.length, 3, 'each roster read asks RobotStreamer again (main #1668), inside the shared budget');
     mode = 'normal';
 
     newWindow();

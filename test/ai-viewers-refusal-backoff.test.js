@@ -86,6 +86,9 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     // "Nothing leaves this computer" (local-only.js) reads the channel's config right before every run and refuses on a
     // failed read: this channel's row, switch off (the default), so the runs below are judged on the refusal wait alone.
     db.getChannelAiConfig = async () => ({ use_shared_key: 1, settings_json: '{}' });
+    // The director pass confirms the broadcast is still current right before its POST (engine _prepareDirectorText)
+    // and sends nothing when it cannot: the test stream is current, with no real-chat style (that is its own test).
+    db.getCurrentViewerDirectorStream = async (id) => ({ id, started_at: null, broadcast_id: null, style_allowed: false });
     const realMaybeVision = engine._maybeVision.bind(engine);
     engine._maybeVision = async () => { visionCalls++; };
     let provider = null;
@@ -340,6 +343,24 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     now += 10 * REFUSAL_MAX_MS;
     await engine._maybeVision(w, true);
     assert.strictEqual(frameCalls, 1, 'after the wait the frame is asked for again');
+    // A look runs in the background and asks its own guard before each run it bills: a run of this worker refused
+    // while the look is in flight stops the look's next billed run too (the guard goes through the wait).
+    {
+        now += 10 * REFUSAL_MAX_MS;
+        const realCfg = db.getChannelAiConfig, realGet = settingsMod.getSettings, realFrame = context.wantFreshFrame;
+        db.getChannelAiConfig = async () => ({ enabled: 1, use_shared_key: 1, settings_json: '{}' });
+        settingsMod.getSettings = async () => ({ runtime: { paused: false, muted: [] }, slots: {}, roster_size: 1, vision_policy: 'when_addressed' });
+        const answers = [];
+        context.wantFreshFrame = async (_stream, { meter }) => {
+            answers.push(await meter.guard());
+            w.refusal.refused(w.refusal.begin(), null);
+            answers.push(await meter.guard());
+            return false;
+        };
+        await engine._maybeVision(w, true);
+        db.getChannelAiConfig = realCfg; settingsMod.getSettings = realGet; context.wantFreshFrame = realFrame;
+        assert.deepStrictEqual(answers, [true, false], 'the look is admitted, then held once a run is refused mid-look');
+    }
 
     // Fold: held while waiting; a refused fold run starts the wait; an older fold success never clears a newer one.
     w = mkWorker();

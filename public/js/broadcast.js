@@ -38,10 +38,10 @@ async function fetchSlotRsIntegration(managedStreamId, { force = false } = {}) {
     const cached = _rsSlotIntegrationCache.get(key);
     if (!force && cached && Date.now() - cached.fetchedAt < 60000) return cached.integration;
     try {
-        const data = await api(`/robotstreamer/integration?managed_stream_id=${key}`).catch(savedRsSettingsOnRosterError);
+        const data = await api(`/robotstreamer/integration?managed_stream_id=${key}&settings_only=1`);
         if (!current()) return _rsSlotIntegrationCache.get(key)?.integration ?? null;
         const integration = data.exists ? data.integration : null;
-        if (!integration?.roster_retry) _rsSlotIntegrationCache.set(key, { fetchedAt: Date.now(), integration });
+        _rsSlotIntegrationCache.set(key, { fetchedAt: Date.now(), integration });
         return integration;
     } catch {
         return _rsSlotIntegrationCache.get(key)?.integration ?? null;
@@ -400,7 +400,9 @@ window.OVLiveCaptionsSendCue = function (streamId, cue) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN || !cue || !cue.text) return false;
     try {
-        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 } }));
+        // lang: the browser engine's language (live-captions.js checked it); the server checks it again.
+        const lang = typeof cue.lang === 'string' && cue.lang ? { lang: cue.lang.slice(0, 35) } : {};
+        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0, ...lang } }));
         return true;
     } catch { return false; }
 };
@@ -779,20 +781,58 @@ function setRobotStreamerStatus(message, tone = 'info', targetId = 'bc-rsStatus'
     el.style.color = colors[tone] || colors.info;
 }
 
-function populateRobotStreamerSelect(robots = [], selectedRobotId = '') {
+function populateRobotStreamerSelect(rs, { keepChoice = false } = {}) {
     const select = document.getElementById('bc-rsRobotSelect');
     if (!select) return;
-    const items = Array.isArray(robots) ? robots : [];
-    select.innerHTML = '<option value="">Validate to load your RobotStreamer streams</option>';
-    items.forEach((robot) => {
+    const previous = keepChoice && select.value;
+    const selectedId = String(rs.robotId || '');
+    const items = Array.isArray(rs.availableRobots) ? rs.availableRobots : [];
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = rs.robotListAvailable === false ? 'RobotStreamer list unavailable'
+        : rs.robotListAvailable === true ? (items.length ? 'Select a RobotStreamer stream' : 'No robots returned by RobotStreamer')
+            : 'Validate to load your RobotStreamer streams';
+    select.replaceChildren(placeholder);
+    for (const robot of items) {
         const option = document.createElement('option');
         option.value = robot.robot_id;
-        const viewers = robot.viewers;
-        const watching = viewers == null ? 'viewer count unavailable' : `${viewers} viewer${viewers === 1 ? '' : 's'}`;
-        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${watching}`;
+        const count = robot.viewers;
+        const viewers = Number.isInteger(count) && count >= 0 ? `${count} viewer${count === 1 ? '' : 's'}` : 'viewer count unknown';
+        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'unknown'} • ${viewers}`;
         select.appendChild(option);
-    });
-    if (selectedRobotId) select.value = String(selectedRobotId);
+    }
+    if (selectedId && !items.some(robot => String(robot.robot_id) === selectedId)) {
+        const saved = document.createElement('option');
+        saved.value = selectedId;
+        saved.textContent = `${rs.streamName || `Robot ${selectedId}`} (saved)`;
+        select.appendChild(saved);
+    }
+    select.value = previous && Array.from(select.options).some(option => option.value === previous) ? previous : selectedId;
+}
+
+let _rsPanelRead = 0, _rsPanelWrite = 0;
+
+function _rsPanelSettings(integration, slot) {
+    return {
+        loaded: true, managedStreamId: slot || null,
+        enabled: !!integration.enabled, mirrorChat: integration.mirror_chat !== false,
+        hasToken: !!integration.has_token, robotId: String(integration.robot_id || ''),
+        ownerId: String(integration.owner_id || ''), ownerName: integration.owner_name || '',
+        streamName: integration.stream_name || '', passthrough: !!integration.passthrough,
+    };
+}
+
+function _rsSamePanelTarget(a, b) {
+    return a.managedStreamId === b.managedStreamId && a.hasToken === b.hasToken
+        && a.ownerId === b.ownerId && a.ownerName === b.ownerName && a.robotId === b.robotId;
+}
+
+function _rsPanelRoster(integration, previous) {
+    return typeof integration.robot_list_available === 'boolean' ? {
+        availableRobots: integration.available_robots || [], robotListAvailable: integration.robot_list_available,
+    } : {
+        availableRobots: previous?.availableRobots || [], robotListAvailable: previous?.robotListAvailable ?? null,
+    };
 }
 
 function syncRobotStreamerUI() {
@@ -803,7 +843,7 @@ function syncRobotStreamerUI() {
     setCheck('bc-rsEnabled', rs.enabled);
     setCheck('bc-rsMirrorChat', rs.mirrorChat);
     setVal('bc-rsRobotInput', rs.robotId);
-    populateRobotStreamerSelect(rs.availableRobots, rs.robotId);
+    populateRobotStreamerSelect(rs);
 
     const tokenEl = document.getElementById('bc-rsToken');
     if (tokenEl) tokenEl.placeholder = rs.hasToken
@@ -815,7 +855,7 @@ function syncRobotStreamerUI() {
         : rs.ownerName || rs.streamName
             ? `Configured for ${rs.streamName || `Robot ${rs.robotId}`} as ${rs.ownerName || rs.ownerId || 'unknown owner'}.`
             : 'RobotStreamer restreaming works with browser WebRTC broadcasting. Paste your RobotStreamer token, validate a robot, then go live.';
-    setRobotStreamerStatus(rs.rosterRetry || summary, rs.rosterRetry ? 'warning' : rs.hasToken ? 'success' : 'info', 'bc-rsStatus');
+    setRobotStreamerStatus(summary, rs.hasToken ? 'success' : 'info', 'bc-rsStatus');
 
     // Update live status based on current state
     const liveStatusEl = document.getElementById('bc-rsLiveStatus');
@@ -845,41 +885,41 @@ function syncRobotStreamerUI() {
     updateRsRestreamSlotUI();
 }
 
-let _rsPanelLoad = 0, _rsPanelValidate = 0;
-
 async function loadRobotStreamerIntegration() {
-    const request = ++_rsPanelLoad;
+    const request = ++_rsPanelRead;
+    const write = _rsPanelWrite;
     const managedStreamId = _restreamPanelSlotId();
     const intent = rsSlotIntent(managedStreamId);
-    const current = () => intent() && request === _rsPanelLoad && _restreamPanelSlotId() === managedStreamId;
+    const current = () => intent() && _rsPanelRead === request && _rsPanelWrite === write && _restreamPanelSlotId() === managedStreamId;
     const doLoad = async () => {
         if (!current()) return;
         try {
-            // The settings here are the RobotStreamer config of the slot this page is on. Without a
-            // slot the server answers only whether it relays the video (passthrough), exists:false.
-            const data = await api(managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration').catch(savedRsSettingsOnRosterError);
+            // Settings are available without waiting for the optional provider roster.
+            const url = managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration';
+            const data = await api(managedStreamId ? `${url}&settings_only=1` : url);
             if (!current()) return;
             const integration = data.integration || {};
-            broadcastState.robotStreamer = {
-                loaded: true,
-                managedStreamId: managedStreamId || null,
-                enabled: !!integration.enabled,
-                mirrorChat: integration.mirror_chat !== false,
-                hasToken: !!integration.has_token,
-                robotId: integration.robot_id || '',
-                ownerId: integration.owner_id || '',
-                streamName: integration.stream_name || '',
-                ownerName: integration.owner_name || '',
-                availableRobots: integration.available_robots ?? (broadcastState.robotStreamer?.managedStreamId === managedStreamId
-                    && broadcastState.robotStreamer.robotId === integration.robot_id ? broadcastState.robotStreamer.availableRobots : []),
-                rosterRetry: integration.roster_retry || '',
-                passthrough: !!integration.passthrough,
+            const next = _rsPanelSettings(integration, managedStreamId);
+            const previous = broadcastState.robotStreamer;
+            const state = broadcastState.robotStreamer = {
+                ...next, ..._rsPanelRoster(integration, _rsSamePanelTarget(previous, next) ? previous : null),
             };
-            console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
             syncRobotStreamerUI();
+            if (managedStreamId && state.hasToken) {
+                // A preference-only save updates this same object. A replacement
+                // credential, target, account or slot cannot inherit its roster request.
+                const applyRoster = (roster) => {
+                    if (broadcastState.robotStreamer !== state || _restreamPanelSlotId() !== managedStreamId) return;
+                    if (roster && (!_rsSamePanelTarget(state, _rsPanelSettings(roster, managedStreamId))
+                        || roster.robot_list_available == null)) return;
+                    Object.assign(state, _rsPanelRoster(roster || { robot_list_available: false }));
+                    populateRobotStreamerSelect(state, { keepChoice: true });
+                };
+                api(url).then(({ integration: roster }) => { if (roster) applyRoster(roster); }, () => applyRoster(null));
+            }
         } catch (err) {
             if (!current()) return;
-            broadcastState.robotStreamer.loaded = true; // Mark loaded even on error so we don't block forever
+            broadcastState.robotStreamer.loaded = true;
             setRobotStreamerStatus(err.message || 'Failed to load RobotStreamer settings', 'error');
         }
     };
@@ -894,7 +934,8 @@ function getRobotStreamerFormData() {
         enabled: !!document.getElementById('bc-rsEnabled')?.checked,
         mirror_chat: !!document.getElementById('bc-rsMirrorChat')?.checked,
         token: document.getElementById('bc-rsToken')?.value.trim() || '',
-        robot_input: selectRobot || inputRobot,
+        robot_input: inputRobot && inputRobot !== String(broadcastState.robotStreamer.robotId || '')
+            ? inputRobot : selectRobot || inputRobot,
         managed_stream_id: _restreamPanelSlotId() || null,
     };
 }
@@ -909,27 +950,19 @@ function _rsNeedsSlot(payload) {
 async function validateRobotStreamerIntegration() {
     const payload = getRobotStreamerFormData();
     if (_rsNeedsSlot(payload)) return;
-    const request = ++_rsPanelValidate;
+    const write = ++_rsPanelWrite;
     const intent = rsSlotIntent(payload.managed_stream_id);
-    const current = () => intent() && request === _rsPanelValidate && _restreamPanelSlotId() === payload.managed_stream_id;
+    const current = () => intent() && write === _rsPanelWrite && _restreamPanelSlotId() === payload.managed_stream_id;
     if (!current()) return;
     setRobotStreamerStatus('Validating RobotStreamer settings…', 'info');
     try {
         const data = await api('/robotstreamer/integration/validate', { method: 'POST', body: payload });
         if (!current()) return;
         const integration = data.integration || {};
+        const next = _rsPanelSettings(integration, payload.managed_stream_id);
+        const previous = broadcastState.robotStreamer;
         broadcastState.robotStreamer = {
-            ...broadcastState.robotStreamer,
-            loaded: true,
-            hasToken: !!integration.has_token || !!payload.token,
-            robotId: integration.robot_id || payload.robot_input || '',
-            ownerId: integration.owner_id || '',
-            streamName: integration.stream_name || '',
-            ownerName: integration.owner_name || '',
-            managedStreamId: payload.managed_stream_id,
-            availableRobots: integration.available_robots ?? (broadcastState.robotStreamer.managedStreamId === payload.managed_stream_id
-                && broadcastState.robotStreamer.robotId === integration.robot_id ? broadcastState.robotStreamer.availableRobots : []),
-            rosterRetry: integration.available_robots == null ? 'Robot list unavailable. Try again shortly.' : '',
+            ...next, enabled: previous.enabled, mirrorChat: previous.mirrorChat, ..._rsPanelRoster(integration),
         };
         syncRobotStreamerUI();
         setRobotStreamerStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`}.`, 'success');
@@ -944,35 +977,25 @@ async function validateRobotStreamerIntegration() {
 async function saveRobotStreamerIntegration() {
     const payload = getRobotStreamerFormData();
     if (_rsNeedsSlot(payload)) return;
+    const write = ++_rsPanelWrite;
     const intent = rsSlotIntent(payload.managed_stream_id, true);
-    const panelCurrent = () => _restreamPanelSlotId() === payload.managed_stream_id;
+    const panelCurrent = () => write === _rsPanelWrite && _restreamPanelSlotId() === payload.managed_stream_id;
     setRobotStreamerStatus('Saving RobotStreamer settings…', 'info');
     try {
         const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
-        if (!intent()) return;
+        if (!intent() || !panelCurrent()) return;
         const integration = data.integration || {};
         _rsSlotIntegrationCache.set(Number(payload.managed_stream_id), { fetchedAt: Date.now(), integration });
-        if (panelCurrent()) {
-            broadcastState.robotStreamer = {
-                ...broadcastState.robotStreamer,
-                loaded: true,
-                enabled: !!integration.enabled,
-                mirrorChat: integration.mirror_chat !== false,
-                hasToken: !!integration.has_token,
-                robotId: integration.robot_id || '',
-                ownerId: integration.owner_id || '',
-                streamName: integration.stream_name || '',
-                ownerName: integration.owner_name || '',
-                managedStreamId: payload.managed_stream_id,
-                availableRobots: integration.available_robots ?? (!data.binding_changed
-                    && broadcastState.robotStreamer.managedStreamId === payload.managed_stream_id
-                    && broadcastState.robotStreamer.robotId === integration.robot_id ? broadcastState.robotStreamer.availableRobots : []),
-            };
-            const tokenEl = document.getElementById('bc-rsToken');
-            if (tokenEl) tokenEl.value = '';
-            syncRobotStreamerUI();
-            setRobotStreamerStatus('RobotStreamer settings saved.', 'success');
-        }
+        const next = _rsPanelSettings(integration, payload.managed_stream_id);
+        const previous = broadcastState.robotStreamer;
+        const preferencesOnly = !payload.token && integration.robot_list_available == null
+            && _rsSamePanelTarget(previous, next);
+        if (preferencesOnly) Object.assign(previous, next);
+        else broadcastState.robotStreamer = { ...next, ..._rsPanelRoster(integration) };
+        const tokenEl = document.getElementById('bc-rsToken');
+        if (tokenEl) tokenEl.value = '';
+        syncRobotStreamerUI();
+        setRobotStreamerStatus('RobotStreamer settings saved.', 'success');
         // Never restart a different slot or resurrect an earlier browser publish.
         intent.finish();
         const restreamTargets = [...broadcastState.streams.entries()]
@@ -1702,6 +1725,10 @@ async function createNewStream(accept = null) {
     const description = document.getElementById('bc-description')?.value.trim() || '';
     const method = broadcastState.selectedMethod;
     if (!title) return toast('Stream title is required', 'error');
+    // The slot this press is for, read once before anything is waited for (plan 71): a slot chosen while the camera
+    // opens does not move the stream, nor the private test's Mic and Camera choices for this one (bcStudio.pick).
+    const originSlot = document.getElementById('bc-managed-stream')?.value || null;
+    const choice = window.bcStudio && typeof bcStudio.pick === 'function' ? bcStudio.pick(originSlot) : null;
 
     const isBrowserStream = method === 'webrtc' && broadcastState.selectedWebRTCSub === 'browser';
     const isScreenMode = isBrowserStream && broadcastState.selectedBrowserSource === 'screen';
@@ -1763,6 +1790,7 @@ async function createNewStream(accept = null) {
     // is made on the server, so nobody is told a stream is live, and no viewer waits for a broadcaster, until there is
     // something to send. A camera that gives nothing says so here, with what can be pressed.
     let pending = null;
+    let carried = false;   // the private test's Mic and Camera choices (choice) were taken by this stream (bcStudio.keep)
     if (isBrowserStream) {
         const soundOnly = accept === 'sound-only';
         broadcastState.settings.screenShare = isScreenMode;
@@ -1793,13 +1821,16 @@ async function createNewStream(accept = null) {
         // Camera and microphone were both asked for and the microphone is not there: the picture goes out, and says so.
         const mic = pending.localStream && pending.localStream.getAudioTracks()[0];
         if (mode === 'camera' && !(mic && mic.readyState === 'live')) toast('Your microphone did not start, so the stream goes out without sound', 'warning');
+        // The private test's Mic and Camera choices hold from the first frame sent, before the stream exists (plan 71: a
+        // mic turned off in the test stays off when it goes live). Only in the slot the test was made in, and only on
+        // this stream: they become its own switches (pending._micOff/_camOff), not those of another live stream.
+        if (choice && typeof bcStudio.keep === 'function') carried = !!bcStudio.keep(pending, choice);
         if (typeof _glShowFix === 'function') _glShowFix(null, { box: 'gl-golive-fix' });   // the picture is there: an old warning goes
     }
 
     let _diagStreamId = null; // captured in catch for diagnostic logging
     try {
-        const selectedManagedStream = document.getElementById('bc-managed-stream')?.value;
-        const managedStreamId = selectedManagedStream ? parseInt(selectedManagedStream) : null;
+        const managedStreamId = originSlot ? parseInt(originSlot) : null;
         const data = await api('/streams', {
             method: 'POST',
             body: {
@@ -1895,6 +1926,9 @@ async function createNewStream(accept = null) {
             startRestreamStatusPolling();
             toast('Stream created — start FFmpeg with the command below', 'success');
         }
+        // Started in full: the test's choices are this stream's own now. Until here a refusal, or a failure after the
+        // row was made (rolled back below), keeps them for Try again.
+        if (carried && typeof bcStudio.retire === 'function') bcStudio.retire(choice);
     } catch (e) {
         toast(_goLiveErrorWords(e), 'error');
         // Diagnostic: log the error to server so we can see it in logs
@@ -3563,6 +3597,7 @@ function startVodRecording(streamId) {
         ss.vodUploading = false;    // upload lock
         ss.vodFinalized = false;    // prevent double finalize on actual stream end
         ss.vodSegmentId = (ss.vodSegmentId || 0) + 1;
+        _bcHoldSwitches(ss);   // the recording starts as the stream's Mic and Camera switches say (plan 71)
         const recorder = new MediaRecorder(ss.localStream, {
             mimeType,
             videoBitsPerSecond: Math.max(600000, Math.round(getTargetVideoBitrate() * 0.85)),
@@ -4335,6 +4370,9 @@ function wireMediaCapture(streamId) {
     if (!ss) return;
     optimizeOutgoingStream(streamId);
     applyManualGain(streamId);
+    // A camera or microphone opened again (a recovery) starts on: the stream's own Mic and Camera off hold on it before
+    // it is recorded or sent (plan 71).
+    _bcHoldSwitches(ss);
     attachLocalStreamRecoveryHandlers(streamId);
     startTrackKeepalive(streamId);
 
@@ -4576,7 +4614,12 @@ function applyManualGain(streamId) {
         const ctx = new AudioContext(); const source = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
         const gain = ctx.createGain(); gain.gain.value = broadcastState.settings.manualGain / 100;
         source.connect(gain); const dest = ctx.createMediaStreamDestination(); gain.connect(dest);
-        ss.localStream.removeTrack(audioTrack); ss.localStream.addTrack(dest.stream.getAudioTracks()[0]);
+        // Mic off moves to the track that goes out (plan 71): the studio's Mute and Unmute work on that one, and a
+        // source left off (a mic turned off in the private test) would keep Unmute silent for the whole stream.
+        const out = dest.stream.getAudioTracks()[0];
+        out.enabled = audioTrack.enabled && !ss._micOff;
+        audioTrack.enabled = true;
+        ss.localStream.removeTrack(audioTrack); ss.localStream.addTrack(out);
         ss.audioContext = ctx; ss.gainNode = gain;
     } catch (err) { console.warn('[Broadcast] Manual gain failed:', err); }
 }
@@ -5406,6 +5449,7 @@ async function startRobotStreamerRestream(streamId) {
             ss.robotStreamer = null;
             throw new Error('localStream unavailable for produce');
         }
+        _bcHoldSwitches(ss);   // sent as the stream's Mic and Camera switches say (plan 71)
         const videoTrack = ss.localStream.getVideoTracks()[0] || null;
         const audioTrack = ss.localStream.getAudioTracks()[0] || null;
         console.log('[RS Restream] Tracks — video:', !!videoTrack, 'audio:', !!audioTrack);
@@ -5547,6 +5591,7 @@ async function syncRobotStreamerTracks(streamId) {
     const ss = getStreamState(streamId);
     const session = ss?.robotStreamer;
     if (!session?.active || !ss?.localStream) return;
+    _bcHoldSwitches(ss);
     const videoTrack = ss.localStream.getVideoTracks()[0] || null;
     const audioTrack = ss.localStream.getAudioTracks()[0] || null;
 
@@ -6066,6 +6111,7 @@ async function _handleSfuProduceRequest(streamId) {
             }
         }
         const audioTrack = liveStream() && liveStream().getAudioTracks()[0];
+        _bcHoldSwitches(getStreamState(streamId) || ss);   // sent as the stream's Mic and Camera switches say (plan 71)
 
         if (videoTrack) {
             const opts = sfuVideoProduceOptions(device, videoTrack);
@@ -6174,6 +6220,7 @@ async function _sfuProduceVideoNow(state, videoTrack) {
 async function _syncSfuProducerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss?.localStream) return;
+    _bcHoldSwitches(ss);
     const state = _sfuProduceStates.get(streamId);
     if (!state?.active) return;
     const videoTrack = ss.localStream.getVideoTracks()[0] || null;
@@ -6212,7 +6259,7 @@ async function _syncSfuProducerTracks(streamId) {
                 ss._bcSwitchKeyframeBlip = false;
                 try {
                     videoTrack.enabled = false;
-                    setTimeout(() => { if (videoTrack.readyState === 'live') videoTrack.enabled = true; }, 60);
+                    setTimeout(() => { if (videoTrack.readyState === 'live' && !ss._camOff) videoTrack.enabled = true; }, 60);
                 } catch { /* the server's keyframe ask still went out */ }
             }
         } catch (e) {
@@ -6861,11 +6908,12 @@ async function _switchActiveAudio(audioId) {
     if (oldTrack) { oldTrack.stop(); ss.localStream.removeTrack(oldTrack); }
     ss.localStream.addTrack(newTrack);
 
+    // Apply manual gain if enabled, before the track is handed on: what goes out is the gain's output, so Mute (which
+    // turns that one off) is what viewers hear, never the raw microphone behind it (plan 71).
+    applyManualGain(streamId);
+
     // Replace on all viewer connections, RobotStreamer, and SFU producers
     _replaceAllViewerTracks(streamId);
-
-    // Apply manual gain if enabled
-    applyManualGain(streamId);
 
     toast('Microphone switched', 'success');
 }
@@ -6921,6 +6969,9 @@ async function _switchActiveCamera(cameraId, opts = {}) {
 async function _switchActiveCameraNow(cameraId, opts = {}) {
     const ss = getActiveStreamState();
     if (!ss || !ss.localStream) return;
+    // The stream this switch is for, kept through the waits below: another tab made active meanwhile does not get its
+    // tracks synced, nor lend its Mic and Camera switches to this one's new camera (plan 71).
+    const streamId = broadcastState.activeStreamId;
 
     // Block live camera replacement during screen share — screen mode owns the video track.
     if (broadcastState.settings.screenShare) {
@@ -6958,7 +7009,6 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
 
     // A browser recording ends when its stream's tracks change (MediaRecorder stops with an error): close the
     // segment first and start the next one after the switch, as the screen share toggle does.
-    const streamId = broadcastState.activeStreamId;
     const recording = !!(ss.vodRecorder && ss.vodRecorder.state !== 'inactive');
     if (recording) await uploadVodRecording(streamId, { finalizeStream: false });
 
@@ -7008,13 +7058,14 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
         ss._bcSwitchKeyframeBlip = !!(ns.width && ns.height && oldSettings.width && oldSettings.height
             && (ns.width !== oldSettings.width || ns.height !== oldSettings.height));
         ss.localStream.addTrack(newTrack);
-        syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
-        _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
+        _bcHoldSwitches(ss);   // the new camera opens on: Camera off holds on it before it is sent or shown
+        syncRobotStreamerTracks(streamId).catch(() => {});
+        _syncSfuProducerTracks(streamId).catch(() => {});
         const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
         _detectBroadcastVerticalPreview(ss.localStream);
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
-        attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        attachLocalStreamRecoveryHandlers(streamId);
         ss._watchdogResetRequested = true;   // the frame watchdog counts from the new track now, never the stopped one
         if (recording) startVodRecording(streamId);
         const appliedDeviceId = newTrack.getSettings?.().deviceId || cameraId || 'default';
@@ -7037,15 +7088,16 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
             ss._bcSwitchKeyframeBlip = !!(rs.width && rs.height && oldSettings.width && oldSettings.height
                 && (rs.width !== oldSettings.width || rs.height !== oldSettings.height));
             ss.localStream.addTrack(recoveryTrack);
-            syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
-            _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
+            _bcHoldSwitches(ss);
+            syncRobotStreamerTracks(streamId).catch(() => {});
+            _syncSfuProducerTracks(streamId).catch(() => {});
             const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
             _detectBroadcastVerticalPreview(ss.localStream);
             _syncCameraSelectionUI(oldDeviceId || 'default');
         } catch { /* truly stuck — no video track */ }
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
-        attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        attachLocalStreamRecoveryHandlers(streamId);
         ss._watchdogResetRequested = true;
         if (recording) startVodRecording(streamId);
         throw err;
@@ -7425,10 +7477,23 @@ async function toggleCameraOverlay() {
     }
 }
 
+/**
+ * The stream's own Mic and Camera off (broadcast-studio.js keeps them on its state, plan 71) on the tracks it holds
+ * now: a replaced camera or microphone (a switch, a recovery) is handed on as off, never on until the studio's next
+ * second. It only turns tracks off; turning them on is the studio's switch.
+ */
+function _bcHoldSwitches(ss) {
+    const s = ss && ss.localStream;
+    if (!s) return;
+    if (ss._micOff) for (const t of s.getAudioTracks()) t.enabled = false;
+    if (ss._camOff) for (const t of s.getVideoTracks()) t.enabled = false;
+}
+
 /** Replace live tracks across all active outputs (RobotStreamer and SFU producers). */
 function _replaceAllViewerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.localStream) return;
+    _bcHoldSwitches(ss);
     return Promise.all([syncRobotStreamerTracks(streamId).catch(() => {}),
         // Also update the local SFU mediasoup producers so server-side consumers get the new tracks.
         _syncSfuProducerTracks(streamId).catch(() => {})]);
@@ -7665,6 +7730,7 @@ async function toggleScreenShareMic() {
 function _republishAudioTrack(streamId, track) {
     const ss = getStreamState(streamId);
     if (!ss || !track) return;
+    _bcHoldSwitches(ss);   // the new track is handed on as the stream's Mic switch says (plan 71)
 
     // Local SFU producer
     try {

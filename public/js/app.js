@@ -332,16 +332,6 @@ async function api(path, opts = {}) {
     return data;
 }
 
-/** A temporarily unreadable RobotStreamer roster is not a disconnected account. */
-function savedRsSettingsOnRosterError(err) {
-    const problem = err?.data;
-    if ((err?.status === 429 || err?.status === 503) && problem?.integration
-        && (problem.code === 'robotstreamer.capacity' || problem.code === 'robotstreamer.roster_unavailable')) {
-        return { ...problem, integration: { ...problem.integration, roster_retry: err.message } };
-    }
-    throw err;
-}
-
 /** The access token's expiry (ms since 1970) from its payload, or 0 when it cannot be read. */
 function _tokenExpiry(token) {
     try {
@@ -1330,11 +1320,15 @@ function ovViewAttr(kind, id) {
         if (nav && (nav.globalPrivacyControl === true || nav.doNotTrack === '1')) return '';
     } catch { /* */ }
     const n = String(id == null ? '' : id);
+    // A paste is OpenVibe.Community's, named by its slug (its server/views/refs.js), so both sites add to one number.
+    if (kind === 'paste') return /^[\w-]{1,120}$/.test(n) ? ` data-ov-view="community:paste:${n}"` : '';
     if (!/^\d{1,15}$/.test(n)) return '';
     if (kind === 'clip' || kind === 'vod') return ` data-ov-view="media:${kind}:${n}"`;
     if (kind === 'stream') return ` data-ov-view="live:stream:${n}"`;
     return '';
 }
+/** A paste card's ref: only a public paste is counted (a private one is its owner's alone). */
+function pasteViewAttr(p) { return p && (!p.visibility || p.visibility === 'public') ? ovViewAttr('paste', p.slug) : ''; }
 // OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
 // with a [data-ov-view] element. Code that needs it waits for the script (and does nothing before the pin has it).
 function whenOpenVibeViews(fn, tries) {
@@ -1416,6 +1410,7 @@ function teardownRoute(nextPath) {
     stop('stopAiViewerActivity');
     stop('stopPlayerStatsPoll');
     stop('stopAgentStreamPage');
+    stop('stopRundownPage');   // a hidden Rundown page is not open: its episode's view clock stops (rundown.js)
     // The broadcast desk's polls only matter while you are on it. Leaving them running elsewhere
     // costs roughly a request a second for the rest of the session.
     const goingToBroadcast = typeof nextPath === 'string' && nextPath.startsWith('/broadcast');
