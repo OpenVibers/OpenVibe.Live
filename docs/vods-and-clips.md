@@ -45,7 +45,7 @@ OpenVibe.Live automatically records your streams as VODs (Video on Demand).
 |----------|-----------------|--------|
 | **WebRTC (Browser, WHIP)** | Server-side: the SFU forwards the broadcaster's video and audio as RTP to OpenVibe.Media, which copies them | WebM (VP8 + Opus), MP4 (H.264 + AAC) from phones |
 | **RTMP** | Server-side: OpenVibe.Media pulls the local RTMP endpoint and copies it | MP4 (H.264 + AAC) |
-| **JSMPEG** | Not recorded (Media has no MPEG-TS ingest) | — |
+| **JSMPEG** | Server-side: from the publisher's first picture or sound, OpenVibe.Media pulls the relay's MPEG-TS from 127.0.0.1 (the relay keeps the first 10 s of each publish for it while recording is on, so the replay starts with the stream; turned on mid-stream, the replay starts from then) and encodes it (MPEG-1 cannot be copied into something a browser plays) | MP4 (H.264 + AAC) |
 
 A browser produces its audio a moment after its video. The recorder waits up to 5 s for it (`VOD_AUDIO_WAIT_MS`):
 VOD 5986 (2026-10-25) was recorded silent because the recorder asked for the audio in the same instant the video
@@ -132,6 +132,18 @@ how the history is used:
 - **Clips from the go-live studio**: the clip panel's marks are stream time; the server cuts the part that recorded the
   moment, in that part's time (`POST /api/vods/clips` with `stream_id`, `stream_time: true`, `start_time`, `end_time`).
   Stream 2795's studio sent those times to part 1 and Media refused them ("Start time exceeds video duration").
+- **Clips from a rewound player** (`LIVE_DVR_PLAYHEAD_CLIPS=1`, off by default): the Clip button sends the playhead
+  (`playhead`, stream seconds) with `live: true`, and the clip ends there, not at the live edge. Inside one part it is
+  that part's clip in its own time. A window that reaches back across a reconnect goes to the stream's joined Media
+  recording (`recording_time`), so it crosses the join; one that ends at, or just after, a part's start keeps what the
+  part before recorded. The joined recording is used only when the clipper may see every part the window covers, and the
+  clip is never more visible than the most hidden of them (Media takes a recording clip's visibility as sent). A VOD
+  clip sent in recording time (`vod_id` with `recording_time: 1`) follows the same rule. A Media failure while reading the
+  recording or a part answers that error: it never counts as "no join" and cuts nothing. A join Media has not prepared
+  yet is Media's to wait for: 202 `{ clip, job_id, pending: true }` as on every way a clip is made (below), and the Clip
+  button follows that job; Media refusing the window (409) stays an error. A closed agent stream is clipped by its owner
+  only, asked again right before Media is, over every VOD the clip covers. A rewound player that cannot tell
+  where it is in the stream sends `playhead: "unknown"` and gets 409 `playhead_unknown: true`, not a live-edge clip.
 - **Transcripts, the Rundown, Vibe's voice clips and AI moments** move stream-time lines into the VOD's own time. The
   speech capture's offsets are stream time across a capture restart (they used to fall behind by every gap).
 - **The rewind** above.
@@ -144,6 +156,13 @@ Viewers can create clips from live streams:
 3. The clip is saved from the server-side recording
 
 Clips are **unlisted by default** — the stream owner can publish or delete them from the dashboard.
+
+`POST /api/vods/clips` answers **201** `{ clip }` with a clip Media made at once, and **202** `{ clip, job_id, pending }`
+with one Media still has to make: a cut, or, with `pending: true`, a clip over a recording whose parts are not prepared
+yet (Media waits for them, which can take hours: OpenVibe.Media docs/recordings.md §4). Until 12-24 both were 201. The
+Clip buttons follow that job (`public/js/ov-clip-jobs.js`, `GET /api/clips/:id/job`) until the clip is ready or failed,
+across a reload too: a cut for 30 minutes, a pending clip for 6 hours. A repeat of a clip being made is the same job,
+and its streamer is told once. Cases: `test/clip-pending-job.test.js`.
 
 ### Naming a clip
 
@@ -188,6 +207,11 @@ From the dashboard:
 - Every delete (one, bulk, by age, or from the admin storage page) ends in `server/media-proxy/purge.js`
   once Media confirmed it: the comment thread is hidden, Live's own rows about the item go
   (`vod_ai_state`/`clip_ai_state`, `content_views`) and its Search document is re-read at once
+- Deleting one video opens a sheet (`public/js/vod-delete.js`) that offers what came from it. With
+  `LIVE_VOD_DELETE_PREVIEW=1` (off by default) it also shows Media's preview of the delete
+  (`GET /vods/:id/deletion-preview`, asked as the video's owner): the owner and the UTC time it was made, that it
+  can't be undone, a hold that blocks it (Delete is then off), a recording it would stop, and clips that would stop
+  playing or can't finish
 - **Thumbnails** are auto-generated; broken thumbnails auto-regenerate on load
 
 ## Recordings and clips are watched on OpenVibe.Video
@@ -270,13 +294,14 @@ Two jobs turn stream moments into content: `server/ai/ai-moments-job.js` (image 
 - **Live pastes** — the stream-memory vision call now also answers "is this frame screenshot-worthy?" with a caption (no extra call). When it says yes, `stream-memory-job` posts the frame as an image paste right away (≤ 1 per stream per 90 min, dark-frame and registry checks, setting `ai_live_pastes_enabled`, default on). These pastes carry `metadata.live = true` and no VOD link.
 - **Only good live clips, cut on sentences** — a live chat spike is not enough on its own. `server/ai/clip-score.js` scores the moment from 0 to 1: the spike (how far above the window's average and how big), how many people reacted, what was heard (laughter, cheering, a bang; music and speech alone count for nothing), how much was said, and the AI's yes or no (a no is a veto; with the AI off its part is neutral and both bars rise by 0.1). Below **0.40** no clip is cut, the log says why ("a weak chat spike (10 messages, 3.1× the average)"). From 0.40 the clip is made **unlisted**: the streamer can find it and make it public. Calibrated by the production audit (C01, `scripts/diagnostics/clip-audit-*.sql`: the old rule made 99.6 % of automatic clips public and 29 % were never watched in 30 days): a moment needs **evidence** to be kept at all (a spike of at least 3× the average and 10 messages, a strong sound, or 20 spoken words; the AI's yes alone is not enough), and it is cut **public** only at **0.70** or more **and** in the reacted bucket: at least 12 messages in the peak from at least 3 people (`chatReads.recentChatters`; unknown means unlisted). Every cut logs its bucket (A no chat, B 1–5, C 6–11, D 12+ with 3+ people), peak and chatters for the next audit. `server/ai/clip-trim.js` then moves the fixed 16 s before / 9 s after window onto the speech rows: the start goes back to where the sentence being spoken began (so the setup is in), at most 25 s before the moment; the end goes on to where the sentence ends, at most 20 s after, never past the recording's flushed edge. A snap that would make the clip shorter than 12 s or longer than 45 s is not taken. Both are pure, with their cases in `test/clip-score-trim.test.js`.
 - **VOD clips are scored too, and may be none** (item 151, C08). The VOD cutter (`clipVodMoment`, from the backfill and from the paste job's second beat) used to cut whatever the picker returned, public. Now the picker hands back the moment's **evidence**, gathered at that second from everything Live has (not the sample the prompt reads): the chat bucket there against the stream's own average per 30 s with the quiet stretches counted, how many people were in it (when Chat counts them), the sounds within 15 s, the words said within 20 s, and who picked it (`ai`, `chat`, `sound`, `people`, `scene`). The cutter runs it through the same `clip-score.js` as the live cutter: below the keep bar nothing is cut (the log says the score and why), a kept moment is **unlisted**, and only a reacted room (12+ messages from 3+ people, a score of 0.70 or more) is cut **public**, never above the recording's own visibility. A moment with no evidence is not cut. A clip never re-cuts a second a person already clipped (that footage is their clip already; it goes in the picker's avoid list), and with the AI off a clip needs a chat spike or a strong sound: a long scene note alone only ever makes a paste. The AI may answer that nothing is worth it (`{ abstain: true }` or `t: null`), and then no weaker signal is tried. The AI's own clips are no longer counted as "people clipped here" (`lookups.clipStartTimes`). A sound counts as evidence only when it is news in its stream (`clip-score.rareSounds`: at most 12 an hour; production on 2026-11-03 had thousands of "Explosion" and "Gunshot" readings across 200+ streams, while laughter was rare), for VOD moments over the stream and for live clips over the last hour; the AI still hears them all. Each cut logs its score, bucket, picker and policy (`vod-moment@2026-11-03`), and the daily Bench evaluation labels the AI's entry with that policy (`clip-evaluation.policyOf`), so Bench's accept rate tells this policy from the one before. Cases: `test/vod-moment-evidence.test.js`.
+- **Refusals counted per backfill run** — each historical backfill run stores why it cut nothing for each VOD (`auto_clip_backfill.lastRejected`: `weak`, `duplicate`, `explicit`, `protected`, `unsupported`, `no_moment`, …) and adds the counts and a run id, without VOD ids, to a list of the last 120 runs (`auto_clip_backfill_runs`, 30 days at one run every 6 h). The list has its own key, so the release before this one, which writes `auto_clip_backfill` whole, cannot drop it, and each run is added in one statement, so two runs that end together are both kept. A run adds itself to the list before it writes `auto_clip_backfill` (marked `runs: 1`); a state without that mark (the release before) owes its own run, which the next run adds with the id `prev-<its time>`. Every entry has a random run id and the list takes an id only once, so two runs at once never count one of them twice or drop the earlier run. When that add fails, the state keeps the runs not added (`unrecorded`) and the next run adds them before itself, so a history write that fails loses no run. The state is written under its row lock on top of what is stored then (`db.mergeState`), not over it: a run that ends beside another keeps the other's owed runs and skips. The clip audit (`scripts/diagnostics/clip-audit-live.sql`) counts them: `auto_clip_backfill_runs_per_day` gives runs, clips, weak, duplicate and other refusals per day, and `auto_clip_backfill_refusals_by_reason` gives every reason. A state read that fails leaves the run for later rather than writing over the list. Cases: `test/backfill-refusal-history.test.js`.
 - **Fewer tokens** — VOD showcase scores are cached for 7 days (`home_hero_moments.rankCache`); a run only scores VODs it has never scored. Every `llm.complete` call keeps its `kind` so `ai_usage` shows exactly where the budget goes (`moment_vod_rank`, `moment_pick`, `moment_frame`, `stream_memory`, `auto_clip_confirm`).
 
 ## AI-inferred category
 
 Go-live used to default every stream to `irl`, so every AI prompt (AI viewers, streamer overviews, VOD overviews, the Arena, sound detection) assumed everyone is an IRL streamer. Now the category selector defaults to **Auto** (stored as `NULL`), and the stream-memory rollup — the same summarise call that already runs — returns `{ overview, category, tags }` with `category` from the fixed taxonomy (`outdoors, travel, building, music, gaming, robot, desktop, irl, other`). It is stored on `streams.ai_category` / `streams.ai_tags` and the channel inherits the latest read (`channels.ai_category`).
 
-Everything reads the effective value: listing queries return `COALESCE(ai_category, category) AS category` (the self-selected value is still there as `chosen_category`), `stream_category` on VODs/clips, the AI viewers' session block ("judged from the stream itself"), streamer overviews, sound detection and the Arena all prefer `ai_category`. A streamer can still pick a category manually; the AI read wins once it exists.
+Everything reads the shown value, and the streamer's pick wins (12-23, the owner: "your category wins"): listing queries return the pick when there is one and `ai_category` otherwise `AS category`, with `chosen_category` (what was set) and `category_inferred` (true when the AI's read is shown); `stream_category` on VODs/clips, the channel page's `shown_category`, recaps, the home's star and similar people, the AI viewers' session block ("self-selected" or "judged from the stream itself"), streamer overviews and sound detection follow the same rule, from one place: [server/streaming/category.js](../server/streaming/category.js). No pick means empty, Auto, `unset`, `none` or `other`, and the old `irl` default on a row made before the Auto choice shipped (2026-08-29); then the AI's read shows. Go Live copies a slot's or channel's pick into the new stream and never an untouched one. Choosing Auto (or Other) again later gives the AI's read back. An `irl` really picked on a slot made before 2026-08-29 still reads as the old default: pick it again on a new slot if it must win.
 
 ## Live reads nothing from the frozen tables
 

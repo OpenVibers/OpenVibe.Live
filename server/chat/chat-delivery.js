@@ -11,6 +11,7 @@
  * A Chat 4xx/5xx is logged and counted by chat-client.js and never thrown into the caller.
  *
  *   message(body)                  a chat line (Chat's /messages body) → Promise<real id | null>
+ *   messageOutcome(body)           the same line → Promise<{ ok, status, id, terminal }> (an ack, a refusal or a failure)
  *   event(target, frame, opts)     a transient frame; target { kind: stream|channel|global|all|user | Chat's own kinds }
  *   moderate(action, fields)       Chat's /moderation actions → Promise<Chat's answer | null>
  *   logModeration(entry)           a moderation-log row (Chat's moderation_actions shape)
@@ -19,8 +20,10 @@
  *   after(value, fn)               fn(value) now for a plain value, after it resolves for a promise
  *
  * The pushes Live's modules used to make on the chat server keep their names here — broadcastToStream,
- * broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendDm, sendUserUpdate, disconnectUser — and go
- * to the same ingress. A push Chat's ingress has no target for (forwardToGlobal, forwardToStreamerRooms,
+ * broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendUserUpdate, disconnectUser — and go
+ * to the same ingress. None pushes to one person: Chat's events ingress has no one-user target (a DM is a
+ * message with `dm:{to_user_id}`, persisted and checked by Chat). A push Chat's ingress has no target for
+ * (forwardToGlobal, forwardToStreamerRooms,
  * triggerChannelSound, synthesizeAndBroadcastTTS — Chat speaks a message's `tts` field and plays channel
  * sounds from its own settings) is dropped and logged once, exactly as the old RemoteChatServer did.
  *
@@ -46,13 +49,31 @@ function ints(o) {
     return o;
 }
 
-function message(body) {
+function messageBody(body) {
     const b = ints(defined(body));
     if (b.key) b.key = client.key('messages', b.key);
     if (b.is_global != null) b.is_global = !!b.is_global;
     if (b.frame) b.frame = defined(b.frame);
     if (b.tts) b.tts = defined(b.tts);
-    return client.message(b).then((r) => (r && r.id != null ? Number(r.id) : null));
+    return b;
+}
+
+// opts.prepare(body) → the body each attempt sends, awaited right before it leaves (chat-client request()).
+function message(body, opts = {}) {
+    return client.message(messageBody(body), opts.prepare ? { prepare: opts.prepare } : {}).then((r) => (r && r.id != null ? Number(r.id) : null));
+}
+
+/** A chat line with Chat's whole answer: { ok, status, id, terminal } (id: the persisted message, only when Chat
+ *  acknowledged it; terminal: a final refusal, never retried; 409 means the key already holds another line). */
+async function messageOutcome(body, opts = {}) {
+    const b = messageBody(body);
+    const o = opts.prepare ? { prepare: opts.prepare } : {};
+    const r = typeof client.messageOutcome === 'function'
+        ? await client.messageOutcome(b, o)
+        : await client.message(b, o).then((d) => (d ? { ok: true, status: 200, data: d } : { ok: false, status: 0, data: null, terminal: false }));
+    const data = r && r.data && typeof r.data === 'object' ? r.data : null;
+    const id = r && r.ok && data && data.ok !== false && data.id != null ? Number(data.id) : null;
+    return { ok: id != null, status: Number(r && r.status) || 0, id, terminal: Boolean(r && !r.ok && r.terminal) };
 }
 
 // Pushes with no Chat ingress target: logged once per name, never synthesised.
@@ -104,7 +125,6 @@ async function broadcastToStream(streamId, frame) { return await event({ kind: '
 async function broadcastToChannelRoom(channelUserId, streamId, frame) { return await event({ kind: 'channel', id: channelUserId }, frame); }
 async function broadcastGlobal(frame) { return await event({ kind: 'global' }, frame); }
 async function broadcastAll(frame) { return await event({ kind: 'all' }, frame); }
-async function sendDm(userId, frame) { return await event({ kind: 'user', id: userId }, frame); }
 async function sendUserUpdate(userId, u) {
     const id = Number(userId) || undefined;
     const userData = u ? { id, username: u.username, display_name: u.display_name || null, role: u.role || null, avatar_url: u.avatar_url || null, profile_color: u.profile_color || null } : undefined;
@@ -305,8 +325,8 @@ async function resolveAnon(ip) {
     return { anon_number: num, first_seen: await db.getAnonFirstSeen(key) };
 }
 
-module.exports = { message, event, moderate, logModeration, disconnect, disconnectUser, invalidate, after, client,
-    broadcastToStream, broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendDm, sendUserUpdate,
+module.exports = { message, messageOutcome, event, moderate, logModeration, disconnect, disconnectUser, invalidate, after, client,
+    broadcastToStream, broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendUserUpdate,
     forwardToGlobal, forwardToStreamerRooms, triggerChannelSound, synthesizeAndBroadcastTTS,
     init, close, slowModeByStream, getTotalConnections, getStreamViewerCount, getConnectedUserIp, findClientByAnonId,
     normalizeIp, getClientIp, getAnonIdForIp, getAnonIdForConnection, resolveAnon,

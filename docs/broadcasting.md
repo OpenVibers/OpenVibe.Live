@@ -47,6 +47,9 @@ For a chat-free channel player that can float across OpenVibe sites, see [Channe
 - **Latency**: ~1 second
 - **Setup**: Run FFmpeg command with the provided endpoint
 - **Features**: Flexible input sources, low resource usage
+- **Recorded** like every other stream: from the first picture or sound the relay gets, OpenVibe.Media encodes it to
+  H.264/AAC, so it has a replay, clips and a transcript ([VODs and clips](vods-and-clips.md)). Sound sent alone to the
+  audio port is recorded with the picture when both are live.
 - **Plays anywhere**: the viewer's browser decodes the stream in JavaScript (MPEG-1 video, MP2 audio) and draws it on a
   canvas, so it needs no H.264 decoder, no Media Source Extensions and no WebRTC. That is why it plays in in-game and
   embedded browsers built on the Chromium Embedded Framework (CEF), whose default builds leave out the H.264 and AAC
@@ -125,8 +128,11 @@ Restreams to Twitch, YouTube and the like get the screen only. Choose **Drawn in
 camera into the picture as before, so restreams show it too.
 
 API: `GET`/`PUT /api/streams/managed/:id/pips` (`{ pips: [{ source_msid, x, y, w, muted }] }`, fractions of the
-player), `GET /api/streams/pip-sources?username=` (a streamer's slots), and `GET /api/streams/:id/pips` (a live
-stream's PIPs now). The stream objects carry `pip_overlays`.
+player), `GET /api/streams/pip-sources?username=` (a streamer's slots; another streamer's unlisted slots are not
+among them, cannot be picked by number, and one picked before it was unlisted no longer shows), and
+`GET /api/streams/:id/pips` (a live stream's PIPs now; for a named unlisted slot's stream, like `/:id/health`,
+`/:id/history`, `GET /api/streams/:id` and `/channel/:username/resolve/:ref`, only by `?slot=<its name>`, or for its
+streamer and staff). The stream objects carry `pip_overlays`.
 
 ### Viewer counts across platforms
 A live stream's viewers are counted wherever it goes out (`server/streaming/viewer-places.js`): OpenVibe itself (the
