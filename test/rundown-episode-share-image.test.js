@@ -18,6 +18,8 @@
  * Merge of main's bounded Rundown page reads (#1827):
  *   - a failed episode read sends the last good copy when its picture still stands, and the 503 when it was taken down;
  *   - while a picture check hangs, no second one is started for that stream (it is one of the page's bounded reads)
+ * A withdrawal (invalidateRundown) that lands while a kept head's or a copy's picture check is in flight: that page is
+ *   not sent, the page is read again (withdrawal-during-cache-recheck)
  *
  *   node test/rundown-episode-share-image.test.js
  */
@@ -202,6 +204,29 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
         try {
             assert.strictEqual(await served(failing), GENERIC, 'a failed check on a kept head keeps the generic card');
         } finally { db.get = get; }
+
+        // withdrawal-during-cache-recheck: the episode stops being Everyone's while the kept head's picture check is in
+        // flight (its sharing turned private, then read.js forgetRenderedPages -> invalidateRundown). The kept head the
+        // request already holds is not sent: the page is read again, and a stranger now gets no head and no picture.
+        const withdrawn = await episode(goose, { picture: 'https://openvibe.media/f/rundown-wd.jpg' });
+        await require('../server/rundown/sharing').register(withdrawn, 'usr_01HQZX9K3M5N7P8R9T0V1W2XYZ', 'public');
+        assert.strictEqual(await served(withdrawn), 'https://openvibe.media/f/rundown-wd.jpg', 'kept with its picture');
+        let withdrew = 0;
+        db.get = async (sql, params) => {
+            const row = await get.call(db, sql, params);
+            if (pictureCheck(sql) && !withdrew++) {
+                await db.run("UPDATE shares SET audience = 'private' WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(withdrawn)]);
+                pages.invalidateRundown();
+            }
+            return row;
+        };
+        try {
+            const res = await fetch(`http://127.0.0.1:${server.address().port}/rundown/e/${withdrawn}`);
+            const body = await res.text();
+            assert.strictEqual(withdrew, 1, 'the withdrawal landed during the kept head\'s recheck');
+            assert.ok(!body.includes('rundown-wd.jpg'), 'a kept head dropped while its picture was rechecked is not sent');
+            assert.strictEqual(body, 'fallback', 'the page is read again: the episode is no longer Everyone\'s, so no head');
+        } finally { db.get = get; }
     } finally { server.close(); pages._clearCache(); }
     console.log('  ✓ a kept head loses the picture when it is taken down');
 }
@@ -286,6 +311,29 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
         } finally { read.episode = realEpisode; }
         assert.ok(!r.body.includes('rundown-s5.jpg'), 'the copy of a head whose picture was taken down is not sent on a failed read');
         assert.strictEqual(status, 503, 'the failed read is main\'s 503 instead');
+
+        // withdrawal-during-cache-recheck, the last good copy: the render stalls, and while the copy's picture check is in
+        // flight the episode stops being Everyone's (invalidateRundown drops the copy). That copy is never sent.
+        const withdrawnCopy = await episode(goose, { picture: 'https://openvibe.media/f/rundown-wc.jpg' });
+        await require('../server/rundown/sharing').register(withdrawnCopy, 'usr_01HQZX9K3M5N7P8R9T0V1W2XYZ', 'public');
+        assert.strictEqual((await page(withdrawnCopy)).image, 'https://openvibe.media/f/rundown-wc.jpg', 'kept with its picture');
+        shift += 6 * 60_000;
+        stall();
+        const get1 = db.get;
+        let withdrew = 0;
+        db.get = async (sql, params) => {
+            const row = await get1.call(db, sql, params);
+            if (pictureCheck(sql) && !withdrew++) {
+                await db.run("UPDATE shares SET audience = 'private' WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(withdrawnCopy)]);
+                pages.invalidateRundown();
+                setImmediate(() => release());
+            }
+            return row;
+        };
+        try { r = await page(withdrawnCopy); } finally { db.get = get1; release(); }
+        assert.strictEqual(withdrew, 1, 'the withdrawal landed during the copy\'s recheck');
+        assert.ok(!r.body.includes('rundown-wc.jpg'), 'a copy dropped while its picture was rechecked is not sent');
+        assert.ok(!r.body.includes('data-ov-stale'), 'no copy is sent');
 
         // The picture check stalls: a kept head is built again, and the new head has the generic card, in bounded time.
         // While the check hangs no second one is started for that stream (main's bounded page reads, #1827): the kept

@@ -1681,9 +1681,11 @@ function _youngEnough(time, s) {
 /**
  * A kept page whose share image may have been taken down since (meta.recheck: a Rundown episode's picture, _pictureNow)
  * is sent only when that check says it still stands: as a fresh kept page, as a newer one found after a wait, or as the
- * last good copy. A check that fails or stalls says no.
+ * last good copy. A check that fails or stalls says no. The check is awaited, so a withdrawal (invalidateRundown, a
+ * hide, an opt-out, an episode no longer Everyone's) or a newer render may land while it runs: the page is sent only
+ * when it is still the one kept under `key` once the check has answered, and otherwise the page is read again.
  */
-const _stillShown = async (e) => !e.recheck || (await e.recheck()) === true;
+const _stillShown = async (key, e) => !e.recheck || ((await e.recheck()) === true && _cache.get(key) === e);
 function _staleCopy(key, s) {
     const e = _cache.get(key);
     if (!e || !e.html || e.saysLive || e.noStaleCopy || !_youngEnough(_copyTime(e), s) || e.html.includes('"isLiveBroadcast":true') || _train(e) !== e.train) return null;
@@ -1849,7 +1851,8 @@ async function middleware(req, res, next) {
         _base();
         let cached = noStore ? null : _cacheGet(key);
         // A kept head whose share image was taken down since (_pictureNow) is built again, never sent.
-        if (cached && !await _stillShown(cached)) { _cache.delete(key); cached = null; }
+        // One dropped or replaced while it was asked is not sent either (and a newer one kept meanwhile stays kept).
+        if (cached && !await _stillShown(key, cached)) { if (_cache.get(key) === cached) _cache.delete(key); cached = null; }
         if (cached) {
             if (!cached.html.includes('"isLiveBroadcast":true') && _train(cached) === cached.train && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
@@ -1900,9 +1903,9 @@ async function middleware(req, res, next) {
             // While this request waited, another may have cached a newer page, and the copy may have aged past
             // maxAgeMs: what is sent is read from the cache now, never the entry looked at before the wait.
             const newer = _cacheGet(key);
-            if (newer && !newer.html.includes('"isLiveBroadcast":true') && _train(newer) === newer.train && await _stillShown(newer) && await send(newer, newer.ttl - (Date.now() - newer.at))) { refill(); return; }
+            if (newer && !newer.html.includes('"isLiveBroadcast":true') && _train(newer) === newer.train && await _stillShown(key, newer) && await send(newer, newer.ttl - (Date.now() - newer.at))) { refill(); return; }
             const copy = _staleCopy(key, staleSettings);
-            if (copy && await _stillShown(copy) && await send(copy, 0, _copyTime(copy))) {
+            if (copy && await _stillShown(key, copy) && await send(copy, 0, _copyTime(copy))) {
                 refill();
                 console.warn('[SEO] render', done === _TIMED_OUT ? 'too slow' : unread ? 'unavailable' : 'failed', 'for', p, '- sent the copy from', new Date(_copyTime(copy)).toISOString());
                 return;

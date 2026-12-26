@@ -191,7 +191,8 @@ the feed; until it exists (or when it is refused) the card has no picture rather
   stream or its channel is NSFW, or when that check fails or stalls. A kept page head asks again on every hit, and so
   does its last good copy (`LIVE_SEO_STALE`) before it is sent, so a stream marked NSFW later, a refused remake or a
   new picture changes it at once; while one such check for an episode hangs, no second one is started (no picture
-  until it answers). An episode a stranger may not open has no page head at all.
+  until it answers). A withdrawal that lands while that check runs wins: the kept head or copy is not sent, the page
+  is read again. An episode a stranger may not open has no page head at all.
 
 The owner's controls are in the admin panel (OpenVibe.Network `/admin#ai`, "The Rundown's episode pictures") and in
 Live's API, owner-only:
