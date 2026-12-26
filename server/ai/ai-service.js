@@ -92,6 +92,7 @@ function reportedCost(v) {
  *   answered 5xx without AI's own code, or a 2xx answer could not be read.
  *   onDispatch / onUnsent / onAdmissionRefused(status): whether a request left, never left, or was refused admission
  *   (401/402/403/429 on a POST: no model work admitted), for a caller deciding whether a retry could bill twice.
+ *   prepareInput: builds the run's input right before the POST (and again before a 401 retry); null withdraws it.
  */
 function _retryAfterSeconds(res) { const n = Number(res && res.headers && res.headers.get('retry-after')); return n > 0 ? n : null; }   // a huge one is kept (the caller caps it)
 async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, hooks = null) {
@@ -99,6 +100,7 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
     const outcome = hooks?.outcome || null;
     const why = hooks?.why || null;
     const track = hooks?.track || null;
+    const prepareInput = hooks?.prepareInput || null;
     const note = (o) => { if (outcome) Object.assign(outcome, o); };
     const explain = (o) => { if (why) Object.assign(why, { status: 0, code: '', detail: '', retry_after_seconds: null, sent: false, uncertain: false }, o); };
     const stopped = () => { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); };
@@ -121,6 +123,15 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
     // billable run POST (nor its 401 retry).
     try { if (guard && !await guard()) { stopped(); unsent(); return null; } }
     catch { stopped(); unsent(); return null; }
+    // A caller with time-sensitive input constructs it only after every dispatch prerequisite.
+    // Rebuild even on the authenticated retry; a stale protected snapshot must never be reused.
+    // No input (null) means the caller withdrew the run: nothing was sent, so it is cancelled, not refused.
+    if (prepareInput) {
+        let input;
+        try { input = await prepareInput(); } catch (e) { unsent(); throw e; }
+        if (input == null) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'withdrawn before the request was sent' }); unsent(); return null; }
+        body = { ...body, input };
+    }
     let res;
     dispatched();
     if (track) { track.sent = true; track.status = null; }
@@ -217,7 +228,7 @@ async function runOutcome(workflow, input, opts = {}) {
     return { run: r, cancelled: !!outcome.cancelled, problem: outcome.problem || null };
 }
 
-async function _run(workflow, input, { target, attribution, idempotencyKey, maxCostUsd = null, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false, track = null, onDispatch = null, onUnsent = null, onAdmissionRefused = null } = {}, outcome = null) {
+async function _run(workflow, input, { target, attribution, idempotencyKey, maxCostUsd = null, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false, track = null, onDispatch = null, onUnsent = null, onAdmissionRefused = null, prepareInput = null } = {}, outcome = null) {
     if (!enabled()) { if (outcome) outcome.cancelled = true; try { onUnsent?.(); } catch { /* */ } return null; }
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -229,7 +240,7 @@ async function _run(workflow, input, { target, attribution, idempotencyKey, maxC
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
         options: options || undefined,
-    }, wait + 15000, false, guard, { outcome, why, track, onDispatch, onUnsent, onAdmissionRefused });
+    }, wait + 15000, false, guard, { outcome, why, track, onDispatch, onUnsent, onAdmissionRefused, prepareInput });
     let r = created && created.run;
     if (!r) {
         if (outcome && !outcome.cancelled && !outcome.problem) outcome.problem = { status: 0, code: 'run.missing', retry_after_seconds: null };

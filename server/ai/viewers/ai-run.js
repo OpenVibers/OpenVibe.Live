@@ -27,7 +27,7 @@ const localOnly = require('./local-only');
  * onDispatch / onUnsent / onRefused(status) say whether the request left, never left, or was refused admission
  * (ai-service.js), so a caller can tell a retry that cannot bill from one that might bill twice.
  */
-async function viewerAttempt(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null, idempotencyKey = null, onDispatch = null, onUnsent = null, onRefused = null }) {
+async function viewerAttempt(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null, idempotencyKey = null, onDispatch = null, onUnsent = null, onRefused = null, prepareInput = null }) {
     const unsent = () => { try { if (typeof onUnsent === 'function') onUnsent(); } catch { /* */ } };
     const skip = (reason) => { unsent(); return { kind: 'skipped', reason }; };
     const own = provider ? provider.credentialSubject : null;
@@ -45,7 +45,11 @@ async function viewerAttempt(workflow, input, { provider = null, ownerUserId = n
         if (!await local()) return skip('local_only');
     } catch { return skip('preflight_failed'); }
     const started = Date.now();
-    const { run: r, cancelled, problem } = await aiService.runOutcome(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard: fence, idempotencyKey, onDispatch, onUnsent, onAdmissionRefused: onRefused });
+    // prepareInput builds time-sensitive input after the fence above passed; it gets the fence and must await it as its
+    // last step (after its own reads), so the switch is read right before the request even when preparing took a while.
+    // A prepareInput that answers null sends nothing: the run is skipped (cancelled), never counted as AI refusing it.
+    const prepare = prepareInput && (() => prepareInput(fence));
+    const { run: r, cancelled, problem } = await aiService.runOutcome(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard: fence, idempotencyKey, onDispatch, onUnsent, onAdmissionRefused: onRefused, prepareInput: prepare });
     if (cancelled && !r) return { kind: 'skipped', reason: 'stopped' };
     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
     if (!r) return refusedFrom(problem);

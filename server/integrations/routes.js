@@ -54,21 +54,23 @@ router.get('/integration', requireAuth, async (req, res) => {
         const slotId = await resolveSlotId(req, res);
         if (slotId === false) return;
 
-        const row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
-        let availableRobots = [];
-
-        // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
-        if (row?.token && row?.robot_id) {
-            try {
-                const pageData = await robotStreamerService.robotPageLoad(row.token, row.robot_id);
-                availableRobots = robotStreamerService.extractAvailableRobots(pageData);
-            } catch {
-                // Non-fatal — dropdown just stays empty, user can re-validate
+        let row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
+        let extras;
+        if (row?.token && req.query.settings_only !== '1') {
+            // Keep the previous combined response for older clients. Its optional provider
+            // work has one deadline, not up to two sequential 15 second waits.
+            const robots = await robotStreamerService.getAccountRobots(row.token, {
+                user_name: row.owner_name, robotId: row.robot_id, signal: AbortSignal.timeout(12000),
+            }).catch(() => null);
+            const current = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+            if (current?.token === row.token && current.robot_id === row.robot_id && current.owner_name === row.owner_name) {
+                extras = { available_robots: robots?.robots || [], robot_list_available: robots?.robot_list_available ?? false };
             }
+            row = current;
         }
 
-        res.json({
-            integration: robotStreamerService.sanitizeIntegration(row, { available_robots: availableRobots }),
+        res.set('Cache-Control', 'no-store').json({
+            integration: robotStreamerService.sanitizeIntegration(row, extras),
             exists: !!row,
         });
     } catch (err) {
@@ -85,13 +87,13 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
         const token = typeof req.body.token === 'string' && req.body.token.trim()
             ? req.body.token.trim()
             : existing?.token;
-        const robotInput = req.body.robot_input || req.body.robot_id || existing?.robot_id;
-        const validated = await robotStreamerService.validateConfiguration({ token, robotInput });
+        const robotInput = robotStreamerService.submittedRobotId(req.body) || existing?.robot_id;
+        const validated = await robotStreamerService.validateConfiguration({ token, robotInput, existing });
 
         // Cache RS viewer count for this user's active robot
         const robotId = robotStreamerService.normalizeRobotInput(robotInput);
         const activeRobot = validated.availableRobots.find(r => String(r.robot_id) === String(robotId));
-        if (activeRobot) {
+        if (Number.isSafeInteger(activeRobot?.viewers)) {
             robotStreamerService.setRsViewerCount(req.user.id, activeRobot.viewers, slotId);
         }
 
@@ -103,7 +105,7 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
                 mirror_chat: existing?.mirror_chat ?? 1,
                 token,
                 ...validated.fields,
-            }, { available_robots: validated.availableRobots }),
+            }, { available_robots: validated.availableRobots, robot_list_available: validated.robotListAvailable }),
         });
     } catch (err) {
         res.status(400).json({ error: err.message || 'Failed to validate RobotStreamer settings' });
@@ -112,46 +114,69 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
 
 // Log in with RobotStreamer username + password to auto-fetch the token + robots,
 // as an easier alternative to pasting the token manually. The password is never stored.
+const pendingLogins = new Map();
+
 router.post('/integration/login', requireAuth, async (req, res) => {
+    let key;
+    const attempt = {};
     try {
         const slotId = await requireSlotId(req, res);
-        if (slotId === false) return;
+        if (slotId === false || res.destroyed) return;
+        key = `${req.user.id}:${slotId}`;
+        pendingLogins.set(key, attempt);
+        const isCurrent = () => !res.destroyed && pendingLogins.get(key) === attempt;
 
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
-
-        // Persist the fetched token (write-only) so the user never has to paste it.
-        await db.upsertRobotStreamerIntegration(req.user.id, {
+        const existing = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        const sameAccount = robotStreamerService.isSameAccount(existing, login);
+        const updates = {
             token: login.token,
-            owner_id: login.user_id || undefined,
-            owner_name: login.user_name || undefined,
-        }, slotId);
-
-        // If the account has exactly one robot, fully configure + validate it now so
-        // the user only has to hit Save (or nothing, if they enable it).
-        let integration = null;
-        if (login.robots.length === 1) {
+            owner_id: login.user_id,
+            owner_name: login.user_name,
+        };
+        if (!sameAccount) {
+            Object.assign(updates, {
+                robot_id: '', stream_name: '', chat_url: '', control_url: '', rtc_sfu_url: '', last_validated_at: null,
+            });
+        }
+        if ((!sameAccount || !existing?.robot_id) && login.robots.length === 1) {
             try {
-                const result = await robotStreamerService.upsertIntegration(
-                    req.user.id, { robot_input: login.robots[0].robot_id }, slotId);
-                integration = result.integration;
+                const validated = await robotStreamerService.validateConfiguration({
+                    token: login.token, robotInput: login.robots[0].robot_id, login,
+                });
+                Object.assign(updates, validated.fields);
             } catch (err) {
                 console.warn('[RS] Auto-select single robot failed:', err.message);
             }
         }
-        if (!integration) {
-            const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-            integration = robotStreamerService.sanitizeIntegration(row, { available_robots: login.robots });
+        if (!isCurrent()) {
+            if (!res.destroyed) res.status(409).json({ error: 'A newer RobotStreamer sign-in replaced this one' });
+            return;
         }
-
-        res.json({
-            success: true,
-            user_name: login.user_name,
-            robot_count: login.robots.length,
-            available_robots: login.robots,
-            integration,
-        });
+        const saved = await db.upsertRobotStreamerIntegration(req.user.id, updates, slotId);
+        if (!sameAccount && existing?.robot_id) {
+            for (const stream of await liveStreamsForConfig(req.user.id, slotId)) {
+                robotStreamerService.stopForStream(stream.id);
+            }
+        }
+        if (isCurrent()) {
+            res.json({
+                success: true,
+                user_name: login.user_name,
+                robot_count: login.robots.length,
+                robot_list_available: login.robot_list_available,
+                available_robots: login.robots,
+                integration: robotStreamerService.sanitizeIntegration(saved, {
+                    available_robots: login.robots, robot_list_available: login.robot_list_available,
+                }),
+            });
+        } else if (!res.destroyed) {
+            res.status(409).json({ error: 'A newer RobotStreamer sign-in replaced this one' });
+        }
     } catch (err) {
         res.status(400).json({ error: err.message || 'RobotStreamer login failed' });
+    } finally {
+        if (pendingLogins.get(key) === attempt) pendingLogins.delete(key);
     }
 });
 

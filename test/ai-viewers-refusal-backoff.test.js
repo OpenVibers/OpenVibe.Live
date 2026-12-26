@@ -90,6 +90,9 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     // Each pass also needs the channel's AI consent (no row: the default, on) and the stream's current publication proof.
     db.getChannelByUserId = async () => null;
     db.getCurrentPublishedBroadcast = async (id) => { const cur = engine.workers.get(Number(id)); return cur ? { ...cur.stream, id: Number(id) } : null; };
+    // The director pass confirms the broadcast is still current right before its POST (engine _prepareDirectorText)
+    // and sends nothing when it cannot: the test stream is current, with no real-chat style (that is its own test).
+    db.getCurrentViewerDirectorStream = async (id) => ({ id, started_at: null, broadcast_id: null, style_allowed: false });
     const realMaybeVision = engine._maybeVision.bind(engine);
     engine._maybeVision = async () => { visionCalls++; };
     let provider = null;

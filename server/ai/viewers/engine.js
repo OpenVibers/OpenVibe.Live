@@ -16,8 +16,11 @@
  * during context/provider/director waits stay queued for the next prompt tick.
  */
 'use strict';
+const { performance } = require('node:perf_hooks');
 const db = require('../../db/database');
 const chatReads = require('../../chat/chat-reads');
+const chatClient = require('../../chat/chat-client');
+const styleGuide = require('./style-guide');
 const settingsMod = require('./settings');
 const roster = require('./roster');
 const budget = require('./budget');
@@ -35,6 +38,7 @@ const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
 const MAX_INTENTS = 6;
 const VISION_DEADLINE_MS = 12000;   // an addressed look waits this long for the frame (running while it is grabbed)
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
+const STYLE_CHAT_FRESH_MS = 2000; // a Chat style confirmation older than this at dispatch is stale: unstyled
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 const LOG_REASON_MAX = 300;   // database.addAiViewerLog keeps this much of a reason
@@ -238,6 +242,12 @@ class AiViewersEngineV3 {
         } catch { /* settings unreadable: fall through to the cached state */ }
         return !!(w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused));
     }
+    /** The in-process Stop/Pause fence, including a command still waiting to persist. */
+    _maySendFor(w) {
+        if (!this._isCurrent(w)) return false;
+        const paused = this.channelControl.get(Number(w.userId))?.paused;
+        return paused !== true && (!w.paused || paused === false);
+    }
     /** A stop/Kill/Pause fence for one worker, rechecked after awaits before any AI request or write. */
     _aiGuard(w) {
         return async () => {
@@ -246,11 +256,7 @@ class AiViewersEngineV3 {
             // still block, and a synchronous Pause landed during the Kill read wins after it returns.
             if (await this._pausedFor(w)) return false;
             if (await this._killActive()) return false;
-            if (!this._isCurrent(w)) return false;
-            const ctrl = this.channelControl.get(Number(w.userId));
-            if (ctrl && ctrl.paused === true) return false;
-            if (w.paused && !(ctrl && ctrl.paused === false)) return false;
-            return this._isCurrent(w);
+            return this._maySendFor(w);
         };
     }
     _quietNow(settings) {
@@ -1415,12 +1421,16 @@ class AiViewersEngineV3 {
                 res = null;
                 runAttempt = null;
                 const ticket = this._refusal(w).begin();
+                const admit = this._aiAdmit(w, allowed);
                 try {
                     res = await director.plan({
                         stableText: stable.text, volatileText, maxLines: linesAllowed,
-                        provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: this._aiAdmit(w, allowed),
+                        provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit,
                         carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
                         onDispatch, onUnsent, onRefused, onOutcome: (a) => { runAttempt = a; },
+                        // The channel's real-chat style is read right before the POST (main's #1667), after this
+                        // pass's own dispatch fence; a withdrawn input sends nothing and counts as never sent.
+                        prepareVolatile: (fence) => this._prepareDirectorText(w, volatileText, () => this._maySendFor(w), admit, fence),
                     });
                 } catch { res = null; }
                 // Booked before the stop/Pause checks below, so AI's refusal holds after a resume.
@@ -1492,6 +1502,7 @@ class AiViewersEngineV3 {
             }
             w.lastTickAt = Date.now();
             w.stats.ticks++;
+            // Only acknowledge intentions that were actually rendered, not new ones that arrived in an await.
             if (!res) {
                 if (retryable) this._deferPresented(w, presented);
                 else consumeObserved(); // dispatched/unknown: consuming is safer than billing twice
@@ -1522,9 +1533,10 @@ class AiViewersEngineV3 {
                 if (await this._killActive()) await this._stopOwn(w, { fold: false });
                 else if (this._isCurrent(w)) {
                     // Any intent that arrived after the presented snapshot (or while an early return
-                    // skipped assembly) runs on a prompt tick instead of waiting for the cadence.
+                    // skipped assembly) runs on a prompt tick instead of waiting for the cadence, but
+                    // never inside AI's refusal wait.
                     const newPending = Array.isArray(w.intents) && w.intents.length > 0 && (!presentedSet || w.intents.some(i => !presentedSet.has(i)));
-                    this._scheduleTick(w, newPending ? 1000 : this._cadenceMs(w));
+                    this._scheduleTick(w, newPending ? Math.max(1000, this._refusal(w).remainingMs()) : this._cadenceMs(w));
                 }
             }
         }
@@ -1985,6 +1997,61 @@ class AiViewersEngineV3 {
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
 
+    /**
+     * Resolve real style at the final plan POST, after provider/budget/auth awaits. No raw chat escapes.
+     * fence: viewerRun's final admission (stop/Kill/Pause and "Nothing leaves this computer", local-only.js), awaited
+     * as the last step of every path that sends, so the switch is read after every read here and right before the POST.
+     */
+    async _prepareDirectorText(w, text, live, guard = null, fence = null) {
+        const streamId = Number(w.streamId), broadcasterId = Number(w.userId);
+        const admit = async () => (!fence || await fence()) && live();
+        const plain = async () => (await admit() ? text : null);
+        try {
+            if (!live()) return null;
+            const before = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
+            if (!live() || !before || Number(before.id) !== streamId) return null;
+            if (before.style_allowed !== true) return await plain();
+            // The same broadcast as the first snapshot, still current, not private/unlisted/curtained,
+            // no Kill (all one DB snapshot); anything else is no dispatch at all.
+            const sameBroadcast = (row) => !!row && Number(row.id) === streamId && row.started_at === before.started_at
+                && row.broadcast_id === before.broadcast_id;
+            const scope = { streamId, broadcasterId };
+            const readScoped = async () => {
+                try {
+                    const result = await chatClient.readViewerStyleMessages({ stream_id: streamId, channel_user_id: broadcasterId, limit: 500 });
+                    return result?.ok === false ? null : result?.messages;
+                } catch { return null; }
+            };
+            const retainedViewers = styleGuide.retainViewers(await readScoped(), scope);
+            if (!live() || (guard && !await guard())) return null;
+            const current = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
+            if (!live() || !sameBroadcast(current)) return null;
+            if (current.style_allowed !== true || !retainedViewers.size) return await plain();
+            // Chat can withdraw a retained line while the Live guards are awaiting. Refresh
+            // at handoff and count only the same eligible authors/rows.
+            // Bound the whole confirming read and final Live checks, not only time after the response.
+            const confirmationStarted = performance.now();
+            const confirmed = await readScoped();
+            const readAt = Date.now();
+            if (!live() || (guard && !await guard())) return null;
+            // Live's last DB snapshot follows the last Chat read: an end, replacement, private/
+            // unlisted/curtain or Kill during that read sends nothing, a creator opt-out sends
+            // no style. After it only the final fence is awaited, and the freshness bound below
+            // counts that too: nothing is awaited between the bound and the POST.
+            const final = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
+            if (!live() || !sameBroadcast(final)) return null;
+            if (!await admit()) return null;
+            const now = Date.now();
+            // Use monotonic time for the elapsed bound. Keep the wall-clock check as well, because
+            // the sample's recency and expiry depend on the wall clock at dispatch.
+            if (final.style_allowed !== true
+                || !styleGuide.withinFreshInterval(confirmationStarted, performance.now(), STYLE_CHAT_FRESH_MS)
+                || !styleGuide.withinFreshInterval(readAt, now, STYLE_CHAT_FRESH_MS)) return text;
+            const lines = styleGuide.styleGuidance(styleGuide.aggregate(confirmed, { ...scope, retainedViewers, now }));
+            return lines.length ? text + '\n\nChannel style (from real chat):\n' + lines.join('\n') : text;
+        } catch { return null; } // no billable plan for a broadcast we cannot confirm still exists
+    }
+
     /** Dry run: assemble the real context and ask the director what it would do (nothing posted). */
     async preview(userId) {
         let w = this.workerForUser(userId);
@@ -2003,8 +2070,19 @@ class AiViewersEngineV3 {
         const s = w.settings;
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: w.bots, settings: s, cacheHolder: temp ? null : w });
         const tail = await context.volatileTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), botNames: new Set(w.bots.map(b => b.username.toLowerCase())), intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
-        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9, carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])] });
-        return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: tail.text.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: tail.text.slice(0, 1500) };
+        let volatileText = tail.text;
+        const live = () => temp ? ((this.workerForUser(userId)?.streamId ?? w.streamId) === w.streamId) : this._isCurrent(w);
+        const res = await director.plan({
+            stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w),
+            ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
+            carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
+            guard: live, prepareVolatile: async (fence) => {
+                const prepared = await this._prepareDirectorText(w, tail.text, live, null, fence);
+                volatileText = prepared ?? tail.text;
+                return prepared;
+            },
+        });
+        return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: volatileText.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: volatileText.slice(0, 1500) };
     }
 
     nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; this._scheduleTick(w, 500); return true; }

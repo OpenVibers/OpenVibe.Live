@@ -21,10 +21,16 @@ const clip = (t, n) => String(t == null ? '' : t).slice(0, n);
  */
 // carries: the senses whose text is in the context (context.stablePrefix / volatileTail say); null = the caller does not
 // say, which the "Nothing leaves this computer" fence counts as carrying both (local-only.js allowsRunNow).
-async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, carries = null, onDispatch = null, onUnsent = null, onRefused = null, onOutcome = null }) {
-    const r = await viewerRun('live.viewers.plan', {
+// prepareVolatile(fence): the volatile text rebuilt right before the POST (null = send nothing); it awaits fence last.
+async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, carries = null, onDispatch = null, onUnsent = null, onRefused = null, onOutcome = null, prepareVolatile = null }) {
+    const input = {
         stable: clip(stableText, 40000), volatile: clip(volatileText, 60000), max_lines: Math.max(1, Math.min(12, Math.round(maxLines) || 3)), temperature,
-    }, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onDispatch, onUnsent, onRefused, onOutcome });
+    };
+    const prepareInput = prepareVolatile && (async (fence) => {
+        const text = await prepareVolatile(fence);
+        return text == null ? null : { ...input, volatile: clip(text, 60000) };
+    });
+    const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onDispatch, onUnsent, onRefused, onOutcome, prepareInput });
     if (!r) return null;
     const p = r.output || {};
     const lines = Array.isArray(p.lines) ? p.lines.filter(l => l && typeof l === 'object' && typeof l.text === 'string' && l.bot) : [];
