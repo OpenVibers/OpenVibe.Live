@@ -44,18 +44,21 @@ const cosmetics = require('../server/monetization/cosmetics');
     const index = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
     assert.ok(index.includes('href="/shared/items.css"'), 'the site links openvibe-shared\'s name effects');
     const particles = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'cosmetics.css'), 'utf8');
-    for (const file of [path.join(__dirname, '..', 'node_modules', 'openvibe-shared', 'items.css'), 'public/obs/chat.html']) {
-        const own = fs.readFileSync(path.isAbsolute(file) ? file : path.join(__dirname, '..', file), 'utf8');
-        // The effect from the file; the particles from Live's own sheet (the overlay carries both).
-        const css = file.endsWith('.html') ? own : `${own}\n${particles}`;
-        assert.ok(css.includes('.name-fx-vegas {') && css.includes('@keyframes nameFxVegasReel') && css.includes('@keyframes nameFxVegasJackpot'), `${file} draws the effect`);
-        assert.ok(css.includes('.px-vegas .chat-particle'), `${file} colours the Vegas particles`);
-        assert.ok(!css.includes('prefers-reduced-motion') && css.includes('html[data-ov-motion=off] .name-fx-vegas{filter:'), `${file}: Calm plays the reels; with motion off the glow stays`);
-        // 2fat's set (2026-10-23): the bass drop, its equalizer and its particles; at rest on its glow with motion off.
-        assert.ok(css.includes('.name-fx-twofat {') && css.includes('@keyframes nameFxTwofatThump') && css.includes('@keyframes nameFxTwofatEq'), `${file} draws 2fat's effect`);
-        assert.ok(css.includes('.px-twofat .chat-particle'), `${file} colours 2fat's particles`);
-        assert.ok(css.includes('html[data-ov-motion=off] .name-fx-twofat{filter:'), `${file}: 2fat's effect rests on its glow with motion off`);
-    }
+    const items = fs.readFileSync(path.join(__dirname, '..', 'node_modules', 'openvibe-shared', 'items.css'), 'utf8');
+    const css = `${items}\n${particles}`;
+    assert.ok(css.includes('.name-fx-vegas {') && css.includes('@keyframes nameFxVegasReel') && css.includes('@keyframes nameFxVegasJackpot'), 'shared items.css draws the Vegas effect');
+    assert.ok(css.includes('.px-vegas .chat-particle'), 'Live cosmetics.css colours the Vegas particles');
+    assert.ok(!css.includes('prefers-reduced-motion') && css.includes('html[data-ov-motion=off] .name-fx-vegas{filter:'), 'shared items.css: Calm plays the reels; with motion off the glow stays');
+    // 2fat's set (2026-10-23): the bass drop, its equalizer and its particles; at rest on its glow with motion off.
+    assert.ok(css.includes('.name-fx-twofat {') && css.includes('@keyframes nameFxTwofatThump') && css.includes('@keyframes nameFxTwofatEq'), 'shared items.css draws 2fat\'s effect');
+    assert.ok(css.includes('.px-twofat .chat-particle'), 'Live cosmetics.css colours 2fat\'s particles');
+    assert.ok(css.includes('html[data-ov-motion=off] .name-fx-twofat{filter:'), 'shared items.css: 2fat\'s effect rests on its glow with motion off');
+    const obs = fs.readFileSync(path.join(__dirname, '..', 'public', 'obs', 'chat.html'), 'utf8');
+    assert.ok(obs.includes('href="/shared/items.css"') && obs.includes('src="/shared/items.js"'), 'the overlay uses the shared name effects/hats/badges renderer');
+    assert.ok(obs.includes('OpenVibeItems.decorate') && obs.includes('OpenVibeItems.apply') && obs.includes('data-ov-subject'), 'the overlay marks and redraws names through the shared renderer');
+    assert.ok(!obs.includes('.name-fx-vegas') && !obs.includes('.name-fx-twofat') && !obs.includes('.name-fx-rainbow'), 'no inlined copy of the name effects');
+    assert.ok(!obs.includes('.chat-hat') && !obs.includes('class="chat-hat'), 'no old emoji hat CSS or direct markup');
+    assert.ok(obs.includes('decor-updated'), 'the overlay applies live decor updates');
     // 2fat's set is one of a kind like Vegas, and fits Inventory's kinds.
     const T = cosmetics.COSMETICS;
     for (const [id, category] of Object.entries({ fx_twofat: 'name_effect', px_twofat: 'particle', hat_twofat: 'hat', voice_twofat: 'voice' })) {
