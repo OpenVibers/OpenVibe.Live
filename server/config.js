@@ -246,6 +246,9 @@ function buildConfig(registryValues) {
         // the cue relay stay OFF unless LIVE_CAPTIONS=1 — a rollout flag, not a default.
         captions: {
             enabled: process.env.LIVE_CAPTIONS === '1',
+            // Server captions send a partial line (final: false) to the studio after this much of a
+            // window is heard (plan 67). Unset or 0: off. caption-sessions.js clamps it.
+            partialMs: parseInt(process.env.LIVE_CAPTION_PARTIAL_MS || '0', 10) || 0,
         },
         // Server-rendered public pages (server/seo/pages.js, plan card 79 OPS-06): when a render throws or has not
         // answered after afterMs, the last copy rendered for a signed-out visitor (at most maxAgeMs old) is sent,

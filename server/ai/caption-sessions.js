@@ -13,6 +13,15 @@
  * bound; the accurate re-transcript after the stream is a separate pass and unaffected.
  * Nothing runs at load (drill rule): sessions exist only while a studio feeds them.
  *
+ * Partial lines (plan 67, AI-MEDIA-01; off unless `partialMs` > 0): once a window holds
+ * `partialMs` of audio and the runner is idle, the audio so far is transcribed once and sent
+ * as ONE cue with `final: false` -- the studio preview shows words sooner, the way browser
+ * voices' interim results do. The window's final cues follow on the same serial runner, so
+ * a partial is always sent before the final of its window and never after it; its t0_ms is
+ * the window start, so no final of that window and no later cue is stamped before it. A
+ * partial never waits in the queue, never displaces a final, and a failed one is not a
+ * failed window. Viewers get finals only (broadcast-server.js), as with browser voices.
+ *
  * Language (plan 67, AI-MEDIA-01): a session decodes in its channel's speech language, the same
  * one the rolling transcript and the stream memory use (transcribe.speechLanguage), looked up once
  * per session from the broadcaster's `owner` id and never per window. A failed lookup, or no owner,
@@ -26,7 +35,9 @@
  * dropped with nothing on disk and nothing decoded. A plain end drains what is valid: the flushed partial
  * window and any full window still queued or waiting on the lookup. The broadcast socket ends its session
  * with a discard when the socket closes or the stream ends (broadcast-server.js): no viewer can be sent
- * a cue from a feed that is gone, so nothing of it is decoded.
+ * a cue from a feed that is gone, so nothing of it is decoded. A partial line follows the same
+ * rules: it waits on the same lookup (raced against a discard), is written only once the session
+ * is still wanted, decodes in the session's language and carries the `lang` the runner reports.
  */
 'use strict';
 
@@ -44,6 +55,14 @@ const LOOKUP_TIMEOUT_MS = 3000;         // a channel-language lookup that takes 
 
 /** A BCP 47-shaped language tag, lower-cased, or null for anything else. */
 function verifiedLang(l) { return typeof l === 'string' && LANG_TAG.test(l) ? l.toLowerCase() : null; }
+
+/** LIVE_CAPTION_PARTIAL_MS as a partial threshold: a whole number of ms from 320 up to
+ *  below the window, anything else (unset, junk, too big) is 0 = off. */
+function partialMsFrom(raw, windowMs) {
+    const w = windowMs > 0 ? windowMs : DEFAULT_WINDOW_MS;
+    const v = Number(raw);
+    return Number.isInteger(v) && v >= 320 && v < w ? v : 0;
+}
 
 function wavBuffer(pcm) {
     const header = Buffer.alloc(44);
@@ -73,6 +92,11 @@ function createCaptionSessions(opts) {
     const windowMs = o.windowMs > 0 ? o.windowMs : DEFAULT_WINDOW_MS;
     const windowSamples = Math.round(SAMPLE_RATE * windowMs / 1000);
     const maxQueued = o.maxQueued != null ? o.maxQueued : DEFAULT_MAX_QUEUED;
+    // Read per segment, so the switch can be a function of live config; 0 (the default) is off.
+    const partialSamplesNow = () => {
+        const ms = partialMsFrom(typeof o.partialMs === 'function' ? o.partialMs() : o.partialMs, windowMs);
+        return ms ? Math.round(SAMPLE_RATE * ms / 1000) : 0;
+    };
     const lookupMs = o.lookupTimeoutMs > 0 ? o.lookupTimeoutMs : LOOKUP_TIMEOUT_MS;
     // after(ms, fn) arms a timer and returns its cancel (tests fire it by hand, no clock).
     const after = o.after || ((ms, fn) => { const t = setTimeout(fn, ms); if (t.unref) t.unref(); return () => clearTimeout(t); });
@@ -91,7 +115,8 @@ function createCaptionSessions(opts) {
             s = {
                 id: ++sessionCounter, ended: false, owner: null, lang: null, lookup: null, lookupLate: false,
                 buf: [], samples: 0, baseMs: null, lastSeq: -1, queue: [], running: false, onCue: null,
-                stats: { segments: 0, windowsDone: 0, cues: 0, failures: 0, dropped: 0 },
+                win: 0, partialWin: -1, finalWin: -1,   // window counter; the last window given a partial / a final
+                stats: { segments: 0, windowsDone: 0, cues: 0, failures: 0, dropped: 0, partials: 0, partialsSkipped: 0 },
             };
             s.cancelled = new Promise((resolve) => { s.cancel = resolve; });
             sessions.set(key, s);
@@ -126,6 +151,7 @@ function createCaptionSessions(opts) {
             while (s.queue.length) {
                 if (sessions.get(key) !== s) break;   // superseded by a restart: this session's queued work is dead
                 const job = s.queue.shift();
+                if (job.partial) { await runPartial(key, s, job); continue; }
                 const began = Date.now();
                 let file = null;
                 try {
@@ -142,6 +168,7 @@ function createCaptionSessions(opts) {
                     const said = r && verifiedLang(r.language);   // what the runner decoded in, not what was asked
                     const engineMs = Date.now() - began;
                     s.stats.windowsDone++;
+                    if (job.win > s.finalWin) s.finalWin = job.win;   // a partial of this window is now too late
                     if (r && r.ok) {
                         const segs = Array.isArray(r.segments) && r.segments.length
                             ? r.segments
@@ -174,14 +201,62 @@ function createCaptionSessions(opts) {
         }
     }
 
+    /** One partial line: transcribe the window so far, send one `final: false` cue. Sent only
+     *  while the session is current and no final of this window has gone out yet. */
+    async function runPartial(key, s, job) {
+        const began = Date.now();
+        let file = null;
+        try {
+            // Main's rule for every window holds for a partial too: the lookup first, raced against
+            // captions off / replacement, and nothing on disk until the session is still wanted.
+            const language = await Promise.race([sessionLanguage(s), s.cancelled]);
+            if (sessions.get(key) !== s || s.discarded || !language || s.finalWin >= job.win) { s.stats.partialsSkipped++; return; }
+            fs.mkdirSync(dir, { recursive: true });
+            file = path.join(dir, `${safeKey(key)}-s${s.id}-w${job.win}-partial.wav`);
+            fs.writeFileSync(file, wavBuffer(job.pcm));
+            const r = await transcribeDetailed(file, { language });
+            const said = r && verifiedLang(r.language);   // what the runner decoded in, not what was asked
+            if (!r || !r.ok) { s.stats.partialsSkipped++; return; }
+            const segs = Array.isArray(r.segments) && r.segments.length ? r.segments : (r.text ? [{ start: 0, end: 0, text: r.text }] : []);
+            const text = segs.map((g) => String((g && g.text) || '').trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ').slice(0, 500);
+            if (!text || sessions.get(key) !== s || s.discarded || s.finalWin >= job.win) { s.stats.partialsSkipped++; return; }
+            const heardSec = job.pcm.length / (SAMPLE_RATE * 2);
+            const last = segs[segs.length - 1];
+            const endSec = Math.min(heardSec, Math.max(0, +(last && last.end) || heardSec));
+            s.stats.partials++;
+            if (s.onCue) s.onCue({
+                text, final: false, engine: 'server', ...(said ? { lang: said } : {}),
+                t0_ms: Math.round(job.baseMs),
+                t1_ms: Math.round(job.baseMs + endSec * 1000),
+                engineMs: Date.now() - began,
+            });
+        } catch (e) {
+            s.stats.partialsSkipped++;
+            if (log && typeof log.warn === 'function') log.warn(`[captions] partial failed for ${key}: ${e && e.message}`);
+        } finally {
+            if (file) { try { fs.unlinkSync(file); } catch { /* already gone */ } }
+        }
+    }
+
+    function maybePartial(key, s) {
+        const need = partialSamplesNow();
+        if (!need || s.samples < need || s.partialWin === s.win) return;
+        if (s.running || s.queue.length) return;   // the runner is busy: finals first, no partial waits
+        s.partialWin = s.win;
+        s.queue.push({ partial: true, win: s.win, pcm: Buffer.concat(s.buf), baseMs: s.baseMs != null ? s.baseMs : 0 });
+        runQueue(key, s).catch(() => { /* surfaced in stats */ });
+    }
+
     function enqueue(key, s) {
         if (!s.samples) return;
-        const job = { pcm: Buffer.concat(s.buf), baseMs: s.baseMs != null ? s.baseMs : 0, n: s.stats.windowsDone + s.queue.length + s.stats.dropped + 1 };
+        const job = { win: s.win++, pcm: Buffer.concat(s.buf), baseMs: s.baseMs != null ? s.baseMs : 0, n: s.stats.windowsDone + s.queue.length + s.stats.dropped + 1 };
         s.buf = [];
         s.samples = 0;
         s.baseMs = null;
         s.queue.push(job);
         while (s.queue.length > maxQueued) {
+            const p = s.queue.findIndex((j) => j.partial);   // a waiting partial goes first, and is no lost window
+            if (p >= 0) { s.queue.splice(p, 1); s.stats.partialsSkipped++; continue; }
             s.queue.shift();
             s.stats.dropped++;
         }
@@ -208,6 +283,7 @@ function createCaptionSessions(opts) {
             s.samples += pcm.length / 2;
             s.stats.segments++;
             if (s.samples >= windowSamples) enqueue(String(key), s);
+            else maybePartial(String(key), s);
             return true;
         },
         /** Flush the partial window and forget the stream (socket gone / captions off).
@@ -280,4 +356,4 @@ function makeCueRateLimiter(opts) {
     return allow;
 }
 
-module.exports = { createCaptionSessions, verifiedLang, wavBuffer, SAMPLE_RATE, MAX_SEGMENT_BYTES, sanitizeCue, makeCueRateLimiter };
+module.exports = { createCaptionSessions, verifiedLang, wavBuffer, SAMPLE_RATE, MAX_SEGMENT_BYTES, sanitizeCue, makeCueRateLimiter, partialMsFrom };

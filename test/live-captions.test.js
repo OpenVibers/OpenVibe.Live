@@ -242,6 +242,11 @@ function makeCtx(extra) {
         for (const junk of ['english', 'en_US', 'en-"><b', 'zh-hant-tw', 7]) for (const cb of [...listeners]) cb({ text: 'x', t0_ms: 0, t1_ms: 1, lang: junk });
         assert.deepEqual(srvCues.slice(1).map((c) => ('lang' in c ? c.lang : 'unknown')), ['es', 'pt-br', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown'],
             'a server cue keeps a plain language tag, lower-cased, and drops a junk one');
+        // Plan 67: a server partial line stays a partial in the studio; a cue saying nothing is a final.
+        for (const cb of [...listeners]) cb({ text: 'par', final: false, t0_ms: 2400, t1_ms: 2800 });
+        for (const cb of [...listeners]) cb({ text: 'partial then', final: true, t0_ms: 2400, t1_ms: 3200 });
+        assert.deepEqual(srvCues.slice(-2).map((c) => [c.final, c.text]), [[false, 'par'], [true, 'partial then']], 'a server partial line keeps final: false');
+        assert.strictEqual(srvCues[0].final, true, 'a server cue with no final field is a final');
         const beforeStop = srvCues.length;
         srv.stop();
         assert.strictEqual(stops, 1, 'stop fences the server queue (05:06)');

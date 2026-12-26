@@ -49,7 +49,7 @@ const whipHandler = require('./whip-handler');
 const viewerHealth = require('./viewer-health');
 // M30 step 3: the server caption engine's sessions (created lazily, nothing at load beyond this).
 const { createCaptionSessions, sanitizeCue, makeCueRateLimiter } = require('../ai/caption-sessions');
-const captionSessions = createCaptionSessions();
+const captionSessions = createCaptionSessions({ partialMs: () => config.captions.partialMs });   // 0 (the default): no partial lines
 const captionCueRate = makeCueRateLimiter();
 
 const WS_HEARTBEAT_MS = 30000;
@@ -560,6 +560,15 @@ class BroadcastServer extends EventEmitter {
     }
 
     /** M30 step 4: one caption cue to every viewer socket of a stream. */
+    /** A cue from the server caption engine. The studio gets every one (partial lines too, for
+     *  its preview); viewers get finals only, the same as browser voices, whose studio relays
+     *  only final cues (broadcast-studio.js). A cue with no `final` field is a final. */
+    _forwardServerCaption(ws, room, streamId, cue) {
+        if (!cue || room.broadcaster !== ws) return;
+        this.safeSend(ws, { type: 'caption-cue', ...cue });
+        if (cue.final !== false) this._relayCaption(streamId, cue);
+    }
+
     _relayCaption(streamId, cue) {
         for (const [ws, info] of this.clients) {
             if (info && info.streamId === streamId && info.role === 'viewer') {
@@ -671,7 +680,7 @@ class BroadcastServer extends EventEmitter {
                             // Ownership re-checked at forward time (04:36): a cue produced
                             // by the previous broadcaster's buffered work must not reach
                             // viewers (or the old socket) after replacement.
-                            (cue) => { if (room.broadcaster !== ws) return; this.safeSend(ws, { type: 'caption-cue', ...cue }); this._relayCaption(client.streamId, cue); });
+                            (cue) => this._forwardServerCaption(ws, room, client.streamId, cue));
                     }
                 }
                 break;
