@@ -27,6 +27,12 @@
     let overlay = null;
     let chaptersFor = null;    // the stream id whose chapters are rendered (they never change while the page lives)
     let controlsLogFor = null;  // the stream id whose control log is rendered
+    let wipeCheck = null;       // the last accepted wipe on this page, never a timestamp guess
+    let sendingWipe = false;
+    // Wipe stays off until the server says the desk can confirm a reset (AGENT_PLAYS_WIPE): never assumed.
+    let wipeAvailable = false;
+    // A wipe press with no answer by then is reported as unknown, never left hanging or called a refusal.
+    const WIPE_TIMEOUT_MS = 12000;
     let generation = 0;   // bumped on every page leave, so a slow request from the last page changes nothing
 
     function $(id) { return document.getElementById(id); }
@@ -47,6 +53,9 @@
         voicesLoaded = false;
         chaptersFor = null;
         controlsLogFor = null;
+        wipeCheck = null;
+        sendingWipe = false;
+        showWipeStatus('');
         state = null;
         ticket = null;
     }
@@ -477,6 +486,7 @@
         renderCurtain(!!(stream.curtain && stream.curtain.up));
         renderScenes(stream);
         renderVoice();
+        syncWipeButton(stream);
         const endBtn = $('agent-end');
         if (endBtn) endBtn.hidden = stream.state === 'ended';
         const confirm = $('agent-end-confirm');
@@ -558,15 +568,47 @@
         }, 8 * 60 * 1000);
     }
 
+    function syncWipeButton(stream) {
+        const wipe = $('agent-plays-wipe');
+        if (!wipe) return;
+        wipe.disabled = !wipeAvailable || !stream || stream.state !== 'live' || stream.mode !== 'chatplays';
+        if (wipeAvailable) wipe.removeAttribute('title');
+        else wipe.title = 'Wipe is not available yet';
+    }
+
+    function showWipeStatus(text) {
+        const line = $('agent-plays-state');
+        if (line && line.textContent !== text) line.textContent = text;
+    }
+
+    function updateWipeStatus(check, stream) {
+        if (!check || wipeCheck !== check) return;
+        if (stream && stream.id === check.stream) {
+            if (stream.plays_wipe_request_id === check.id && stream.plays_wipe_requested_at === null
+                && Number.isFinite(Date.parse(stream.plays_wiped_at))) {
+                wipeCheck = null;
+                return showWipeStatus('Wiped: the desk confirmed the sandbox reset.');
+            }
+            if (stream.state !== 'live' || stream.mode !== 'chatplays'
+                || (stream.plays_wipe_request_id && stream.plays_wipe_request_id !== check.id)) {
+                wipeCheck = null;
+                return showWipeStatus('This wipe was not confirmed and is no longer pending.');
+            }
+        }
+        if (Date.now() - check.started >= 60000) showWipeStatus('Wipe not confirmed yet. Waiting for the desk.');
+    }
+
     /** Look again for a state the socket cannot tell us (the desk started, the work ended), without remounting a player. */
     function schedulePoll(id) {
         if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
         const gen = generation;
         pollTimer = setTimeout(async () => {
+            const check = wipeCheck;
             try {
                 const k = new URLSearchParams(location.search).get('k');
                 const next = await api(`/streams/agent/${encodeURIComponent(id)}${k ? `?k=${encodeURIComponent(k)}` : ''}`);
                 if (gen !== generation) return;   // the page is gone
+                updateWipeStatus(check, next.stream);
                 const previous = state && state.stream;
                 const structural = !previous
                     || previous.state !== next.stream.state
@@ -581,7 +623,12 @@
                 renderOwner(next);
                 renderControls(next);
                 schedulePoll(id);
-            } catch { if (gen === generation) schedulePoll(id); }
+            } catch {
+                if (gen === generation) {
+                    updateWipeStatus(check);
+                    schedulePoll(id);
+                }
+            }
         }, 20000);
     }
 
@@ -822,6 +869,8 @@
                 const res = await fetch(`/api/streams/agent/${encodeURIComponent(streamIdNow() || '')}/plays/worker`, { credentials: 'same-origin' });
                 if (!res.ok) return;
                 const data = await res.json();
+                wipeAvailable = !!(data && data.wipe && data.wipe.available === true);
+                syncWipeButton(state && state.stream);
                 setReady(!!(data && data.worker && data.worker.ready));
             } catch { /* the controls stay grey: the worker is not here */ }
         })();
@@ -845,16 +894,45 @@
             }
         });
         if (wipe) wipe.addEventListener('click', async () => {
+            const id = state && state.stream && state.stream.id;
+            if (!id || sendingWipe || !wipeAvailable) return;
+            const gen = generation;
+            sendingWipe = true;
+            wipeCheck = null;
+            tell('Requesting a wipe…');
+            // Three answers, never blurred: a definite refusal (the server said no), an unknown (no answer in
+            // time, a timeout status, a server or network failure, or an acknowledgment that does not match),
+            // and an acceptance carrying this stream's own wipe id. Only the last waits for the desk.
+            const unknown = 'Could not verify that the wipe was accepted. It may still reach the desk: check before pressing it again.';
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), WIPE_TIMEOUT_MS);
             try {
-                const res = await fetch(`/api/streams/agent/${encodeURIComponent(streamIdNow() || '')}/control`, {
+                const res = await fetch('/api/streams/agent/' + encodeURIComponent(id) + '/control', {
                     method: 'POST', credentials: 'same-origin',
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify({ control: 'wipe' }),
+                    signal: controller.signal,
                 });
-                if (!res.ok) throw new Error('The desk could not be wiped');
-                tell('Wiped: the run stopped and the sandbox is empty.');
-            } catch (err) {
-                tell((err && err.message) || 'That did not work');
+                if (gen !== generation) return;
+                const out = await res.json().catch(() => null);
+                if (gen !== generation) return;
+                if (res.status === 503 && out && out.code === 'wipe_unavailable') {
+                    return tell('Wipe is not available yet. The desk was not asked to reset.');
+                }
+                if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+                    return tell('Wipe refused. The desk was not asked to reset.');
+                }
+                if (!(res.ok && out && out.control && out.control.control === 'wipe' && out.control.stream === id
+                    && typeof out.wipe_request_id === 'string' && /^wrq_[0-9a-f]{12}$/.test(out.wipe_request_id))) {
+                    return tell(unknown);
+                }
+                wipeCheck = { id: out.wipe_request_id, stream: id, started: Date.now() };
+                tell('Wipe requested. Waiting for the desk to confirm.');
+            } catch {
+                if (gen === generation) tell(unknown);
+            } finally {
+                clearTimeout(timer);
+                if (gen === generation) sendingWipe = false;
             }
         });
     }

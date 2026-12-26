@@ -20,6 +20,7 @@
  * person's own browser uses their session instead. Nothing here ever answers a stream key: an agent row has none.
  */
 const express = require('express');
+const crypto = require('crypto');
 const auth = require('./auth');
 const service = require('./service');
 const plays = require('./plays');
@@ -498,6 +499,18 @@ router.get('/:id/state', deskOrOwner, async (req, res) => {
                 ...(Number(row.curtain_up) && row.curtain_reason ? { reason: row.curtain_reason } : {}),
             },
             ends_at: service.iso(await tickets.currentExpiry(row.managed_stream_id)),
+            // S6: the wipe request and the confirmed stamp. The desk learns of a wipe here, in the
+            // state it polls; it echoes the one-use receipt back when its reset is done, and only
+            // then does wiped_at move — a request is never reported as a completed reset. The
+            // request id is the public correlation key: returned on acceptance, replaced on
+            // supersession, KEPT on confirmation so a delayed poll can tell its own completed
+            // wipe from a superseding one; the receipt that confirms it stays desk-only.
+            plays: {
+                wiped_at: row.plays_wiped_at ? service.iso(row.plays_wiped_at) : null,
+                wipe_requested_at: row.plays_wipe_requested_at ? service.iso(row.plays_wipe_requested_at) : null,
+                wipe_request_id: row.plays_wipe_request_id || null,
+                ...(req.ticket ? { wipe_receipt: row.plays_wipe_receipt || null } : {}),
+            },
             // S4: the lines the desk has not read yet (it polls with the last id it spoke), and the voice it speaks
             // them in. The state contract's v2 shape carries both; Live never mixes the audio, the desk does.
             lines: await voice.linesAfter(row.managed_stream_id, req.query.after, 20),
@@ -614,9 +627,21 @@ router.put('/:id/plays', auth.publisher, async (req, res) => {
  */
 router.post('/:id/plays/queue', deskOrOwner, async (req, res) => {
     try {
-        const row = await load(req, res);
-        if (!row) return;
-        const next = await service.update(row, { set: { plays_queue: plays.cleanQueue(req.body || {}) } });
+        const row = req.agent;
+        const body = req.body || {};
+        const queue = plays.cleanQueue(body);
+        const isWipeReport = ['wipe_receipt', 'wipe_request_id', 'wipe_confirmed_at']
+            .some((key) => Object.hasOwn(body, key) && body[key] != null);
+        let next;
+        if (isWipeReport) {
+            if (!req.ticket) return fail(res, 403, 'desk_wipe_required', 'Only the publishing desk may confirm a wipe');
+            const receipt = typeof body.wipe_receipt === 'string' ? body.wipe_receipt : null;
+            next = await service.confirmWipe(row, { ticketId: req.ticket.id, receipt, id: body.wipe_request_id, queue })
+                || await service.getByManagedStreamId(row.managed_stream_id);
+        } else {
+            next = await service.update(row, { set: { plays_queue: queue } });
+        }
+        if (!next) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
         res.set('Cache-Control', 'no-store');
         res.json({ plays: plays.playsState(next), top: plays.queueTop(next, 3) });
     } catch (err) {
@@ -643,7 +668,11 @@ router.post('/:id/plays/worker', auth.sandboxRegistrar, async (req, res) => {
         const out = await sandbox.checkIn({
             subject: row.owner_subject,
             service: req.sandboxWorker.service,
+            principal: req.sandboxWorker.service,
             isolation: body.isolation || null,
+            // Only an omitted or null report is the digest-less (legacy) worker: any other value —
+            // false, 0, '', [] — is a malformed report and checkIn refuses it.
+            assets: body.assets === undefined ? null : body.assets,
         });
         if (!out.ok) {
             return fail(res, 422, out.code, 'A worker that cannot say it is isolated is not registered');
@@ -678,7 +707,7 @@ router.get('/:id/plays/worker', auth.publisher, async (req, res) => {
         if (!row) return;
         if (Number(row.user_id) !== Number(req.publisher.user.id)) return fail(res, 403, 'not_your_stream', 'This agent stream belongs to another account');
         res.set('Cache-Control', 'no-store');
-        res.json({ worker: await sandbox.state(row.owner_subject) });
+        res.json({ worker: await sandbox.state(row.owner_subject), wipe: { available: service.wipeEnabled() } });
     } catch (err) {
         console.error('[AgentStream] the worker state failed:', err.message);
         fail(res, 500, 'plays_worker_failed', 'The worker state could not be read');
@@ -724,22 +753,32 @@ router.post('/:id/control', auth.viewer, async (req, res) => {
         } else if (control === 'end') {
             next = await service.end(row, { reason: `ended_by_${role}` });
         } else if (control === 'wipe') {
-            // S6: Wipe now stops the run and resets the sandbox. The desk reads it in the state it polls.
-            next = await service.update(row, { set: { plays_wiped_at: new Date() } });
+            // Off until the desk companion that confirms a reset is released and a real Link reset
+            // acknowledgment is verified (AGENT_PLAYS_WIPE=1): until then nothing is queued and the
+            // presser is told plainly that no reset was asked for.
+            if (!service.wipeEnabled()) return fail(res, 503, 'wipe_unavailable', 'Wipe is not available yet: no reset was requested');
+            next = await service.requestWipe(row, by);
+            if (!next) return fail(res, 409, 'wipe_not_chatplays', 'Wipe needs a live chatplays stream');
         }
-        await require('../db/database').run(
-            `INSERT INTO agent_stream_controls (managed_stream_id, control, by_handle, by_role, paused, paused_by)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [row.managed_stream_id, control, handle, role, control === 'pause' ? paused : null,
-                control === 'pause' ? (paused ? handle : null) : (Number(next.paused) ? next.paused_by : null)]
-        );
+        if (control !== 'wipe') {
+            await require('../db/database').run(
+                `INSERT INTO agent_stream_controls (managed_stream_id, control, by_handle, by_role, paused, paused_by)
+                 VALUES (?, ?, ?, ?, ?, ?)`,
+                [row.managed_stream_id, control, handle, role, control === 'pause' ? paused : null,
+                    control === 'pause' ? (paused ? handle : null) : (Number(next.paused) ? next.paused_by : null)]
+            );
+        }
         res.set('Cache-Control', 'no-store');
         res.json({
-            control: { control, by, at: new Date().toISOString(), stream: row.public_id, paused_by: Number(next.paused) ? next.paused_by : null },
+            control: { control, by, at: control === 'wipe' ? service.iso(next.plays_wipe_requested_at) : new Date().toISOString(),
+                stream: row.public_id, paused_by: Number(next.paused) ? next.paused_by : null },
             paused: !!Number(next.paused), paused_by: next.paused_by || null,
             curtain: { up: !!Number(next.curtain_up) },
             muted: !!Number(next.voice_muted),
             state: next.state,
+            // A wipe press answers with its public correlation id, so the presser can correlate
+            // acceptance → confirmation (or supersession) on later polls without the receipt.
+            ...(control === 'wipe' ? { wipe_request_id: next.plays_wipe_request_id } : {}),
         });
     } catch (err) {
         console.error('[AgentStream] control failed:', err.message);

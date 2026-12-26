@@ -225,7 +225,13 @@ then the most votes, then the oldest) is the next task for the desk on OpenVibe.
 The owner page carries the controls: **Chat plays** with the time box (5 to 30 minutes, the default 10), the
 cap (money) and **Go**. Go arms the session once, so a stream never starts acting on chat unattended.
 **Wipe now** joins pause, curtain, mute and end: it stops the run and resets the sandbox, and every press is
-logged with who pressed it.
+logged with who pressed it. Wipe is **off by default** (`AGENT_PLAYS_WIPE=1` turns it on) until the desk
+companion that confirms a reset is released and a real Link reset acknowledgment has been verified: while it is
+off the press answers 503 `wipe_unavailable` and queues nothing, `GET .../plays/worker` says
+`wipe: { available: false }`, and the owner page keeps the button grey. When it is on, the page tells three
+answers apart: a refusal (a 4xx other than 408: nothing was asked), an unknown (no answer within 12 s, 408, a
+server or network failure, or an acknowledgment without this stream's `wipe_request_id`: it may still reach the
+desk) and an acceptance, which then waits for the desk's confirmation.
 
 The mode needs a public or unlisted stream, a task's service that can work the queue, and a budget the owner
 set. The desk reports the queue it works; the overlay draws the current request (with who asked for it) and
@@ -246,9 +252,34 @@ holds the capability `live.agent_sandbox.register`, and it names the person it w
 ```
 POST /api/streams/agent/<ags_id>/plays/worker   the worker checks in (service token, X-OV-Subject)
     body: { "isolation": { "host_network": false, "credentials": false, "profile": false,
-                            "egress_proxy": true, "workspace": "ephemeral" } }
+                            "egress_proxy": true, "workspace": "ephemeral" },
+            "assets": { "worker-image": "<sha256 of the exact bytes>", "guard-proxy": "<sha256>" } }
 GET  /api/streams/agent/<ags_id>/plays/worker   is there a worker, and is it healthy? (the owner)
 ```
+
+`assets` binds the exact bytes when the worker reports digests; the shipped Codes worker reports none and
+checks in with `assets` omitted or null. Any other value — `false`, `0`, `""`, `[]`, `{}`, or a digest that is
+not a string of 64 hex characters — refuses (422 `sandbox_worker_assets_invalid`). The isolation report may carry nested detail
+(egress, limits) beside the five facts — the gate compares it deeply. The last asset change stays on the
+owner page until the next change, even across quiet heartbeats.
+
+Every check-in appends a verifiable authorization record (item 32): the attesting principal, the person
+it works for, the isolation it reported, and the exact asset digests — name to sha256 of the bytes — so
+the approval names the bytes, never a bare name or link. A check-in whose digests are malformed is refused
+(422 `sandbox_worker_assets_invalid`) and registers nothing. The gate
+(a worker is healthy) consumes the record: the latest record must be the very check-in that last touched
+the registry and still match its isolation; a registry row with no matching record is refused
+(`sandbox_worker_unrecorded`). When the reported assets change, the new record keeps what it replaced
+(`assets_changed`, `previous_assets`) and the owner state read shows both, with when it changed —
+a change is recorded and re-attested isolation carries the gate, never a silent overwrite. Whether the
+assets changed is decided against the check-in the registry was bound to when this one took the person's lock —
+commit order, never the request clock, which same-millisecond and out-of-order heartbeats tie or invert — and
+the latest record and latest change are read in that order (`seq`).
+
+History is kept 30 days. An hourly job expires older records, and registry rows nobody has checked in on for as
+long, without waiting for a heartbeat. Account deletion erases the person's registry row, records and
+projection in one transaction under the same per-person lock a check-in takes, so a heartbeat in flight either
+lands before the erasure (and is erased with it) or after it (and finds the person gone).
 
 The owner's own session is refused (403 `sandbox_worker.not_the_worker`), a desk ticket is refused, and a token
 without the capability is refused (403 `capability.denied`). An owner who could register a worker would
@@ -260,3 +291,42 @@ isolation Live requires. A worker that cannot say it is isolated is not register
 silent makes the mode unavailable again.
 
 Live stores no endpoint and never calls the worker: the worker reports, it is not called.
+
+## Parity across surfaces (S5/S6)
+
+Every client surface reaches the same Live routes; what differs is which
+capabilities each surface can press or read. The matrix below is the record
+(item 31): a cell names the mechanism, `—` means the surface does not carry
+that capability by design, and the two known gaps are listed after it.
+
+| Capability | Where it works | How |
+|---|---|---|
+| Pause / resume | Stream page, Dock | `POST .../control {control:'pause'}` (Dock via Codes `agent-view`); the desk and the task service read `paused`/`paused_by` in the state poll and stop at the next safe point |
+| Curtain | Stream page, Dock, desk | The control raises it; the desk may set it (`POST /:id/curtain`) and reads `curtain.up`; viewers see the private screen |
+| Mute | Stream page, Dock | The control mutes the voice; the desk stops speaking within a second of the polled `muted` |
+| End | Stream page, Dock | The control ends the stream and the co-pilot reading; the task may run on off camera |
+| Wipe (S6) | Stream page, Dock | `POST .../control {control:'wipe'}` (live chatplays only, else 409) returns its own `wipe_request_id` and starts a pending request. A desk with the current publish ticket reads its private one-use `wipe_receipt` through `/state` and echoes it only after the reset in `POST .../plays/queue`. Only that current receipt completes the wipe; owners, lists and queue responses never receive it. |
+| Ticket revoke (kill switch) | Publisher API only | `DELETE /:id/ticket` (the owner's session counts as publisher): revokes every publish ticket and ends the WHIP session at once; no button on any surface |
+| Declare digest-ready | Codes / Actor task service | `POST /:id/copilot {ready:true}` with the publish token; Live refuses copilot mode until then (422) |
+| Read the room digest | Codes / Actor task service | Chat `chat.agent-digest@1`: newest 10 items / 1,500 chars, inside the fixed untrusted frame. The desk does not read it (`lines` in its state poll are the voice lines) |
+| Post answer / poll / credit | Codes / Actor task service | Chat `chat.agent-poll@1` (2–4 options, 30–120 s) and digest posts, as the room's agent identity; polls and answers arrive as chat lines for viewers |
+| Viewer surface | Embedded viewer + chat | Sees the curtain/pause overlays and the agent's lines; carries no controls by design |
+
+Known gaps, recorded so they are not rediscovered as surprises:
+
+- **Wipe is pressed from the Dock, confirmed by the desk.** The Dock shows Wipe
+  only for a live chatplays stream, bound to the stream on screen; Codes refuses
+  a changed, ended or non-chatplays target, and Live stamps `wiped_at` only when
+  the publishing desk echoes the current receipt back. The Dock can confirm
+  its own accepted request when a poll for that same stream has its public
+  `wipe_request_id`, a null `wipe_requested_at` and a non-null `wiped_at`. A different
+  id is not proof of completion, and a second press replaces the pending request.
+  Ending a stream or leaving chatplays drops any still-pending request. The
+  Contracts desk state (`agent-stream-state.v3`) carries the receipt; owner state
+  has only the public wipe fields.
+- **Ticket revoke has no button anywhere.** `DELETE /:id/ticket` is the
+  publisher API (the owner's session counts as publisher): it revokes every
+  publish ticket and ends the WHIP session at once. The owner-facing kill on
+  every UI surface is the End control, which ends the stream and (the desk
+  being ended) its session; revoke additionally answers the case where the
+  desk itself must be cut off mid-session by the owner or the service.
