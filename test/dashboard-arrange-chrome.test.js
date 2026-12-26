@@ -106,7 +106,7 @@ app.use((req, res) => {
 });
 const server = http.createServer(app);
 
-const ID = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', scenes: 'dash-card-scenes' };
+const ID = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', stream: 'dash-card-stream-source', scenes: 'dash-card-scenes' };
 /** The default layout with `order` top to bottom (one column, no gaps), then `change`. */
 function layoutOf(order, change = () => {}) {
     const l = uiLayout.applyDefaults(CATALOG, 'computer');
@@ -190,9 +190,9 @@ const entry = (l, id) => l.parts.find((p) => p.id === id);
         await p.close();
 
         // ── 2. A saved layout: Alerts first, Chat at half opacity with its label off and four cells tall.
-        store.set(user, layoutOf(['alerts', 'guide', 'chat', 'viewers', 'scenes'], (l) => {
+        store.set(user, layoutOf(['alerts', 'guide', 'chat', 'viewers', 'scenes', 'stream'], (l) => {
             Object.assign(entry(l, 'chat').style, { opacity: 0.5, label: false });
-            entry(l, 'chat').place.h = 6; entry(l, 'viewers').place.y = 10; entry(l, 'scenes').place.y = 12;
+            entry(l, 'chat').place.h = 6; entry(l, 'viewers').place.y = 10; entry(l, 'scenes').place.y = 12; entry(l, 'stream').place.y = 14;
         }));
         p = await fresh();
         const drawn = async () => p.evaluate(`(() => { const c = document.getElementById('${ID.chat}'), hd = c.querySelector('h3');
@@ -329,7 +329,7 @@ const entry = (l, id) => l.parts.find((p) => p.id === id);
 
         // c) A Reset answered 502 (Network failed): the outcome is not known, so it stays pending and shown, is sent
         //    again, and lands. Before, it was dropped and the tab went back to the Save.
-        store.set(user, layoutOf(['guide', 'chat', 'viewers', 'alerts', 'scenes'], (l) => { entry(l, 'alerts').visible = false; }));
+        store.set(user, layoutOf(['guide', 'chat', 'viewers', 'alerts', 'stream', 'scenes'], (l) => { entry(l, 'alerts').visible = false; }));
         log.length = 0;
         p = await fresh();
         assert.ok(await p.evaluate(`document.getElementById('${ID.alerts}').hidden`));

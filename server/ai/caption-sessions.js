@@ -65,7 +65,10 @@ function wavBuffer(pcm) {
 
 function createCaptionSessions(opts) {
     const o = opts || {};
-    const transcribeDetailed = o.transcribeDetailed || ((file, t) => require('./transcribe').transcribeWavDetailed(file, { live: true, language: (t && t.language) || 'en' }));
+    // The session key is the stream id (broadcast-server.js): it is the stream's turn on the live lane, shared with the
+    // rolling transcript of the same stream, so one stream never holds two live decodes at once (12-19). Each window
+    // decodes in the session's channel language (plan 67).
+    const transcribeDetailed = o.transcribeDetailed || ((file, t) => require('./transcribe').transcribeWavDetailed(file, { live: true, streamKey: t && t.key, language: (t && t.language) || 'en' }));
     const languageFor = o.languageFor || ((owner) => require('./transcribe').speechLanguage(owner));
     const windowMs = o.windowMs > 0 ? o.windowMs : DEFAULT_WINDOW_MS;
     const windowSamples = Math.round(SAMPLE_RATE * windowMs / 1000);
@@ -135,7 +138,7 @@ function createCaptionSessions(opts) {
                     fs.mkdirSync(dir, { recursive: true });
                     file = path.join(dir, `${safeKey(key)}-s${s.id}-${job.n}.wav`);
                     fs.writeFileSync(file, wavBuffer(job.pcm));
-                    const r = await transcribeDetailed(file, { language });
+                    const r = await transcribeDetailed(file, { language, key });
                     const said = r && verifiedLang(r.language);   // what the runner decoded in, not what was asked
                     const engineMs = Date.now() - began;
                     s.stats.windowsDone++;
@@ -237,8 +240,14 @@ function createCaptionSessions(opts) {
     };
 }
 
+/* A cue's language: a language subtag and at most one more, and that one well-formed BCP 47
+ * (extlang, script, region or variant), so a malformed tag such as 'en-12' is left off. */
+const CUE_LANG = /^[a-z]{2,3}(?:-(?:[a-z]{2,4}|\d{3}|[a-z0-9]{5,8}|\d[a-z0-9]{3}))?$/i;
+
 /** A cue from the studio (browser engines) made safe to relay: bounded text and stamps,
- *  a plain engine tag. Returns null for nothing worth showing. */
+ *  a plain engine tag, and its language when the tag is a plain BCP 47 shape (lower-cased;
+ *  anything else is left off, so viewers read it as unknown). Returns null for nothing
+ *  worth showing. */
 function sanitizeCue(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const text = String(raw.text || '').replace(/\s+/g, ' ').trim().slice(0, 500);
@@ -249,7 +258,8 @@ function sanitizeCue(raw) {
     if (!Number.isFinite(t1) || t1 <= t0) t1 = t0 + 4000;
     if (t1 - t0 > 30000) t1 = t0 + 30000;
     const engine = typeof raw.engine === 'string' && /^[a-z0-9_-]{1,32}$/i.test(raw.engine) ? raw.engine : 'browser';
-    return { text, final: true, engine, t0_ms: Math.round(t0), t1_ms: Math.round(t1) };
+    const lang = typeof raw.lang === 'string' && CUE_LANG.test(raw.lang) ? raw.lang.toLowerCase() : null;
+    return { text, final: true, engine, t0_ms: Math.round(t0), t1_ms: Math.round(t1), ...(lang ? { lang } : {}) };
 }
 
 /** Fixed-window limiter for relayed cues (a stuck engine must not flood viewers). */

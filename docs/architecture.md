@@ -257,7 +257,9 @@ auto-renew, renewal failed, ended).
 OpenVibe.Tips posts its own chat lines to OpenVibe.Chat, so a tip it settled (from openvibe.tips, or on a streamer's own
 PowerChat through Billing) reaches Live only as `tips.interaction.ready` ([server/tips/tips-events.js](../server/tips/tips-events.js)):
 Live reads Tips' view of it (`tips.interaction.get`: the public name, no amount when hidden), records it in `channel_tips`
-and advances the channel's donation goal. Live's own donations (origin `billing`) are left alone.
+and advances the channel's donation goal. Live's own donations (origin `billing`) are left alone. With
+`LIVE_POWERCHAT_TIPS=1` (off by default) a tip paid on OpenVibe.Tips also goes to the creator's PowerChat overlay with
+`externalId` `tips:<interaction id>`, and with no amount when the supporter hid it; a tip paid on PowerChat is not sent back.
 
 #### Media outcomes over Events
 

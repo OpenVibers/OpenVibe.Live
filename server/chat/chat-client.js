@@ -307,6 +307,8 @@ module.exports = {
     stats,
     /** opts.prepare: see request(); the AI viewers re-check Chat's voice there before every attempt. */
     message: async (body, opts = {}) => await send('messages', body, '/internal/chat/messages', false, null, opts),
+    /** { ok, status, data, terminal }: lets a caller tell Chat's acknowledged id from a final refusal or a retryable failure. */
+    messageOutcome: async (body, opts = {}) => await send('messages', body, '/internal/chat/messages', true, null, opts),
     event: async (body) => await send('events', body),
     eventOutcome: async (body) => await send('events', body, '/internal/chat/events', true),
     /** One bounded attempt (no retry/backoff loop) for a durable queue that owns its own scheduling. */

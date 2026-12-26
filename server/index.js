@@ -579,15 +579,17 @@ app.use('/api/vods/clips', uploadLimiter);
 // ── Ban page + owner exemption ───────────────────────────────
 const escBanHtml = (t) => String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const DEFAULT_BAN_REASON = 'Repeated disrespect toward the owner of this site. Permanent.';
+// Ban enforcement runs on every request, including side-effect-free GET/HEAD reads (e.g. Media's transcript alias):
+// the identity is resolved read-only, so it never creates/links an account or touches an API token's last_used_at.
 /** The signed-in user for an HTTP request (token cookie / Bearer / API token), null for none; throws when it could not be read. */
 async function readRequestUser(req) {
-    const { extractToken, verifyToken, resolveNetworkUser, authenticateApiToken } = require('./auth/auth');
+    const { extractToken, verifyToken, resolveNetworkUserReadOnly, authenticateApiTokenReadOnly } = require('./auth/auth');
     const token = extractToken(req);
     if (!token) return null;
-    const apiUser = await authenticateApiToken(token);
+    const apiUser = await authenticateApiTokenReadOnly(token);
     if (apiUser) return apiUser;
     const decoded = await verifyToken(token);
-    return decoded ? await resolveNetworkUser(decoded) : null;
+    return decoded ? await resolveNetworkUserReadOnly(decoded) : null;
 }
 /** Resolve the signed-in user for an HTTP request, cached per request; a read that fails counts as signed out. */
 async function banRequestUser(req) {
@@ -862,16 +864,11 @@ app.post('/internal/openre-events', require('./openre/mirror').webhookHandler);
 
 // Internal (server-to-server) routes — allow openvibe.network to call into this service
 // Summary numbers for the Network's navigation service (ordering sites by real use).
-// A service token with live.analytics.read (loopback only); returns totals, never rows.
+// A service token with live.analytics.read (loopback only); totals and opt-in aggregate daily counts, never raw events.
 // The window's totals from the daily rollups, one computation per window per 10 minutes (./analytics/summary-cache).
-const { createSummaryCache, rollupSummary } = require('./analytics/summary-cache');
-const analyticsSummary = createSummaryCache(async (days) => ({ summary: await rollupSummary(db.getDb(), { days }) }));
-app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), async (req, res) => {
-    try {
-        const days = Math.min(parseInt(req.query.days, 10) || 7, 90);
-        res.json({ ok: true, summary: await analyticsSummary(days) });
-    } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
-});
+const { createSummaryCache, rollupSummary, createSummaryHandler } = require('./analytics/summary-cache');
+const analyticsSummary = createSummaryCache((days) => rollupSummary(db.getDb(), { days, daily: true }));
+app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), createSummaryHandler(analyticsSummary));
 
 // OpenVibe.Chat reads Live data and asks for side effects here, with Network service tokens
 // (server/chat/live-context-routes.js); mounted before the X-Internal-Key routes below.
@@ -997,6 +994,20 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
 app.use('/api/comments', commentRoutes);
+// Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
+require('./streaming/capabilities').mountAdminCapabilities(app, {
+    config,
+    contracts: require('openvibe-contracts'),
+    requireAuth,
+    requireAdmin: permissions.requireAdmin,
+    readRuntime: () => ({
+        drill: drill.enabled,
+        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
+        broadcast: !!broadcastServer.wss,
+        whip: whipHandler.available === true,
+        rtmp: rtmpServer.hasIngestListener(),
+    }),
+});
 app.use('/api/admin/openre', require('./openre/routes'));
 // The Rundown's episode pictures: owner-only settings before the general admin router (which also serves /api/admin).
 app.use('/api/admin/rundown', require('./rundown/admin').router);

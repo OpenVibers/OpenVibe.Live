@@ -49,6 +49,8 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
         assert.deepEqual(asked.sort(), [11, 22], 'the language is asked once per session, for its owner');
         assert.ok(decoded.every((o) => o.live === true), 'the live lane still decodes captions');
         assert.deepEqual(decoded.map((o) => o.language).sort(), ['es', 'es', 'fr'], 'each window decodes in its channel language');
+        // Both at once (#1612 on #1711): the window holds its own stream's turn on the live lane and keeps its language.
+        assert.deepEqual(decoded.map((o) => `${o.streamKey}:${o.language}`).sort(), ['a:es', 'a:es', 'b:fr'], 'each window decodes on its stream\'s turn, in its channel language');
         assert.deepEqual(es.map((c) => c.lang), ['es', 'es'], 'stream a: Spanish cues say so');
         assert.deepEqual(fr.map((c) => c.lang), ['fr'], 'stream b: French cues say so');
         assert.strictEqual(es[0].final, true, 'the cue shape is unchanged otherwise');

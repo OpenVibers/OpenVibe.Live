@@ -125,7 +125,8 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
 
     const ON = () => { process.env.LIVE_CHAT_STREAM_ROBOT = '1'; };
     const OFF = () => { delete process.env.LIVE_CHAT_STREAM_ROBOT; };
-    const WORDS = ['forward', 'button:2', 'button:drive'];
+    // head_up and button:lookleft are camera words (server/bot/chat-look.js): they follow the same robot and fail closed alike.
+    const WORDS = ['forward', 'button:2', 'button:drive', 'head_up', 'button:lookleft'];
     const nothingSent = async (body, why) => {
         for (const command of WORDS) {
             const { r, sent: s } = await only({ ...body, command });
@@ -168,6 +169,17 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             const { r, sent: s } = await only({ stream_id: live.B, command: 'button:drive' });
             assert.strictEqual(r.body.result, 'join', JSON.stringify(r.body));
             assert.deepStrictEqual(s, [[SHRIMP, 'queue', 'join']]);
+        });
+
+        await check('switch on: a camera word points the head of that stream\'s robot only', async () => {
+            let { r, sent: s } = await only({ stream_id: live.B, command: 'head_up' });
+            assert.deepStrictEqual(r.body, { ok: true, result: 'ack' });
+            assert.deepStrictEqual(s, [[SHRIMP, 'actuator', { name: 'head', value: 1 }]], 'the game stream\'s robot, not the channel\'s');
+            ({ r, sent: s } = await only({ stream_id: live.B, command: 'button:lookleft' }));
+            assert.deepStrictEqual(r.body, { ok: true, result: 'ack' });
+            assert.deepStrictEqual(s, [[SHRIMP, 'stage', 'lookleft'], [SHRIMP, 'actuator', { name: 'pan', value: -1 }]], 'its stage first, then its head');
+            ({ sent: s } = await only({ stream_id: live.A, command: 'button:lookleft' }));
+            assert.deepStrictEqual(s, [[LOOI, 'stage', 'lookleft'], [LOOI, 'actuator', { name: 'pan', value: -1 }]], 'the other stream: the channel\'s robot');
         });
 
         await check('switch on: a slot robot the owner does not own sends nothing (fails closed)', async () => {

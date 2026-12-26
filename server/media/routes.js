@@ -243,12 +243,14 @@ router.post('/request', requireAuth, async (req, res) => {
             userId: req.user.id,
             username,
             input: req.body.input,
+            apiToken: req.authSource === 'api_token',
         });
 
         const remaining = await require('../monetization/wallet-client')
             .balanceForToken(require('../auth/auth').extractToken(req)).catch(() => null);
         res.status(201).json({ request, remaining: remaining ?? 0 });
     } catch (err) {
+        if (err && err.code === 'api_token_refused') return res.status(403).json({ error: err.message, code: err.code });
         res.status(400).json({ error: err.message || 'Failed to add request' });
     }
 });
