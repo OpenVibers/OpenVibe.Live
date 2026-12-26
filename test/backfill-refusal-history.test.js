@@ -13,6 +13,11 @@
  *   - A state read that fails leaves the run for later: nothing is cut and nothing is overwritten.
  *   - A history add that fails keeps the earlier run and the failed run in the state, and the next run adds them
  *     (first-history-append-failure).
+ *   - Two runs that read the same state, one whose add fails and one whose add works and writes its state last: the
+ *     failed run stays owed and the next run adds it (concurrent-failed-and-successful-append).
+ *   - Two runs that both read the same owed run add it once (concurrent-owed-run-added-once).
+ *   - A run of the release before that stores its state while a run is under way is owed, not written over
+ *     (previous-release-run-mid-run-kept).
  *   - The list keeps the last 120 runs; a broken list does not break the audit.
  *
  *   node test/backfill-refusal-history.test.js
@@ -101,11 +106,12 @@ console.warn = () => {};
     assert.strictEqual(await autoClip.backfillVodClips({ limit: 3, force: true }), 1, 'run 1 cuts the good moment');
     let h = await history();
     assert.strictEqual(h.length, 2, 'the earlier run starts the list, then run 1');
-    assert.deepStrictEqual(h[0], { at: earlier, made: 0, rejected: { weak: 2 } }, 'the earlier run is kept as counts');
+    assert.deepStrictEqual(h[0], { at: earlier, made: 0, rejected: { weak: 2 }, id: `prev-${earlier}` }, 'the earlier run is kept as counts');
     assert.strictEqual(h[1].made, 1);
     assert.deepStrictEqual(h[1].rejected, { duplicate: 1, weak: 1 }, 'run 1 counts a weak and a duplicate refusal apart');
-    assert.ok(h.every((r) => Object.keys(r).sort().join() === 'at,made,rejected' && Object.values(r.rejected).every(Number.isInteger)),
-        'the list keeps counts, not VOD ids');
+    assert.ok(h.every((r) => Object.keys(r).sort().join() === 'at,id,made,rejected' && Object.values(r.rejected).every(Number.isInteger)),
+        'the list keeps counts and a run id, not VOD ids');
+    assert.notStrictEqual(h[1].id, h[0].id);
 
     // Run 2: another weak one and another repeat, while the previous release (deploys keep it working beside the new
     // one for a while, and --rollback brings it back) ends a run in the middle. It writes the state whole, exactly as
@@ -250,6 +256,108 @@ console.warn = () => {};
     assert.deepStrictEqual(h.map((r) => r.rejected), [...stored.map((r) => r.rejected), { weak: 1 }, {}, {}], 'the list, then both failed runs and the third, each once');
     after = await state();
     assert.ok(after.seed === undefined && after.unrecorded === undefined, 'and the state owes nothing');
+
+    // Gates for the overlap cases: hold a write until the test opens it.
+    const gate = () => { let open; let reached; const opened = new Promise((r) => { open = r; }); const at = new Promise((r) => { reached = r; }); return { open, opened, reached, at }; };
+    const realMerge = db.mergeState;
+    // The run's last state write, whichever form it takes (a whole setState before this fix, mergeState now).
+    const holdStateWrite = (g) => {
+        let used = false;
+        const hold = (write) => async (...args) => {
+            if (used || args[0] !== 'auto_clip_backfill') return write(...args);
+            used = true; g.reached(); await g.opened;
+            return write(...args);
+        };
+        db.setState = hold(realSet);
+        if (realMerge) db.mergeState = hold(realMerge);
+    };
+    const restore = () => { db.setState = realSet; db.appendStateList = realAppend; if (realMerge) db.mergeState = realMerge; };
+    const fromRelease = async () => {
+        await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: earlier, lastMade: 0, lastRejected: { weak: [700, 701] }, skip: [700, 701] }));
+        await db.deleteState('auto_clip_backfill_runs');
+    };
+
+    // concurrent-failed-and-successful-append: A and B both read L before either writes. A's history add fails, B's
+    // works ([L, B]), A stores its run as owed, and B writes the state it prepared last. A must stay owed: the next
+    // run adds it, and the state then owes nothing.
+    picks[910] = { offset: 175, title: 'Bus Stop', desc: 'Someone waits at a bus stop in light rain and reads the timetable out loud', speech: 'the next one is in twelve minutes', evidence: thin };
+    await fromRelease();
+    {
+        const aAdd = gate();
+        const bWrite = gate();
+        let calls = 0;
+        db.appendStateList = async (...args) => {
+            calls++;
+            if (calls === 1) { aAdd.reached(); await aAdd.opened; throw new Error('connection reset'); }   // A
+            return realAppend(...args);                                                                    // B, then the next run
+        };
+        try {
+            listed = [vod(910, await mkStream())];             // A refuses one weak moment
+            const a = autoClip.backfillVodClips({ limit: 3, force: true });
+            await aAdd.at;                                     // A has read L and holds its add
+            listed = [];                                       // B refuses nothing
+            holdStateWrite(bWrite);
+            const b = autoClip.backfillVodClips({ limit: 3, force: true });
+            await bWrite.at;                                   // B has added [L, B] and holds its state write
+            db.setState = realSet; if (realMerge) db.mergeState = realMerge;   // A's own state write goes through
+            aAdd.open();
+            await a;                                           // A's add failed, its run is stored as owed
+            const mid = await state();
+            assert.ok(Array.isArray(mid.unrecorded) && mid.unrecorded.some((r) => r.rejected.weak === 1), 'A stored its run as owed');
+            bWrite.open();
+            await b;                                           // B's state written last
+            assert.ok((await state()).skip.includes(910), 'A\'s skip survives B\'s later write');
+            await autoClip.backfillVodClips({ limit: 3, force: true });   // the next run
+        } finally { restore(); }
+        h = await history();
+        assert.deepStrictEqual(h.map((r) => r.rejected), [{ weak: 2 }, {}, { weak: 1 }, {}], 'concurrent-failed-and-successful-append: [L, B, A, next], each once');
+        after = await state();
+        assert.ok(after.seed === undefined && after.unrecorded === undefined, 'and the state owes nothing');
+    }
+
+    // concurrent-owed-run-added-once: a state that owes run P (an earlier failed add), and two runs that both read it
+    // before either adds. Both adds carry P: the list holds it once, and the state owes nothing after both.
+    {
+        const P = { at: now - 5 * HOUR, made: 0, rejected: { duplicate: 3 }, id: 'owed-p' };
+        await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: now - 5 * HOUR, lastMade: 0, lastRejected: {}, skip: [], runs: 1, unrecorded: [P] }));
+        await setHistory([]);
+        const both = gate();
+        let waiting = 0;
+        db.appendStateList = async (...args) => { if (++waiting === 2) both.open(); await both.opened; return realAppend(...args); };
+        try {
+            listed = [];
+            await Promise.all([autoClip.backfillVodClips({ limit: 3, force: true }), autoClip.backfillVodClips({ limit: 3, force: true })]);
+        } finally { restore(); }
+        h = await history();
+        assert.strictEqual(h.filter((r) => r.id === 'owed-p').length, 1, 'concurrent-owed-run-added-once: P once');
+        assert.strictEqual(h.length, 3, 'P and the two runs');
+        after = await state();
+        assert.ok(after.unrecorded === undefined, 'nothing is owed after both');
+    }
+
+    // previous-release-run-mid-run-kept: the release before stores its own run (lastRejected, no mark) after a run of
+    // this release last read the state and before it writes it. That run is in no list: the later write keeps it owed
+    // and the next run adds it.
+    {
+        await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: now - HOUR, lastMade: 0, lastRejected: {}, skip: [], runs: 1 }));
+        await setHistory([]);
+        let first = true;
+        db.appendStateList = async (...args) => {
+            if (first) { first = false; await realSet('auto_clip_backfill', JSON.stringify({ updated_at: now - 1000, lastMade: 0, lastRejected: { explicit: [800] }, skip: [800] })); }
+            return realAppend(...args);
+        };
+        picks[911] = { offset: 185, title: 'Window', desc: 'A window shows a grey street where a cyclist passes slowly in the drizzle', speech: 'it never stops raining here', evidence: thin };
+        try {
+            listed = [vod(911, await mkStream())];
+            await autoClip.backfillVodClips({ limit: 3, force: true });
+            listed = [];
+            await autoClip.backfillVodClips({ limit: 3, force: true });
+        } finally { restore(); }
+        h = await history();
+        assert.deepStrictEqual(h.map((r) => r.rejected), [{ weak: 1 }, { explicit: 1 }, {}], 'previous-release-run-mid-run-kept: this run, the release before\'s, the next');
+        after = await state();
+        assert.ok(after.unrecorded === undefined && after.skip.includes(800) && after.skip.includes(911), 'owed nothing, both skips kept');
+    }
 
     await db.run("DELETE FROM app_state WHERE key IN ('auto_clip_backfill', 'auto_clip_backfill_runs', 'auto_clip_log')");
     registry._reset();

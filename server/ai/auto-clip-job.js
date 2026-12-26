@@ -15,6 +15,7 @@
  * Fuses chat velocity + AI scene notes + audio transcript, and degrades gracefully when AI is
  * off (a much stronger chat spike is then required).
  */
+const crypto = require('node:crypto');
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
 const aiService = require('./ai-service');
@@ -228,22 +229,22 @@ const _counts = (rejected) => {
     }
     return out;
 };
-// What a stored state still owes the run history: `seed`, the entries that start a list not stored yet, and `runs`,
-// the runs that are in no list yet. A state from before the list (no `runs` mark) owes its own run as the seed (its
-// lastRejected, when it has one). A state this release wrote says so (`runs: 1`): its run was added to the list before
-// that state was written (a run adds itself first), so it owes nothing more, unless that add failed. Then the state
-// carries what the history still lacks (`seed`: the earlier run of a list that was never started; `unrecorded`: the
-// run that wrote it and any before it that were not added either) and the next run adds them with its own, so a
-// history write that fails once loses neither the earlier run nor the one that could not add itself.
+// The runs a stored state owes the run history, oldest first. A state from before the list (no `runs` mark: the
+// release before writes it) owes its own run, when it says one (lastRejected), with the id `prev-<its time>`. A state
+// this release wrote says so (`runs: 1`): its run was added to the list before that state was written (a run adds
+// itself first), so it owes nothing more, unless that add failed. Then it keeps the runs not added (`unrecorded`: the
+// run that wrote it and any before it that were not added either), and the next run adds them before itself, so a
+// history write that fails loses no run. Every entry has an id and the list takes an id only once, so two runs that
+// both add the same owed run (two runs at once from one state) add it once.
 const _validRun = (r) => !!r && typeof r === 'object' && Number(r.at) > 0;
+const _runKey = (r) => (r && r.id ? `id:${r.id}` : JSON.stringify(r));
 function _owedRuns(state) {
-    if (!state || typeof state !== 'object') return { seed: [], runs: [] };
+    if (!state || typeof state !== 'object') return [];
     if (!state.runs) {
-        const seed = state.lastRejected && Number(state.updated_at) > 0 ? [{ at: Number(state.updated_at), made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected) }] : [];
-        return { seed, runs: [] };
+        const at = Number(state.updated_at);
+        return state.lastRejected && at > 0 ? [{ at, made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected), id: `prev-${at}` }] : [];
     }
-    const list = (v) => (Array.isArray(v) ? v.filter(_validRun) : []).slice(-BACKFILL_RUNS_KEPT);
-    return { seed: list(state.seed), runs: list(state.unrecorded) };
+    return (Array.isArray(state.unrecorded) ? state.unrecorded.filter(_validRun) : []).slice(-BACKFILL_RUNS_KEPT);
 }
 // The stored state. A read that fails throws (an empty answer would wipe the skip list and the run history at the
 // next write); a value that is not JSON is unusable either way and counts as empty.
@@ -382,16 +383,25 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
     const mergedSkip = [...new Set([...(latest.skip || []), ...(prev.skip || []), ...newSkip])].slice(-2000);
     const now = Date.now();
     // The run is added to the list before the state is written: until then the stored state is still the earlier run's
-    // (or another run's that has already added itself, and says so), so a run beside this one that starts the list
-    // seeds it from the earlier run, never from this one. Runs an earlier failed add left owing go in first, in order.
+    // (or another run's that has already added itself, and says so), so a run beside this one never counts this one
+    // as owed. Runs the state still owes (the release before's run, or runs an earlier failed add left) go in first.
     const owed = _owedRuns(latest);
-    const added = [...owed.runs, { at: now, made, rejected: _counts(rejected) }].slice(-BACKFILL_RUNS_KEPT);
+    const added = [...owed, { at: now, made, rejected: _counts(rejected), id: crypto.randomBytes(8).toString('hex') }].slice(-BACKFILL_RUNS_KEPT);
     let recorded = false;
-    try { await db.appendStateList(BACKFILL_RUNS_SETTING, added, BACKFILL_RUNS_KEPT, owed.seed); recorded = true; }
+    try { await db.appendStateList(BACKFILL_RUNS_SETTING, added, BACKFILL_RUNS_KEPT); recorded = true; }
     catch (e) { console.warn('[AutoClip] backfill run not added to the run history, kept for the next run:', e.message); }
-    const summary = { updated_at: now, lastMade: made, lastRejected: rejected, skip: mergedSkip, runs: 1 };
-    if (!recorded) { if (owed.seed.length) summary.seed = owed.seed; summary.unrecorded = added; }
-    try { await db.setState(BACKFILL_SETTING, JSON.stringify(summary)); } catch { /* */ }
+    // The state is written on top of what is stored at that moment, under its lock, not over it: a run that ended
+    // beside this one may have stored runs it could not add (or the release before its own run) and skips after this
+    // run last read, and they stay owed. Only the runs this run has just added leave; its own stay when its add failed.
+    try {
+        await db.mergeState(BACKFILL_SETTING, (cur) => {
+            const done = new Set(added.map(_runKey));
+            const stillOwed = _owedRuns(cur).filter((r) => !done.has(_runKey(r)));
+            const unrecorded = [...stillOwed, ...(recorded ? [] : added)].slice(-BACKFILL_RUNS_KEPT);
+            const skip = [...new Set([...(Array.isArray(cur.skip) ? cur.skip : []), ...mergedSkip])].slice(-2000);
+            return { updated_at: now, lastMade: made, lastRejected: rejected, skip, runs: 1, ...(unrecorded.length ? { unrecorded } : {}) };
+        });
+    } catch (e) { console.warn('[AutoClip] backfill state not written:', e.message); }
     const why = Object.entries(rejected).map(([reason, ids]) => `${ids.length} ${reason.replace(/_/g, ' ')} (VOD ${ids.join(', ')})`).join(', ');
     if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped${why ? `: ${why}` : ''}`);
     return made;
