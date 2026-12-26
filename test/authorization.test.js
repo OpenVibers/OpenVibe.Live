@@ -188,12 +188,64 @@ async function check(name, fn) {
         assert.strictEqual(t('DELETE', '/api/vods/3', ['stream']), true);
         assert.strictEqual(t('POST', '/api/chat/send', ['chat']), true);
         assert.strictEqual(t('GET', '/api/auth/stream-key', ['read']), false);
+        // Every path spelling the router accepts must hit the same staff/credential refusal:
+        // case, percent-encoding, doubled slashes and dot segments cannot smuggle a token past.
+        for (const spelling of ['/API/ADMIN/users', '/api/Admin/users', '/%61pi/admin/users', '/api//admin/users', '//api/admin/users', '/api/./admin/users', '/api/x/../admin/users', '/api/admin/ai/explorer/1%2F..%2F..%2F..%2F..%2Fx']) {
+            assert.strictEqual(t('GET', spelling, ['read', 'stream', 'chat']), false, spelling);
+        }
+        assert.strictEqual(t('POST', '/API/FUNDS/cashout', ['stream', 'chat']), false);
+        // An encoded slash stays inside its segment (Express routes it as a parameter: parseInt('42/../../../../x') is 42),
+        // so `%2F..` cannot climb out of a refused prefix into a scope the token holds.
+        assert.strictEqual(t('POST', '/api/admin/ai/viewers/42%2F..%2F..%2F..%2F..%2Fchat/stop', ['chat']), false);
+        assert.strictEqual(t('POST', '/api/funds/x%2F..%2F..%2Fchat/send', ['chat', 'stream']), false);
+        assert.strictEqual(t('DELETE', '/api/auth/tokens/1%2F..%2F..%2F..%2Fchat', ['chat', 'stream']), false);
+        assert.strictEqual(t('GET', '/api/auth/tokens/1%2F..%2F..%2F..%2Fstreams', ['read']), false);
+        // ...nor carry a write from the area its scope covers into another one.
+        assert.strictEqual(t('POST', '/api/chat/x%2F..%2F..%2Fstreams/1', ['chat']), false);
+        assert.strictEqual(t('POST', '/api/chat/send', ['chat']), true);
+        assert.strictEqual(t('POST', '/api/%63hat/send', ['chat']), true, 'a benign encoded spelling still routes by its scope');
+        // An absolute-form target (`GET http://host/api/admin/... HTTP/1.1`) is routed by Express by its path, so the gate
+        // weighs that path, not the string `http://host/...`.
+        for (const spelling of ['http://evil/api/admin/ai/explorer/42', 'HTTP://evil/API/ADMIN/users', 'https://x:1/api/funds/cashout?y=1', 'http:/api/admin/users', 'http://e\\api\\admin\\users', 'http://evil/api/auth/tokens/1%2F..%2F..%2F..%2Fstreams']) {
+            assert.strictEqual(t('GET', spelling, ['read', 'stream', 'chat']), false, spelling);
+        }
+        assert.strictEqual(t('POST', 'http://evil/api/admin/ai/viewers/42/stop', ['chat', 'stream']), false);
+        assert.strictEqual(t('POST', 'http://evil/api/chat/x%2F..%2F..%2Fstreams/1', ['chat']), false);
         // Restream places are bought and stopped under /api/restream, which stream tokens may write.
         assert.strictEqual(t('POST', '/api/restream/places/buy', ['read', 'stream', 'chat']), false);
         assert.strictEqual(t('POST', '/api/restream/places/stop', ['read', 'stream', 'chat']), false);
         assert.strictEqual(t('POST', '/api/restream/places/buy?x=1', ['stream']), false);
         assert.strictEqual(t('GET', '/api/restream/places', ['read']), true);
         assert.strictEqual(t('POST', '/api/restream/destinations', ['stream']), true);
+        // ...and no other spelling of those two money paths gets a stream token past the refusal.
+        for (const spelling of ['/API/RESTREAM/places/buy', '/api/restream/%70laces/stop', '/api//restream/places/buy', '/api/restream/./places/buy', '/api/restream/x/../places/stop', 'http://evil/api/restream/places/buy']) {
+            assert.strictEqual(t('POST', spelling, ['read', 'stream', 'chat']), false, spelling);
+        }
+    });
+
+    await check('API tokens: the gate sees the path Express routes an absolute-form request by', async () => {
+        const express = require('express');
+        const net = require('net');
+        const probe = express();
+        const gated = [];
+        probe.use((req, res, next) => { gated.push(auth.apiTokenAllows(req, ['read'])); next(); });
+        probe.get('/api/admin/ai/explorer/:id', (req, res) => res.send(`explorer ${parseInt(req.params.id, 10)}`));
+        probe.use((req, res) => res.status(404).send('none'));
+        const srv = await new Promise((resolve) => { const s = probe.listen(0, '127.0.0.1', () => resolve(s)); });
+        const send = (target) => new Promise((resolve, reject) => {
+            const sock = net.connect(srv.address().port, '127.0.0.1', () => sock.write(`GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+            let data = '';
+            sock.on('data', (c) => { data += c; });
+            sock.on('end', () => resolve(data.split('\r\n\r\n').slice(1).join('\r\n\r\n')));
+            sock.on('error', reject);
+        });
+        try {
+            for (const target of ['http://evil/api/admin/ai/explorer/42', '/api/admin/ai/explorer/42%2F..%2F..%2F..%2F..%2Fx']) {
+                gated.length = 0;
+                assert.strictEqual(await send(target), 'explorer 42', `${target} reaches the staff route`);
+                assert.deepStrictEqual(gated, [false], `${target}: a read token is refused`);
+            }
+        } finally { srv.close(); }
     });
 
     // Every way Live reaches money, counted: none of them may run for a bot's token.
