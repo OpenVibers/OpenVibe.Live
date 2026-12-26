@@ -55,16 +55,31 @@ test('speech anchors are name-free phrases the sanitized transcript still contai
         const at = owner.events.filter((e) => e.type === m.type && e.at_ms === m.at_ms);
         assert.ok(m.anchors.every((a) => at.some((e) => spoken(e).includes(' ' + tokens(a) + ' '))),
             m.id + ' anchors must be words the published transcript keeps');
-        assert.ok(m.anchors.every((a) => !/\b(?:george|john)\b/i.test(a) && !/\[person\]/.test(a)), m.id + ' anchors must not carry a name');
+        assert.ok(m.anchors.every((a) => !/\[person\]/.test(a)), m.id + ' anchors must not carry a redaction');
     }
+    assert.deepEqual(owner.big_moments.map((m) => [m.id, m.anchors]), [['m1', ['hit by a bunch']], ['m2', ['hit by the mud']]],
+        'only the two approved name-free phrases are anchors');
+    for (const at of [1_102_240, 1_105_040])
+        assert.match(owner.events.find((e) => e.at_ms === at).text, /\[person\]!$/, 'the anchored transcript redacts the name');
     const mud = owner.events.find((e) => e.at_ms === 1_105_040);
-    assert.match(mud.text, /\[person\]/, 'the transcript redacts the name');
     // The reply is the sanitized transcript's own words, so it must score.
     const scored = measure(owner, [{ at_ms: 1_110_000, text: 'hit by the mud' }]).big_moment_latency;
     assert.equal(scored.moments.find((m) => m.id === 'm2').latency_ms, 1_110_000 - 1_105_040);
     const verbatim = measure(owner, [{ at_ms: 1_110_000, text: mud.text }]).big_moment_latency;
     assert.equal(verbatim.moments.find((m) => m.id === 'm2').latency_ms, 1_110_000 - 1_105_040,
         'a verbatim reply to the sanitized transcript scores');
+});
+
+test('the owner fixture keeps no personal name: a capitalised word inside a sentence is a known word or [person]', () => {
+    // Sentence-initial capitals are ordinary; inside a sentence only these non-name words may be capitalised.
+    const allowed = new Set(['AI', 'AP', 'I', "I'm", 'Yeah']);
+    const named = [];
+    for (const e of owner.events)
+        for (const sentence of e.text.split(/(?<=[.!?])\s+/))
+            for (const w of (sentence.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) || []).slice(1))
+                if (/^\p{Lu}/u.test(w) && !allowed.has(w)) named.push(e.at_ms);
+    assert.deepEqual(named, [], 'redact the name at these offsets to [person]');
+    assert.equal(owner.events.filter((e) => /\[person\]/.test(e.text)).length, 7, 'every known name is redacted');
 });
 
 test('scores lexical grounding, bot echo, silence, and reaction timing with shared rules', () => {
@@ -131,6 +146,22 @@ test('the fixed planner answers each annotated speech moment and the delivery re
     const quiet = await runReplay({ ...speech, events: speech.events.filter((e) => e.at_ms !== 100_000),
         big_moments: unit.big_moments }, { allowUnit: true });
     assert.ok(!quiet.emitted.some((l) => /knocked over/.test(l.text)), 'without the speech in context the planner does not react');
+});
+
+test('a speech moment cut by the plan cap stays open and is answered on a later pass', async () => {
+    // Four anchors heard in one pass against three plan slots: the fourth must not be marked answered unposted.
+    const said = ['the red kettle started whistling', 'my sock fell into the soup', 'the ladder just tipped over', 'the cat jumped on the keyboard'];
+    const anchors = ['kettle started whistling', 'into the soup', 'just tipped over', 'on the keyboard'];
+    const crowded = {
+        ...unit,
+        events: [...unit.events.filter((e) => e.type !== 'audio'),
+            ...said.map((text, i) => ({ at_ms: 100_000 + i * 500, end_ms: 100_400 + i * 500, type: 'transcript', text }))]
+            .sort((a, b) => a.at_ms - b.at_ms),
+        big_moments: anchors.map((a, i) => ({ id: 'm' + (i + 1), at_ms: 100_000 + i * 500, type: 'transcript', label: 'speech', anchors: [a] })),
+    };
+    const { emitted } = await runReplay(crowded, { allowUnit: true });
+    const texts = emitted.map((l) => l.text);
+    for (const a of anchors) assert.equal(texts.filter((t) => t.endsWith(' ' + a)).length, 1, a + ' is answered exactly once: ' + JSON.stringify(texts));
 });
 
 test('the owner fixture answers both speech anchors through the real engine', async () => {

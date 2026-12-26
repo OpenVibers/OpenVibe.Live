@@ -6,8 +6,8 @@ window. It has 69 transcript segments, six recorded vision descriptions, nine
 human chat messages using fixture-only aliases, and two source-backed speech
 anchors. The source recorded no audio events; `verified-empty` is not a failed
 fetch or a synthetic track. No raw recording reference, account IDs, or wall
-clock timestamps are retained. The annotated three-minute quiet window has no
-input events.
+clock timestamps are retained. Every personal name in speech is replaced by
+`[person]`. The annotated three-minute quiet window has no input events.
 
 Use the same fixture and fixed planner against each exact checkout:
 
@@ -31,5 +31,6 @@ against source annotations, not a quality judgment; this recording has two
 speech anchors and no sound cues. The anchors are name-free phrases the
 sanitized transcript still contains (a redacted name is never an anchor), and
 the fixed planner answers each one once, with a line built from its anchor,
-when that speech appears in the context the engine hands it. A missed anchored reply is reported as
+when that speech appears in the context the engine hands it. A moment that does
+not fit the plan's line cap stays open for the next pass. A missed anchored reply is reported as
 `null`, not zero latency. Test-only synthetic scenarios are never a baseline.
