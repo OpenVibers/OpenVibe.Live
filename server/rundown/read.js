@@ -241,7 +241,11 @@ async function episodesOut(rows, voter) {
 
 // The columns are qualified: the audience joins bring a second table with the same names.
 const SEGMENT_COLS = 's.id, s.stream_id, s.user_id, s.topic_id, s.start_sec, s.title, s.what, s.take, s.quip, s.score, s.quotes_json, s.mentions, s.vod_id, s.said_at';
-const EPISODE_COLS = 'r.stream_id, r.user_id, r.title, r.logline, r.recap, r.chapters_json, r.vod_id, r.minutes, r.aired_at, (SELECT p.media_url FROM rundown_pictures p WHERE p.stream_id = r.stream_id AND p.status = \'done\') AS picture_url';
+// The episode's own finished picture. A remake (or a retry after it) puts the row back to pending but keeps the last
+// stored picture, which stays shown until the new one replaces it; words that cannot be pictured show none. It is cut
+// from the stream's frames, so an NSFW stream or channel gets none, as with its thumbnail (thumbnailsFor).
+const EPISODE_COLS = 'r.stream_id, r.user_id, r.title, r.logline, r.recap, r.chapters_json, r.vod_id, r.minutes, r.aired_at, (SELECT p.media_url FROM rundown_pictures p WHERE p.stream_id = r.stream_id AND p.media_url IS NOT NULL AND p.status <> \'refused\''
+    + ' AND NOT EXISTS (SELECT 1 FROM streams st LEFT JOIN channels ch ON ch.user_id = st.user_id WHERE st.id = r.stream_id AND (COALESCE(st.is_nsfw, 0) <> 0 OR COALESCE(ch.force_nsfw, 0) <> 0))) AS picture_url';
 
 async function onAir() {
     const rows = await db.all(`SELECT s.id AS stream_id, s.user_id, s.title AS stream_title, s.is_nsfw, s.thumbnail_url,
@@ -460,7 +464,10 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
         // intersect -- exactly as effective() composes the noted state.
         const own = await visibility.ownAudience(id);
         if (own == null) return null;   // local shares lookup failed: withhold body and proof (06:42)
-        const audience = visibility.stricter(own, recheck.audience);
+        // An agent stream that is not public is Only me here, as in effective(); a failed read withholds it too.
+        const agent = await visibility.agentAudience(id);
+        if (agent == null) return null;
+        const audience = visibility.stricter(visibility.stricter(own, recheck.audience), agent);
         let members = [];
         if (audience === 'people') {
             const ownList = own === 'people' ? await visibility.memberSubjects(id) : null;
@@ -597,13 +604,20 @@ function forgetRenderedPages() {
 
 /** Staff take an item down (status hidden); a hidden topic leaves every list. */
 async function hide(type, id) {
-    if (type === 'segment') await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE id = ? RETURNING topic_id", [parseInt(id, 10)]));
+    if (type === 'segment') {
+        const rows = await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE id = ? RETURNING topic_id, stream_id", [parseInt(id, 10)]);
+        await recountTopicPages(rows);
+        // An episode write-up kept for later from it is cancelled, as for a deleted take: never applied, its words
+        // never sent again; the desk writes the episode again from what is left.
+        await require('./delete').cancelEpisodeJobs(rows.map((r) => r.stream_id));
+    }
     else if (type === 'episode') {
         // The episode's takes go with it: they are its parts, and a topic page written from one is cleared as for a
         // take hidden on its own (the desk stores later takes of that stream hidden too, desk.js keepSegments).
         const streamId = parseInt(id, 10);
         const hid = await db.all("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ? RETURNING stream_id", [streamId]);
         if (hid.length) await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE stream_id = ? AND status = 'live' RETURNING topic_id", [streamId]));
+        await require('./delete').cancelEpisodeJobs([streamId]);
     }
     else if (type === 'topic') await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE slug = ?", [String(id)]);
     else throw Object.assign(new Error('Unknown item'), { status: 400 });
@@ -618,6 +632,10 @@ async function setOptOut(userId, out) {
         await db.run('INSERT INTO arena_opt_outs (user_id) VALUES (?) ON CONFLICT DO NOTHING', [userId]);
         await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'out' WHERE user_id = ? AND status = 'live' RETURNING topic_id", [userId]));
         await db.run("UPDATE rundown_episodes SET status = 'out' WHERE user_id = ? AND status = 'live'", [userId]);
+        // Their episode write-ups kept for later are cancelled now (their words blanked, never sent again).
+        const held = await db.all(`SELECT j.item_id FROM rundown_ai_jobs j JOIN streams st ON st.id = j.item_id
+            WHERE j.kind = 'episode' AND j.status IN ('pending', 'fallback') AND st.user_id = ?`, [userId]);
+        await require('./delete').cancelEpisodeJobs(held.map((h) => h.item_id));
     } else {
         await db.run('DELETE FROM arena_opt_outs WHERE user_id = ?', [userId]);
         // Back: their takes count again (recounted; the pages are written again from them on the desk's next passes).

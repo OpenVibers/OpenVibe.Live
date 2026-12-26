@@ -1246,17 +1246,18 @@ const path = require('path');
         // The same stop fence reaches final admission after AI budget preflight, before any provider request.
         const aiService = require('../server/ai/ai-service');
         const llm = require('../server/ai/llm');
-        const origEnabled = aiService.enabled, origRun = aiService.run;
+        const origEnabled = aiService.enabled, origRun = aiService.run, origRunOutcome = aiService.runOutcome;
         const origLlmEnabled = llm.isEnabled, origWithin = llm.withinBudget;
         const origFoldConfig = db.getChannelAiConfig;
         let preflightAlive = true, providerRuns = 0;
         aiService.enabled = () => true;
         aiService.run = async () => { providerRuns++; throw new Error('provider must not start after no-fold stop'); };
+        aiService.runOutcome = async () => { providerRuns++; throw new Error('provider must not start after no-fold stop'); };   // viewer runs go through runOutcome
         llm.isEnabled = async () => { preflightAlive = false; return true; };
         llm.withinBudget = async () => true;
         db.getChannelAiConfig = async () => ({ settings_json: '{}' });
         const preflightFold = await fold.foldAll(foldWorker, { provider: null, guard: async () => preflightAlive });
-        aiService.enabled = origEnabled; aiService.run = origRun; llm.isEnabled = origLlmEnabled; llm.withinBudget = origWithin;
+        aiService.enabled = origEnabled; aiService.run = origRun; aiService.runOutcome = origRunOutcome; llm.isEnabled = origLlmEnabled; llm.withinBudget = origWithin;
         db.getChannelAiConfig = origFoldConfig;
         assert.strictEqual(preflightFold, null, 'a no-fold stop during AI budget preflight returns no fold result');
         assert.strictEqual(providerRuns, 0, 'the provider request never starts after the preflight stop');

@@ -287,9 +287,21 @@ async function getLiveStreams() {
  * getListedStreams(). listedSql is the same rule for a query of its own: `alias` is the streams table's alias there.
  */
 async function getListedStreams() { return (await module.exports.getLiveStreams()).filter((s) => !s.unlisted); }
-const listedSql = (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND unl.unlisted))`;
+/**
+ * A slot whose sessions are on no list: an unlisted one, or an agent stream (migration 0027) that is not public. An
+ * agent slot without its agent_streams row reads as private: only a row that says 'public' lists it. `ms`: the
+ * managed_streams alias. agentHiddenSql is the agent half alone (false without a slot): getStreamById's agent_hidden.
+ */
+const agentHiddenSql = (ms) => `COALESCE(${ms}.kind = 'agent' AND COALESCE((SELECT av.visibility FROM agent_streams av WHERE av.managed_stream_id = ${ms}.id), 'private') <> 'public', false)`;
+const hiddenSlotSql = (ms) => `(${ms}.unlisted OR ${agentHiddenSql(ms)})`;
+const listedSql = (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND ${hiddenSlotSql('unl')}))`;
+/** Whether this slot's sessions are on no list (hiddenSlotSql): an unlisted slot, or a private or unlisted agent stream. */
+async function isSlotHidden(managedStreamId) {
+    const row = await get(`SELECT ${hiddenSlotSql('ms')} AS hidden FROM managed_streams ms WHERE ms.id = ?`, [managedStreamId]);
+    return !!(row && row.hidden);
+}
 async function isStreamUnlisted(streamId) {
-    return Boolean(await get('SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(ms.unlisted, false))', [streamId]));
+    return Boolean(await get(`SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(${hiddenSlotSql('ms')}, false))`, [streamId]));
 }
 /**
  * Whether an address's slot (`ref`: a number or a name) opens this unlisted slot (`{ id, slug }`). A slot with a name
@@ -355,13 +367,38 @@ async function getRecentStreams(limit = 20) {
     `, [limit]);
 }
 
+/**
+ * What /api/thumbnails must know before it shows a stream's picture (server/media-proxy/thumbnails.js pictureAccess):
+ * whose stream it is, whether it is unlisted (its slot's switch, or kept when the slot went, migration 0079), and the
+ * kind and agent_streams.visibility of its slot. null: no such stream.
+ */
+async function getStreamPictureGate(streamId) {
+    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+            COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
+        FROM streams s
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+        LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
+        WHERE s.id = ?`, [streamId]);
+}
+
+/**
+ * Whether a getStreamPictureGate row is a stream anyone may find, so its pictures go to anybody: not unlisted, and not an
+ * agent slot's whose agent_streams.visibility is not 'public' (no row reads as private). No row (gone, or a lookup that
+ * failed) is not public. The one rule for /api/thumbnails, GET /api/streams/:id and the recording's live-picture fallback.
+ */
+function picturePublic(s) {
+    if (!s) return false;
+    const agent = s.slot_kind === 'agent' || s.agent_visibility != null;
+    return !s.unlisted && !(agent && s.agent_visibility !== 'public');
+}
+
 async function getStreamById(id) {
     return await get(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol,
-               (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted
+               ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol, ms.kind AS managed_stream_kind,
+               (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted, ${agentHiddenSql('ms')} AS agent_hidden
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -480,7 +517,8 @@ async function getStreamsByUserId(userId, limit = 50) {
     return await all(`
         SELECT s.*, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title, ms.id AS managed_stream_ref_id, COALESCE(ms.unlisted, false) AS unlisted
+               ms.title AS managed_stream_title, ms.id AS managed_stream_ref_id, COALESCE(ms.unlisted, false) AS unlisted,
+               ${agentHiddenSql('ms')} AS agent_hidden
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -1117,7 +1155,8 @@ function clipAiWindow(clip) {
  * Record the window a clip's AI state describes (migration 0012). A clip trimmed in place keeps its id with another
  * window: when `window` differs from the recorded one, its overview and transcript describe footage it no longer has,
  * so they are cleared and transcript_attempts moves on (media.analyze's idempotency key names it, so the next analysis
- * is a new run, not a replay of the old one). A row with no window yet just records it. `seedOnly` records it only
+ * is a new run, not a replay of the old one). A held summary review (migration 0088) goes too: it judged the old cut, and
+ * a refusal of the new one is a review of its own. A row with no window yet just records it. `seedOnly` records it only
  * where none is recorded (the clip editor, before a trim, so a clip older than the column is compared too).
  * → true when the window changed and the state was cleared.
  */
@@ -1127,7 +1166,8 @@ async function setClipAiWindow(clipId, window, { seedOnly = false } = {}) {
     if (!seedOnly) {
         const r = await run(`UPDATE clip_ai_state SET ai_overview = NULL, ai_overview_short = NULL, ai_transcript_json = NULL,
             transcript_partial_json = NULL, transcript_progress_sec = 0, transcript_attempts = COALESCE(transcript_attempts, 0) + 1,
-            transcript_error = NULL, transcript_next_at = NULL, ai_window = ?
+            transcript_error = NULL, transcript_next_at = NULL, ai_window = ?,
+            ai_overview_review = NULL, ai_overview_review_rule = NULL, ai_overview_review_user = NULL
             WHERE clip_id = ? AND ai_window IS NOT NULL AND ai_window <> ?`, [window, clipId, window]);
         if (r && r.changes) return true;
     }
@@ -1149,7 +1189,9 @@ async function setVodAiOverview(vodId, text) {
     // Store the FULL overview alongside the derived short — the card expander swaps
     // the short teaser for this full text, so losing it makes expansion pointless.
     const full = (text || '').trim() || null;
-    return await run('UPDATE vod_ai_state SET ai_overview = ?, ai_overview_short = ? WHERE vod_id = ?', [full, _shortOverview(text), vodId]);
+    // A summary held for moderator review (migration 0088) gets no AI overview from any path until staff decide.
+    return await run(`UPDATE vod_ai_state SET ai_overview = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview END,
+        ai_overview_short = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_short END WHERE vod_id = ?`, [full, _shortOverview(text), vodId]);
 }
 async function setClipAiOverview(clipId, { overview = null, transcript = null, segments = null }) {
     void transcript; // full transcript text lives in the segments JSON now
@@ -1159,7 +1201,10 @@ async function setClipAiOverview(clipId, { overview = null, transcript = null, s
     // the same statement): an overview-only update leaves the stored transcript
     // -- and its valid retry proof -- untouched.
     const clearProof = Array.isArray(segments) ? ', ai_transcript_generation = NULL, ai_proof_attempt = NULL, ai_proof_plan = NULL, ai_proof_stamp = NULL, ai_proof_object_id = NULL, ai_analyzed_sha256 = NULL' : '';
-    return await run(`UPDATE clip_ai_state SET ai_overview = ?, ai_overview_short = ?, ai_transcript_json = COALESCE(?, ai_transcript_json)${clearProof} WHERE clip_id = ?`,
+    // A summary held for moderator review (migration 0088) gets no AI overview from any path; its transcript still lands.
+    return await run(`UPDATE clip_ai_state SET ai_overview = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview END,
+        ai_overview_short = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_short END,
+        ai_transcript_json = COALESCE(?, ai_transcript_json)${clearProof} WHERE clip_id = ?`,
         [full, _shortOverview(overview), _segJson(segments), clipId]);
 }
 function _segJson(segments) {
@@ -1221,6 +1266,54 @@ async function setClipTranscriptWithProof(clipId, transcript, segments, attemptN
         [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null),
             attemptNo, proof ? proof.plan : null, proof ? proof.stamp : null, proof ? proof.objectId : null, attemptNo, analyzedHash || null, clipId, attemptNo]);
 }
+/**
+ * Hold a refused summary for moderator review on the recording's AI state row (migration 0088). With `attempt` the
+ * write is guarded like the transcript's: it lands only while that analysis generation (a VOD's also by its frozen
+ * token) still owns the row, so a stale result holds nothing. The first hold of the current content keeps its review
+ * id, line and channel; a replay of that content finds it and keeps it. → { review, rule, user_id, fresh } or null
+ * (stale). Throws when the write fails: the caller publishes nothing and retries.
+ */
+async function holdOverviewReview(kind, id, { review, rule, userId = null, attempt = null, token = null }) {
+    const clip = kind === 'clip';
+    const table = clip ? 'clip_ai_state' : 'vod_ai_state';
+    const col = clip ? 'clip_id' : 'vod_id';
+    if (clip) await _ensureClipAiState(id); else await _ensureVodAiState(id);
+    const params = [review, rule, userId, id];
+    let guard = '';
+    if (attempt != null) {
+        guard = ' AND COALESCE(transcript_attempts, 0) = ?';
+        params.push(attempt);
+        if (!clip) { guard += ' AND ai_generation_attempt = ? AND ai_generation_token = ?'; params.push(attempt, token); }
+    }
+    // SET reads the row as it was: a review already held keeps its id, line and channel.
+    const row = await get(`UPDATE ${table} SET ai_overview_review = COALESCE(ai_overview_review, ?),
+            ai_overview_review_rule = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_review_rule END,
+            ai_overview_review_user = CASE WHEN ai_overview_review IS NULL THEN ? ELSE ai_overview_review_user END
+        WHERE ${col} = ?${guard}
+        RETURNING ai_overview_review AS review, ai_overview_review_rule AS rule, ai_overview_review_user AS user_id`, params);
+    return row ? { review: row.review, rule: row.rule, user_id: row.user_id == null ? null : Number(row.user_id), fresh: row.review === review } : null;
+}
+/** Held summary reviews whose queue row is missing (a failed write): → [{ kind, id, review, rule, user_id }]. */
+async function getHeldReviewsWithoutFlag(limit = 20) {
+    const out = [];
+    for (const [kind, table, col] of [['vod', 'vod_ai_state', 'vod_id'], ['clip', 'clip_ai_state', 'clip_id']]) {
+        const rows = await all(`SELECT ${col} AS id, ai_overview_review AS review, ai_overview_review_rule AS rule, ai_overview_review_user AS user_id
+            FROM ${table} s WHERE ai_overview_review IS NOT NULL AND NOT EXISTS (SELECT 1 FROM transcript_flags f
+                WHERE f.source = '${kind}:' || s.${col} || '#' || s.ai_overview_review AND f.start_sec = -1)
+            ORDER BY ${col} LIMIT ?`, [limit]);
+        for (const r of rows) out.push({ kind, id: String(r.id), review: r.review, rule: r.rule, user_id: r.user_id == null ? null : Number(r.user_id) });
+    }
+    return out;
+}
+/** The review each recording holds now ('vod'|'clip', ids) → Map '<kind>:<id>' → review id. */
+async function getHeldReviews(kind, ids) {
+    const nums = [...new Set((ids || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, 200);
+    if (!nums.length) return new Map();
+    const clip = kind === 'clip';
+    const rows = await all(`SELECT ${clip ? 'clip_id' : 'vod_id'} AS id, ai_overview_review AS review FROM ${clip ? 'clip_ai_state' : 'vod_ai_state'}
+        WHERE ${clip ? 'clip_id' : 'vod_id'} IN (${nums.map(() => '?').join(', ')}) AND ai_overview_review IS NOT NULL`, nums);
+    return new Map(rows.map((r) => [`${kind}:${r.id}`, r.review]));
+}
 /** Persist the generation proof captured for one transcript attempt (#692): the
  *  plan/stamp/proven object frozen at first submission, or NULLs for a generation
  *  that must never stamp. Survives restarts so a rejoined queued run loads exactly
@@ -1241,8 +1334,9 @@ async function getVodsNeedingOverview(limit = 4) {
     // Also re-queue rows whose short was truncated ('…') but whose full text was never
     // stored (older builds threw it away) — once regenerated, ai_overview is set and the
     // row drops out of the queue.
+    // A summary held for moderator review (migration 0088) is settled: asking again only meets the same refusal.
     return await all(`SELECT vod_id AS id, s.* FROM vod_ai_state s
-        WHERE (ai_overview IS NULL OR ai_overview = '')
+        WHERE (ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
           AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY vod_id DESC LIMIT ?`, [limit]);
@@ -1259,7 +1353,7 @@ function getVodsNeedingTimeline(limit = 1) {
 }
 async function getClipsNeedingOverview(limit = 4) {
     return await all(`SELECT clip_id AS id, s.* FROM clip_ai_state s
-        WHERE (ai_overview IS NULL OR ai_overview = '')
+        WHERE (ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
           AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY clip_id DESC LIMIT ?`, [limit]);
@@ -1286,12 +1380,15 @@ async function getClipsNeedingTranscript(limit = 2) {
 }
 // In AI mode one workflow fills both fields. The transcript retry schedule also
 // throttles failed overview attempts, including rows with an older transcript.
+// A summary held for moderator review (migration 0088) needs no overview: the row
+// comes back only while its transcript is missing (speech-to-text is retried on
+// its own schedule), never every tick for the same refusal.
 async function getMediaNeedingAiAnalysis(kind, limit = 6) {
     const clip = kind === 'clip';
     const table = clip ? 'clip_ai_state' : 'vod_ai_state';
     const id = clip ? 'clip_id' : 'vod_id';
     return await all(`SELECT ${id} AS id, s.* FROM ${table} s
-        WHERE (ai_overview IS NULL OR ai_overview = '' OR ai_transcript_json IS NULL)
+        WHERE (((ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL) OR ai_transcript_json IS NULL)
           AND (transcript_next_at IS NULL OR transcript_next_at <= ov_now())
           AND (transcript_status IS NULL OR transcript_status <> 'processing')
         ORDER BY ${id} DESC LIMIT ?`, [limit]);
@@ -1443,6 +1540,21 @@ async function cleanupMalformedAiText() {
 async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0, cached_tokens = 0, cost_usd = 0, owner_user_id = null, source = null, role = null, provider = null, latency_ms = null }) {
     return await run('INSERT INTO ai_usage (kind, model, input_tokens, output_tokens, cached_tokens, cost_usd, owner_user_id, source, role, provider, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
         [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms)]);
+}
+/**
+ * Hold one run's ceiling in ai_usage before the run is sent (migration 0086): cost_usd = the ceiling, so every daily-cap
+ * read counts it, across a restart too, until settleAiUsageHold puts the known cost in its place. → the row id.
+ */
+async function holdAiUsage({ kind, owner_user_id = null, source = null, role = null, provider = null, run_key, cost_ceiling_usd }) {
+    const r = await run('INSERT INTO ai_usage (kind, model, cost_usd, owner_user_id, source, role, provider, run_key, cost_ceiling_usd) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+        [kind || null, cost_ceiling_usd, owner_user_id || null, source || null, role || null, provider || null, run_key, cost_ceiling_usd]);
+    return r.lastInsertRowid;
+}
+/** A held run's known cost replaces its ceiling (once). → true when the row was settled now. */
+async function settleAiUsageHold(id, { cost_usd = 0, model = null, input_tokens = 0, output_tokens = 0 } = {}) {
+    const r = await run('UPDATE ai_usage SET cost_usd = ?, model = ?, input_tokens = ?, output_tokens = ?, settled_at = ov_now() WHERE id = ? AND settled_at IS NULL',
+        [Number(cost_usd) || 0, model || null, input_tokens || 0, output_tokens || 0, id]);
+    return Boolean(r.changes);
 }
 async function getAiCostToday() {
     const r = await get("SELECT COALESCE(SUM(cost_usd)::float8,0) AS c FROM ai_usage WHERE created_at >= substr(ov_now(), 1, 10)");
@@ -1624,11 +1736,11 @@ async function getTimelineCoverage(streamId) {
 }
 
 /** Timeline rows for a finished VOD (set by linkTimelineToVod when the recording lands). */
-async function getTimelineByVod(vodId) {
+async function getTimelineByVod(vodId, { strict = false } = {}) {
     try {
         return await all(`SELECT kind, start_sec, end_sec, text, label, confidence
                     FROM stream_timeline_events WHERE vod_id = ? ORDER BY start_sec ASC LIMIT 20000`, [vodId]);
-    } catch { return []; }
+    } catch (e) { if (strict) throw e; return []; }   // strict: a failed read is not an empty timeline
 }
 
 /**
@@ -2087,7 +2199,8 @@ const pipNum = (v, lo, hi, dflt) => { const n = Number(v); return Number.isFinit
 /**
  * The PIPs of a slot, in its order, each with what a player needs: the source slot, its owner, and its live stream
  * (null while it is offline). A source marked NSFW never shows over a slot that is not, and another account's unlisted
- * slot never shows (picked before it was unlisted): its name and its stream are told to nobody.
+ * slot never shows (picked before it was unlisted), nor another account's private or unlisted agent stream (hiddenSlotSql):
+ * its name and its stream are told to nobody.
  */
 async function getPipsForManagedStream(managedStreamId) {
     try {
@@ -2099,7 +2212,7 @@ async function getPipsForManagedStream(managedStreamId) {
                    (SELECT s.protocol FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1 ORDER BY s.started_at DESC LIMIT 1) AS protocol
             FROM stream_pips p JOIN managed_streams m ON m.id = p.source_msid JOIN users u ON u.id = m.user_id
             WHERE p.managed_stream_id = ? AND (u.is_banned IS NULL OR u.is_banned = 0)
-              AND (m.user_id = ? OR NOT COALESCE(m.unlisted, false))
+              AND (m.user_id = ? OR NOT COALESCE(${hiddenSlotSql('m')}, false))
             ORDER BY p.position ASC, p.id ASC LIMIT ${MAX_PIPS}`, [managedStreamId, host.user_id]);
         return rows.filter((r) => !Number(r.is_nsfw) || Number(host.is_nsfw)).map((r) => ({
             id: Number(r.id),
@@ -2172,13 +2285,14 @@ async function isLivePipOfSameOwner(stream, userId) {
 
 /**
  * A person's slots, as PIP sources: id, title, slug, and whether each is live now. `own`: the person asks for their
- * own; anybody else gets no unlisted slot (migration 0078): its name is the only key to it, so it is told to nobody.
+ * own; anybody else gets no unlisted slot (migration 0078): its name is the only key to it, so it is told to nobody. Nor
+ * a private or unlisted agent stream (hiddenSlotSql): its title and whether it is live are its own page's.
  */
 async function getPipSourceSlots(userId, { own = false } = {}) {
     try {
         const rows = await all(`SELECT m.id, m.title, m.slug, m.is_nsfw,
                    EXISTS (SELECT 1 FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1) AS live
-            FROM managed_streams m WHERE m.user_id = ? AND (?::boolean OR NOT COALESCE(m.unlisted, false))
+            FROM managed_streams m WHERE m.user_id = ? AND (?::boolean OR NOT COALESCE(${hiddenSlotSql('m')}, false))
             ORDER BY m.sort_order ASC, m.id ASC LIMIT 50`, [userId, !!own]);
         return rows.map((r) => ({ id: Number(r.id), title: r.title || null, slug: r.slug || null, nsfw: !!Number(r.is_nsfw), live: !!r.live }));
     } catch { return []; }
@@ -2195,8 +2309,9 @@ async function getPipCandidateSlots(userId, excludeId = null) {
 
 async function deleteManagedStream(managedStreamId, userId) {
     // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
-    // (migration 0079): without the slot they would read as listed and come back onto the lists.
-    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ms.unlisted FROM managed_streams ms WHERE ms.id = ?), false),
+    // (migration 0079), and so do a private or unlisted agent stream's: without the slot they would read as listed and
+    // come back onto the lists.
+    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ${hiddenSlotSql('ms')} FROM managed_streams ms WHERE ms.id = ?), false),
         managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
     return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
 }
@@ -2348,14 +2463,14 @@ async function getRecentlyOnlineStreamers(limit = 20, offset = 0) {
                        'vod_thumbnail', NULL
                    ))::text
                    FROM managed_streams ms2
-                   WHERE ms2.user_id = u.id AND NOT ms2.unlisted
+                   WHERE ms2.user_id = u.id AND NOT ${hiddenSlotSql('ms2')}
                      AND EXISTS (SELECT 1 FROM streams sx WHERE sx.managed_stream_id = ms2.id AND (sx.ended_at IS NOT NULL OR sx.is_live = 1))
                ) AS managed_streams_json,
                -- The latest stream that never had a slot (the route lists it as the channel itself).
                (
                    SELECT json_build_object('stream_id', s3.id, 'title', s3.title, 'last_live_at', s3.ended_at)::text
                    FROM streams s3
-                   WHERE s3.user_id = u.id AND s3.managed_stream_id IS NULL AND (s3.ended_at IS NOT NULL OR s3.is_live = 1)
+                   WHERE s3.user_id = u.id AND s3.managed_stream_id IS NULL AND NOT s3.kept_unlisted AND (s3.ended_at IS NOT NULL OR s3.is_live = 1)
                    ORDER BY s3.id DESC LIMIT 1
                ) AS loose_stream_json
         FROM streams s
@@ -2523,9 +2638,15 @@ async function getHomePulse() {
             WHERE u.created_at >= datetime('now','-7 days') AND ${person} ORDER BY u.created_at DESC LIMIT 1`)),
         // Watch hours and the busiest hour count people, not AI: viewer_samples.viewers is the total (people + AI)
         // and ai_viewers its AI part, so the human part is viewers - ai_viewers (Task CO review).
-        safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS hours,
-                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS before
-            FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days')`)),
+        // Each five-minute slot counts once, its samples averaged, for the hours as for the coverage (W3-USAGE-02 review):
+        // a restart samples again inside a slot already sampled, and that repeat is the same five minutes, not five more,
+        // so two weeks alike never read "up 3%" because one had more restarts.
+        safe(() => get(`SELECT ROUND(SUM(v) FILTER (WHERE this) * 5 / 60.0, 1) AS hours,
+                ROUND(SUM(v) FILTER (WHERE NOT this) * 5 / 60.0, 1) AS before,
+                COUNT(*) FILTER (WHERE this) AS samples, COUNT(*) FILTER (WHERE NOT this) AS samples_before
+            FROM (SELECT floor(extract(epoch FROM ov_ts(sampled_at)) / 300) AS slot, sampled_at >= datetime('now','-7 days') AS this,
+                    AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0)) AS v
+                FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days') GROUP BY 1, 2) slots`)),
         safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0))::numeric, 1)::float8 AS viewers
             FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers - COALESCE(ai_viewers, 0) > 0
             GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 1`)),
@@ -2576,7 +2697,14 @@ async function getHomePulse() {
     ]);
     return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels,
         newPeople: newPeople && Number(newPeople.week) > 0 ? { count: Number(newPeople.week), before: Number(newPeople.before) || 0, newest: newestPerson || null } : null,
-        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours), before: Number(watched.before) || 0 } : null,
+        // The two weeks are compared only when the sampler covered each of them (W3-USAGE-02 review): an outage in either
+        // week is fewer samples, not fewer viewers, so a day missing would read as "down 14%" and two weeks of one
+        // sampled hour each would still compare. Otherwise before is null, never a guess; a fully sampled week with
+        // nobody watching is a measured zero and stays 0. This week's hours are the count only when it was covered
+        // (complete); a week the sampler missed part of is a floor, its missing slots unknown, not nobody watching.
+        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours),
+            before: sampledWeek(watched.samples) && sampledWeek(watched.samples_before) ? Number(watched.before) || 0 : null,
+            complete: sampledWeek(watched.samples) } : null,
         busiestHour: busiestHour && Number(busiestHour.viewers) > 0 ? { hour_utc: Number(busiestHour.hour), viewers: Number(busiestHour.viewers) } : null,
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,
@@ -2584,6 +2712,13 @@ async function getHomePulse() {
         mostFollowedNewChannel: newChannelStar && Number(newChannelStar.follows) > 0 ? { ...newChannelStar, follows: Number(newChannelStar.follows) } : null,
         newPeaks: peakCounts && Number(peakCounts.week) > 0 ? { count: Number(peakCounts.week), before: Number(peakCounts.before) || 0, best: peakBest || null } : null };
 }
+
+// The viewer sampler writes one row every five minutes, 2016 a week; a week with fewer than 98 % of them (about 40
+// minutes missing) is not covered well enough to compare with another (getHomePulse's watchedWeek). Coverage is the
+// distinct five-minute slots with a row, not the rows: a restart samples again at once, so 1,728 slots and 288
+// repeats are 2,016 rows but a week missing a day.
+const WEEK_SAMPLES = 7 * 24 * 12;
+const sampledWeek = (n) => Number(n) >= 0.98 * WEEK_SAMPLES;
 
 // Nearest active goal per streamer (for Recently Online cards) — one query.
 async function getActiveGoalsForUsers(userIds) {
@@ -3059,29 +3194,26 @@ async function resolveStreamRecordingMode(stream) {
     return clipsEnabled ? 'clips' : 'none';
 }
 // Effective VOD/clip visibility for a stream: per-slot setting first, else channel, else public.
-// strict: a read that fails throws instead of answering 'public' (ai/frame-visibility.js sends no picture on it).
-async function resolveStreamVodVisibility(stream, { strict = false } = {}) {
+// An agent stream's recording and clips are never more visible than the stream (plan 319): a private or unlisted
+// agent stream records private (Media's ids are numbers, so "unlisted" there would be a guessable link to a private
+// screen), and only a public one takes the slot or channel default. A lookup that fails is private, never public;
+// strict: it throws instead (ai/frame-visibility.js sends no picture on it).
+const SLOT_VISIBILITY_SQL = (column) => `SELECT ms.${column} AS slot_visibility, ms.kind, a.visibility AS agent_visibility
+    FROM managed_streams ms LEFT JOIN agent_streams a ON a.managed_stream_id = ms.id WHERE ms.id = ?`;
+async function resolveSlotVisibility(stream, column, { strict = false } = {}) {
     try {
         if (stream && stream.managed_stream_id) {
-            const ms = await get('SELECT default_vod_visibility FROM managed_streams WHERE id = ?', [stream.managed_stream_id]);
-            if (ms && ms.default_vod_visibility) return ms.default_vod_visibility;
+            const ms = await get(SLOT_VISIBILITY_SQL(column), [stream.managed_stream_id]);
+            if (ms && ms.kind === 'agent' && ms.agent_visibility !== 'public') return 'private';
+            if (ms && ms.slot_visibility) return ms.slot_visibility;
         }
         const ch = stream && await getChannelByUserId(stream.user_id);
-        if (ch && ch.default_vod_visibility) return ch.default_vod_visibility;
-    } catch (e) { if (strict) throw e; }
+        if (ch && ch[column]) return ch[column];
+    } catch (e) { if (strict) throw e; return 'private'; }
     return 'public';
 }
-async function resolveStreamClipVisibility(stream) {
-    try {
-        if (stream && stream.managed_stream_id) {
-            const ms = await get('SELECT default_clip_visibility, slot_clip_recording_enabled FROM managed_streams WHERE id = ?', [stream.managed_stream_id]);
-            if (ms && ms.default_clip_visibility) return ms.default_clip_visibility;
-        }
-        const ch = stream && await getChannelByUserId(stream.user_id);
-        if (ch && ch.default_clip_visibility) return ch.default_clip_visibility;
-    } catch { /* fall through */ }
-    return 'public';
-}
+async function resolveStreamVodVisibility(stream, opts) { return await resolveSlotVisibility(stream, 'default_vod_visibility', opts); }
+async function resolveStreamClipVisibility(stream) { return await resolveSlotVisibility(stream, 'default_clip_visibility'); }
 // Whether clip creation is enabled for a stream's slot (per-stream toggle).
 async function isStreamClipRecordingEnabled(stream) {
     try {
@@ -3837,7 +3969,8 @@ async function upsertAiChatbotConfig(userId, fields) {
 // ── AI Chat Viewers 2.0: config + roster ─────────────────────
 const CHANNEL_AI_CONFIG_DEFAULTS = {
     enabled: 0, num_ambient_bots: 3, pacing_seconds: 45, persona: '',
-    transcribe_enabled: 0, vision_enabled: 0, use_shared_key: 1,
+    // vision_enabled: null = never chose (the seeing default applies); 0 is the legacy Off, 1 the legacy opt-in.
+    transcribe_enabled: 0, vision_enabled: null, use_shared_key: 1,
     daily_budget_cents: 20, byo_key: '', byo_base_url: '', byo_model: 'gpt-4o-mini',
     settings_json: '{}',
 };
@@ -4234,10 +4367,48 @@ async function updateMediaRequest(id, fields = {}) {
     return await run(`UPDATE media_requests SET ${sets.join(', ')} WHERE id = ?`, vals);
 }
 
+// Ending a request is one statement that carries its own status condition: a call that read the request a moment
+// ago cannot relabel it after another call ended it (played → skipped would make it refundable). → the ended row, or
+// null when it was no longer pending or playing.
+async function endOpenMediaRequest(streamerId, id, endedAt) {
+    const r = await run(`UPDATE media_requests SET status = CASE WHEN status = 'playing' THEN 'skipped' ELSE 'removed' END,
+        ended_at = ?, playback_position = 0 WHERE streamer_id = ? AND id = ? AND status IN ('pending', 'playing') RETURNING *`, [endedAt, streamerId, id]);
+    return (r && r.rows && r.rows[0]) || null;
+}
+
+async function finishPlayingMediaRequest(id, status, endedAt) {
+    const r = await run(`UPDATE media_requests SET status = ?, ended_at = ?, playback_position = 0 WHERE id = ? AND status = 'playing' RETURNING *`,
+        [status, endedAt, id]);
+    return (r && r.rows && r.rows[0]) || null;
+}
+
 async function renormalizePendingMediaRequestPositions(streamerId) {
     const rows = await all(`SELECT id FROM media_requests WHERE streamer_id = ? AND status = 'pending' ORDER BY queue_position ASC, requested_at ASC, id ASC`, [streamerId]);
     await getDb().tx(async () => {
         for (const [idx, row] of rows.entries()) await run('UPDATE media_requests SET queue_position = ? WHERE id = ?', [idx + 1, row.id]);
+    });
+}
+
+// Starting a channel's next media request runs under one advisory transaction lock per streamer, so two starts that
+// arrive together (two /media/start presses, a skip beside the player's auto-advance) see each other: the first marks a
+// request playing, the second finds it and gets that same request back instead of starting the next one too.
+// → { request, started }: started is true only for the call that moved a pending request to playing.
+async function claimNextMediaRequest(streamerId) {
+    return await getDb().tx(async () => {
+        await get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`live.media-queue:streamer:${Number(streamerId)}`]);
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const active = await getActiveMediaRequestByStreamer(streamerId);
+            if (active) return { request: active, started: false };
+            const next = await getNextPendingMediaRequest(streamerId);
+            if (!next) return { request: null, started: false };
+            // Only a row that is still pending: one removed a moment ago is passed over for the one after it.
+            const res = await run(`UPDATE media_requests SET status = 'playing', started_at = ? WHERE id = ? AND status = 'pending'`,
+                [new Date().toISOString(), next.id]);
+            if (!res.changes) continue;
+            await renormalizePendingMediaRequestPositions(streamerId);
+            return { request: await getMediaRequestById(next.id), started: true };
+        }
+        return { request: (await getActiveMediaRequestByStreamer(streamerId)) || null, started: false };
     });
 }
 
@@ -4727,8 +4898,10 @@ async function setStreamAnalyticsChatTotals(streamId, chatters, messages) {
         [Math.max(0, Math.floor(Number(chatters) || 0)), Math.max(0, Math.floor(Number(messages) || 0)), streamId]);
 }
 
-async function getChannelAnalyticsSummary(userId, days) {
+/** `listedOnly`: the public read, without the streams of unlisted slots (or kept unlisted): every count, total and row. */
+async function getChannelAnalyticsSummary(userId, days, { listedOnly = false } = {}) {
     const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    const listed = listedOnly ? ` AND ${listedSql('s')}` : '';
 
     // Stream history with analytics
     const streams = await all(`
@@ -4738,7 +4911,7 @@ async function getChannelAnalyticsSummary(userId, days) {
                sa.total_watch_minutes, sa.new_followers, sa.clips_created, sa.coins_earned
         FROM streams s
         LEFT JOIN stream_analytics sa ON sa.stream_id = s.id
-        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0
+        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0${listed}
         ORDER BY s.started_at DESC
     `, [userId, cutoff]);
 
@@ -4755,7 +4928,7 @@ async function getChannelAnalyticsSummary(userId, days) {
                SUM(sa.clips_created)::float8 as total_clips
         FROM streams s
         LEFT JOIN stream_analytics sa ON sa.stream_id = s.id
-        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0
+        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0${listed}
     `, [userId, cutoff]);
 
     // All-time totals
@@ -4763,7 +4936,7 @@ async function getChannelAnalyticsSummary(userId, days) {
         SELECT COUNT(*) as total_streams,
                SUM(duration_seconds)::float8 as total_duration,
                MAX(peak_viewers) as peak_viewers
-        FROM streams WHERE user_id = ? AND duration_seconds > 0
+        FROM streams s WHERE s.user_id = ? AND s.duration_seconds > 0${listed}
     `, [userId]);
 
     const followerCount = (await get(
@@ -4893,6 +5066,10 @@ async function updateDonationGoal(id, userId, fields) {
     params.push(id, userId);
     return await run(`UPDATE donation_goals SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, params);
 }
+async function countDonationGoalsUsingImage(url) {
+    const r = await get('SELECT COUNT(*) AS n FROM donation_goals WHERE image_url = ?', [url]);
+    return Number(r ? r.n : 0);
+}
 async function deleteDonationGoal(id, userId) { return await run('DELETE FROM donation_goals WHERE id = ? AND user_id = ?', [id, userId]); }
 // Apply an amount to a specific goal; flips it reached (with reached_at) when the
 // target is hit. Returns { goal, reached }.
@@ -4922,13 +5099,13 @@ module.exports = {
     getTimelineSpeechUpTo,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
-    createDonationGoal, updateDonationGoal, deleteDonationGoal, addToDonationGoal,
+    createDonationGoal, updateDonationGoal, deleteDonationGoal, countDonationGoalsUsingImage, addToDonationGoal,
     // Users
     getUserById, getChannelIdentity, getUserByUsername, getUserByStreamKey, createUser, getOrCreateAnonGameUser,
     // Managed Streams
     createManagedStream, getManagedStreamById, getManagedStreamsByUserId,
     getManagedStreamBySlug, getManagedStreamByStreamKey, getManagedStreamByIdOrSlug,
-    updateManagedStream, deleteManagedStream, followAccountVisibility,
+    updateManagedStream, deleteManagedStream, followAccountVisibility, getStreamPictureGate, picturePublic,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
     getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart, reuseRtmpStreamIfActive,
@@ -4937,17 +5114,17 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
-    getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
+    holdOverviewReview, getHeldReviewsWithoutFlag, getHeldReviews, getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,
     setClipGenerationProof, setClipTranscriptWithProof,
     bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
-    cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
+    cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, holdAiUsage, settleAiUsageHold, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,
     addTimelineEvents, getTimeline, getTimelineSince, getTimelineMaxId, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
     upsertStreamerOverview, markStreamerOverviewRefused, clearStreamerOverview, getStreamerOverview, shapeStoredStreamerOverviewShorts, getAllStreamerOverviews, getStreamersNeedingOverview,
@@ -4995,8 +5172,9 @@ module.exports = {
     getActiveMediaRequestByStreamer, getNextPendingMediaRequest,
     getPendingMediaRequestsByStreamer, getRecentMediaRequestsByStreamer,
     countPendingMediaRequestsForUser, getMediaRequestMaxQueuePosition,
-    findActiveMediaRequestByCanonicalUrl, updateMediaRequest,
+    findActiveMediaRequestByCanonicalUrl, updateMediaRequest, endOpenMediaRequest, finishPlayingMediaRequest,
     renormalizePendingMediaRequestPositions,
+    claimNextMediaRequest,
     // Bans
     isUserBanned, isIpBanned, getIpBan, invalidateIpBanCache, forgiveBan,
     getAiChatbotConfig, upsertAiChatbotConfig,

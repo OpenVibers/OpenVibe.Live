@@ -18,9 +18,10 @@
  *          ▼
  *   stream_timeline_events                 one time-indexed row per phrase / sound
  *
- * Latency is explicitly not a requirement, so segments are consumed behind live, one at
- * a time, and the whole job yields whenever the box is busy. Accuracy and completeness
- * are what matter.
+ * Each stream's segments are consumed oldest first, one at a time; different streams (live
+ * ones and ended spools draining their tail) drain side by side (12-19: the AI viewers wait
+ * on this transcript, and two live streams queued behind each other ran minutes late).
+ * transcribe.js bounds how many local decodes run at once and keeps one decode per stream.
  */
 'use strict';
 const db = require('../db/database');
@@ -37,6 +38,33 @@ const MAX_SEGMENTS_PER_TICK = 6;
 
 let _busy = false;
 const _known = new Set();   // stream ids we have started capture for
+const _drains = new Map();  // stream id → the promise draining its segments (one chain per stream)
+const _forgetHeld = new Set();   // streams whose drain was running when hearing went off: what it holds at its end goes
+
+/** Drain one stream's segments in order, unless a drain for that stream is already running. */
+function _drain(stream, segs) {
+    if (_drains.has(stream.id) || !segs.length) return;
+    const p = (async () => {
+        for (const seg of segs) await _processSegment(stream, seg).catch(() => {});
+    })().finally(() => {
+        _drains.delete(stream.id);
+        if (_forgetHeld.delete(stream.id)) require('./live-pieces').live().drop(stream.id);
+    });
+    _drains.set(stream.id, p);
+}
+/**
+ * Hearing turned off: every stream's held sound is forgotten now. A drain started before (it runs beside the ticks)
+ * still decodes the segments it had, as a tick's batch always did, but the sound it holds when it ends is forgotten
+ * too, so nothing spooled before Off is decoded after hearing comes back.
+ */
+function _hearingOff() {
+    require('./live-pieces').live().dropAll();
+    for (const id of _drains.keys()) _forgetHeld.add(id);
+}
+/** Resolves once every drain running now has finished (shutdown and tests). */
+async function drained() {
+    while (_drains.size) await Promise.all([..._drains.values()]);
+}
 
 /** The admin's switch; throws when the setting cannot be read. */
 async function _timelineSetting() {
@@ -76,6 +104,7 @@ async function _processSegment(stream, seg) {
             offsetSec: seg.offsetSec,
             timeoutMs: 180000,
             live: true,     // must keep up with the segment rate; see MODEL_LIVE
+            streamKey: stream.id,   // this stream's decodes run one at a time, shared with its Studio captions
             language: effLang,
         });
     } catch (e) {
@@ -173,7 +202,7 @@ async function _processSegment(stream, seg) {
 }
 
 async function tick() {
-    if (_busy) return;                       // never overlap, including readiness checks; whisper is CPU-bound
+    if (_busy) return;                       // never overlap the scan; the drains it starts run on their own
     _busy = true;
     try {
         // Parked no-sound settles drain every tick, even idle (05:27): the last
@@ -186,7 +215,7 @@ async function tick() {
         let timeline;
         try { timeline = await _timelineSetting(); } catch { return; }
         const hearing = timeline && !!ai.transcriptionEnabled && await ai.transcriptionEnabled();
-        if (!hearing) { require('./live-pieces').live().dropAll(); return; }
+        if (!hearing) { _hearingOff(); return; }
 
         try {
             let live = [];
@@ -210,6 +239,7 @@ async function tick() {
             // and skipping it would silently drop the last seconds of every stream.
             for (const id of audio.spooledStreamIds()) {
                 if (liveIds.has(id)) continue;
+                if (_drains.has(id)) continue;       // its tail is still being transcribed
                 audio.stopContinuousCapture(id);
                 // Unlisted on air (migration 0078): what was still waiting is thrown away, not transcribed.
                 if (await db.isStreamUnlisted(id)) {
@@ -240,20 +270,14 @@ async function tick() {
                     audio.purgeSpool(id);
                     continue;
                 }
-                // Drain the tail a few segments per tick, same as for a live stream.
-                const stream = { id, user_id: null };
-                for (const seg of leftovers.slice(0, MAX_SEGMENTS_PER_TICK)) {
-                    await _processSegment(stream, seg).catch(() => {});
-                }
+                // Drain the tail a few segments per tick, same as for a live stream, beside the others.
+                _drain({ id, user_id: null }, leftovers.slice(0, MAX_SEGMENTS_PER_TICK));
             }
 
-            // Drain segments, oldest first.
+            // Drain segments, oldest first within a stream, the streams side by side.
             for (const stream of live) {
-                const pending = audio.pendingSegments(stream.id);
-                if (!pending.length) continue;
-                for (const seg of pending.slice(0, MAX_SEGMENTS_PER_TICK)) {
-                    await _processSegment(stream, seg).catch(() => {});
-                }
+                if (_drains.has(stream.id)) continue;
+                _drain(stream, audio.pendingSegments(stream.id).slice(0, MAX_SEGMENTS_PER_TICK));
             }
         } catch (e) {
             console.warn('[AI-Timeline] tick error:', e.message);
@@ -279,4 +303,4 @@ function stopAll() {
     return audio.stopAllCaptures();
 }
 
-module.exports = { start, tick, stopAll, timelineEnabled };
+module.exports = { start, tick, drained, stopAll, timelineEnabled };
