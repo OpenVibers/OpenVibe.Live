@@ -32,6 +32,18 @@ const STYLE_CHAT_FRESH_MS = 2000; // a Chat style confirmation older than this a
 const VISION_WAIT_MS = 12000;     // an addressed look waits this long for the frame, counted from the capture's start
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
+const LOG_REASON_MAX = 300;   // database.addAiViewerLog keeps this much of a reason
+/**
+ * A director pass's receipt: its reason, then the pass's novelty counts and interval factor (plan card 68), so an
+ * operator can watch the backoff in the activity feed and the admin log before turning ai_viewers_novelty_backoff
+ * on. The reason is shortened so a long director note never cuts the counts off.
+ */
+function passReason(base, pass) {
+    if (!pass) return base;
+    const wait = pass.on ? `director waits ${pass.factor}x` : `backoff off, would wait ${pass.would}x`;
+    const counts = `novelty: ${pass.dropped} of ${pass.checked} line(s) not new, ${wait}`;
+    return `${clip(base, LOG_REASON_MAX - counts.length - 3)} · ${counts}`;
+}
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
 
 class AiViewersEngineV3 {
@@ -147,6 +159,10 @@ class AiViewersEngineV3 {
     }
     workerForUser(userId) { for (const w of this.workers.values()) if (w.userId === userId) return w; return null; }
 
+    /** Low novelty backoff (plan card 68): off unless the site setting ai_viewers_novelty_backoff is on. */
+    async _noveltyBackoffOn() {
+        try { const v = await db.getSetting('ai_viewers_novelty_backoff'); return v === true || v === 'true' || v === 1 || v === '1'; } catch { return false; }
+    }
     async _killSwitch() { const v = await db.getSetting('ai_viewers_enabled'); return v === false || v === 'false' || v === 0 || v === '0'; }
     /** The global Kill switch, failing closed if its setting cannot be read. */
     async _killActive() { try { return await this._killSwitch(); } catch { return true; } }
@@ -321,6 +337,7 @@ class AiViewersEngineV3 {
                     recentLines: [],                    // normalized last 30 bot lines (dedupe)
                     lastSeenMemoryId: null, lastPeriodicVisionAt: 0,
                     paused: pausedNow,
+                    noveltyBackoff: false,              // site switch ai_viewers_novelty_backoff, read each pass
                     mode: 'normal',
                     stats: { ticks: 0, lines: 0, skips: 0, cost: 0 },
                     startedAt: Date.now(), stopped: false,
@@ -689,8 +706,12 @@ class AiViewersEngineV3 {
         let ms = (active ? s.director_interval_sec : s.idle_interval_sec) * 1000;
         if (w.mode === 'economy') ms *= 1.5;
         if (w.mode === 'replies_only') ms *= 2;
+        // Most of the recent passes' lines were not new: ask the director less often (1 when the switch is off).
+        ms *= this._noveltyFactor(w);
         return Math.max(ms, this._refusal(w).remainingMs());
     }
+    /** The low novelty backoff's factor (1 when the switch is off, or for a scheduler without the backoff). */
+    _noveltyFactor(w) { return w.scheduler && typeof w.scheduler.intervalFactor === 'function' ? w.scheduler.intervalFactor() : 1; }
     /** A one-off timer that never keeps the process alive (the held closing fold). */
     _later(fn, ms) { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; }
     /** The worker's wait after a refused AI run (created on first use for workers built elsewhere). */
@@ -736,6 +757,8 @@ class AiViewersEngineV3 {
             const st = await budget.status(w.userId);
             if (!await this._stillOwned(w)) return;
             w.mode = st.mode;
+            w.noveltyBackoff = await this._noveltyBackoffOn();
+            if (!this._isCurrent(w)) return;
             const quiet = settingsMod.isQuietNow(s);
             if (w.paused || (quiet && !(s.quiet_allow_replies && hardIntents.length)) || st.mode === 'silent' || !st.active) {
                 w.intents = [];
@@ -812,10 +835,11 @@ class AiViewersEngineV3 {
             }
             w.intents = w.intents.filter(i => !offered.includes(i));
             w.stats.cost += res.cost || 0;
-            const accepted = await this._acceptPlan(w, res.plan, bots, offered);
+            const receipt = {};
+            const accepted = await this._acceptPlan(w, res.plan, bots, offered, receipt);
             if (!await this._stillOwned(w)) return;
             await poster.log(w, {
-                event: 'tick', reason: res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`),
+                event: 'tick', reason: passReason(res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`), receipt.pass),
                 text: accepted ? res.plan.lines.slice(0, accepted).map(l => `${l.bot} to ${l.target}${l.reply_to ? '@' + l.reply_to : ''}`).join(', ') : null,
                 tokens_in: res.usage.input, tokens_cached: res.usage.cached, tokens_out: res.usage.output, cost_usd: res.cost, model: res.model,
             });
@@ -837,8 +861,11 @@ class AiViewersEngineV3 {
         if (Date.now() - w.lastSkipLogAt > SKIP_LOG_EVERY_MS) { w.lastSkipLogAt = Date.now(); await poster.log(w, { event: 'skip', reason }); }
     }
 
-    /** Validate + enqueue a plan. Returns the number of accepted lines. */
-    async _acceptPlan(w, plan, bots, consumed) {
+    /**
+     * Validate + enqueue a plan. Returns the number of accepted lines. When the plan reaches the scheduler as a
+     * director pass, receipt.pass gets that pass's own counts and factors (nothing for a skip or an empty plan).
+     */
+    async _acceptPlan(w, plan, bots, consumed, receipt = {}) {
         if (!plan || plan.skip || !plan.lines.length) return 0;
         const s = w.settings;
         const byName = new Map(bots.map(b => [b.username.toLowerCase(), b]));
@@ -846,6 +873,7 @@ class AiViewersEngineV3 {
         const out = [];
         let botTargets = 0;
         let lastBot = null;
+        let repeats = 0;   // word-for-word repeats of recent lines: not new, counted for the backoff
         for (const raw of plan.lines) {
             const bot = byName.get(String(raw.bot || '').toLowerCase());
             if (!bot) continue;
@@ -853,7 +881,7 @@ class AiViewersEngineV3 {
             let text = poster.clean(raw.text, s.max_words);
             if (!text) continue;
             const n = norm(text);
-            if (w.recentLines.includes(n)) continue;
+            if (w.recentLines.includes(n)) { repeats++; continue; }
             const mod = poster.moderate(text);
             if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); continue; }
             const target = ['viewer', 'bot', 'streamer', 'ambient'].includes(raw.target) ? raw.target : 'ambient';
@@ -870,7 +898,12 @@ class AiViewersEngineV3 {
             const threadId = spec && /^\d+$/.test(String(spec)) ? parseInt(spec, 10) : null;
             out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId, threadSpec: spec, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
-        const accepted = out.length ? w.scheduler.enqueue(out) : [];
+        const passed = out.length || repeats;
+        const accepted = passed ? w.scheduler.enqueue(out, { pass: true, repeats }) : [];
+        // This pass's own counts for its tick receipt, read right after the enqueue and before any await,
+        // so a second pass running at the same time cannot put its numbers on this receipt.
+        const sch = w.scheduler;
+        if (passed && sch.lastPass && typeof sch.backoffFactor === 'function') receipt.pass = { ...sch.lastPass, factor: this._noveltyFactor(w), would: sch.backoffFactor(), on: w.noveltyBackoff === true };
         // Thread creation is a side effect only for lines the scheduler accepted, and a line with
         // `thread: new` must not be posted before its thread exists (the scheduler may fire in
         // 250 ms while the DB lookup is slow). Attach a ready promise to each accepted new-thread
@@ -896,6 +929,13 @@ class AiViewersEngineV3 {
                 item.threadReady = ready.catch(() => {});
                 pendingThreads.push(item.threadReady);
             }
+        }
+        // The backoff note is logged only after every accepted new-thread line has its ready
+        // promise: awaiting the log earlier could let the scheduler post such a line first.
+        const factor = passed ? this._noveltyFactor(w) : 1;
+        if (factor > 1 && w.scheduler.lastPassLowNovelty()) {
+            const p = w.scheduler.lastPass;
+            await poster.log(w, { event: 'info', reason: `${p.dropped} of ${p.checked} planned line(s) were not new; the director now waits ${factor}x longer` });
         }
         if (pendingThreads.length) await Promise.all(pendingThreads);
         return accepted.length;
@@ -1162,6 +1202,7 @@ class AiViewersEngineV3 {
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
             ai_refused_wait_ms: this._refusal(w).remainingMs(),
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
+            novelty_interval_factor: this._noveltyFactor(w),
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
 

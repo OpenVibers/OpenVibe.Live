@@ -277,13 +277,61 @@ const advance = (ms) => { nowOffset += ms; };
         const r = await call('GET', '/api/vods/6026');
         assert.strictEqual(r.status, 200, r.text);
         assert.strictEqual(r.json.vod.transcript_source, 'live');
-        assert.deepStrictEqual(JSON.parse(r.json.vod.ai_transcript_json), [{ start: 11, end: 14.5, text: 'test successful' }]);
+        assert.deepStrictEqual(JSON.parse(r.json.vod.ai_transcript_json), [{ start: 11, end: 14.5, text: 'test successful', lang: 'en' }],
+            'a saved line with no tag was heard in English');
         assert.strictEqual(r.json.vod.ai_transcript, 'test successful');
+        assert.strictEqual(r.json.vod.transcript_lang, 'en');
         await raw.prepare('INSERT INTO vod_ai_state (vod_id, ai_transcript_json, transcript_status) VALUES (?, ?, ?)')
             .run(6026, JSON.stringify([{ start: 11, end: 14.5, text: 'Test successful.' }]), 'done');
         const done = await call('GET', '/api/vods/6026');
         assert.strictEqual(done.json.vod.transcript_source, undefined, 'the full pass wins once it is in');
         assert.strictEqual(done.json.vod.ai_transcript, 'Test successful.');
+        assert.strictEqual(done.json.vod.transcript_lang, undefined, 'a full pass with no registered language says none');
+    });
+
+    await check('replay captions keep the language each saved line was heard in, and the track names it (card 67)', async () => {
+        const sp = Number((await db.createStream({ user_id: 80, channel_id: chan.id, title: 'Charla', protocol: 'webrtc' })).lastInsertRowid);
+        VODS[6050] = { id: 6050, user_id: 80, stream_id: sp, title: 'Charla', visibility: 'public', is_public: 1, status: 'ready', hls_url: '/o/med_3/master.m3u8' };
+        await db.addTimelineEvents([
+            { stream_id: sp, vod_id: 6050, kind: 'speech', start_sec: 2, end_sec: 4, text: 'hola a todos', lang: 'es' },
+            { stream_id: sp, vod_id: 6050, kind: 'speech', start_sec: 5, end_sec: 7, text: 'qué tal', lang: 'ES', text_en: 'how are you' },
+            { stream_id: sp, vod_id: 6050, kind: 'speech', start_sec: 8, end_sec: 9, text: 'okay chat', lang: null },
+            { stream_id: sp, vod_id: 6050, kind: 'speech', start_sec: 10, end_sec: 11, text: 'mystery', lang: 'not a language' },
+            { stream_id: sp, vod_id: 6050, kind: 'sound', start_sec: 3, end_sec: 4, label: 'laughter', confidence: 0.9 },
+        ]);
+        const r = await call('GET', '/api/vods/6050');
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.json.vod.transcript_source, 'live');
+        assert.deepStrictEqual(JSON.parse(r.json.vod.ai_transcript_json).map((x) => [x.text, x.lang]),
+            [['hola a todos', 'es'], ['qué tal', 'es'], ['okay chat', 'en'], ['mystery', undefined]],
+            'each line keeps its own language; a junk tag is unknown, never a guess');
+        assert.strictEqual(r.json.vod.transcript_lang, 'es', 'the track is in the language most of its lines are');
+
+        await raw.prepare('INSERT INTO vod_ai_state (vod_id, ai_transcript_json, transcript_status, caption_publish_lang) VALUES (?, ?, ?, ?)')
+            .run(6050, JSON.stringify([{ start: 2, end: 4, text: 'Hola a todos.' }]), 'done', 'es');
+        const done = await call('GET', '/api/vods/6050');
+        assert.strictEqual(done.json.vod.transcript_source, undefined);
+        assert.strictEqual(done.json.vod.transcript_lang, 'es', 'the full pass says the language it was registered in');
+        await raw.prepare('UPDATE vod_ai_state SET caption_publish_lang = ? WHERE vod_id = ?').run('auto', 6050);
+        assert.strictEqual((await call('GET', '/api/vods/6050')).json.vod.transcript_lang, undefined, '"auto" is no language');
+    });
+
+    await check('new words never carry the language of the pass they replaced (card 67)', async () => {
+        VODS[6051] = { id: 6051, user_id: 80, title: 'Otra charla', visibility: 'public', is_public: 1, status: 'ready', hls_url: '/o/med_4/master.m3u8' };
+        const lang = async () => (await call('GET', '/api/vods/6051')).json.vod.transcript_lang;
+        await raw.prepare('INSERT INTO vod_ai_state (vod_id, ai_transcript_json, transcript_status, caption_publish_lang) VALUES (?, ?, ?, ?)')
+            .run(6051, JSON.stringify([{ start: 1, end: 2, text: 'Hola a todos.' }]), 'done', 'es');
+        assert.strictEqual(await lang(), 'es');
+        // An AI pass lands its words first and registers their language after (the AI call can be slow in between).
+        const token = 'tok-6051';
+        assert.ok(await db.freezeVodGeneration(6051, 0, token, null));
+        const stored = await db.setVodTranscriptWithProof(6051, 'Good evening.', [{ start: 1, end: 2, text: 'Good evening.' }], 0, token, null);
+        assert.strictEqual(Number(stored.changes), 1);
+        assert.strictEqual(await lang(), undefined, 'between the words and their registration, no old language');
+        await db.clearVodCaptionPublish(6051, null);
+        assert.strictEqual(await lang(), undefined, 'a pass that names no language leaves none');
+        await db.clearVodCaptionPublish(6051, 'en');
+        assert.strictEqual(await lang(), 'en', 'the new pass\'s own language once registered');
     });
 
     await check('speech capture offsets are stream time across a restart', async () => {
