@@ -116,6 +116,34 @@ console.warn = () => {};
             '/internal/identity/resolve?subject_id=' + annSubject,
             '/internal/identity/resolve?subject_id=' + annSubject,
         ]);
+
+        // The pasted %40 spelling traverses the same authority before a
+        // same-origin canonical hop. Preserve the query bytes, including duplicates.
+        const rawQuery = '?at=12%3A34&ref=two%20words&ref=literal%2Bplus&stream=42';
+        const normalized = await get('/%40ann_old/' + rawQuery);
+        assert.deepStrictEqual(normalized, { status: 302, location: '/@ann_old' + rawQuery, cache: 'no-store' });
+        await verifyLanding(normalized.location, annSubject);
+        const head = await request('/%40ann_old' + rawQuery, 'HEAD');
+        assert.strictEqual(head.status, 302);
+        assert.strictEqual(head.headers.get('location'), '/@ann_old' + rawQuery);
+        assert.strictEqual(await head.text(), '');
+        assert.deepStrictEqual(await get('/%40ann_old?ov_subject=' + annSubject), original);
+        const beforeUnrelated = calls.length;
+        for (const path of ['/%40ann_old/slot', '/%40ann_old/popout', '/%2540ann_old', '/%40ann%5Fold',
+            '/%40ann_old%2Fslot', '/api/%40ann_old', '/stream/42', '/ann_old']) {
+            const untouched = await get(path);
+            assert.strictEqual(untouched.status, 404, path);
+            assert.strictEqual(untouched.location, null, path);
+        }
+        for (const path of ['/admin', '/chat', '/vods']) {
+            const ordinary = await get(path);
+            assert.strictEqual(ordinary.status, 200, path);
+            assert.strictEqual(ordinary.location, null, path);
+        }
+        assert.strictEqual((await request('/%40ann_old', 'POST')).status, 404);
+        assert.strictEqual(calls.length, beforeUnrelated, 'only the exact encoded public profile shape calls Network');
+        await failsClosed('/%40notfound');
+
         assert.strictEqual(await event(1, 'ann_new', 'Ann_New'), 'updated');
         assert.strictEqual((await session()).username, 'ann_new', 'old token did not rename the channel');
         assert.strictEqual((await session()).display_name, 'Ann_New');
@@ -137,6 +165,7 @@ console.warn = () => {};
         await verifyLanding('/@ann_latest', annSubject);
         const held = await get('/@Ann_Old/?sub=success');
         assert.deepStrictEqual(held, { status: 302, location: '/@ann_latest?sub=success&ov_subject=' + annSubject, cache: 'no-store' });
+        assert.deepStrictEqual(await get('/%40Ann_Old/?sub=success'), held, 'the alias takes the existing subject-pinned redirect');
         await verifyLanding(held.location, annSubject);
         assert.deepStrictEqual(await get(`/u/${annSubject}?ref=hat&ov_subject=${otherSubject}&ov_subject=x`),
             { status: 302, location: '/@ann_latest?ref=hat&ov_subject=' + annSubject, cache: 'no-store' });
@@ -146,24 +175,37 @@ console.warn = () => {};
         assert.strictEqual(dropped, 1);
         oldNetwork = true;
         await failsClosed('/@ann_latest', 503);
+        await failsClosed('/%40ann_latest', 503);
         delete process.env.LIVE_NETWORK_HANDLES;
         assert.deepStrictEqual(await get('/@Ann_Latest/?ref=fixture'), { status: 200, location: null, cache: 'no-store' });
+        assert.deepStrictEqual(await get('/%40Ann_Latest/?ref=fixture'), { status: 302, location: '/@Ann_Latest?ref=fixture', cache: 'no-store' });
+        const legacyLocal = await request('/@Ann_Latest?ref=fixture');
+        assert.strictEqual(legacyLocal.status, 200);
+        assert.strictEqual(legacyLocal.headers.get('x-test-subject'), null, 'compatibility renders a page, not a Network identity');
         oldNetwork = false;
         offline = true;
         assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
+        assert.deepStrictEqual(await get('/%40ann_latest'), { status: 302, location: '/@ann_latest', cache: 'no-store' });
+        process.env.NETWORK_USERNAME_ENABLED = '1';
+        await failsClosed('/@ann_latest', 503);
+        await failsClosed('/%40ann_latest', 503);
+        delete process.env.NETWORK_USERNAME_ENABLED;
         offline = false;
         for (statusOverride of [429, 502]) {
             assert.deepStrictEqual(await get('/@ann_latest'), { status: 200, location: null, cache: 'no-store' });
             await failsClosed(currentA, 503);
             process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
             await failsClosed('/@ann_latest', 503);
+            await failsClosed('/%40ann_latest', 503);
             delete process.env.LIVE_LEGACY_PROFILE_STRICT;
         }
         statusOverride = 404;
         await failsClosed('/@ann_latest'); // linked
+        await failsClosed('/%40ann_latest');
         await failsClosed('/@bob'); // linked even without a subject
         await add('localonly');
         assert.deepStrictEqual(await get('/@LocalOnly?ref=old'), { status: 200, location: null, cache: 'no-store' });
+        assert.deepStrictEqual(await get('/%40LocalOnly?ref=old'), { status: 302, location: '/@LocalOnly?ref=old', cache: 'no-store' });
         await failsClosed('/@localonly?ov_subject=' + annSubject);
         process.env.LIVE_LEGACY_PROFILE_STRICT = '1';
         await failsClosed('/@localonly');
@@ -226,8 +268,10 @@ console.warn = () => {};
         for (const flag of ['0', '1']) {
             process.env.LIVE_NETWORK_HANDLES = flag;
             for (const path of ['/@ann_old', '/@ANN_OLD/?sub=cancel', '/@@ann_old///', original.location,
-                '/@ann_old?ov_subject=', currentB + '&ov_subject=' + annSubject]) await failsClosed(path);
+                '/@ann_old?ov_subject=', currentB + '&ov_subject=' + annSubject, '/%40ann_old', '/%40ANN_OLD/?sub=cancel',
+                '/%40ann_old?ov_subject=', '/%40ann_old?ov_subject=' + otherSubject + '&ov_subject=' + annSubject]) await failsClosed(path);
             await failsClosed('/@ann_old', 404, 'HEAD');
+            await failsClosed('/%40ann_old', 404, 'HEAD');
             assert.strictEqual((await get('/u/' + annSubject)).location, currentA);
             assert.strictEqual((await get('/u/' + otherSubject)).location, currentB);
             await verifyLanding(currentA, annSubject);
