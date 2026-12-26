@@ -113,6 +113,9 @@ async function remove(userId) {
  */
 async function applyConfig(userId, before, byoKey, fields, byoSettings = null) {
     const newKey = typeof byoKey === 'string' && byoKey.trim() !== '' ? byoKey.trim() : null;
+    // Read as settings.js will save it (trimmed): " node " skipped this step and was then saved as "node", so the old cloud
+    // key stayed the credential behind a config that says "my own computer", and "Nothing leaves this computer" believed it.
+    if (byoSettings && typeof byoSettings.provider === 'string') byoSettings = { ...byoSettings, provider: byoSettings.provider.trim() };
     // A model on the streamer's own computer: stored in AI with its machine, no key (the saved settings carry both).
     if (byoSettings && byoSettings.provider === 'node') {
         let settings = {};

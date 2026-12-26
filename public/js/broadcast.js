@@ -146,20 +146,25 @@ function assignRsRestreamToStream(streamId) {
     updateRsRestreamSlotUI();
 }
 
-/** Stop RS restream and clear the slot */
-function stopRsRestream() {
+/**
+ * Stop RS restream and clear the slot. `streamId`, from a Go Live row, is the stream that row showed: only it stops,
+ * never the RS slot of another stream slot.
+ */
+function stopRsRestream(streamId) {
     const slot = getRsRestreamSlotStreamId();
-    if (slot) {
-        stopRobotStreamerRestream(slot).catch(() => {});
-        // The video actually leaves from the server: tell it to close the robot session, or
-        // RobotStreamer keeps showing the robot live with a black picture.
-        if (rsServerPassthrough()) {
-            api('/robotstreamer/restream/stop', { method: 'POST', body: { stream_id: slot } })
-                .then(() => { _lastRsServerStatuses[slot] = null; setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus'); updateRestreamControlPanel(); })
-                .catch(err => toast(err?.message || 'Could not stop the RobotStreamer restream', 'error'));
-        }
+    const own = Number(streamId) || slot;
+    if (own && own === slot) stopRobotStreamerRestream(slot).catch(() => {});
+    // The video actually leaves from the server: tell it to close the robot session, or
+    // RobotStreamer keeps showing the robot live with a black picture. The session stopped is the
+    // one whose Live the panel showed (the RS slot's, else the panel slot's), never a sibling's.
+    const target = own || (rsServerPassthrough() ? rsServerStreamIdFor(null) : null);
+    if (target && rsServerPassthrough()) {
+        api('/robotstreamer/restream/stop', { method: 'POST', body: { stream_id: target } })
+            .then(() => { _lastRsServerStatuses[target] = null; setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus'); updateRestreamControlPanel(); })
+            .catch(err => toast(err?.message || 'Could not stop the RobotStreamer restream', 'error'));
     }
-    setRsRestreamSlot(null);
+    // The RS slot is released only when it is the stream stopped (or there is none).
+    if (!slot || own === slot) setRsRestreamSlot(null);
     updateRsRestreamSlotUI();
 }
 
@@ -269,7 +274,9 @@ function updateRsRestreamSlotUI() {
     // Status + action buttons
     html += '<div class="bc-rs-status-row">';
     if (isLive) {
-        html += `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
+        html += rsNoSound(rsSrv)
+            ? `<span class="bc-rs-status bc-rs-connecting"><i class="fa-solid fa-volume-xmark"></i> Live on RobotStreamer, no sound</span>`
+            : `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
         html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="stopRsRestream()"><i class="fa-solid fa-stop"></i> Stop</button>`;
     } else if (isStarting) {
         html += `<span class="bc-rs-status bc-rs-connecting"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Connecting…</span>`;
@@ -335,7 +342,9 @@ window.OVLiveCaptionsSendCue = function (streamId, cue) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.signalingWs || ss.signalingWs.readyState !== WebSocket.OPEN || !cue || !cue.text) return false;
     try {
-        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 } }));
+        // lang: the browser engine's language (live-captions.js checked it); the server checks it again.
+        const lang = typeof cue.lang === 'string' && cue.lang ? { lang: cue.lang.slice(0, 35) } : {};
+        ss.signalingWs.send(JSON.stringify({ type: 'caption-cue-out', cue: { text: String(cue.text), engine: cue.engine || 'browser', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0, ...lang } }));
         return true;
     } catch { return false; }
 };
@@ -1318,6 +1327,8 @@ async function loadExistingStreams(excludeStreamId) {
         _bcLoadHealthSummary(healthStream ? healthStream.id : null).catch(() => {});
         window._bcMyLive = live;
         window._bcMyLoaded = true;
+        // Live on any slot from any device: the Go live AI card is for someone who has never streamed.
+        if (typeof _glAiIntroGone === 'function') _glAiIntroGone();
         _updateBroadcastTopTabs(live.length, live);
         // The slot row marks the live ones from this list (any device), so it redraws when the list changes.
         if (typeof _wsRenderSidebar === 'function') _wsRenderSidebar();
@@ -1605,6 +1616,10 @@ async function createNewStream(accept = null) {
     const description = document.getElementById('bc-description')?.value.trim() || '';
     const method = broadcastState.selectedMethod;
     if (!title) return toast('Stream title is required', 'error');
+    // The slot this press is for, read once before anything is waited for (plan 71): a slot chosen while the camera
+    // opens does not move the stream, nor the private test's Mic and Camera choices for this one (bcStudio.pick).
+    const originSlot = document.getElementById('bc-managed-stream')?.value || null;
+    const choice = window.bcStudio && typeof bcStudio.pick === 'function' ? bcStudio.pick(originSlot) : null;
 
     const isBrowserStream = method === 'webrtc' && broadcastState.selectedWebRTCSub === 'browser';
     const isScreenMode = isBrowserStream && broadcastState.selectedBrowserSource === 'screen';
@@ -1666,6 +1681,7 @@ async function createNewStream(accept = null) {
     // is made on the server, so nobody is told a stream is live, and no viewer waits for a broadcaster, until there is
     // something to send. A camera that gives nothing says so here, with what can be pressed.
     let pending = null;
+    let carried = false;   // the private test's Mic and Camera choices (choice) were taken by this stream (bcStudio.keep)
     if (isBrowserStream) {
         const soundOnly = accept === 'sound-only';
         broadcastState.settings.screenShare = isScreenMode;
@@ -1696,13 +1712,16 @@ async function createNewStream(accept = null) {
         // Camera and microphone were both asked for and the microphone is not there: the picture goes out, and says so.
         const mic = pending.localStream && pending.localStream.getAudioTracks()[0];
         if (mode === 'camera' && !(mic && mic.readyState === 'live')) toast('Your microphone did not start, so the stream goes out without sound', 'warning');
+        // The private test's Mic and Camera choices hold from the first frame sent, before the stream exists (plan 71: a
+        // mic turned off in the test stays off when it goes live). Only in the slot the test was made in, and only on
+        // this stream: they become its own switches (pending._micOff/_camOff), not those of another live stream.
+        if (choice && typeof bcStudio.keep === 'function') carried = !!bcStudio.keep(pending, choice);
         if (typeof _glShowFix === 'function') _glShowFix(null, { box: 'gl-golive-fix' });   // the picture is there: an old warning goes
     }
 
     let _diagStreamId = null; // captured in catch for diagnostic logging
     try {
-        const selectedManagedStream = document.getElementById('bc-managed-stream')?.value;
-        const managedStreamId = selectedManagedStream ? parseInt(selectedManagedStream) : null;
+        const managedStreamId = originSlot ? parseInt(originSlot) : null;
         const data = await api('/streams', {
             method: 'POST',
             body: {
@@ -1798,6 +1817,9 @@ async function createNewStream(accept = null) {
             startRestreamStatusPolling();
             toast('Stream created — start FFmpeg with the command below', 'success');
         }
+        // Started in full: the test's choices are this stream's own now. Until here a refusal, or a failure after the
+        // row was made (rolled back below), keeps them for Try again.
+        if (carried && typeof bcStudio.retire === 'function') bcStudio.retire(choice);
     } catch (e) {
         toast(_goLiveErrorWords(e), 'error');
         // Diagnostic: log the error to server so we can see it in logs
@@ -2088,8 +2110,8 @@ async function showJSMPEGInstructions(stream) {
         const ep = data.endpoint || {};
         const host = location.hostname;
         // An OpenRestream-ingested slot: OpenRestream's JSMPEG server (video and audio share it) and only a key hint.
-        const videoServer = ep.jsmpegUrl ? ep.jsmpegUrl.replace(/\/$/, '') : `http://${host}:${ep.videoPort || 9710}`;
-        const audioServer = ep.jsmpegUrl ? videoServer : `http://${host}:${ep.audioPort || 9711}`;
+        const videoServer = ep.jsmpegUrl ? ep.jsmpegUrl.replace(/\/$/, '') : ep.videoServer || `http://${host}:${ep.videoPort || 9710}`;
+        const audioServer = ep.jsmpegUrl ? videoServer : ep.audioServer || `http://${host}:${ep.audioPort || 9711}`;
         const key = data.stream_key || ep.streamKeyHint || 'N/A';
         const baseUrl = `${videoServer}/${key}/640/480/`;
         const audioUrl = `${audioServer}/${key}/`;
@@ -3175,18 +3197,101 @@ function _bcRememberDevice(ss, device) {
 function _bcPostBroadcastEvent(ss, event) {
     if (!ss || !ss.streamData || !event) return;
     const sid = ss.streamData.id;
+    const rememberRejected = () => {
+        if (!Array.isArray(ss._bcRejectedEvents)) ss._bcRejectedEvents = [];
+        if (!ss._bcRejectedEvents.some((e) => e.kind === event.kind && e.timestamp === event.timestamp)) ss._bcRejectedEvents.push(event);
+        if (ss._bcRejectedEvents.length > 5) ss._bcRejectedEvents.shift();
+    };
     try {
-        fetch(`/api/streams/${sid}/broadcast-event`, {
+        const req = fetch(`/api/streams/${sid}/broadcast-event`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
             body: JSON.stringify(event),
             keepalive: true,
+        });
+        if (!req || typeof req.then !== 'function') return;
+        req.then((r) => {
+            if (!r || r.ok) return;
+            if (r.status === 409) rememberRejected();
         }).catch(() => {});
     } catch { /* a card never stops the stream */ }
+}
+function _bcRetryRejectedBroadcastEvent(ss) {
+    if (!ss || !ss.streamData || !Array.isArray(ss._bcRejectedEvents) || !ss._bcRejectedEvents.length || ss._bcRetryingEvent) return;
+    ss._bcRejectedRetries = (ss._bcRejectedRetries || 0) + 1;
+    if (ss._bcRejectedRetries > 20) { ss._bcRejectedEvents = []; ss._bcRejectedRetries = 0; return; }
+    const event = ss._bcRejectedEvents[0];
+    ss._bcRetryingEvent = true;
+    const clear = () => { if (ss._bcRetryingEvent === event) ss._bcRetryingEvent = false; };
+    ss._bcRetryingEvent = event;
+    try {
+        const req = fetch(`/api/streams/${ss.streamData.id}/broadcast-event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify(event),
+            keepalive: true,
+        });
+        if (!req || typeof req.then !== 'function') { clear(); return; }
+        req.then((r) => {
+            if (r && (r.ok || r.status !== 409)) {
+                ss._bcRejectedEvents.shift();
+                ss._bcRejectedRetries = 0;
+            }
+        }, () => {}).then(clear, clear);
+    } catch { clear(); /* a card never stops the stream */ }
+}
+function _bcRefreshDeviceBaseline(ss) {
+    if (!ss || !ss.streamData || !ss.streamData.id || ss._bcRefreshingDevice) return;
+    const sid = ss.streamData.id;
+    let req;
+    try {
+        req = fetch(`/api/streams/${sid}`, {
+            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+        });
+    } catch { return; }
+    if (!req || typeof req.then !== 'function') return;
+    ss._bcRefreshingDevice = req.then((r) => {
+        if (!r || !r.ok || typeof r.json !== 'function') return null;
+        return r.json();
+    }).then((data) => {
+        const row = data && (data.stream || data);
+        if (!row || !ss.streamData || Number(ss.streamData.id) !== Number(sid)) return;
+        if (row.broadcast_id != null) ss.streamData.broadcast_id = row.broadcast_id;
+        ss.streamData.broadcast_device = row.broadcast_device || null;
+        ss.streamData.broadcast_device_pending = Boolean(row.broadcast_device_pending);
+        if (!ss.streamData.broadcast_device_pending) {
+            ss._bcDevicePending = false;
+            try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
+        }
+    }).catch(() => {}).then(() => { ss._bcRefreshingDevice = null; });
+}
+function _bcOnStreamLive(detail) {
+    if (!detail || typeof broadcastState === 'undefined' || !broadcastState || !broadcastState.streams) return;
+    const streamId = Number(detail.stream_id);
+    if (!Number.isFinite(streamId) || streamId <= 0 || typeof broadcastState.streams.get !== 'function') return;
+    const ss = broadcastState.streams.get(streamId);
+    if (!ss || !ss.streamData) return;
+    if (ss._bcDevicePending || ss.streamData.broadcast_device_pending) {
+        _bcRefreshDeviceBaseline(ss);
+    } else {
+        try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
+    }
+    _bcRetryRejectedBroadcastEvent(ss);
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('openvibe:stream-live', (e) => {
+        try { _bcOnStreamLive(e && e.detail); } catch { /* the card is optional */ }
+    });
 }
 function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
     const E = window.OVBroadcastEvents;
     if (!E || !ss || !ss.streamData || typeof WebSocket === 'undefined' || !ss.signalingWs) return;
+    if (ss.streamData.broadcast_device_pending) {
+        ss._bcDevicePending = true;
+        _bcRefreshDeviceBaseline(ss);
+        return;
+    }
+    if (ss._bcDevicePending) ss._bcDevicePending = false;
     if (!ss._bcEvents) ss._bcEvents = E.create({ limitMs: 60000 });
     const obs = { device: E.deviceClass(navigator), orientation: _bcCurrentOrientation(ss), source: _bcCurrentSource(ss) };
     if (!ss._bcEvents.snapshot()) {
@@ -3199,6 +3304,7 @@ function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
     }
     const events = ss._bcEvents.observe(obs) || [];
     for (const ev of events) _bcPostBroadcastEvent(ss, ev);
+    _bcRetryRejectedBroadcastEvent(ss);
     if (obs.device) _bcRememberDevice(ss, obs.device);
 }
 
@@ -3382,6 +3488,7 @@ function startVodRecording(streamId) {
         ss.vodUploading = false;    // upload lock
         ss.vodFinalized = false;    // prevent double finalize on actual stream end
         ss.vodSegmentId = (ss.vodSegmentId || 0) + 1;
+        _bcHoldSwitches(ss);   // the recording starts as the stream's Mic and Camera switches say (plan 71)
         const recorder = new MediaRecorder(ss.localStream, {
             mimeType,
             videoBitsPerSecond: Math.max(600000, Math.round(getTargetVideoBitrate() * 0.85)),
@@ -4154,6 +4261,9 @@ function wireMediaCapture(streamId) {
     if (!ss) return;
     optimizeOutgoingStream(streamId);
     applyManualGain(streamId);
+    // A camera or microphone opened again (a recovery) starts on: the stream's own Mic and Camera off hold on it before
+    // it is recorded or sent (plan 71).
+    _bcHoldSwitches(ss);
     attachLocalStreamRecoveryHandlers(streamId);
     startTrackKeepalive(streamId);
 
@@ -4395,7 +4505,12 @@ function applyManualGain(streamId) {
         const ctx = new AudioContext(); const source = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
         const gain = ctx.createGain(); gain.gain.value = broadcastState.settings.manualGain / 100;
         source.connect(gain); const dest = ctx.createMediaStreamDestination(); gain.connect(dest);
-        ss.localStream.removeTrack(audioTrack); ss.localStream.addTrack(dest.stream.getAudioTracks()[0]);
+        // Mic off moves to the track that goes out (plan 71): the studio's Mute and Unmute work on that one, and a
+        // source left off (a mic turned off in the private test) would keep Unmute silent for the whole stream.
+        const out = dest.stream.getAudioTracks()[0];
+        out.enabled = audioTrack.enabled && !ss._micOff;
+        audioTrack.enabled = true;
+        ss.localStream.removeTrack(audioTrack); ss.localStream.addTrack(out);
         ss.audioContext = ctx; ss.gainNode = gain;
     } catch (err) { console.warn('[Broadcast] Manual gain failed:', err); }
 }
@@ -4416,6 +4531,7 @@ const RESTREAM_PLATFORM_META = {
 
 /** Client-side cache of loaded destinations */
 let _restreamDestinations = [];
+let _restreamDestinationsLoads = 0;
 let _restreamStatusPollInterval = null;
 
 /** The slot the restream panel is showing: the active stream's, else the one picked in the form. */
@@ -4430,13 +4546,22 @@ async function loadRestreamDestinations() {
     try {
         // Slot-only, like the server's restream control: a slot lists its own destinations;
         // no slot lists only the unbound (legacy) ones — never the whole account's.
-        const managedStreamId = _restreamPanelSlotId();
+        const managedStreamId = _restreamPanelSlotId() || null;
+        const load = ++_restreamDestinationsLoads;
         const url = managedStreamId ? `/restream/destinations?managed_stream_id=${managedStreamId}` : '/restream/destinations';
         const data = await api(url);
-        _restreamDestinations = (data.destinations || []).filter(d => (d.managed_stream_id || null) === (managedStreamId || null));
+        // A slower load overtaken by a newer one, or for a slot the panel has left, is not this slot's list.
+        if (load !== _restreamDestinationsLoads || (_restreamPanelSlotId() || null) !== managedStreamId) return;
+        _restreamDestinations = (data.destinations || []).filter(d => (d.managed_stream_id || null) === managedStreamId);
     } catch (err) {
         console.warn('[Restream] Failed to load destinations:', err.message);
     }
+}
+
+/** The loaded destinations that belong to the slot the panel shows now (none while another slot's list is loaded). */
+function _restreamPanelDestinations() {
+    const slot = Number(_restreamPanelSlotId()) || null;
+    return _restreamDestinations.filter((d) => (Number(d.managed_stream_id) || null) === slot);
 }
 
 // An issue belongs to the exact row shown on Go Live, not Studio's selected-slot cache.
@@ -4447,26 +4572,32 @@ function restreamIssueDestination(destId) {
 
 /** Start restream for a specific destination */
 async function startRestreamDest(destId) {
+    let answer = null;
     try {
         const payload = broadcastState.activeStreamId ? { streamId: broadcastState.activeStreamId } : {};
-        await api(`/restream/destinations/${destId}/start`, { method: 'POST', body: payload });
+        answer = await api(`/restream/destinations/${destId}/start`, { method: 'POST', body: payload });
         toast('Restream starting…', 'info');
-        // Poll status immediately
-        await pollRestreamStatus();
     } catch (err) {
         toast(err.message || 'Failed to start restream', 'error');
+    } finally {
+        _restreamIntentFence(answer, destId);
     }
+    // Poll status immediately
+    await pollRestreamStatus();
 }
 
 /** Stop restream for a specific destination */
 async function stopRestreamDest(destId) {
+    let answer = null;
     try {
-        await api(`/restream/destinations/${destId}/stop`, { method: 'POST' });
+        answer = await api(`/restream/destinations/${destId}/stop`, { method: 'POST' });
         toast('Restream stopped', 'info');
-        await pollRestreamStatus();
     } catch (err) {
         toast(err.message || 'Failed to stop restream', 'error');
+    } finally {
+        _restreamIntentFence(answer, destId, { stopped: !!answer });
     }
+    await pollRestreamStatus();
 }
 
 /**
@@ -4476,10 +4607,134 @@ async function stopRestreamDest(destId) {
 let _lastRestreamStatuses = {};
 /** streamId → server-side RobotStreamer passthrough status (null when no relay session). */
 let _lastRsServerStatuses = {};
+/** streamId → its slot (null for none), from the same answer; null when the server sent none. */
+let _lastRestreamSlots = null;
+/** Server clock minus this browser's, so retry countdowns follow the server's clock. */
+let _restreamClockSkewMs = 0;
+let _restreamPollSent = 0;
+/** The answer on screen: when the server read it ({ boot, sample }) and which request it answered (sent). */
+let _restreamShown = { boot: 0, sample: 0, sent: 0 };
+/** The last Start or Stop: nothing read before it is shown ({ boot, sample } from its answer, else by request). */
+let _restreamFloor = { boot: 0, sample: 0, sent: 0 };
+/**
+ * destId → the last Start or Stop the server confirmed for it ({ kind, attempt, boot, sample, sent }), until a
+ * read taken after it is on screen: the row shows that intent, not the read from before it, even when the read the
+ * action sends afterwards fails.
+ */
+let _restreamIntents = {};
+/** destId → the newest attempt this page has seen for it (Start's answer or a shown poll), in `_restreamAttemptBoot`. */
+let _restreamAttemptFloor = {};
+let _restreamAttemptBoot = 0;
+
+/** Whether the server read `a` after the point `b` (both { boot, sample }); null when either has no order. */
+function _restreamReadAfter(a, b) {
+    if (!(a.boot > 0 && a.sample > 0) || !(b.boot > 0 && b.sample > 0)) return null;
+    return a.boot !== b.boot ? a.boot > b.boot : a.sample > b.sample;
+}
+
+/**
+ * A Start or Stop took effect (or may have): any status read before it describes the earlier attempt, so it is
+ * never shown, even when the poll sent after it fails and an older one lands later. Its answer says when the server
+ * applied it and which attempt it made; without one (a failed or older server) every request sent before now counts.
+ */
+function _restreamIntentFence(answer, destId, { stopped = false } = {}) {
+    const point = { boot: Number(answer?.boot) || 0, sample: Number(answer?.sample) || 0 };
+    // Two actions' answers can land in either order: the floor only ever moves forward.
+    const later = _restreamReadAfter(point, _restreamFloor) === false ? _restreamFloor : point;
+    _restreamFloor = { boot: later.boot, sample: later.sample, sent: _restreamPollSent + 1 };
+    const attempt = Number(answer?.attempt) || 0;
+    if (attempt > 0 && _restreamAttemptsFor(point.boot)) {
+        _restreamAttemptFloor[Number(destId)] = Math.max(_restreamAttemptFloor[Number(destId)] || 0, attempt);
+    }
+    // The server confirmed the action (a failed request may not have reached it: it changes no row).
+    if (answer) _restreamNoteIntent(answer, destId, stopped ? 'stop' : 'start');
+    updateRestreamControlPanel();
+}
+
+/**
+ * Remember a confirmed Start or Stop as its row's current intent. Its answer can land after a read taken later (that
+ * read already shows the outcome) or after a later action on the same row (that one is newer): in either order the
+ * newer word stands. With no order from the server, the action answered last wins.
+ */
+function _restreamNoteIntent(answer, destId, kind) {
+    const id = Number(destId);
+    const intent = {
+        kind, attempt: Number(answer?.attempt) || 0,
+        boot: Number(answer?.boot) || 0, sample: Number(answer?.sample) || 0, sent: _restreamPollSent + 1,
+    };
+    if (_restreamReadAfter(_restreamShown, intent) === true) return;
+    const prev = _restreamIntents[id];
+    if (prev && _restreamReadAfter(prev, intent) === true) return;
+    _restreamIntents[id] = intent;
+}
+
+/**
+ * The rows' statuses as the panel draws them: each slot's current attempt from the read on screen, except where a
+ * confirmed Start or Stop came after that read. A Start shows its own attempt as starting (or the read's status when it
+ * is that very attempt); a Start that made no attempt, or a Stop, shows the row idle.
+ */
+function _restreamRowStatuses(dests) {
+    const map = restreamStatusMap(dests, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor);
+    for (const d of dests || []) {
+        const id = Number(d.id);
+        const intent = _restreamIntents[id];
+        if (!intent) continue;
+        const shown = map[id];
+        if (intent.kind === 'start' && intent.attempt > 0) {
+            if (shown && (Number(shown.attempt) || 0) === intent.attempt) continue;
+            // Pending until a read shows this attempt's own result: a Start's answer certifies nothing.
+            map[id] = { destId: id, status: 'starting', attempt: intent.attempt };
+        } else {
+            delete map[id];
+        }
+    }
+    return map;
+}
+
+/** The attempt floors belong to one server process: a newer one numbers attempts from 1 again. */
+function _restreamAttemptsFor(boot) {
+    if (!(boot > 0)) return false;
+    if (boot !== _restreamAttemptBoot) { _restreamAttemptFloor = {}; _restreamAttemptBoot = boot; }
+    return true;
+}
+
+/** The attempts a shown answer puts on screen become their destinations' floors: an older one never comes back. */
+function _restreamNoteAttempts(boot, shown) {
+    if (!_restreamAttemptsFor(boot)) return;
+    for (const [id, s] of Object.entries(shown || {})) {
+        const attempt = Number(s.attempt) || 0;
+        if (attempt > (_restreamAttemptFloor[id] || 0)) _restreamAttemptFloor[id] = attempt;
+    }
+}
+
+/** Whether a status answer is newer than what is on screen and than the last Start or Stop. */
+function _restreamAnswerIsCurrent(data, sent) {
+    const read = { boot: Number(data?.boot) || 0, sample: Number(data?.sample) || 0 };
+    // Ordered by when the server read it: a poll sent later can be read earlier (and the reverse).
+    const afterShown = _restreamReadAfter(read, _restreamShown);
+    if (afterShown === false || (afterShown === null && sent <= _restreamShown.sent)) return false;
+    const afterIntent = _restreamReadAfter(read, _restreamFloor);
+    if (afterIntent === false || (afterIntent === null && sent < _restreamFloor.sent)) return false;
+    return true;
+}
+
 async function pollRestreamStatus() {
+    const sent = ++_restreamPollSent;
     try {
         const data = await api('/restream/status');
+        // An answer read before the one on screen, or before the Start or Stop the streamer pressed, would put an
+        // earlier attempt back on screen: it is dropped.
+        if (!_restreamAnswerIsCurrent(data, sent)) return;
+        _restreamShown = { boot: Number(data.boot) || 0, sample: Number(data.sample) || 0, sent };
+        // This read was taken after every Start and Stop answered so far (older reads are dropped above): it shows
+        // their outcome, and the rows follow it again.
+        _restreamIntents = {};
         _lastRestreamStatuses = data.statuses || {};
+        _lastRestreamSlots = data.slots && typeof data.slots === 'object' ? data.slots : null;
+        _restreamClockSkewMs = Number.isFinite(data.serverTime) ? data.serverTime - Date.now() : 0;
+        if (_restreamAttemptsFor(_restreamShown.boot)) {
+            _restreamNoteAttempts(_restreamShown.boot, restreamStatusMap(_restreamDestinations, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor));
+        }
         _lastRsServerStatuses = data.robotstreamer || {};
         updateRestreamControlPanel();
         updateRsRestreamSlotUI();
@@ -4493,14 +4748,79 @@ function rsServerPassthrough() {
     return !!broadcastState.robotStreamer?.passthrough;
 }
 
-/** Server passthrough status for the RS slot's stream (or the active stream). */
-function rsServerStatusFor(streamId) {
-    const id = streamId || getRsRestreamSlotStreamId() || broadcastState.activeStreamId;
-    if (id && _lastRsServerStatuses[id]) return _lastRsServerStatuses[id];
-    // The server auto-starts the passthrough on go-live (OBS/WHIP sources never assign a
-    // browser-side slot), so fall back to whichever of the user's live streams has a session.
-    for (const v of Object.values(_lastRsServerStatuses)) if (v) return v;
+/**
+ * The stream whose server passthrough the panel shows: the RS slot's stream (or the one asked for) when it has a
+ * relay session; with none picked, the stream live on the panel's own slot (the server auto-starts the passthrough
+ * on go-live, and OBS/WHIP sources never assign a browser-side slot). Never a sibling slot's stream: its Live and
+ * Stop belong to that slot.
+ */
+function rsServerStreamIdFor(streamId, { panel = false } = {}) {
+    const id = streamId || getRsRestreamSlotStreamId();
+    // The Go Live panel shows its own slot only: an RS slot on another stream slot lends it nothing, and the panel
+    // looks for its own slot's relay instead.
+    if (id && (!panel || _restreamOnPanelSlot(id))) return _lastRsServerStatuses[id] ? id : null;
+    if (!_lastRestreamSlots) return null;
+    const slot = Number(_restreamPanelSlotId()) || null;
+    for (const [sid, v] of Object.entries(_lastRsServerStatuses)) {
+        if (v && Object.prototype.hasOwnProperty.call(_lastRestreamSlots, sid) && (Number(_lastRestreamSlots[sid]) || null) === slot) return Number(sid);
+    }
     return null;
+}
+
+/** Server passthrough status for the RS slot's stream (or the panel slot's live stream). */
+function rsServerStatusFor(streamId, opts) {
+    const id = rsServerStreamIdFor(streamId, opts);
+    return id ? _lastRsServerStatuses[id] : null;
+}
+
+/** The stream slot a live stream is on (the status answer's, else this page's own stream); undefined when unknown. */
+function _restreamStreamSlot(streamId) {
+    if (_lastRestreamSlots && Object.prototype.hasOwnProperty.call(_lastRestreamSlots, streamId)) return Number(_lastRestreamSlots[streamId]) || null;
+    const ss = getStreamState(Number(streamId));
+    return ss?.streamData ? (Number(ss.streamData.managed_stream_id) || null) : undefined;
+}
+
+/** Whether a stream is on the slot the Go Live panel shows. */
+function _restreamOnPanelSlot(streamId) {
+    const slot = _restreamStreamSlot(streamId);
+    return slot !== undefined && slot === (Number(_restreamPanelSlotId()) || null);
+}
+
+/**
+ * The RobotStreamer row of the Go Live panel, for the slot the panel shows. RobotStreamer takes one stream at a time:
+ * when the RS slot is another stream slot's, this row shows no Live, Stop or Start of that slot's (the RobotStreamer
+ * panel's stream picker moves it); it still shows, and can stop, a server relay of this slot's own stream.
+ */
+function restreamRsRowHtml() {
+    const rsSlotId = getRsRestreamSlotStreamId();
+    const slotId = rsSlotId && _restreamOnPanelSlot(rsSlotId) ? rsSlotId : null;
+    const elsewhere = !!rsSlotId && !slotId;
+    const slotSs = slotId ? getStreamState(slotId) : null;
+    const srvId = rsServerPassthrough() ? rsServerStreamIdFor(slotId, { panel: true }) : null;
+    const rsSrv = srvId ? _lastRsServerStatuses[srvId] : null;
+    const isRsLive = !!(slotSs?.robotStreamer?.active);
+    const isRsStarting = !!(slotSs?._rsRestreamStarting);
+
+    let fallback = { cls: 'bc-restream-status-idle', icon: 'fa-solid fa-circle', text: elsewhere ? 'Other slot' : 'Idle', active: false };
+    if (isRsLive) fallback = { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
+    else if (isRsStarting || slotSs?._rsReconnectTimer) fallback = { cls: 'bc-restream-status-starting', icon: 'busy', text: isRsStarting ? 'Starting…' : 'Reconnecting…', active: true };
+    const b = rsBadgeFor(rsSrv, fallback);
+    const robot = broadcastState.robotStreamer?.robotId || rsSrv?.robot_id;
+    // Stop names the stream this row showed; Start and Retry act on the RS slot, so not while it is another slot's.
+    const target = srvId || slotId;
+    let actions = '';
+    if (b.active) actions = `<button class="bc-ctrl-btn-sm" onclick="stopRsRestream(${target ? Number(target) : ''})" title="Take the robot offline"><i class="fa-solid fa-stop"></i> Stop</button>`;
+    else if (!elsewhere) actions = `<button class="bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()" title="${rsSrv?.state === 'failed' ? 'Try again' : 'Send this stream to the robot'}"><i class="fa-solid ${rsSrv?.state === 'failed' ? 'fa-rotate-right' : 'fa-play'}"></i> ${rsSrv?.state === 'failed' ? 'Retry' : 'Start'}</button>`;
+
+    return `<div class="bc-restream-row" data-dest="rs"${elsewhere && !rsSrv ? ' title="RobotStreamer is sending another stream slot"' : ''}>
+            <span class="bc-restream-platform-icon" style="color:#4a9eff"><i class="fa-solid fa-robot"></i></span>
+            <span class="bc-restream-name">RobotStreamer${robot ? ` <span class="bc-restream-transport" title="Robot id">#${esc(String(robot))}</span>` : ''}</span>
+            <span class="bc-restream-status-badge ${b.cls}">${statusIcon(b.icon)} ${b.text}</span>
+            <div class="bc-restream-actions">
+                ${actions}
+            </div>
+            ${rsDetailLine(rsSrv)}
+        </div>`;
 }
 
 function fmtUptime(ms) {
@@ -4517,7 +4837,7 @@ function fmtUptime(ms) {
 function restreamDetailLine(st) {
     if (!st) return '';
     const bits = [];
-    const now = Date.now();
+    const now = Date.now() + _restreamClockSkewMs;
     // 12-18: a problem is one plain issue with its one button (restream-issue.js), not the platform's raw text.
     if (st.issue && st.status !== 'live' && st.status !== 'starting' && window.ovRestreamIssue) {
         const retryInSec = st.issue.retry === 'auto' && st.nextRestartAt > now ? Math.max(1, Math.ceil((st.nextRestartAt - now) / 1000)) : null;
@@ -4553,7 +4873,9 @@ function rsDetailLine(rs) {
     const now = Date.now();
     if (rs.state === 'live') {
         bits.push(`live for ${fmtUptime(rs.uptime_ms || 0)}`);
-        if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
+        // 11-30: silence or a dead audio leg is not healthy because the video is (rs-audio-watch.js writes the note).
+        if (rsNoSound(rs) && rs.audio.note) bits.push(`<span class="bc-restream-warn">${esc(rs.audio.note)}</span>`);
+        else if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
         if (rs.rs) {
             if (rs.rs.rtt_ms != null) bits.push(`${rs.rs.rtt_ms} ms delay`);
             if (rs.rs.loss_pct != null && rs.rs.loss_pct >= 1) bits.push(`<span class="bc-restream-warn">${rs.rs.loss_pct}% loss</span>`);
@@ -4571,15 +4893,44 @@ function rsDetailLine(rs) {
     return bits.length ? `<div class="bc-restream-detail">${bits.join(' · ')}</div>` : '';
 }
 
+/** Live on RobotStreamer, but the server's audio watch says no sound gets there (silent, stalled or failing). */
+function rsNoSound(rs) { return !!(rs && rs.state === 'live' && rs.audio && rs.audio.ok === false); }
+
 /** Badge class/icon/text for a server-side RS passthrough state. */
 function rsBadgeFor(rs, clientFallback) {
     if (rs) {
+        if (rsNoSound(rs)) return { cls: 'bc-restream-status-starting', icon: 'fa-solid fa-volume-xmark', text: 'Live, no sound', active: true };
         if (rs.state === 'live') return { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
         if (rs.state === 'starting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Starting…', active: true };
         if (rs.state === 'restarting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Reconnecting…', active: true };
         if (rs.state === 'failed') return { cls: 'bc-restream-status-failed', icon: 'fa-solid fa-circle-xmark', text: 'Failed', active: false };
     }
     return clientFallback;
+}
+
+/**
+ * destId → the status of its current attempt. A destination bound to a slot takes it only from that slot's stream,
+ * an unbound one only from a stream with no slot, so a second slot or older unbound settings never lend a row their
+ * badge, link or buttons; a stream the answer gives no slot for lends nothing. A status older than the newest attempt
+ * this page has seen for the destination (`attemptFloor`) is an earlier run's. When several still answer, the newest
+ * attempt wins.
+ */
+function restreamStatusMap(dests, statuses, slots, attemptFloor) {
+    const slotOf = new Map((dests || []).map((d) => [Number(d.id), Number(d.managed_stream_id) || null]));
+    const map = {};
+    if (!slots || typeof slots !== 'object') return map;
+    for (const [streamId, list] of Object.entries(statuses || {})) {
+        if (!Object.prototype.hasOwnProperty.call(slots, streamId)) continue;
+        for (const s of (list || [])) {
+            const id = Number(s.destId);
+            if (!slotOf.has(id)) continue;
+            if ((Number(slots[streamId]) || null) !== slotOf.get(id)) continue;
+            if (attemptFloor && (Number(s.attempt) || 0) < (attemptFloor[id] || 0)) continue;
+            const prev = map[id];
+            if (!prev || (Number(s.attempt) || 0) > (Number(prev.attempt) || 0)) map[id] = s;
+        }
+    }
+    return map;
 }
 
 /** Start polling restream status (called when going live) */
@@ -4605,7 +4956,7 @@ function updateRestreamControlPanel() {
     const panel = document.getElementById('bc-restream-control');
     if (!panel) return;
 
-    const enabledDests = _restreamDestinations.filter(d => d.enabled);
+    const enabledDests = _restreamPanelDestinations().filter(d => d.enabled);
     const hasRs = canUseRobotStreamerRestream();
 
     if (enabledDests.length === 0 && !hasRs) {
@@ -4613,13 +4964,7 @@ function updateRestreamControlPanel() {
         return;
     }
 
-    // Flatten all stream statuses into a destId → status map
-    const statusMap = {};
-    for (const streamStatuses of Object.values(_lastRestreamStatuses)) {
-        for (const s of (streamStatuses || [])) {
-            statusMap[s.destId] = s;
-        }
-    }
+    const statusMap = _restreamRowStatuses(enabledDests);
 
     let html = '';
 
@@ -4680,32 +5025,7 @@ function updateRestreamControlPanel() {
 
     // RS status row (if configured). With the server passthrough the truth lives on the server
     // (polled every 5s); the browser publisher's own state is the fallback.
-    if (hasRs) {
-        const slotId = getRsRestreamSlotStreamId();
-        const slotSs = slotId ? getStreamState(slotId) : null;
-        const isRsLive = !!(slotSs?.robotStreamer?.active);
-        const isRsStarting = !!(slotSs?._rsRestreamStarting);
-        const rsSrv = rsServerPassthrough() ? rsServerStatusFor(slotId) : null;
-
-        let fallback = { cls: 'bc-restream-status-idle', icon: 'fa-solid fa-circle', text: 'Idle', active: false };
-        if (isRsLive) fallback = { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
-        else if (isRsStarting || slotSs?._rsReconnectTimer) fallback = { cls: 'bc-restream-status-starting', icon: 'busy', text: isRsStarting ? 'Starting…' : 'Reconnecting…', active: true };
-        const b = rsBadgeFor(rsSrv, fallback);
-        const robot = broadcastState.robotStreamer?.robotId || rsSrv?.robot_id;
-
-        html += `<div class="bc-restream-row" data-dest="rs">
-            <span class="bc-restream-platform-icon" style="color:#4a9eff"><i class="fa-solid fa-robot"></i></span>
-            <span class="bc-restream-name">RobotStreamer${robot ? ` <span class="bc-restream-transport" title="Robot id">#${esc(String(robot))}</span>` : ''}</span>
-            <span class="bc-restream-status-badge ${b.cls}">${statusIcon(b.icon)} ${b.text}</span>
-            <div class="bc-restream-actions">
-                ${b.active
-                    ? `<button class="bc-ctrl-btn-sm" onclick="stopRsRestream()" title="Take the robot offline"><i class="fa-solid fa-stop"></i> Stop</button>`
-                    : `<button class="bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()" title="${rsSrv?.state === 'failed' ? 'Try again' : 'Send this stream to the robot'}"><i class="fa-solid ${rsSrv?.state === 'failed' ? 'fa-rotate-right' : 'fa-play'}"></i> ${rsSrv?.state === 'failed' ? 'Retry' : 'Start'}</button>`
-                }
-            </div>
-            ${rsDetailLine(rsSrv)}
-        </div>`;
-    }
+    if (hasRs) html += restreamRsRowHtml();
 
     // A poll can change a countdown while the streamer is poised on an action.
     if (panel._restreamPanelHtml !== html) {
@@ -5012,6 +5332,7 @@ async function startRobotStreamerRestream(streamId) {
             ss.robotStreamer = null;
             throw new Error('localStream unavailable for produce');
         }
+        _bcHoldSwitches(ss);   // sent as the stream's Mic and Camera switches say (plan 71)
         const videoTrack = ss.localStream.getVideoTracks()[0] || null;
         const audioTrack = ss.localStream.getAudioTracks()[0] || null;
         console.log('[RS Restream] Tracks — video:', !!videoTrack, 'audio:', !!audioTrack);
@@ -5153,6 +5474,7 @@ async function syncRobotStreamerTracks(streamId) {
     const ss = getStreamState(streamId);
     const session = ss?.robotStreamer;
     if (!session?.active || !ss?.localStream) return;
+    _bcHoldSwitches(ss);
     const videoTrack = ss.localStream.getVideoTracks()[0] || null;
     const audioTrack = ss.localStream.getAudioTracks()[0] || null;
 
@@ -5672,6 +5994,7 @@ async function _handleSfuProduceRequest(streamId) {
             }
         }
         const audioTrack = liveStream() && liveStream().getAudioTracks()[0];
+        _bcHoldSwitches(getStreamState(streamId) || ss);   // sent as the stream's Mic and Camera switches say (plan 71)
 
         if (videoTrack) {
             const opts = sfuVideoProduceOptions(device, videoTrack);
@@ -5780,6 +6103,7 @@ async function _sfuProduceVideoNow(state, videoTrack) {
 async function _syncSfuProducerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss?.localStream) return;
+    _bcHoldSwitches(ss);
     const state = _sfuProduceStates.get(streamId);
     if (!state?.active) return;
     const videoTrack = ss.localStream.getVideoTracks()[0] || null;
@@ -5818,7 +6142,7 @@ async function _syncSfuProducerTracks(streamId) {
                 ss._bcSwitchKeyframeBlip = false;
                 try {
                     videoTrack.enabled = false;
-                    setTimeout(() => { if (videoTrack.readyState === 'live') videoTrack.enabled = true; }, 60);
+                    setTimeout(() => { if (videoTrack.readyState === 'live' && !ss._camOff) videoTrack.enabled = true; }, 60);
                 } catch { /* the server's keyframe ask still went out */ }
             }
         } catch (e) {
@@ -6116,7 +6440,7 @@ function _stopViewerPlacesPoll() {
 async function _pollViewerPlaces() {
     if (!currentUser || document.hidden) return;
     try {
-        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1`);
+        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1&mine=1`);
         const live = (data.streams || []).filter((s) => s && s.is_live);
         // The streams this page sends; a stream from OBS (or another device) is not in it, and then all of yours count.
         const here = live.filter((s) => broadcastState.streams.has(s.id));
@@ -6467,11 +6791,12 @@ async function _switchActiveAudio(audioId) {
     if (oldTrack) { oldTrack.stop(); ss.localStream.removeTrack(oldTrack); }
     ss.localStream.addTrack(newTrack);
 
+    // Apply manual gain if enabled, before the track is handed on: what goes out is the gain's output, so Mute (which
+    // turns that one off) is what viewers hear, never the raw microphone behind it (plan 71).
+    applyManualGain(streamId);
+
     // Replace on all viewer connections, RobotStreamer, and SFU producers
     _replaceAllViewerTracks(streamId);
-
-    // Apply manual gain if enabled
-    applyManualGain(streamId);
 
     toast('Microphone switched', 'success');
 }
@@ -6527,6 +6852,9 @@ async function _switchActiveCamera(cameraId, opts = {}) {
 async function _switchActiveCameraNow(cameraId, opts = {}) {
     const ss = getActiveStreamState();
     if (!ss || !ss.localStream) return;
+    // The stream this switch is for, kept through the waits below: another tab made active meanwhile does not get its
+    // tracks synced, nor lend its Mic and Camera switches to this one's new camera (plan 71).
+    const streamId = broadcastState.activeStreamId;
 
     // Block live camera replacement during screen share — screen mode owns the video track.
     if (broadcastState.settings.screenShare) {
@@ -6564,7 +6892,6 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
 
     // A browser recording ends when its stream's tracks change (MediaRecorder stops with an error): close the
     // segment first and start the next one after the switch, as the screen share toggle does.
-    const streamId = broadcastState.activeStreamId;
     const recording = !!(ss.vodRecorder && ss.vodRecorder.state !== 'inactive');
     if (recording) await uploadVodRecording(streamId, { finalizeStream: false });
 
@@ -6614,13 +6941,14 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
         ss._bcSwitchKeyframeBlip = !!(ns.width && ns.height && oldSettings.width && oldSettings.height
             && (ns.width !== oldSettings.width || ns.height !== oldSettings.height));
         ss.localStream.addTrack(newTrack);
-        syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
-        _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
+        _bcHoldSwitches(ss);   // the new camera opens on: Camera off holds on it before it is sent or shown
+        syncRobotStreamerTracks(streamId).catch(() => {});
+        _syncSfuProducerTracks(streamId).catch(() => {});
         const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
         _detectBroadcastVerticalPreview(ss.localStream);
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
-        attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        attachLocalStreamRecoveryHandlers(streamId);
         ss._watchdogResetRequested = true;   // the frame watchdog counts from the new track now, never the stopped one
         if (recording) startVodRecording(streamId);
         const appliedDeviceId = newTrack.getSettings?.().deviceId || cameraId || 'default';
@@ -6643,15 +6971,16 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
             ss._bcSwitchKeyframeBlip = !!(rs.width && rs.height && oldSettings.width && oldSettings.height
                 && (rs.width !== oldSettings.width || rs.height !== oldSettings.height));
             ss.localStream.addTrack(recoveryTrack);
-            syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
-            _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
+            _bcHoldSwitches(ss);
+            syncRobotStreamerTracks(streamId).catch(() => {});
+            _syncSfuProducerTracks(streamId).catch(() => {});
             const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
             _detectBroadcastVerticalPreview(ss.localStream);
             _syncCameraSelectionUI(oldDeviceId || 'default');
         } catch { /* truly stuck — no video track */ }
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
-        attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        attachLocalStreamRecoveryHandlers(streamId);
         ss._watchdogResetRequested = true;
         if (recording) startVodRecording(streamId);
         throw err;
@@ -7031,10 +7360,23 @@ async function toggleCameraOverlay() {
     }
 }
 
+/**
+ * The stream's own Mic and Camera off (broadcast-studio.js keeps them on its state, plan 71) on the tracks it holds
+ * now: a replaced camera or microphone (a switch, a recovery) is handed on as off, never on until the studio's next
+ * second. It only turns tracks off; turning them on is the studio's switch.
+ */
+function _bcHoldSwitches(ss) {
+    const s = ss && ss.localStream;
+    if (!s) return;
+    if (ss._micOff) for (const t of s.getAudioTracks()) t.enabled = false;
+    if (ss._camOff) for (const t of s.getVideoTracks()) t.enabled = false;
+}
+
 /** Replace live tracks across all active outputs (RobotStreamer and SFU producers). */
 function _replaceAllViewerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.localStream) return;
+    _bcHoldSwitches(ss);
     return Promise.all([syncRobotStreamerTracks(streamId).catch(() => {}),
         // Also update the local SFU mediasoup producers so server-side consumers get the new tracks.
         _syncSfuProducerTracks(streamId).catch(() => {})]);
@@ -7271,6 +7613,7 @@ async function toggleScreenShareMic() {
 function _republishAudioTrack(streamId, track) {
     const ss = getStreamState(streamId);
     if (!ss || !track) return;
+    _bcHoldSwitches(ss);   // the new track is handed on as the stream's Mic switch says (plan 71)
 
     // Local SFU producer
     try {
@@ -7697,6 +8040,10 @@ async function createBroadcastClip() {
     if (duration <= 0) { toast('End time must be after start time', 'error'); return null; }
     if (duration > 60) { toast('Clip cannot exceed 60 seconds', 'error'); return null; }
     if (_bcClipStart < 0) { toast('Invalid start time', 'error'); return null; }
+    // Who pressed Clip, taken before the request: its cut is followed, named and opened for this account only, also when the
+    // page's account changed before the answer came (ov-clip-jobs.js, clip-editor.js).
+    const by = currentUser?.id != null ? String(currentUser.id) : '';
+    const still = () => (currentUser?.id != null ? String(currentUser.id) : '') === by;
 
     // No title typed: the server names it after the stream for now, and the card below offers to name it (or the AI
     // does, from what was said and shown: server/ai/clip-title.js).
@@ -7723,17 +8070,20 @@ async function createBroadcastClip() {
         if (!res.ok) throw new Error(data.error || 'Failed to create clip');
 
         const made = data.clip || {};
-        const card = typed ? null : _offerClipName(made, duration);
+        const card = typed || !still() ? null : _offerClipName(made, duration, by);
         const name = () => (card && card.named) || typed;
         const said = (n) => (n ? `Clip "${n}"` : 'Your clip');
-        // The server cuts it (Media's clip.cut job): say when it is ready, even after a reload.
-        if (made.job_id && made.status === 'processing' && window.OVClipJobs) {
-            if (!card) toast(`${said(typed)} is saved — cutting it now…`, 'success');
-            window.OVClipJobs.follow(made.id, made.job_id, {
+        // The server still makes it (202: Media's clip.cut job; `pending`: it waits for the recording's parts first): say
+        // when it is ready, even after a reload.
+        const jobId = data.job_id || (made.status === 'processing' ? made.job_id : null);
+        const pending = data.pending === true || made.pending === true;
+        if (made.id && jobId && window.OVClipJobs) {
+            if (!card && still()) toast(pending ? `${said(typed)} is saved. It waits for the recording to be ready, which can take a while.` : `${said(typed)} is saved — cutting it now…`, pending ? 'info' : 'success');
+            window.OVClipJobs.follow(made.id, jobId, {
                 onReady: () => toast(`${said(name())} is ready`, 'success'),
                 onFailed: (msg) => toast(`${said(name())} could not be cut: ${msg}`, 'error'),
-            });
-        } else if (!card) {
+            }, undefined, by, { pending });   // the cut is this account's: a reload under another does not follow it
+        } else if (!card && still()) {
             toast(`${said(typed)} is saved`, 'success');
         }
 
@@ -7758,11 +8108,11 @@ async function createBroadcastClip() {
 /**
  * Right after a clip is made without a title (the phone studio's Clip button, the panel's Create Clip with the name
  * left empty): a card at the top offers to name it. It never blocks the stream's controls: Skip, Escape or 20 seconds
- * untouched close it, and a clip left unnamed is named by the AI from what was said and shown. Returns the card's
- * state ({ named }) so later notices use the name.
+ * untouched close it, and a clip left unnamed is named by the AI from what was said and shown. The name is saved as `by`,
+ * the account that made the clip, or not at all. Returns the card's state ({ named }) so later notices use the name.
  */
 const CLIP_NAME_SECONDS = 20;
-function _offerClipName(clip, seconds) {
+function _offerClipName(clip, seconds, by) {
     const state = { named: '' };
     if (!clip || !clip.id) return state;
     document.getElementById('bc-clip-name')?.remove();
@@ -7813,7 +8163,7 @@ function _offerClipName(clip, seconds) {
         save.textContent = 'Saving…';
         try {
             const res = await fetch(`/api/clips/${encodeURIComponent(clip.id)}/title`, {
-                method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: name }),
+                method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-OV-Expected-Account': by }, body: JSON.stringify({ title: name }),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(data.error || 'Could not save the name');

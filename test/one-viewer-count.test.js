@@ -19,7 +19,8 @@ const path = require('path');
     restream.getExternalViewerCountsForUser = async (userId) => (userId === 1
         ? { total: 4, breakdown: [{ platform: 'twitch', count: 3 }, { platform: 'kick', count: 1 }] }
         : { total: 0, breakdown: [] });
-    rs.getRsViewerCount = (userId) => (userId === 1 ? 2 : 5);
+    rs.setRsViewerCount(1, 2, 11);                    // RobotStreamer's own answers, just now, per slot
+    rs.setRsViewerCount(2, 5, 12);
     rs.chatBridges = new Map([[3407, {}]]);          // stream 3407's RobotStreamer bridge is on; stream 9's is not
     rs._activePublish = new Set();
     bs.getViewerCount = (id) => (id === 3407 ? 7 : 0);
@@ -46,6 +47,17 @@ const path = require('path');
     assert.strictEqual(await vtIncomplete.liveTotal([a]), 13, 'homepage sum keeps known viewers when a count is missing');
     restream.getExternalViewerCountsForUser = originalExternal;
     delete require.cache[require.resolve('../server/streaming/viewer-totals')];
+    // one-viewer-count::rs-unknown (W3-USAGE-02 review): RobotStreamer on but no count from it in the last two minutes
+    // (its poll failing or slow, or not run yet) adds 0 to the known subtotal, and that 0 is unknown: the total is not
+    // every place counted, so Happening Now says "at least" and the digest never says "all platforms".
+    const vtRs = require('../server/streaming/viewer-totals');
+    rs._rsViewerCounts.set('1:11', { count: 2, fetchedAt: Date.now() - 5 * 60_000 });
+    assert.deepStrictEqual(await vtRs.forStream(a), { native: 7, external: 4, ai: 0, total: 11, complete: false }, 'rs-unknown: a stale RobotStreamer count is a floor');
+    rs._rsViewerCounts.delete('1:11');
+    assert.strictEqual((await vtRs.forStream(a)).complete, false, 'rs-unknown: no RobotStreamer count yet is a floor');
+    rs.setRsViewerCount(1, 0, 11);
+    assert.deepStrictEqual(await vtRs.forStream(a), { native: 7, external: 4, ai: 0, total: 11, complete: true }, 'rs-unknown: RobotStreamer answering 0 is a count');
+    rs.setRsViewerCount(1, 2, 11);
 
     // The five-minute sample stores the caller's count, so "Watching" is compared with a like baseline.
     const db = require('../server/db/database');
@@ -68,8 +80,15 @@ const path = require('path');
     assert.ok(/totalsInfoById\(\)/.test(home) && /pulse\.liveNow = channels\[0\]/.test(home), "Happening Now's Live now");
     assert.strictEqual((home.match(/require\('\.\.\/streaming\/viewer-totals'\)\.attach\(live\)/g) || []).length, 2,
         'the featured card and the side rail');
-    assert.ok(/homeStats\.viewersNow = await require\('\.\.\/streaming\/viewer-totals'\)\.liveTotal\(\)/.test(read('server/seo/pages.js')),
-        'the server-rendered home');
+    // The server-rendered home: its "Watching" is the same sum, read by rendering the page's data (not by matching source).
+    const liveRows = [{ ...a, username: 'one' }, { ...b, username: 'two' }];
+    const originalLive = db.getLiveStreams;
+    db.getLiveStreams = async () => liveRows.map((r) => ({ ...r }));
+    try {
+        const meta = await require('../server/seo/pages')._pageMeta('/');
+        assert.strictEqual(meta.homeStats.viewersNow, 16, 'the server-rendered home shows the one count');
+        assert.strictEqual(meta.liveNow, 2, 'and both live streams');
+    } finally { db.getLiveStreams = originalLive; }
     assert.ok(/p\.liveNow\.total_viewer_count != null \? p\.liveNow\.total_viewer_count : p\.liveNow\.viewer_count/.test(read('public/js/app-home.js')),
         'the Live now card shows the total');
 

@@ -54,8 +54,13 @@ async function writeRefusal() {
     return null;
 }
 
+// A money action is the person's own, signed in: an hbt_ API token (a bot's, an integration's) never starts one,
+// whatever its scopes (auth.js apiTokenAllows lists the money paths too; this holds for any route that forgets).
+const TOKEN_REFUSED = { error: 'Money actions need you signed in yourself; an API token cannot start one. Nothing was charged.', code: 'api_token_refused' };
+
 /** Express middleware for every route that starts a money action. */
 async function guardWrite(req, res, next) {
+    if (req.authSource === 'api_token') return res.status(403).json(TOKEN_REFUSED);
     const r = await writeRefusal();
     if (r) return res.status(r.status).json(r.body);
     return next();
@@ -72,4 +77,4 @@ async function assertWritable() {
     }
 }
 
-module.exports = { authority, isFrozen, freezeState, setFrozen, writeRefusal, guardWrite, assertWritable };
+module.exports = { authority, isFrozen, freezeState, setFrozen, writeRefusal, guardWrite, assertWritable, TOKEN_REFUSED };

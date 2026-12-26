@@ -17,12 +17,12 @@ const GOOD = 1601;
 const SIGNAL = 'wss://ingest.openre.stream/w/ses_01KA0000000000000000000000';
 const readyProducer = { kind: 'video', paused: false, dtlsState: 'connected', iceState: 'completed' };
 
-function expected(id) {
+function expected(id, codecs) {
     return {
         stream_id: String(id), live: true, audience: 'public',
         offers: [{
             tech: 'webrtc', url: 'wss://live.example/ws/broadcast', latency_class: 'realtime', path: 'passthrough',
-            container: 'rtp', dvr: false, audience: 'public', authorization: 'anonymous', delivery: 'direct',
+            container: 'rtp', ...(codecs ? { codecs } : {}), dvr: false, audience: 'public', authorization: 'anonymous', delivery: 'direct',
         }],
     };
 }
@@ -81,8 +81,92 @@ function hasOffer(registry) {
     await dropped(before, BASE);
     assert.equal('playback' in before[0], false, 'recheck active media after the awaited authority lookup');
 
+    // Codecs (streaming-core step 3): the offer names the media codecs of the tracks playback
+    // actually selects — one current producer per kind, as findProducerByKind picks it — in the
+    // getProducers summary shape the real SFU returns (codec mimeTypes, no rtpParameters).
+    // Retransmission/FEC auxiliaries are not media codecs, a stale reconnect track adds nothing,
+    // and an unmappable or unready selected track omits the field rather than claiming a subset.
+    const codecProducer = (id, kind, mimeTypes, extra = {}) => ({
+        ...readyProducer, id, kind, codecs: mimeTypes, ...extra,
+    });
+    const codecSfu = (list, current) => ({
+        ready: true,
+        getProducers: () => list,
+        findProducerByKind: (_room, kind) => (current[kind] ? { id: current[kind] } : null),
+    });
+    let capturedOffer = null;
+    const captureContracts = { resolve: activeRegistry.resolve, validate: (_name, item) => { capturedOffer = item; return { valid: true }; } };
+    const withCodecs = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: codecSfu([
+            codecProducer('v-stale', 'video', ['video/VP8']),
+            codecProducer('v-cur', 'video', ['video/H264', 'video/rtx']),
+            codecProducer('a-cur', 'audio', ['audio/opus']),
+        ], { video: 'v-cur', audio: 'a-cur' }),
+        contracts: captureContracts,
+    });
+    const codecStream = streamInputs();
+    await withCodecs(codecStream, BASE);
+    assert.deepEqual(capturedOffer.offers[0].codecs, ['h264', 'opus'], 'only the selected tracks\' codecs, auxiliaries ignored, stale track adds nothing');
+    assert.deepEqual(codecStream[0].playback.offers[0].codecs, ['h264', 'opus']);
+    capturedOffer = null;
+    const unmappable = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: codecSfu([codecProducer('v-cur', 'video', ['video/H264', 'video/AV9X'])], { video: 'v-cur' }),
+        contracts: captureContracts,
+    });
+    await unmappable(streamInputs(), BASE);
+    assert.equal('codecs' in capturedOffer.offers[0], false, 'an unmappable codec omits the field instead of claiming a subset');
+    capturedOffer = null;
+    const audioNotReady = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: codecSfu([
+            codecProducer('v-cur', 'video', ['video/H264']),
+            codecProducer('a-cur', 'audio', ['audio/opus'], { paused: true }),
+        ], { video: 'v-cur', audio: 'a-cur' }),
+        contracts: captureContracts,
+    });
+    await audioNotReady(streamInputs(), BASE);
+    assert.equal('codecs' in capturedOffer.offers[0], false, 'a published kind whose selected track is not ready omits the field, no partial list');
+    capturedOffer = null;
+    const fallback = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: codecSfu([
+            codecProducer('v-cur', 'video', ['video/H264']),
+            codecProducer('a-cur', 'audio', ['audio/opus']),
+        ], { video: 'v-stale', audio: 'a-cur' }),
+        contracts: captureContracts,
+    });
+    const fallbackStream = streamInputs();
+    await fallback(fallbackStream, BASE);
+    assert.deepEqual(capturedOffer.offers[0].codecs, ['h264', 'opus'], 'healthy fallback producer codecs are advertised when playback falls back to it');
+    assert.deepEqual(fallbackStream[0].playback.offers[0].codecs, ['h264', 'opus']);
+    capturedOffer = null;
+    const noAudioCodecs = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: codecSfu([codecProducer('v-cur', 'video', ['video/H264']), codecProducer('a-cur', 'audio', [])], { video: 'v-cur', audio: 'a-cur' }),
+        contracts: captureContracts,
+    });
+    await noAudioCodecs(streamInputs(), BASE);
+    assert.equal('codecs' in capturedOffer.offers[0], false, 'a selected track without codec evidence omits the field');
+    capturedOffer = null;
+    const noSelector = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: { ready: true, getProducers: () => [codecProducer('v-cur', 'video', ['video/H264'])] },
+        contracts: captureContracts,
+    });
+    await noSelector(streamInputs(), BASE);
+    assert.equal('codecs' in capturedOffer.offers[0], false, 'without the playback selector the selection cannot be proven, so nothing is claimed');
+
     assert.deepEqual(await endpointFor({ id: 20, protocol: 'rtmp' }, {}), { flvUrl: '/api/streams/rtmp-proxy/20.flv' });
     assert.equal(await endpointFor({ id: 21, protocol: 'jsmpeg' }, { key: 'publisher-fixture', jsmpegRelay: { getChannelInfo: () => null } }), null);
+    // The player opened wss://<the page's host>:9710, which a CDN in front of the site never passes on: nobody could watch.
+    const relayed = (jsmpegPublicUrl, videoPort = 9712) => endpointFor({ id: 21, protocol: 'jsmpeg' }, { key: 'publisher-fixture', jsmpegPublicUrl,
+        jsmpegRelay: { getChannelInfo: () => ({ videoPort, audioPort: 9713, viewers: 2 }) } });
+    assert.deepEqual(await relayed('https://ingest.example.test/'), { videoPort: 9712, audioPort: 9713, viewers: 2, wsUrl: 'wss://ingest.example.test:9712' });
+    assert.equal((await relayed('http://localhost:3000')).wsUrl, 'ws://localhost:9712');
+    for (const bad of [undefined, 'not a url', 'ftp://ingest.example.test']) assert.equal('wsUrl' in await relayed(bad), false, `no address from ${bad}: the page builds its own, as before`);
+    assert.equal('wsUrl' in await relayed('https://ingest.example.test', null), false);
 
     process.env.BASE_URL = BASE.baseUrl;
     process.env.LIVE_NETWORK_HANDLES = '0';
@@ -134,7 +218,16 @@ function hasOffer(registry) {
     const sfu = require('../server/streaming/webrtc-sfu');
     let producers = true;
     sfu.ready = true;
-    sfu.getProducers = (room) => producers && room !== 'stream-1608' ? [readyProducer] : [];
+    const realGetProducers = sfu.getProducers.bind(sfu);
+    const liveTransport = { dtlsState: 'connected', iceState: 'connected', appData: { createdAt: Date.now() - 1000 } };
+    sfu.rooms.set(`stream-${GOOD}`, {
+        producers: new Map([
+            ['v-real', { producer: { closed: false, kind: 'video', paused: false, rtpParameters: { codecs: [{ mimeType: 'video/H264' }, { mimeType: 'video/rtx' }] } }, peerId: 'peer-real', transportId: 't-real' }],
+            ['a-real', { producer: { closed: false, kind: 'audio', paused: false, rtpParameters: { codecs: [{ mimeType: 'audio/opus' }] } }, peerId: 'peer-real', transportId: 't-real' }],
+        ]),
+        transports: new Map([['peer-real-t-real', liveTransport]]),
+    });
+    sfu.getProducers = (room) => !producers ? [] : room === `stream-${GOOD}` ? realGetProducers(room) : room === 'stream-1608' ? [] : [readyProducer];
     // The published package is unchanged. Only this isolated Express fixture injects the chosen validator.
     installed.resolve = activeRegistry.resolve;
     installed.validate = activeRegistry.validate;
@@ -164,12 +257,17 @@ function hasOffer(registry) {
         await checkHtml();
         for (const p of [CHANNEL + '?pollOnly=1', CHANNEL + '/live']) {
             const { streams } = await getJson(p, true);
-            assert.deepEqual(streams.filter(x => x.playback).map(x => x.playback), [expected(GOOD)], p);
+            assert.deepEqual(streams.filter(x => x.playback).map(x => x.playback), [expected(GOOD, ['h264', 'opus'])], p);
             assert.ok(!streams.some(x => [1602, 1603].includes(Number(x.id))), 'agent slots are not ordinary channel slots');
         }
-        assert.deepEqual((await detail(GOOD, true)).playback, expected(GOOD));
+        assert.deepEqual((await detail(GOOD, true)).playback, expected(GOOD, ['h264', 'opus']), 'viewer route projects real SFU RTP codecs through installed Contracts');
         assert.deepEqual((await detail(GOOD)).endpoint, { roomId: 'stream-1601' }, 'old endpoint intact');
-        for (const id of [1602, 1603, 1604, 1605, 1606, 1607, 1608, 1609]) {
+        for (const id of [1602, 1603]) {   // a private or unlisted agent stream is its own page's to show, by its link or a ticket
+            const r = await fetch(`${localOrigin}/api/streams/${id}`);
+            assert.equal(r.status, 404, `/api/streams/${id}`);
+            assert.equal('stream' in await r.json(), false);
+        }
+        for (const id of [1604, 1605, 1606, 1607, 1608, 1609]) {
             const stream = await detail(id);
             assert.equal('playback' in stream, false, `no unconfirmed, restricted or unsupported offer for ${id}`);
             assert.equal('managed_stream_key' in stream, false, 'legacy key redaction is intact');
@@ -178,7 +276,7 @@ function hasOffer(registry) {
         mirrorAvailable = false;
         assert.equal('playback' in await detail(1604), false, 'unavailable mirror does not synthesize a public local offer');
         assert.deepEqual((await detail(1605)).endpoint, { flvUrl: '/api/streams/rtmp-proxy/1605.flv' });
-        assert.deepEqual((await detail(1606)).endpoint, { videoPort: 9711, audioPort: 9712, viewers: 0 });
+        assert.deepEqual((await detail(1606)).endpoint, { videoPort: 9711, audioPort: 9712, viewers: 0, wsUrl: `wss://${new URL(BASE.baseUrl).hostname}:9711` });
         producers = false;
         assert.equal('playback' in await detail(GOOD), false, 'no active producer');
         producers = true;
