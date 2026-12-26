@@ -617,10 +617,10 @@ async function episode(streamId, { viewer = null, fresh = false, allowEmpty = fa
         if (await optedOut(stream.user_id) || await hasRundownMaterial(id)) return null;
         const currentParts = await visibility.sourceVodIdsFor(id);
         if (currentParts.length !== sourceParts.length || currentParts.some((part, i) => part !== sourceParts[i])) return null;
-        // An absent or unavailable recording is not proof of an empty public episode.
-        // A currently live stream without any recording can answer an ordinary read,
-        // but only a confirmed current source can answer a fresh authority read.
-        if (recheck?.audience == null && (fresh || sourceParts.length || !Number(stream.is_live))) return null;
+        // An absent or unavailable recording is not proof of an empty episode.
+        // A stream with nothing recorded yet keeps its previous missing answer
+        // on ordinary reads too (the prior-release client still asks for it).
+        if (!sourceParts.length || recheck?.audience == null) return null;
         // The browser also uses stream.user when the episode is null (the
         // live stream page already supports that shape).
         const out = { mine, episode: null, stream: { id: Number(stream.id), title: stream.title || null, is_live: !!Number(stream.is_live), started_at: stream.started_at, ended_at: stream.ended_at, user: ppl.get(Number(stream.user_id)) || null }, segments: [], more: [] };

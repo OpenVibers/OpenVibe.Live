@@ -202,21 +202,17 @@ const seenOpts = { vod: [], clip: [] };
     assert.strictEqual(r.status, 404, 'hidden is not unwritten');
     assert.strictEqual(r.body, missingEpisode);
     assert.ok(!r.headers['x-ov-fresh-read']);
-    // A stream on air with no recording yet and nothing written up (what test/n-1 replays as /api/rundown/e/1):
-    // the ordinary read answers the stream shell the N-1 client draws ("… is live"); with no recording to ask,
-    // nothing proves it, so the fresh authority read still answers the missing page.
+    // An on-air stream with no recording and no episode is the N-1 fixture
+    // (/api/rundown/e/1). Keep the previous missing response; unlike an existing
+    // source recording, this stream cannot establish an empty episode.
     const onAir = Number((await db.createStream({ user_id: 3, title: 'On air, unwritten', category: 'Science', protocol: 'rtmp' })).lastInsertRowid);
     await db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [onAir]);
-    r = await get(`/api/rundown/e/${onAir}`, '203.0.113.10');
-    assert.strictEqual(r.status, 200, 'a live stream without a write-up is not missing');
-    const onAirEpisode = JSON.parse(r.body);
-    assert.deepStrictEqual([onAirEpisode.episode, onAirEpisode.segments, onAirEpisode.more], [null, [], []]);
-    assert.deepStrictEqual([onAirEpisode.stream.id, onAirEpisode.stream.is_live, onAirEpisode.stream.user.username], [onAir, true, 'alice'], 'the N-1 client reads stream.is_live and stream.user');
-    assert.ok(!r.headers['x-ov-fresh-read']);
-    r = await get(`/api/rundown/e/${onAir}?fresh=1`, '203.0.113.10');
-    assert.strictEqual(r.status, 404, 'no recording, no proof of an empty episode');
-    assert.strictEqual(r.body, missingEpisode);
-    assert.ok(!r.headers['x-ov-fresh-read']);
+    for (const suffix of ['', '?fresh=1']) {
+        r = await get(`/api/rundown/e/${onAir}${suffix}`, '203.0.113.10');
+        assert.strictEqual(r.status, 404, 'no recording, no episode: preserve the N-1 missing answer');
+        assert.strictEqual(r.body, missingEpisode);
+        assert.ok(!r.headers['x-ov-fresh-read']);
+    }
 
     // Revocation after warming the 60 s recording cache (06:13): the normal read still
     // serves the warmed answer, the fresh read bypasses the cache and sees private.

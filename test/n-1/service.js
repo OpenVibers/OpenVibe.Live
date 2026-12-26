@@ -38,13 +38,6 @@ const BILLING_READS = /^\/api\/funds\/(balance|history)$/;
 // Live's own Terms page moved to /terms on 12-24 (openvibe-shared/legal): an N-1 tab's link to /tos answers a 301 there,
 // which a browser follows (server/web/legal-pages.js, test/legal-pages.test.js). /privacy and /dmca keep their address.
 const MOVED_PAGES = /^\/tos$/;
-// A stream that exists but has no Rundown write-up answers 200 with `episode: null` and the stream shell (PR #1983,
-// test/vod-detail-fresh-read.test.js) where N-1 answered 404: the recorded N-1 client (public/js/rundown.js _rdEpisode)
-// already draws that shape (a title from stream.user, "Nothing written up"), and a missing or hidden stream still
-// answers 404. Only the replay skips it (test/n-1.test.js asks keep(pathname) alone; the recorder also passes the method
-// and file), so the next `npm run n-1:record` records the new answer: drop this then.
-const EMPTY_EPISODE = /^\/api\/rundown\/e\/[^/]+$/;
-
 function freePort() {
     return new Promise((resolve) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
 }
@@ -95,8 +88,7 @@ module.exports = {
         { name: 'navigator.sendBeacon', method: 'POST' },
     ],
     strip: ['API', 'location.origin', 'window.location.origin'],
-    keep: (pathname, method) => !CHAT_PATHS.test(pathname) && !RETIRED_PATHS.test(pathname) && !BILLING_READS.test(pathname) && !MOVED_PAGES.test(pathname)
-        && !(method === undefined && EMPTY_EPISODE.test(pathname)),
+    keep: (pathname) => !CHAT_PATHS.test(pathname) && !RETIRED_PATHS.test(pathname) && !BILLING_READS.test(pathname) && !MOVED_PAGES.test(pathname),
     /** Pages an open tab may hold: the shell (its scripts, styles and links) and a server-rendered channel. */
     crawl: ['/', '/@n1star'],
     origins: ['https://openvibe.live'],
