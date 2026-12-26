@@ -71,7 +71,7 @@ const server = require('../server/streaming/broadcast-server');
         && /this\.emit\('sfu-ice-connected', \{ roomId, peerId, transportId: transport\.id \}\);/.test(s)
         && /this\.emit\('sfu-ice-down', \{ roomId, peerId, transportId: transport\.id, iceState \}\);/.test(s),
         "a studio transport's ICE up, and down, is announced (sfu-send-transport-down.test.js proves it with a transport)");
-    assert.ok(/return \{ id, peerId, kind: producer\.kind, paused: producer\.paused, dtlsState, iceState, ageMs, transportId \};/.test(s), 'producers carry their age and their transport');
+    assert.ok(/return \{ id, peerId, kind: producer\.kind, paused: producer\.paused, dtlsState, iceState, ageMs, transportId,\s*codecs: \(producer\.rtpParameters\?\.codecs \|\| \[\]\)\.map\(\(c\) => c\.mimeType\)\.filter\(Boolean\) \};/.test(s), 'producers carry their age, their transport and their RTP codec mimeTypes');
 
     console.log('start-without-freeze: ok');
     process.exit(0);

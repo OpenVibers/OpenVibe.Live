@@ -8,12 +8,14 @@
  * cap. Token usage + cost are recorded to `ai_usage` for the admin cost breakdown.
  */
 const db = require('../db/database');
+const { shownCategory } = require('../streaming/category');
 
 async function b(k) { const v = await db.getSetting(k); return v === true || v === 'true' || v === 1 || v === '1'; }
 async function num(k, d) { const v = parseFloat(await db.getSetting(k)); return Number.isFinite(v) ? v : d; }
 
 const llm = require('./llm');
 const aiService = require('./ai-service');
+const frameVis = require('./frame-visibility');
 async function isEnabled() { return await llm.isEnabled(); }
 async function pasteAnalysisEnabled() { return await isEnabled() && await b('ai_paste_analysis_enabled'); }
 async function streamMemoryEnabled() { return await isEnabled() && await b('ai_stream_memory_enabled'); }
@@ -47,11 +49,11 @@ async function bulkKeyReady() { return await isEnabled() && await bulkWithinBudg
 
 // ── Public analysis functions ──
 
-/** Describe an image paste → { description, tags }. */
-async function analyzeImagePaste(image, title, kind = 'paste_image') {
+/** Describe an image paste → { description, tags }. guard: as analyzeStreamFrame's. */
+async function analyzeImagePaste(image, title, kind = 'paste_image', { guard = null } = {}) {
     if (!await bulkKeyReady()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 1280 });
-    const o = img ? await aiService.structured('live.paste.describe_image', { title: String(title || '').slice(0, 500), image: img }, { meter: { kind, role: 'vision' } }) : null;
+    const o = img ? await aiService.structured('live.paste.describe_image', { title: String(title || '').slice(0, 500), image: img }, { meter: { kind, role: 'vision' }, guard: guard || undefined }) : null;
     return o && o.description ? { description: o.description, tags: o.tags || [] } : null;
 }
 
@@ -62,13 +64,70 @@ async function analyzeTextPaste(content, title) {
     return o && o.description ? { description: o.description, tags: [] } : null;
 }
 
-/** Analyze a live-stream frame → { description, tags }. */
-async function analyzeStreamFrame(image) {
+/**
+ * Who pays for a stream-memory run: the site's stream-memory budget (no payer), or a payer such as the AI viewers
+ * ({ ownerUserId, source, credentialSubject, guard, look }): on the site's AI it is metered to that owner and source
+ * (so their daily cap counts it); with a credentialSubject it runs on that person's own key in OpenVibe.AI (metered 'byo').
+ * A payer's guard is its admission (12-21: OpenVibe.AI's per-streamer cap covers only live.viewers.* workflows, so a
+ * look's live.stream.* runs are held to the streamer's cap here): it is asked before the run is built and again by
+ * ai-service right before the run is sent, and a payer without one is refused. Its look is the one reservation the
+ * whole look holds (viewers/budget.js reserveLook, taken by stream-memory-job before the frame grab): each run is sent
+ * only while the look has room left for it, with that room as its max_cost_usd and an idempotency key, after its
+ * ceiling was written to ai_usage, and tells the look what it is known to have cost once it is over (a paid failure
+ * too); a payer without one is refused. `gate`: a further admission for any payer (the stream-memory
+ * job's own switch), asked at the same points and BEFORE the payer's guard (12-21, review of #1612 on 93a58326: asked
+ * after it, a Pause landing while the switch was read still let the run go out), so the last thing asked before a run
+ * is sent is the payer's own fence, which ends on Pause, Stop and Kill read with no await after them.
+ */
+function _payer(payer, gate = null) {
+    const extra = typeof gate === 'function' ? gate : null;
+    if (!payer || typeof payer !== 'object') {
+        return {
+            ready: async () => await bulkKeyReady() && (!extra || await extra()),
+            spend: async (fn) => await fn(() => {}, null),
+            opts: (kind, role) => ({ meter: { kind, role }, ...(extra ? { guard: extra } : {}) }),
+        };
+    }
+    const own = payer.credentialSubject ? String(payer.credentialSubject) : null;
+    const base = typeof payer.guard === 'function' ? payer.guard : async () => false;
+    const guard = extra ? async () => await extra() && await base() : base;
+    const look = payer.look && typeof payer.look.begin === 'function' ? payer.look : null;
+    const meter = (kind, role) => ({ kind, role, ownerUserId: payer.ownerUserId || null, source: payer.source || null, provider: own ? 'byo' : 'openvibe-ai', paidFailures: true });
+    return {
+        ready: async () => !!look && (own ? aiService.enabled() : await sharedKeyReady()) && await guard(),
+        // The look's room for one more run is taken right before it (its ceiling held in ai_usage), and reconciled with
+        // what it cost once it is over. fn(onSettled, slot): the run goes out with the slot's key and ceiling (opts).
+        spend: async (fn, role = null) => {
+            let slot = null;
+            try { slot = look ? await look.begin({ role }) : null; } catch { slot = null; }
+            if (!slot || typeof slot.settle !== 'function') return null;
+            let info = null, run = null;
+            try { return await fn((r, settled) => { run = r || null; info = settled || null; }, slot); }
+            finally { try { await slot.settle(info || { known: false }, run); } catch { /* the ceiling stays held */ } }
+        },
+        // 12-22 (review of #1612 on 819923ce): every run sent for a look carries its idempotency key and its ceiling
+        // (max_cost_usd); a held run's cost goes on its held row (meter.held), never on a second one.
+        opts: (kind, role, slot = null) => ({
+            meter: { ...meter(kind, role), ...(slot && slot.holdId != null ? { held: true } : {}) },
+            credentialSubject: own, attribution: aiService.ownerRef(payer.ownerUserId), guard,
+            ...(slot && slot.key ? { idempotencyKey: slot.key } : {}),
+            ...(slot && slot.maxCostUsd != null ? { maxCostUsd: slot.maxCostUsd } : {}),
+        }),
+    };
+}
+
+/**
+ * Analyze a live-stream frame → { description, tags }. `payer`, `guard`: see _payer (default: the site's stream memory).
+ * guard is the requester's check (stream-memory-job's 'see'), awaited by the run right before its request leaves, after
+ * the frame's conversion and the service token: a frame withdrawn while it was converted never reaches OpenVibe.AI.
+ */
+async function analyzeStreamFrame(image, payer = null, { guard = null } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
-    if (!await bulkKeyReady()) return null;
+    const pay = _payer(payer, guard);
+    if (!await pay.ready()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
-    const o = img ? await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' } }) : null;
+    const o = img ? await pay.spend((settled, slot) => aiService.structured('live.stream.describe_frame', { image: img }, { ...pay.opts('stream_memory', 'vision', slot), onSettled: settled }), 'vision') : null;
     return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
 }
 
@@ -76,12 +135,13 @@ async function analyzeStreamFrame(image) {
 const CATEGORIES = ['outdoors', 'travel', 'building', 'music', 'gaming', 'robot', 'desktop', 'irl', 'other'];
 function normalizeCategory(c) { const t = String(c || '').toLowerCase().trim(); if (!t) return null; if (CATEGORIES.includes(t)) return t; const map = { 'just chatting': 'irl', chatting: 'irl', talk: 'irl', coding: 'desktop', programming: 'desktop', software: 'desktop', tech: 'desktop', art: 'building', craft: 'building', diy: 'building', cooking: 'irl', hiking: 'outdoors', driving: 'travel', 'road trip': 'travel', robotics: 'robot', game: 'gaming', games: 'gaming', dj: 'music' }; return map[t] || null; }
 
-/** Condense a stream's memories into a one-line "AI Overview" for the home card. */
-async function summarizeStreamMemories(memories, streamId = null) {
+/** Condense a stream's memories into a one-line "AI Overview" for the home card. payer, guard: as analyzeStreamFrame's. */
+async function summarizeStreamMemories(memories, streamId = null, payer = null, { guard = null } = {}) {
     // Use observations from across the whole session (capped for token budget) so the
     // overview reflects the entire stream since it started, not just the latest frame.
     const observations = (memories || []).slice(-80).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
-    if (!observations.length || !await bulkKeyReady()) return null;
+    const pay = _payer(payer, guard);
+    if (!observations.length || !await pay.ready()) return null;
     // The audio timeline, when one exists, goes along with its timestamps: what was SAID and what
     // was HEARD, both anchored in time.
     const input = { observations };
@@ -95,7 +155,7 @@ async function summarizeStreamMemories(memories, streamId = null) {
     }
     // The same run also classifies the stream: the category is inferred from what is actually on
     // screen / said, never from the streamer's go-live selector.
-    const o = await aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, meter: { kind: 'stream_memory', role: 'legacy' } });
+    const o = await pay.spend((settled, slot) => aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, ...pay.opts('stream_memory', 'legacy', slot), onSettled: settled }), 'legacy');
     return o && o.overview ? { overview: o.overview, category: normalizeCategory(o.category), tags: Array.isArray(o.tags) ? o.tags.map(String).slice(0, 6) : [] } : null;
 }
 
@@ -109,21 +169,46 @@ async function generateStreamerOverview(userId) {
     if (!user) return null;
     const channel = (typeof db.getChannelByUserId === 'function') ? await db.getChannelByUserId(userId) : null;
 
-    const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60) : []) || [];
+    // Everybody reads this overview, so it is written from what everybody may watch. Media silent: not now, the job comes back.
+    const shown = await require('../media-proxy/hidden-streams').forUser(userId);
+    if (!shown.complete) return null;
+    const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60, { without: shown.hidden }) : []) || [];
     const memLines = memories.slice(0, 40).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
 
-    // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community (any visibility:
-    // this overview is for site staff), both through media-proxy/lookups.js.
+    // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community, both through media-proxy/lookups.js.
+    // Pastes too only as everybody may read them: public ones, and no AI note of a hidden stream or of a recording that is
+    // not public now (the staff's AI explorer reads every paste; this overview is shown to everybody).
     const lookups = require('../media-proxy/lookups');
-    const [vods, pastes] = await Promise.all([lookups.userVods(userId, { limit: 20 }), lookups.userPastesForAi(user, 25)]);
-    const summarized = pastes.filter(p => p.ai_summary);
+    // A lookup that did not answer reads as nothing from it (as on main), and is remembered: see the clearing below.
+    // Community lists them by page: a page not read leaves `pasteState.partial`, and then "nothing public" is not known.
+    const pasteState = {};
+    const [vodsRead, pastesRead] = await Promise.all([lookups.userVods(userId, { limit: 20, orNull: true }), lookups.publicPastesForAi(user, 25, { unchecked: pasteState })]);
+    const vods = vodsRead || [], pastes = pastesRead || [];
+    const fromVods = pastes.filter(p => p.ai_summary && p.vod_id).map(p => p.vod_id);
+    const unknownVods = new Set();
+    const openVods = fromVods.length ? await require('../media-proxy/recording-shown').vodsShown(fromVods, { unknown: unknownVods }) : new Set();
+    const summarized = pastes.filter(p => p.ai_summary && !(p.stream_id && shown.hidden.has(p.stream_id)) && !(p.vod_id && !openVods.has(p.vod_id))).slice(0, 25);
 
-    if (!memLines.length && !vods.length && !summarized.length) return null;
+    // Nothing public to write from: the row is emptied and stamped, or this streamer stays due and is taken first on every tick.
+    // Only when every source answered: a Community or Media timeout is not "nothing public", and the saved overview stays
+    // (2026-12-23 review: a timeout emptied the overview of a streamer whose only public source was a paste).
+    if (!memLines.length && !vods.length && !summarized.length) {
+        let allAnswered = vodsRead !== null && pastesRead !== null && !unknownVods.size && !pasteState.partial;
+        // Read over several pages, the list may have moved under the reads with the total unchanged (a delete and an older
+        // paste made public: one is skipped). Cleared only when a second read finds the very same pastes (review of a8f6c8c1, point 3).
+        if (shown.hidden.size && allAnswered && pasteState.pages > 1) {
+            const again = {};
+            const reread = await lookups.publicPastesForAi(user, 25, { unchecked: again });
+            allAnswered = reread !== null && !again.partial && lookups.sameRead(pasteState, again);
+        }
+        if (shown.hidden.size && allAnswered) await db.clearStreamerOverview(userId, shown.hidden).catch((e) => console.warn('[AI] overview clear failed:', e.message));
+        return null;
+    }
 
     const o = await aiService.structured('live.streamer.overview', {
-        streamer: { username: String(user.username), display_name: String(user.display_name || user.username), bio: String(channel?.bio || user.bio || '').slice(0, 2000), category: (channel?.ai_category || channel?.category) ? String(channel.ai_category || channel.category) : undefined, category_inferred: Boolean(channel?.ai_category) },
+        streamer: { username: String(user.username), display_name: String(user.display_name || user.username), bio: String(channel?.bio || user.bio || '').slice(0, 2000), category: shownCategory(channel).category || undefined, category_inferred: shownCategory(channel).inferred },
         memories: memLines,
-        vods: vods.map(v => ({ title: String(v.title || 'Untitled VOD').slice(0, 300), category: (v.ai_category || v.category) ? String(v.ai_category || v.category) : undefined })),
+        vods: vods.map(v => ({ title: String(v.title || 'Untitled VOD').slice(0, 300), category: shownCategory(v).category || undefined })),
         pastes: summarized.map(p => ({ title: String(p.title || 'paste').slice(0, 300), summary: String(p.ai_summary).slice(0, 600) })),
     }, {
         target: { service: 'live', type: 'user', id: String(userId) }, meter: { kind: 'streamer_overview', role: 'legacy' },
@@ -145,7 +230,7 @@ async function generateStreamerOverview(userId) {
             // The card's own line (OpenVibe.AI #466); kept only when it passes channel-line.js humanLine.
             line: o && typeof o.line === 'string' ? o.line.slice(0, 140) : null,
             model: 'openvibe-ai',
-            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length }),
+            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length, public_pastes: true, without: [...shown.hidden] }),
         });
     } catch (e) { console.warn('[AI] overview store failed:', e.message); }
     return overview;
@@ -182,6 +267,8 @@ async function generateVodOverview(vod) {
     if (!vod) return null;
     if (require('./ai-media-analyze').enabled()) return require('./ai-media-analyze').analyze('vod', vod);
     if (!await isEnabled() || !await bulkWithinBudget()) return null;
+    // Media cannot say now who may watch it: no picture of it goes, and the pass waits for the next look (frame-visibility.js).
+    if (await frameVis.itemNow('vod', vod.id) === 'unknown') return null;
     // Guard against the on-finalize trigger and the backfill poller processing the same
     // VOD at once (that would double-extract frames + duplicate timeline memories).
     if (_overviewInFlight.has(vod.id)) return null;
@@ -233,6 +320,7 @@ async function _generateVodOverviewInner(vod) {
         storeMemories: !!vod.stream_id, offsetBase: 0, audioOnly: !!vod.audio_only,
         ref: { kind: 'vod', id: vod.id, userId: vod.user_id || null },
     });
+    if (r && r.withheld === 'unknown') return null;   // its visibility went unreadable on the way: asked again, not marked done
     const overview = r && r.overview ? r.overview : ' '; // ' ' = tried, nothing to say
     try { await db.setVodAiOverview(vod.id, overview); } catch { /* */ }
     // Persist the whisper transcript (+ timestamped segments) for the VOD page, and mark
@@ -254,6 +342,9 @@ async function ensureVodTimeline(vod) {
     if (vod.audio_only) return;   // no frames to anchor (Media#240/R4); the transcript pass carries the moments
     if (require('./ai-media-analyze').enabled()) return;
     if (!await isEnabled() || !await bulkWithinBudget()) return;
+    // Its anchors are pictures only: none is taken from a recording that is not everybody's now (frame-visibility.js).
+    const see = () => frameVis.itemNow('vod', vod.id);
+    if (await see() !== 'public') return;
     const ma = require('./media-analysis');
     const src = await _mediaSource(vod);
     if (!src) return;
@@ -262,7 +353,7 @@ async function ensureVodTimeline(vod) {
     const existingOffsets = (await db.getStreamMemories(vod.stream_id) || []).map((m) => m.offset_seconds);
     const times = await ma.pickFrameTimes(src, duration, { existingOffsets });
     if (!times.length) return;
-    await ma.captureFrameMemories(src, times, { streamId: vod.stream_id, userId: vod.user_id, offsetBase: 0, store: true });
+    await ma.captureFrameMemories(src, times, { streamId: vod.stream_id, userId: vod.user_id, offsetBase: 0, store: true, see });
 }
 
 // Transcription retries: a transient failure (killed by a restart, ffmpeg/whisper
@@ -384,6 +475,7 @@ async function generateClipOverview(clip) {
     if (!clip) return null;
     if (require('./ai-media-analyze').enabled()) return require('./ai-media-analyze').analyze('clip', clip);
     if (!await isEnabled() || !await bulkWithinBudget()) return null;
+    if (await frameVis.itemNow('clip', clip.id) === 'unknown') return null;   // as generateVodOverview: asked again
     const src = await _mediaSource(clip, 'clip');
     if (!src) { try { await db.setClipAiOverview(clip.id, { overview: ' ', transcript: null }); } catch { /* */ } return null; }
     const r = await require('./media-analysis').analyzeMedia(src, {
@@ -391,6 +483,7 @@ async function generateClipOverview(clip) {
         numFrames: 3, storeMemories: !!clip.stream_id, offsetBase: clip.start_time || 0,
         audioOnly: !!clip.audio_only, ref: { kind: 'clip', id: clip.id, userId: clip.user_id || null },
     });
+    if (r && r.withheld === 'unknown') return null;
     const overview = (r && r.overview) ? r.overview : ' ';
     const transcript = r ? r.transcript : '';
     const speech = clipOverviewSpeech(r);
@@ -422,6 +515,7 @@ async function testStatus({ probe = true } = {}) {
         stream_memory: await streamMemoryEnabled(),
         budget_cap_usd_per_day: await num('ai_max_cost_usd_per_day', 0),
         within_budget: await withinBudget(),
+        budget: await llm.budgetToday(),
     };
     try { cfg.cost_today = await db.getAiCostToday(); } catch { cfg.cost_today = null; }
     if (!cfg.enabled) return { ...cfg, ok: false, error: aiService.enabled() ? 'AI is disabled (ai_enabled=false)' : 'AI is off (AI_SERVICE=off)' };

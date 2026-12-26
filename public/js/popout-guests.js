@@ -22,7 +22,7 @@
     const NAMES = { right: 'on the right', left: 'on the left', top: 'on top', bottom: 'at the bottom', float: 'floating' };
     const MIN = { w: 60, h: 74, fw: 132, fh: 130 };
     const CHAT = { w: 230, h: 200 };             // what the chat keeps, whatever the panel asks for
-    const DEFAULT = { w: 212, h: 124, fw: 232, fh: 300 };
+    const DEFAULT = { w: 212, h: null, fw: 232, fh: 300 };   // h null: on top or at the bottom it follows the window (tall())
     const FIND_FROM = 16;                        // a list this long gets a search field
 
     const host = document.querySelector('.pc-body');
@@ -43,6 +43,7 @@
     try {
         const saved = JSON.parse(localStorage.getItem(KEY)) || {};
         for (const k of ['w', 'h', 'fw', 'fh', 'x', 'y']) if (Number.isFinite(saved[k])) state[k] = saved[k];
+        if (saved.h === 124) state.h = null;   // the fixed first height until 12-23, saved by everyone who opened the list: never chosen
         if (NEXT[saved.dock]) state.dock = saved.dock;
         state.open = saved.open === true;
     } catch { /* a private window, or nothing saved */ }
@@ -81,6 +82,9 @@
         if (want === 'float' ? canFloat(r) : want === 'left' || want === 'right' ? canSide(r) : canStack(r)) return want;
         return canStack(r) && r.w < 480 ? 'top' : canSide(r) ? 'right' : 'top';
     }
+    /** Its height on top or at the bottom: what the person dragged it to, else a share of the window, so a phone or a narrow
+        popout opens on a screenful of names (a fixed 124 px left one row of them above an empty chat). */
+    const tall = (max) => clamp(state.h ?? Math.min(320, Math.max(124, room().h * .4)), MIN.h, max.h);
     const limits = (dock) => {
         const r = room();
         return dock === 'float' ? { w: Math.min(r.w - CHAT.w - 16, r.w * .6), h: floor() - 16 } : { w: Math.min(r.w - CHAT.w, r.w * .6), h: Math.min(r.h - CHAT.h, r.h * .6) };
@@ -102,7 +106,7 @@
             Object.assign(panel.style, { width: `${w}px`, height: `${h}px`, left: `${x}px`, top: `${y}px` });
         } else {
             const side = dock === 'left' || dock === 'right';
-            Object.assign(panel.style, { left: '', top: '', width: side ? `${clamp(state.w, MIN.w, max.w)}px` : '', height: side ? '' : `${clamp(state.h, MIN.h, max.h)}px` });
+            Object.assign(panel.style, { left: '', top: '', width: side ? `${clamp(state.w, MIN.w, max.w)}px` : '', height: side ? '' : `${tall(max)}px` });
         }
         const upright = dock === 'left' || dock === 'right' || dock === 'float';
         edge.setAttribute('aria-orientation', upright ? 'vertical' : 'horizontal');
@@ -205,7 +209,7 @@
             panel.classList.add('moving'); host.classList.add('pg-busy'); host.dataset.guests = 'moving';
             Object.assign(panel.style, { width: `${f.w}px`, height: `${f.h}px`, left: `${f.x}px`, top: `${f.y}px` });
             drop.hidden = f.to === 'float'; drop.dataset.to = f.to;
-            const max = limits(f.to); drop.style.setProperty('--size', `${f.to === 'left' || f.to === 'right' ? clamp(state.w, MIN.w, max.w) : clamp(state.h, MIN.h, max.h)}px`);
+            const max = limits(f.to); drop.style.setProperty('--size', `${f.to === 'left' || f.to === 'right' ? clamp(state.w, MIN.w, max.w) : tall(max)}px`);
         },
         end: (f, moved) => {
             const put = () => { panel.classList.remove('moving'); host.classList.remove('pg-busy'); drop.hidden = true; };

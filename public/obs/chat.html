@@ -671,7 +671,7 @@ body.no-shadow .msg { text-shadow: none; }
     async function resolveStream() {
         setStatus('Looking up channel...');
         try {
-            const resp = await fetch(`/api/streams/channel/${encodeURIComponent(lookupUsername)}`);
+            const resp = await fetch(`/api/streams/channel/${encodeURIComponent(lookupUsername)}${slotParam ? `?slot=${encodeURIComponent(slotParam)}` : ''}`);
             if (!resp.ok) {
                 setStatus(resp.status === 404 ? 'Channel not found' : 'Error loading channel');
                 return false;

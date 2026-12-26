@@ -14,6 +14,7 @@
  * GET    /api/admin/money                  - Money authority (OpenVibe.Billing), freeze state, Billing health
  * POST   /api/admin/money/freeze           - Owner: freeze/unfreeze Live money writes { on, reason }
  * POST   /api/admin/money/actions/:id/resolve - Owner: re-send a Billing action whose outcome is unknown
+ * GET    /api/admin/security/stream-key-exposure - Owner: slots whose key may still be one exposed until 2026-09-17
  * GET    /api/admin/settings               - Get all site settings
  * PUT    /api/admin/settings               - Update site settings (bulk)
  * PUT    /api/admin/settings/:key          - Update a single setting
@@ -461,6 +462,17 @@ router.post('/money/actions/:id/resolve', permissions.requireOwner, async (req, 
     }
 });
 
+// ── Stream keys exposed until 2026-09-17: which slots have not had a new key since (read-only, no keys) ──
+router.get('/security/stream-key-exposure', permissions.requireOwner, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        res.json(await require('./stream-key-exposure').report());
+    } catch (err) {
+        console.error('[Admin] Stream key exposure check failed:', err.message);
+        res.status(503).json({ error: 'Could not read the slots: nothing is verified', verified: null });
+    }
+});
+
 // ── Get All Settings ─────────────────────────────────────────
 router.get('/settings', async (req, res) => {
     try {
@@ -477,9 +489,20 @@ router.get('/settings', async (req, res) => {
 router.get('/ai/usage', async (req, res) => {
     try {
         const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
-        res.json({ days, usage: await db.getAiUsageSummary(days) });
+        res.json({ days, usage: await db.getAiUsageSummary(days), budget: await require('../ai/llm').budgetToday() });
     } catch (err) {
         res.status(500).json({ error: 'Failed to get AI usage' });
+    }
+});
+
+// Batch against ordinary: the cost of completed runs by the tier AI says they ran on (server/ai/batch-savings.js).
+// Read this before claiming a batch saving; a failed read is an error, never "no saving".
+router.get('/ai/batch-savings', async (req, res) => {
+    try {
+        res.json(await require('../ai/batch-savings').compare(parseInt(req.query.days, 10) || 30));
+    } catch (err) {
+        console.error('[Admin] Batch savings error:', err.message);
+        res.status(500).json({ error: 'Failed to compare batch and ordinary AI costs' });
     }
 });
 
