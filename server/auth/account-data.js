@@ -215,7 +215,7 @@ async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
     const bump = (o, k, n) => { if (n) o[k] = (o[k] || 0) + n; };
     const cols = await personColumns(d);
     const usersCols = await columnNames(d, 'users');
-    await d.tx(async () => {
+    await d.tx(async (tx) => {
         for (const uid of userIds) {
             for (const [t, list] of cols) {
                 const where = list.map((c) => `${q(c.col)} = ?`).join(' OR ');
@@ -242,6 +242,8 @@ async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
             await d.prepare(`UPDATE users SET ${keys.map((k) => `${q(k)} = ?`).join(', ')}${touch} WHERE id = ?`).run(...keys.map((k) => set[k]), uid);
             bump(erased, 'accounts', 1);
         }
+        // The tombstone withdraws the person's channel and any warm public page or sitemap naming them.
+        if (userIds.length) tx.afterCommit(() => require('./usernames').invalidateChannels());
     });
     return { erased, retained };
 }

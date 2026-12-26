@@ -32,6 +32,7 @@ const express = require('express');
 const db = require('../db/database');
 const { requireAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
+const usernames = require('../auth/usernames');
 const delivery = require('../chat/chat-delivery');
 const chatReads = require('../chat/chat-reads');
 const ipUtils = require('./ip-utils');
@@ -192,6 +193,9 @@ router.post('/global-ban', permissions.requireGlobalMod, async (req, res) => {
     } catch (err) {
         console.error('[Mod] Global ban error:', err.message);
         res.status(500).json({ error: 'Failed to ban user' });
+    } finally {
+        // The banned account and its alts leave every warm channel page and the sitemap, even after a failure part way.
+        usernames.invalidateChannels();
     }
 });
 
@@ -204,6 +208,8 @@ router.post('/users/:id/ban', permissions.requireGlobalMod, async (req, res) => 
     } catch (err) {
         console.error('[Mod] User ban error:', err.message);
         res.status(500).json({ error: 'Failed to ban user' });
+    } finally {
+        usernames.invalidateChannels();
     }
 });
 
@@ -215,6 +221,7 @@ router.delete('/users/:id/ban', permissions.requireOwner, async (req, res) => {
         if (!targetUser) return res.status(404).json({ error: 'User not found' });
 
         await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [userId]);
+        usernames.invalidateChannels();
         await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
 
         await delivery.disconnect({ userId });
@@ -322,6 +329,7 @@ router.delete('/ban/:id', async (req, res) => {
             // Clear is_banned flag if this was a global user ban
             if (ban.user_id) {
                 await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [ban.user_id]);
+                usernames.invalidateChannels();
                 // Remove ALL global bans for this user (user + IP entries)
                 await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [ban.user_id]);
                 await db.run('DELETE FROM bans WHERE ip_address IS NOT NULL AND banned_by = ? AND stream_id IS NULL AND reason ILIKE ?',
@@ -811,11 +819,17 @@ router.post('/ip/ban-all', permissions.requireGlobalMod, async (req, res) => {
             ? new Date(Date.now() + parseInt(duration_hours) * 3600000).toISOString()
             : null;
 
-        const bannedIds = await db.banAllAccountsOnIp(ip, {
-            reason: banReason,
-            bannedBy: req.user.id,
-            expires,
-        });
+        let bannedIds;
+        try {
+            bannedIds = await db.banAllAccountsOnIp(ip, {
+                reason: banReason,
+                bannedBy: req.user.id,
+                expires,
+            });
+        } finally {
+            // Every account the sweep banned leaves the warm channel pages and the sitemap.
+            usernames.invalidateChannels();
+        }
 
         // Disconnect all clients on this IP
         await delivery.disconnect({ ip });

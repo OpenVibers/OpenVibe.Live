@@ -3809,6 +3809,7 @@ async function forgiveBan(userId) {
     await run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [userId]);
     await run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
     invalidateIpBanCache();
+    require('../auth/usernames').invalidateChannels();
     return rows;
 }
 
