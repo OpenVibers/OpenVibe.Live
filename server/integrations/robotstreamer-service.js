@@ -581,13 +581,23 @@ class RobotStreamerService {
             row.owner_name.toLowerCase() === account.user_name.toLowerCase();
     }
 
-    async validateConfiguration({ token, robotInput, existing, login }) {
+    /**
+     * Check a token + robot against robotstreamer.com. `opts.beforeUpstream()` runs only when the
+     * outbound calls are about to happen (after the input checks), so a caller can bound real sign-in
+     * attempts there; it throws to refuse. A refusal payload from RobotStreamer (`{ error }`, or no
+     * object at all) is a failed validation, never an empty success.
+     */
+    async validateConfiguration({ token, robotInput, existing, login }, opts = {}) {
         const resolvedToken = String(token || '').trim();
         const robotId = this.normalizeRobotInput(robotInput);
         if (!resolvedToken) throw new Error('RobotStreamer token is required');
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
+        if (typeof opts.beforeUpstream === 'function') opts.beforeUpstream();
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
+        if (!pageData || typeof pageData !== 'object' || pageData.error) {
+            throw new Error('RobotStreamer refused this token and robot — check them and try again');
+        }
         const titleData = pageData?.title_data || {};
         const savedToken = existing?.token === resolvedToken;
         // A signed-in account comes from the provider's verified login. For a pasted
@@ -623,7 +633,16 @@ class RobotStreamerService {
         };
     }
 
-    async upsertIntegration(userId, payload = {}, managedStreamId = null) {
+    /**
+     * Save a slot's settings. RobotStreamer is asked again only when something it must check
+     * changed: a submitted token, a different robot, or enabling a slot that is not configured yet.
+     * Both settings forms resend the slot's current robot ID with every save, so an unchanged
+     * robot is a metadata save (enabled / mirror_chat), not a validation. (A sign-in to another
+     * account clears the slot's robot, so its next enabling save is a check.)
+     * `opts.beforeUpstream` is passed to validateConfiguration. `validated` says whether the
+     * check ran: `integration.available_robots` is only meaningful when it did.
+     */
+    async upsertIntegration(userId, payload = {}, managedStreamId = null, opts = {}) {
         const slotId = managedStreamId || null;
         if (!slotId) throw new Error('Choose a stream slot: RobotStreamer is set up per stream slot');
         const providedRobot = this.submittedRobotId(payload);
@@ -648,7 +667,7 @@ class RobotStreamerService {
                 token: providedToken || existing?.token,
                 robotInput: providedRobot || existing?.robot_id,
                 existing,
-            });
+            }, { beforeUpstream: opts.beforeUpstream });
             Object.assign(updates, validated.fields);
             availableRobots = validated.availableRobots;
             robotListAvailable = validated.robotListAvailable;
@@ -660,6 +679,7 @@ class RobotStreamerService {
         }
         return {
             row,
+            validated: needsValidation,
             integration: this.sanitizeIntegration(row, { available_robots: availableRobots, robot_list_available: robotListAvailable }),
         };
     }

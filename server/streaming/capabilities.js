@@ -62,6 +62,43 @@ function capabilities(config, runtime) {
     return { service: 'live', ingest, egress, transcode: { allowed: false, targets: [] } };
 }
 
+/**
+ * The operator's view of the same gates the public builder applies (order step 8:
+ * capability views across services): for every ingest kind and egress tech Live
+ * knows, whether it is advertised right now and, when it is not, the FIRST gate
+ * that kept it out — so "why is WHIP missing?" is answerable without reading code
+ * or guessing which switch failed. The advertised doc is the exact public one;
+ * a kind is advertised here if and only if its reason is null, which the tests
+ * cross-check against capabilities() itself.
+ */
+function capabilityReport(cfg, runtime, advertised) {
+    const rt = runtime || {};
+    const origin = publicHttpsOrigin(cfg.baseUrl);
+    const whip = cfg.whip || {};
+    const whipOrigin = whip.enabled === true && publicHttpsOrigin(whip.publicUrl);
+    const webrtcGate = !origin ? 'no_public_origin'
+        : rt.sfu !== true ? 'sfu_not_ready'
+        : rt.broadcast !== true ? 'broadcast_not_ready' : null;
+    const whipGate = whip.enabled !== true ? 'whip_disabled'
+        : !whipOrigin ? 'no_public_whip_url'
+        : rt.sfu !== true ? 'sfu_not_ready'
+        : rt.whip !== true ? 'whip_not_ready' : null;
+    const rtmpGate = !origin ? 'no_public_origin'
+        : !publicRtmpUrl(cfg.rtmp) ? 'rtmp_not_configured'
+        : rt.rtmp !== true ? 'rtmp_not_listening' : null;
+    const kind = (name, gate) => ({ kind: name, advertised: gate === null, reason: gate });
+    return {
+        service: 'live',
+        drill: rt.drill === true,
+        advertised,
+        ingest: [kind('webrtc', webrtcGate), kind('whip', whipGate), kind('rtmp', rtmpGate)],
+        egress: [{ tech: 'webrtc', advertised: webrtcGate === null, reason: webrtcGate }],
+        // Mirrors the public builder exactly: transcode is not wired to config yet,
+        // so the report must not claim otherwise.
+        transcode: { allowed: false, targets: [], reason: 'transcode_not_configured' },
+    };
+}
+
 function offerRegistry(contracts) {
     try {
         const entry = contracts.resolve(REF);
@@ -106,4 +143,29 @@ function mountPublicCapabilities(app, { config, readRuntime, contracts }) {
     }));
 }
 
-module.exports = { capabilities, mountPublicCapabilities };
+
+const ADMIN_PATH = '/api/admin/streaming-capabilities';
+
+/**
+ * The admin diagnostic view (order step 8): same registry contract gate as the
+ * public mount (no registry or an invalid doc answers 503, never a guess), but
+ * the report itself is operator-facing, so a drill still answers with
+ * drill: true instead of the public 503. Guarded by the caller's auth/admin
+ * middleware, registered ahead of the admin router's generic handling.
+ */
+function mountAdminCapabilities(app, { config, readRuntime, contracts, requireAuth, requireAdmin }) {
+    const registry = offerRegistry(contracts);
+    app.get(ADMIN_PATH, requireAuth, requireAdmin, (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        const unavailable = () => res.status(503).json({ error: 'Streaming capabilities unavailable' });
+        try {
+            if (!registry) return unavailable();
+            const runtime = readRuntime() || {};
+            const advertised = capabilities(config, runtime);
+            if (registry.validate(REF, advertised).valid !== true) return unavailable();
+            return res.json(capabilityReport(config, runtime, advertised));
+        } catch { return unavailable(); }
+    });
+}
+
+module.exports = { capabilities, capabilityReport, mountPublicCapabilities, mountAdminCapabilities };

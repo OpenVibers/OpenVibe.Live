@@ -94,6 +94,13 @@ published schema after the pin lands, before announcing or consuming it.
 - **Transcoding:** `allowed: false` describes this advertised ordinary viewer surface. It does not describe Live's other
   jobs, such as encoding streams for external restream destinations.
 
+**Admin diagnostic:** `GET /api/admin/streaming-capabilities` (signed-in admins only; API tokens are refused, as on every
+`/api/admin` route) shows the same document's inputs per ingest kind and egress tech: whether each is advertised and, if
+not, the first gate that kept it out (`reason`, such as `sfu_not_ready`, `whip_disabled` or `rtmp_not_listening`). It
+answers with `Cache-Control: no-store` and the same `503` when the contract is unavailable. Unlike the public route it
+still answers during a restore drill, on purpose: an operator needs the report most then. The answer says
+`"drill": true`, and the public document stays a `503` all the same.
+
 ## Errors
 
 Errors come back as `{ "error": "…" }` in plain words:
