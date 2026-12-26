@@ -33,6 +33,7 @@ const source = [
     between('function _sfuProduceLost(', 'function _resolveSfuMessage('),
     between('function _sfuStateProducing(', 'async function _handleSfuProduceRequest('),
     between('async function _handleSfuProduceRequest(', 'function _cleanupSfuProduce('),
+    between('function _bcHoldSwitches(', 'function _replaceAllViewerTracks('),   // what is produced follows the stream's Mic and Camera switches
 ].join(String.fromCharCode(10));
 
 // A promise the test holds back: release(fails) lets it finish, and the loader then throws when asked to fail.

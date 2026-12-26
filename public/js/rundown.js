@@ -137,11 +137,20 @@ function _rdTake(s, { topic = true, user = true } = {}) {
         <div class="rd-card-foot">${_rdReactions('segment', s.id, s.reactions, s.my_reaction)}${_rdWatch(s.vod_id, s.sec)}${_rdOwnX(s)}</div>
     </article>`;
 }
+// The episode's own finished picture (rundown_pictures, 1200×630), and only that: a stream thumbnail or the streamer's
+// face is not the episode's picture. None yet, or one that fails to load, leaves the card without one.
+function _rdPicture(e, cls = '') {
+    let url;
+    try { url = new URL(e && e.picture_url); } catch { return ''; }
+    if (url.protocol !== 'https:') return '';
+    return `<figure class="rd-ep-pic${cls ? ' ' + cls : ''}"><img src="${_rdEsc(url.href)}" alt="" width="1200" height="630" loading="lazy" decoding="async" data-rd-picture="${_rdEsc(e.stream_id)}" onerror="this.parentNode.remove()"></figure>`;
+}
 function _rdEpisodeCard(e, { user = true } = {}) {
     const href = `/rundown/e/${e.stream_id}`;
     const chapters = (e.chapters || []).slice(0, 4);
     return `<article class="rd-card rd-episode">
         <div class="rd-card-top"><span class="rd-kicker">Episode</span>${_rdAudChip(e)}<time datetime="${_rdEsc(e.aired_at)}">${_rdEsc(_rdDay(e.aired_at))}${e.minutes ? ` · ${_rdLength(e.minutes)}` : ''}</time></div>
+        ${_rdPicture(e)}
         <div class="rd-take-body">
             ${user ? `<div class="rd-take-who">${_rdAv(e.user, 48)}</div>` : ''}
             <div class="rd-take-text">
@@ -313,6 +322,7 @@ async function _rdEpisode(root, id) {
             <div class="rd-ep-who">${_rdAv(u, 56)}<div><span class="rd-kicker">${s.is_live ? '<span class="rd-dot" aria-hidden="true"></span> On air now' : 'Episode'}</span>${e && !d.mine ? _rdAudChip(e) : ''}<p class="rd-by">${_rdUser(u)} · ${_rdEsc(_rdDay(s.started_at))}${e && e.minutes ? ` · ${_rdLength(e.minutes)}` : ''}</p></div></div>
             <h1 class="rd-h1">${_rdEsc(title)}</h1>
             ${e && e.logline ? `<p class="rd-deck">${_rdEsc(e.logline)}</p>` : ''}
+            ${e ? _rdPicture(e, 'rd-ep-pic-big') : ''}
             <p class="rd-actions">${e ? _rdWatch(e.vod_id, 0, 'Watch the stream') : ''}${s.is_live && u ? _rdA(_rdChannelHref(u), '<i class="fa-solid fa-tower-broadcast" aria-hidden="true"></i> Watch live', 'rd-watch') : ''}</p>
             ${e && d.mine ? _rdOwnTools(e) : ''}
         </header>
@@ -782,6 +792,7 @@ function _rdEpisodeResult(e, compact = false) {
     return '<article class="rd-card rd-episode" id="rd-episode-' + e.stream_id + '">' +
         '<div class="rd-card-top"><span class="rd-kicker">Episode</span>' + _rdAudChip(e) + '<span class="rd-ep-count">' + (e.takes_total || takes.length) + ' take' + ((e.takes_total || takes.length) === 1 ? '' : 's') + '</span>' +
         '<time datetime="' + _rdEsc(e.aired_at) + '">' + _rdEsc(_rdDay(e.aired_at)) + '</time></div>' +
+        _rdPicture(e) +
         '<h3 class="rd-h3">' + _rdA('/rundown/e/' + e.stream_id, _rdEsc(e.title)) + '</h3>' +
         (e.logline ? '<p class="rd-logline">' + _rdEsc(e.logline) + '</p>' : '') +
         (folded.length ? '<div class="rd-fold">' + folded.map(_rdTakeMini).join('') + '</div>' : '') +

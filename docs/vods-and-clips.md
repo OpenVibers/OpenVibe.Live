@@ -132,6 +132,18 @@ how the history is used:
 - **Clips from the go-live studio**: the clip panel's marks are stream time; the server cuts the part that recorded the
   moment, in that part's time (`POST /api/vods/clips` with `stream_id`, `stream_time: true`, `start_time`, `end_time`).
   Stream 2795's studio sent those times to part 1 and Media refused them ("Start time exceeds video duration").
+- **Clips from a rewound player** (`LIVE_DVR_PLAYHEAD_CLIPS=1`, off by default): the Clip button sends the playhead
+  (`playhead`, stream seconds) with `live: true`, and the clip ends there, not at the live edge. Inside one part it is
+  that part's clip in its own time. A window that reaches back across a reconnect goes to the stream's joined Media
+  recording (`recording_time`), so it crosses the join; one that ends at, or just after, a part's start keeps what the
+  part before recorded. The joined recording is used only when the clipper may see every part the window covers, and the
+  clip is never more visible than the most hidden of them (Media takes a recording clip's visibility as sent). A VOD
+  clip sent in recording time (`vod_id` with `recording_time: 1`) follows the same rule. A Media failure while reading the
+  recording or a part answers that error: it never counts as "no join" and cuts nothing. A join Media has not prepared
+  yet is Media's to wait for: 202 `{ clip, job_id, pending: true }` as on every way a clip is made (below), and the Clip
+  button follows that job; Media refusing the window (409) stays an error. A closed agent stream is clipped by its owner
+  only, asked again right before Media is, over every VOD the clip covers. A rewound player that cannot tell
+  where it is in the stream sends `playhead: "unknown"` and gets 409 `playhead_unknown: true`, not a live-edge clip.
 - **Transcripts, the Rundown, Vibe's voice clips and AI moments** move stream-time lines into the VOD's own time. The
   speech capture's offsets are stream time across a capture restart (they used to fall behind by every gap).
 - **The rewind** above.
@@ -195,6 +207,11 @@ From the dashboard:
 - Every delete (one, bulk, by age, or from the admin storage page) ends in `server/media-proxy/purge.js`
   once Media confirmed it: the comment thread is hidden, Live's own rows about the item go
   (`vod_ai_state`/`clip_ai_state`, `content_views`) and its Search document is re-read at once
+- Deleting one video opens a sheet (`public/js/vod-delete.js`) that offers what came from it. With
+  `LIVE_VOD_DELETE_PREVIEW=1` (off by default) it also shows Media's preview of the delete
+  (`GET /vods/:id/deletion-preview`, asked as the video's owner): the owner and the UTC time it was made, that it
+  can't be undone, a hold that blocks it (Delete is then off), a recording it would stop, and clips that would stop
+  playing or can't finish
 - **Thumbnails** are auto-generated; broken thumbnails auto-regenerate on load
 
 ## Recordings and clips are watched on OpenVibe.Video

@@ -168,7 +168,13 @@ owner's clip default, and the UTC timeline of a private or unlisted agent stream
 **Chapters and clips.** Each step whose status is `started` is a chapter at its offset from the stream's start:
 `GET /api/streams/agent/<ags_id>/chapters` answers `{ vod_id, chapters: [{ at, title, step_id }] }`. A failed step and
 the final passed step can be clipped in one tap (`POST /api/streams/agent/<ags_id>/clips { step_id }`), which cuts five
-seconds before the step and fifteen after through OpenVibe.Media's own clip tools.
+seconds before the step and fifteen after through OpenVibe.Media's own clip tools. A private or unlisted stream is
+clipped by its owner only (the link, a share or a view ticket lets a guest watch, not clip: Media keeps a clip with its
+maker, so it would outlast the share taken back); anyone else gets the missing-stream answer, and the visibility is
+read again right before the clip is made. `GET /api/streams/agent/<ags_id>` answers `can_clip`, and the page shows
+Clip it only when it is true. The general clip route (`POST /api/vods/clips`: a window of the recording, the live edge,
+stream time or an uploaded recording) asks the same of every agent stream behind the recording or the live session,
+again right before Media is asked, and answers as for a missing VOD.
 
 **The Agents tab.** `/@person` has an Agents tab beside Videos, shown when the channel has agent streams this viewer may
 see: live cards carry the last frame, the label, the task, the current step and the viewer count; ended cards carry the

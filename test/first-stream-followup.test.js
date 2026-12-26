@@ -84,6 +84,91 @@ const sqlTime = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19
     await followup.run({ now: () => NOW, push: (n) => legacy.push(n), vodFor: async () => 'https://openvibe.video/v/5', clipFor: async () => null, chattersFor: async () => [] });
     assert.strictEqual(legacy[0].url, 'https://openvibe.video/v/5');
     assert.strictEqual(legacy[0].rich_content.thumbnail, null);
-    console.log('first-stream follow-up: once, settled, recording/report/channel links, chatters, clip, picture, no test streams');
+
+    // Who is named (the real chattersOf, Chat stubbed): signed-in accounts that still stand, by their Live handle.
+    // An AI viewer's line, a guest's and a relayed one carry no user id, so "@fs_v1" from a bot or from Twitch is not
+    // the OpenVibe account fs_v1; the streamer, a banned, a deleted and a test account are left out too.
+    const chatReads = require('../server/chat/chat-reads');
+    const host = await mkUser('fs_host');
+    const ids = {};
+    for (const n of ['fs_good', 'fs_old', 'fs_banned', 'fs_gone', 'fs_tester']) ids[n] = await mkUser(n);
+    await db.run("UPDATE users SET username = 'fs_new' WHERE id = ?", [ids.fs_old]);
+    await db.run('UPDATE users SET is_banned = 1 WHERE id = ?', [ids.fs_banned]);
+    await db.run('UPDATE users SET deleted_at = NOW() WHERE id = ?', [ids.fs_gone]);
+    await db.run('UPDATE users SET is_test = 1 WHERE id = ?', [ids.fs_tester]);
+    const hostStream = await mkStream(host, { endedAgoMin: 10, seconds: 300 });
+    const asked = [];
+    chatReads.topChatters = async (q) => { asked.push(q); return [
+        { user_id: null, username: 'fs_v1', count: 40 },                 // an AI viewer (source_platform 'ai') named like a real account
+        { user_id: ids.fs_banned, username: 'fs_banned', count: 30 },
+        { user_id: host, username: 'fs_host', count: 25 },               // the streamer
+        { user_id: ids.fs_old, username: 'fs_old', count: 20 },          // renamed since: Live's handle wins
+        { user_id: null, username: 'twitch_guest', count: 15 },          // relayed or anonymous
+        { user_id: ids.fs_gone, username: 'fs_gone', count: 12 },
+        { user_id: ids.fs_tester, username: 'fs_tester', count: 11 },
+        { user_id: ids.fs_good, username: 'fs_good', count: 10 },
+        { user_id: ids.fs_good, username: 'fs_good', count: 1 },
+    ]; };
+    assert.deepStrictEqual(await followup.chattersOf({ id: hostStream, user_id: host }), ['fs_new', 'fs_good']);
+    assert.strictEqual(asked[0].streamId, hostStream, 'chatters are asked for this stream only');
+    const named = [];
+    await followup.run({ now: () => NOW, push: (n) => named.push(n), vodFor: async () => null, clipFor: async () => null });
+    const hostNote = named.find((n) => n.user_id === host);
+    assert.ok(hostNote, JSON.stringify(named));
+    assert.match(hostNote.message, / @fs_new and @fs_good chatted with you\. /);
+    assert.ok(!/fs_v1|twitch_guest|fs_banned|fs_gone|fs_tester|fs_host chatted/.test(hostNote.message), hostNote.message);
+    chatReads.topChatters = async () => [];
+
+    // A streamer banned or deleted after the stream is not told: before the run, and while its lookups wait.
+    const bannedHost = await mkUser('fs_bh');
+    const goneHost = await mkUser('fs_gh');
+    const lateHost = await mkUser('fs_lh');
+    for (const u of [bannedHost, goneHost, lateHost]) await mkStream(u, { endedAgoMin: 10, seconds: 300 });
+    await db.run('UPDATE users SET is_banned = 1 WHERE id = ?', [bannedHost]);
+    await db.run('UPDATE users SET deleted_at = NOW() WHERE id = ?', [goneHost]);
+    const quiet = [];
+    const banWhileWaiting = async (s) => { if (s.user_id === lateHost) await db.run('UPDATE users SET deleted_at = NOW() WHERE id = ?', [lateHost]); return null; };
+    await followup.run({ now: () => NOW, push: (n) => quiet.push(n), vodFor: banWhileWaiting, clipFor: async () => null, chattersFor: async () => [] });
+    assert.deepStrictEqual(quiet.map((n) => n.user_id), [], JSON.stringify(quiet));
+    assert.ok(await db.getState(followup.stateKey(lateHost)), 'the one withdrawn while waiting is marked, never sent later');
+
+    // Two runs at once (a deploy's old and new process): one notification, not two.
+    const twin = await mkUser('fs_twin');
+    await mkStream(twin, { endedAgoMin: 10, seconds: 300 });
+    const both = [];
+    const slow = async () => { await new Promise((r) => setTimeout(r, 20)); return null; };
+    await Promise.all([1, 2].map(() => followup.run({ now: () => NOW, push: (n) => both.push(n), vodFor: slow, clipFor: async () => null, chattersFor: async () => [] })));
+    assert.strictEqual(both.filter((n) => n.user_id === twin).length, 1, JSON.stringify(both));
+
+    // A ban on OpenVibe.Network is kept in subject_projection and never copied onto users.is_banned
+    // (server/auth/subject-projection.js); the person can no longer sign in. Such a chatter is not named and such a
+    // streamer is not told, before the run and while its lookups wait; an unbanned projection changes nothing.
+    let nid = 9100;
+    const link = async (userId, banned) => {
+        nid += 1;
+        const subject = `usr_${String(nid).padStart(26, '0')}`;
+        await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', ?, ?)", [userId, String(nid), subject]);
+        await db.run("INSERT INTO subject_projection (subject_id, network_user_id, revision, username, role, banned) VALUES (?, ?, 1, 'p', 'user', ?)", [subject, nid, banned ? 1 : 0]);
+        return subject;
+    };
+    const nbHost = await mkUser('fs_nbhost');
+    const nbChat = await mkUser('fs_nbchat');
+    const fineChat = await mkUser('fs_finechat');
+    await link(nbChat, true);
+    await link(fineChat, false);
+    chatReads.topChatters = async () => [{ user_id: nbChat, username: 'fs_nbchat', count: 9 }, { user_id: fineChat, username: 'fs_finechat', count: 3 }];
+    assert.deepStrictEqual(await followup.chattersOf({ id: 1, user_id: nbHost }), ['fs_finechat'], 'a chatter banned on Network is not named');
+    chatReads.topChatters = async () => [];
+    const nbStreamer = await mkUser('fs_nbs');
+    const nbLate = await mkUser('fs_nbl');
+    await link(nbStreamer, true);
+    const lateSubject = await link(nbLate, false);
+    for (const u of [nbStreamer, nbLate]) await mkStream(u, { endedAgoMin: 10, seconds: 300 });
+    const nbSent = [];
+    const banOnNetwork = async (s) => { if (s.user_id === nbLate) await db.run('UPDATE subject_projection SET banned = 1 WHERE subject_id = ?', [lateSubject]); return null; };
+    await followup.run({ now: () => NOW, push: (n) => nbSent.push(n), vodFor: banOnNetwork, clipFor: async () => null, chattersFor: async () => [] });
+    assert.deepStrictEqual(nbSent.map((n) => n.user_id), [], JSON.stringify(nbSent));
+
+    console.log('first-stream follow-up: once, settled, recording/report/channel links, chatters, clip, picture, no test streams, only standing signed-in chatters, no deleted or banned streamer (on Live or on Network), once under two runs');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

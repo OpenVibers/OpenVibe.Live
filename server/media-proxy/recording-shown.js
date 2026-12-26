@@ -14,6 +14,8 @@
  *                             in order; none at all when the answers do not come within waitMs (a page that lists them
  *                             must not wait on Media past its own budget). `track.partial` is set when Media did not
  *                             answer for one of them, so the caller keeps that page briefly
+ *   clipsShown(clips, { waitMs, track }) → a mixed list with each AI clip held to aiClipsShown and people's clips kept,
+ *                             in order (a list of both kinds, such as a channel's most-watched clips)
  *   streamShown(id, extra)  → true when the stream's replay was not taken down and every recording part Live knows of
  *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now,
  *                             and hidden-streams.js does not count it among the streamer's hidden streams
@@ -107,6 +109,16 @@ async function aiClipsShown(clips, { waitMs = LOOKUP_MS, track = null } = {}) {
     return rows.filter((c) => c && shown.has(vodIdOf(c.vod_id)));
 }
 
+const isAiClip = (c) => !!(c && (c.auto_generated === true || Number(c.auto_generated) === 1));
+
+async function clipsShown(clips, opts = {}) {
+    const rows = (Array.isArray(clips) ? clips : []).filter(Boolean);
+    const ai = rows.filter(isAiClip);
+    if (!ai.length) return rows;
+    const shown = new Set(await aiClipsShown(ai, opts));
+    return rows.filter((c) => !isAiClip(c) || shown.has(c));
+}
+
 function _reset() { kept.clear(); }
 
-module.exports = { vodsShown, vodShown, streamShown, aiClipsShown, KEEP_MS, _reset };
+module.exports = { vodsShown, vodShown, streamShown, aiClipsShown, clipsShown, KEEP_MS, _reset };

@@ -76,13 +76,14 @@ const EXEMPT = Object.freeze({
     share_transfers: 'sharing: offers by subject, erased by subject (eraseSharing)',
     agent_view_tickets: 'agent streams: view tickets carry the viewer\'s subject; the rows go with the stream (managed_streams cascade)',
     agent_sandbox_workers: 'agent streams: the sandbox worker registry names the person it works for; the row goes when the worker stops (it is not an account row)',
-    subject_projection: 'Network\'s own profile of the person, cached: erased by subject in the same deletion, exported by Network',
+    subject_projection: 'a copy of the person\'s Network profile (Network exports the original); erased by subject in the same deletion',
 });
 // A kept table that is not a ledger, table → why (the rest of RETAIN are ledgers the law keeps).
 const RETAIN_WHY = Object.freeze({
     search_doc_pushes: 'kept so the channel\'s removal is still sent to OpenVibe.Search (server/events/search-documents.js); no profile in it',
 });
-// One person-shaped column left out on purpose, 'table.column' → why. The rest of the table stays guarded.
+// One person-shaped column left out on purpose, 'table.column' → why (openvibe-sdk 0.249 takes these in `exempt`). The
+// rest of the table stays guarded.
 const EXEMPT_COLUMNS = Object.freeze({
     'linked_accounts.subject_id': 'the same person as user_id on the same row: the row is exported and erased by user_id',
     'robotstreamer_integrations.owner_id': 'RobotStreamer\'s own id of the robot\'s owner, not an OpenVibe person: the row is exported and erased by user_id',
@@ -138,10 +139,10 @@ async function personColumns(d) {
 }
 
 /**
- * The coverage this module gives, for openvibe-sdk's uncovered() → { tables, taskKeyed, exempt, exemptColumns }. Each
+ * The coverage this module gives, for openvibe-sdk's uncovered() → { tables, taskKeyed, exempt }, passed as it is. Each
  * `tables` entry is one person column export and erase really use ({ table, subject: column }), read from the same
  * scan, so a table with a second person column nobody handles is not covered by its name. Live declares no task
- * children. `exemptColumns` ('table.column' → why) is kept apart: the pinned SDK takes a plain table name only.
+ * children. `exempt` holds the whole tables and the single columns ('table.column') left out, each with its reason.
  */
 async function coverage(d) {
     const tables = [];
@@ -154,7 +155,8 @@ async function coverage(d) {
     for (const t of FROZEN) exempt[t] = 'a frozen table Media or Community owns and erases itself';
     for (const t of RETAIN) exempt[t] = RETAIN_WHY[t] || 'a ledger the law keeps: points, moderation or an audit trail';
     for (const t of CHAT_TABLES) exempt[t] = 'Chat owns and erases it';
-    return { tables, taskKeyed: [], exempt, exemptColumns: { ...EXEMPT_COLUMNS } };
+    Object.assign(exempt, EXEMPT_COLUMNS);
+    return { tables, taskKeyed: [], exempt };
 }
 
 /** Every Network subject the person goes by here: the given ones and those linked to their Live users. */
@@ -215,8 +217,9 @@ function ownAddressOnly(table, row, userId) {
     return out;
 }
 
-/** Live's part for one person → network.account-export-part@1 (without the subject). */
-async function exportPart(d, userId, subjects = []) {
+/** Live's part for one person → network.account-export-part@1 (without the subject). `subjects`: their Network
+ *  subjects, for the rows that name them by subject (BY_SUBJECT), beside those linked to their Live account. */
+async function exportPart(d, userId, { subjects = [] } = {}) {
     if (!userId) return { files: [], note: 'No Live account.' };
     const own = await subjectFiles(d, await subjectsOf(d, [userId], subjects));
     const files = [];
@@ -354,7 +357,7 @@ async function apply(ev, { send = networkCall } = {}) {
         if (!EXPORT_RE.test(String(p.export_id || '')) || !SUBJECT_RE.test(String(p.subject || ''))) return 'ignored:payload';
         const seen = await d.prepare('SELECT sent_at FROM account_data_events WHERE id = ?').get(p.export_id);
         if (seen && seen.sent_at) return 'unchanged';
-        const part = await exportPart(d, await liveUserOf(d, p.subject), [p.subject]);
+        const part = await exportPart(d, await liveUserOf(d, p.subject), { subjects: [p.subject] });
         const res = await send(`/internal/account-exports/${p.export_id}/parts`, { subject: p.subject, ...part });
         if (!res) throw new Error('Network unreachable');
         const outcome = res.ok ? 'exported' : (res.status === 409 || res.status === 404 ? 'closed' : null);
@@ -399,4 +402,4 @@ async function apply(ev, { send = networkCall } = {}) {
 
 async function hasColumn(d, table, col) { return (await columnNames(d, table)).includes(col); }
 
-module.exports = { apply, exportPart, eraseUsers, eraseSharing, personColumns, coverage, FROZEN, RETAIN, BY_SUBJECT };
+module.exports = { apply, exportPart, eraseUsers, eraseSharing, eraseBySubject, personColumns, coverage, FROZEN, RETAIN, BY_SUBJECT };

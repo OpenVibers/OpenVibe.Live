@@ -31,10 +31,10 @@ router.get('/user/:id', async (req, res) => {
 
         // If this user is a streamer with an AI overview, lead the popover with who they
         // are as a streamer (their overview + recent stream "memories" as context/timeline)
-        // before the chat-behavior insight.
+        // before the chat-behavior insight. None when they set their AI overview to hide, as their channel page.
         let streamer = null;
         try {
-            const ov = await hiddenStreams.overviewFor(uid);
+            const ov = await hiddenStreams.overviewShown(uid);
             if (ov && (ov.overview || ov.overview_short)) {
                 // 8 was hardcoded, and duplicates meant a viewer saw ~4 distinct moments —
                 // the "memories don't include everything" complaint. Allow a caller to ask

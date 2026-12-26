@@ -24,8 +24,11 @@ const router = express.Router();
 // open to them, or to a read that names its slot (?slot=<name>, or its number while it has no name). Stricter than
 // the stream routes' unlistedStreamClosed: a stream's number alone opens none of these, named slot or not.
 const seesAll = (req, userId) => !!(req.user && (Number(req.user.id) === Number(userId) || isStaff(req.user)));
+// A private or unlisted agent stream's session (getStreamById's agent_hidden) opens to its streamer and staff only.
 function unlistedClosed(req, stream) {
-    if (!stream.unlisted || seesAll(req, stream.user_id)) return false;
+    if (seesAll(req, stream.user_id)) return false;
+    if (stream.agent_hidden) return true;
+    if (!stream.unlisted) return false;
     if (!stream.managed_stream_id) return true;
     return !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80));
 }
@@ -119,6 +122,7 @@ router.get('/stream/:id', optionalAuth, async (req, res) => {
 
         const stream = await db.getStreamById(streamId);
         if (!stream || unlistedClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+        const agentSession = stream.managed_stream_kind === 'agent';
 
         // Get or compute analytics
         let analytics = await db.getStreamAnalytics(streamId);
@@ -136,6 +140,8 @@ router.get('/stream/:id', optionalAuth, async (req, res) => {
         if (!seesAll(req, stream.user_id) && unlistedClosed(req, (await db.getStreamById(streamId)) || { unlisted: true })) {
             return res.status(404).json({ error: 'Stream not found' });
         }
+        // An agent session's answer is this reader's only: it may be made private in the next second.
+        if (agentSession) res.set('Cache-Control', 'private, no-store');
 
         res.json({
             stream: {
