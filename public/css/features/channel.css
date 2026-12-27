@@ -2932,7 +2932,7 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 #page-channel .ch-collection-strip .ch-social-tile { flex:0 0 44px; width:44px; height:44px; aspect-ratio:1; border-radius:8px; }
 #page-channel .ch-collection-all { min-height:44px; width:auto; padding:0 12px; white-space:nowrap; }
 #page-channel .ch-ib, #page-channel .ch-tab, #page-channel .ch-tabs-arrow, #page-channel .ch-view-all, #page-channel .ch-rail-arrow { min-height:44px; min-width:44px; box-sizing:border-box; }
-#page-channel .ch-owner-tools:not(:has(.sel-all-btn:not([style*="display:none"]):not([style*="display: none"]))) { display:none; }
+#page-channel .ch-owner-tools:not(.has-tools) { display:none; }
 #page-channel :is(.ch-owner-tools,.ch-filter-menu) { position:relative; min-width:0; }
 #page-channel :is(.ch-owner-tools,.ch-filter-menu) > summary { display:flex; cursor:pointer; list-style:none; }
 #page-channel :is(.ch-owner-tools,.ch-filter-menu) > summary::-webkit-details-marker { display:none; }
