@@ -49,3 +49,15 @@ dialog.vod-del::backdrop { background: rgba(0, 0, 0, .55); }
 .vod-del-check.is-fact { color: var(--text-secondary); }
 .vod-del-check.is-warn { border-left-color: var(--warning); }
 .vod-del-check.is-block { border-left-color: var(--danger); font-weight: 600; }
+
+/* Plan 16: after the delete, what Media did with each stored copy (VodDelete.after), when one is still going. */
+.vod-del-copies { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.vod-del-copy-row {
+    display: grid; grid-template-columns: 10px minmax(0, 1fr); column-gap: 10px; row-gap: 2px; align-items: baseline;
+    padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-secondary);
+}
+.vod-del-copy-row::before { content: ""; grid-row: 1 / span 2; width: 10px; height: 10px; border-radius: 50%; background: var(--success); }
+.vod-del-copy-row.is-wait::before { background: var(--warning); }
+.vod-del-copy-row.is-stuck::before { background: var(--danger); }
+.vod-del-copy-row b { font-size: .9rem; overflow-wrap: anywhere; }
+.vod-del-copy-row span { font-size: .82rem; color: var(--text-secondary); overflow-wrap: anywhere; }

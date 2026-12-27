@@ -27,6 +27,7 @@ const cut = (src, from, to) => {
     return src.slice(a, b);
 };
 const rows = cut(chatJs, '/* ── Chat rows beside the Shared scroll parts ── */', '/* ── end of chat rows beside the Shared scroll parts ── */');
+const helpers = cut(chatJs, 'function _chatActions(', 'function _applyChatEdited(');
 const cards = cut(chatJs, '/* ── Broadcast timeline cards', '/* ── Deploy notices');
 const age = cut(studioJs, '    function columns()', '    function setClean(') + cut(studioJs, '    const CHAT_AGE_MS', '    function onPictureTap');
 const tag = /<div class="chat-messages" id="bc-chat-messages"[^>]*>/.exec(fs.readFileSync(path.join(root, 'public/fragments/broadcast.html'), 'utf8'));
@@ -39,6 +40,7 @@ const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
 <script>
 window.esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 window.chatSettings = { showTimestamps: false, timestampFormat: '12h', autoScroll: false, showStreamEvents: true };
+window._spoilFree = String;
 window._loadingHistory = false;
 window._chatUserScrolledUp = true;
 window._parseMsgTime = (v) => new Date(v);
@@ -80,7 +82,7 @@ const server = http.createServer((req, res) => {
     if (u.pathname === '/shared/navbar-probe.js') {
         return send('application/javascript', "if (document.querySelector('[data-ov-scroll]')) { const s = document.createElement('script'); s.src = '/shared/ov-scroll.js'; document.body.appendChild(s); }");
     }
-    if (u.pathname === '/fixture/chat-slice.js') return send('application/javascript', rows + cards);
+    if (u.pathname === '/fixture/chat-slice.js') return send('application/javascript', helpers + rows + cards);
     if (u.pathname === '/studio') return send('text/html; charset=utf-8', page);
     res.writeHead(404); res.end();
 });
