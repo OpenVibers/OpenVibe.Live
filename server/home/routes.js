@@ -385,7 +385,12 @@ async function heroStats(timing) {
         stats.activeSubs = null;
         stats.economySince = null;
         const recent = { ...(stats.recent || {}) };
-        for (const key of ['vibes', 'supporters', 'vibesBought', 'subs']) delete recent[key];
+        // Keep the old client's recent field shape while withholding money counts.
+        for (const key of ['vibes', 'supporters']) {
+            recent[key] = { d: null, w: null, m: null, pw: null };
+        }
+        recent.vibesBought = null;
+        recent.subs = null;
         stats.recent = recent;
     }
     // Site-wide OpenCoins sit next to channel points on the board: one is the network-wide
