@@ -71,9 +71,11 @@ standIn('../server/ai/viewers/ai-run', { viewerRun: async (workflow, input, opts
 // Media, stubbed at its client: what each recording is now (a fresh read), by id. undefined = no answer.
 let vodState = { 500: 'public' };
 const mediaReads = [];
+let onMediaRead = null;   // runs inside a Media read, before it answers (a revocation while Media is asked)
 const media = require('../server/media-client');
 media.getVod = async (id, opts = {}) => {
     mediaReads.push({ id: String(id), fresh: opts.headers && opts.headers['x-ov-fresh-read'] === '1' });
+    if (onMediaRead) await onMediaRead();
     const v = vodState[id];
     if (v instanceof Error) throw v;
     return v ? { id: Number(id), visibility: v } : null;
@@ -95,10 +97,15 @@ const director = require('../server/ai/viewers/director');
             CREATE TABLE shares (service text, kind text, resource_id text, audience text, owner_subject jsonb);
             CREATE TABLE linked_accounts (user_id int, service text, subject_id text);
             CREATE TABLE arena_opt_outs (user_id int);
+            CREATE TABLE stream_timeline_events (stream_id int, kind text, start_sec double precision, vod_id int);
+            ALTER TABLE rundown_segments ADD COLUMN start_sec int;
             INSERT INTO streams VALUES (11,7,1,0),(12,7,1,0);
             INSERT INTO rundown_topics VALUES (2,'Compiler success','live'),(3,'WRONG_STREAM_TOPIC','live');
             INSERT INTO rundown_segments VALUES (1,11,7,2,'The small change worked',4,'live',598,NULL,'PRIVATE_RUNDOWN_QUOTES'),
                 (2,12,7,3,'WRONG_STREAM_TAKE',5,'live',599,NULL,'unused');
+            UPDATE rundown_segments SET start_sec = 590;
+            -- The speech lines a take was written from (the desk's span: start - 1 to end + 1), with each line's recording.
+            INSERT INTO stream_timeline_events VALUES (11,'speech',592,NULL),(12,'speech',592,NULL);
             -- The real desk registers shares as takes arrive; it does not create an episode until the stream ends.
             INSERT INTO shares VALUES ('live','rundown-episode','11','public','{"type":"user","id":"owner-test"}'),('live','rundown-episode','12','public','{"type":"user","id":"owner-test"}');
             INSERT INTO linked_accounts VALUES (7,'network','owner-test');
@@ -150,7 +157,7 @@ const director = require('../server/ai/viewers/director');
         // A reconnect (Live #1568 review): the stream's one mirror row keeps the audience of its FIRST part
         // (rundown/visibility.js seedVodVisibility), so a second part created private is not in it. Each take's own
         // recording is asked of Media, fresh.
-        await db.exec("INSERT INTO rundown_segments VALUES (4,11,7,2,'Second part take',3,'live',597,501,'unused')");
+        await db.exec("INSERT INTO rundown_segments VALUES (4,11,7,2,'Second part take',3,'live',597,501,'unused',580); INSERT INTO stream_timeline_events VALUES (11,'speech',581,501)");
         vodState = { 500: 'public', 501: 'private' };
         mediaReads.length = 0;
         assert.deepEqual(await takes(), kept, "the private reconnect part's take stays out");
@@ -168,8 +175,25 @@ const director = require('../server/ai/viewers/director');
         await db.exec("UPDATE rundown_segments SET vod_id = NULL WHERE id = 4");
         vodState = { 500: 'private' };
         assert.deepEqual(await takes(), [], "a take with no part of its own follows its episode's recording");
-        await db.exec("DELETE FROM rundown_segments WHERE id = 4");
+        await db.exec("DELETE FROM rundown_segments WHERE id = 4; DELETE FROM stream_timeline_events WHERE vod_id = 501");
         vodState = { 500: 'public' };
+        assert.deepEqual(await takes(), kept);
+        // A take over a reconnect (Live #1568 review 3): its lines run from the public first part into a private second
+        // one, and the desk keeps only the first part's id on the take (rundown/desk.js keepSegments). Every part its
+        // lines are in is asked of Media.
+        await db.exec("INSERT INTO stream_timeline_events VALUES (11,'speech',596,502)");
+        vodState = { 500: 'public', 502: 'private' };
+        assert.deepEqual(await takes(), [], 'a take whose speech runs into a private part stays out');
+        assert.ok(mediaReads.slice(-2).some((r) => r.id === '502'), 'the second part is asked about');
+        vodState = { 500: 'public' };
+        assert.deepEqual(await takes(), [], 'nor when Media does not answer for the second part');
+        vodState = { 500: 'public', 502: 'public' };
+        assert.deepEqual(await takes(), kept, 'both parts public: the take');
+        await db.exec("DELETE FROM stream_timeline_events WHERE vod_id = 502; UPDATE stream_timeline_events SET start_sec = 300 WHERE stream_id = 11");
+        vodState = { 500: 'public' };
+        assert.deepEqual(await takes(), [], 'a take with no speech line in its span cannot be checked: it stays out');
+        await db.exec("UPDATE stream_timeline_events SET start_sec = 592 WHERE stream_id = 11");
+        assert.deepEqual(await takes(), kept);
         for (const audience of ['private', 'link', 'people', null]) {
             await db.query('UPDATE rundown_visibility SET vod_audience = $1', [audience]);
             assert.deepEqual(await takes(), [], `a recording heard as ${audience} hides it`);
@@ -301,6 +325,20 @@ const director = require('../server/ai/viewers/director');
             during = async () => { await db.exec("UPDATE shares SET audience='only_me' WHERE resource_id='11'"); };
             assert.equal(await dispatch(yes), null, 'a share revoked while the rest of the dispatch was prepared withdraws the run');
             during = async () => {};
+            await db.exec("UPDATE shares SET audience='public' WHERE resource_id='11'");
+            // Revoked while Media answered the very last read before the POST (Live #1568 review 3): the share is read
+            // again after Media, so the run is withdrawn rather than sent with the stale take.
+            const revokeInMedia = () => { onMediaRead = async () => { onMediaRead = null; await db.exec("UPDATE shares SET audience='only_me' WHERE resource_id='11'"); }; };
+            during = async () => { revokeInMedia(); };
+            assert.equal(await dispatch(yes), null, 'a share revoked during the final Media read withdraws the run');
+            during = async () => {};
+            await db.exec("UPDATE shares SET audience='public' WHERE resource_id='11'");
+            revokeInMedia();
+            assert.deepEqual((await picked.recheck(picked.data)).rundown, [], 'the re-check itself drops a take revoked while Media answered');
+            assert.equal(onMediaRead, null);
+            await db.exec("UPDATE shares SET audience='public' WHERE resource_id='11'");
+            revokeInMedia();
+            assert.deepEqual((await context.viewerPlanTail(args)).data.rundown, [], 'and so does the selection');
             await db.exec("UPDATE shares SET audience='public' WHERE resource_id='11'; INSERT INTO arena_opt_outs VALUES (7)");
             assert.deepEqual(JSON.parse((await dispatch(yes)).volatile).rundown, [], 'an opt-out since selection takes it out too');
             await db.exec("DELETE FROM arena_opt_outs");

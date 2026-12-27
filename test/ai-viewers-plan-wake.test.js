@@ -32,8 +32,18 @@ const dbFns = {
 standIn('../server/db/database', new Proxy(dbFns, { get: (o, k) => (k in o ? o[k] : async () => null) }));
 standIn('../server/chat/chat-reads', { channelMessagesPeek: () => [], channelMaxIdPeek: () => 0, channelMaxId: async () => 0 });
 let runFails = false;   // the run's answer: AI unreachable / refused (null), else a quiet plan
+// Set: the run dispatches as the real one does (prepareInput with this fence; null = withdrawn, nothing sent), after
+// beforeDispatch (what changes between selection and the send).
+let dispatchFence = null;
+let beforeDispatch = null;
 standIn('../server/ai/viewers/ai-run', { viewerRun: async (workflow, input, opts = {}) => {
     calls.push({ workflow, input, volatile: JSON.parse(input.volatile), carries: opts.carries, prepareInput: opts.prepareInput });
+    if (dispatchFence && opts.prepareInput) {
+        if (beforeDispatch) await beforeDispatch();
+        const sent = await opts.prepareInput(dispatchFence);
+        calls[calls.length - 1].sent = sent;
+        if (sent == null) return null;
+    }
     if (runFails) return null;
     return { output: { skip: true, lines: [] }, usage: { input: 0, output: 0, cached: 0 }, cost: 0, model: 'fixture' };
 } });
@@ -224,6 +234,33 @@ const lastVolatile = () => calls[calls.length - 1].volatile;
             assert.ok(again, `${where}: the plan still goes`);
             assert.doesNotMatch(again.volatile, /The small change worked/, `${where}: without the revoked take`);
         }
+
+        // ── Review 3: the owner's Preview reports only what a dispatch sent ──
+        dispatchFence = async () => true;
+        shared = true;
+        let shown = await engine.preview(7);
+        assert.equal(shown.context.sources.rundown, 1, 'a take that went is counted');
+        assert.match(shown.volatile_preview, /The small change worked/);
+        assert.equal(shown.volatile_preview, calls[calls.length - 1].sent.volatile, 'what the bots were shown is what was sent');
+        shared = true;
+        beforeDispatch = async () => { shared = false; };   // revoked between selection and the send
+        shown = await engine.preview(7);
+        assert.equal(calls[calls.length - 1].volatile.rundown.length, 1, 'the take was selected');
+        assert.equal(shown.context.sources.rundown, 0, 'a take removed before dispatch is not counted');
+        assert.doesNotMatch(shown.volatile_preview, /The small change worked/, 'nor shown');
+        assert.ok(shown.volatile_preview.length > 0 && shown.context.volatile_chars === shown.volatile_preview.length);
+        beforeDispatch = null;
+        shared = true;
+        dispatchFence = async () => false;   // the fence withdrew the dispatch: nothing was sent
+        shown = await engine.preview(7);
+        assert.equal(calls[calls.length - 1].sent, null);
+        assert.equal(shown.plan, null);
+        assert.equal(shown.volatile_preview, '', 'a rejected text is not shown as given to the bots');
+        assert.equal(shown.stable_preview, '');
+        assert.equal(shown.context.volatile_chars, 0);
+        assert.equal(shown.context.sources.rundown, 0, 'and its takes are not counted');
+        assert.equal(shown.context.sources.chatStyle, false);
+        dispatchFence = null;
         console.log('ai viewers director: thread continuations, paused Preview, wake moments and banned topics in ticks and Preview');
     } finally {
         w.stopped = true;

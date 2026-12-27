@@ -48,8 +48,9 @@ function readPlan(output, maxLines, evidence) {
  * null = the caller does not say, which the "Nothing leaves this computer" fence counts as carrying both
  * (local-only.js allowsRunNow).
  */
-// prepareVolatile(volatile, fence): the director's own context text, rebuilt right before the POST with the channel's
-// consented real-chat style (engine.js _prepareDirectorText); null = send nothing. It awaits fence last.
+// prepareVolatile(volatile, fence, data): the director's own context text, rebuilt right before the POST with the
+// channel's consented real-chat style (engine.js _prepareDirectorText); null = send nothing. It awaits fence last.
+// data is the context that text was built from (after refreshContext): what the owner's Preview reports as sent.
 // refreshContext(data): the context read again (context.viewerPlanTail recheck: the Rundown takes still eligible now);
 // null = send nothing. Called on every dispatch (the 401 retry too, ai-service.js), so the text sent is built from it,
 // never from the snapshot taken when the pass began, and once more as the very last check before the POST: a take
@@ -73,7 +74,7 @@ async function plan({ stableText, contextData, maxLines = 3, provider = null, ow
             };
         }
         const volatile = volatileOf(data);
-        const text = prepareVolatile ? await prepareVolatile(volatile, last) : (!last || await last() ? volatile : null);
+        const text = prepareVolatile ? await prepareVolatile(volatile, last, data) : (!last || await last() ? volatile : null);
         return text == null ? null : { ...input, volatile: clip(text, 60000) };
     });
     const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onOutcome, prepareInput });

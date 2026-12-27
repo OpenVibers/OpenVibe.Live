@@ -1378,21 +1378,26 @@ class AiViewersEngineV3 {
         const tail = await context.viewerPlanTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), bots, intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
         // Nothing is consumed: the Preview reads the same moment the next live pass would, else it is the owner's nudge.
         const wake = this._wakeMoment(w, { consumed: w.intents || [], tail, preview: true });
-        let volatileText = tail.text;
-        let styled = false;   // the channel's consented real-chat style went into the plan (_prepareDirectorText)
+        // Only what a dispatch actually sent is reported (the last one: the 401 retry rebuilds it): a take the re-check
+        // removed is not counted, and a text the fence withdrew is never shown as given to the director.
+        let sent = null;   // { text, takes, styled }
         const live = () => temp ? ((this.workerForUser(userId)?.streamId ?? w.streamId) === w.streamId) : this._isCurrent(w);
         const res = await director.plan({
             stableText: stable.text, contextData: tail.data, maxLines: s.lines_per_tick, moment: wake.moment, bannedTopics: this._bannedTopics(w),
             provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
             carries: planCarries(stable, tail, wake.moment),
-            guard: live, refreshContext: tail.recheck, prepareVolatile: async (text, fence) => {
+            guard: live, refreshContext: tail.recheck, prepareVolatile: async (text, fence, data) => {
+                sent = null;
                 const prepared = await this._prepareDirectorText(w, text, live, null, fence);
-                volatileText = prepared ?? text;
-                styled = prepared != null && prepared !== text;
+                if (prepared != null) sent = { text: prepared, takes: Array.isArray(data?.rundown) ? data.rundown.length : 0, styled: prepared !== text };
                 return prepared;
             },
         });
-        return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: volatileText.length, sources: { ...tail.sources, chatStyle: styled } }, stable_preview: stable.text.slice(0, 1200), volatile_preview: volatileText.slice(0, 1500) };
+        // Nothing sent: nothing was shown to the director, the roster's prefix included.
+        const stableText = sent ? stable.text : '';
+        const volatileText = sent ? sent.text : '';
+        const sources = { ...tail.sources, rundown: sent ? sent.takes : 0, chatStyle: !!(sent && sent.styled) };
+        return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stableText.length, volatile_chars: volatileText.length, sources }, stable_preview: stableText.slice(0, 1200), volatile_preview: volatileText.slice(0, 1500) };
     }
 
     nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; this._nudgeWorker(w); return true; }

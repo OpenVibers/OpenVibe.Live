@@ -479,8 +479,8 @@ async function viewerPlanAudio(stream, settings, off, hearOk = false) {
     return { transcript: transcript.slice(-6), lastSpeech, latestSound: latest ? { label: latest.label, at: latest.start_sec, confidence: latest.confidence } : null };
 }
 
-// The takes' one query: a window of the stream (selection) or the ids already chosen (the re-check right before the send).
-async function rundownRows(userId, stream, { from = null, to, ids = null }) {
+// The takes' eligibility query: a window of the stream (selection) or the ids already chosen (the re-checks).
+async function eligibleTakes(userId, stream, { from = null, to, ids = null }) {
     // Public changes immediately: use the current owner/share join, never the
     // guest fallback. The recording job stamps its VOD id on takes while the stream
     // is still live, so a linked take stays in only when Live has recorded that the
@@ -489,10 +489,10 @@ async function rundownRows(userId, stream, { from = null, to, ids = null }) {
     // is not evidence: it may have changed since the recording was created, so a
     // linked take with no recorded audience is left out. No quotes, speakers or IDs leave.
     // end_sec is an integer column and the stream offset is not: whole seconds only (a fractional bound fails the
-    // statement, which would read as "no takes").
+    // statement, which would read as "no takes"). A failed read answers null: no take.
     const chosen = Array.isArray(ids) ? ids.filter((id) => Number.isSafeInteger(id) && id > 0) : null;
     if (chosen && !chosen.length) return [];
-    const rows = await db.all(`
+    return db.all(`
         SELECT rs.id, rt.title AS topic, rs.take, rs.score, COALESCE(rs.vod_id, re.vod_id) AS linked_vod
         FROM rundown_segments rs
         JOIN streams st ON st.id = rs.stream_id AND st.user_id = rs.user_id
@@ -515,13 +515,55 @@ async function rundownRows(userId, stream, { from = null, to, ids = null }) {
             AND NOT EXISTS (SELECT 1 FROM arena_opt_outs ao WHERE ao.user_id = st.user_id)
             AND ${chosen ? `rs.id IN (${chosen.map(() => '?').join(', ')}) AND rs.end_sec <= ?` : 'rs.end_sec BETWEEN ? AND ?'}
         ORDER BY rs.end_sec DESC, rs.id DESC LIMIT 3
-    `, [stream.id, userId, ...(chosen ? [...chosen, Math.floor(to)] : [Math.ceil(from), Math.floor(to)])]).catch(() => []);
+    `, [stream.id, userId, ...(chosen ? [...chosen, Math.floor(to)] : [Math.ceil(from), Math.floor(to)])]).then((r) => r || [], () => null);
+}
+
+// Every recording a take was written from. A take keeps only the FIRST recording of its lines (rundown/desk.js
+// keepSegments), so a take over a reconnect (a public part, then a private one) names the public part alone. Its own
+// speech lines (the desk's span: start - 1 to end + 1) say which parts it spans. A take with no line in its span
+// (the desk then fell back to its stretch's first recording) cannot be checked: it has no answer and stays out.
+// null = the read failed: no take.
+async function takeParts(stream, ids) {
+    const parts = new Map(ids.map((id) => [Number(id), null]));
+    if (!ids.length) return parts;
+    const rows = await db.all(`
+        SELECT rs.id, te.vod_id
+        FROM rundown_segments rs
+        JOIN stream_timeline_events te ON te.stream_id = rs.stream_id AND te.kind = 'speech'
+            AND te.start_sec >= rs.start_sec - 1 AND te.start_sec <= rs.end_sec + 1
+        WHERE rs.stream_id = ? AND rs.id IN (${ids.map(() => '?').join(', ')})
+    `, [stream.id, ...ids]).catch(() => null);
+    if (!Array.isArray(rows)) return null;
+    for (const row of rows) {
+        const id = Number(row.id);
+        if (!parts.has(id)) continue;
+        const set = parts.get(id) || new Set();
+        if (row.vod_id != null) set.add(String(row.vod_id));
+        parts.set(id, set);
+    }
+    return parts;
+}
+
+// The takes still eligible: the share, episode, audience and opt-out query, then each recording each take spans asked
+// of Media, fresh, and then the query again: a share revoked (or an episode hidden, an opt-out) while Media answered
+// is seen, never a stale read of before the wait.
+async function rundownRows(userId, stream, { from = null, to, ids = null }) {
+    const rows = await eligibleTakes(userId, stream, { from, to, ids });
+    if (!rows || !rows.length) return [];
+    const parts = await takeParts(stream, rows.map((row) => Number(row.id)));
+    if (!parts) return [];
     // rundown_visibility is one row per stream, and it keeps the audience of the stream's FIRST recorded part
     // (rundown/visibility.js seedVodVisibility): a reconnect's part made private, or a recording changed a moment ago
-    // with Media's event still on its way, is not in it. So each take's own recording is asked of Media, fresh, every
-    // time (ai/frame-visibility.js, the same rule frames follow); a recording Media does not call public (private,
-    // link, people, or no answer) takes its takes out.
-    const linked = [...new Set((rows || []).map((row) => row.linked_vod).filter((v) => v != null).map(String))];
+    // with Media's event still on its way, is not in it. So every recording of each take is asked of Media, fresh,
+    // every time (ai/frame-visibility.js, the same rule frames follow); a recording Media does not call public
+    // (private, link, people, or no answer) takes its takes out.
+    const needs = new Map();
+    for (const row of rows) {
+        const own = parts.get(Number(row.id));
+        if (!own) continue;
+        needs.set(Number(row.id), [...new Set([...(row.linked_vod != null ? [String(row.linked_vod)] : []), ...own])]);
+    }
+    const linked = [...new Set([...needs.values()].flat())];
     const states = new Map();
     if (linked.length) {
         const frames = require('../frame-visibility');
@@ -531,7 +573,16 @@ async function rundownRows(userId, stream, { from = null, to, ids = null }) {
             states.set(vodId, state);
         }));
     }
-    return (rows || []).filter((row) => row.linked_vod == null || states.get(String(row.linked_vod)) === 'public');
+    const passed = rows.filter((row) => needs.has(Number(row.id)) && needs.get(Number(row.id)).every((v) => states.get(v) === 'public'));
+    if (!passed.length) return [];
+    // After Media: the share and the rest read again; a take whose recording link changed meanwhile was not checked.
+    const again = await eligibleTakes(userId, stream, { to, ids: passed.map((row) => Number(row.id)) });
+    if (!again) return [];
+    const now = new Map(again.map((row) => [Number(row.id), row]));
+    return passed.filter((row) => {
+        const fresh = now.get(Number(row.id));
+        return fresh && String(fresh.linked_vod ?? '') === String(row.linked_vod ?? '');
+    });
 }
 
 const rundownGate = (userId, stream, settings, off, hearOk) =>
