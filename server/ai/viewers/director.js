@@ -13,6 +13,8 @@ const { viewerRun } = require('./ai-run');
 const { limitOf, plannerEvidence, directorData } = require('../context/viewer-plan');
 
 const clip = (t, n) => String(t == null ? '' : t).slice(0, n);
+const ANON_WORDING = 'Call a viewer who is not signed in an anon (plural: anons).\n';
+const stableWithWording = (text) => ANON_WORDING + clip(text, 40000 - ANON_WORDING.length);
 
 const quietPlan = (notes = '') => ({ skip: true, notes, lines: [], threads_close: [] });
 const comparison = (text) => String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -60,7 +62,7 @@ async function plan({ stableText, contextData, maxLines = 3, provider = null, ow
     if (!cap) return { plan: quietPlan('no lines allowed'), usage: { input: 0, output: 0, cached: 0 }, model: null, cost: 0, latencyMs: 0 };
     const evidence = plannerEvidence(moment, bannedTopics);
     const volatileOf = (data) => clip(JSON.stringify(directorData(data, evidence)), 60000);
-    const input = { stable: clip(stableText, 40000), volatile: volatileOf(contextData), max_lines: cap, temperature };
+    const input = { stable: stableWithWording(stableText), volatile: volatileOf(contextData), max_lines: cap, temperature };
     const takes = (data) => (data && Array.isArray(data.rundown) ? data.rundown.length : 0);
     const prepareInput = (prepareVolatile || refreshContext) && (async (fence) => {
         let data = contextData;
@@ -87,7 +89,7 @@ async function plan({ stableText, contextData, maxLines = 3, provider = null, ow
  */
 async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null, onOutcome = null }) {
     const r = await viewerRun('live.viewers.reply', {
-        stable: clip(stableText, 40000), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
+        stable: stableWithWording(stableText), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
     }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries, onOutcome });
     return r ? { text: r.output.text, usage: r.usage, model: r.model, cost: r.cost } : null;
 }

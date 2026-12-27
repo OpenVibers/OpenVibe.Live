@@ -85,7 +85,7 @@
       ]
     },
     "homeFeedGlimpse": {
-      "js": ["/shared/ov-home.js"]
+      "js": ["/shared/ov-home.js", "/js/home-feed-layout.js"]
     },
     "feeds": {
       "css": [
