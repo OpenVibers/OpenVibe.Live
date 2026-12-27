@@ -7,6 +7,7 @@ const path = require('path');
 const vm = require('vm');
 const { parseHTML } = require('linkedom');
 const chat = fs.readFileSync(path.join(__dirname, '..', 'public/js/chat.js'), 'utf8');
+const broadcasting = /function _broadcastingHere\(\) \{[\s\S]*?\n\}/.exec(chat)[0];
 const render = /function renderDeployCard\(data, opts = \{\}\) \{[\s\S]*?\n\}/.exec(chat)[0];
 const fold = /function _foldDeployRows\(msgs\) \{[\s\S]*?\n\}/.exec(chat)[0];
 const historyMain = /function _renderHistoryMainMsg\(m\) \{[\s\S]*?\n\}/.exec(chat)[0];
@@ -19,7 +20,8 @@ const container = document.querySelector('#messages');
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 let summaries = [], scrolled = 0;
 const sandbox = { document, esc, getChatEl: () => ({ messages: container }), _deployCss() {}, _parseMsgTime: s => new Date(s),
-    _deployTime: () => '12:00', _broadcastingHere: () => false, _deploySummary: (_, commits) => summaries.push(commits.map(c => c.subject)),
+    _deployTime: () => '12:00', broadcastState: { streams: new Map() }, location: { pathname: '/fixture', href: '/fixture' },
+    toasts: [], toast: (message) => sandbox.toasts.push(message), _deploySummary: (_, commits) => summaries.push(commits.map(c => c.subject)),
     scrollChat: () => scrolled++, _chatUserScrolledUp: false, _legacyDeploy: () => null,
     _chatMessageGone: () => false, _chatKeep: () => true, _chatActiveScope: () => 'stream', _chatId: id => id,
     _chatRowAlreadyRendered: () => false, addChatMessage: () => assert.fail('raw deploy prose went into channel history'),
@@ -28,7 +30,7 @@ const sandbox = { document, esc, getChatEl: () => ({ messages: container }), _de
 const news = path.join(__dirname, '..', 'public/js/deploy-news.js');
 vm.createContext(sandbox);
 if (fs.existsSync(news)) vm.runInContext(fs.readFileSync(news, 'utf8'), sandbox);
-vm.runInContext(files + render + '\n' + from + '\n' + fold + '\n' + historyMain + '\n' + helpers + '\nthis.render = renderDeployCard; this.fold = _foldDeployRows; this.channelHistory = _renderHistoryMainMsg; this.ask = _deployAskFiles;', sandbox);
+vm.runInContext(files + broadcasting + '\n' + render + '\n' + from + '\n' + fold + '\n' + historyMain + '\n' + helpers + '\nthis.render = renderDeployCard; this.fold = _foldDeployRows; this.channelHistory = _renderHistoryMainMsg; this.ask = _deployAskFiles;', sandbox);
 const subjects = [
     'Main is red: the replay fixture was stale (#10)', 'Test: recheck draw (#9)', 'CI: pin actions (#8)',
     'openvibe-shared v4.534.0 (was v4.533.0) (#7)', 'Docs: update the guide (#6)', 'Refactor: internal helper (#5)',
@@ -124,5 +126,25 @@ assert.match(container.textContent, /3 updates shipped/);
     assert.equal(container.querySelector('.chat-deploy[data-deploy-id="32"] .chat-deploy-reload'), null, 'a history card never gets one');
     assert.deepEqual([...container.querySelectorAll('.chat-deploy')].map(x => x.dataset.deployId), order.filter(x => x !== '31'), 'no card moved');
     assert.equal(container.lastElementChild.dataset.deployId, '32', 'A was not moved to the end');
+
+    // A synthetic local-stream marker is all the real broadcaster predicate needs. There is no
+    // camera, connection or real navigation in this DOM. A stale Reload button from before that
+    // marker changed must also refuse a click rather than leave the page.
+    const previouslyOffered = cardA.querySelector('.chat-deploy-reload');
+    sandbox.broadcastState.streams.set('fixture', { localStream: {} });
+    previouslyOffered.click();
+    assert.equal(sandbox.location.href, '/fixture', 'an old Reload button cannot navigate a broadcaster away');
+    assert.match(sandbox.toasts.at(-1), /Reloading would end your stream/);
+    sandbox.render({ ...data, id: 33, commits: [newest] }, { live: true });
+    const broadcastingCard = container.querySelector('.chat-deploy[data-deploy-id="33"]');
+    assert.ok(broadcastingCard, 'the broadcaster still sees the news card');
+    assert.ok(!broadcastingCard.querySelector('.chat-deploy-reload'), 'a broadcaster receives no Reload button');
+    const anotherHeld = { hash: 'd'.repeat(40), short: 'ddddddd', subject: 'The fixture output changes again (#403)' };
+    sandbox.heldAnswer = [anotherHeld.hash];
+    sandbox.render({ ...data, id: 34, commits: [anotherHeld] });
+    await sandbox.ask([]);
+    assert.ok(!container.querySelector('.chat-deploy[data-deploy-id="34"]'), 'the unrelated held-only card disappears');
+    assert.equal(container.querySelectorAll('.chat-deploy-reload').length, 0, 'classification redraw cannot reintroduce Reload on any broadcaster card');
+    assert.ok(broadcastingCard.isConnected, 'the live news remains visible after the redraw');
     console.log('chat-deploy-card: actual card filters 3 of 10, hides all-workshop live/history, takes file-only commits off on Live\'s answer, keeps full-notes link');
 })().catch((err) => { console.error(err); process.exit(1); });
