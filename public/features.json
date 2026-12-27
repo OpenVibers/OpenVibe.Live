@@ -244,6 +244,15 @@
         "vcToggleDockSettings"
       ]
     },
+    "chatWindow": {
+      "css": [
+        "/css/features/chat-window.css"
+      ],
+      "js": [
+        "/shared/ov-chat-embed.js",
+        "/js/chat-window.js"
+      ]
+    },
     "chatpage": {
       "fragment": "chat",
       "css": [
