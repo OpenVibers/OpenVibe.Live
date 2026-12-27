@@ -7712,7 +7712,7 @@ function _ttsRecentlyPlayed(msg) {
 }
 
 function playTTSAudio(msg) {
-    if (!msg.audio || !msg.mimeType) return;
+    if (msg.engine !== 'browser' && (!msg.audio || !msg.mimeType)) return;
     // "." prefix = TTS explicitly skipped.
     if (String(msg.message || msg.text || '').trimStart().startsWith('.')) return;
     if (msg.type === 'tts-audio' && _ttsRecentlyPlayed(msg)) return;
@@ -7746,6 +7746,28 @@ function _processTTSAudioQueue() {
     if (_ttsAudioPlaying || _ttsAudioQueue.length === 0) return;
     _ttsAudioPlaying = true;
     const msg = _ttsAudioQueue.shift();
+    if (msg.engine === 'browser') {
+        const next = () => { _ttsAudioPlaying = false; _processTTSAudioQueue(); };
+        if (!window.speechSynthesis) { next(); return; }
+        if (msg.notice && msg.code === 'ai.allowance_spent') {
+            const key = 'ov:voice-notice:' + (msg.sender_key || msg.username || '') + ':' + String(msg.retryAt || '').slice(0, 10);
+            try { if (!sessionStorage.getItem(key)) { addSystemMessage('Using this device’s voice until the free AI allowance starts again.'); sessionStorage.setItem(key, '1'); } } catch { /* storage unavailable */ }
+        }
+        const text = OpenVibeChat.ttsReplaceLinks(_spoilFree(msg.message || msg.text || ''), msg.username).slice(0, _ttsMaxLen());
+        if (window.OVCompat?.speech?.available) {
+            Promise.resolve(window.OVCompat.speech.speak(text, { volume: (chatSettings.ttsVolume ?? 80) / 100 })).then(result => result === 'locked' ? _handleTtsPlayBlocked(msg) : next(), next);
+        } else {
+            const utter = new SpeechSynthesisUtterance(text);
+            utter.volume = (chatSettings.ttsVolume ?? 80) / 100;
+            let ended = false;
+            const done = () => { if (ended) return; ended = true; clearTimeout(timer); next(); };
+            const timer = setTimeout(done, Math.max(4000, text.length * 150));
+            utter.onend = done;
+            utter.onerror = (event) => { if (event.error === 'not-allowed') { ended = true; clearTimeout(timer); _handleTtsPlayBlocked(msg); } else done(); };
+            speechSynthesis.speak(utter);
+        }
+        return;
+    }
     try {
         const binaryStr = atob(msg.audio);
         const bytes = new Uint8Array(binaryStr.length);
