@@ -131,7 +131,7 @@ console.log('OK the layout at phone widths: stacked, scrollable, safe-area aware
 // ── capture and controls ──
 {
     const capture = extract(bc, 'captureMediaInto');
-    assert.match(capture, /facingMode: 'user'[\s\S]*_getUserMediaWithTimeout\(\{ video: true, audio: true \}\)[\s\S]*_getUserMediaWithTimeout\(\{ video: true \}\)/,
+    assert.match(capture, /facingMode: 'user'[\s\S]*_getUserMediaWithTimeout\(\{ video: true, audio: _bcSoundWishes\(s\) \}\)[\s\S]*_getUserMediaWithTimeout\(\{ video: true \}\)/,
         'a phone that rejects the exact camera falls back to its front camera, then to anything it has');
     const hint = run(extract(devices, '_getCameraFacingHint'), ['_getCameraFacingHint'], {})._getCameraFacingHint;
     assert.deepStrictEqual(['Back Camera', 'camera2 0, facing back', 'Front Camera', 'FaceTime HD Camera', 'USB Cam'].map((label) => hint({ label })),

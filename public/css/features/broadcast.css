@@ -3196,6 +3196,8 @@ html[data-ov-motion=off] .bc-clip-name-timer{display: none}
 /* The lens row belongs to the camera's: no line between them, its label under the camera's name. */
 .bc-setup-sub { min-height: 44px; padding-top: 0; padding-left: 36px; }
 .bc-setup-sub .bc-setup-label { font-size: 0.8rem; font-weight: 600; color: var(--text-secondary); }
+.bc-setup-switch { cursor: pointer; margin: 0; }
+.bc-setup-row:has(.bc-toggle input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Front | Back and the lenses: a segmented switch, the chosen side filled. */
 .bc-cam-sides, .bc-cam-lenses {
     flex: 0 0 auto; max-width: 100%; margin-left: auto; display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px;
