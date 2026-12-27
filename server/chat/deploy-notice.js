@@ -11,10 +11,12 @@
 // other way to Chat (its ingress has no deploy endpoint), so the commits stay unannounced and the
 // next boot tries again.
 //
-// The durable release event contains every raw commit. Live's visitor card and summary select
-// visitor news with the shared deploy-news rule. A wholly internal release still advances the
-// announcement marker and emits its full release event for other consumers; Chat must likewise
-// filter before saving/folding a public card.
+// What is news is decided HERE, with the shared deploy-news rule (public/js/deploy-news.js) and the
+// real Git file lists, which the closed v1 event cannot carry. The event lists only the visitor-news
+// commits, so OpenVibe.Chat (which stores every listed subject as a public card) and every browser
+// surface that re-reads the subjects agree with this side. A release with no visitor news (pin bumps,
+// workshop titles, test/docs/lockfile-only files) is recorded as announced and emits no event, so it
+// is never told later and Chat saves no row. /updates and GitHub keep every commit.
 // ═══════════════════════════════════════════════════════════════
 const { execFile } = require('child_process');
 const path = require('path');
@@ -77,8 +79,10 @@ async function announce({ db, log = console, dir = REPO_DIR }) {
     const found = await newCommits(db, dir);
     const { head, previous } = found;
     if (!head || !found.commits.length) return { announced: 0 };
-    const commits = found.commits;
-    const shown = visibleCommits(commits);
+    const all = found.commits;
+    // Raw subjects of the visitor-news commits only: the v1 wire has no file paths, so a commit that
+    // only the file list rules out must not be on it (a title-only reader would show it).
+    const commits = all.filter(isNews);
 
     // Live's outbox exists before the transaction (idempotent; null while Events is off).
     let outbox = null;
@@ -100,9 +104,15 @@ async function announce({ db, log = console, dir = REPO_DIR }) {
     // Chat's ingress has no deploy endpoint: with Events publishing off the commits are not
     // recorded as announced and the next boot tries again (OpenVibe.Chat docs/chat-ingress.md).
     if (!outbox) { log.warn('[Deploy notice] Events outbox unavailable; left unannounced for the next boot'); return { announced: 0, event_id: null }; }
+    // Nothing a visitor would notice: no event, so no chat card. Recorded as announced, so a later deploy
+    // does not tell it (a failed write: the next boot finds the same commits and skips them again).
+    if (!commits.length) {
+        try { await db.setSetting(SETTING, head); } catch (err) { log.warn('[Deploy notice] internal release not recorded:', err.message); }
+        return { announced: 0, skipped: all.length, event_id: null };
+    }
     try { await inTransaction(recordDeploy); } catch (err) { log.warn('[Deploy notice] not recorded:', err.message); return { announced: 0, event_id: null }; }
     outbox.kick();
-    return { announced: shown.length, skipped: commits.length - shown.length, event_id: eventId };
+    return { announced: commits.length, skipped: all.length - commits.length, event_id: eventId };
 }
 
 module.exports = { announce, newCommits, parseLog, isNews, isBumpTitle, BUMP_TITLE, SETTING, visibleCommits, parseFileLists };
