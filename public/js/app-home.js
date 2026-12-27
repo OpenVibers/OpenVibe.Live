@@ -468,6 +468,8 @@ function _renderHeroStats(stats) {
     // board is built first. A const declared between them is a temporal dead zone, which is how
     // this function came to render an empty board twice today.
     const CC = stats.concurrency || {};
+    // Whether OpenVibe is taking money at all (the server's answer, from Billing). No answer counts as closed.
+    const moneyOpen = stats.paymentsOpen === true;
     const groups = [];
 
     // ── Right now ────────────────────────────────────────────────
@@ -516,9 +518,11 @@ function _renderHeroStats(stats) {
     });
 
     // ── Economy ──────────────────────────────────────────────────
-    // The money four (tips, supporters, Vibes bought, subs) count from the Vibes relaunch. While all four are still
-    // zero they are one chip that says so ("none yet since 17 Oct"), not four bare zeros that read as a dead site; the
-    // first tip brings the four back. Every one of them is still said: nothing is hidden.
+    // While Billing says payments are closed the board carries no money figure: a number that stands at zero, or a
+    // card that asks somebody to tip, would be false while nobody can pay. OpenCoins and channel points stay under
+    // a plain name; the four money numbers come back the day Billing says payments open.
+    // With payments open the money four count from the Vibes relaunch: while all four are zero they are one chip
+    // ("none yet since 17 Oct"), not four bare zeros that read as a dead site. Nothing is hidden.
     const money = [
         { icon: 'fa-hand-holding-dollar', num: stats.vibesTipped, label: 'Vibes tipped', metric: 'vibes', title: 'Vibes tipped to streamers (100 Vibes = $1), on Live, PowerChat and OpenVibe.Tips', recent: R.vibes },
         { recent: R.supporters, icon: 'fa-hand-holding-heart', num: stats.supporters, label: 'Supporters', metric: 'supporters', title: 'People who have tipped a streamer' },
@@ -533,8 +537,8 @@ function _renderHeroStats(stats) {
         html: `<div class="hero-stat hero-stat--fresh" data-tip="${esc(JSON.stringify(freshTip))}"><i class="fa-solid fa-hand-holding-heart"></i><div class="hero-stat-meta"><span class="hero-stat-word">None yet</span><span class="hero-stat-label">Tips and subs${since ? ` · since ${esc(since)}` : ''}</span></div></div>`,
     };
     groups.push({
-        kicker: 'Economy', icon: 'fa-coins', rows: [
-            ...(moneyFresh ? [fresh] : money),
+        kicker: moneyOpen ? 'Economy' : 'Coins and points', icon: 'fa-coins', rows: [
+            ...(moneyOpen ? (moneyFresh ? [fresh] : money) : []),
             // OpenCoins are network-wide; channel points below are per channel. Shown only when the wallet service
             // answered: zeroed chips would read as "nobody has any". (Coins held was coins earned less 50 spent: gone.)
             ...(stats.coinsEarned != null ? [
@@ -544,7 +548,9 @@ function _renderHeroStats(stats) {
             ] : []),
             { icon: 'fa-coins', num: stats.pointsEarned, label: 'Points earned', metric: 'points', title: 'Channel points earned by viewers (watching, chatting, following) — per channel, unlike OpenCoins', recent: R.points },
             { icon: 'fa-gift', num: stats.pointsSpent, label: 'Points spent', metric: 'pointsSpent', title: `Channel points spent on rewards · ${_fmtCount(stats.redemptions || 0)} rewards redeemed`, recent: R.pointsSpent, sub: stats.redemptions ? `${_fmtCount(stats.redemptions)} rewards` : '' },
-            { recent: R.goals, icon: 'fa-bullseye', num: stats.goalsActive, label: 'Goals', title: `Donation goals running now · ${stats.goalsReached || 0} reached so far`, sub: stats.goalsReached ? `${_fmtCount(stats.goalsReached)} reached` : '' },
+            ...(moneyOpen ? [{ recent: R.goals, icon: 'fa-bullseye', num: stats.goalsActive, label: 'Goals', title: `Donation goals running now · ${stats.goalsReached || 0} reached so far`, sub: stats.goalsReached ? `${_fmtCount(stats.goalsReached)} reached` : '' }] : [
+                { icon: 'fa-gift', num: stats.redemptions, label: 'Point rewards redeemed', title: 'Rewards people reached with channel points' },
+            ]),
         ],
     });
 
@@ -636,7 +642,7 @@ function _renderHeroStats(stats) {
         byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
         // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
         // that number exists; never a zero for a number nobody answered (12-20 review).
-        (Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
+        (moneyOpen && Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
             || (stats.coinsEarned != null && byLabel('Coins earned'))
             || (stats.pointsEarned != null && byLabel('Points earned'))
             || null].filter(Boolean);

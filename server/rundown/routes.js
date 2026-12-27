@@ -103,6 +103,14 @@ router.get('/t/:slug', optionalAuth, async (req, res) => {
         res.json(t);
     } catch (err) { fail(res, err, 'Failed to load the topic'); }
 });
+// This permanent notice address resolves today's public art, never an image URL stored in yesterday's chat.
+router.get('/e/:streamId/picture', async (req, res) => {
+    fresh(res);
+    try {
+        const url = await require('./chat-picture').publicPicture(req.params.streamId);
+        return url ? res.redirect(302, url) : res.status(404).end();
+    } catch { return res.status(503).end(); }
+});
 router.get('/e/:streamId', optionalAuth, async (req, res) => {
     // ?fresh=1 authority read (06:06, 06:13): the proof is claimed only when the read
     // actually bypassed the 60 s recording cache and Media answered (read.js marks

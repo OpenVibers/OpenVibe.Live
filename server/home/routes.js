@@ -306,6 +306,10 @@ const _seriesCache = new Map(); // `${metric}:${days}` → { at, data }
 router.get('/stats/series/:metric', async (req, res) => {
     const metric = String(req.params.metric);
     const days = Math.max(1, Math.min(365, parseInt(req.query.days, 10) || 30));
+    if (['vibes', 'supporters', 'vibesBought', 'subs'].includes(metric)
+        && !await require('../monetization/payments').open().catch(() => false)) {
+        return res.status(404).json({ error: 'This chart is unavailable while payments are closed' });
+    }
     const key = `${metric}:${days}`;
     const hit = _seriesCache.get(key);
     res.set('Cache-Control', 'public, max-age=120');
@@ -356,16 +360,38 @@ async function heroStats(timing) {
     // Media stats and the network coin ledger are independent upstream calls; they used to be awaited
     // one after the other, so a cold cache paid for both in sequence.
     a = Date.now();
-    const [, c, money] = await Promise.all([
+    const [, c, money, moneyOpen] = await Promise.all([
         lookups.withArchiveStats(stats).then(v => { mark('media_stats', a); return v; }),
         require('../monetization/wallet-client').networkCoinStats().then(v => { mark('coins', a); return v; }).catch(() => null),
         require('../monetization/billing-stats').counts().then(v => { mark('billing_stats', a); return v; }).catch(() => null),
+        // Whether OpenVibe is taking money at all, in Billing's own words (server/monetization/payments.js).
+        require('../monetization/payments').open().then(v => { mark('payments', a); return v; }).catch(() => false),
     ]);
     // Vibes bought and channel subscriptions: OpenVibe.Billing's counts (cached), empty when it does not answer.
     if (money) {
         stats.vibesBought = money.vibesBought;
         stats.activeSubs = money.activeSubs;
         stats.recent = { ...(stats.recent || {}), vibesBought: money.recent.vibesBought, subs: money.recent.subs };
+    }
+    // While Billing says payments are closed the board carries no money figure at all: a number that stands at
+    // zero, or a card that asks somebody to tip, would be false while nobody can pay. The four money numbers
+    // (tips, supporters, Vibes bought, subs) come back by themselves the day Billing says payments are open;
+    // a Billing that does not answer counts as closed.
+    stats.paymentsOpen = moneyOpen === true;
+    if (!stats.paymentsOpen) {
+        stats.vibesTipped = null;
+        stats.supporters = null;
+        stats.vibesBought = null;
+        stats.activeSubs = null;
+        stats.economySince = null;
+        const recent = { ...(stats.recent || {}) };
+        // Keep the old client's recent field shape while withholding money counts.
+        for (const key of ['vibes', 'supporters']) {
+            recent[key] = { d: null, w: null, m: null, pw: null };
+        }
+        recent.vibesBought = null;
+        recent.subs = null;
+        stats.recent = recent;
     }
     // Site-wide OpenCoins sit next to channel points on the board: one is the network-wide
     // currency people earn everywhere, the other is per-channel. The ledger lives on
