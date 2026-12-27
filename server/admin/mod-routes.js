@@ -65,7 +65,7 @@ function invalidateRelayHidden(channelId) {
 async function guestOfLine(res, label, rawMessageId, roomId) {
     const id = typeof rawMessageId === 'number' || (typeof rawMessageId === 'string' && /^[0-9]+$/.test(rawMessageId)) ? Number(rawMessageId) : NaN;
     if (!Number.isSafeInteger(id) || id < 1) {
-        res.status(400).json({ error: `${label} is a guest label: act on it from one of its lines (message_id)` });
+        res.status(400).json({ error: `${label} is an anon label: act on it from one of its lines (message_id)` });
         return null;
     }
     let line;
@@ -538,7 +538,7 @@ router.post('/delete-user-messages', async (req, res) => {
 
         const target = user_id ? `user ${user_id}` : anonId ? `anon ${anonId}` : `relay ${relay_username}`;
         // The audit keeps the anon id; the moderator's answer names whom they picked (a label stays a label).
-        const shown = !user_id && anonId && anonId !== String(anon_id) ? `guest ${anon_id}` : target;
+        const shown = !user_id && anonId && anonId !== String(anon_id) ? `anon ${anon_id}` : target;
         await delivery.logModeration({
             scope_type: scopedStreamId ? 'stream' : 'site',
             scope_id: scopedStreamId || undefined,
