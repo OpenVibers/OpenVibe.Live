@@ -139,6 +139,7 @@ function loadStudioWithCaptions() {
     };
     const capCtx = vm.createContext({ window: win, console, Date, Math, JSON, Float32Array, Int16Array, ArrayBuffer, Uint8Array, Error, Promise, Map, Set, setTimeout, clearTimeout });
     vm.runInContext(read('public/js/live-captions.js'), capCtx);
+    const streamState = { localStream: stream, streamData: { title: 'Test' } };   // one object, as broadcast.js keeps it: the stream's own switches live on it
     const g = {
         window: win,
         document: {
@@ -149,7 +150,7 @@ function loadStudioWithCaptions() {
         setInterval: (fn) => { ticks.push(fn); return 1; }, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
         navigator: { language: 'en-US' }, location: { origin: 'https://openvibe.live' }, localStorage: { getItem: () => null, setItem() {} },
         broadcastState: { activeStreamId: 7, settings: {} },
-        getActiveStreamState: () => ({ localStream: stream, streamData: { title: 'Test' } }),
+        getActiveStreamState: () => streamState,
         toast() {}, _enumerateBroadcastVideoInputs: async () => [], _switchActiveCamera: async () => {},
     };
     // eslint-disable-next-line no-new-func

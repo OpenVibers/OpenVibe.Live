@@ -36,12 +36,29 @@ const API_BASE = `${MEDIA_URL}/api/v1/${MEDIA_APP_ID}`;
 const API_V2_BASE = `${MEDIA_URL}/api/v2/${MEDIA_APP_ID}`;   // media jobs (GET /jobs/:id)
 
 class MediaApiError extends Error {
-    constructor(message, status, body) {
+    constructor(message, status, body, retryAfterS = null) {
         super(message);
         this.name = 'MediaApiError';
         this.status = status || 0;
         this.body = body || null;
+        // Media's own Retry-After (seconds) on a refusal, when it sent one.
+        this.retryAfterS = retryAfterS;
     }
+}
+
+/**
+ * A refusal that says nothing about the item: Media rate-limited Live, was down, slow or unreachable. The caller should
+ * answer "try again" (503 + Retry-After), never "not found" (2026-12: a private proxy's spent budget showed as 404s).
+ */
+function isTemporaryRefusal(err) {
+    if (!err || err.name !== 'MediaApiError') return false;
+    return err.status === 0 || err.status === 429 || err.status === 502 || err.status === 503 || err.status === 504;
+}
+
+/** Seconds to tell the browser to wait after a temporary refusal: Media's own hint, kept within 1–60, else 5. */
+function retryAfterSeconds(err) {
+    const s = Number(err && err.retryAfterS);
+    return Number.isFinite(s) && s > 0 ? Math.min(60, Math.max(1, Math.ceil(s))) : 5;
 }
 
 /**
@@ -86,7 +103,7 @@ function serviceTokens() {
 }
 
 /** Drop the cached service-token client (tests flip the OAuth env): the next call rebuilds it. */
-function _reset() { tokens = null; sharedReads.clear(); botViewsSeen.clear(); }
+function _reset() { tokens = null; sharedReads.clear(); signedUrls.clear(); botViewsSeen.clear(); }
 
 /** Resolve a Live broadcast's existing Media recording, then read that canonical object's timeline. */
 async function getUtcTimeline(id, { actingUser = null, timeoutMs = 1500 } = {}) {
@@ -273,7 +290,7 @@ async function recordBotView(kind, id, agent, { fetchImpl = globalThis.fetch, no
  * no headers of a caller's own) — are kept a few seconds and shared while in flight (2026-11-19: Live asked Media for
  * VOD lists 37 times a minute, mostly the same ones, for the home, channel pages, cards and search). Each caller gets
  * its own copy. Any write through this client forgets them all; a recording Media finishes on its own shows up within
- * SHARED_READ_MS. Ingest status and signed URLs are never kept.
+ * SHARED_READ_MS. Ingest status is never kept; signed URLs are kept apart, within their expiry (signedLookup below).
  */
 const SHARED_READ = /^\/(vods|clips)(\/[A-Za-z0-9_-]+)?$/;
 const SHARED_READ_MS = 10_000;
@@ -282,7 +299,7 @@ function _forgetSharedReads() { sharedReads.clear(); }
 
 async function request(method, apiPath, opts = {}) {
     const { query, actingUser, headers, signal, base = API_BASE } = opts;
-    if (method !== 'GET') { sharedReads.clear(); return requestNow(method, apiPath, opts); }
+    if (method !== 'GET') { sharedReads.clear(); _forgetSigned(apiPath); return requestNow(method, apiPath, opts); }
     // A caller with its own authority deadline must never reuse or populate a shared read.
     if (signal || actingUser || (headers && Object.keys(headers).length) || !SHARED_READ.test(apiPath)) return requestNow(method, apiPath, opts);
     const key = `${base}${apiPath}${_qs(query)}`;
@@ -363,7 +380,8 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
     if (text) { try { json = JSON.parse(text); } catch { json = null; } }
     if (!res.ok) {
         const msg = (json && (json.error || json.message)) || `Media API ${res.status} on ${method} ${apiPath}`;
-        throw new MediaApiError(msg, res.status, json);
+        const retryAfter = Number(res.headers.get('retry-after'));
+        throw new MediaApiError(msg, res.status, json, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null);
     }
     return json;
 }
@@ -507,11 +525,57 @@ async function getVod(vodId, opts = {}) {
 }
 
 /**
+ * Signed URLs Live asks for with its own token (no acting person, no caller headers or deadline) are kept for the first
+ * SIGNED_REUSE_MAX_S of their life (at most half of it), and identical lookups in flight are one call (2026-12: a
+ * private proxy spent Media's per-service request budget re-signing the same items after a restart). So a caller
+ * always gets nearly the life it asked for: an AI transcript pass asks six hours and needs them, and was handed one
+ * with three left when a URL was kept until half its life. The kept URL is handed out only behind the route's own
+ * access check, exactly as a fresh one is, and never past its own expiry; a failed lookup is never kept, and a write
+ * to the item through this client forgets it. Each caller gets its own copy.
+ */
+const SIGNED_KEEP_MAX = 500;
+const SIGNED_REUSE_MAX_S = 300;
+const signedUrls = new Map();   // `${kind}:${id}:${ttl}` → { promise, until (ms; null while in flight) }
+function _forgetSigned(apiPath) {
+    const m = /^\/(vods|clips|objects)\/([^/?]+)/.exec(String(apiPath || ''));
+    if (!m) return;
+    const prefix = `${m[1] === 'vods' ? 'vod' : m[1] === 'clips' ? 'clip' : 'object'}:${decodeURIComponent(m[2])}:`;
+    for (const key of signedUrls.keys()) if (key.startsWith(prefix)) signedUrls.delete(key);
+}
+async function signedLookup(key, ttlS, opts, load) {
+    if (opts.signal || opts.actingUser || (opts.headers && Object.keys(opts.headers).length)) return load();
+    const hit = signedUrls.get(key);
+    if (hit && (hit.until === null || Date.now() < hit.until)) {
+        const kept = await hit.promise;
+        return kept && { ...kept };
+    }
+    const askedAt = Date.now();
+    const entry = { promise: load(), until: null };
+    signedUrls.set(key, entry);
+    if (signedUrls.size > SIGNED_KEEP_MAX) signedUrls.delete(signedUrls.keys().next().value);
+    let out;
+    try { out = await entry.promise; }
+    catch (err) { if (signedUrls.get(key) === entry) signedUrls.delete(key); throw err; }
+    if (signedUrls.get(key) === entry) {
+        // Reused only while the URL still has its asked life less the reuse window: a shorter life than asked
+        // (Media's own cap) is never kept, and the window counts from before the call, whatever the clocks say.
+        const ttl = Number(ttlS);
+        const reuseS = Math.min(SIGNED_REUSE_MAX_S, ttl / 2);
+        const until = Math.min(askedAt + reuseS * 1000, Date.parse(out && out.expires_at) - (ttl - reuseS) * 1000);
+        if (out && out.url && ttl > 0 && Number.isFinite(until) && until > Date.now()) entry.until = until;
+        else signedUrls.delete(key);
+    }
+    return out && { ...out };
+}
+
+/**
  * GET /vods/:id/signed-url or /clips/:id/signed-url → { url, expires_at }: a short-lived URL of the recording's bytes
  * that works whatever its visibility, for a reader with no key (OpenVibe.AI transcribing it). ttl in seconds (≤ 6 h).
  */
 async function signedMediaUrl(kind, id, ttlS = 3600, opts = {}) {
-    return await request('GET', `/${kind === 'clip' ? 'clips' : 'vods'}/${id}/signed-url`, { query: { ttl: ttlS }, ...opts });
+    const k = kind === 'clip' ? 'clip' : 'vod';
+    return await signedLookup(`${k}:${id}:${ttlS}`, ttlS, opts,
+        () => request('GET', `/${k}s/${id}/signed-url`, { query: { ttl: ttlS }, ...opts }));
 }
 
 /** GET /objects/:id/download → { url, expires_at, public }: the object's own signed
@@ -523,7 +587,8 @@ async function signedObjectUrl(objectId, ttlS = 3600, opts = {}) {
     // A PUBLIC object's answer names the mutable legacy /c/:id URL -- never a
     // byte-pinned source -- so it is replaced with the unsigned public OBJECT
     // address, which names the immutable object id either way.
-    const out = await request('GET', `/objects/${encodeURIComponent(objectId)}/download`, { query: { ttl: ttlS, format: 'json' }, ...opts, base: API_V2_BASE });
+    const out = await signedLookup(`object:${objectId}:${ttlS}`, ttlS, opts,
+        () => request('GET', `/objects/${encodeURIComponent(objectId)}/download`, { query: { ttl: ttlS, format: 'json' }, ...opts, base: API_V2_BASE }));
     if (out && out.public === false && out.url) return out;
     return { url: publicUrl(`/o/${encodeURIComponent(objectId)}`), expires_at: null, public: true };
 }
@@ -845,7 +910,7 @@ function actingUserFrom(req) {
 module.exports = {
     signedMediaUrl, signedObjectUrl,
     MEDIA_URL, MEDIA_PUBLIC_URL, MEDIA_APP_ID,
-    MediaApiError,
+    MediaApiError, isTemporaryRefusal, retryAfterSeconds,
     request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,
     getUtcTimeline, UTC_TIMELINE_OBJECT_ID,
     // vods

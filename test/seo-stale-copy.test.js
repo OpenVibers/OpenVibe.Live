@@ -50,6 +50,10 @@
  *   - channel-late-render-after-hide: a stalled channel render that read the AI overview before the streamer hid it
  *     and finishes after is not put back in the cache by the late refill, so the next visitor does not get the
  *     hidden overview as a fresh page.
+ Merge of OPS-06's bounded Rundown and recap reads (#1827: a read that hung or failed is the page's 503):
+ *   - rundown-read-unavailable-copy: a topic whose one read fails, or hangs past its limit (DETAIL_WAIT_MS, shorter
+ *     than the default afterMs), is a failed render too: with a copy held the copy is sent, not the 503; with none,
+ *     the 503 "could not load", never the app page.
  *
  *   node test/seo-stale-copy.test.js
  */
@@ -530,6 +534,27 @@ const settle = () => new Promise((r) => setImmediate(r));
     assert.ok(!r.body.includes('desk wizard') && !r.body.includes('data-ov-stale') && r.body.includes('Desk video 0'),
         'channel-late-render-after-hide: the late render read before the hide is not kept');
     hiddenStreams.overviewShown = realShown;
+
+    // ::rundown-read-unavailable-copy
+    upstream = async () => report('Alice builds a reading desk');
+    r = await get(port, '/rundown/t/desk-30');
+    assert.ok(r.status === 200 && r.body.includes('reading desk') && !r.body.includes('data-ov-stale'), 'unavailable read: warm');
+    shift += 6 * MIN;
+    upstream = async () => { throw new Error('connection terminated'); };
+    r = await get(port, '/rundown/t/desk-30');
+    assert.strictEqual(r.status, 200, 'rundown-read-unavailable-copy: a failed read sends the copy, not its 503');
+    assert.ok(r.body.includes('reading desk') && r.body.includes('data-ov-stale') && !r.body.includes('We could not load'), 'rundown-read-unavailable-copy: the copy, marked stale');
+    assert.strictEqual(r.headers['cache-control'], 'no-store');
+    r = await get(port, '/rundown/t/desk-31');
+    assert.strictEqual(r.status, 503, 'rundown-read-unavailable-copy: with no copy, a failed read is the 503');
+    assert.ok(r.body.includes('We could not load this topic') && !r.body.includes('data-ov-stale') && !r.body.includes('EMPTY APP PAGE'), 'rundown-read-unavailable-copy: "could not load", not the app page');
+    // afterMs longer than the read's own limit (as the defaults are, 3.5 s against 2 s): the copy when the read gives up.
+    config.seoStale = { enabled: true, afterMs: 2800, maxAgeMs: 60 * MIN };
+    upstream = hang;
+    r = await get(port, '/rundown/t/desk-30', {}, 6000);
+    assert.ok(!r.timedOut && r.status === 200 && r.body.includes('reading desk') && r.body.includes('data-ov-stale'), 'rundown-read-unavailable-copy: a read hung past its limit sends the copy, not its 503');
+    assert.ok(r.ms < 2800, `rundown-read-unavailable-copy: when the read gives up, before afterMs (took ${r.ms} ms)`);
+    config.seoStale = { enabled: true, afterMs: AFTER, maxAgeMs: 60 * MIN };
 
     server.close();
     Date.now = realNow;

@@ -114,19 +114,32 @@ async function withUserFields(clip) {
 }
 
 /**
- * A private clip's playback URL, signed: Media answers an unsigned /c/:id with the missing-clip 404 (only the
- * owning app, the owner's JWT or a signed URL may read a private clip's bytes), so the player had nothing to load.
+ * A private clip's bytes, signed: Media answers an unsigned /c/:id with the missing-clip 404 (only the owning app, the
+ * owner's JWT or a signed URL may read a private clip's bytes), so the player had nothing to load.
+ * → { url } signed; { gone: true } when Media says the clip is gone (its plain URL, the missing-clip answer, is then
+ * the truth); else { error }: the caller answers "try again" (clipTryAgain), never the plain URL, which is the
+ * missing-clip 404 for a private clip that exists.
  */
-async function signedPlayback(clip) {
-    try {
-        const signed = await media.signedMediaUrl('clip', clip.id, 900);
-        if (signed && signed.url) {
-            const url = media.publicUrl(signed.url);
-            clip.playback_url = url;
-            clip.file_url = url;
-        }
-    } catch { /* best effort: the plain URL still serves a public clip */ }
-    return clip;
+async function signClip(clip) {
+    let signed = null;
+    try { signed = await media.signedMediaUrl('clip', clip.id, 900); } catch (err) {
+        if (err && err.name === 'MediaApiError' && err.status === 404) return { gone: true };
+        return { error: err };
+    }
+    if (!signed || !signed.url) return { error: new Error('Media signed no URL') };
+    return { url: media.publicUrl(signed.url) };
+}
+
+/**
+ * "Try again" for a private clip Media would not read or sign just now: refused for now (a rate limit, down, slow) is
+ * 503 + Retry-After, any other failure 502 { retry: true }. Never the missing-clip answer for a clip that may exist.
+ */
+function clipTryAgain(res, err) {
+    if (media.isTemporaryRefusal(err)) {
+        res.set('Retry-After', String(media.retryAfterSeconds(err)));
+        return res.status(503).json({ error: 'Clip is busy, try again', retry: true });
+    }
+    return res.status(502).json({ error: 'Media could not open the clip, try again', retry: true });
 }
 
 // The clipped channel's owner (Live user id), from the canonical resolver (server/lineage): the
@@ -348,14 +361,20 @@ router.get('/:id/file', optionalAuth, async (req, res) => {
     // A private clip's bytes are signed for whoever may see it. Media answers an unsigned /c/:id with the
     // missing-clip 404 (its private rule: only the owning app, the owner's JWT or a signed URL may read it),
     // so the clip's own player URL 404ed for its owner and for staff too.
+    // The plain URL is Media's missing-clip 404 for a private clip, so it is the answer only for a clip known not to be
+    // private, or one Media says is gone. A read Media refused (the same rate limit that refuses the signing) or failed
+    // says nothing about the clip: "try again" (clipTryAgain), never "gone" for a clip that may exist.
     let clip = null;
-    try { clip = await media.getClip(id); } catch { /* missing, or Media is down */ }
+    try { clip = await media.getClip(id); } catch (err) {
+        if (!(err && err.name === 'MediaApiError' && err.status === 404)) return clipTryAgain(res, err);
+    }
     if (clip && access.isPrivate(clip)) {
         if (!await access.canView(req.user, clip)) return clipNotFound(res);
-        try {
-            const signed = await media.signedMediaUrl('clip', id, 900);
-            if (signed && signed.url) return res.redirect(302, media.publicUrl(signed.url));
-        } catch { /* fall back to the plain URL */ }
+        // Refused for now (rate limit, down, slow): 503 + Retry-After. Any other failure, a 5xx or an answer with no
+        // URL: 502. Only Media's own 404 on the signing keeps the plain URL.
+        const signed = await signClip(clip);
+        if (signed.error) return clipTryAgain(res, signed.error);
+        return res.redirect(302, signed.url || media.clipUrl(id));
     }
     res.redirect(302, media.clipUrl(id));
 });
@@ -453,8 +472,13 @@ router.get('/:id', optionalAuth, async (req, res) => {
             }
         } catch { /* */ }
 
-        // A private clip's bytes are signed (see signedPlayback): the plain /c/:id is a 404 for everyone.
-        if (access.isPrivate(clip)) await signedPlayback(clip);
+        // A private clip's bytes are signed (see signClip): the plain /c/:id is a 404 for everyone, so a signing Media
+        // refused or failed is "try again", like GET /:id/file, never a player pointed at the missing-clip answer.
+        if (access.isPrivate(clip)) {
+            const signed = await signClip(clip);
+            if (signed.error) return clipTryAgain(res, signed.error);
+            if (signed.url) { clip.playback_url = signed.url; clip.file_url = signed.url; }
+        }
 
         if (clip.stream_id) {
             if (stream) {

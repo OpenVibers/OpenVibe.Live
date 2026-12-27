@@ -45,6 +45,100 @@ function chatPersonLabel(msg) {
     return msg.display_name || msg.displayName || username;
 }
 
+// Live announces an equip/unequip through Chat: every open chat redraws the person's existing
+// messages with the shared items renderer (name effect, hat, community badge, particles).
+function decorRender(decor) {
+    const d = decor && typeof decor === 'object' ? decor : {};
+    const slots = {}, defs = new Map(), hat = d.hatFX;
+    if (d.nameFX && /^name-fx-[a-z]{2,24}$/.test(String(d.nameFX.cssClass || ''))) slots['live.name_effect'] = { token: d.nameFX.cssClass };
+    if (d.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(d.badgeFX.mediaId || ''))) slots['network.badge'] = { media_id: d.badgeFX.mediaId };
+    if (hat && ((typeof hat.hatChar === 'string' && hat.hatChar) || /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hat.mediaId || '')))) {
+        const art = /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hat.mediaId || '')) ? hat.mediaId : null;
+        const glyph = typeof hat.hatChar === 'string' ? hat.hatChar.slice(0, 8) : '';
+        defs.set('decor:hat', { art: Object.assign(art ? { media_id: art } : {}, glyph ? { emoji: glyph } : {}), attributes: { animated: ['float', 'pulse', 'warp'].includes(hat.animated) ? hat.animated : null } });
+        slots['live.hat'] = { definition_id: 'decor:hat' };
+    }
+    if (d.particleFX && /^px-[a-z]{2,24}$/.test(String(d.particleFX.cssClass || '')) && typeof d.particleFX.chars === 'string' && d.particleFX.chars) {
+        defs.set('decor:particle', { attributes: { chars: d.particleFX.chars.slice(0, 16) } });
+        slots['live.particle'] = { token: d.particleFX.cssClass, definition_id: 'decor:particle' };
+    }
+    return { slots, defs };
+}
+// Latest announced decor per person, kept for rows drawn later (and while shared items.js loads).
+const _decorUpdates = new Map();
+let _decorItemsPromise = null;
+const DECOR_NAME_SELECTOR = '.chat-user[data-user-id], .chat-name[data-user-id], .fullscreen-chat-user[data-user-id]';
+
+function applyNameDecor(el, decor) {
+    if (!el || !window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function') return false;
+    const rendered = decorRender(decor);
+    try {
+        window.OpenVibeItems.apply(el, rendered.slots, rendered.defs);
+        if (el.dataset) el.dataset.ovItems = '1';
+        return true;
+    } catch { return false; }
+}
+function _applyAllDecorUpdates() {
+    if (!window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function' || !_decorUpdates.size) return;
+    document.querySelectorAll(DECOR_NAME_SELECTOR).forEach((el) => {
+        const id = Number(el.dataset.userId);
+        if (id && _decorUpdates.has(id)) applyNameDecor(el, _decorUpdates.get(id));
+    });
+}
+function _applyKnownDecor(root) {
+    if (!root || !_decorUpdates.size) return;
+    if (!window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function') { _ensureDecorItems(); return; }
+    root.querySelectorAll(DECOR_NAME_SELECTOR).forEach((el) => {
+        const id = Number(el.dataset.userId);
+        if (id && _decorUpdates.has(id)) applyNameDecor(el, _decorUpdates.get(id));
+    });
+}
+function _ensureDecorItems() {
+    if (window.OpenVibeItems && typeof window.OpenVibeItems.apply === 'function') return Promise.resolve(true);
+    if (_decorItemsPromise) return _decorItemsPromise;
+    _decorItemsPromise = new Promise((resolve) => {
+        const finish = (ok) => resolve(!!ok && !!(window.OpenVibeItems && typeof window.OpenVibeItems.apply === 'function'));
+        try {
+            if (!document.querySelector('link[href*="items.css"]')) {
+                const l = document.createElement('link');
+                l.rel = 'stylesheet';
+                l.href = (window.ov && typeof window.ov.url === 'function') ? window.ov.url('/shared/items.css') : '/shared/items.css';
+                document.head.appendChild(l);
+            }
+            if (window.ov && typeof window.ov.load === 'function') {
+                window.ov.load('items').then(() => finish(true), () => finish(false));
+                return;
+            }
+            const existing = document.querySelector('script[src*="items.js"]');
+            if (existing) {
+                existing.addEventListener('load', () => finish(true), { once: true });
+                existing.addEventListener('error', () => finish(false), { once: true });
+                return;
+            }
+            const sc = document.createElement('script');
+            sc.src = (window.ov && typeof window.ov.url === 'function') ? window.ov.url('/shared/items.js') : '/shared/items.js';
+            sc.async = true;
+            sc.onload = () => finish(true);
+            sc.onerror = () => finish(false);
+            document.head.appendChild(sc);
+        } catch { finish(false); }
+    }).then((ok) => {
+        if (ok) _applyAllDecorUpdates();
+        else _decorItemsPromise = null;
+        return ok;
+    });
+    return _decorItemsPromise;
+}
+function _applyDecorUpdated(msg) {
+    if (!msg || msg.user_id == null) return;
+    const id = Number(msg.user_id);
+    if (!id) return;
+    const decor = msg.decor && typeof msg.decor === 'object' ? msg.decor : {};
+    _decorUpdates.set(id, decor);
+    if (window.OpenVibeItems && typeof window.OpenVibeItems.apply === 'function') _applyAllDecorUpdates();
+    else _ensureDecorItems();
+}
+
 
 // ── toast() moved to chat-core.js (2026-11-07): every page needs it, the chat UI does not.
 
@@ -946,6 +1040,7 @@ function renderFullscreenChatRecent() {
         const el = document.createElement('div');
         el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
         el.innerHTML = entry.html;
+        _applyKnownDecor(el);
         if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
         messages.appendChild(el);
         scheduleFullscreenChatFade(el);
@@ -1047,6 +1142,7 @@ function queueFullscreenChatEntry(entry) {
     const el = document.createElement('div');
     el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
     el.innerHTML = entry.html;
+    _applyKnownDecor(el);
     if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
     // Upright: follow the newest unless the viewer scrolled up to read.
     const upright = _fsPortrait();
@@ -1077,7 +1173,7 @@ function buildFullscreenChatEntry(msg) {
     const nameAttrs = chatNameAttrs(msg);
     return {
         kind: 'chat',
-        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
+        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
     };
 }
 
@@ -2525,6 +2621,9 @@ function handleChatMessage(msg) {
         case 'chat_embeds':
             _applyChatEmbeds(msg);
             break;
+        case 'decor-updated':
+            _applyDecorUpdated(msg);
+            break;
         case 'chat':
             if (_chatLineExpired(msg)) break;   // already past its expiry: never drawn, never spoken
             addChatMessage(msg);
@@ -3347,6 +3446,7 @@ function buildChatMessageEl(msg, opts = {}) {
 
     // A history row carries its link cards; a new line gets them a moment later (chat_embeds).
     if (Array.isArray(msg.embeds) && msg.embeds.length) _chatDrawEmbeds(el, msg.embeds);
+    _applyKnownDecor(el);
 
     return el;
 }
@@ -3507,6 +3607,7 @@ function addGottiMessage(msg) {
     }
 
     container.appendChild(el);
+    _applyKnownDecor(el);
     if (chatSettings.autoScroll) {
         scrollChat();
         if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
@@ -3519,7 +3620,7 @@ function addGottiMessage(msg) {
 
     queueFullscreenChatEntry({
         kind: 'gotti',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_aiBadge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:${esc(nameColor)}">${badge}${_aiBadge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
     });
 }
 
@@ -4392,7 +4493,7 @@ function addDonationMessage(msg) {
     if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
     queueFullscreenChatEntry({
         kind: 'donation',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${donorAttrs} style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${donorAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
     });
 
     // TTS for donations (never replay audio for a history/catch-up row)
@@ -6641,6 +6742,7 @@ function _closeGlobalFeed() {
 
 function _handleGlobalFeedMessage(msg) {
     if (!msg) return;
+    if (msg.type === 'decor-updated') { _applyDecorUpdated(msg); return; }
     if (msg.type === 'delete-messages') { removeMessagesFromDom(msg.ids, 'global'); return; }
     if (msg.type === 'purge') { _chatApplyPurgeRange(msg, 'global'); return; }
     if (msg.type === 'clear') { _chatApplyClear('global'); return; }
@@ -6793,6 +6895,7 @@ function _buildCrossfeedEl(msg) {
         el._ovReply = { id: msg.id, username: msg.username, display_name: msg.display_name || msg.displayName || null,
             source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id || null, message: chatReplySnippet(rawText) };
     }
+    _applyKnownDecor(el);
     return el;
 }
 

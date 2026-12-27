@@ -7,6 +7,7 @@
 const { createNetworkKeys, verifyUserToken } = require('openvibe-sdk/auth');
 const fs = require('fs');
 const path = require('path');
+const nodeUrl = require('url');
 const { v4: uuidv4 } = require('uuid');
 const db = require('../db/database');
 
@@ -116,6 +117,34 @@ async function _syncSsoUserFields(user, decoded) {
 
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 
+/**
+ * Read-only twin of resolveNetworkUser for direct person reads (e.g. Media forwarding a person token to the
+ * transcript source): verify an existing linked account and return it without creating, linking, backfilling or
+ * updating any local user/linked_accounts row. Missing/unlinked/ambiguous accounts answer null; the caller's own
+ * access check remains authoritative.
+ */
+async function resolveNetworkUserReadOnly(decoded) {
+    if (!decoded) return null;
+    const id = String(decoded.sub ?? decoded.id ?? '');
+    const sid = decoded.subject_id;
+    if (!id || (decoded.id != null && String(decoded.id) !== id) || (sid != null && !SUBJECT_RE.test(String(sid)))) return null;
+    // Check conflicts against both the stored subject and the incoming token subject: a legacy link with a
+    // null subject must not let a token claim a subject another linked account already holds. A failed read throws
+    // (like resolveNetworkUser): the ban page answers "try again" for it, never "signed out".
+    const row = await db.get(`SELECT l.user_id, l.subject_id,
+        EXISTS(SELECT 1 FROM linked_accounts other WHERE other.service = 'network'
+        AND other.id != l.id AND (other.user_id = l.user_id OR other.subject_id = l.subject_id
+        OR other.subject_id = ?)) AS ambiguous
+        FROM linked_accounts l WHERE l.service = 'network' AND l.service_user_id = ?`, [sid || null, id]);
+    if (!row || row.ambiguous || (row.subject_id && sid && row.subject_id !== sid)) return null;
+    const user = await db.getUserById(row.user_id);
+    // Preserve the banned row: each caller enforces its own rule (/banned needs the row to set the cookie;
+    // optionalAuthReadOnly refuses to attach it; ban-request keeps it for /banned and /banned/continue).
+    if (!user) return null;
+    if (sid || row.subject_id) user.subject_id = sid || row.subject_id;
+    return user;
+}
+
 /** Never bind a legacy account, or let someone sign in, by matching a mutable username. */
 async function resolveNetworkUser(decoded) {
     if (!decoded) return null;
@@ -198,30 +227,70 @@ async function authenticateApiToken(rawToken) {
     return user;
 }
 
+/** Read-only twin of authenticateApiToken: verifies an API token without updating last_used_at. */
+async function authenticateApiTokenReadOnly(rawToken) {
+    if (!rawToken || !rawToken.startsWith('hbt_')) return null;
+    return (await db.validateApiTokenReadOnly(rawToken)) || null;
+}
+
 /**
  * What an hbt_ API token may do over REST, by scope.
  *
  * Scopes were stored and shown in the token UI but never checked, so a "read" chat-bot token could
  * cash out, delete VODs, or — held by an admin — call every /api/admin route. The rule now:
- *   - money, staff and credential routes refuse API tokens outright;
+ *   - money, staff and credential routes refuse API tokens outright (a money route outside these prefixes, such as
+ *     restream places' buy and stop, is listed by its own path; money-authority.guardWrite refuses tokens too, and a
+ *     paid media request refuses them in media-queue.addRequest);
  *   - reads (GET/HEAD) need any scope;
  *   - writes need the scope that covers the area, and areas with no scope refuse tokens.
  * Session (JWT) auth is unaffected.
  */
-const TOKEN_DENIED_PREFIXES = ['/api/admin', '/api/mod', '/api/funds', '/api/payments', '/api/auth/stream-key', '/api/auth/tokens', '/api/cosmetics', '/api/analytics'];
+const TOKEN_DENIED_PREFIXES = ['/api/admin', '/api/mod', '/api/funds', '/api/payments', '/api/auth/stream-key', '/api/auth/tokens', '/api/cosmetics', '/api/analytics',
+    '/api/restream/places/buy', '/api/restream/places/stop'];
 const TOKEN_WRITE_SCOPES = [
     ['/api/chat', ['chat']], ['/api/dm', ['chat']], ['/api/emotes', ['chat']], ['/api/sounds', ['chat']], ['/api/tts', ['chat']],
     ['/api/streams', ['stream']], ['/api/restream', ['stream']], ['/api/robotstreamer', ['stream']], ['/api/thumbnails', ['stream']],
     ['/api/vods', ['stream']], ['/api/clips', ['stream']], ['/api/media', ['stream', 'chat']],
 ];
+/** The path Express routes by, as its parseurl finds it: a plain `/…` target up to its `?`, anything else through
+ *  url.parse. An absolute-form target (`GET http://host/api/admin/x HTTP/1.1`, which Node accepts) routes as
+ *  /api/admin/x, so the gate must weigh that path too, not the string `http://host/…`. */
+function routedPath(raw) {
+    const s = String(raw || '');
+    if (s.startsWith('/') && !/[\t\n\f\r #\u00a0\ufeff]/.test(s)) return s.split('?')[0];
+    try { return nodeUrl.parse(s).pathname || ''; } catch { return ''; }
+}
+/** The spellings of one request path the token gate weighs, all lowercased (Express routes are case-insensitive):
+ *  - raw: the path Express routes by (routedPath), which for an origin-form target is the path as sent and as nginx
+ *    passes it on;
+ *  - segments: split on literal `/` first, then each segment decoded on its own, so an encoded `%2F` stays inside its
+ *    segment (a route parameter) and `..` is kept as it is, because Express does not resolve it;
+ *  - resolved: decoded, doubled slashes collapsed and dot segments resolved, the way a client or proxy might.
+ * A refused prefix in ANY spelling refuses the token, and a write needs its scope in every decoded spelling, so an
+ * encoded `..` cannot carry a staff route (e.g. /api/admin/ai/explorer/42%2F..%2F..%2F..%2F..%2Fx) out of its prefix. */
+function tokenGatePaths(raw) {
+    const path = routedPath(raw).toLowerCase();
+    const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+    const segments = '/' + path.split('/').filter(Boolean).map(decode).join('/');
+    const parts = [];
+    for (const seg of decode(path).replace(/\\/g, '/').split('/')) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') { parts.pop(); continue; }
+        parts.push(seg);
+    }
+    return { raw: path, segments, resolved: '/' + parts.join('/') };
+}
 function apiTokenAllows(req, scopes) {
-    const path = String(req.originalUrl || req.url || '').split('?')[0];
-    const under = (prefix) => path === prefix || path.startsWith(prefix + '/');
-    if (TOKEN_DENIED_PREFIXES.some(under)) return false;
+    const { raw, segments, resolved } = tokenGatePaths(req.originalUrl || req.url || '');
+    const under = (path, prefix) => path === prefix || path.startsWith(prefix + '/');
+    if ([raw, segments, resolved].some((path) => TOKEN_DENIED_PREFIXES.some((prefix) => under(path, prefix)))) return false;
     const list = Array.isArray(scopes) ? scopes : [];
     if (req.method === 'GET' || req.method === 'HEAD') return list.length > 0;
-    const rule = TOKEN_WRITE_SCOPES.find(([prefix]) => under(prefix));
-    return !!rule && rule[1].some((sc) => list.includes(sc));
+    const granted = (path) => {
+        const rule = TOKEN_WRITE_SCOPES.find(([prefix]) => under(path, prefix));
+        return !!rule && rule[1].some((sc) => list.includes(sc));
+    };
+    return granted(segments) && granted(resolved);
 }
 
 /**
@@ -275,6 +344,33 @@ async function requireAuth(req, res, next) {
     req.user = user;
     req.authSource = 'network';
     verifiedTokens.set(req, token);
+    next();
+}
+
+/**
+ * Express middleware — optional auth without account mutations (read-only linked-account lookup only). Used by
+ * direct person reads such as Media forwarding its caller's token to /api/chat-ai/vod-transcripts: verifying the
+ * token must never create, link or update a local Live account; the forwarded token's own ACL check stays intact.
+ */
+async function optionalAuthReadOnly(req, res, next) {
+    const token = extractToken(req);
+    // API-token validation records last_used_at (a write), and this read route never uses req.user (the caller's
+    // forwarded Authorization goes straight to Media's ACL check), so only a person token is resolved here, without
+    // any account/link/profile update.
+    if (token && !token.startsWith('hbt_')) {
+        try {
+            const decoded = await verifyToken(token);
+            if (decoded) {
+                const user = await resolveNetworkUserReadOnly(decoded);
+                if (user && !user.is_banned) {
+                    req.user = user;
+                    req.authSource = 'network';
+                    req.authReadOnly = true;
+                    verifiedTokens.set(req, token);
+                }
+            }
+        } catch { /* optional identity only: access checks decide the read */ }
+    }
     next();
 }
 
@@ -449,6 +545,7 @@ module.exports = {
     startNetworkKeys,
     requireAuth,
     optionalAuth,
+    optionalAuthReadOnly,
     verifiedNetworkToken,
     requireAdmin,
     requireStaff,
@@ -457,6 +554,8 @@ module.exports = {
     extractWsToken,
     authenticateWs,
     authenticateApiToken,
+    authenticateApiTokenReadOnly,
     reloadNetworkKey,
     resolveNetworkUser,
+    resolveNetworkUserReadOnly,
 };

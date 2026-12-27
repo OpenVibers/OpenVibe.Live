@@ -34,17 +34,20 @@ async function forgetSummaries(segs) {
 }
 
 /**
- * A topic page rewrite kept for later (server/rundown/desk.js, RUNDOWN_TOPIC_BATCH) was asked from takes that are
- * being deleted: it is cancelled and its kept input and snapshot blanked now, so its answer is never applied and its
- * words never sent to AI again. The desk asks AI to cancel the run on its next pass. → rows cancelled
+ * A topic page rewrite or an episode kept for later (server/rundown/desk.js, RUNDOWN_TOPIC_BATCH, RUNDOWN_EPISODE_BATCH)
+ * was asked from takes that are being deleted: it is cancelled and its kept input and snapshot blanked now, so its
+ * answer is never applied and its words never sent to AI again. The desk asks AI to cancel the run on its next pass.
+ * → the ids cancelled
  */
-async function cancelTopicJobs(topicIds) {
-    const ids = [...new Set((topicIds || []).map(Number).filter(Boolean))];
-    if (!ids.length) return 0;
+async function cancelJobs(kind, itemIds) {
+    const ids = [...new Set((itemIds || []).map(Number).filter(Boolean))];
+    if (!ids.length) return [];
     const rows = await db.all(`UPDATE rundown_ai_jobs SET status = 'cancelled', input = '{}'::jsonb, context = '{}'::jsonb, updated_at = ?
-        WHERE kind = 'topic' AND item_id = ANY(?) AND status IN ('pending', 'fallback') RETURNING item_id`, [Date.now(), ids]);
-    return rows.length;
+        WHERE kind = ? AND item_id = ANY(?) AND status IN ('pending', 'fallback') RETURNING item_id`, [Date.now(), kind, ids]);
+    return rows.map((r) => Number(r.item_id));
 }
+const cancelTopicJobs = async (topicIds) => (await cancelJobs('topic', topicIds)).length;
+const cancelEpisodeJobs = (streamIds) => cancelJobs('episode', streamIds);
 
 /** The topics these takes were filed under, recounted; a topic left with nothing is removed. */
 async function recountTopics(topicIds) {
@@ -93,7 +96,9 @@ async function deleteTake(segmentId, user) {
     await db.run('DELETE FROM rundown_segments WHERE id = ?', [seg.id]);
     await recountTopics(seg.topic_id ? [seg.topic_id] : []);
     const days = await forgetSummaries([seg]);
-    // The episode the take was part of stays, with one take less.
+    // The episode the take was part of stays, with one take less; one still waiting for its answer is asked again
+    // from what is left.
+    await cancelEpisodeJobs([seg.stream_id]);
     return receipt(0, 1, days);
 }
 
@@ -112,6 +117,7 @@ async function deleteEpisode(streamId, user) {
     if (segIds.length) await db.run('DELETE FROM rundown_segments WHERE id = ANY(?)', [segIds]);
     await db.run('DELETE FROM rundown_episodes WHERE stream_id = ?', [id]);
     await db.run('DELETE FROM rundown_pictures WHERE stream_id = ?', [id]);
+    await cancelEpisodeJobs([id]);
     await recountTopics(segs.map((s) => s.topic_id).filter(Boolean));
     const days = await forgetSummaries(segs);
     await forgetShare(id);
@@ -131,6 +137,7 @@ async function deleteAll(user, { keepOut = false } = {}) {
     if (segIds.length) await db.run('DELETE FROM rundown_segments WHERE id = ANY(?)', [segIds]);
     if (epIds.length) await db.run('DELETE FROM rundown_episodes WHERE stream_id = ANY(?)', [epIds]);
     if (epIds.length) await db.run('DELETE FROM rundown_pictures WHERE stream_id = ANY(?)', [epIds]);
+    await cancelEpisodeJobs([...epIds, ...segs.map((s) => s.stream_id)]);
     await recountTopics(segs.map((s) => s.topic_id).filter(Boolean));
     const days = await forgetSummaries(segs);
     for (const id of epIds) { await forgetShare(id); await markDeleted(id, user.id); }
@@ -153,4 +160,4 @@ async function restore(streamId, user) {
     return { restored: true, stream_id: id };
 }
 
-module.exports = { receipt, cancelTopicJobs, recountTopics, deleteTake, deleteEpisode, deleteAll, restore, markDeleted, forgetShare };
+module.exports = { receipt, cancelTopicJobs, cancelEpisodeJobs, recountTopics, deleteTake, deleteEpisode, deleteAll, restore, markDeleted, forgetShare };

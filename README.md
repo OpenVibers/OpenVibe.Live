@@ -182,7 +182,7 @@ Minimum `.env`: `BASE_URL`, `JWT_SECRET`, `OV_NETWORK_URL`, `OV_NETWORK_INTERNAL
 - [docs/restream-branding.md](docs/restream-branding.md) — branding guide for restream channels.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.501.0
-- openvibe-sdk: v0.248.0
-- openvibe-shared: v4.524.0
+- openvibe-contracts: v0.511.0
+- openvibe-sdk: v0.256.0
+- openvibe-shared: v4.537.0
 <!-- versions:end -->

@@ -5,7 +5,7 @@
  * rows Live keeps (scene notes, speech, sound) are in stream time. The first part of a joined recording
  * answers for the whole video (streaming/recordings.js); a VOD that is one part of its stream keeps the
  * rows inside it, moved to its time (its chapters pointed eleven minutes late on part 2 of stream 2795).
- * `round` keeps whole seconds, which is what caption and description cues want.
+ * By default callers can request whole seconds; chapters, sounds and description cues keep milliseconds.
  *
  * Joined recordings resolve start AND end against the same part (23:51): parts are
  * half-open intervals of stream time, so a cue starting at an exact part boundary
@@ -22,122 +22,69 @@ function partMatchesVod(part, vod) {
     return !(Number.isFinite(ps) && Number.isFinite(vs) && vs > 0 && ps !== vs);
 }
 
-async function inVodTime(vod, rows, key, { round = true, mapping = undefined } = {}) {
-    const fix = (v) => (round ? Math.round(v) : Math.round(v * 100) / 100);
-    if (vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1) {
-        const recordings = require('../streaming/recordings');
-        // A caller that already resolved the mapping (22:21) passes it in: verify and map
-        // read the SAME parts, so a recording finalized between two reads can never publish
-        // stream times under a verification made against a different mapping.
-        const parts = mapping && mapping.parts ? mapping.parts : await recordings.presentParts(vod.recording);
-        // Both endpoints resolve against the SAME part (23:51): parts are half-open
-        // [offset, offset+duration), so an exact boundary instant belongs to the part
-        // starting there. The start mapper's closed interval disagreed with the end
-        // clamp's half-open one: a cue starting at a part's last instant (or in the gap
-        // right after it) escaped the clamp and was drawn over the next part.
-        const partOf = (sec) => parts.find((pt) => pt.stream_offset_sec != null && sec >= pt.stream_offset_sec && sec < pt.stream_offset_sec + pt.duration_sec) || null;
-        return rows.map((r) => {
-            const s = Number(r[key]);
-            const part = partOf(s);
-            if (!part) return null;
-            const at = part.start_sec + s - part.stream_offset_sec;
-            // Clipped to the part boundary (23:21): a cue starting before a recording gap
-            // must not play/display across it -- its end stops where its part stops.
-            let end = null;
-            const partEnd = part.start_sec + part.duration_sec;
-            if (r.end != null) {
-                end = Math.min(at + (Number(r.end) - s), partEnd);
-                if (!(end > at)) return null;
-            }
-            const rs = fix(at), re = end != null ? fix(end) : null;
-            // Revalidate BOTH rounded endpoints against the same source range (04:46,
-            // 05:06): rounding must not place the start in the previous part (>= the
-            // part's own start), push the end past the part's exclusive end, or
-            // collapse the cue to zero length at a join.
-            if (rs < part.start_sec || rs >= partEnd || (re != null && (re > partEnd || !(re > rs)))) return null;
-            return { ...r, [key]: rs, ...(re != null ? { end: re } : {}) };
-        }).filter(Boolean);
-    }
-    const part = mapping && 'part' in mapping ? mapping.part : await require('../streaming/stream-history').partForVod(vod.id);
-    if (!part || !partMatchesVod(part, vod)) return rows;
-    // The shorter VERIFIED playable bound (03:51): an open history row (no end) must not
-    // bypass the finalized VOD's own duration -- a 60 s VOD accepts no cue past 60 s.
-    const vodLen = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
-    const len = Math.min(part.end != null ? part.end - part.at : Infinity, vodLen);
-    if (!Number.isFinite(len) || !(len > 0)) return []; // no finite bound: expose no cues (04:08)
-    // Same half-open bounds as the joined branch (03:27): a start at the part's exact
-    // end instant is outside it, and an end past the part clamps to the part end --
-    // a direct 60 s part must not accept a 60 s start or return a 70 s end.
-    return rows.map((r) => {
-        const rel = Number(r[key]) - part.at;
-        if (!(rel >= 0 && rel < len)) return null;
-        let end = null;
-        if (r.end != null) {
-            end = Math.min(Number(r.end) - part.at, len);
-            if (!(end > rel)) return null;
-        }
-        const rs = fix(rel), re = end != null ? fix(end) : null;
-        // Both rounded endpoints revalidated against the same source range (05:06).
-        if (rs >= len || (re != null && (re > len || !(re > rs)))) return null;
-        return { ...r, [key]: rs, ...(re != null ? { end: re } : {}) };
-    }).filter(Boolean);
+// Media publishes integer ms divided by 1000. Recover those exact integers
+// without rounding an input that is actually finer than a millisecond.
+function clockMs(value) {
+    const seconds = Number(value);
+    const ms = seconds * 1000, whole = Math.round(ms);
+    return whole / 1000 === seconds ? whole : ms;
 }
 
-/**
- * Is a verified stream→VOD clock mapping available for this vod (Review 8)? Either the joined
- * recording branch (first part, parts present) or a recorded stream-history part. Without one,
- * inVodTime would hand rows back in raw stream time — callers that PUBLISH mapped times (M34
- * descriptions) must retry later instead of publishing unverified times.
- */
-async function mappingVerified(vod) {
-    return Boolean(await clockMapping(vod));
-}
-
-/** The one authoritative stream-to-VOD clock mapping for a vod (22:21), or null when neither
- *  the joined-recording parts nor a recorded history part exists yet. Publishers verify AND
- *  map against this single resolution (inVodTime's mapping option), never two reads. */
-async function clockMapping(vod) {
-    if (!vod || vod.id == null) return null;
-    if (vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1) {
-        const parts = await require('../streaming/recordings').presentParts(vod.recording);
-        // Incomplete is not verified (23:01): a part without a finite nonnegative stream
-        // offset (or with unusable timing) would be silently dropped by toRecordingTime,
-        // publishing a partial track -- or skipping an empty one for good. Retry instead,
-        // until the producer/history offsets land.
-        const num = (v) => (v != null && String(v).trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
-        const complete = Array.isArray(parts) && parts.length > 1 && parts.every((pt) => {
-            const off = num(pt.stream_offset_sec), start = num(pt.start_sec), dur = num(pt.duration_sec);
-            return off != null && off >= 0 && start != null && start >= 0 && dur != null && dur > 0;
-        });
-        return complete ? { parts } : null;
-    }
-    const part = await require('../streaming/stream-history').partForVod(vod.id);
-    if (!part || !partMatchesVod(part, vod)) return null;
-    const at = Number(part.at);
-    if (!Number.isFinite(at) || at < 0) return null;
-    // A verified playable bound must exist (03:51): the history row's end, or the
-    // finalized VOD's duration -- an open row on a durationless vod waits, never maps.
-    const endBound = part.end != null && Number.isFinite(Number(part.end)) ? Number(part.end) - at : Infinity;
-    const vodBound = Number.isFinite(Number(vod.duration_seconds)) && Number(vod.duration_seconds) > 0 ? Number(vod.duration_seconds) : Infinity;
-    // Finite AND positive (04:08): both bounds missing must not pass as a verified
-    // bound -- Infinity > 0 is not timing a publisher may expose cues against.
-    const bound = Math.min(endBound, vodBound);
-    return Number.isFinite(bound) && bound > 0 ? { part } : null;
-}
-
-/** The joined-recording branch (inVodTime, clockMapping): this VOD is the first part of a recording in several. */
 function joinedRecording(vod) {
-    return Boolean(vod && vod.recording && Number(vod.recording.vod_id) === Number(vod.id) && vod.recording.hls_url && (vod.recording.parts || []).length > 1);
+    const rec = vod?.recording;
+    return rec && Number(rec.vod_id) === Number(vod.id) && rec.hls_url && rec.parts?.length > 1 ? rec : null;
+}
+
+// The VOD's own exact playable length in ms, or null. Media's VOD detail carries whole seconds
+// only (vods.duration_seconds is a rounded bigint: an 8.3 s part says 8); the exact timeline
+// length of a recorded part rides in recording.this_part.duration_ms (and in that part's row
+// of recording.parts). Never a top-level duration_ms: Media sends none.
+function exactVodMs(vod) {
+    const rec = vod?.recording;
+    if (!rec || typeof rec !== 'object') return null;
+    const mine = (p) => p && typeof p === 'object' && Number(p.vod_id) === Number(vod.id)
+        && Number.isFinite(Number(p.duration_ms)) && Number(p.duration_ms) > 0;
+    const part = mine(rec.this_part) ? rec.this_part : (Array.isArray(rec.parts) ? rec.parts.find(mine) : null);
+    return part ? Math.round(Number(part.duration_ms)) : null;
+}
+
+function roundedVodMs(vod) {
+    const sec = Number(vod?.duration_seconds);
+    return Number.isFinite(sec) && sec > 0 ? clockMs(sec) : null;
+}
+
+// The verified playable bound of a standalone part, in ms (03:51, Live review): the history
+// row's own length, never past the VOD's length -- Media's exact part length when it has one,
+// else its whole seconds. An open row on a durationless VOD has no bound (Infinity).
+function partBoundMs(vod, part) {
+    const start = clockMs(part.at);
+    const history = part.end != null && Number.isFinite(Number(part.end)) ? clockMs(part.end) - start : Infinity;
+    const own = exactVodMs(vod) ?? roundedVodMs(vod);
+    return Math.min(history, own == null ? Infinity : own);
+}
+
+// The joined recording's whole length for its first part, else the VOD's own.
+function playbackDuration(vod) {
+    const joinedMs = Number(joinedRecording(vod)?.duration_ms);
+    if (Number.isFinite(joinedMs) && joinedMs > 0) return joinedMs / 1000;
+    const own = exactVodMs(vod) ?? roundedVodMs(vod);
+    return own != null ? own / 1000 : Number(vod?.duration) || 0;
 }
 
 /**
- * The reads inVodTime makes, done once (a caller mapping cues and speech passes it to both, so the two can never move
- * by different parts): { parts } for a joined recording, else { part } (null when the VOD has no history part, and
- * its rows read in stream time as they always have). strict: a failed read throws rather than read as "no part".
+ * ONE resolution of the stream-to-VOD clock (Live review): { parts } for a joined recording,
+ * { part } for a VOD that is one part of its stream, { part: null } when no history part exists
+ * (the VOD's time is the stream's; a part row of another stream reads as none). Served routes
+ * resolve it once and hand the same answer to every step -- partition, map, place, the speech
+ * cues are fitted around -- so cues and speech can never move by different parts, and a lookup
+ * that fails is a failed answer, never a second, different clock behind an unpartitioned merge.
+ * strict: a failed read throws rather than read as "no part".
  */
 async function resolveMapping(vod, { strict = false } = {}) {
-    if (joinedRecording(vod)) return { parts: await require('../streaming/recordings').presentParts(vod.recording, { strict }) };
-    return { part: await require('../streaming/stream-history').partForVod(vod.id, { strict }) };
+    const recording = joinedRecording(vod);
+    if (recording) return { parts: await require('../streaming/recordings').presentParts(recording, { strict }) };
+    const part = await require('../streaming/stream-history').partForVod(vod.id, { strict });
+    return { part: part && partMatchesVod(part, vod) ? part : null };
 }
 
 const finite = (v) => (v != null && String(v).trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
@@ -145,55 +92,97 @@ const vodLength = (vod) => {
     const n = finite(vod && vod.duration_seconds) ?? finite(vod && vod.duration);
     return n != null && n > 0 ? n : null;
 };
+// The VOD's own length in seconds for the speech and fitting bounds: Media's exact part length
+// when it has one (an 8.3 s part is not 8 s), else its whole seconds (or `duration`).
+const ownLength = (vod) => {
+    const exact = exactVodMs(vod);
+    return exact != null ? exact / 1000 : vodLength(vod);
+};
+
+// The clock's segments in ms: where the VOD plays recorded stream time, half-open
+// [start, end) in VOD time, each with the stream instant it starts at. null = identity
+// (no part: rows are already in the VOD's time); [] = a part with no finite bound.
+function segmentsMs(vod, mapping) {
+    if (mapping && mapping.parts) {
+        return mapping.parts.filter((pt) => pt.stream_offset_sec != null).map((pt) => {
+            const start = clockMs(pt.start_sec);
+            return { start, end: start + clockMs(pt.duration_sec), stream: clockMs(pt.stream_offset_sec) };
+        });
+    }
+    const part = mapping && 'part' in mapping ? mapping.part : null;
+    if (!part || !partMatchesVod(part, vod)) return null;
+    const len = partBoundMs(vod, part);
+    return Number.isFinite(len) && len > 0 ? [{ start: 0, end: len, stream: clockMs(part.at) }] : [];
+}
+
+/** The clock's segments in seconds ({ start, end, stream }), the identity one bounded by the
+ *  VOD's own length (end Infinity when Media gave none). Publishers and description placement
+ *  keep every cue inside ONE segment: a cue never crosses a cut or the end of the file. */
+function vodSegments(vod, mapping) {
+    const segs = segmentsMs(vod, mapping);
+    if (segs == null) {
+        const own = exactVodMs(vod) ?? roundedVodMs(vod);
+        return [{ start: 0, end: own == null ? Infinity : own / 1000, stream: 0 }];
+    }
+    return segs.map((s) => ({ start: s.start / 1000, end: s.end / 1000, stream: s.stream / 1000 }));
+}
 
 /**
- * Spoken intervals [{ start, end }] (stream time) in the VOD's time, or null when the mapping cannot place them. An
- * interval is an obstacle, not a cue: it is CLIPPED to each part it overlaps (a line that starts before the VOD and
- * runs into it still covers the VOD's first seconds), never dropped for where it starts, as inVodTime drops a cue.
+ * Spoken intervals [{ start, end }] (stream time, s) in the VOD's time, or null when the mapping
+ * cannot place them. An interval is an obstacle, not a cue: BOTH endpoints map, and it is CLIPPED
+ * to each segment it overlaps (a line that starts before the VOD still covers its first seconds;
+ * a line spanning a gap is speech in both parts), never dropped for where it starts, as inVodTime
+ * drops a cue. A joined part with no usable offset, or a part VOD with no finite bound, is null
+ * (unknown speech), never silence.
  */
 function spansInVodTime(vod, spans, mapping) {
-    const list = (spans || []).map((s) => ({ start: Number(s.start), end: Number(s.end) })).filter((s) => s.end > s.start);
+    let segs;
     if (joinedRecording(vod)) {
         const parts = mapping && Array.isArray(mapping.parts) ? mapping.parts : null;
         if (!parts) return null;
-        const ranges = [];
         for (const pt of parts) {
             const off = finite(pt.stream_offset_sec), start = finite(pt.start_sec), dur = finite(pt.duration_sec);
             // A part with no offset: its speech cannot be placed, and a fitted cue may move into it.
             if (off == null || start == null || dur == null || off < 0 || start < 0 || !(dur > 0)) return null;
-            ranges.push({ off, start, dur });
         }
-        const out = [];
-        for (const s of list) {
-            for (const r of ranges) {
-                const lo = Math.max(s.start, r.off), hi = Math.min(s.end, r.off + r.dur);
-                if (hi > lo) out.push({ start: r.start + lo - r.off, end: r.start + hi - r.off });
-            }
+        segs = segmentsMs(vod, { parts });
+    } else {
+        if (!mapping || !('part' in mapping)) return null;
+        const part = mapping.part;
+        if (!part || !partMatchesVod(part, vod)) {
+            segs = null;   // no history part: stream time, as inVodTime reads the cues
+        } else {
+            const at = finite(part.at);
+            if (at == null) return null;
+            const history = finite(part.end) != null ? clockMs(part.end) - clockMs(at) : Infinity;
+            const own = ownLength(vod);
+            const len = Math.min(history, own == null ? Infinity : clockMs(own));
+            if (!Number.isFinite(len) || !(len > 0)) return null;
+            segs = [{ start: 0, end: len, stream: clockMs(at) }];
         }
-        return out.sort((a, b) => a.start - b.start);
     }
-    if (!mapping || !('part' in mapping)) return null;
-    const part = mapping.part;
-    if (!part || !partMatchesVod(part, vod)) return list;   // no history part: stream time, as inVodTime reads the cues
-    const at = finite(part.at);
-    const end = finite(part.end);
-    const len = Math.min(end != null ? end - at : Infinity, vodLength(vod) ?? Infinity);
-    if (at == null || !Number.isFinite(len) || !(len > 0)) return null;
     const out = [];
-    for (const s of list) {
-        const lo = Math.max(s.start - at, 0), hi = Math.min(s.end - at, len);
-        if (hi > lo) out.push({ start: lo, end: hi });
+    for (const sp of spans || []) {
+        const a = clockMs(sp.start), b = clockMs(sp.end);
+        if (!(b > a)) continue;
+        if (segs == null) { out.push({ start: a / 1000, end: b / 1000 }); continue; }
+        for (const s of segs) {
+            const from = Math.max(a, s.stream), to = Math.min(b, s.stream + (s.end - s.start));
+            if (to > from) out.push({ start: (s.start + from - s.stream) / 1000, end: (s.start + to - s.stream) / 1000 });
+        }
     }
-    return out.sort((a, b) => a.start - b.start);
+    return out.sort((x, y) => x.start - y.start || x.end - y.end);
 }
 
 /**
  * Where the VOD's playable video ends in its own time, from the same resolution (null when nothing verifies it): the
- * joined recording's last part, a history part's end, the VOD's duration; the shortest of those that are known. A
- * VOD whose duration field is missing still ends where its history part ended (no cue may be fitted past it).
+ * joined recording's last part, a history part's end, the VOD's own length (Media's exact length of a standalone
+ * part when known); the shortest of those that are known. A VOD whose duration field is missing still ends where its history part
+ * ended (no cue may be fitted past it).
  */
 function playableEnd(vod, mapping) {
-    const vodLen = vodLength(vod);
+    // The joined recording's first VOD plays the whole recording: its own part's exact length is not its end.
+    const vodLen = joinedRecording(vod) ? vodLength(vod) : ownLength(vod);
     let bound = null;
     if (joinedRecording(vod)) {
         const ends = (mapping && Array.isArray(mapping.parts) ? mapping.parts : [])
@@ -223,4 +212,84 @@ function playableParts(vod, mapping) {
     return out.sort((a, b) => a.start - b.start);
 }
 
-module.exports = { inVodTime, mappingVerified, clockMapping, resolveMapping, spansInVodTime, playableEnd, playableParts };
+/** The stream-time intervals the parts actually recorded, from one resolved mapping (or null).
+ *  Sound merging partitions by these BEFORE it merges, so a cue in one part (or the gap before
+ *  the next) can never swallow the next part's opening. */
+function streamBounds(vod, mapping) {
+    const segs = segmentsMs(vod, mapping);
+    if (!segs || !segs.length) return null;
+    return segs.map((s) => ({ start: s.stream / 1000, end: (s.stream + s.end - s.start) / 1000 }));
+}
+
+async function inVodTime(vod, rows, key, { round = true, mapping = undefined } = {}) {
+    const fix = (ms) => (round ? Math.round(ms / 1000) * 1000 : Math.round(ms));
+    function cue(row, start, end, first, last) {
+        const a = fix(start), b = end == null ? null : fix(end);
+        // Resolve both bounds on raw stream time first; the output's rounding must
+        // neither lend a part time in its neighbour nor collapse an interval.
+        if (!(a >= first && a < last) || (b != null && !(b > a && b <= last))) return null;
+        return { ...row, [key]: a / 1000, ...(b != null ? { end: b / 1000 } : {}) };
+    }
+    // A caller that already resolved the clock (22:21) passes it in: verify, partition and map
+    // read the SAME parts, so a recording finalized between two reads can never publish stream
+    // times under a verification made against a different mapping.
+    const clock = mapping != null ? mapping : await resolveMapping(vod);
+    const segs = segmentsMs(vod, clock);
+    if (segs == null) return rows;
+    // Parts are half-open [offset, offset+duration) in stream time (23:51, 03:27): an exact
+    // boundary instant belongs to the part starting there, a start at a part's exact end (or
+    // the file's) is outside it, and an end past the part clamps to the part's end -- a cue
+    // that begins before a gap can't play over the next part. No finite bound: no cues (04:08).
+    return rows.map((r) => {
+        const source = clockMs(r[key]);
+        const seg = segs.find((s) => source >= s.stream && source < s.stream + (s.end - s.start));
+        if (!seg) return null;
+        const at = seg.start + (source - seg.stream);
+        const end = r.end == null ? null : Math.min(at + (clockMs(r.end) - source), seg.end);
+        if (end != null && !(end > at)) return null;
+        return cue(r, at, end, seg.start, seg.end);
+    }).filter(Boolean);
+}
+
+/**
+ * Is a verified stream→VOD clock mapping available for this vod (Review 8)? Either the joined
+ * recording branch (first part, parts present) or a recorded stream-history part. Without one,
+ * inVodTime would hand rows back in raw stream time — callers that PUBLISH mapped times (M34
+ * descriptions) must retry later instead of publishing unverified times.
+ */
+async function mappingVerified(vod) {
+    return Boolean(await clockMapping(vod));
+}
+
+/** The one authoritative stream-to-VOD clock mapping for a vod (22:21), or null when neither
+ *  the joined-recording parts nor a recorded history part exists yet. Publishers verify AND
+ *  map against this single resolution (inVodTime's mapping option), never two reads. */
+async function clockMapping(vod) {
+    if (!vod || vod.id == null) return null;
+    const recording = joinedRecording(vod);
+    if (recording) {
+        const parts = await require('../streaming/recordings').presentParts(recording);
+        // Incomplete is not verified (23:01): a part without a finite nonnegative stream
+        // offset (or with unusable timing) would be silently dropped by toRecordingTime,
+        // publishing a partial track -- or skipping an empty one for good. Retry instead,
+        // until the producer/history offsets land.
+        const num = (v) => (v != null && String(v).trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+        const complete = Array.isArray(parts) && parts.length > 1 && parts.every((pt) => {
+            const off = num(pt.stream_offset_sec), start = num(pt.start_sec), dur = num(pt.duration_sec);
+            return off != null && off >= 0 && start != null && start >= 0 && dur != null && dur > 0;
+        });
+        return complete ? { parts } : null;
+    }
+    const part = await require('../streaming/stream-history').partForVod(vod.id);
+    if (!part || !partMatchesVod(part, vod)) return null;
+    const at = Number(part.at);
+    if (!Number.isFinite(at) || at < 0) return null;
+    // A verified playable bound must exist (03:51): the history row's end, or the
+    // finalized VOD's duration -- an open row on a durationless vod waits, never maps.
+    // Finite AND positive (04:08): both bounds missing must not pass as a verified
+    // bound -- Infinity > 0 is not timing a publisher may expose cues against.
+    const bound = partBoundMs(vod, part);
+    return Number.isFinite(bound) && bound > 0 ? { part } : null;
+}
+
+module.exports = { inVodTime, mappingVerified, clockMapping, resolveMapping, playbackDuration, streamBounds, vodSegments, spansInVodTime, playableEnd, playableParts, exactVodMs };

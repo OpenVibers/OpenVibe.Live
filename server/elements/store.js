@@ -282,7 +282,8 @@ function limitsFor(row, presserId, { source = 'press', points = 0 } = {}) {
     const conditions = conditionsOf(row);
     const cooldown = conditions.cooldown || {};
     const cap = conditions.daily_cap || {};
-    return {
+    const limits = {
+        lost: null,
         async cooldown({ scope, at }) {
             const seconds = Number(scope === 'person' ? cooldown.per_person_seconds : cooldown.overall_seconds) || 0;
             if (!seconds) return 0;
@@ -302,10 +303,24 @@ function limitsFor(row, presserId, { source = 'press', points = 0 } = {}) {
             const rowCount = await db.get(`SELECT COUNT(*) AS n FROM element_press_log WHERE element_id = ? AND ${where} AND created_at >= ?`, [...args, start]);
             return Number(rowCount && rowCount.n) || 0;
         },
+        // Two presses at once (two players on a shared cooldown, or one double click) both passed the checks above before
+        // either was written. Under a lock on the element the checks are made again with the log as it is now, and the
+        // press that lost is refused here, before anything runs (the SDK gives its points back). `lost` says why.
         async hit({ at }) {
-            await recordPress({ row, presserId, source, points, at });
+            await db.getDb().tx(async () => {
+                await db.get('SELECT pg_advisory_xact_lock(hashtext(?))', [`live.element.press:${row.id}`]);
+                for (const scope of ['person', 'overall']) {
+                    const left = await limits.cooldown({ scope, at });
+                    if (left > 0) limits.lost = { code: 'cooldown', scope, retryAfterMs: left };
+                    const max = scope === 'person' ? cap.per_person : cap.overall;
+                    if (!limits.lost && max && await limits.dailyCount({ scope, day: dayOf(at) }) >= max) limits.lost = { code: 'daily_cap', scope };
+                    if (limits.lost) throw new Error(`element press lost to another: ${limits.lost.code}`);
+                }
+                await recordPress({ row, presserId, source, points, at });
+            });
         },
     };
+    return limits;
 }
 
 /**

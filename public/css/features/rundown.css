@@ -80,6 +80,16 @@ a.rd-use:hover b { color: var(--accent); }
 .rd-card { margin: 0 0 14px; padding: 14px 16px; border-radius: 16px; background: var(--bg-card); border: 1px solid var(--border); }
 .rd-card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 10px; }
 .rd-card-top time { flex: none; font-size: 0.8rem; color: var(--text-muted); }
+/* Views: the eye and the number (openvibe-shared ov-views.js draws them) stand with the time, in its size and colour. */
+.rd-when { display: inline-flex; align-items: center; gap: 8px; flex: none; white-space: nowrap; color: var(--text-muted); }
+.rd-card-top .rd-when, .rd-compact-top .rd-when { font-size: 0.8rem; }
+.rd-compact-top .rd-when { margin-left: auto; }
+/* A long name ends in "…" before the time and the number take a line more (390 px). */
+.rd-issue-meta, .rd-ep-who .rd-by { display: flex; align-items: center; gap: 0.35em; min-width: 0; }
+.rd-ep-who > div { min-width: 0; }
+.rd-issue-meta .rd-user, .rd-ep-who .rd-by .rd-user, .rd-lead-by .rd-user { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-brief-when .rd-seen { display: flex; margin-top: 6px; font-size: 0.8rem; color: var(--text-muted); }
+.rd-seen:empty { display: none; }
 .rd-take-body { display: flex; gap: 12px; }
 .rd-take-text { flex: 1; min-width: 0; }
 .rd-what { margin: 0 0 8px; color: var(--text-primary); line-height: 1.55; }
@@ -112,7 +122,7 @@ a.rd-use:hover b { color: var(--accent); }
 .rd-lead-quote p { margin: 0; font-size: clamp(1.35rem, 3.2vw, 1.9rem); line-height: 1.25; font-weight: 800; letter-spacing: -0.01em; }
 .rd-lead-quote .rd-quote-en { font-size: 1rem; font-weight: 500; }
 .rd-lead-title { margin: 0 0 6px; font-size: 1.12rem; font-weight: 800; }
-.rd-lead-by { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; color: var(--text-secondary); font-size: 0.9rem; }
+.rd-lead-by { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; margin: 0 0 10px; color: var(--text-secondary); font-size: 0.9rem; }
 .rd-lead-by time { color: var(--text-muted); }
 
 /* Stream by stream */
@@ -226,6 +236,8 @@ a.rd-use:hover b { color: var(--accent); }
   .rd-issue-head { padding: 12px 13px 10px; }
   .rd-briefs { padding: 2px 13px; }
   .rd-brief { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .rd-brief-when { display: flex; align-items: center; gap: 10px; }   /* the number beside the moment, not under it */
+  .rd-brief-when .rd-seen { margin-top: 0; }
   .rd-issue-foot { padding: 10px 13px; }
   .rd-take-who { display: none; }
   .rd-h3 { font-size: 1.08rem; }
@@ -315,6 +327,7 @@ a.rd-use:hover b { color: var(--accent); }
 .rd-mini { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-top: 1px dashed var(--border); }
 .rd-mini:first-child { border-top: 0; }
 .rd-mini-title { flex: 1; min-width: 0; font-size: 0.94rem; font-weight: 700; }
+.rd-mini .rd-seen { flex: none; font-size: 0.78rem; color: var(--text-muted); white-space: nowrap; }
 .rd-fold { margin: 6px 0 0; }
 .rd-fold-btn { display: block; width: 100%; margin-top: 6px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border);
   background: var(--bg-tertiary); color: var(--text-primary); font: inherit; font-size: 0.88rem; font-weight: 700; cursor: pointer; }
@@ -372,7 +385,7 @@ body.rd-sheet-open { overflow: hidden; }
   .rd-active-chip { padding: 6px 6px 6px 12px; }
   .rd-active-x { width: 32px; height: 32px; }
   .rd-sheet { max-height: 92vh; }
-  .rd-compact-top time { margin-left: 0; }
+  .rd-compact-top time, .rd-compact-top .rd-when { margin-left: 0; }
   .rd-mini { flex-wrap: wrap; }
 }
 
@@ -458,6 +471,7 @@ body.rd-sheet-open { overflow: hidden; }
     /* A linked face only: a face inside another link (the rails) is not a target and keeps its size. */
     #rundown-root a.rd-av { min-width: 44px; min-height: 44px; }
     #rundown-root .rd-user { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; }
+    #rundown-root .rd-issue-meta .rd-user, #rundown-root .rd-ep-who .rd-by .rd-user, #rundown-root .rd-lead-by .rd-user { display: block; line-height: 44px; }
     #rundown-root .rd-speak { width: 44px; height: 44px; }
     #rundown-root .rd-react-btn { min-height: 44px; min-width: 44px; }
     #rundown-root .rd-watch { min-height: 44px; }
@@ -509,6 +523,7 @@ body.rd-sheet-open { overflow: hidden; }
 #rundown-root .rd-compact-top .rd-av { width: 28px; height: 28px; }
 #rundown-root .rd-compact-top .rd-chip { padding: 2px 8px; font-size: .75rem; }
 #rundown-root .rd-compact-top time { color: var(--text-muted); font-size: .78rem; white-space: nowrap; }
+#rundown-root .rd-compact-top .rd-when { font-size: .78rem; }
 #rundown-root .rd-compact-top .rd-watch { margin-left: auto; font-size: .78rem; white-space: nowrap; }
 #rundown-root .rd-take .rd-card-foot { justify-content: flex-start; margin-top: 7px; padding: 0; border: 0; }
 #rundown-root .rd-take .rd-card-foot:has(.rd-react-used:empty):not(:has(.rd-own-x)) { height: 0; margin: 0; }

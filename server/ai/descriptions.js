@@ -178,19 +178,6 @@ function buildVtt(cues) {
     return lines.join('\n');
 }
 
-/**
- * The VOD's timeline rows in stream time: its linked timeline or the stream's own. The two are views of the same
- * audio and either can be the more complete (late-transcribed spool rows land after the vod.ready link). Take the
- * one with more speech, exactly as the transcript endpoint does, so a cue never talks over a line only one view knows.
- */
-async function vodTimeline(vod) {
-    let linked = [], streamRows = [];
-    try { linked = await db.getTimelineByVod(vod.id) || []; } catch { linked = []; }
-    try { streamRows = await db.getTimeline(Number(vod.stream_id), { limit: 20000 }) || []; } catch { streamRows = []; }
-    const spoken = (list) => list.reduce((n, r) => n + (r.kind === 'speech' ? String(r.text || '').trim().length : 0), 0);
-    return spoken(linked) >= spoken(streamRows) && linked.length ? linked : streamRows;
-}
-
 /** A timing value, or null when the row has none (Number(null) would read as second 0). */
 function timeOf(v) {
     if (v == null || String(v).trim() === '') return null;
@@ -232,25 +219,68 @@ async function vodSpeech(vod, { mapping } = {}) {
     return vodTime.spansInVodTime(vod, spans, map);
 }
 
-/** The VOD's rows in its own time: speech from its linked timeline (or the stream's), scene notes from the stream. */
+/**
+ * The VOD's description track: scene notes from the stream, placed between its speech, all in the VOD's own time.
+ * The speech is vodSpeech's: both ends of each line moved by one clock mapping and clipped to its part, which the
+ * notes move by too, and each cue is placed inside the recorded segment its note played in (across a join the video
+ * jumps to another moment of the stream). (Moving only the start left each line's end in stream time, so on a later
+ * part of a stream, or after a join, a line ran on past where it stopped and hid the silences a description is told in.)
+ * '' (no track) whenever the speech is not known: a failed read, a line with no end, a mapping that cannot place
+ * it, or audio still waiting for the transcriber. A description is never placed as if nobody spoke.
+ */
 async function vodVtt(vod) {
     if (!vod || vod.stream_id == null) return '';
     const streamId = Number(vod.stream_id);
-    const rows = await vodTimeline(vod);
-    let memories = [];
-    try { memories = await db.getStreamMemories(streamId) || []; } catch { memories = []; }
-    const duration = Number(vod.duration_seconds || vod.duration) || (rows.concat(memories.map((m) => ({ start_sec: m.offset_seconds }))).reduce((max, r) => Math.max(max, Number(r.start_sec || r.offset_seconds) || 0), 0) + 10);
-    if (!memories.length || !(duration > 0)) return '';
-    const { inVodTime } = require('../media-proxy/vod-time');
-    let shiftedRows = rows;
-    let shiftedNotes = memories;
-    try {
-        shiftedRows = await inVodTime(vod, rows, 'start_sec', { round: false });
-        shiftedNotes = await inVodTime(vod, memories.map((m) => ({ ...m, at: Number(m.offset_seconds) || 0 })), 'at', { round: false });
-    } catch { /* a broken part lookup: keep stream time rather than lose the track */ }
-    const speech = shiftedRows.filter((r) => r.kind === 'speech').map((r) => ({ start: r.start_sec, end: r.end_sec }));
-    const notes = shiftedNotes.filter((m) => Number(m.offset_seconds) >= 0).map((m) => ({ at: m.at != null ? m.at : m.offset_seconds, text: m.description }));
-    return buildVtt(cueList(notes, speech, duration));
+    // A failed read of the notes, or audio still waiting for the transcriber: the speech (or what to describe) is not
+    // all known, so no track rather than one placed as if nobody spoke.
+    let memories;
+    try { memories = await db.getStreamMemories(streamId) || []; } catch { return ''; }
+    if (!memories.length) return '';
+    if (require('./stream-audio').hasPendingAudio(streamId)) return '';
+    const { resolveMapping, vodSegments } = require('../media-proxy/vod-time');
+    // ONE clock for the notes, the speech and the placement (Live review). A lookup that fails
+    // answers no track (the player asks again): stream time on a part VOD is minutes off.
+    let clock;
+    try { clock = await resolveMapping(vod, { strict: true }); } catch { return ''; }
+    const segments = vodSegments(vod, clock);
+    if (!segments.length) return '';
+    // Notes are instants: each lands in the one segment that played it (half-open; a note in a
+    // gap or past the end of the file is in none).
+    const notes = [];
+    for (const m of memories) {
+        const at = Number(m.offset_seconds);
+        if (!Number.isFinite(at) || at < 0) continue;
+        const seg = segments.find((sg) => at >= sg.stream && at < sg.stream + (sg.end - sg.start));
+        if (seg) notes.push({ at: Math.round((seg.start + at - seg.stream) * 1000) / 1000, text: m.description });
+    }
+    // Speech is spans, vodSpeech's: both views of the audio, BOTH endpoints moved by this clock and cut at every cut.
+    // A start-only map left a part VOD's ends in stream time (silence read as speech: no track) and dropped a line
+    // that began before the part (a description over the person). A part with no offset has no segment, so no cue is
+    // placed there and its speech is not needed. Speech that is not known (a failed or capped read, a line with no
+    // end, a clock that cannot place it) is never silence: no track.
+    const speech = await vodSpeech(vod, { mapping: clock.parts ? { parts: clock.parts.filter((pt) => pt.stream_offset_sec != null) } : clock });
+    if (speech == null) return '';
+    // An explicit note anywhere in this video: no track at all (cueList's rule, over every part).
+    if (notes.some((n) => isExplicit(plainText(n.text)))) return '';
+    // Each cue is placed inside its own segment, so none crosses a cut or the end of the file.
+    const fallbackEnd = notes.concat(speech.map((sp) => ({ at: sp.end }))).reduce((max, n) => Math.max(max, Number(n.at) || 0), 0) + 10;
+    const seen = new Set();
+    const cues = [];
+    for (const seg of segments) {
+        const end = Number.isFinite(seg.end) ? seg.end : Math.max(seg.start, fallbackEnd);
+        const local = (t) => t - seg.start;
+        const segNotes = notes.filter((n) => n.at >= seg.start && n.at < end).map((n) => ({ at: local(n.at), text: n.text }));
+        if (!segNotes.length) continue;
+        const segSpeech = speech.filter((sp) => sp.end > seg.start && sp.start < end)
+            .map((sp) => ({ start: local(Math.max(sp.start, seg.start)), end: local(Math.min(sp.end, end)) }));
+        for (const c of cueList(segNotes, segSpeech, end - seg.start)) {
+            const key = c.text.toLowerCase();
+            if (seen.has(key) || cues.length >= 120) continue;
+            seen.add(key);
+            cues.push({ start: Math.round((c.start + seg.start) * 1000) / 1000, end: Math.round((c.end + seg.start) * 1000) / 1000, text: c.text });
+        }
+    }
+    return buildVtt(cues);
 }
 
 /** A clip's window of its source stream, in the clip's own time. */
@@ -260,14 +290,27 @@ async function clipVtt(clip) {
     const end = Number(clip.end_time) || (start + (Number(clip.duration_seconds) || 0));
     const duration = Number(clip.duration_seconds) || Math.max(0, end - start);
     if (!(duration > 0)) return '';
-    let rows = [];
-    let memories = [];
-    try { rows = await db.getTimeline(Number(clip.stream_id), { limit: 20000 }) || []; } catch { rows = []; }
-    try { memories = await db.getStreamMemories(Number(clip.stream_id)) || []; } catch { memories = []; }
+    const streamId = Number(clip.stream_id);
+    let memories;
+    try { memories = await db.getStreamMemories(streamId) || []; } catch { return ''; }
     if (!memories.length) return '';
-    const speech = rows
-        .filter((r) => r.kind === 'speech' && Number(r.start_sec) <= end + 1 && Number(r.end_sec == null ? r.start_sec : r.end_sec) >= start - 1)
-        .map((r) => ({ start: Math.max(0, Number(r.start_sec) - start), end: Math.max(0, Number(r.end_sec == null ? r.start_sec + 2 : r.end_sec) - start) }));
+    // The speech is not known, so no track (vodSpeech asks the same): audio still waiting for the transcriber, a read
+    // that failed (strict: getTimeline otherwise answers [] for a failed query) or reached its cap before the clip's
+    // end, or a spoken line up to the clip's end with no start or end. Only speech is read, up to the clip's end, so
+    // a long stream's other rows cannot fill the cap ahead of the clip's own lines.
+    if (require('./stream-audio').hasPendingAudio(streamId)) return '';
+    const CAP = 20000;
+    let rows;
+    try { rows = await db.getTimeline(streamId, { kind: 'speech', to: end + 1, limit: CAP, strict: true }) || []; } catch { return ''; }
+    if (rows.length >= CAP) return '';
+    const speech = [];
+    for (const r of rows) {
+        const s = timeOf(r.start_sec), e = timeOf(r.end_sec);
+        if (s == null || e == null || e < s) return '';
+        // A line that ends where it starts was still said: the shortest line, as vodSpeech takes it, not "unknown".
+        const e2 = Math.max(e, s + MIN_SPEECH_SEC);
+        if (s <= end + 1 && e2 >= start - 1) speech.push({ start: Math.max(0, s - start), end: Math.max(0, e2 - start) });
+    }
     const notes = memories
         .filter((m) => Number(m.offset_seconds) >= start - 1 && Number(m.offset_seconds) <= end + 1)
         .map((m) => ({ at: Math.max(0, Number(m.offset_seconds) - start), text: m.description }));

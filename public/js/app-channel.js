@@ -852,7 +852,7 @@ function _channelPasteCardHTML(p, canManage) {
     const thumb = (isShot && p.screenshot_url)
         ? `<div class="ch-paste-thumb"><img src="${esc(p.screenshot_url)}" alt="" loading="lazy"></div>`
         : `<div class="ch-paste-thumb ch-paste-thumb-icon"><i class="fa-solid ${isShot ? 'fa-image' : 'fa-code'}"></i></div>`;
-    return `<a class="ch-paste-card" href="${esc(pasteHref(p.slug))}">
+    return `<a class="ch-paste-card" href="${esc(pasteHref(p.slug))}"${pasteViewAttr(p)}>
         ${thumb}
         <div class="ch-paste-info">
             <div class="ch-paste-title">${esc(p.title || 'Untitled')} ${vis}</div>
@@ -3327,12 +3327,88 @@ function _applyBotEmbed(botEmbed, username) {
     const cardSwitch = document.getElementById('ch-bot-card-switch');
     const tabs = document.getElementById('ch-bot-tabs');
     const openLink = document.getElementById('ch-bot-open');
+    const presenceRow = document.getElementById('ch-bot-offline-row');
+    const presenceName = document.getElementById('ch-bot-offline-name');
+    const presenceText = document.getElementById('ch-bot-offline-status');
+    const lastOnline = document.getElementById('ch-bot-last-online');
+    const presenceButton = document.getElementById('ch-bot-offline-show');
     const pageEl = document.getElementById('page-channel');
     // A phone held upright: the full panel shares the chat's place behind two tabs, and the default is a row.
     const phoneMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 768px) and (orientation: portrait)') : null;
     const player = document.getElementById('video-container');
     const robotId = botEmbed && botEmbed.robot_id ? botEmbed.robot_id : null;
     _applyBotEmbed.robotNow = robotId;
+    const visitKey = robotId && botEmbed.url ? `${username}|${robotId}|${botEmbed.url}` : null;
+    if (_applyBotEmbed.presenceVisit && _applyBotEmbed.presenceVisit.key !== visitKey) {
+        _applyBotEmbed.presenceVisit.stop(); _applyBotEmbed.presenceVisit = null;
+    }
+    const visitOf = () => _applyBotEmbed.presenceVisit && _applyBotEmbed.presenceVisit.key === visitKey ? _applyBotEmbed.presenceVisit : null;
+    // A visit Bot refused keeps its place (so a redraw does not start watching again) but shows nothing it saw before.
+    const presenceState = () => { const visit = visitOf(); return visit && !visit.refused ? visit.availability.state() : null; };
+    // Only the confirmed status and observed last-online time belong in the row. Missing or refused status is not offline.
+    function presenceUI() {
+        if (!presenceRow) return;
+        const state = presenceState(), folded = !!(state && state.collapsed);
+        const visible = !!(robotId && state && (state.online === false || folded));
+        presenceRow.hidden = !visible;
+        if (pageEl && pageEl.classList) pageEl.classList.toggle('ch-bot-presence-row', visible);
+        if (section && section.classList) {
+            section.classList.toggle('ch-bot-offline-folded', folded);
+            section.setAttribute('aria-labelledby', folded ? 'ch-bot-offline-name' : 'ch-bot-heading');
+        }
+        if (!visible) return;
+        const name = botEmbed && (botEmbed.robot_name || botEmbed.name);
+        if (presenceName) presenceName.textContent = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : 'Robot';
+        if (presenceText) presenceText.textContent = state.online === true ? 'online' : state.online === false ? 'offline' : 'Status unavailable';
+        if (lastOnline) {
+            const known = state.online === false && state.lastOnlineAt != null;
+            lastOnline.hidden = !known;
+            if (known) {
+                const at = new Date(state.lastOnlineAt);
+                lastOnline.dateTime = at.toISOString();
+                lastOnline.textContent = `Last seen ${at.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
+            }
+        }
+        if (presenceButton) {
+            const expanded = !folded && _applyBotEmbed.mode !== 'hidden';
+            presenceButton.setAttribute('aria-expanded', String(expanded));
+            presenceButton.textContent = expanded ? 'Hide' : 'Show';
+        }
+    }
+    _applyBotEmbed.presenceUI = presenceUI;
+    function animateOpening(from) {
+        if (!section || !section.animate || !(from > 0) || document.documentElement.dataset.ovMotion === 'off' ||
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        const to = section.getBoundingClientRect().height;
+        if (to <= from + 1) return;
+        if (section._botOpening) section._botOpening.cancel();
+        section._botOpening = section.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: 240, easing: 'ease-out' });
+    }
+    function ensurePresence() {
+        if (!visitKey || !presenceRow || typeof BotEmbed.createAvailability !== 'function' || typeof BotEmbed.watchStatus !== 'function') return;
+        if (visitOf()) return;
+        const availability = BotEmbed.createAvailability({ onChange(before, after) {
+            if (visitOf() !== visit || visit.refused) return;
+            if (before.collapsed !== after.collapsed || before.forcePanel !== after.forcePanel) {
+                const from = section && section.getBoundingClientRect ? section.getBoundingClientRect().height : 0;
+                if (after.forcePanel) _applyBotEmbed.tab = 'robot';
+                _applyBotEmbed.render();
+                if (before.collapsed && !after.collapsed) animateOpening(from);
+            } else if (_applyBotEmbed.presenceUI) _applyBotEmbed.presenceUI();
+        } });
+        const visit = { key: visitKey, availability, watchStop: null, refused: false,
+            stop() { availability.stop(); if (this.watchStop) this.watchStop(); } };
+        _applyBotEmbed.presenceVisit = visit;
+        visit.watchStop = BotEmbed.watchStatus(botEmbed, { win: window, onStatus: (online) => availability.update(online),
+            onUnavailable: (reason) => availability.unavailable(reason) });
+    }
+    if (presenceButton && presenceButton.dataset.bound !== '1') {
+        presenceButton.dataset.bound = '1';
+        presenceButton.addEventListener('click', () => {
+            const visit = _applyBotEmbed.presenceVisit;
+            if (visit && !visit.refused) visit.availability.toggle(presenceButton.getAttribute('aria-expanded') !== 'true');
+        });
+    }
     // Another robot (or none): its stage says again whether it has a game.
     if (slot && slot.classList && _applyBotEmbed.stageGame !== robotId) slot.classList.remove('is-stage-game');
     { const v = document.getElementById('video-container'); if (v && v.classList) v.classList.remove('is-stage-idle'); }   // a new frame starts awake
@@ -3383,6 +3459,8 @@ function _applyBotEmbed(botEmbed, username) {
                 },
                 onRefused: () => {
                     if (currentUser && currentUser.username === username) return;
+                    const visit = visitOf(); if (visit) { visit.refused = true; visit.stop(); }
+                    presenceUI();
                     stopFrame();
                     clear(slot); clear(box);
                     if (slot) slot.hidden = true;
@@ -3556,11 +3634,14 @@ function _applyBotEmbed(botEmbed, username) {
         // A robot whose stage has a game (Shrimp Quest, 12-03) is played over the video: that is where it starts for a
         // viewer who has not chosen where the controls go. Their own choice still wins, and is never written for them.
         if (!stored && mode === 'panel' && _applyBotEmbed.stageGame === robotId) mode = 'overlay';
+        const state = presenceState(), folded = !!(state && state.collapsed);
+        if (state && state.forcePanel) mode = 'panel';
+        if (folded) mode = 'hidden';
         _applyBotEmbed.mode = mode;
         _applyBotEmbed.frame = null;
         _applyBotEmbed.botEmbed = botEmbed;
         if (switchWrap) switchWrap.hidden = !robotId;
-        if (cardBar) cardBar.hidden = !robotId;
+        if (cardBar) cardBar.hidden = !robotId || folded;
         if (openLink && botEmbed && typeof botEmbed.url === 'string') openLink.href = botEmbed.url.replace(/\/embed$/, '');
         if (mode !== 'window') closeWindow();
         if (mode === 'window') {
@@ -3597,11 +3678,13 @@ function _applyBotEmbed(botEmbed, username) {
             if (slot) slot.hidden = true;
             if (section) section.hidden = !robotId;
         }
-        pageClasses(mode);
+        pageClasses(folded ? null : mode);
         sync(mode);
+        presenceUI();
     }
     function choose(mode, persist = true) {
         if (typeof BotEmbed === 'undefined' || !BotEmbed.validView(mode)) return;
+        const visit = visitOf(); if (persist && visit) visit.availability.select(mode);
         if (persist && robotId && BotEmbed.writeChoice) BotEmbed.writeChoice(window, username, robotId, mode);
         if (mode === 'panel') setTab('robot');   // asked for the panel: show it, on a phone too
         closeMenu();
@@ -3688,8 +3771,13 @@ function _applyBotEmbed(botEmbed, username) {
 
     const show = () => {
         if (typeof BotEmbed === 'undefined') return;
+        ensurePresence();
         render();
         if (window.ov) ov.scope().onDispose(() => {
+            const visit = visitOf(); if (visit) { visit.stop(); _applyBotEmbed.presenceVisit = null; }
+            if (presenceRow) presenceRow.hidden = true;
+            if (pageEl && pageEl.classList) pageEl.classList.remove('ch-bot-presence-row');
+            if (section && section._botOpening) { section._botOpening.cancel(); section._botOpening = null; }
             stopFrame();
             closeWindow();
             clear(slot);
