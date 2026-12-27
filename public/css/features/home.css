@@ -1929,6 +1929,16 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-tagline > span { display: block; align-content: center; }
 .hero-tagline > [hidden], .hero-tagline .is-standby { display: none; }
 .hero-rotate { color: var(--accent-light); }
+/* The words while they turn (app-home.js _heroTurn): copies over the line, never in the flow. */
+.hero .hero-tagline, .hero-say { position: relative; }
+.hero .hero-ghost { position: absolute; margin: 0; pointer-events: none; --hw: var(--text-primary); }
+.hero-ghost .hero-rotate { --hw: var(--accent-light); }
+#page-home .hero .hero-ghost .hero-activity[data-compact] { font-size: .68em; }
+.hero-w {
+    display: inline-block; padding: 0 .04em .16em; margin: 0 -.04em -.16em; will-change: transform, opacity, filter;
+    color: transparent; -webkit-background-clip: text; background-clip: text; background-repeat: no-repeat;
+    background-image: linear-gradient(100deg, var(--hw) 42%, color-mix(in oklab, var(--accent-light) 45%, #fff) 50%, var(--hw) 58%); background-size: 300% 100%; background-position: 100% 0;
+}
 .hero-say {
     display: grid; grid-template-rows: minmax(2.6em, auto) 24px; align-items: center;
     font-size: .9375rem; margin: 0 auto 16px; max-width: 56ch;

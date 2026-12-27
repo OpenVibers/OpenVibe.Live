@@ -214,6 +214,49 @@ function _reserveHeroCopy(copy) {
     }
 }
 
+// The headline and the line under it turn word by word (12-26, the owner: "make this way more animated/effects in a smooth
+// seamless way"): the old words lift and dissolve, the new ones rise into focus, and a glint runs over them. Both are drawn
+// by copies laid over the line; the line itself holds its words, its place and its name for a screen reader all the while.
+function _heroGhost(line) {
+    const ghost = line.cloneNode(true), words = [];
+    ghost.removeAttribute('id'); ghost.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+    ghost.classList.add('hero-ghost'); ghost.setAttribute('aria-hidden', 'true'); ghost.inert = true;
+    Object.assign(ghost.style, { left: `${line.offsetLeft}px`, top: `${line.offsetTop}px`, width: `${line.offsetWidth}px`, height: `${line.offsetHeight}px` });
+    const walk = document.createTreeWalker(ghost, NodeFilter.SHOW_TEXT), texts = [];
+    while (walk.nextNode()) texts.push(walk.currentNode);
+    for (const text of texts) {
+        text.replaceWith(...text.data.split(/(\s+)/).filter(Boolean).map((part) => {
+            if (!part.trim()) return document.createTextNode(part);
+            const word = document.createElement('span');
+            word.className = 'hero-w'; word.textContent = part; words.push(word);
+            return word;
+        }));
+    }
+    return { ghost, words };
+}
+function _heroTurn(line, change, { rise, blur, step }) {
+    const was = _heroGhost(line);
+    change();
+    const now = _heroGhost(line), moves = [], place = line.parentElement;
+    place.append(was.ghost, now.ghost);
+    was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: `translateY(-${rise}em)`, filter: `blur(${blur}px)` }],
+        { duration: 280, delay: i * step * .3, easing: 'cubic-bezier(.4,0,.8,.5)', fill: 'both' })));
+    now.words.forEach((w, i) => {
+        moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)`, filter: `blur(${blur}px)` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
+            { duration: 640, delay: 230 + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
+        moves.push(w.animate([{ backgroundPosition: '100% 0' }, { backgroundPosition: '0% 0' }], { duration: 820, delay: 560 + i * step * 1.3, easing: 'ease-in-out', fill: 'both' }));
+    });
+    const all = 560 + now.words.length * step * 1.3 + 820, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
+    let over = false;
+    const end = () => {
+        if (over) return;
+        over = true;
+        hold.cancel(); moves.forEach((m) => m.cancel()); was.ghost.remove(); now.ghost.remove();
+    };
+    hold.onfinish = end;
+    return { cancel: end };
+}
+
 function _stopHeroCopyTimers(copy) {
     for (const track of copy.tracks) {
         clearInterval(track.timer);
@@ -244,21 +287,15 @@ function _syncHeroCopy(view) {
         const timer = track.timer = setInterval(function rotateHeroCopy() {
             if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden) return;
             track.index = (track.index + 1) % track.values.length;
-            const actNode = track === copy.audience ? document.getElementById('hero-activity') : null, actWas = actNode?.textContent;
-            track.show(track.values[track.index]);
-            // There's no blank frame preceding a word change. Calm rotates half as often
-            // without fades; Off and Pause remove both clocks.
-            if (!calm) {
-                track.animation?.cancel();
-                // 12-19: the audience and its activity roll up into place like a slot; the quip rises a little
-                const roll = track === copy.audience;
-                const frames = roll
-                    ? [{ opacity: .8, transform: 'translateY(.12em)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
-                    : [{ opacity: .8, transform: 'translateY(3px)' }, { opacity: track.opacity, transform: 'none' }];
-                const timing = { duration: roll ? 460 : 380, easing: 'cubic-bezier(.2,.8,.2,1)' };
-                track.animation = track.node.animate?.(frames, timing);
-                if (actNode && actNode.textContent !== actWas) actNode.animate?.(frames, { ...timing, delay: 40 });   // only a new word rolls
-            }
+            const change = () => track.show(track.values[track.index]);
+            track.animation?.cancel();
+            track.animation = null;
+            const head = track === copy.audience, line = head ? copy.generated : track.node;
+            // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
+            // Pause remove both clocks. A headline nobody has in view just changes.
+            const box = line?.getBoundingClientRect();
+            if (calm || !line?.animate || line.hidden || !box.height || box.bottom < 0 || box.top > innerHeight) { change(); return; }
+            track.animation = _heroTurn(line, change, head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 });
         }, track.interval * (calm ? 2 : 1));
     }
     if (copy.tracks.some(t => t.node && t.kept !== t.values)) _reserveHeroCopy(copy);
@@ -272,9 +309,9 @@ function _syncHeroCopy(view) {
 function _mountHeroCopy(view) {
     const find = id => view.page.querySelector('#' + id);
     const none = [];
-    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: none, kept: none, index: 0 });
-    const audience = track('hero-rotate', 3000, 1);
-    const quip = track('hero-quip', 5000, .92);
+    const track = (id, interval) => ({ node: find(id), interval, values: none, kept: none, index: 0 });
+    const audience = track('hero-rotate', 5200);
+    const quip = track('hero-quip', 6800);
     const copy = view.copy = {
         audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
