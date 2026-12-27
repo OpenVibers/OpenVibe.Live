@@ -199,7 +199,7 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
         // A label alone, another room's line, a gone line, an account's or a relay's line: nothing is banned.
         r = await call('/api/mod/stream-ban', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM' });
         assert.strictEqual(r.status, 400, r.text);
-        assert.strictEqual(r.json.error, 'Guest-7Q4KM is a guest label: act on it from one of its lines (message_id)');
+        assert.strictEqual(r.json.error, 'Guest-7Q4KM is an anon label: act on it from one of its lines (message_id)');
         r = await call('/api/mod/stream-ban', gmod, { stream_id: s1, anon_id: 'Guest-AB12C', message_id: 112 });
         assert.strictEqual(r.status, 409, r.text);
         assert.strictEqual(r.json.error, 'That line of Guest-AB12C was said in another room');
@@ -221,7 +221,7 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
         r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM', message_id: 101 });
         assert.strictEqual(r.status, 200, r.text);
         assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: 'anon9', stream_id: s1, deleted_by: host1 });
-        assert.strictEqual(r.json.message, 'Deleted 2 message(s) from guest Guest-7Q4KM');
+        assert.strictEqual(r.json.message, 'Deleted 2 message(s) from anon Guest-7Q4KM');
         assert.ok(!r.text.includes('anon9'));
         assert.strictEqual(audited.pop().details.target, 'anon anon9', 'the audit names the anon id');
 

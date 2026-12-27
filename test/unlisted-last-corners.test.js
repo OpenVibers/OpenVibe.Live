@@ -79,7 +79,8 @@ const db = require('../server/db/database');
             };
             vm.createContext(ctx);
             vm.runInContext(`var currentChannelUsername = null, channelVodsPageByUser = {}, channelClipsPageByUser = {}, currentChannelVodFilter = null,
-                currentChannelVodOrder = 'newest', _popularAhead = null, CHANNEL_VODS_PAGE_SIZE = 12, CHANNEL_CLIPS_PAGE_SIZE = 12;
+                currentChannelVodOrder = 'newest', _popularAhead = null, CHANNEL_VODS_PAGE_SIZE = 12, CHANNEL_CLIPS_PAGE_SIZE = 12,
+                _channelVisit = 0, _clipsOfList = null, _aiClipList = null;
                 ${['_takeEarly', '_profileSubject', '_channelRecordKey', '_slotAsk', 'loadChannelPage'].map((n) => fnText(src, n)).join('\n')}
                 this.load = loadChannelPage;`, ctx);
             const lastAsk = () => asked.filter((p) => !p.endsWith('/popular')).pop();

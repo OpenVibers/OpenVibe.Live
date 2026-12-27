@@ -141,6 +141,7 @@ function channelPath(username, managedStreamIdOrSlug = null) {
     once if the sized copy fails (Media answers 404 for an object it cannot resize). */
 function ovImgW(url, w) {
     const s = String(url || '');
+    if (/^\/api\/rundown\/e\/[1-9]\d{0,11}\/picture$/.test(s)) return `${s}?w=${w}`;
     return /^https:\/\/openvibe\.media\/o\/med_[0-9A-Za-z]+$/.test(s) ? `${s}?w=${w}` : s;
 }
 const OV_IMG_RETRY = 'if(this.dataset.full&&this.src!==this.dataset.full){this.src=this.dataset.full;return}';
@@ -2586,7 +2587,10 @@ function _selSyncAllBtns() {
     document.querySelectorAll('.sel-all-btn[data-sel-container]').forEach(btn => {
         const c = document.getElementById(btn.dataset.selContainer);
         const wraps = c ? [...c.querySelectorAll('.sel-card-wrap[data-sel-type]')] : [];
-        btn.style.display = (window._selCtx.enabled && wraps.length) ? '' : 'none';
+        const on = !!(window._selCtx.enabled && wraps.length);
+        btn.style.display = on ? '' : 'none';
+        // The channel's Manage menu shows only while it has a tool (a class, not :has(): channel-state-classes.test.js).
+        btn.closest('.ch-owner-tools')?.classList.toggle('has-tools', on);
         const allSel = wraps.length && wraps.every(w => window._sel[w.dataset.selType]?.has(w.dataset.selId));
         const span = btn.querySelector('.sel-all-label');
         if (span) span.textContent = allSel ? 'Deselect all' : 'Select all';
