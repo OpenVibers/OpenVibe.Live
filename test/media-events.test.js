@@ -27,6 +27,9 @@ const newEventId = () => {
     const db = require('../server/db/database');
     await db.initDb();
     const outcomes = require('../server/media-proxy/outcomes');
+    const media = require('../server/media-client');
+    const invalidated = [], originalForget = media._forgetObjectReads;
+    media._forgetObjectReads = ids => { invalidated.push(ids); return originalForget(ids); };
     const { signDelivery, signDeliveryHeaders } = require('openvibe-sdk/events');
 
     // Count Live's writes per outcome: a second application would show up here.
@@ -99,9 +102,18 @@ const newEventId = () => {
     const before = JSON.stringify(calls);
     const other = outcome('vod.ready', { id: 900, app_id: 'tools' });
     assert.strictEqual((await postEvent(other.envelope)).status, 204, 'another tenant');
+    const priorInvalidations = invalidated.length;
     const upload = outcome('object.uploaded', { id: 'med_01J0000000000000000000000Z' });
     upload.envelope.event_type = 'media.object.uploaded';
     assert.strictEqual((await postEvent(upload.envelope)).status, 204, 'object uploads');
+    const deleted = outcome('object.deleted', { id: 'med_01J0000000000000000000000Z', legacy_ref: 'legacy:live:vod:101' });
+    assert.strictEqual((await postEvent(deleted.envelope)).status, 204, 'object deletion invalidates without adding an outcome receipt');
+    assert.equal(invalidated.length, priorInvalidations + 2);
+    assert.ok(invalidated.at(-1).includes('med_01J0000000000000000000000Z'));
+    assert.ok(invalidated.at(-1).includes('legacy:live:vod:101'));
+    const otherObject = outcome('object.deleted', { id: 'med_01J0000000000000000000000Z', app_id: 'tools' });
+    assert.strictEqual((await postEvent(otherObject.envelope)).status, 204);
+    assert.equal(invalidated.length, priorInvalidations + 2, 'foreign tenant does not invalidate Live');
     const foreign = outcome('vod.ready', { id: 901 });
     foreign.envelope.source = 'tools';
     assert.strictEqual((await postEvent(foreign.envelope)).status, 204, 'not from Media');
@@ -109,8 +121,10 @@ const newEventId = () => {
 
     // ── Signatures.
     const f = outcome('vod.ready', { id: 105 });
+    const beforeRefusal = invalidated.length;
     assert.strictEqual((await postEvent(f.envelope, { v1Only: true })).status, 401, 'v1-only deliveries are refused');
     assert.strictEqual((await postEvent(f.envelope, { secret: 'x'.repeat(64) })).status, 401);
+    assert.equal(invalidated.length, beforeRefusal, 'unverified delivery cannot change the cache');
     delete process.env.MEDIA_EVENTS_SECRET;
     assert.strictEqual((await postEvent(f.envelope)).status, 503, 'no secret, no endpoint');
     assert.ok(!calls.vod.some(([id]) => id === 105));
@@ -119,6 +133,7 @@ const newEventId = () => {
     assert.strictEqual(st.consumer, outcomes.CONSUMER);
     assert.ok(st.applied >= 5 && st.duplicate >= 1, JSON.stringify(st));
 
+    media._forgetObjectReads = originalForget;
     db.setVodTranscriptStatus = realVod;
     db.setClipTranscriptStatus = realClip;
     console.error = origError;

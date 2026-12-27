@@ -110,7 +110,7 @@ router.get('/e/:streamId', optionalAuth, async (req, res) => {
     // callers gating on it fail closed instead of trusting a stale episode.
     const authority = req.query && req.query.fresh === '1';
     try {
-        const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req), fresh: authority });
+        const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req), fresh: authority, allowEmpty: true });
         if (!e) return res.status(404).json({ error: 'No such episode' });
         if (authority && e._freshProof) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
         else if (!authority) fresh(res);

@@ -184,5 +184,5 @@ Minimum `.env`: `BASE_URL`, `JWT_SECRET`, `OV_NETWORK_URL`, `OV_NETWORK_INTERNAL
 <!-- versions:start -->
 - openvibe-contracts: v0.511.0
 - openvibe-sdk: v0.256.0
-- openvibe-shared: v4.533.0
+- openvibe-shared: v4.537.0
 <!-- versions:end -->

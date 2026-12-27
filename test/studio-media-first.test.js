@@ -124,7 +124,7 @@ const SRC = [
     devices.match(/const GL_SCREEN_INSTEAD = '[^']+';/)[0],
     extract(state, 'createStreamState'),
     extract(bc, '_goLiveMark'), extract(bc, '_goLiveDiag'), extract(bc, '_goLiveErrorWords'),
-    extract(bc, '_cameraAnswerIsFinal'), extract(bc, '_cameraAnswerIsBusy'), extract(bc, 'buildAudioConstraints'),
+    extract(bc, '_cameraAnswerIsFinal'), extract(bc, '_cameraAnswerIsBusy'), extract(bc, '_bcSoundWishes'), extract(bc, 'buildAudioConstraints'),
     extract(bc, 'captureMediaInto'), extract(bc, 'captureScreenCameraOverlay'),
     extract(bc, '_bcProbeHasFrame'), extract(bc, '_bcCloseFrameProbe'), extract(bc, '_bcOpenFrameProbe'),
     extract(bc, '_bcTrackHasFrames'), extract(bc, '_bcMediaVerdict'), extract(bc, '_bcVerdictAccepted'),

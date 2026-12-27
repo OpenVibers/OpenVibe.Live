@@ -24,6 +24,7 @@
 'use strict';
 
 const { createServiceTokenClient } = require('openvibe-sdk/auth');
+const { createObjectReadCache } = require('./media/object-read-cache');
 
 const MEDIA_URL = (process.env.MEDIA_URL || 'http://127.0.0.1:4100').replace(/\/+$/, '');
 const MEDIA_PUBLIC_URL = (process.env.MEDIA_PUBLIC_URL || 'https://openvibe.media').replace(/\/+$/, '');
@@ -103,7 +104,7 @@ function serviceTokens() {
 }
 
 /** Drop the cached service-token client (tests flip the OAuth env): the next call rebuilds it. */
-function _reset() { tokens = null; sharedReads.clear(); signedUrls.clear(); botViewsSeen.clear(); }
+function _reset() { tokens = null; sharedReads.clear(); objectReads.reset(); signedUrls.clear(); botViewsSeen.clear(); }
 
 /** Resolve a Live broadcast's existing Media recording, then read that canonical object's timeline. */
 async function getUtcTimeline(id, { actingUser = null, timeoutMs = 1500 } = {}) {
@@ -295,11 +296,34 @@ async function recordBotView(kind, id, agent, { fetchImpl = globalThis.fetch, no
 const SHARED_READ = /^\/(vods|clips)(\/[A-Za-z0-9_-]+)?$/;
 const SHARED_READ_MS = 10_000;
 const sharedReads = new Map();   // base + path + query → { at, promise }
-function _forgetSharedReads() { sharedReads.clear(); }
+const objectReads = createObjectReadCache({ appId: MEDIA_APP_ID, error: (...args) => new MediaApiError(...args) });
+function _forgetObjectReads(ids) { objectReads.forget(ids); sharedReads.clear(); }
+function _forgetSharedReads() { sharedReads.clear(); objectReads.forget(); }
+
+// Only exact object metadata in this client's namespace with its own service
+// scope belongs in the public cache. Viewer, custom-header and caller-deadline
+// reads retain their existing fresh per-caller request path.
+function objectRead(method, apiPath, opts) {
+    const { query, actingUser, headers, signal, base = API_BASE, fresh = false, timeoutMs = 30000 } = opts;
+    const match = /^\/objects\/([^/?]+)$/.exec(apiPath);
+    if (!match || (base !== API_BASE && base !== API_V2_BASE)) return null;
+    const ownHeaders = !!(headers && Object.keys(headers).length);
+    if (_qs(query) || actingUser != null || signal || ownHeaders || !Number.isFinite(timeoutMs) || timeoutMs <= 0)
+        return objectReads.unshared(() => requestNow(method, apiPath, opts), !ownHeaders);
+    let id; try { id = decodeURIComponent(match[1]); } catch { return null; }
+    return objectReads.read({ key: base + apiPath, id, timeoutMs, fresh,
+        load: remaining => requestNow(method, apiPath, { ...opts, timeoutMs: remaining }) });
+}
 
 async function request(method, apiPath, opts = {}) {
     const { query, actingUser, headers, signal, base = API_BASE } = opts;
-    if (method !== 'GET') { sharedReads.clear(); _forgetSigned(apiPath); return requestNow(method, apiPath, opts); }
+    if (method !== 'GET') {
+        _forgetSharedReads(); _forgetSigned(apiPath);
+        try { return await requestNow(method, apiPath, opts); }
+        finally { _forgetSharedReads(); _forgetSigned(apiPath); } // reads during a write cannot survive its completion
+    }
+    const object = objectRead(method, apiPath, opts);
+    if (object) return object;
     // A caller with its own authority deadline must never reuse or populate a shared read.
     if (signal || actingUser || (headers && Object.keys(headers).length) || !SHARED_READ.test(apiPath)) return requestNow(method, apiPath, opts);
     const key = `${base}${apiPath}${_qs(query)}`;
@@ -379,9 +403,12 @@ async function requestNow(method, apiPath, { body, query, actingUser, headers = 
     let json = null;
     if (text) { try { json = JSON.parse(text); } catch { json = null; } }
     if (!res.ok) {
-        const msg = (json && (json.error || json.message)) || `Media API ${res.status} on ${method} ${apiPath}`;
-        const retryAfter = Number(res.headers.get('retry-after'));
-        throw new MediaApiError(msg, res.status, json, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null);
+        const msg = (json && (json.error || json.message || json.detail)) || `Media API ${res.status} on ${method} ${apiPath}`;
+        const header = res.headers.get('retry-after');
+        const seconds = header != null && /^\d+(?:\.\d+)?$/.test(String(header).trim()) ? Number(header) : NaN;
+        const date = header != null && /[a-z]{3}/i.test(header) ? Date.parse(header) : NaN;
+        const retryAfter = Number.isFinite(seconds) ? seconds : Number.isFinite(date) ? Math.max(0, (date - Date.now()) / 1000) : null;
+        throw new MediaApiError(msg, res.status, json, retryAfter);
     }
     return json;
 }
@@ -859,6 +886,7 @@ async function proxy(req, res, apiPath, { actingUser, method, query, body } = {}
     // routes, so a stalled Media could accumulate stuck handlers until the process ran out.
     // Uploads legitimately take longer than reads, hence the two budgets.
     const isUpload = !['GET', 'HEAD'].includes(m);
+    if (isUpload) { _forgetSharedReads(); _forgetSigned(apiPath); }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), isUpload ? 120000 : 20000);
     opts.signal = ctrl.signal;
@@ -876,15 +904,17 @@ async function proxy(req, res, apiPath, { actingUser, method, query, body } = {}
     try {
         upstream = await fetch(url, opts);
     } catch (err) {
+        if (isUpload) { _forgetSharedReads(); _forgetSigned(apiPath); }
         cleanup();
         const aborted = err && (err.name === 'AbortError' || ctrl.signal.aborted);
         console.warn(`[MediaClient] proxy ${aborted ? 'timed out' : 'failed'} (${m} ${apiPath}):`, err.message);
         if (res.headersSent) return;
         return res.status(504).json({ error: aborted ? 'Media service timed out' : 'Media service unavailable' });
     }
+    if (isUpload) { _forgetSharedReads(); _forgetSigned(apiPath); }
     cleanup();
     res.status(upstream.status);
-    const passHeaders = ['content-type', 'cache-control', 'content-disposition', 'etag', 'x-robots-tag'];
+    const passHeaders = ['content-type', 'cache-control', 'content-disposition', 'etag', 'x-robots-tag', 'retry-after'];
     for (const h of passHeaders) {
         const v = upstream.headers.get(h);
         if (v) res.set(h, v);
@@ -911,7 +941,7 @@ module.exports = {
     signedMediaUrl, signedObjectUrl,
     MEDIA_URL, MEDIA_PUBLIC_URL, MEDIA_APP_ID,
     MediaApiError, isTemporaryRefusal, retryAfterSeconds,
-    request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,
+    request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, _forgetObjectReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,
     getUtcTimeline, UTC_TIMELINE_OBJECT_ID,
     // vods
     createVod, ingestRtmp, ingestMpegts, ingestRtpStart, ingestRtpStop, ingestStatus,

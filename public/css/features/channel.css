@@ -2883,3 +2883,18 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
     .dvr-recap-actions { flex: none; flex-wrap: nowrap; }
     .dvr-recap-actions button { flex: none; padding: 8px 12px; }
 }
+
+/* An explicitly offline robot takes one quiet row. The control panel's normal layout is otherwise unchanged. */
+.ch-bot-offline-row { display: flex; align-items: center; gap: 8px; min-height: 46px; padding: 0 8px 0 12px; color: var(--text-secondary); font-size: .82rem; line-height: 1.25; }
+.ch-bot-offline-row[hidden] { display: none !important; }
+.ch-bot-offline-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); font-weight: 650; }
+.ch-bot-offline-status { flex: none; white-space: nowrap; }
+.ch-bot-offline-row time { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.ch-bot-offline-row button { margin-left: auto; flex: none; min-height: 44px; min-width: 58px; padding: 0 12px; border: 0; background: transparent; color: var(--text-primary); font: inherit; font-weight: 650; border-radius: 8px; cursor: pointer; }
+.ch-bot-offline-row button:hover { background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
+.ch-bot-offline-row button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+#ch-bot-section.ch-bot-offline-folded { flex: none; }
+#ch-bot-section.ch-bot-offline-folded > #ch-bot-container, #ch-bot-section.ch-bot-offline-folded > .ch-bot-head { display: none !important; }
+@media (max-width: 768px) and (orientation: portrait) {
+    #page-channel.ch-is-live.ch-bot-presence-row .stream-layout:not(.has-vertical-video) #ch-bot-section.ch-bot-offline-folded:not([hidden]) { display: block !important; flex: none; margin: 0; }
+}
