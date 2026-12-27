@@ -549,7 +549,9 @@ async function eligibleTakes(userId, stream, { from = null, to, ids = null }) {
 
 // Every recording a take was written from. A take keeps only the FIRST recording of its lines (rundown/desk.js
 // keepSegments), so a take over a reconnect (a public part, then a private one) names the public part alone. Its own
-// speech lines (the desk's span: start - 1 to end + 1) say which parts it spans. A take with no line in its span
+// speech lines (the desk's span: start - 1 to end + 1) say which parts it spans. The desk compares each line's time
+// rounded to a tenth (nextStretch), so a line up to 0.05 s outside those bounds is in its span: the read takes 0.05 s
+// more on each side (a line more is one more recording to be public, never one less). A take with no line in its span
 // (the desk then fell back to its stretch's first recording) cannot be checked: it has no answer and stays out.
 // null = the read failed: no take.
 async function takeParts(stream, ids) {
@@ -559,7 +561,7 @@ async function takeParts(stream, ids) {
         SELECT rs.id, te.vod_id
         FROM rundown_segments rs
         JOIN stream_timeline_events te ON te.stream_id = rs.stream_id AND te.kind = 'speech'
-            AND te.start_sec >= rs.start_sec - 1 AND te.start_sec <= rs.end_sec + 1
+            AND te.start_sec >= rs.start_sec - 1.05 AND te.start_sec <= rs.end_sec + 1.05
         WHERE rs.stream_id = ? AND rs.id IN (${ids.map(() => '?').join(', ')})
     `, [stream.id, ...ids]).catch(() => null);
     if (!Array.isArray(rows)) return null;

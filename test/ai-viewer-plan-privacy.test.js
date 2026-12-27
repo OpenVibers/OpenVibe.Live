@@ -194,6 +194,17 @@ const director = require('../server/ai/viewers/director');
         assert.deepEqual(await takes(), [], 'a take with no speech line in its span cannot be checked: it stays out');
         await db.exec("UPDATE stream_timeline_events SET start_sec = 592 WHERE stream_id = 11");
         assert.deepEqual(await takes(), kept);
+        // The desk rounds each line's time to a tenth before it takes the span (rundown/desk.js nextStretch), so a line
+        // at 588.96 (read as 589.0) and one at 599.04 (599.0) are in the span of a take from 590 to 598: both are checked.
+        for (const [sec, vod] of [[588.96, 503], [599.04, 504]]) {
+            await db.query("INSERT INTO stream_timeline_events VALUES (11,'speech',$1,$2)", [sec, vod]);
+            vodState = { 500: 'public', [vod]: 'private' };
+            assert.deepEqual(await takes(), [], `a private line at ${sec}, inside the desk's rounded span, keeps the take out`);
+            vodState = { 500: 'public', [vod]: 'public' };
+            assert.deepEqual(await takes(), kept, `the line at ${sec} public: the take`);
+            await db.query('DELETE FROM stream_timeline_events WHERE vod_id = $1', [vod]);
+        }
+        vodState = { 500: 'public' };
         for (const audience of ['private', 'link', 'people', null]) {
             await db.query('UPDATE rundown_visibility SET vod_audience = $1', [audience]);
             assert.deepEqual(await takes(), [], `a recording heard as ${audience} hides it`);
