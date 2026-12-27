@@ -47,6 +47,8 @@ const vmCode = [
     slice("const _CHAT_CACHE_PREFIX", "/** A message's link cards"),
     slice('function _fadeRemoveMsg(', 'function removeUserMessagesFromDom('),
     slice('function _handleGlobalFeedMessage(', 'function _buildCrossfeedEl('),
+    // Its trim counts and drops rows past the Shared ov-scroll parts (the rail, "Jump to the end").
+    slice('/* ── Chat rows beside the Shared scroll parts ── */', '/* ── end of chat rows beside the Shared scroll parts ── */'),
     slice('function _renderChatHistoryData(', '// Render a single stream/channel history row'),
     // Both feeds pass every row through the deploy-notice filter (a person's line comes back as it is).
     slice('const _deployFiles = ', '/** Is this browser sending a live stream'),
@@ -149,4 +151,18 @@ assert.ok(until > 50e3 && until <= 61e3, `the live row comes down by the server'
 run('_renderChatHistoryData', { messages: [room(83, 'fetched, expired by this clock', { timestamp: stamp(-3600), auto_delete_at: stamp(-3540) })] },
     [feed(84, 'fetched Global row, expired by this clock', { timestamp: stamp(-3600), auto_delete_at: stamp(-3540) })]);
 assert.deepEqual([83, 84].map(shown), [0, 0]);
+// Global chat's list wears Shared ov-scroll (data-ov-scroll="overlay end"): its rail first and its "Jump to the end" last
+// are controls, not rows. The live feed's trim keeps 500 rows and takes the oldest row, never the rail or the Jump.
+messages.replaceChildren();
+messages.classList.add('ovs-host');
+const part = (cls) => { const el = document.createElement('div'); el.className = cls; return el; };
+messages.appendChild(part('ovs-rail'));
+for (let i = 0; i < 500; i++) { const row = part('chat-msg'); row.dataset.msgId = `t${i}`; messages.appendChild(row); }
+messages.appendChild(part('ovs-end'));
+run('_handleGlobalFeedMessage', feed(90, 'one past the cap', { timestamp: stamp(10) }));
+assert.equal(shown(90), 1);
+assert.equal(messages.querySelectorAll(':scope > .chat-msg').length, 500, 'the trim keeps 500 rows');
+assert.equal(shown('t0'), 0, 'the oldest row goes');
+assert.equal(messages.querySelectorAll(':scope > .ovs-rail, :scope > .ovs-end').length, 2, 'the rail and the Jump stay');
+messages.classList.remove('ovs-host');
 console.log('chat delivery scope: Global delete/purge/clear, room clear across pane/held/older/old and new caches, stale cache, normalized IDs, pending notice and expiry past hydration; socket rows expire by the server clock');
