@@ -720,8 +720,9 @@ router.get('/:id/agent-steps', optionalAuth, async (req, res) => {
         if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
         const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
+        if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         const row = await db.get('SELECT a.*, m.public_id, m.title FROM agent_streams a JOIN managed_streams m ON m.id = a.managed_stream_id WHERE a.vod_id = ?', [String(vod.id)]);
-        if (!row) return res.status(404).json({ error: 'No agent steps for this recording' });
+        if (!row) return res.json({ task: null, stream_id: null, steps: [] });
         const { stepView } = require('../agent-streams/steps');
         const rows = await db.all('SELECT * FROM agent_stream_steps WHERE managed_stream_id = ? ORDER BY at ASC, id ASC LIMIT 2000', [row.managed_stream_id]);
         const started = row.started_at ? new Date(row.started_at).getTime() : NaN;
@@ -731,7 +732,6 @@ router.get('/:id/agent-steps', optionalAuth, async (req, res) => {
             const step = stepView(r);
             return { ...step, offset_seconds: Math.max(0, (new Date(step.at).getTime() - started) / 1000 - offset) };
         }).filter((step) => Number.isFinite(step.offset_seconds));
-        if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         const task = typeof row.task === 'string' ? JSON.parse(row.task) : row.task;
         res.json({ task: task && task.title || row.title || vod.title, stream_id: row.public_id, steps });
     } catch (err) { mediaErr(res, err, 'Agent steps unavailable'); }
@@ -849,7 +849,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // consumers downstream (OpenVibe.Video) need the authoritative med_ id under the same
         // visibility gate this handler already applied. Fail-soft: absent when unresolvable.
         try {
-            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vod.id}`, { timeoutMs: 2000 });
+            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vod.id}`, { timeoutMs: 2000, fresh: Boolean(authority) });
             const oid = obj && (obj.id || obj.object_id);
             if (typeof oid === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(oid)) vod.object_id = oid;
         } catch { /* best-effort projection */ }

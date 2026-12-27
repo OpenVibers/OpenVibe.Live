@@ -138,6 +138,12 @@
                          panel are one; pop-out and hide are icons, not tabs). Hidden keeps this row. On a phone the row
                          steps aside: the Chat/Robot tabs are in the chat's header. -->
                     <section id="ch-bot-section" aria-labelledby="ch-bot-heading" hidden>
+                        <div class="ch-bot-offline-row" id="ch-bot-offline-row" hidden>
+                            <span class="ch-bot-offline-name" id="ch-bot-offline-name">Robot</span>
+                            <span class="ch-bot-offline-status" id="ch-bot-offline-status" role="status">offline</span>
+                            <time id="ch-bot-last-online" hidden></time>
+                            <button type="button" id="ch-bot-offline-show" aria-controls="ch-bot-container" aria-expanded="false">Show</button>
+                        </div>
                         <div class="ch-bot-head" id="ch-bot-card-bar" hidden>
                             <h3 id="ch-bot-heading">Robot</h3>
                             <div class="ch-bot-switch" id="ch-bot-card-switch" role="group" aria-label="Where the robot's controls go">
