@@ -66,10 +66,10 @@
         body.appendChild(host);
         const s = { host, origin: new URL(ORIGIN).origin, handle: null };
         s.handle = embed.mount(host, {
-            base: s.origin, path: '/', shell: 'channel', blend: true, keepRoom: true, token, wait: 'Opening Global',
+            base: s.origin, path: '/', shell: 'channel', blend: true, token, wait: 'Opening Global',
             opener: doc.getElementById('floating-chat-fab'),
             onSignin: () => { if (typeof doLogin === 'function') doLogin(); },
-            onReady: () => w.classList.add('is-chat-ready'),
+            onReady: () => { if (state === s) w.classList.add('is-chat-ready'); },
             onEscape: () => { if (typeof fcwMinimize === 'function') fcwMinimize(); },
             onFallback: (why) => { if (state !== s) return; failed = true; unmount(); console.info('[chat] OpenVibe.Chat window:', why, '- Live chat instead'); },
         });

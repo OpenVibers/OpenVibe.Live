@@ -56,6 +56,8 @@ function page({ ends = false } = {}) {
     p.mounts[0].o.onFallback('no answer');
     assert.ok(!p.widget.classList.contains('is-chat-app') && !p.body.kids.length && !p.heard.message, 'Live\'s own list is back');
     assert.strictEqual(p.chat.mount(), false, 'and is not taken away again on the next opening');
+    p.mounts[0].o.onReady(); assert.ok(!p.widget.classList.contains('is-chat-ready'), 'nor by a page that came up late');
+    assert.ok(!p.mounts[0].o.keepRoom, 'a browser that keeps no sign-in in a frame gets Live\'s list, not a room to read only');
 }
 {
     const p = page({ ends: true });
