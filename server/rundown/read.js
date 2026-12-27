@@ -77,10 +77,18 @@ const AUDIENCE_JOINS = (alias) => `LEFT JOIN shares sh ON sh.service = 'live' AN
  * Everyone (VISIBLE above, for an anonymous reader; no share row yet, the streamer's default decides). The desk asks
  * it before it sends, applies or falls back (server/rundown/desk.js); the pages ask it through PAGE_SHOWN.
  */
-const TAKE_SHOWN = (a) => `${a}.status = 'live'
-    AND ${KEPT(a)}
-    AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'
+const TAKE_SHOWN = (a) => `${TAKE_OWN_SHOWN(a)}
     AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = ${a}.stream_id AND rv.vod_audience <> 'public')`;
+/**
+ * TAKE_SHOWN without the recording's last heard audience: only for a caller that asks Media afresh and accepts nothing
+ * but its positive Everyone (server/rundown/chat-picture.js), so a recording made public again is not kept out by the
+ * older stricter answer that is still stored.
+ */
+function TAKE_OWN_SHOWN(a) {
+    return `${a}.status = 'live'
+    AND ${KEPT(a)}
+    AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'`;
+}
 
 /**
  * A topic's page (headline, summary) is shown while every take it was written from (rundown_topic_summary_takes,
@@ -780,4 +788,4 @@ async function setOptOut(userId, out) {
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
 module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
-    forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };
+    forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, TAKE_OWN_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };
