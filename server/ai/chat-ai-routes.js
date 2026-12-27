@@ -282,7 +282,7 @@ router.get('/vod-transcripts', optionalAuthReadOnly, async (req, res) => {
         try {
             [results, expectedIds] = await Promise.all([
                 media.transcriptAccess(items, { authorization: req.get('Authorization') || null, viewer }),
-                Promise.all(ids.map((id) => media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${id}`, { timeoutMs: 5000 })
+                Promise.all(ids.map((id) => media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${id}`, { timeoutMs: 5000, fresh: true })
                     .then((obj) => (obj && typeof obj.id === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(obj.id) ? obj.id : null), () => null))),
             ]);
         } catch { return res.status(503).json({ error: 'Transcript access is unavailable' }); }

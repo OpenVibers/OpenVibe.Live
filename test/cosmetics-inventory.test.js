@@ -33,7 +33,17 @@ function stub() {
             if (state.down) return json(503, { code: 'down' });
             if (u.pathname === '/api/v1/definitions') return json(200, { definitions: DEFS });
             if (u.pathname === '/api/v1/me/items') return json(200, { subject: req.headers['x-ov-subject'], instances: state.instances.filter((i) => i.owner === req.headers['x-ov-subject']), definitions: {}, next_cursor: null });
-            if (u.pathname === `/api/v1/people/${A}/equipped`) return json(200, { subject: A, slots: state.slots, updated_at: new Date().toISOString() });
+            if (u.pathname === `/api/v1/people/${A}/equipped`) {
+                // `hold`: answer with the slots as they were when the read arrived, once the test lets it go.
+                if (state.hold) {
+                    const slots = JSON.parse(JSON.stringify(state.slots));
+                    const { gate, arrived } = state.hold;
+                    state.hold = null;
+                    arrived();
+                    return gate.then(() => json(200, { subject: A, slots, updated_at: new Date().toISOString() }));
+                }
+                return json(200, { subject: A, slots: state.slots, updated_at: new Date().toISOString() });
+            }
             if (u.pathname === '/api/v1/equipped') {
                 const subjects = String(u.searchParams.get('subjects') || '').split(',').filter(Boolean);
                 state.calls[state.calls.length - 1].subjects = subjects.length;
@@ -137,10 +147,27 @@ function stub() {
         assert.deepStrictEqual(await cosmetics.getUnlocked(71), []);
         assert.match((await cosmetics.unlockCosmetic(71, 'fx_ice')).error, /subject/);
 
+        // A read already in flight when the person unequips answers the older set late: it is not cached, so the next
+        // read (a chat line, an announcement) sees the unequip instead of the old look for 30 s.
+        inventory.forget(A);
+        assert.strictEqual((await cosmetics.getEquipped(70)).name_effect, 'fx_rainbow');
+        inventory.forget(A);
+        let release;
+        state.hold = { gate: new Promise((r) => { release = r; }), arrived: null };
+        const reached = new Promise((r) => { state.hold.arrived = r; });
+        const late = inventory.equipped(A);
+        await reached;
+        assert.strictEqual((await cosmetics.unequipSlot(70, 'name_effect')).success, true);
+        release();
+        assert.strictEqual((await late).name_effect, 'fx_rainbow', 'the late read answers what it read');
+        assert.strictEqual((await inventory.equipped(A)).name_effect, undefined, 'the late older read was not cached over the unequip');
+        assert.strictEqual((await cosmetics.getCosmeticProfile(70, { strict: true })).nameFX, undefined, 'an announcement read sees the unequip');
+
         // Inventory down: reads show nothing (never a chat error); writes say so.
         state.down = true;
         inventory.forget(A);
         assert.deepStrictEqual(await cosmetics.getCosmeticProfile(70), {});
+        assert.strictEqual(await cosmetics.getCosmeticProfile(70, { strict: true }), null, 'strict: unavailable is not a verified empty profile');
         assert.match((await cosmetics.equipCosmetic(70, 'px_sparkle')).error, /unavailable|own/i);
         inventory.reset();
         assert.deepStrictEqual(await cosmetics.getCosmeticProfiles([70]), { 70: {} }, 'down: an empty profile, not an error');

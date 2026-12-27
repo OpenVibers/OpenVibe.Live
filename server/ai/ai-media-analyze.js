@@ -25,7 +25,7 @@ function retryMinutes(attempt) { return Math.min(360, 2 ** Math.min(8, Math.max(
 async function clipBindingFor(item) {
     try {
         if (!item || item.id == null) return null;
-        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${item.id}`, { timeoutMs: 2000 }).catch(() => null);
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${item.id}`, { timeoutMs: 2000, fresh: true }).catch(() => null);
         const binding = clipObjectBinding(obj);
         if (!binding || !obj) return null;
         // Immutable-input requirement (#692): hashing a fresh download at
@@ -81,7 +81,7 @@ async function resolveObjectId(kind, item) {
     if (item && typeof item.object_id === 'string' && item.object_id) return item.object_id;
     if (!item || item.id == null) return null;
     try {
-        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:${kind}:${item.id}`);
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:${kind}:${item.id}`, { fresh: true });
         const id = obj && (obj.id || obj.object_id);
         return typeof id === 'string' && id.startsWith('med_') ? id : null;
     } catch { return null; }
@@ -186,7 +186,7 @@ async function clipStampBody(item, proof, objectId, analyzedHash) {
         if (!analyzedHash || analyzedHash !== planContentHash(proof.plan)) return {};
         const clip = await media.getClip(item.id).catch(() => null);
         if (!clip) return {};
-        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }).catch(() => null);
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000, fresh: true }).catch(() => null);
         if (clipPlanOf(clip, clipObjectBinding(obj)) !== proof.plan) return {};
         const stamp = await verifiedClipSourceRevision(clip, proof.plan, clipProofReads());
         return stamp && stamp === proof.stamp ? { source_revision: stamp } : {};
@@ -254,7 +254,7 @@ async function verifiedVodBytes(id) {
         const raw = await readVod(id, AbortSignal.timeout(2000));
         const plan = mediaPlanOf(raw);
         if (!plan) return null;
-        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${id}`, { timeoutMs: 2000 });
+        const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${id}`, { timeoutMs: 2000, fresh: true });
         const binding = clipObjectBinding(obj); // Media's med_ id, verified bytes and verified hash
         const size = Number(obj?.size_bytes);
         if (!binding || obj.kind !== 'vod' || obj.lifecycle_status !== 'ready' || obj.visibility !== 'public'
