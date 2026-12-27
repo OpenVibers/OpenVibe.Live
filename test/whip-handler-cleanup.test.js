@@ -71,5 +71,20 @@ assert.strictEqual(transportClosed.value, true, 'transport should be closed');
     assert.strictEqual(streamLookups, before, 'the stream is the caller\'s to end');
     assert.strictEqual(await whipHandler.endSessionsForStream(9, 'dead_air'), 0, 'a stream with no WHIP session: nothing to do');
     await whipHandler.cleanupSession('r8');
+
+    // An encoder that is gone sends nothing at all: two minutes of that ends the session (12-27: a killed sender stayed
+    // live until the 30 minutes of dead air). One that still sends anything, or whose count cannot be read, stays.
+    let bytes = 100, broken = false;
+    const minute = 60000;
+    webrtcSFU.rooms.set('stream-11', { producers: new Map(), transports: new Map([['whip-g-t-g', { close() {}, getStats: async () => { if (broken) throw new Error('closed'); return [{ bytesReceived: bytes }]; } }]]) });
+    const gone = { streamId: 11, roomId: 'stream-11', peerId: 'whip-g', transportId: 't-g', producerIds: [], resourceId: 'g' };
+    assert.strictEqual(await whipHandler._senderGone(gone, 0), false, 'the first look only remembers');
+    assert.strictEqual(await whipHandler._senderGone(gone, minute), false, 'one quiet minute is a network that hiccups');
+    bytes += 40;
+    assert.strictEqual(await whipHandler._senderGone(gone, 2 * minute), false, 'any packet starts the count again');
+    assert.strictEqual(await whipHandler._senderGone(gone, 3 * minute), false);
+    assert.strictEqual(await whipHandler._senderGone(gone, 4 * minute), true, 'two minutes without one packet: gone');
+    broken = true;
+    assert.strictEqual(await whipHandler._senderGone(gone, 9 * minute), false, 'a count that cannot be read never ends a stream');
     console.log('✅ WHIP cleanup session regression test passed');
 })().catch((err) => { console.error(err); process.exit(1); });

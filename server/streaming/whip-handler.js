@@ -156,6 +156,10 @@ function findSessionsByStreamId(streamId) {
 }
 
 const _WHIP_KEEPALIVE_INTERVAL_MS = 30000;
+// ICE consent is off for WHIP (OBS never answers it), so an encoder that crashes or loses its network leaves no sign
+// but this: not one packet arrives. A sender that is there always sends some (sound reports, even with a frozen or
+// muted picture). Dead air (server/streaming/dead-air.js, 30 minutes) is for a sender that is there and shows nothing.
+const _WHIP_GONE_MS = 120000;
 
 /**
  * Close every WHIP session of a stream that Live is ending for its own reasons (dead air, a lost heartbeat): the
@@ -199,8 +203,29 @@ function ensureWhipHeartbeatTimer(session) {
             }
             return;
         }
+        if (await senderGone(session)) {
+            console.warn(`[WHIP] No packet from stream ${session.streamId} (session ${session.resourceId}) for ${Math.round(_WHIP_GONE_MS / 1000)} s: its sender is gone`);
+            await cleanupSession(session.resourceId, { reason: 'sender_gone' });
+            return;
+        }
         await touchWhipHeartbeat(session.streamId, 'whip_keepalive');
     }, _WHIP_KEEPALIVE_INTERVAL_MS);
+}
+
+/** True once a session's transport has received nothing at all for _WHIP_GONE_MS. Unknown counts as there. */
+async function senderGone(session, now = Date.now()) {
+    let bytes = null;
+    try {
+        const transport = webrtcSFU.rooms?.get(session.roomId)?.transports.get(`${session.peerId}-${session.transportId}`);
+        const stats = transport && typeof transport.getStats === 'function' ? await transport.getStats() : null;
+        if (stats && stats[0] && Number.isFinite(Number(stats[0].bytesReceived))) bytes = Number(stats[0].bytesReceived);
+    } catch { /* closing, or a worker that is restarting */ }
+    if (bytes === null || bytes !== session.receivedBytes) {
+        session.receivedBytes = bytes;
+        session.receivedAt = now;
+        return false;
+    }
+    return now - session.receivedAt >= _WHIP_GONE_MS;
 }
 
 async function endActiveWhipStream(streamId, reason = 'whip_cleanup') {
@@ -1399,4 +1424,5 @@ module.exports = {
     _selectDtlsFingerprint: selectDtlsFingerprint,
     _getDtlsSetupAttribute: getDtlsSetupAttribute,
     _sendWhipError: sendWhipError,
+    _senderGone: senderGone,
 };
