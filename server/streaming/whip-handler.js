@@ -243,9 +243,18 @@ async function senderGone(session, now = Date.now()) {
     return now - session.receivedAt >= _WHIP_GONE_MS;
 }
 
-async function endActiveWhipStream(streamId, reason = 'whip_cleanup') {
+/**
+ * End a live WHIP stream and everything that hangs off it. `replaced`, when given, is asked once the stream's row has
+ * been read (that lookup awaits): if it answers true, a session that registered since the caller decided now owns the
+ * stream (an encoder that reconnected), and nothing is ended. Answers false then, true otherwise.
+ */
+async function endActiveWhipStream(streamId, reason = 'whip_cleanup', { replaced = null } = {}) {
     const stream = await db.getStreamById(streamId);
-    if (!stream || !stream.is_live) return;
+    if (replaced && replaced()) {
+        console.log(`[WHIP] Not ending stream ${streamId} (${reason}): a new WHIP session took it over`);
+        return false;
+    }
+    if (!stream || !stream.is_live) return true;
 
     console.log(`[WHIP] Ending live stream ${streamId} due to WHIP session termination (${reason})`);
     try {
@@ -278,6 +287,7 @@ async function endActiveWhipStream(streamId, reason = 'whip_cleanup') {
     try { require('./whep-handler').closeAllForStream(streamId); } catch (err) { /* ignore */ }
     try { webrtcSFU.closeRoom(`stream-${streamId}`); } catch (err) { /* ignore */ }
     try { await require('./calls-authority').removeStreamChannel(streamId); } catch (err) { /* ignore */ }
+    return true;
 }
 
 // ── SDP Parsing Utilities ────────────────────────────────────
@@ -1389,9 +1399,16 @@ async function cleanupSession(resourceId, { endStreamIfNoActiveSessions = true, 
     }
 }
 
-/** End the stream a closed WHIP session belonged to, and the agent stream it carried. */
+/**
+ * End the stream a closed WHIP session belonged to, and the agent stream it carried. The caller decided on the
+ * sessions it saw; a session of the stream that registers while the stream's row is read (an encoder reconnecting
+ * right then: its POST still finds the stream live) is the replacement, and the stream, its room and the agent
+ * stream are left to it.
+ */
 async function endWhipStreamForSession(session, reason) {
-    await endActiveWhipStream(session.streamId, reason);
+    const known = new Set(findSessionsByStreamId(session.streamId).map(({ resourceId }) => resourceId));
+    const replaced = () => findSessionsByStreamId(session.streamId).some(({ resourceId }) => !known.has(resourceId));
+    if (!await endActiveWhipStream(session.streamId, reason, { replaced })) return;
     // An agent stream lives exactly as long as its one WHIP session: when the desk leaves, the card stays but the
     // state ends (and the worked time and the last frame are what remain).
     if (session.agentManagedStreamId) {

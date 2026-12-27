@@ -16,7 +16,14 @@ const db = require('../server/db/database');
 // Streams the keepalive cases below hold live; every other id is "no such stream", as above.
 const liveStreams = new Set();
 const endedStreams = [];
-db.getStreamById = async (id) => { streamLookups++; return liveStreams.has(id) ? { id, is_live: true } : null; };
+// A case may hold the next lookup (holdLookup = a promise): `lookupReached` resolves when one is waiting on it.
+let holdLookup = null;
+let lookupReached = null;
+db.getStreamById = async (id) => {
+    streamLookups++;
+    if (holdLookup) { const held = holdLookup; holdLookup = null; lookupReached(); await held; }
+    return liveStreams.has(id) ? { id, is_live: true } : null;
+};
 db.endStream = async (id) => { endedStreams.push(id); liveStreams.delete(id); };
 db.run = async () => ({ changes: 1 });
 db.computeAndCacheStreamAnalytics = async () => null;
@@ -146,6 +153,52 @@ assert.strictEqual(transportClosed.value, true, 'transport should be closed');
     assert.deepStrictEqual(closedRooms, ['stream-23'], 'and only its room is closed');
     assert.ok(whipHandler.sessions.has('qc') && liveStreams.has(24), 'the sending stream stays live');
     await whipHandler.cleanupSession('qc', { endStreamIfNoActiveSessions: false });
+
+    // replacement-during-final-lookup: the quiet session is closed and the last look at the stream's row is still
+    // waiting when the encoder reconnects (its POST still finds the stream live) and registers a healthy session. That
+    // one owns the stream now: the stream, its room and its transport stay. The same holds for a DELETE whose lookup
+    // a reconnect (its ICE not settled yet) overtakes.
+    const holdNextLookup = () => {
+        let release;
+        holdLookup = new Promise((r) => { release = r; });
+        const reached = new Promise((r) => { lookupReached = r; });
+        return { release, reached };
+    };
+    const tracked = (s) => {
+        const key = `${s.peerId}-${s.transportId}`;
+        const t = webrtcSFU.rooms.get(s.roomId).transports.get(key);
+        t.closed = false;
+        t.close = () => { t.closed = true; };
+        return { key, t };
+    };
+    for (const path of ['keepalive', 'delete']) {
+        liveStreams.add(21);
+        endedStreams.length = 0; closedRooms.length = 0;
+        const idle = keep(21, `ra-${path}`, { quiet: true });
+        const gate = holdNextLookup();
+        let ending;
+        if (path === 'keepalive') {
+            for (let at = 0; at < 2 * minute; at += 30000) await whipHandler._whipKeepaliveTick(idle, at);
+            assert.ok(whipHandler.sessions.has(idle.resourceId), 'not gone yet');
+            ending = whipHandler._whipKeepaliveTick(idle, 2 * minute);
+        } else {
+            ending = whipHandler.cleanupSession(idle.resourceId, { endStreamIfNoActiveSessions: true, reason: 'delete' });
+        }
+        await gate.reached;
+        assert.ok(!whipHandler.sessions.has(idle.resourceId), `the idle session is removed before the lookup (${path})`);
+        const repl = keep(21, `rb-${path}`, { iceReady: path === 'keepalive' });
+        const { key, t } = tracked(repl);
+        gate.release();
+        await ending;
+        assert.ok(liveStreams.has(21), `the stream stays live under its replacement (${path})`);
+        assert.deepStrictEqual(endedStreams, [], `no stream is ended (${path})`);
+        assert.deepStrictEqual(closedRooms, [], `the replacement's room stays (${path})`);
+        assert.ok(whipHandler.sessions.has(repl.resourceId), `the replacement stays tracked (${path})`);
+        assert.ok(webrtcSFU.rooms.get('stream-21').transports.get(key) === t && !t.closed, `its transport stays open (${path})`);
+        await whipHandler.cleanupSession(repl.resourceId, { endStreamIfNoActiveSessions: false });
+        liveStreams.clear();
+    }
+    assert.strictEqual(holdLookup, null, 'every held lookup was reached');
     webrtcSFU.closeRoom = realCloseRoom;
     console.log('✅ WHIP cleanup session regression test passed');
 })().catch((err) => { console.error(err); process.exit(1); });
