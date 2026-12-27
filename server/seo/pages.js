@@ -873,8 +873,12 @@ async function _homeMeta() {
     // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
     // The viewer count is its own bounded read: when it stalls the stored sum stays and the stats still render.
     const statsRead = settle((async () => ({ ...await db.getHomeStats() }))());
+    // Whether OpenVibe is taking money at all: Billing's answer, the same gate the browser board uses. No answer
+    // counts as closed, so the board carries no money figure while payments are off.
+    const paymentsRead = settle((async () => await require('../monetization/payments').open())());
     const viewersRead = settle((async () => await require('../streaming/viewer-totals').liveTotal())());
-    let [live, homeStats, viewersNow, vods, clips, pastes] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12))]);
+    let [live, homeStats, viewersNow, vods, clips, pastes, paymentsOpen] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12)), paymentsRead]);
+    if (homeStats) homeStats.paymentsOpen = paymentsOpen === true;
     const liveKnown = Array.isArray(live);
     live = live || []; vods = (vods || []).filter(_pub); clips = (clips || []).filter(_pub); pastes = pastes || [];
     if (homeStats && viewersNow != null) homeStats.viewersNow = viewersNow;
@@ -1430,8 +1434,10 @@ function _homeStatBoard(stats) {
         const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
         spark = `<div class="hero-stat hero-stat--spark"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="M0,${H} L${xy.map((p) => p.join(',')).join(' L')} L${W},${H} Z" class="hero-spark-area"/><polyline points="${xy.map((p) => p.join(',')).join(' ')}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`;
     }
-    // The economy cell: tips once there are any, else the coins the wallet reported, else channel points.
-    const economy = Number(stats.vibesTipped) > 0 ? total('', 'fa-hand-holding-dollar', 'Vibes tipped', stats.vibesTipped, R.vibes)
+    // The economy cell: tips once there are any, else the coins the wallet reported, else channel points. While
+    // Billing says payments are closed the board carries no money figure, so the tips never stand there either.
+    const moneyOpen = stats.paymentsOpen === true;
+    const economy = (moneyOpen && Number(stats.vibesTipped) > 0) ? total('', 'fa-hand-holding-dollar', 'Vibes tipped', stats.vibesTipped, R.vibes)
         : stats.coinsEarned != null ? total('', 'fa-circle-dollar-to-slot', 'Coins earned', stats.coinsEarned, R.coinsEarned)
             : stats.pointsEarned != null ? total('', 'fa-coins', 'Points earned', stats.pointsEarned, R.points) : '';
     const grid = [

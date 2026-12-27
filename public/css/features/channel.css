@@ -2911,13 +2911,15 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 #page-channel .ch-person-top { display:flex; align-items:center; gap:12px; min-width:0; }
 #page-channel .ch-person-face { flex:0 0 72px; width:72px; height:72px; border-radius:50%; display:grid; place-items:center; background:var(--bg-secondary); color:var(--text-primary); font-size:1.6rem; overflow:hidden; font-weight:750; }
 #page-channel .ch-person-face img { width:100%; height:100%; object-fit:cover; }
-#page-channel .ch-person-identity { min-width:0; }
+#page-channel .ch-person-identity { display:flex; flex-wrap:wrap; align-items:center; gap:2px 8px; min-width:0; }
+#page-channel .ch-person-identity .ch-person-handle { order:1; flex-basis:100%; }
 #page-channel .ch-person-name { font-size:1.15rem; margin:0; overflow-wrap:anywhere; }
 #page-channel .ch-person-handle, #page-channel .ch-person-figures { color:var(--text-secondary); font-size:.88rem; overflow-wrap:anywhere; }
 #page-channel .ch-person-figures { display:flex; flex-wrap:wrap; gap:8px 16px; }
 #page-channel .ch-person-figures span:empty { display:none; }
 #page-channel .ch-person-card > .ch-action, #page-channel .ch-person-card > .ch-ib { justify-content:center; min-height:44px; }
 #page-channel .ch-person-facts { display:grid; gap:8px; }
+#page-channel .ch-person-facts .ch-usual-schedule { margin:0; color:var(--text-secondary); font-size:.92rem; line-height:1.5; }
 #page-channel .ch-person-fact, #page-channel .ch-person-next { color:var(--text-secondary); font-size:.92rem; line-height:1.5; overflow-wrap:anywhere; }
 #page-channel .ch-person-next:not([hidden]) { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 #page-channel .ch-person-empty { font-size:1.08rem; color:var(--text-secondary); margin:0; }
@@ -2971,6 +2973,11 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 html[data-ov-motion=off] #page-channel :is(.ch-elsewhere-link,.ch-social-tile,.ch-tabs-wrap,.ch-tab-panel,.ch-rail-skeleton) { animation:none; transition:none; transform:none; }
 #page-channel :is(#ch-panel-videos,#ch-panel-clips-taken,#ch-panel-pastes):not(:has(.ch-owner-tools[open])) .sel-card-check { display:none; }
 #page-channel .ch-person-main .ch-about-panels { grid-template-columns:repeat(12,minmax(0,1fr)); }
+/* Beside the person's card this grid is two thirds of the page: a quarter of it is too narrow for a panel, and one panel alone takes the row. */
+@container channel-content (min-width: 640.02px) {
+    #page-channel .ch-person-main .ch-about-panels > .ch-panel-w-sm { grid-column:span 6; }
+    #page-channel .ch-person-main .ch-about-panels > :only-child { grid-column:1/-1; }
+}
 @container channel-content (max-width: 640px) {
     #page-channel .ch-person-main .ch-about-panels { grid-template-columns:minmax(0,1fr); }
     #page-channel .ch-person-main .ch-about-panels > * { grid-column:1/-1; }

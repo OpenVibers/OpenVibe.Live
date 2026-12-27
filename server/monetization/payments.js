@@ -65,6 +65,13 @@ async function closed() {
     return _closed || (_providers.failed ? UNKNOWN : null);   // an "open" Billing could not repeat just now is not a yes
 }
 
+/**
+ * Whether OpenVibe is taking money at all, as one yes or no. True only while Billing itself says
+ * payments.open is true; a Billing that does not answer is not a yes, so it counts as closed (the same rule the
+ * selling screens use). Every board that would show a money figure asks this before it shows one.
+ */
+async function open() { return (await closed()) === null; }
+
 /** Card, PayPal and crypto rails Live offers: master switch, the provider's switch, and Billing holds its keys. */
 async function offered() {
     const out = Object.fromEntries(Object.keys(BILLING_NAME).map((p) => [p, false]));
@@ -111,7 +118,7 @@ async function publicConfig() {
 }
 
 module.exports = {
-    isEnabled, publicConfig, offered, closed, closedWords, billingSiteFeePct,
+    isEnabled, publicConfig, offered, closed, open, closedWords, billingSiteFeePct,
     _resetProviders() { _providers = { at: 0, value: null, rates: null, pending: null }; _closed = UNKNOWN; },
     // settings accessors (for routes)
     _get: s, _bool: b, _num: n,

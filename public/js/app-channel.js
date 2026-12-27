@@ -420,7 +420,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
             </label>
         `;
         const menu = _chNode('details', 'ch-filter-menu');
-        const summary = _chNode('summary', 'ch-ib', 'Sort and filter');
+        const summary = _chIconButton('summary', 'fa-sliders', 'Sort and filter');
         const controls = _chNode('div', 'ch-tool-menu'); controls.append(...filterBar.children);
         menu.append(summary, controls); filterBar.replaceChildren(menu);
         filterBar.style.display = '';
@@ -4146,6 +4146,15 @@ function _chNode(tag, cls, text) {
     if (text != null) el.textContent = String(text);
     return el;
 }
+/** A .ch-ib button: its glyph, and the words the wide layout shows beside it (a square on a phone, the words its name). */
+function _chIconButton(tag, icon, text) {
+    const el = _chNode(tag, 'ch-ib');
+    const glyph = _chNode('i', `fa-solid ${icon}`);
+    glyph.setAttribute('aria-hidden', 'true');
+    el.append(glyph, _chNode('span', 'ch-ib-t', text));
+    el.title = text;
+    return el;
+}
 function _chLinkText(el, text) {
     for (const part of String(text || '').split(/(https?:\/\/[^\s<]+)/g)) {
         if (/^https?:\/\//.test(part)) {
@@ -4197,7 +4206,7 @@ function _renderAboutView() {
         follow.addEventListener('click', () => toggleChannelFollow(ch.username, ch.subject_id)); profile.append(follow);
     }
     if (_aboutCanEdit) {
-        const edit = _chNode('button','ch-ib', 'Edit About'); edit.type='button'; edit.id = 'ch-tab-about-edit';
+        const edit = _chIconButton('button', 'fa-pen', 'Edit About'); edit.type='button'; edit.id = 'ch-tab-about-edit';
         edit.addEventListener('click', editAboutFromTab); profile.append(edit);
     }
     if (_aboutBio) {
