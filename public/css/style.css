@@ -456,7 +456,11 @@ body.ov-nav-overlay .navbar.ovnav-top {
     background: color-mix(in srgb, var(--accent) 8%, transparent);
     color: var(--accent-light);
     font-weight: 600;
-    transition: all var(--ov-dur-2, 0.2s) var(--ov-ease-out, ease);
+    /* Only what its hover changes: with "all", a style worked out before the home's own sheet had come let its size, padding
+       and gap slide into place on the first paint, moving everything under it (test/home-first-paint-boxes-chrome.test.js). */
+    transition-property: color, background-color, border-color, transform;
+    transition-duration: var(--ov-dur-2, 0.2s);
+    transition-timing-function: var(--ov-ease-out, ease);
 }
 
 /* ── OpenVibeApp Popover ─────────────────────────────────────────── */
