@@ -897,7 +897,7 @@ button{font:inherit}
       el.className="msg";
       const plat=String(m.source_platform||"").toLowerCase();
       const isRelay=!!m.source_platform;
-      const isAnon=!!m.anon_id && !m.user_id;
+      const isAnon=OpenVibeChat.isGuestLine(m);
       const kind=isRelay?"relay":(isAnon?"anon":"user");
       const uname=String(m.core_username||m.username||"").replace(/^@/,"");
       // Strip any "[Platform]" prefix from relay display names — the FA badge shows the platform.

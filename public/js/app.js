@@ -3142,7 +3142,18 @@ document.addEventListener('click', (e) => {
     page.focus({ preventScroll: true }); page.scrollIntoView({ block: 'start' });
 }, true);
 
+// Closing the shared menu, a sheet or a picture takes its own step out of the history, at the same address: the page under it
+// stays as it is. It was drawn anew each time (12-26: closing the menu rebuilt the home and its row of apps stood still).
+const _addressNow = () => location.pathname + location.search + location.hash;
+let _addressSeen = _addressNow();
+for (const name of ['pushState', 'replaceState']) {
+    const step = history[name];
+    history[name] = function () { const out = step.apply(this, arguments); _addressSeen = _addressNow(); return out; };
+}
 window.addEventListener('popstate', () => {
+    const was = _addressSeen;
+    _addressSeen = _addressNow();
+    if (was === _addressSeen) return;
     if (location.pathname.startsWith('/popout')) return; // popout window: no SPA routing
     if (_userLoaded) {
         routeFromURL();

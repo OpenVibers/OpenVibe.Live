@@ -329,6 +329,18 @@
         }
         return { platform: '', externalUsername: s };
     }
+    // A guest's line (no account). Chat names a guest anon<N>; with its guest labels on (CHAT_GUEST_LABELS, plan 139)
+    // a line says Guest-7Q4KM, the name for this room today, and carries no anon_id. Either way it is a guest: its menu
+    // is the guest menu, never a profile looked up by that name.
+    const _GUEST_LABEL = /^Guest-[0-9A-HJKMNP-TV-Z]{5}$/i;
+    function isGuestLine(m) {
+        if (!m || m.user_id || m.source_platform) return false;
+        if (m.anon_id) return true;
+        const name = String(m.username || '');
+        return name.startsWith('anon') || _GUEST_LABEL.test(name);
+    }
+    // A guest label itself (Guest-7Q4KM), not an anon id: the name for one room today.
+    const isGuestLabel = (name) => typeof name === 'string' && _GUEST_LABEL.test(name);
     // Platform → Font Awesome badge (brand icon where one exists, styled letter otherwise).
     function relayPlatformBadge(platform) {
         const p = String(platform || '').toLowerCase();
@@ -405,17 +417,23 @@
         if (d.kind === 'anon') {
             const username = d.username;
             const initial = username[0] ? username[0].toUpperCase() : '?';
+            // The room of the clicked line (a guest label names a guest in one room): its actions go there. No room
+            // given: the actions use the room on screen.
+            const roomAttr = d.room === undefined || d.room === null ? '' : ` data-room="${esc(String(d.room))}"`;
+            // And the clicked line itself: a label can be two guests' or pass to another, so the server acts on the
+            // author of this line, never on whoever holds the label now.
+            const lineAttr = roomAttr + (d.msgId ? ` data-msg-id="${esc(String(d.msgId))}"` : '');
             let modBtns = '';
             if (canMod || isGlobalMod) {
                 if (d.msgId) modBtns += `<button class="ctx-btn ctx-btn-warn" onclick="ctxDeleteMessage('${esc(String(d.msgId))}')"><i class="fa-solid fa-trash"></i> Delete Message</button>`;
-                modBtns += `<button class="ctx-btn ctx-btn-warn" data-username="${esc(username)}" onclick="ctxDeleteAllAnonMessages(this.dataset.username)"><i class="fa-solid fa-trash-can"></i> Delete All Messages</button>`;
+                modBtns += `<button class="ctx-btn ctx-btn-warn" data-username="${esc(username)}"${lineAttr} onclick="ctxDeleteAllAnonMessages(this.dataset.username, this.dataset.room, this.dataset.msgId)"><i class="fa-solid fa-trash-can"></i> Delete All Messages</button>`;
             }
             if (modBtns) modBtns = '<div class="ctx-divider"></div>' + modBtns;
             let banBtns = '';
             if (canMod || cap.manage_site_bans || cap.view_ip_info) banBtns += '<div class="ctx-divider"></div>';
-            if (cap.view_ip_info) banBtns += `<button class="ctx-btn ctx-btn-admin-tools" data-username="${esc(username)}" data-uid="" data-anon="1" onclick="ctxAdminTools(this.dataset.username, null, this.dataset.username)"><i class="fa-solid fa-shield-halved"></i> Admin Tools</button>`;
-            if (canMod) banBtns += `<button class="ctx-btn ctx-btn-danger" data-username="${esc(username)}" data-uid="${esc(d.userId || '')}" onclick="ctxStreamBan(this.dataset.username, null, this.dataset.username)"><i class="fa-solid fa-comment-slash"></i> Ban from stream</button>`;
-            if (cap.manage_site_bans) banBtns += `<button class="ctx-btn ctx-btn-danger" data-username="${esc(username)}" data-uid="${esc(d.userId || '')}" onclick="ctxGlobalBanAnon(this.dataset.username)"><i class="fa-solid fa-ban"></i> Ban from site</button>`;
+            if (cap.view_ip_info) banBtns += `<button class="ctx-btn ctx-btn-admin-tools" data-username="${esc(username)}" data-uid="" data-anon="1"${lineAttr} onclick="ctxAdminTools(this.dataset.username, null, this.dataset.username, this.dataset.room, this.dataset.msgId)"><i class="fa-solid fa-shield-halved"></i> Admin Tools</button>`;
+            if (canMod) banBtns += `<button class="ctx-btn ctx-btn-danger" data-username="${esc(username)}" data-uid="${esc(d.userId || '')}"${lineAttr} onclick="ctxStreamBan(this.dataset.username, null, this.dataset.username, this.dataset.room, this.dataset.msgId)"><i class="fa-solid fa-comment-slash"></i> Ban from stream</button>`;
+            if (cap.manage_site_bans) banBtns += `<button class="ctx-btn ctx-btn-danger" data-username="${esc(username)}" data-uid="${esc(d.userId || '')}"${lineAttr} onclick="ctxGlobalBanAnon(this.dataset.username, this.dataset.room, this.dataset.msgId)"><i class="fa-solid fa-ban"></i> Ban from site</button>`;
             return `
                 <div class="ctx-header">
                     <span class="ctx-avatar-letter" style="background:#666">${esc(initial)}</span>
@@ -577,6 +595,8 @@
         buildUserMenu,
         viewEarlierVersions,
         parseRelayUsername,
+        isGuestLine,
+        isGuestLabel,
         relayPlatformBadge,
         badgeHTML: _badgeHTML,
     };
