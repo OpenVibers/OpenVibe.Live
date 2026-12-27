@@ -2352,6 +2352,7 @@ function _handleBgBroadcastMessage(msg) {
     // still honor the "TTS On My Channel When Live" toggle (it used to play
     // unconditionally, so turning the setting off "didn't work"), the per-source
     // filters, and the one-speaking-tab-per-device rule.
+    if (!msg || msg.held) return;   // a line automod holds back is never read aloud or played (Chat docs/automod.md)
     switch (msg.type) {
         case 'tts':
             if (!isOwnChannelTtsSpeaker() || !isChatTTSEnabled({ streaming: true }) || !_isTTSEnabledForSource(msg.source_platform)) return;
@@ -2661,8 +2662,9 @@ function handleChatMessage(msg) {
             if (_chatLineExpired(msg)) break;   // already past its expiry: never drawn, never spoken
             addChatMessage(msg);
             // Self-mode TTS: speak every incoming chat message via browser synthesis
-            // Only use broadcast TTS when viewing own channel chat
-            if (_isViewingOwnBroadcastChat() && broadcastState?.settings?.ttsMode === 'self') {
+            // Only use broadcast TTS when viewing own channel chat. A held line (red, for who moderates) is never spoken:
+            // self mode speaks into the stream, where every viewer would hear what automod kept from them.
+            if (!msg.held && _isViewingOwnBroadcastChat() && broadcastState?.settings?.ttsMode === 'self') {
                 if (typeof speakBroadcastTTS === 'function' && _isTTSEnabledForSource(msg.source_platform)) {
                     speakBroadcastTTS(msg.message || msg.text, msg.username);
                 }
@@ -2821,11 +2823,9 @@ function handleChatMessage(msg) {
             addSystemMessage('Chat was cleared by a moderator');
             break;
         }
-        case 'chat_held': {
-            // Automod held these after all (red, for who moderates here), or somebody let them through (no longer red).
-            (Array.isArray(msg.ids) ? msg.ids : []).forEach((id) => document.querySelectorAll(`.chat-msg[data-msg-id="${Number(id)}"]`).forEach((el) => _chatMarkHeld(el, msg.why)));
+        case 'chat_held':
+            _chatApplyHeld(msg);
             break;
-        }
         case 'delete-messages': {
             // Remove specific messages from the DOM by their IDs (for other viewers;
             // the acting moderator already removed them optimistically).
@@ -2847,6 +2847,7 @@ function handleChatMessage(msg) {
             if (_chatLineExpired(msg)) break;
             // Shown as a chat line too (people heard /tts and saw nothing); speaking below is unchanged.
             addChatMessage({ ...msg, type: 'chat', message_type: 'tts' });
+            if (msg.held) break;   // held by automod: shown in red to who moderates, never read aloud
             // Legacy browser-side TTS (Self TTS mode)
             // Only use broadcast TTS path when viewing own channel chat
             if (_isViewingOwnBroadcastChat() && broadcastState?.settings?.ttsMode === 'self') {
@@ -2868,6 +2869,7 @@ function handleChatMessage(msg) {
         case 'tts-audio':
             // Server-synthesized TTS audio (Site-Wide TTS mode)
             // Only route through broadcast audio when on own channel
+            if (msg.held) break;   // a held line's audio is never played
             if (_isViewingOwnBroadcastChat() && typeof playBroadcastTTSAudio === 'function') {
                 if (isOwnChannelTtsSpeaker() && isChatTTSEnabled({ streaming: true }) && _isTTSEnabledForSource(msg.source_platform)
                     && !_ttsRecentlyPlayed(msg)) playBroadcastTTSAudio(msg);
@@ -2881,6 +2883,7 @@ function handleChatMessage(msg) {
             // Chat sound clips (101soundboards + channel !sound commands) — play through the
             // audio queue with pitch/speed modifiers. Gated on the sounds toggle, NOT TTS.
             // Own-channel clips follow the one-speaking-tab rule like TTS, on every surface.
+            if (msg.held) break;   // a sound automod holds back is never played
             if (_isViewingOwnBroadcastChat() && typeof playBroadcastTTSAudio === 'function') {
                 if (isOwnChannelTtsSpeaker() && isChatSoundsEnabled()) playBroadcastTTSAudio(msg);
             } else if (_isOwnChannelChat()) {
@@ -3176,6 +3179,10 @@ if (typeof document !== 'undefined') _chatLinkTerms(document);
    Chat sends `held` only to who moderates there: the streamer and their moderators in their room, admins in global chat.
    The row is red, says why, and carries the two things to do with it. */
 const _HELD_WHY = { word: 'racist or hateful words', name: 'the name it was said under', sender: 'they kept trying' };
+/** A `chat_held` frame: these lines are held from now on (why), or were let through (why null). Every surface on the page. */
+function _chatApplyHeld(msg) {
+    (Array.isArray(msg && msg.ids) ? msg.ids : []).forEach((id) => document.querySelectorAll(`.chat-msg[data-msg-id="${Number(id)}"]`).forEach((el) => _chatMarkHeld(el, msg.why)));
+}
 function _chatMarkHeld(el, why) {
     if (!el) return;
     el.querySelector(':scope > .chat-held-bar')?.remove();
@@ -3198,6 +3205,9 @@ function _chatMarkHeld(el, why) {
                 await api(`/chat/held/${encodeURIComponent(el.dataset.msgId)}`, { method: 'POST', body: { do: what } });
                 if (what === 'delete') el.remove(); else _chatMarkHeld(el, null);
             } catch (err) {
+                // 404: another moderator, or this one's own earlier try whose answer was lost, already let it through or
+                // took it away. Done, not failed: Chat's own frame says the same.
+                if (err && err.status === 404) { if (what === 'delete') el.remove(); else _chatMarkHeld(el, null); return; }
                 bar.querySelectorAll('button').forEach((b) => { b.disabled = false; });
                 toast((err && err.message) || 'That did not work. Try again.', 'error');
             }
@@ -3587,7 +3597,8 @@ function addChatMessage(msg) {
 
     // Mirror message to floating chat widget (for non-chat pages)
     _fcwAddMessage(msg);
-    queueFullscreenChatEntry(buildFullscreenChatEntry(msg));
+    // The fullscreen overlay has no Show or Delete: a held line stays in the chat pane, in red, not shown there as ordinary.
+    if (!msg.held) queueFullscreenChatEntry(buildFullscreenChatEntry(msg));
 }
 
 /**
@@ -4648,18 +4659,19 @@ function addDonationMessage(msg) {
     const text = rawDonText ? `: ${(typeof parseEmotes === 'function') ? parseEmotes(rawDonText) : esc(rawDonText)}` : '';
 
     el.innerHTML = `<i class="fa-solid fa-coins" style="color:var(--accent)"></i> <strong${donorAttrs}>${donorName}</strong> ${did}${text}`;
+    if (msg.held && msg.held.why) _chatMarkHeld(el, msg.held.why);   // a tip's words automod holds back: red, for who moderates
 
     container.appendChild(el);
     _chatHoldNotice({ node: el });
     scrollChat();
     if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
-    queueFullscreenChatEntry({
+    if (!msg.held) queueFullscreenChatEntry({
         kind: 'donation',
         html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${donorAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
     });
 
     // TTS for donations (never replay audio for a history/catch-up row)
-    if (!_loadingHistory && document.getElementById('tts-checkbox')?.checked) {
+    if (!_loadingHistory && !msg.held && document.getElementById('tts-checkbox')?.checked) {
         speakTTS(`${donorName} ${hidden ? 'sent a tip' : `donated ${window.ovVibes.text(amount)} Vibes`}. ${msg.message || ''}`);
     }
 }
@@ -6917,6 +6929,7 @@ function _handleGlobalFeedMessage(msg) {
     if (!msg) return;
     if (msg.type === 'decor-updated') { _applyDecorUpdated(msg); return; }
     if (msg.type === 'delete-messages') { removeMessagesFromDom(msg.ids, 'global'); return; }
+    if (msg.type === 'chat_held') { _chatApplyHeld(msg); return; }   // Global's held lines, for an admin, in this stream's chat
     if (msg.type === 'purge') { _chatApplyPurgeRange(msg, 'global'); return; }
     if (msg.type === 'clear') { _chatApplyClear('global'); return; }
     if (_chatLineExpired(msg)) return;   // Global's copy of a line already past its expiry
@@ -7071,6 +7084,7 @@ function _buildCrossfeedEl(msg) {
             source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id || null, message: chatReplySnippet(rawText) };
     }
     _applyKnownDecor(el);
+    if (msg.held && msg.held.why) _chatMarkHeld(el, msg.held.why);   // Global's held line, for an admin: red here too
     return el;
 }
 

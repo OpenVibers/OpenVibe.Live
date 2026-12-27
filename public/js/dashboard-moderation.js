@@ -107,7 +107,7 @@ function renderDashModerationChannels(channels) {
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-links-${channel.id}" ${Number(settings.links_allowed ?? 1) ? 'checked' : ''}> Allow Links</label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-gifs-${channel.id}" ${Number(settings.gifs_enabled ?? 1) ? 'checked' : ''}> Allow GIFs (Tenor / Giphy)</label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-filter-${channel.id}" ${Number(settings.aggressive_filter || 0) ? 'checked' : ''}> Aggressive Filter</label>
-                            <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-automod-${channel.id}" ${Number(settings.automod_off || 0) ? '' : 'checked'}> Automod: hold back racist and hateful messages (you and your mods see them in red)</label>
+                            ${settings.automod_off === undefined ? '' : `<label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-automod-${channel.id}" ${Number(settings.automod_off) ? '' : 'checked'}> Automod: hold back racist and hateful messages (you and your mods see them in red)</label>`}
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-enabled-${channel.id}" ${Number(settings.slur_filter_enabled || 0) ? 'checked' : ''}> Streamer Anti-Slur Nudge (optional, includes core slur protection)</label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-builtin-${channel.id}" ${Number(settings.slur_filter_use_builtin ?? 1) ? 'checked' : ''}> Use built-in hate/slur regex pack</label>
                             <div style="margin-left:1.2rem;display:flex;flex-direction:column;gap:0.15rem">
@@ -302,7 +302,8 @@ window.dashSaveChannelModerationSettings = async function dashSaveChannelModerat
                 links_allowed: !!document.getElementById(`dash-mod-links-${channelId}`)?.checked,
                 gifs_enabled: !!document.getElementById(`dash-mod-gifs-${channelId}`)?.checked,
                 aggressive_filter: !!document.getElementById(`dash-mod-filter-${channelId}`)?.checked,
-                automod_enabled: !!document.getElementById(`dash-mod-automod-${channelId}`)?.checked,
+                // Only where Chat has automod (its answer names automod_off): a Chat without it would ignore the switch.
+                automod_enabled: document.getElementById(`dash-mod-automod-${channelId}`)?.checked,
                 slur_filter_enabled: !!document.getElementById(`dash-mod-slur-enabled-${channelId}`)?.checked,
                 slur_filter_use_builtin: !!document.getElementById(`dash-mod-slur-builtin-${channelId}`)?.checked,
                 slur_filter_disabled_categories: (
