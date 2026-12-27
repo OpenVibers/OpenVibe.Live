@@ -1,5 +1,6 @@
 'use strict';
 const { setRobotsHeader } = require('./robots-header');
+const { finishHtml } = require('./document-response');
 
 /**
  * sendShell for the SPA fallback (server/web/page-status.js spaFallback): the page shell from seo.shellHtml for a URL,
@@ -15,6 +16,7 @@ function createSendShell({ shellHtml, sendDocument, assets }) {
         let html = null;
         try { html = shellHtml ? await shellHtml(urlPath, res.statusCode) : null; } catch { html = null; }
         if (typeof html !== 'string' || !html) return sendDocument(res, 'index.html', urlPath);
+        html = finishHtml(html, urlPath);
         if (!res.getHeader('Cache-Control')) assets.setNoCache(res);
         setRobotsHeader(res, html);
         // A page whose owner said no to AI training (seo.shellHtml: a stream slot) says it in the header too.
