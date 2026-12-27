@@ -67,7 +67,7 @@ async function apply(event) {
 
     if (type === 'openre.session.started') {
         const slotId = slotRef(p);
-        const slot = slotId ? await db.getManagedStreamById(slotId) : null;
+        const slot = await db.lockManagedStreamPublication(slotId);
         if (!slot || authorityOf(slot) !== 'openre' || !p.mirror_to_live) return { outcome: 'not_mirrored' };
         const user = await db.getUserById(slot.user_id);
         if (!user || user.is_banned) return { outcome: 'not_mirrored' };

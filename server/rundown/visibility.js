@@ -260,6 +260,8 @@ async function tighten(streamId, mediaVisibility, lists = []) {
  * keeps the stricter audience and asks Media about every part (recheck), once the change is readable.
  */
 async function noteVodChange(vodId, streamId, mediaVisibility, members = null) {
+    // Whatever the Rundown keeps, the stream's public rows and pictures follow at once too (media-proxy/hidden-streams.js).
+    await require('../media-proxy/hidden-streams').forgetRecording(vodId, streamId);
     let sid = Number(streamId);
     if (!Number.isSafeInteger(sid) || sid <= 0) {
         // A later part is no episode's vod_id: its takes name it.
