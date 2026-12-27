@@ -437,3 +437,6 @@ Live sends `metadata.picture_url` with its `rundown_episode` chat message. Chat 
 load that Live URL lazily at 72 px, falling back to the newspaper icon on error. It resolves again on
 each open, so a later illustration appears without editing the message; it never redirects to a
 non-OpenVibe address, and an episode no longer public returns no picture. Do not persist the redirect.
+An episode with a recording asks Media afresh on each open and shows the picture only on its complete Everyone answer
+(server/rundown/chat-picture.js): one made public again shows it again, although the stricter answer heard before is
+still stored until then; an unknown, stricter or overtaken answer shows none.

@@ -38,10 +38,17 @@ app.use('/api/rundown', require('../server/rundown/routes'));
         during = () => db.run('UPDATE channels SET force_nsfw=1 WHERE user_id=?', [user.id]); await check(404);
         during = async () => {}; await db.run('UPDATE channels SET force_nsfw=0 WHERE user_id=?', [user.id]);
         await db.run('UPDATE rundown_episodes SET vod_id=83 WHERE stream_id=?', [id]);
-        let answer = 'public';
-        media.getVod = async () => { if (!answer) throw Error('fixture offline'); return {id:83,visibility:answer}; };
+        let answer = 'public', meanwhile = async () => {};
+        media.getVod = async () => { await meanwhile(); if (!answer) throw Error('fixture offline'); return {id:83,visibility:answer}; };
         await check(302, sized); answer = null; await check(404); answer = 'link'; await check(404);
+        // public-recovery: the stricter answer stored above does not outlive Media's fresh Everyone.
+        assert.equal((await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id=?', [id])).vod_audience, 'link');
+        answer = 'public'; await check(302, sized);
+        answer = 'link'; await check(404); answer = null; await check(404); answer = 'public'; await check(302, sized);
+        // Media's own event landing while it was asked: the older public answer proves nothing.
+        meanwhile = () => require('../server/rundown/visibility').noteVodVisibility(id, 'unlisted'); await check(404);
+        meanwhile = async () => {}; await check(302, sized);
         await db.run("UPDATE rundown_episodes SET status='hidden' WHERE stream_id=?", [id]); await check(404);
-        console.log('chat picture: pending, ready, refused, foreign, withdrawal during read, recording public/unknown/link, hidden passed');
+        console.log('chat picture: pending, ready, refused, foreign, withdrawal during read, recording public/unknown/link/public again/overtaken, hidden passed');
     } finally { sv.closeAllConnections(); sv.close(); }
 })().catch(err => { console.error(err); process.exitCode=1; });
