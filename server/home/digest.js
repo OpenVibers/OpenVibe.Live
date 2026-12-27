@@ -1,5 +1,6 @@
 'use strict';
 
+const glyphs = require('openvibe-shared/glyphs');
 const { frontPageOk } = require('./front-page-text');
 
 /** The line a take card actually shows: its headline when it has one, else the streamer's own words. */
@@ -144,7 +145,7 @@ function whoWasOn(d) {
         const takes = allTakes.length
             ? `<div class="digest-takes"><div class="digest-take-cards">${cards}</div>${over ? `<a class="digest-take-more" href="/rundown">+${over} more<span class="sr-only"> takes</span></a>` : ''}</div>`
             : (replay ? `<div class="digest-takes"><div class="digest-take-cards">${replay}</div></div>` : '');
-        const row = `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small>${title ? `<span class="digest-person-title">${whole(title, 90)}</span>` : ''}</span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}"><i class="fa-solid fa-play" aria-hidden="true"></i></a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown"><i class="fa-solid fa-newspaper" aria-hidden="true"></i></a></span></div>`;
+        const row = `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small>${title ? `<span class="digest-person-title">${whole(title, 90)}</span>` : ''}</span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}">${glyphs.svg('play', { size: 24 })}</a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown">${glyphs.svg('news', { size: 24 })}</a></span></div>`;
         return `<div class="digest-who">${row}${takes}</div>`;
     }).join('');
 }

@@ -346,11 +346,11 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 #page-home .digest-person-title { color: var(--text-secondary); font-size: .78rem; line-height: 1.35; overflow-wrap: anywhere; }
 #page-home .digest-person.is-live .digest-person-main small { color: color-mix(in srgb, var(--live, #ef4444) 70%, var(--text-secondary)); font-weight: 600; }
 #page-home .digest-person-actions { flex: none; display: flex; align-items: center; gap: 6px; }
-#page-home .digest-person-actions a { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--border); border-radius: 50%; color: var(--text-secondary); font-size: .8rem; text-decoration: none; transition: color var(--ov-dur-2, .15s), border-color var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s) var(--ov-ease-spring, ease); }
-#page-home .digest-person-actions a:hover { border-color: var(--accent); transform: translateY(-1px); }
+#page-home .digest-person-actions a { display: inline-grid; grid-template: 1fr / 1fr; place-items: center; box-sizing: border-box; padding: 0; width: 40px; height: 40px; border: 1px solid var(--border); border-radius: 50%; color: var(--text-secondary); font-size: .8rem; text-decoration: none; transition: color var(--ov-dur-2, .15s), border-color var(--ov-dur-2, .15s); }
+#page-home .digest-person-actions a:hover { border-color: var(--accent); }
 #page-home .digest-person-actions a.is-go { color: var(--on-accent, #fff); border-color: transparent; background: var(--accent); }
 #page-home .digest-person.is-live .digest-person-actions a.is-go { background: var(--live-red-fill); }
-#page-home .digest-person-actions a.is-go i { margin-left: 2px; }
+#page-home .digest-person-actions a > svg { grid-area: 1 / 1; display: block; width: 24px; height: 24px; margin: 0; }
 #page-home .digest-empty { margin: 0; font-size: .84rem; color: var(--text-secondary); }
 #page-home .digest-empty a { color: var(--accent); }
 @media (min-width: 701px) {
@@ -377,6 +377,7 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
     #page-home .digest-take-card, #page-home .digest-person { min-height: 44px; }
     #page-home .digest-take-more { min-height: 44px; }
     #page-home .digest-person-actions a { width: 44px; height: 44px; }
+    #page-home .digest-person-actions a > svg { width: 26px; height: 26px; }
     #page-home .digest-new-faces a { min-width: 32px; min-height: 32px; display: grid; place-items: center; }
 }
 .streamer-group-goal { display: flex; align-items: center; gap: 8px; margin: 6px 5px 2px; font-size: 0.76rem; }
