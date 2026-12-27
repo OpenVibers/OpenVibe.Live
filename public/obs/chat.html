@@ -640,7 +640,8 @@ body.no-shadow .msg { text-shadow: none; }
         // Reply header for OBS overlay
         let replyHtml = '';
         if (msg.reply_to) {
-            const replyUser = esc(msg.reply_to.username || 'unknown');
+            // The display spelling, as on the main chat's reply line (chat.js); the handle when there is none.
+            const replyUser = esc(msg.reply_to.display_name || msg.reply_to.displayName || msg.reply_to.username || 'unknown');
             const replySnippet = esc(String(msg.reply_to.message || '').replace(SPOILER_RE, (m, inner) => (inner.trim() ? '[spoiler]' : m)));
             replyHtml = `<div style="font-size:0.72em;opacity:0.6;margin-bottom:1px"><i class="fa-solid fa-reply fa-flip-horizontal" style="font-size:0.6em"></i> @${replyUser} ${replySnippet}</div>`;
         }

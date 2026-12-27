@@ -115,8 +115,12 @@ const server = http.createServer(async (req, res) => {
         const who = PEOPLE[userId];
         const text = `Live overlay row ${id}`;
         // The frames Chat sends with identity and no visual decor (chat-server.js): /tts (at most
-        // voiceFX), a soundboard line, /me and /shrug.
-        const frame = JSON.stringify(kind === 'tts'
+        // voiceFX), a soundboard line, /me and /shrug. A reply names the other person, handle and display spelling.
+        const other = PEOPLE[userId === 7 ? 8 : 7];
+        const frame = JSON.stringify(kind === 'reply'
+            ? { type: 'chat', id, user_id: userId, ...who, message: text, message_type: 'chat', role: 'user', timestamp: '2026-12-18T10:00:01Z', ...decor,
+                reply_to: { id: 21, user_id: userId === 7 ? 8 : 7, username: other.username, display_name: other.display_name, message: 'the line answered' } }
+            : kind === 'tts'
             ? { type: 'tts', ...who, user_id: userId, message: text, timestamp: '2026-12-18T10:00:01Z', voiceFX: { itemId: 'voice_robot', voice: 'robot' } }
             : kind === 'soundboard'
                 ? { type: 'chat', id, ...who, user_id: userId, role: 'user', message_type: 'soundboard', message: `played ${text}`,
@@ -185,7 +189,8 @@ const stateExpr = (text, userId = 7) => `(() => {
     const ur = u.getBoundingClientRect();
     const hr = hat && hat.getBoundingClientRect();
     return {
-        found: true, named: true, spelling: u.textContent,
+        found: true, named: true, uid: ${userId}, spelling: u.textContent,
+        reply: (() => { const r = row.querySelector('.fa-reply'); return r ? r.parentNode.textContent.trim() : ''; })(),
         fx: [...u.classList].filter((c) => /^(ov-fx|name-fx-|ov-px|px-)/.test(c)),
         hatCount: hats.length,
         hatTag: hat ? hat.tagName : '',
@@ -206,7 +211,8 @@ const stateExpr = (text, userId = 7) => `(() => {
 function assertRow(s, width, text, expect) {
     const label = `${width}px ${text} ${expect}`;
     assert.ok(s.found && s.named, `${label}: row exists: ${JSON.stringify(s)}`);
-    assert.match(s.spelling, /Ann|Ben/, `${label}: display spelling survives redraws`);
+    // The row's own person, in display spelling (user 8 is Ben, every other row Ann's), never the other's name.
+    assert.match(s.spelling, s.uid === 8 ? /\bBen\b/ : /\bAnn\b/, `${label}: display spelling survives redraws (${s.spelling})`);
     assert.strictEqual(s.vw, width, `${label}: viewport`);
     assert.ok(s.overflow <= 1, `${label}: no horizontal overflow (${s.overflow})`);
     assert.ok(s.rowLeft >= -1 && s.rowRight <= s.vw + 1, `${label}: row fits viewport (${s.rowLeft}..${s.rowRight})`);
@@ -421,6 +427,15 @@ let browser;
             for (const q of quiet) assertRow(await p.evaluate(stateExpr(q.text)), width, `Ann ${q.kind} row after Ben's update`, 'crown');
             // The update redraws every row with each person's latest decor: Ann's history line too.
             assertRow(await p.evaluate(stateExpr(text)), width, text, 'crown');
+        }
+
+        // A reply names whom it answers in display spelling (@Ben, not the handle @ben), as the main chat does.
+        const benReply = await pushNew('none', 7, 'reply');
+        for (const { p, width } of pages) {
+            await waitFor(p, `!!(${stateExpr(`Live overlay row ${benReply.id}`)}).named`, `Ann's reply to Ben at ${width}`);
+            const s = await p.evaluate(stateExpr(`Live overlay row ${benReply.id}`));
+            assert.match(s.reply, /^@Ben the line answered$/, `${width}px reply names Ben by display spelling: ${JSON.stringify(s.reply)}`);
+            assert.match(s.spelling, /\bAnn\b/, `${width}px the reply row stays Ann's`);
         }
 
         for (const { p, width } of pages) {

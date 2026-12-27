@@ -1430,12 +1430,20 @@ function channelDisplayNameFor(username) {
     return String(currentChannelUsername).toLowerCase() === String(username).toLowerCase() ? currentChannelDisplayName : null;
 }
 
+// Each load takes a number; an answer that arrives after a newer load began (another channel opened, another period
+// picked) paints nothing, so a slow answer for one channel never lands on the next channel's page.
+let _chAnalyticsSeq = 0;
+const _chAnalyticsCurrent = (seq, username) => seq === _chAnalyticsSeq && !!currentChannelUsername
+    && String(currentChannelUsername).toLowerCase() === String(username).toLowerCase();
+
 async function loadChannelAnalytics(username, days = 30) {
-    const displayName = channelDisplayNameFor(username);
+    const seq = ++_chAnalyticsSeq;
     try {
         const res = await fetch(`/api/analytics/channel/${encodeURIComponent(username)}?days=${days}`);
-        if (!res.ok) return; // silently skip if no data
+        if (!res.ok || !_chAnalyticsCurrent(seq, username)) return; // silently skip if no data
         const data = await res.json();
+        if (!_chAnalyticsCurrent(seq, username)) return;
+        const displayName = channelDisplayNameFor(username);
 
         const header = document.getElementById('ch-analytics-header');
         const section = document.getElementById('ch-analytics-section');
@@ -1456,7 +1464,8 @@ async function loadChannelAnalytics(username, days = 30) {
                 if (!btn) return;
                 periodBtns.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
                 btn.classList.add('active');
-                loadChannelAnalytics(username, parseInt(btn.dataset.days));
+                // Wired once for the page: the period applies to the channel open now, not the first one opened.
+                if (currentChannelUsername) loadChannelAnalytics(currentChannelUsername, parseInt(btn.dataset.days));
             });
         }
 
@@ -1514,8 +1523,9 @@ async function loadChannelAnalytics(username, days = 30) {
             // Load chart data for the most recent stream
             try {
                 const sRes = await fetch(`/api/analytics/stream/${streams[0].id}`);
-                if (sRes.ok) {
+                if (sRes.ok && _chAnalyticsCurrent(seq, username)) {
                     const sData = await sRes.json();
+                    if (!_chAnalyticsCurrent(seq, username)) return;
                     if (sData.viewer_chart && sData.viewer_chart.length > 1) {
                         await renderViewerChart(sData, streams[0]);
                         chartWrap.style.display = '';
