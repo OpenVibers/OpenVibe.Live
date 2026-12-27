@@ -4375,16 +4375,21 @@ function renderDeployCard(data, opts = {}) {
     // If the helper has not loaded, do not fall back to showing internal prose.
     const commits = _deployVisible(data.commits);
     if (!commits.length) { if (el) el.remove(); return; }
+    // A redraw (Live named workshop-only commits) changes what the card lists, nothing else: it stays where it is,
+    // is not announced again, and keeps the Reload button a live update gave it.
+    const redraw = !!opts.redraw;
+    const live = redraw ? !!(el && el._ovLive) : !!opts.live;
     const fresh = new Set(data.fresh || []);
     // An old Chat consumer can fold a workshop-only release into an existing visible card.
     // Do not move or re-announce that card when no fresh commit is visitor news.
-    if (opts.live && fresh.size && !commits.some(c => fresh.has(c.hash))) return;
+    if (live && !redraw && fresh.size && !commits.some(c => fresh.has(c.hash))) return;
     const first = _parseMsgTime(data.first_at) || new Date(), last = _parseMsgTime(data.updated_at) || first;
     const SHOW = 3;
     const wasOpen = el && el.classList.contains('is-open');
     // One line until opened: a run of deploys is context, not the conversation (the list and notes are a tap away).
     const wasExpanded = el && !el.classList.contains('is-collapsed');
     if (!el) { el = document.createElement('div'); el.className = 'chat-msg system chat-deploy'; if (id) el.dataset.deployId = id.replace(/[^\w-]/g, ''); }
+    el._ovLive = live;
     el._ovDeploy = data;   // redrawn from this when Live names a commit as workshop-only (_deployRedraw)
     const range = first.getTime() === last.getTime() || Math.abs(last - first) < 60000 ? _deployTime(last) : _deployTime(first, first.toDateString() !== last.toDateString()) + ' – ' + _deployTime(last, first.toDateString() !== last.toDateString());
     const deploys = Number(data.deploys) || 1;
@@ -4392,7 +4397,7 @@ function renderDeployCard(data, opts = {}) {
     // The card's head: what and when, the open/close toggle, and Reload beside it as a small icon button (12-15, the
     // owner: "rename 'Reload to update' to just Reload and make it a nice icon button"); under it, a line saying what
     // the run brings, written once per run on the server (_deploySummary).
-    const reloadable = opts.live && !_broadcastingHere();
+    const reloadable = live && !_broadcastingHere();
     const summaryKey = commits.map(c => c.hash).filter(h => /^[0-9a-f]{40}$/.test(h || '')).sort().join(',');
     if (el.dataset.summaryKey !== summaryKey) {
         delete el.dataset.summary; el.dataset.summaryKey = summaryKey;
@@ -4415,9 +4420,9 @@ function renderDeployCard(data, opts = {}) {
         location.href = location.pathname + '?_=' + Date.now();
     });
     // A live update moves the card to the end (it IS the newest message); history keeps its position.
-    if (!el.isConnected || opts.live) container.appendChild(el);
+    if (!el.isConnected || (live && !redraw)) container.appendChild(el);
     scrollChat();
-    if (opts.live && _chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
+    if (live && !redraw && _chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
 }
 /**
  * What a run of deploys brings, in a line (12-15, the owner: "have a brief description based on the data which updates
@@ -4480,7 +4485,7 @@ function _deployAskFiles(commits) {
 /** Draw again what is on screen once Live has named workshop-only commits: the cards, the plain rows, the widget's buffer. */
 function _deployRedraw() {
     const { messages: container } = getChatEl();
-    if (container) for (const el of [...container.querySelectorAll('.chat-deploy[data-deploy-id]')]) if (el._ovDeploy) renderDeployCard(el._ovDeploy);
+    if (container) for (const el of [...container.querySelectorAll('.chat-deploy[data-deploy-id]')]) if (el._ovDeploy) renderDeployCard(el._ovDeploy, { redraw: true });
     for (const [id, m] of [..._deployFiles.rows]) {
         const shown = _deployRowForSurface(m);
         for (const el of [...document.querySelectorAll(`.chat-msg[data-msg-id="${CSS.escape(id)}"]:not(.chat-deploy)`)]) {

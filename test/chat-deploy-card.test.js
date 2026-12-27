@@ -102,5 +102,27 @@ assert.match(container.textContent, /3 updates shipped/);
     sandbox.render({ ...data, id: 9, commits: [other] });
     await sandbox.ask([]);
     assert.equal(container.querySelectorAll('ul li').length, 1);
+    // unrelated-held-redraw-keeps-live-reload: a live card A (with Reload), then an unrelated history card B whose
+    // only commit Live names as workshop-only. B's answer redraws every card; A keeps Reload, its place and its quiet.
+    container.replaceChildren();
+    sandbox.fetch = async (url) => { sandbox.asked.push(url); return { ok: true, json: async () => ({ held: sandbox.heldAnswer }) }; };
+    const liveCommit = { hash: 'a'.repeat(40), short: 'aaaaaaa', subject: 'Live: chat has a new look (#400)' };
+    const heldCommit = { hash: 'b'.repeat(40), short: 'bbbbbbb', subject: 'The unrelated output looks different (#401)' };
+    const newest = { hash: 'c'.repeat(40), short: 'ccccccc', subject: 'Live: the player loads faster (#402)' };
+    sandbox.heldAnswer = [];
+    sandbox.render({ ...data, id: 30, commits: [liveCommit] }, { live: true });
+    await sandbox.ask([]);
+    sandbox.render({ ...data, id: 31, commits: [heldCommit] });
+    sandbox.render({ ...data, id: 32, commits: [newest] });
+    const cardA = container.querySelector('.chat-deploy[data-deploy-id="30"]');
+    assert.ok(cardA.querySelector('.chat-deploy-reload'), 'the live card has Reload');
+    const order = [...container.querySelectorAll('.chat-deploy')].map(x => x.dataset.deployId);
+    sandbox.heldAnswer = [heldCommit.hash];
+    await sandbox.ask([]);
+    assert.equal(container.querySelectorAll('.chat-deploy[data-deploy-id="31"]').length, 0, 'B is off');
+    assert.ok(cardA.querySelector('.chat-deploy-reload'), 'the redraw of A keeps its Reload button');
+    assert.equal(container.querySelector('.chat-deploy[data-deploy-id="32"] .chat-deploy-reload'), null, 'a history card never gets one');
+    assert.deepEqual([...container.querySelectorAll('.chat-deploy')].map(x => x.dataset.deployId), order.filter(x => x !== '31'), 'no card moved');
+    assert.equal(container.lastElementChild.dataset.deployId, '32', 'A was not moved to the end');
     console.log('chat-deploy-card: actual card filters 3 of 10, hides all-workshop live/history, takes file-only commits off on Live\'s answer, keeps full-notes link');
 })().catch((err) => { console.error(err); process.exit(1); });
