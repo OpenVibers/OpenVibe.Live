@@ -10,7 +10,8 @@ const http = require('node:http');
 const { execFileSync } = require('node:child_process');
 const h = require('openvibe-shared/browser-harness');
 const { localChromeArgs, afterPaint } = require('./helpers/chrome-ready');
-if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('channel-under-stream-chrome: skipped (no Chrome)'); process.exit(0); }
+if (process.env.OV_SKIP_BROWSER === '1') { console.log('channel-under-stream-chrome: explicitly skipped'); process.exit(0); }
+assert.ok(h.findChrome(), 'Chrome required for the under-stream fixture (or explicitly set OV_SKIP_BROWSER=1)');
 const root = path.join(__dirname,'..');
 const before = process.env.OV_UNDER_BEFORE;
 const captureOnly = process.env.OV_UNDER_CAPTURE_ONLY === '1';
@@ -57,7 +58,7 @@ function page(f) {
  const videoHref=(k,id)=>'/fictional/'+k+'/'+id, handleLinkClick=()=>false, ovViewAttr=()=>'', audioChip=()=>'', protocolBadge=()=>'', thumbImg=(u,g,alt)=>'<img src="'+esc(u||'/image.svg')+'" alt="'+esc(alt||'')+'" loading="lazy">', _linkify=x=>x;
  function renderVodsPagination(){} function navigate(){} function showModal(){} function toast(){} function pasteHref(s){return '/fictional/paste/'+s;} function pasteViewAttr(){return '';}
  const network=[]; const realFetch=window.fetch.bind(window); window.fetch=async u=>{const url=new URL(u,location.href);if(url.origin!==location.origin) throw Error('fixture refuses outside request'); if(url.pathname.startsWith('/api/social/preview/')){network.push(url.pathname);return {ok:true,json:async()=>{const i=Number(url.pathname.split('/').pop());return i===3?{chips:['58 items','since 2026'],tiles:Array.from({length:24},(_,j)=>({name:'Item '+j,rarity:['common','rare','epic','legendary'][j%4],kind:'Badge',emoji:['✧','◇','♜','✦'][j%4]})),more:{count:34,url:'https://example.invalid/collection'}}:i===0?{subtitle:'0 followers',items:[]}:{subtitle:'321 followers',items:[]}}}};return realFetch(u)};
- const api=async url=>{network.push(url);if(url.includes('clipsOfOffset=12'))return {clipsOfStreams:F.extraClips,clipsOfTotal:F.data.clipsOfTotal,clipsOfOffset:12,clipsOfLimit:12};if(url.includes('clips-taken?'))return {clips:F.taken,total:F.taken.length,facets:[],offset:0};if(url.includes('/pastes/'))return {pastes:F.pastes,total:F.pastes.length,canManage:F.owner};if(url.includes('/vods/stream/')) return F.live?{vod:{id:9999,title:'Current recording',duration_seconds:3600,thumbnail_url:'/image.svg'}}:null;return {}};
+ const api=async url=>{network.push(url);if(window.fixtureApi)return window.fixtureApi(url);if(url.includes('clipsOfOffset=12'))return {clipsOfStreams:F.extraClips,clipsOfTotal:F.data.clipsOfTotal,clipsOfOffset:12,clipsOfLimit:12};if(url.includes('clips-taken?'))return {clips:F.taken,total:F.taken.length,facets:[],offset:0};if(url.includes('/pastes/'))return {pastes:F.pastes,total:F.pastes.length,canManage:F.owner};if(url.includes('/vods/stream/')) return F.live?{vod:{id:9999,title:'Current recording',duration_seconds:3600,thumbnail_url:'/image.svg'}}:null;return {}};
  </script><script src="/helpers.js"></script><script src="/ov-glyphs.js"></script><script src="/socials.js"></script><script src="/app-channel.js"></script><script>
  (async()=>{_aboutRecent={username:'fixture',vods:_groupAboutVods(F.vods),clips:F.clips}; _renderChannelAbout(F.channel,F.data);
  _resetChannelTabs(F.channel);_applyChannelTabMeta(F.data);
@@ -108,6 +109,33 @@ async function shot(p,name){if(!shots)return;fs.mkdirSync(shots,{recursive:true}
        await p.evaluate("document.querySelector('#ch-tabs [data-tab=clips]').focus()");await p.send('Input.dispatchKeyEvent',{type:'keyDown',key:'ArrowRight',code:'ArrowRight'});await p.send('Input.dispatchKeyEvent',{type:'keyUp',key:'ArrowRight',code:'ArrowRight'});assert.ok(await p.evaluate("document.activeElement.matches('#ch-tabs .ch-tab') && document.activeElement.dataset.tab!=='clips'"),'keyboard retains focus within tabs');}
     }
    } finally { await p.close(); }
+  }
+  if(!captureOnly){
+   const p=await h.openPage(browser,await browser.newContext(),{width:1280,height:950});
+   try {
+    await p.goto(base+'/?kind=rich',{maxMs:6000});await wait(p,'window.fixtureReady===true');
+    const facts=await p.evaluate(`(async()=>{
+     const real=window.IntersectionObserver, grid=document.querySelector('#ch-ai-clips-grid'), button=()=>grid.querySelector('.ch-rail-manual button'), size=()=>grid.querySelectorAll('.stream-card').length;
+     window.IntersectionObserver=undefined;
+     const rows=Array.from({length:25},(_,i)=>({...F.ai[0],id:400+i,title:'Moment '+i}));
+     const initial=()=>renderChannelAiClipsSection('fixture',rows.slice(0,12),{total:25,limit:12});
+     const response=(offset)=>({aiClips:rows.slice(offset,offset+12),aiClipsTotal:25});
+     const settle=()=>new Promise(r=>setTimeout(r,0)); let calls=0,fail=true;
+     window.fixtureApi=async url=>{calls++;if(fail)throw Error('fixture unavailable');return response(Number(new URL(url,location.href).searchParams.get('aiClipsOffset')));};
+     initial();const first=size(),manual=button()?.textContent;button()?.click();await settle();const retry=button()?.textContent, retained=size();
+     fail=false;button()?.click();await settle();const second=size();button()?.click();await settle();const third=size(),ended=!button();
+     let finish;initial();window.fixtureApi=()=>new Promise(ok=>{finish=ok;});const pending=setChannelAiClipsPage(2);
+     currentChannelUsername='other';renderChannelAiClipsSection('other',[],{total:0});
+     currentChannelUsername='fixture';initial();finish(response(12));await pending;const revisited=size();
+     window.fixtureApi=async()=>response(12);button()?.click();await settle();const after=size();
+     const bio=document.createElement('div');_chLinkText(bio,'See https://example.invalid/page.');const cleaned=[bio.querySelector('a')?.href,bio.textContent];
+     currentChannelUsername='FiXtUrE';currentUser={username:'viewer'};window.fixtureApi=async()=>({following:false,count:7});
+     await toggleChannelFollow('fixture','fixture-subject');const follower=document.querySelector('#ch-person-followers')?.textContent;
+     window.IntersectionObserver=real;delete window.fixtureApi;
+     return {first,manual,retry,retained,second,third,ended,calls,revisited,after,cleaned,follower};
+    })()`);
+    assert.deepEqual(facts,{first:12,manual:'Load more',retry:'Try loading more again',retained:12,second:24,third:25,ended:true,calls:3,revisited:12,after:24,cleaned:['https://example.invalid/page','See https://example.invalid/page.'],follower:'7 followers'});
+   }finally{await p.close();}
   }
   if(!captureOnly)for(const theme of ['light','black','custom']){
    const p=await h.openPage(browser,await browser.newContext(),{width:1280,height:950});try{await p.goto(base+'/?kind=rich&owner&theme='+theme,{maxMs:6000});await wait(p,'window.fixtureReady===true');await afterPaint(p);await shot(p,'1280-owner-'+theme);assert.ok(await p.evaluate("!!document.querySelector('#ch-tab-about-edit') && !document.querySelector('#ch-btn-follow-about') && [...document.querySelectorAll('.ch-owner-tools')].some(b=>getComputedStyle(b).display!=='none')"),'owner edit/manage, never follow self');}finally{await p.close();}

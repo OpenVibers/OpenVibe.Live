@@ -215,7 +215,7 @@ const CHANNEL_CLIPS_PAGE_SIZE = 12;
 const channelVodsPageByUser = Object.create(null);
 const channelClipsPageByUser = Object.create(null);
 const channelClipsOfPageByUser = Object.create(null);
-const channelAiClipsPageByUser = Object.create(null);
+let _aiClipList = { username: null, page: 1, pending: false };
 /**
  * The rails' arrows, measured together (2026-11-19): each rail read its size and then changed its arrows in a frame of
  * its own, so every rail after the first made the browser lay the page out again (a channel's first load spent 254 ms
@@ -272,18 +272,33 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
         if (typeof ResizeObserver === 'function') { grid._railResize?.disconnect(); grid._railResize = new ResizeObserver(() => _railFrame(update)); grid._railResize.observe(grid); }
         _railFrame(update);
     }
-    if (!loadNext || offset + count >= total || !('IntersectionObserver' in window)) return;
+    if (!loadNext || offset + count >= total) return;
     const sentinel = document.createElement('div');
     sentinel.className = 'ch-rail-skeleton';
     // A status, so its name is allowed (axe aria-prohibited-attr on a bare div, the browser check 11-15) and is read out.
     sentinel.setAttribute('role', 'status');
     sentinel.setAttribute('aria-label', 'Loading more items');
     grid.append(sentinel);
-    const observer = new IntersectionObserver((entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        observer.disconnect();
+    function manual(label) {
+        sentinel.classList.remove('is-loading');
+        sentinel.classList.add('ch-rail-manual');
+        sentinel.removeAttribute('role');
+        sentinel.removeAttribute('aria-label');
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'ovk-btn'; button.textContent = label;
+        button.addEventListener('click', load, { once: true });
+        sentinel.replaceChildren(button);
+    }
+    async function load() {
+        if (!sentinel.isConnected || sentinel.classList.contains('is-loading')) return;
+        grid._railObserver?.disconnect();
         sentinel.classList.add('is-loading');
-        Promise.resolve().then(loadNext).catch(() => { if (sentinel.isConnected) { sentinel.classList.remove('is-loading'); sentinel.textContent = 'More items could not load.'; } });
+        try { await loadNext(); }
+        catch { if (sentinel.isConnected) manual('Try loading more again'); }
+    }
+    if (typeof window.IntersectionObserver !== 'function') { manual('Load more'); return; }
+    const observer = new IntersectionObserver((entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) load();
     // 12-13 (the owner: "doom scrollable w/ lazy load"): in a phone's tab the rail is a vertical feed, so the viewport is
     // the root and the next page comes 600 px before the end; in a sideways rail the grid clips it until it is near.
     }, { root: null, rootMargin: '160px' });
@@ -713,6 +728,7 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
     const pageSize = meta.limit || CHANNEL_CLIPS_PAGE_SIZE;
     const offset = meta.offset || 0;
     const total = meta.total || clips.length;
+    if (!offset) _aiClipList = { username, page: 1, pending: false };
     section.hidden = !(total > 0);
     const old = offset > 0 ? [...grid.children].filter(el => !el.classList.contains('ch-rail-skeleton')) : [];
     grid.textContent = '';
@@ -755,13 +771,17 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
 async function setChannelAiClipsPage(page) {
     if (!currentChannelUsername) return;
     const safePage = Math.max(1, page | 0);
-    if (safePage === (channelAiClipsPageByUser[currentChannelUsername] || 1)) return;
-    channelAiClipsPageByUser[currentChannelUsername] = safePage;
+    const list = _aiClipList, username = currentChannelUsername;
+    if (list.username !== username || list.pending || safePage !== list.page + 1) return;
+    list.pending = true;
     const offset = (safePage - 1) * CHANNEL_CLIPS_PAGE_SIZE;
-    const username = currentChannelUsername;
-    const data = await api(`/streams/channel/${encodeURIComponent(username)}?aiClipsLimit=${CHANNEL_CLIPS_PAGE_SIZE}&aiClipsOffset=${offset}`);
-    if (username !== currentChannelUsername) return;
-    renderChannelAiClipsSection(username, data.aiClips || [], { total: data.aiClipsTotal || 0, limit: CHANNEL_CLIPS_PAGE_SIZE, offset });
+    try {
+        const data = await api(`/streams/channel/${encodeURIComponent(username)}?aiClipsLimit=${CHANNEL_CLIPS_PAGE_SIZE}&aiClipsOffset=${offset}`);
+        if (list !== _aiClipList || username !== currentChannelUsername) return;
+        if (!Array.isArray(data?.aiClips)) throw Error('Missing AI clips page');
+        renderChannelAiClipsSection(username, data.aiClips, { total: data.aiClipsTotal || 0, limit: CHANNEL_CLIPS_PAGE_SIZE, offset });
+        list.page = safePage;
+    } finally { list.pending = false; }
 }
 
 async function refreshChannelVodsPage(username = currentChannelUsername) {
@@ -1116,6 +1136,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         currentChannelUsername = username;
         _applyChatHistoryLinks(username);
         if (isNewChannel) {
+            _aiClipList = { username, page: 1, pending: false };
             _channelReady(false);
             channelVodsPageByUser[username] = 1;
             channelClipsPageByUser[username] = 1;
@@ -4083,7 +4104,9 @@ function _chNode(tag, cls, text) {
 function _chLinkText(el, text) {
     for (const part of String(text || '').split(/(https?:\/\/[^\s<]+)/g)) {
         if (/^https?:\/\//.test(part)) {
-            const a = _chNode('a', '', part); a.href = part; a.target = '_blank'; a.rel = 'noopener'; el.append(a);
+            const href = part.replace(/[.,;:!?)\]]+$/, '');
+            const a = _chNode('a', '', href); a.href = href; a.target = '_blank'; a.rel = 'noopener'; el.append(a);
+            if (href.length < part.length) el.append(document.createTextNode(part.slice(href.length)));
         } else el.append(document.createTextNode(part));
     }
 }
@@ -5155,8 +5178,8 @@ async function toggleChannelFollow(username, subject_id) {
     if (!currentUser) return showModal('login');
     try {
         const data = await api(`/streams/channel/${username}/follow`, { method: 'POST', body: { subject_id } });
-        if (currentChannelUsername !== username) return;
-        if (_aboutCh && _aboutCh.username === username) { _aboutCh.is_following = !!data.following; _aboutCh.follower_count = data.count; }
+        if (String(currentChannelUsername || '').toLowerCase() !== username.toLowerCase()) return;
+        if (_aboutCh && String(_aboutCh.username).toLowerCase() === username.toLowerCase()) { _aboutCh.is_following = !!data.following; _aboutCh.follower_count = data.count; }
         // Update both live and offline follow buttons
         ['ch-btn-follow', 'ch-btn-follow-offline', 'ch-btn-follow-about'].forEach(id => {
             const btn = document.getElementById(id);
