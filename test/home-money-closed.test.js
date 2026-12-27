@@ -69,12 +69,12 @@ const unknown = board({ ...base });
 assert.ok(!unknown.includes('None yet'), 'a board that does not know says no money');
 FOUR.forEach((word) => assert.ok(!unknown.includes('<span class="hero-stat-label">' + word), word + ': not on the board when Billing did not answer'));
 
-// The streamer dashboard's money tab uses the same Billing answer.
+// The streamer dashboard's money tab says it in one line and keeps every card: what people hold still works.
 async function dashboardMoneyTab(answer) {
     const source = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'dashboard.js'), 'utf8');
-    const start = source.indexOf('async function _dashPaymentsOpen()');
+    const start = source.indexOf('async function _dashMoneyNotice()');
     const end = source.indexOf('window._dashTabLoaders.points', start);
-    assert.ok(start >= 0 && end > start, 'dashboard money gate exists');
+    assert.ok(start >= 0 && end > start, 'dashboard money notice exists');
     const nodes = new Map();
     const makeNode = (id = '') => ({ id, style: {}, children: [], className: '', textContent: '',
         append(...items) { this.children.push(...items); },
@@ -83,26 +83,21 @@ async function dashboardMoneyTab(answer) {
         setAttribute() {} });
     for (const id of ['dash-grid-money', 'dash-card-bucks', 'dash-card-goals', 'dash-card-tips-page', 'dash-powerchat-card']) nodes.set(id, makeNode(id));
     const document = { getElementById: (id) => nodes.get(id) || null, createElement: () => makeNode(), createTextNode: (text) => ({ textContent: text }) };
-    const ctx = vm.createContext({ document, api: async () => answer });
-    vm.runInContext(source.slice(start, end), ctx, { filename: 'dashboard-money-gate.js' });
-    const tab = vm.runInContext('_dashMoneyTab', ctx);
-    const loaded = await tab();
-    return { loaded, nodes };
+    const ctx = vm.createContext({ document, api: async () => { if (!answer) throw new Error('no answer'); return answer; } });
+    vm.runInContext(source.slice(start, end), ctx, { filename: 'dashboard-money-notice.js' });
+    await vm.runInContext('_dashMoneyNotice', ctx)();
+    return nodes;
 }
 
 // ── the server's own answer: Billing says open, closed, or says nothing ──
 (async () => {
-    for (const answer of [{ payments: { open: false } }, null]) {
-        const tab = await dashboardMoneyTab(answer);
-        assert.strictEqual(tab.loaded, false, 'closed dashboard does not load money cards');
-        assert.ok(tab.nodes.has('dash-card-money-closed'), 'closed dashboard explains payments are off');
+    for (const [answer, says] of [[{ payments: { open: false } }, true], [{ payments: { open: true } }, false], [null, false]]) {
+        const nodes = await dashboardMoneyTab(answer);
+        assert.strictEqual(nodes.has('dash-card-money-closed'), says, 'the notice stands only while Billing says closed');
         for (const id of ['dash-card-bucks', 'dash-card-goals', 'dash-card-tips-page', 'dash-powerchat-card']) {
-            assert.strictEqual(tab.nodes.get(id).style.display, 'none', id + ' hidden while payments are closed');
+            assert.notStrictEqual(nodes.get(id).style.display, 'none', id + ' keeps working whatever Billing answers');
         }
     }
-    const openTab = await dashboardMoneyTab({ payments: { open: true } });
-    assert.strictEqual(openTab.loaded, true, 'open dashboard loads money cards');
-    assert.ok(!openTab.nodes.has('dash-card-money-closed'), 'open dashboard has no closed notice');
     const billing = require('../server/monetization/billing-client');
     const payments = require('../server/monetization/payments');
     const original = billing.api.rates;
