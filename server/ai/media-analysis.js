@@ -144,7 +144,7 @@ async function captureFrameMemories(src, times, { streamId = null, userId = null
         const fp = await _extractFrame(src, t);
         if (!fp) continue;
         let r = null;
-        try { r = await ai.analyzeStreamFrame(fp, { guard: still }); } catch { /* */ }
+        try { r = await ai.analyzeStreamFrame(fp, null, { guard: still }); } catch { /* */ }
         try { fs.unlinkSync(fp); } catch { /* */ }
         if (out.withheld) break;
         if (r && r.description) {
@@ -370,8 +370,18 @@ async function analyzeMedia(src, { streamId = null, userId = null, numFrames = n
 
     let overview = null;
     if ((frames.length || transcript) && await ai.isEnabled() && await ai.bulkWithinBudget()) {
-        // The prompt lives in OpenVibe.AI (workflow live.media.overview).
-        const o = await require('./ai-service').structured('live.media.overview', { frames: frames.map(f => String(f.description || '').slice(0, 1000)).filter(Boolean).slice(0, 60), transcript: String(transcript || '').slice(0, 200000) }, { meter: { kind: 'media_overview', role: 'legacy', ownerUserId: userId } });
+        // The prompt lives in OpenVibe.AI (workflow live.media.overview). A summary the hard floor refused is held for
+        // the moderators (reason 'summary', on the VOD's or clip's AI state row, so the overview sweeps leave it)
+        // rather than vanishing; nothing is published for it. A hold that could not be written throws here: the caller
+        // would otherwise mark the recording done with nothing to say, and the refusal would be lost with no review.
+        let holdFailed = null;
+        const o = await require('./ai-service').structured('live.media.overview', { frames: frames.map(f => String(f.description || '').slice(0, 1000)).filter(Boolean).slice(0, 60), transcript: String(transcript || '').slice(0, 200000) }, {
+            meter: { kind: 'media_overview', role: 'legacy', ownerUserId: userId },
+            onRefused: async (rule) => {
+                try { await require('../admin/transcript-flags').holdSummary({ kind: ref && ref.kind, id: ref ? ref.id : null, userId: ref ? ref.userId : null, rule, src }); } catch (e) { holdFailed = e; }
+            },
+        });
+        if (holdFailed) throw new Error(`the refused summary could not be held for review: ${holdFailed.message}`);
         overview = o && o.overview ? String(o.overview).slice(0, 2000) : null;
     }
     // transcriptOk: speech-to-text heard the media (an empty transcript then means no speech, not a failure).

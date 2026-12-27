@@ -27,18 +27,29 @@ const _inflight = new Map(); // streamId → Promise
 /**
  * Analyze the current frame NOW through the normal pipeline (frame → vision → memory row →
  * overview rollup). Used by the AI viewers so a "look at the screen" is never a private,
- * throwaway vision call — the result is cached for every consumer.
+ * throwaway vision call — the result is cached for every consumer. Resolves true only when a
+ * new memory was stored. `meter` ({ ownerUserId, source, credentialSubject }) names who pays
+ * for the runs this capture starts (12-19: the AI viewers' looks are their owner's spend, on the
+ * site's AI under their daily cap or on their own key, not the site's stream-memory budget).
  */
 // guard(step): the requester's own check right before each send ('see': the vision call, the store that feeds the
 // overview rollup and the live paste; 'hear': the speech folded in). The AI viewers pass "Nothing leaves this computer"
 // and their sense settings read now (viewers/local-only.js senseNow); a guard that refuses or throws stops that send.
-async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', guard = null } = {}) {
-    if (stream && stream.unlisted) return;   // nobody pays for looking at an unlisted stream (migration 0078)
+// It is asked before the payer's own guard (meter.guard), so the payer's fence stays the last thing asked.
+async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', meter = null, guard = null } = {}) {
+    if (stream && stream.unlisted) return false;   // nobody pays for looking at an unlisted stream (migration 0078)
     if (!stream || !stream.id) return Promise.resolve(false);
     if (!await ai.streamMemoryEnabled()) return Promise.resolve(false);
+    // A payer's guard is its admission (12-21: a look the AI viewers asked for went on after Pause, Stop or Kill): it
+    // is asked here, before the frame grab, and again before each run it pays for (ai-analysis.js _payer). 12-22
+    // (review of #1612 on 819923ce): asked before a look joins a capture already running too, so a look its payer
+    // refuses (Pause, Stop, Kill, consent, budget) never rides another capture, the site's own included.
+    if (meter) {
+        try { if (typeof meter.guard !== 'function' || await meter.guard() !== true) return false; } catch { return false; }
+    }
     const existing = _inflight.get(stream.id);
     if (existing) return existing;
-    const p = _analyzeOne(stream, { allowFfmpeg, reason, guard }).then(() => true).catch(() => false).finally(() => _inflight.delete(stream.id));
+    const p = _analyzeOne(stream, { allowFfmpeg, reason, meter, guard }).then((ok) => ok === true).catch(() => false).finally(() => _inflight.delete(stream.id));
     _inflight.set(stream.id, p);
     _last.set(stream.id, Date.now());
     return p;
@@ -82,10 +93,47 @@ function _stableThumb(url) {
     return u;
 }
 
-async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', guard = null } = {}) {
+async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', meter = null, guard = null } = {}) {
+    if (!meter) return await _analyzeLook(stream, { allowFfmpeg, reason, meter: null, guard });
+    // A look the AI viewers pay for holds ONE reservation for all of its runs (the frame and the overview it may roll
+    // up), taken before its frame grab and reconciled once when it is over (12-21, review of #1612 on 93a58326:
+    // viewers/budget.js reserveLook). No room: no grab, no run.
+    let look = null;
+    try { look = typeof meter.reserve === 'function' ? await meter.reserve() : null; } catch { look = null; }
+    if (!look || typeof look.begin !== 'function') return false;
+    try { return await _analyzeLook(stream, { allowFfmpeg, reason, meter: { ...meter, look }, guard }); }
+    finally { try { look.close(); } catch { /* */ } }
+}
+
+async function _analyzeLook(stream, { allowFfmpeg = true, reason = 'periodic', meter = null, guard = null } = {}) {
     const may = async (step) => { if (!guard) return true; try { return !!await guard(step); } catch { return false; } };
+    // A capture is queued (two at a time) and each step awaits, so the start's admission does not hold for the steps.
+    // 12-21 (review of #1612 on e5386dfa): Stream Memory and, for a payer, its guard (ownership, slot, consent, Pause,
+    // Stop, Kill, budget) are asked again right before the frame's RTMP decode or SFU consumer, before the audio
+    // chunk's capture and its decode, and before each billed run (ai-analysis _payer, and ai-service before the POST).
+    // The payer's guard is always the last thing asked: it ends on Pause, Stop and Kill with no await after them.
+    const memoryOn = async () => { try { return await ai.streamMemoryEnabled() === true; } catch { return false; } };
+    const admit = async () => {
+        if (!await memoryOn()) return false;
+        if (!meter) return true;
+        try { return typeof meter.guard === 'function' && await meter.guard() === true; } catch { return false; }
+    };
+    // Hearing (12-21, review of #1612 on 93a58326): a look the AI viewers pay for listens only while their Hearing is on
+    // now, for this slot (meter.hears reads the current settings, then asks the look's guard). With Hearing off the
+    // look is seeing-only: no audio chunk captured or decoded, no speech read from the timeline, and no overview (its
+    // run reads the stream's speech). Asked before the speech read, before the audio capture, after it, and by
+    // transcribe.js right before the decode starts (after the stream's turn and a live slot were waited for).
+    const hears = async () => {
+        if (!await memoryOn()) return false;
+        if (!meter) return true;
+        try { return typeof meter.hears === 'function' && await meter.hears() === true; } catch { return false; }
+    };
+    const gate = { beforeCapture: admit };
+    // The audio chunk and its decode: the requester's 'see' and 'hear' first, then the payer's hearing (its guard last).
+    const hearsNow = async () => await may('see') && await may('hear') && await hears();
+    const audioGate = { beforeCapture: hearsNow };
     let image = null;
-    if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream); } catch { /* */ } }
+    if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream, gate); } catch { /* */ } }
     const frameObservedAt = image ? Date.now() : null;
     if (!image) {
         // Fall back to the freshest thumbnail file on disk. These bytes have no verified
@@ -96,15 +144,16 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
             if (st && st.filePath) image = st.filePath;
         } catch { /* */ }
     }
-    if (!image) return;
+    if (!image) return false;
 
     // The picture goes only while Media says this stream's recording is everybody's (a private, link-only or unreadable
     // one sends none: frame-visibility.js), asked here and again right before the request leaves.
     const look = async () => await may('see') && await frameVis.streamNow(stream) === 'public';
-    if (!await look()) return;
-    // Checked again inside the run, right before the request leaves (after the frame's conversion).
-    const r = await ai.analyzeStreamFrame(image, { guard: look });
-    if (!r || !r.description) return;
+    if (!await look()) return false;
+    // Checked again inside the run, right before the request leaves (after the frame's conversion); a payer's guard is
+    // asked after these (ai-analysis _payer).
+    const r = await ai.analyzeStreamFrame(image, meter, { guard: async () => await look() && await memoryOn() });
+    if (!r || !r.description) return false;
 
     const startedMs = stream.started_at ? new Date(String(stream.started_at).replace(' ', 'T') + 'Z').getTime() : Date.now();
     const offset = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
@@ -124,21 +173,27 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
         // capturing digital silence (-91dB) once continuous capture was switched on.
         // Read the timeline instead: strictly more speech, and free.
         const _timeline = await (async () => { try { return await require('./timeline-job').timelineEnabled(); } catch { return false; } })();
-        if (_timeline) {
+        if (meter && !await hears()) {
+            console.log(`[AI-Hear] stream ${stream.id}: seeing-only look (the AI viewers' Hearing is off)`);
+        } else if (_timeline) {
             try {
                 const from = Math.max(0, offset - await ai.captureIntervalSec());
-                const rows = await db.getTimeline(stream.id, { kind: 'speech', from, to: offset, limit: 200 }) || [];
+                const rows = (!meter || await hears()) ? await db.getTimeline(stream.id, { kind: 'speech', from, to: offset, limit: 200 }) || [] : [];
                 heard = rows.map(r => String(r.text || '').trim()).filter(Boolean).join(' ');
                 heardSegments = rows.length
                     ? rows.map(r => ({ start: r.start_sec, end: r.end_sec, text: r.text }))
                     : null;
             } catch { /* fall through to empty */ }
             console.log(`[AI-Hear] stream ${stream.id}: from timeline transcript=${JSON.stringify((heard || '').slice(0, 100))}`);
-        } else if (ai.transcriptionEnabled && await ai.transcriptionEnabled()) {
-            const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC) : null;
-            if (audio) {
+        } else if (ai.transcriptionEnabled && await ai.transcriptionEnabled() && await hears()) {
+            const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC, audioGate) : null;
+            if (audio && !await hearsNow()) { try { require('fs').unlinkSync(audio); } catch { /* */ } }
+            else if (audio) {
                 const transcribe = require('./transcribe');
-                const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), language: await transcribe.speechLanguage(stream.user_id) });
+                // Live audio: the live lane and this stream's turn (12-21: it took the batch slot and waited behind VOD
+                // backfill, and could decode beside this stream's Studio captions). Its gate is asked once the turn
+                // and a slot are held, right before the decode (a Pause while it waited decodes nothing).
+                const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), live: true, streamKey: stream.id, language: await transcribe.speechLanguage(stream.user_id), gate: hearsNow });
                 heard = tx.text || '';
                 heardSegments = (tx.segments && tx.segments.length) ? tx.segments : null;
                 try { require('fs').unlinkSync(audio); } catch { /* */ }
@@ -162,13 +217,15 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     const memDesc = hasSpeech ? `${r.description} — heard: "${heardClean.slice(0, 500)}"` : r.description;
 
     // Withdrawn while the vision call or the hearing ran: nothing of it is stored, rolled up or posted.
-    if (!await may('see')) return;
+    if (!await may('see')) return false;
+    let ok = false;
     try {
         const stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
             description: memDesc, tags: r.tags, thumbnail_url: await _persistMomentFrame(image, stream.id, offset) || _stableThumb(stream.thumbnail_url),
             transcript_json: heardSegments,
         });
+        ok = !!(stored && stored.changes);
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.
             titleSources.frame(db.getDb(), { streamId: stream.id, rowId: stored.lastInsertRowid,
@@ -188,9 +245,10 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
             const last = _lastSummary.get(stream.id) || { count: 0, at: 0 };
             const grew = (memories.length - last.count) >= SUMMARY_MIN_NEW;
             const stale = (now - last.at) >= SUMMARY_MAX_AGE_MS;
-            if (memories.length > 1 && (!last.at || grew || stale)) {
-                if (!await may('see')) return;
-                const summary = await ai.summarizeStreamMemories(memories, stream.id, guard ? { guard: () => may('see') } : {});
+            if (memories.length > 1 && (!last.at || grew || stale) && (!meter || await hears())) {
+                if (!await may('see')) return ok;
+                // A look's overview run sends the stream's speech: Hearing is asked again before it is built and sent.
+                const summary = await ai.summarizeStreamMemories(memories, stream.id, meter, { guard: async () => await may('see') && await (meter ? hears() : memoryOn()) });
                 if (summary && summary.overview) {
                     await db.updateStreamAiOverview(stream.id, summary.overview);
                     if (summary.category) await db.setStreamAiCategory(stream.id, summary.category, summary.tags);
@@ -209,6 +267,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     // A frame posted for everybody: not while the recording is private, link-only or unreadable now.
     const mayPost = async (step) => step === 'see' ? await look() : await may(step);
     try { if (await mayPost('see')) await _maybeLivePaste(stream, image, r, offset, { may: mayPost }); } catch (e) { console.warn('[AI] live paste:', e.message); }
+    return ok;
 }
 
 const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;

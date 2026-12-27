@@ -185,21 +185,40 @@ router.get('/:type/:id', optionalAuth, async (req, res) => {
         if (!['vod', 'clip'].includes(contentType) || !contentId) {
             return res.status(400).json({ error: 'Invalid content type or ID' });
         }
-        const target = await visibleTarget(req.user, contentType, contentId);
+        let target = await visibleTarget(req.user, contentType, contentId);
         if (!target) return res.status(404).json({ error: 'Content not found' });
         const limit = Math.min(Math.max(parseInt(req.query.limit || '50') || 50, 1), 100);
         const offset = Math.min(Math.max(parseInt(req.query.offset || '0') || 0, 0), MAX_OFFSET);
 
         const subject = await viewerSubject(req.user);
-        const thread = await comments.threadFor(contentType, contentId, target.row.title, { ip: req.ip });
+        let thread = await comments.threadFor(contentType, contentId, target.row.title, { ip: req.ip });
         const ctx = { type: contentType, id: contentId, user: req.user, subject, target };
+        const readPage = async (q) => {
+            try { return await comments.readThread(thread.id, q); }
+            catch (err) {
+                // A hidden thread and a removed thread have the same 404. Do not
+                // invent an empty response. Resolve the same visible entity again;
+                // only a changed reference lets us read a different real thread.
+                if (q.after || err.status !== 404 || err.code !== 'thread.not_found') throw err;
+                const currentTarget = await visibleTarget(req.user, contentType, contentId);
+                if (!currentTarget) throw new comments.CommentsError(404, 'Content not found', 'content.not_found');
+                const current = await comments.threadFor(contentType, contentId, currentTarget.row.title, { ip: req.ip, refresh: true });
+                if (current.id === thread.id) throw err;
+                thread = current;
+                const page = await comments.readThread(thread.id, q);
+                const visibleNow = await visibleTarget(req.user, contentType, contentId);
+                if (!visibleNow) throw new comments.CommentsError(404, 'Content not found', 'content.not_found');
+                target = ctx.target = visibleNow;
+                return page;
+            }
+        };
 
         // Item pages need the Community page as it is: two replies per comment and an opaque
         // cursor for Top or Newest. The older Live SPA still uses offset and expanded replies.
         if (req.query.inline === '1') {
             const sort = req.query.sort === 'new' ? 'new' : 'top';
             const after = typeof req.query.after === 'string' && req.query.after.length <= 60 ? req.query.after : null;
-            const page = await comments.readThread(thread.id, { subject, sort, after, limit: 30, ip: req.ip });
+            const page = await readPage({ subject, sort, after, limit: 30, ip: req.ip });
             if (page.thread && page.thread.visibility === 'hidden' && !permissions.isStaff(req.user)) return res.status(404).json(HIDDEN);
             const out = {
                 comments: await Promise.all(page.comments.map((c) => shape(c, ctx))),
@@ -217,8 +236,12 @@ router.get('/:type/:id', optionalAuth, async (req, res) => {
         let skipped = 0, after = null, total = 0;
         for (;;) {
             let page;
-            try { page = await comments.readThread(thread.id, { subject, sort, limit: 100, after, ip: req.ip }); }
-            catch (err) { if (err.status === 404) return res.status(404).json(HIDDEN); throw err; }
+            try { page = await readPage({ subject, sort, limit: 100, after, ip: req.ip }); }
+            catch (err) {
+                if (err.code === 'content.not_found') throw err;
+                if (err.status === 404) return res.status(404).json(HIDDEN);
+                throw err;
+            }
             // A thread Community's moderators hid is hidden here too (Live reads anonymous visitors' pages as itself, which sees it).
             if (page.thread && page.thread.visibility === 'hidden' && !permissions.isStaff(req.user)) return res.status(404).json(HIDDEN);
             total = page.thread ? page.thread.comment_count || 0 : 0;

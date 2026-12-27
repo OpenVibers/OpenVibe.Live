@@ -1683,6 +1683,7 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     border: 1px solid rgba(255,255,255,0.08);
     backdrop-filter: blur(6px);
 }
+.home-paste-snippet + .home-paste-icon { margin-right: 10px; }   /* in line with the label above it */
 .home-paste-info { min-width: 0; flex: 1; }
 .home-paste-preview {
     color: var(--text-muted); font-size: 0.8rem; margin-top: 8px;

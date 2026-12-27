@@ -1,0 +1,327 @@
+{
+  "main": "015277e2b1e626087e8ac3164ea96382e6e7ec77",
+  "commits": [
+    {
+      "sha": "015277e2b1e626087e8ac3164ea96382e6e7ec77",
+      "subject": "Live: the analytics summary can also give each day (#1984)",
+      "expected": "The analytics summary can also give each day"
+    },
+    {
+      "sha": "a620b003ce3001dab47bf9a1708cb53e7d3da287",
+      "subject": "openvibe-shared v4.534.0 (was v4.533.0) (#1981)",
+      "expected": null
+    },
+    {
+      "sha": "3f2ecf90006c11bd01a6563e0784a69f9fd71b4e",
+      "subject": "Main is red: the AI viewer replay supplies the engine's new dispatch-time reads (#1982)",
+      "files": [
+        "scripts/ai-viewers-replay.js",
+        "test/ai-viewers-replay.test.js"
+      ],
+      "expected": null
+    },
+    {
+      "sha": "addb935d78580f1d16a297912e1d2a856bd119e0",
+      "subject": "Live: emit ai.activity when the AI cuts a public clip (#1607)",
+      "expected": null
+    },
+    {
+      "sha": "349ea18e04098a620aafdb0d7bb929d740d270dd",
+      "subject": "Live: cache RobotStreamer robot lists for 5 minutes and limit sign-ins to 10 a minute (#1848)",
+      "expected": "Cache RobotStreamer robot lists for 5 minutes and limit sign-ins to 10 a minute"
+    },
+    {
+      "sha": "91c0a8ae463c26bcc4cd9f9354a784e7a49b2273",
+      "subject": "Streaming capabilities: admin diagnostic naming each gate (order step 8) (#1604)",
+      "expected": null
+    },
+    {
+      "sha": "011b5b3c6edfb73e3fc244f11d99101bab08c865",
+      "subject": "Live: AI viewers calibrated by real channel chat style (#1667)",
+      "expected": "AI viewers calibrated by real channel chat style"
+    },
+    {
+      "sha": "5668219c31a2a8b64dda8483a3afc2ee1e8583f8",
+      "subject": "openvibe-contracts v0.511.0 (was v0.510.0) (#1980)",
+      "expected": null
+    },
+    {
+      "sha": "c7a07414503d136913d334f18d5e5a776dfa142c",
+      "subject": "Make restream setup usable on phones (#1668)",
+      "expected": "Make restream setup usable on phones"
+    },
+    {
+      "sha": "451f2c93864c2f20d51b316b31f6641105e9f642",
+      "subject": "openvibe-shared v4.533.0 (was v4.532.0) (#1979)",
+      "expected": null
+    },
+    {
+      "sha": "da566f9a379c230863f1c1af24153a93a4d85af5",
+      "subject": "openvibe-sdk v0.256.0 (was v0.254.0) (#1978)",
+      "expected": null
+    },
+    {
+      "sha": "a6fc82dab576660acf293050ed87aed9e869d101",
+      "subject": "Add offline AI viewer replay and baseline metrics harness (#1566)",
+      "files": [
+        "scripts/ai-viewers-replay.js",
+        "test/ai-viewers-replay.test.js",
+        "test/fixtures/ai-viewers-replay/README.md",
+        "test/fixtures/ai-viewers-replay/window-1.json"
+      ],
+      "expected": null
+    },
+    {
+      "sha": "990bca987156615e65909d1f296c174b3b12fe06",
+      "subject": "Rundown takes and episodes show their views, like clips and pastes (#1975)",
+      "expected": "Rundown takes and episodes show their views, like clips and pastes"
+    },
+    {
+      "sha": "94cdbf41631d03052eca9520bece6b7941dc4f7e",
+      "subject": "AI viewers: score a stream of moments from every source (#1600)",
+      "expected": "AI viewers: score a stream of moments from every source"
+    },
+    {
+      "sha": "310b57e0d056c9609f20117ad1297a30ba393967",
+      "subject": "openvibe-contracts v0.510.0 (was v0.507.0) (#1977)",
+      "expected": null
+    },
+    {
+      "sha": "a0547854aa53c7e1c7f68e845d82cd672315f0e1",
+      "subject": "Live OBS chat overlay: shared items renderer and live decor updates (#1701)",
+      "expected": "Live OBS chat overlay: shared items renderer and live decor updates"
+    },
+    {
+      "sha": "b6760da9672fcf6019fd618c4e6d3b834eaa98f5",
+      "subject": "PowerChat: tips OpenVibe.Tips settles reach the overlay, behind a switch that is off (#1908)",
+      "expected": "PowerChat: tips OpenVibe.Tips settles reach the overlay, behind a switch that is off"
+    },
+    {
+      "sha": "fa9d316fa4df0097cdfbb36ac143838693c3df6d",
+      "subject": "openvibe-sdk v0.254.0 (was v0.249.0) (#1974)",
+      "expected": null
+    },
+    {
+      "sha": "54e4701511b29edf3787b6251bdd2b68f1a7ff0a",
+      "subject": "Live: global go-live card follows the broadcast chain (#1594)",
+      "expected": "Global go-live card follows the broadcast chain"
+    },
+    {
+      "sha": "8a49b9d95776fa27d13d9fd5ba6c29c48aacd932",
+      "subject": "Clip audit: weak and duplicate backfill refusals counted per day (#1907)",
+      "expected": null
+    },
+    {
+      "sha": "4078a6549bc5888a1a510114116fe3e3e182c371",
+      "subject": "Rundown episode pages share the episode's own picture (#1903)",
+      "expected": "Rundown episode pages share the episode's own picture"
+    },
+    {
+      "sha": "b23b9831a7404d52dad6503c30f10de767ac7a7e",
+      "subject": "AI viewers: each director pass's receipt shows its novelty counts and wait (#1906)",
+      "expected": null
+    },
+    {
+      "sha": "5e0f50a10f4cec4b8236cdf607e594d120720bc4",
+      "subject": "Test: the seek test aims again when a busy machine drew no frame (#1976)",
+      "files": [
+        "test/dvr-seek-chrome.test.js"
+      ],
+      "expected": null
+    },
+    {
+      "sha": "1a6156d577c1625805efe8a69dd2c924e91073b8",
+      "subject": "openvibe-shared v4.532.0 (was v4.530.0) (#1973)",
+      "expected": null
+    },
+    {
+      "sha": "cce6680c8940a6004fb9f3ec8895a37c11bd0e92",
+      "subject": "AI costs: keep the tier each run really ran on, and compare batch with ordinary (#1853)",
+      "expected": null
+    },
+    {
+      "sha": "8e78dc22f926130bf62ce0ca03f293571548dea8",
+      "subject": "openvibe-contracts v0.507.0 (was v0.506.0) (#1971)",
+      "expected": null
+    },
+    {
+      "sha": "2ab20781e82482e069620de837cf4d418d4129a5",
+      "subject": "AI viewers: the director waits longer when most of its lines are not new (off by default) (#1789)",
+      "expected": "AI viewers: the director waits longer when most of its lines are not new (off by default)"
+    },
+    {
+      "sha": "2425b9d5a32f2249cccb0bc4977d17099fabc877",
+      "subject": "VOD transcripts say the language of their replay captions (#1797)",
+      "expected": "VOD transcripts say the language of their replay captions"
+    },
+    {
+      "sha": "4f36c1e309ce01ad2530835ba99f50e07ec04152",
+      "subject": "openvibe-shared v4.530.0 (was v4.528.0) (#1970)",
+      "expected": null
+    },
+    {
+      "sha": "3c8c1ea92e02b9c7de75197dcd8225bd06d9b61f",
+      "subject": "Pastes show their views, like clips do (#1967)",
+      "expected": "Pastes show their views, like clips do"
+    },
+    {
+      "sha": "98684e09caef8c001c928de2e033665e345f08e9",
+      "subject": "Audio descriptions on VODs recorded in parts are placed against real speech ends (#1830)",
+      "expected": "Audio descriptions on VODs recorded in parts are placed against real speech ends"
+    },
+    {
+      "sha": "3f1574519aabb0ad38b07ccc9a1699e7e79291c0",
+      "subject": "Broadcast merge dry run: 30-day read-only chain report before automatic joins (R1220-0803-3) (#1643)",
+      "expected": null
+    },
+    {
+      "sha": "7152da9ab0b30022ca539a6e453a28d4a9277454",
+      "subject": "test: chapter clocks agree across joined and per-part VODs (S2) (#1640)",
+      "expected": null
+    },
+    {
+      "sha": "ab553663a14d9ac84b39705ed69a6aa4793dcc22",
+      "subject": "Rundown topic, episode and streamer pages and recaps answer while their read hangs (#1827)",
+      "expected": "Rundown topic, episode and streamer pages and recaps answer while their read hangs"
+    },
+    {
+      "sha": "7f2be371e31559e042bdc2f76a5f0d6916f1d478",
+      "subject": "Chat context: confirm public streams for the chat archive (#1592)",
+      "expected": "Chat context: confirm public streams for the chat archive"
+    },
+    {
+      "sha": "b1e31faac9b5674af6c954bd2979317522568b97",
+      "subject": "Live: the recorder starts a part only while the stream still has media (#1601)",
+      "expected": "The recorder starts a part only while the stream still has media"
+    },
+    {
+      "sha": "d0d3c142a5d934238bda6d99b44e619d523692c7",
+      "subject": "openvibe-shared v4.528.0 (was v4.525.0) (#1966)",
+      "expected": null
+    },
+    {
+      "sha": "f20f4736f6d6e9799d1a495cc08177ae31ae9624",
+      "subject": "Live: automatic UTC-day recap reels per channel (item 160) (#1581)",
+      "expected": "Automatic UTC-day recap reels per channel (item 160)"
+    },
+    {
+      "sha": "80249457556ee4a10ad5f6cdac4bf868731a6e05",
+      "subject": "openvibe-contracts v0.506.0 (was v0.503.0) (#1965)",
+      "expected": null
+    },
+    {
+      "sha": "77132be03875ce2bc0838ef8689739fec42fe883",
+      "subject": "Transcript source reads: use a read-only identity path for direct person tokens (#1627)",
+      "expected": null
+    },
+    {
+      "sha": "9d10d7178935188047747b0b79edc2cad39804ac",
+      "subject": "Live offers: name the producers' codecs (streaming-core step 3) (#1602)",
+      "expected": "Live offers: name the producers' codecs (streaming-core step 3)"
+    },
+    {
+      "sha": "16f27dfc5004075ae77aa82536e5cfe46a10588e",
+      "subject": "Live: AI viewer lines go out as bursts after a moment (#1606)",
+      "expected": "AI viewer lines go out as bursts after a moment"
+    },
+    {
+      "sha": "2cd773bf767c9843603fea76b8f99495d597ad05",
+      "subject": "Restream places: count bought places, offer Billing's quote and a buy button (#1784)",
+      "expected": "Restream places: count bought places, offer Billing's quote and a buy button"
+    },
+    {
+      "sha": "6d06f3c62ee27d7bebfe13ad557b23af044c6da3",
+      "subject": "Viewer Deck: two presses at once no longer both pass a cooldown or daily cap (plan card 84 GAMES-01) (#1826)",
+      "expected": "Viewer Deck: two presses at once no longer both pass a cooldown or daily cap (plan card 84 GAMES-01)"
+    },
+    {
+      "sha": "bf9d4e577bd9fe18653c40176eb296ebd098f434",
+      "subject": "openvibe-contracts v0.503.0 (was v0.501.0) (#1963)",
+      "expected": null
+    },
+    {
+      "sha": "5f7e5111a90a8fdc477c7740fb12ba18e8c1e431",
+      "subject": "PowerChat: Billing-settled subscriptions keep their Billing id (#1781)",
+      "expected": "PowerChat: Billing-settled subscriptions keep their Billing id"
+    },
+    {
+      "sha": "907b1a50f6bba4ba937c1e36d55eb4eb8c6ac3aa",
+      "subject": "Backfill: a weak clip and a duplicate clip are refused for separate reasons (#1782)",
+      "expected": "Backfill: a weak clip and a duplicate clip are refused for separate reasons"
+    },
+    {
+      "sha": "a714ae6487829a3a027bbb1c9d7b0be06a0d5b28",
+      "subject": "openvibe-shared v4.525.0 (was v4.524.0) (#1960)",
+      "expected": null
+    },
+    {
+      "sha": "13ce00e52b7caa48c47ec7b92627d0c0759330ea",
+      "subject": "Auto title: a read-only owner check of the real v2 sheet at 390 and 1280 (#1780)",
+      "files": [
+        "docs/auto-title-v2.md",
+        "scripts/auto-title-owner-capture.js",
+        "test/auto-title-owner-capture.test.js"
+      ],
+      "expected": null
+    },
+    {
+      "sha": "ea15194f8f43f4ca9f09affb689ab57e62e77967",
+      "subject": "AI text rule: explicit.js uses openvibe-shared/text-policy's live profile (#1779)",
+      "expected": null
+    },
+    {
+      "sha": "8417ad4e9d78d8bfee58546a7e9da8c339f966e4",
+      "subject": "Rundown episode write-ups can wait in OpenVibe.AI's batch class (off by default) (#1777)",
+      "expected": "Rundown episode write-ups can wait in OpenVibe.AI's batch class (off by default)"
+    },
+    {
+      "sha": "75673597b1ff588afc2f01a00962f1ca3e1b1c46",
+      "subject": "openvibe-sdk v0.249.0 (was v0.248.0) (#1961)",
+      "expected": null
+    },
+    {
+      "sha": "c6914ffffef679baa0deedc4377660f3a0e8db88",
+      "subject": "Keep refused transcript summaries in moderator review (#1732)",
+      "expected": "Keep refused transcript summaries in moderator review"
+    },
+    {
+      "sha": "f00bc7fc4488bf95bbd7e0e76f39f76977837b88",
+      "subject": "Media signed lookups: keep within expiry, share in flight, answer a refusal as try again (#1771)",
+      "expected": "Media signed lookups: keep within expiry, share in flight, answer a refusal as try again"
+    },
+    {
+      "sha": "3d31b5964663d8c4ad55a0ce0d4b82e96ca4e186",
+      "subject": "Tests: the studio's stand-in keeps one stream state, and the AI viewers' migration check stops at its own (#1962)",
+      "files": [
+        "test/ai-viewers-migrations-order.test.js",
+        "test/broadcast-studio.test.js"
+      ],
+      "expected": null
+    },
+    {
+      "sha": "f945651cc123a69242467481b7b3af8e5b525cf1",
+      "subject": "Home AI moments follow the clip freshness policy (#1734)",
+      "expected": "Home AI moments follow the clip freshness policy"
+    },
+    {
+      "sha": "ef65ce53e30da54739b408e95bb6413febdaa230",
+      "subject": "Sound captions can be fitted into the gaps between spoken lines (#1745)",
+      "expected": "Sound captions can be fitted into the gaps between spoken lines"
+    },
+    {
+      "sha": "d911b5bf013e88a46cae3d9c787665d7fe9761a4",
+      "subject": "Delete sheet: show Media's preview of a VOD delete (off by default) (#1759)",
+      "expected": "Delete sheet: show Media's preview of a VOD delete (off by default)"
+    },
+    {
+      "sha": "7527e5f47ec74b1f7b6a50d0f56354d927a860de",
+      "subject": "Studio browser captions say their language (#1744)",
+      "expected": "Studio browser captions say their language"
+    },
+    {
+      "sha": "811f35968a86e58f9ea51dcd16c2b5545ad668f5",
+      "subject": "PowerChat: native chat keeps its stored id, and status names unrequested platform scopes (#1733)",
+      "expected": "PowerChat: native chat keeps its stored id, and status names unrequested platform scopes"
+    }
+  ]
+}

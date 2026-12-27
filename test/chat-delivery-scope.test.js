@@ -48,6 +48,9 @@ const vmCode = [
     slice('function _fadeRemoveMsg(', 'function removeUserMessagesFromDom('),
     slice('function _handleGlobalFeedMessage(', 'function _buildCrossfeedEl('),
     slice('function _renderChatHistoryData(', '// Render a single stream/channel history row'),
+    // Both feeds pass every row through the deploy-notice filter (a person's line comes back as it is).
+    slice('const _deployFiles = ', '/** Is this browser sending a live stream'),
+    slice('/** Old rows were prose:', 'function _foldDeployRows('),
     slice('const _CHAT_EV_LIVE_RE', 'function _chatEvCss('),
     `function paint(m, scope, card = false) {
          const el = document.createElement('div'); el.className = 'chat-msg' + (card ? ' fixture-card' : '');
@@ -141,7 +144,8 @@ run('_handleGlobalFeedMessage', feed(81, 'expired by the server clock', { timest
 run('_handleGlobalFeedMessage', feed(82, 'unreadable expiry', { timestamp: stamp(0), auto_delete_at: 'soon' }));
 assert.deepEqual([80, 81, 82].map(shown), [1, 0, 0]);
 const until = Number(messages.querySelector('[data-msg-id="80"]').dataset.chatUntil) - Date.now();
-assert.ok(until > 50e3 && until <= 60e3, `the live row comes down by the server's clock (${until} ms from now)`);
+// The fixture takes the two server stamps separately; allow up to 1 s of clock/scheduling skew.
+assert.ok(until > 50e3 && until <= 61e3, `the live row comes down by the server's clock (${until} ms from now)`);
 run('_renderChatHistoryData', { messages: [room(83, 'fetched, expired by this clock', { timestamp: stamp(-3600), auto_delete_at: stamp(-3540) })] },
     [feed(84, 'fetched Global row, expired by this clock', { timestamp: stamp(-3600), auto_delete_at: stamp(-3540) })]);
 assert.deepEqual([83, 84].map(shown), [0, 0]);

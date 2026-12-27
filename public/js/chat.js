@@ -45,6 +45,100 @@ function chatPersonLabel(msg) {
     return msg.display_name || msg.displayName || username;
 }
 
+// Live announces an equip/unequip through Chat: every open chat redraws the person's existing
+// messages with the shared items renderer (name effect, hat, community badge, particles).
+function decorRender(decor) {
+    const d = decor && typeof decor === 'object' ? decor : {};
+    const slots = {}, defs = new Map(), hat = d.hatFX;
+    if (d.nameFX && /^name-fx-[a-z]{2,24}$/.test(String(d.nameFX.cssClass || ''))) slots['live.name_effect'] = { token: d.nameFX.cssClass };
+    if (d.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(d.badgeFX.mediaId || ''))) slots['network.badge'] = { media_id: d.badgeFX.mediaId };
+    if (hat && ((typeof hat.hatChar === 'string' && hat.hatChar) || /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hat.mediaId || '')))) {
+        const art = /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hat.mediaId || '')) ? hat.mediaId : null;
+        const glyph = typeof hat.hatChar === 'string' ? hat.hatChar.slice(0, 8) : '';
+        defs.set('decor:hat', { art: Object.assign(art ? { media_id: art } : {}, glyph ? { emoji: glyph } : {}), attributes: { animated: ['float', 'pulse', 'warp'].includes(hat.animated) ? hat.animated : null } });
+        slots['live.hat'] = { definition_id: 'decor:hat' };
+    }
+    if (d.particleFX && /^px-[a-z]{2,24}$/.test(String(d.particleFX.cssClass || '')) && typeof d.particleFX.chars === 'string' && d.particleFX.chars) {
+        defs.set('decor:particle', { attributes: { chars: d.particleFX.chars.slice(0, 16) } });
+        slots['live.particle'] = { token: d.particleFX.cssClass, definition_id: 'decor:particle' };
+    }
+    return { slots, defs };
+}
+// Latest announced decor per person, kept for rows drawn later (and while shared items.js loads).
+const _decorUpdates = new Map();
+let _decorItemsPromise = null;
+const DECOR_NAME_SELECTOR = '.chat-user[data-user-id], .chat-name[data-user-id], .fullscreen-chat-user[data-user-id]';
+
+function applyNameDecor(el, decor) {
+    if (!el || !window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function') return false;
+    const rendered = decorRender(decor);
+    try {
+        window.OpenVibeItems.apply(el, rendered.slots, rendered.defs);
+        if (el.dataset) el.dataset.ovItems = '1';
+        return true;
+    } catch { return false; }
+}
+function _applyAllDecorUpdates() {
+    if (!window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function' || !_decorUpdates.size) return;
+    document.querySelectorAll(DECOR_NAME_SELECTOR).forEach((el) => {
+        const id = Number(el.dataset.userId);
+        if (id && _decorUpdates.has(id)) applyNameDecor(el, _decorUpdates.get(id));
+    });
+}
+function _applyKnownDecor(root) {
+    if (!root || !_decorUpdates.size) return;
+    if (!window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function') { _ensureDecorItems(); return; }
+    root.querySelectorAll(DECOR_NAME_SELECTOR).forEach((el) => {
+        const id = Number(el.dataset.userId);
+        if (id && _decorUpdates.has(id)) applyNameDecor(el, _decorUpdates.get(id));
+    });
+}
+function _ensureDecorItems() {
+    if (window.OpenVibeItems && typeof window.OpenVibeItems.apply === 'function') return Promise.resolve(true);
+    if (_decorItemsPromise) return _decorItemsPromise;
+    _decorItemsPromise = new Promise((resolve) => {
+        const finish = (ok) => resolve(!!ok && !!(window.OpenVibeItems && typeof window.OpenVibeItems.apply === 'function'));
+        try {
+            if (!document.querySelector('link[href*="items.css"]')) {
+                const l = document.createElement('link');
+                l.rel = 'stylesheet';
+                l.href = (window.ov && typeof window.ov.url === 'function') ? window.ov.url('/shared/items.css') : '/shared/items.css';
+                document.head.appendChild(l);
+            }
+            if (window.ov && typeof window.ov.load === 'function') {
+                window.ov.load('items').then(() => finish(true), () => finish(false));
+                return;
+            }
+            const existing = document.querySelector('script[src*="items.js"]');
+            if (existing) {
+                existing.addEventListener('load', () => finish(true), { once: true });
+                existing.addEventListener('error', () => finish(false), { once: true });
+                return;
+            }
+            const sc = document.createElement('script');
+            sc.src = (window.ov && typeof window.ov.url === 'function') ? window.ov.url('/shared/items.js') : '/shared/items.js';
+            sc.async = true;
+            sc.onload = () => finish(true);
+            sc.onerror = () => finish(false);
+            document.head.appendChild(sc);
+        } catch { finish(false); }
+    }).then((ok) => {
+        if (ok) _applyAllDecorUpdates();
+        else _decorItemsPromise = null;
+        return ok;
+    });
+    return _decorItemsPromise;
+}
+function _applyDecorUpdated(msg) {
+    if (!msg || msg.user_id == null) return;
+    const id = Number(msg.user_id);
+    if (!id) return;
+    const decor = msg.decor && typeof msg.decor === 'object' ? msg.decor : {};
+    _decorUpdates.set(id, decor);
+    if (window.OpenVibeItems && typeof window.OpenVibeItems.apply === 'function') _applyAllDecorUpdates();
+    else _ensureDecorItems();
+}
+
 
 // ── toast() moved to chat-core.js (2026-11-07): every page needs it, the chat UI does not.
 
@@ -946,6 +1040,7 @@ function renderFullscreenChatRecent() {
         const el = document.createElement('div');
         el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
         el.innerHTML = entry.html;
+        _applyKnownDecor(el);
         if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
         messages.appendChild(el);
         scheduleFullscreenChatFade(el);
@@ -1047,6 +1142,7 @@ function queueFullscreenChatEntry(entry) {
     const el = document.createElement('div');
     el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
     el.innerHTML = entry.html;
+    _applyKnownDecor(el);
     if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
     // Upright: follow the newest unless the viewer scrolled up to read.
     const upright = _fsPortrait();
@@ -1077,7 +1173,7 @@ function buildFullscreenChatEntry(msg) {
     const nameAttrs = chatNameAttrs(msg);
     return {
         kind: 'chat',
-        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
+        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
     };
 }
 
@@ -2558,6 +2654,9 @@ function handleChatMessage(msg) {
         case 'chat_embeds':
             _applyChatEmbeds(msg);
             break;
+        case 'decor-updated':
+            _applyDecorUpdated(msg);
+            break;
         case 'chat':
             if (_chatLineExpired(msg)) break;   // already past its expiry: never drawn, never spoken
             addChatMessage(msg);
@@ -2816,7 +2915,9 @@ function handleChatMessage(msg) {
             break;
         case 'update': {
             // Deploy notice: one rolling card per run of deploys, replaced in place by id (never duplicated).
-            renderDeployCard({ id: msg.id, commits: msg.commits, deploys: msg.deploys, first_at: msg.first_at || msg.timestamp, updated_at: msg.updated_at || msg.timestamp, fresh: msg.fresh }, { live: true });
+            // Asked first which commits only touched workshop files, so a release of those never moves the card.
+            const deploy = { id: msg.id, commits: msg.commits, deploys: msg.deploys, first_at: msg.first_at || msg.timestamp, updated_at: msg.updated_at || msg.timestamp, fresh: msg.fresh };
+            _deployAskFiles(deploy.commits).then(() => renderDeployCard(deploy, { live: true }));
             break;
         }
         case 'coin_earned':
@@ -3380,6 +3481,7 @@ function buildChatMessageEl(msg, opts = {}) {
 
     // A history row carries its link cards; a new line gets them a moment later (chat_embeds).
     if (Array.isArray(msg.embeds) && msg.embeds.length) _chatDrawEmbeds(el, msg.embeds);
+    _applyKnownDecor(el);
 
     return el;
 }
@@ -3391,6 +3493,8 @@ function addChatMessage(msg) {
     _chatNoteSocketRow(msg);
     if (_chatMessageGone(msg)) { _chatObserveRemoved([msg], scope); return; }
     if (!_chatKeep(msg, scope, !_loadingHistory)) return;
+    msg = _deployRowForSurface(msg);   // a release notice shows its visitor news only
+    if (!msg) return;
     if (_chatHydrating && !_loadingHistory) _chatQueuePending(_chatLiveDuringHydrate, msg);
     if (_chatRowAlreadyRendered(container, _chatId(msg.id))) return;
     if (typeof acTrackUser === 'function') acTrackUser(msg);
@@ -3540,6 +3644,7 @@ function addGottiMessage(msg) {
     }
 
     container.appendChild(el);
+    _applyKnownDecor(el);
     if (chatSettings.autoScroll) {
         scrollChat();
         if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
@@ -3552,7 +3657,7 @@ function addGottiMessage(msg) {
 
     queueFullscreenChatEntry({
         kind: 'gotti',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_aiBadge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:${esc(nameColor)}">${badge}${_aiBadge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
     });
 }
 
@@ -4297,30 +4402,39 @@ function renderDeployCard(data, opts = {}) {
     const { messages: container } = getChatEl();
     if (!container) return;
     _deployCss();
-    const seen = new Set();
-    // What changed for the people in chat: a commit that only touched the docs (README, CHANGELOG, docs/) is not news
-    // to a viewer, and "(#843)" is our number, not theirs (the 11-12 review: "README: the event list no longer includes
-    // merge events (#841)" was in a channel's chat).
-    const DOCS_ONLY = /^(readme|changelog|docs?|agents(\.md)?|contributing)\b\s*[:\-]/i;
-    const commits = (Array.isArray(data.commits) ? data.commits : []).filter(c => c && c.subject && !DOCS_ONLY.test(c.subject) && !seen.has(c.hash || c.subject) && seen.add(c.hash || c.subject))
-        .map(c => ({ ...c, subject: String(c.subject).replace(/\s*\(#\d+\)\s*$/, '') }));
-    if (!commits.length) return;
-    const fresh = new Set(data.fresh || []);
-    const first = _parseMsgTime(data.first_at) || new Date(), last = _parseMsgTime(data.updated_at) || first;
-    const SHOW = 3;
     const id = data.id != null ? String(data.id) : '';
     let el = id ? container.querySelector('.chat-deploy[data-deploy-id="' + id.replace(/[^\w-]/g, '') + '"]') : null;
+    // Raw event subjects remain in the full patch notes. Only visitor news belongs on the card.
+    // If the helper has not loaded, do not fall back to showing internal prose.
+    const commits = _deployVisible(data.commits);
+    if (!commits.length) { if (el) el.remove(); return; }
+    // A redraw (Live named workshop-only commits) changes what the card lists, nothing else: it stays where it is,
+    // is not announced again, and keeps the Reload button a live update gave it.
+    const redraw = !!opts.redraw;
+    const live = redraw ? !!(el && el._ovLive) : !!opts.live;
+    const fresh = new Set(data.fresh || []);
+    // An old Chat consumer can fold a workshop-only release into an existing visible card.
+    // Do not move or re-announce that card when no fresh commit is visitor news.
+    if (live && !redraw && fresh.size && !commits.some(c => fresh.has(c.hash))) return;
+    const first = _parseMsgTime(data.first_at) || new Date(), last = _parseMsgTime(data.updated_at) || first;
+    const SHOW = 3;
     const wasOpen = el && el.classList.contains('is-open');
     // One line until opened: a run of deploys is context, not the conversation (the list and notes are a tap away).
     const wasExpanded = el && !el.classList.contains('is-collapsed');
     if (!el) { el = document.createElement('div'); el.className = 'chat-msg system chat-deploy'; if (id) el.dataset.deployId = id.replace(/[^\w-]/g, ''); }
+    el._ovLive = live;
+    el._ovDeploy = data;   // redrawn from this when Live names a commit as workshop-only (_deployRedraw)
     const range = first.getTime() === last.getTime() || Math.abs(last - first) < 60000 ? _deployTime(last) : _deployTime(first, first.toDateString() !== last.toDateString()) + ' – ' + _deployTime(last, first.toDateString() !== last.toDateString());
     const deploys = Number(data.deploys) || 1;
     const rest = commits.length - SHOW;
     // The card's head: what and when, the open/close toggle, and Reload beside it as a small icon button (12-15, the
     // owner: "rename 'Reload to update' to just Reload and make it a nice icon button"); under it, a line saying what
     // the run brings, written once per run on the server (_deploySummary).
-    const reloadable = opts.live && !_broadcastingHere();
+    const reloadable = live && !_broadcastingHere();
+    const summaryKey = commits.map(c => c.hash).filter(h => /^[0-9a-f]{40}$/.test(h || '')).sort().join(',');
+    if (el.dataset.summaryKey !== summaryKey) {
+        delete el.dataset.summary; el.dataset.summaryKey = summaryKey;
+    }
     el.innerHTML = `<div class="chat-deploy-top"><button type="button" class="chat-deploy-h" aria-expanded="${wasExpanded ? 'true' : 'false'}"><b>🚀 ${commits.length} update${commits.length === 1 ? '' : 's'} shipped</b><span class="chat-deploy-t" title="${esc(last.toLocaleString())}">${esc(range)}${deploys > 1 ? ' · ' + deploys + ' deploys' : ''}</span></button>${reloadable ? '<button type="button" class="chat-deploy-reload" title="Reload to get the new version" aria-label="Reload to get the new version"><i class="fa-solid fa-rotate-right" aria-hidden="true"></i><span>Reload</span></button>' : ''}</div>
         <p class="chat-deploy-d"${el.dataset.summary ? '' : ' hidden'}>${esc(el.dataset.summary || '')}</p>
         <ul>${commits.map((c, i) => `<li class="${i >= SHOW ? 'is-hidden' : ''}${fresh.has(c.hash) ? ' is-fresh' : ''}">${c.hash ? `<a href="https://github.com/OpenVibers/OpenVibe.Live/commit/${esc(c.hash)}" target="_blank" rel="noopener">${esc(c.short || String(c.hash).slice(0, 7))}</a>` : '<i></i>'}<span>${esc(c.subject)}</span></li>`).join('')}</ul>
@@ -4339,9 +4453,9 @@ function renderDeployCard(data, opts = {}) {
         location.href = location.pathname + '?_=' + Date.now();
     });
     // A live update moves the card to the end (it IS the newest message); history keeps its position.
-    if (!el.isConnected || opts.live) container.appendChild(el);
+    if (!el.isConnected || (live && !redraw)) container.appendChild(el);
     scrollChat();
-    if (opts.live && _chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
+    if (live && !redraw && _chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
 }
 /**
  * What a run of deploys brings, in a line (12-15, the owner: "have a brief description based on the data which updates
@@ -4360,11 +4474,63 @@ function _deploySummary(el, commits) {
             .then((r) => (r.ok ? r.json() : null)).then((d) => (d && typeof d.summary === 'string' ? d.summary : '')).catch(() => ''));
     }
     _deploySummaries.get(key).then((line) => {
-        if (!line || !el.isConnected) return;
+        if (!line || !el.isConnected || el.dataset.summaryKey !== key) return;
         el.dataset.summaryKey = key; el.dataset.summary = line;
         const p = el.querySelector('.chat-deploy-d');
         if (p) { p.textContent = line; p.hidden = false; }
     });
+}
+/**
+ * Commits that only touched test, script, docs, workflow or lockfile files. The release event keeps every commit with
+ * no file lists, so the page asks Live (GET /api/updates/held, server/chat/deploy-summary.js) and leaves those off every
+ * deploy surface. Until the answer comes the title rule alone decides; when it names one, the cards and plain rows
+ * already drawn are redrawn without it (_deployRedraw). A failed ask leaves the title rule.
+ */
+const _deployFiles = { held: new Set(), asked: new Set(), pending: new Set(), flight: null, rows: new Map() };
+/** The commits a deploy surface shows: the shared visitor-news rule, without the workshop-only ones Live named. */
+function _deployVisible(commits) {
+    if (typeof OpenVibeDeployNews === 'undefined') return [];
+    const list = (Array.isArray(commits) ? commits : []).filter(c => !(c && c.hash && _deployFiles.held.has(c.hash)));
+    _deployAskFiles(list);
+    return OpenVibeDeployNews.visibleCommits(list);
+}
+/** Ask Live about commits not asked yet (40 a request); resolves once every ask so far is answered. */
+function _deployAskFiles(commits) {
+    const f = _deployFiles;
+    for (const c of Array.isArray(commits) ? commits : []) {
+        if (c && /^[0-9a-f]{40}$/.test(c.hash || '') && !f.asked.has(c.hash)) { f.asked.add(c.hash); f.pending.add(c.hash); }
+    }
+    if (f.flight || !f.pending.size) return f.flight || Promise.resolve();
+    f.flight = (async () => {
+        while (f.pending.size) {
+            const batch = [...f.pending].slice(0, 40);
+            batch.forEach(h => f.pending.delete(h));
+            const r = typeof fetch !== 'function' ? null : await fetch(`/api/updates/held?c=${batch.map(h => h.slice(0, 12)).join(',')}`, { credentials: 'same-origin',
+                signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined })   // a live card waits on this
+                .then(x => (x.ok ? x.json() : null)).catch(() => null);
+            let named = false;
+            for (const h of (r && Array.isArray(r.held) ? r.held : [])) if (batch.includes(h) && !f.held.has(h)) { f.held.add(h); named = true; }
+            if (named) { try { _deployRedraw(); } catch { /* a surface went away */ } }
+        }
+    })().catch(() => {}).finally(() => { f.flight = null; if (f.pending.size) _deployAskFiles([]); });
+    return f.flight;
+}
+/** Draw again what is on screen once Live has named workshop-only commits: the cards, the plain rows, the widget's buffer. */
+function _deployRedraw() {
+    const { messages: container } = getChatEl();
+    if (container) for (const el of [...container.querySelectorAll('.chat-deploy[data-deploy-id]')]) if (el._ovDeploy) renderDeployCard(el._ovDeploy, { redraw: true });
+    for (const [id, m] of [..._deployFiles.rows]) {
+        const shown = _deployRowForSurface(m);
+        for (const el of [...document.querySelectorAll(`.chat-msg[data-msg-id="${CSS.escape(id)}"]:not(.chat-deploy)`)]) {
+            const text = el.querySelector('.chat-text');
+            if (!text || !/^🚀/.test(text.textContent.trim())) continue;   // only the notice's own line
+            if (!shown) el.remove();
+            else text.textContent = shown.message;
+        }
+    }
+    if (Array.isArray(_fcwHistoryBuffer)) {
+        _fcwHistoryBuffer = _fcwHistoryBuffer.map(b => (b && b.id != null && _deployFiles.rows.has(String(b.id)) ? _deployRowForSurface(_deployFiles.rows.get(String(b.id))) : b)).filter(Boolean);
+    }
 }
 /** Is this browser sending a live stream (the broadcast page's camera or screen)? Then nothing here may reload it. */
 function _broadcastingHere() {
@@ -4385,10 +4551,33 @@ function _deployFromRow(m) {
     const legacy = _legacyDeploy(m);
     return legacy ? { id: null, legacy: true, commits: legacy, deploys: 1, first_at: m.timestamp || m.created_at, updated_at: m.timestamp || m.created_at } : null;
 }
+/**
+ * A stored deploy notice as a plain chat line (the floating widget, the cross feed, a live system row) may draw it.
+ * Chat keeps the unfiltered subjects as text, so those surfaces must not print `message`: null when the notice has no
+ * visitor news (also when the news helper did not load), else a copy whose text lists only the visitor news. Any other
+ * row comes back as it is.
+ */
+function _deployRowForSurface(m) {
+    if (!m || m.message_type !== 'system') return m;
+    const d = _deployFromRow(m);
+    if (!d) return m;
+    if (m.id != null) {   // kept (the newest 200) so a later answer from Live can redraw it
+        _deployFiles.rows.delete(String(m.id)); _deployFiles.rows.set(String(m.id), m);
+        if (_deployFiles.rows.size > 200) _deployFiles.rows.delete(_deployFiles.rows.keys().next().value);
+    }
+    const shown = _deployVisible(d.commits);
+    if (!shown.length) return null;
+    const text = `🚀 ${shown.length} update${shown.length === 1 ? '' : 's'} shipped: ${shown.slice(0, 3).map(c => c.subject).join(' · ')}${shown.length > 3 ? ` · and ${shown.length - 3} more` : ''}`;
+    const copy = { ...m, message: text };
+    if ('text' in copy) copy.text = text;
+    if (_chatSocketRows.has(m)) _chatSocketRows.add(copy);
+    return copy;
+}
 function _foldDeployRows(msgs) {
     const out = [];
     for (const m of msgs) {
         const d = m.message_type === 'system' ? _deployFromRow(m) : null;
+        if (d && !_deployVisible(d.commits).length) continue;
         const prev = out[out.length - 1];
         if (d && prev && prev.__deploy) {
             // Newest first inside the card; each subject once.
@@ -4425,7 +4614,7 @@ function addDonationMessage(msg) {
     if (_chatUserScrolledUp) _onNewChatMessageWhileScrolledUp();
     queueFullscreenChatEntry({
         kind: 'donation',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${donorAttrs} style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${donorAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:var(--accent)"><i class="fa-solid fa-coins"></i> ${donorName}</span></div><div class="fullscreen-chat-text">${did}${text}</div>`,
     });
 
     // TTS for donations (never replay audio for a history/catch-up row)
@@ -5064,13 +5253,15 @@ function _renderChatHistoryData(data, globalMsgs = []) {
     const seenCross = new Set();
     for (const g of (globalMsgs || [])) {
         if (!_chatKeep(g, 'global')) continue;
+        const shown = _deployRowForSurface(g);   // Chat stores a release notice as unfiltered text
+        if (!shown) continue;
         const gid = _chatId(g.id);
         if (gid != null && (mainIds.has(gid) || seenCross.has(gid))) continue;             // already in main or repeated history
         const hasStreamChannel = !!g.stream_channel;
         if (!chatSettings.showAllStreamsInStream && hasStreamChannel) continue;            // pure-global only when "all streams" off
         if (hasStreamChannel && curChan && String(g.stream_channel).trim().toLowerCase() === curChan) continue; // our own channel (already in main)
         if (gid != null) seenCross.add(gid);
-        cross.push(g);
+        cross.push(shown);
     }
 
     // Interleave by timestamp so the reloaded timeline reads chronologically.
@@ -5096,6 +5287,8 @@ function _renderChatHistoryData(data, globalMsgs = []) {
 function _renderHistoryMainMsg(m) {
     if (_chatMessageGone(m)) { _chatObserveRemoved([m], _chatActiveScope()); return; }
     if (!_chatKeep(m, _chatActiveScope()) || _chatRowAlreadyRendered(getChatEl().messages, _chatId(m.id))) return;
+    const deploy = m.message_type === 'system' ? _deployFromRow(m) : null;
+    if (deploy) { renderDeployCard(deploy); return; }
     // Sound rows persist their rich payload in metadata — rebuild the fields
     // the live renderer expects (audio is never replayed from history).
     if ((m.message_type === 'channel-sound' || m.message_type === 'soundboard') && m.metadata) {
@@ -6681,6 +6874,7 @@ function _closeGlobalFeed() {
 
 function _handleGlobalFeedMessage(msg) {
     if (!msg) return;
+    if (msg.type === 'decor-updated') { _applyDecorUpdated(msg); return; }
     if (msg.type === 'delete-messages') { removeMessagesFromDom(msg.ids, 'global'); return; }
     if (msg.type === 'purge') { _chatApplyPurgeRange(msg, 'global'); return; }
     if (msg.type === 'clear') { _chatApplyClear('global'); return; }
@@ -6689,6 +6883,7 @@ function _handleGlobalFeedMessage(msg) {
     if (_chatMessageGone(msg)) { _chatObserveRemoved([msg], 'global'); return; }
     const ev = _chatEventOf(msg);
     if ((!ev && msg.type !== 'chat') || !_chatKeep(msg, 'global', !_loadingHistory)) return;
+    if (!ev) { msg = _deployRowForSurface(msg); if (!msg) return; }
 
     const hasStreamChannel = !!msg.stream_channel;
 
@@ -6834,6 +7029,7 @@ function _buildCrossfeedEl(msg) {
         el._ovReply = { id: msg.id, username: msg.username, display_name: msg.display_name || msg.displayName || null,
             source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id || null, message: chatReplySnippet(rawText) };
     }
+    _applyKnownDecor(el);
     return el;
 }
 
@@ -8095,6 +8291,8 @@ function _fcwInsertOrdered(container, el, id) {
 function _fcwAddMessage(msg) {
     _chatNoteSocketRow(msg);
     if (!_chatKeep(msg, 'global')) return;
+    msg = _deployRowForSurface(msg);   // a release notice shows its visitor news only, here too
+    if (!msg) return;
     if (_fcwHistoryBuffer) { _fcwHistoryBuffer.push(msg); return; }
     const container = document.getElementById('fcw-messages');
     if (!container) return;

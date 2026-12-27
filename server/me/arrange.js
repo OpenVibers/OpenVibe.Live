@@ -38,7 +38,7 @@ const { requireAuth, verifiedNetworkToken } = require('../auth/auth');
 
 const SURFACE = 'live.overlays';
 const DEVICES = ['phone', 'tablet', 'computer'];
-const IDS = ['guide', 'chat', 'viewers', 'alerts', 'scenes'];
+const IDS = ['guide', 'chat', 'viewers', 'alerts', 'stream', 'scenes'];
 const card = (id, name) => ({ id, name, kind: 'list', required: false, pressed: false, min: { w: 2, h: 2 },
     styles: { tints: ['surface'], shapes: ['square'], label: true }, bindings: { keys: [], gamepad: [] },
     never_covers: IDS.filter((other) => other !== id) });
@@ -49,7 +49,7 @@ const CATALOG = Object.freeze({
     grid: { columns: { phone: 2, tablet: 2, computer: 2 }, cell_px: { phone: 64, tablet: 64, computer: 64 } },
     theme_tokens: ['surface'],
     parts: [card('guide', 'How to add an overlay'), card('chat', 'Chat on your stream'), card('viewers', 'Viewer count'),
-        card('alerts', 'Alerts'), card('scenes', 'Starting, break and ending screens')],
+        card('alerts', 'Alerts'), card('stream', 'Your stream as a source'), card('scenes', 'Starting, break and ending screens')],
 });
 
 const enabled = () => process.env.LIVE_ARRANGE_OVERLAYS === '1';

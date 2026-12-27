@@ -71,6 +71,7 @@ function installStub(rel, exports) {
         // Recorder ingest: a drifted batch still saves English for the first 8 lines, one call each.
         const job = require('../server/ai/timeline-job');
         await job.tick();
+        await job.drained();    // tick starts each stream's drain and returns; drained() waits for them
         const rows = written.filter((r) => r.kind === 'speech');
         assert.strictEqual(rows.length, 10, 'every speech line is written');
         assert.ok(rows.every((r) => r.lang === 'ja'));

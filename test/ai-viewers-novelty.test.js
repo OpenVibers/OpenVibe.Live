@@ -81,7 +81,7 @@ const nov = () => createNovelty({ now: () => now });
         // A verified direct answer (replyToId from a real streamer message) is exempt.
         { bot: 'bot-a', text: 'that final boss was brutal', target: 'streamer', replyToId: 4242 },
     ]);
-    for (const q of s.queue) q.postAt = 0;
+    for (const q of s.queue) q.postAt = Date.now();
     s.lastPostAt = 0;
     s._drain();
     assert.equal(posted.length, 1, 'one line posts per drain');
@@ -125,7 +125,7 @@ const nov = () => createNovelty({ now: () => now });
     s.clear();
     assert.equal(s.novelty.check('the cryptic harbor chant echoes', { bot: 'bot-b' }).ok, true, 'cleared line is not remembered');
     s.enqueue([{ bot: 'bot-a', text: 'the cryptic harbor chant echoes', target: 'ambient' }]);
-    for (const q of s.queue) q.postAt = 0;
+    for (const q of s.queue) q.postAt = Date.now();
     s.lastPostAt = 0;
     s._drain();
     assert.equal(posted.length, 1, 'the re-planned line posts normally');
