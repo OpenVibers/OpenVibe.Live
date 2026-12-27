@@ -1,7 +1,7 @@
 'use strict';
 // Account export and deletion → Live (roadmap WS-B task 7, ADR-033): through POST /internal/network-events (signed),
 // network.account.export_requested sends Live's part to Network (the profile and the person's rows per table, no
-// stream keys or token hashes; an empty part for someone with no Live account), and network.account.deleted erases the
+// stream keys or token hashes; for someone with no Live account only the rows that name their subject, or an empty part), and network.account.deleted erases the
 // person's rows (follows and channel points both ways, streams with what is inside them, managed streams, tokens),
 // keeps money rows pointing at a tombstone (the donation message cleared), keeps shared rows without them, releases
 // the username, and confirms with counts. (The chat tables are OpenVibe.Chat's and erased by its own eraser.)
@@ -204,15 +204,49 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await accountData.apply(del, { send }), 'unchanged');
         assert.strictEqual(sent.length, 3);
 
-        // Migration 0093: a reminder left by a deletion applied before this release goes; anyone else's stays.
-        const GONE = ids.newId('user');
-        await d.prepare("INSERT INTO account_data_events (id, kind, subject, outcome, sent_at) VALUES (?, 'deletion', ?, '{}', ov_now())").run(`del_${ulid()}`, GONE);
-        await d.prepare("INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES ('scd_toy2', ?), ('scd_toy2', ?)").run(GONE, XENA);
-        const sql0093 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0093_erase_deleted_reminders.sql'), 'utf8');
-        assert.match(sql0093, /^-- phase: migrate\n/);
-        for (let i = 0; i < 2; i++) await d.exec(sql0093);
-        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', GONE), 0);
-        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', XENA), 2, "others' reminders stay");
+        // The reminders' cleanup migration: one file, numbered after every migration main has run (openvibe-sdk refuses
+        // two files with one number before applying either, so the merged release would not start), and it applies on a
+        // database as production stands. Only the files numbered below it are copied: a migration added later numbers
+        // after it and is that change's own to prove.
+        {
+            const dir = path.join(__dirname, '..', 'migrations');
+            const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
+            const mine = files.filter((f) => /^\d{4}_erase_deleted_reminders\.sql$/.test(f));
+            assert.strictEqual(mine.length, 1, 'one migration erases the reminders left behind');
+            const ours = mine[0];
+            assert.deepStrictEqual(files.filter((f) => f.slice(0, 4) === ours.slice(0, 4)), [ours], 'no other migration shares its number');
+            const below = files.filter((f) => f < ours);
+            for (const f of ['0093_rundown_view_refs.sql', '0094_stream_memories_source.sql', '0095_channels_ai_derivation_generation.sql']) {
+                assert.ok(below.includes(f), `main's ${f} is numbered below it`);
+            }
+            const sql = fs.readFileSync(path.join(dir, ours), 'utf8');
+            assert.match(sql, /^-- phase: migrate\n/);
+            const { createDb } = require('openvibe-sdk/db');
+            const silent = { log() {}, warn() {}, error() {} };
+            const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ov-reminders-mig-'));
+            for (const f of below) fs.copyFileSync(path.join(dir, f), path.join(tmp, f));
+            const prod = createDb({ pglite: true, service: 'live-migrate', max: 1, log: silent });
+            try {
+                await prod.migrate({ dir: tmp, log: silent });
+                // A deletion applied by the release before this one, which left the person's reminder; another follower's beside it.
+                const GONE = ids.newId('user'), STAYS = ids.newId('user');
+                await prod.exec("INSERT INTO users (id, username, password_hash) OVERRIDING SYSTEM VALUE VALUES (7, 'host', '$sso$')");
+                await prod.exec("INSERT INTO agent_stream_schedules (id, user_id, title, task, starts_at) VALUES ('scd_mig', 7, 'later', '{}', now() + interval '1 hour')");
+                await prod.exec("INSERT INTO account_data_events (id, kind, subject, outcome, sent_at) VALUES ($1, 'deletion', $2, '{}', now())", [`del_${ulid()}`, GONE]);
+                await prod.exec("INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES ('scd_mig', $1), ('scd_mig', $2)", [GONE, STAYS]);
+                fs.copyFileSync(path.join(dir, ours), path.join(tmp, ours));
+                const out = await prod.migrate({ dir: tmp, log: silent });
+                assert.deepStrictEqual(out.applied.map((m) => `${m.id}_${m.name}.sql`), [ours], 'it applies after every migration already run');
+                assert.deepStrictEqual(out.held, [], 'nothing held');
+                const left = (await prod.many("SELECT subject_id FROM agent_schedule_reminders WHERE schedule_id = 'scd_mig'")).map((r) => r.subject_id);
+                assert.deepStrictEqual(left, [STAYS], "the deleted person's reminder goes; another follower's stays");
+                await prod.exec(sql);
+                assert.strictEqual((await prod.many('SELECT subject_id FROM agent_schedule_reminders')).length, 1, 'idempotent');
+            } finally {
+                await prod.close();
+                fs.rmSync(tmp, { recursive: true, force: true });
+            }
+        }
 
         // Through the signed endpoint: another source is ignored (204, nothing sent), and a bad payload too.
         assert.strictEqual(await deliver({ ...envelope('network.account.deleted', { deletion_id: `del_${ulid()}`, subject: XENA, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() }), source: 'media' }), 204);
@@ -244,6 +278,14 @@ const ulid = () => ids.ulid();
         // reminders: the erase by the event's own subject runs even when there is no Live user to erase.
         const LONE = ids.newId('user');
         await d.prepare('INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES (?, ?)').run(SCD, LONE);
+        // Their export, asked for with no Live account linked any more, still carries that reminder: it names their subject.
+        const expL = envelope('network.account.export_requested', { export_id: `exp_${ulid()}`, subject: LONE, requested_at: new Date().toISOString(), deadline: new Date(Date.now() + 1800000).toISOString() });
+        assert.strictEqual(await accountData.apply(expL, { send }), 'exported');
+        const partL = sent[sent.length - 1].body;
+        assert.ok(validate('network.account-export-part@1', partL).valid, JSON.stringify(validate('network.account-export-part@1', partL).errors));
+        assert.deepStrictEqual(partL.files.map((f) => f.name), ['agent_schedule_reminders.json'], 'only the rows that name them; no profile');
+        assert.deepStrictEqual(partL.files[0].content.map((r) => [Object.keys(r).sort(), r.schedule_id]), [[['created_at', 'schedule_id'], SCD]]);
+        assert.ok(!JSON.stringify(partL).includes(QUINN), "no one else's subject");
         const delL = envelope('network.account.deleted', { deletion_id: `del_${ulid()}`, subject: LONE, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
         assert.strictEqual(await accountData.apply(delL, { send }), 'erased');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', LONE), 0, 'a subject without a Live account loses their reminders');

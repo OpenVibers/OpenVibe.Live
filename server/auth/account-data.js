@@ -5,8 +5,9 @@
  *   network.account.export_requested  Live pushes its part of the person's export to Network
  *                                     (POST /internal/account-exports/:id/parts, network.account.export.contribute):
  *                                     the Live profile and, per table, the rows about the person (secrets, stream keys
- *                                     and tokens never). A person with no Live account sends an empty part, so the
- *                                     export does not wait for Live.
+ *                                     and tokens never). A person with no Live account (never linked, or the link
+ *                                     already gone) sends only the rows that name their subject (BY_SUBJECT), an
+ *                                     empty part when there are none, so the export does not wait for Live.
  *   network.account.deleted           Live erases the person's rows in one transaction, then confirms with counts
  *                                     (POST /internal/account-deletions/:id/confirmations, network.account.deletion.confirm).
  *
@@ -221,34 +222,37 @@ function ownAddressOnly(table, row, userId) {
 }
 
 /** Live's part for one person → network.account-export-part@1 (without the subject). `subjects`: their Network
- *  subjects, for the rows that name them by subject (BY_SUBJECT), beside those linked to their Live account. */
+ *  subjects, for the rows that name them by subject (BY_SUBJECT), beside those linked to their Live account. Without
+ *  a Live account (never linked, or the link already gone) the part still carries those rows: they name the subject. */
 async function exportPart(d, userId, { subjects = [] } = {}) {
-    if (!userId) return { files: [], note: 'No Live account.' };
-    const own = await subjectFiles(d, await subjectsOf(d, [userId], subjects));
+    const own = await subjectFiles(d, await subjectsOf(d, userId ? [userId] : [], subjects));
+    if (!userId && !own.length) return { files: [], note: 'No Live account.' };
     const files = [];
     const truncated = [];
     let bytes = 0;
-    const user = await d.prepare('SELECT * FROM users WHERE id = ?').get(userId) || {};
-    const profile = {};
-    for (const [k, v] of Object.entries(user)) if (!SECRET_COL.test(k)) profile[k] = v;
-    files.push({ name: 'profile.json', content: profile });
-    bytes += JSON.stringify(profile).length;
     const other = {};
-    for (const [t, cols] of await personColumns(d)) {
-        if (CHAT_TABLES.has(t)) continue;   // Chat's rows: Chat contributes them to the chat part of the export
-        const keep = (await columnNames(d, t)).filter((c) => !SECRET_COL.test(c));
-        if (!keep.length) continue;
-        const where = cols.map((c) => `${q(c.col)} = ?`).join(' OR ');
-        const rows = await d.prepare(`SELECT ${keep.map(q).join(', ')} FROM ${q(t)} WHERE ${where} ORDER BY ctid DESC LIMIT ${ROW_LIMIT + 1}`).all(...cols.map(() => userId));
-        if (!rows.length) continue;
-        const content = rows.slice(0, ROW_LIMIT).map((r) => ownAddressOnly(t, r, userId));
-        const size = JSON.stringify(content).length;
-        if (bytes + size > PART_BUDGET) { truncated.push(`${t}.json`); continue; }
-        bytes += size;
-        if (rows.length > ROW_LIMIT) truncated.push(`${t}.json`);
-        // At most 64 files per part: the first 60 tables get their own, the rest share other.json.
-        if (files.length < 60) files.push({ name: `${t}.json`.replace(/[^a-z0-9_.-]/g, '_'), content });
-        else other[t] = content;
+    if (userId) {
+        const user = await d.prepare('SELECT * FROM users WHERE id = ?').get(userId) || {};
+        const profile = {};
+        for (const [k, v] of Object.entries(user)) if (!SECRET_COL.test(k)) profile[k] = v;
+        files.push({ name: 'profile.json', content: profile });
+        bytes += JSON.stringify(profile).length;
+        for (const [t, cols] of await personColumns(d)) {
+            if (CHAT_TABLES.has(t)) continue;   // Chat's rows: Chat contributes them to the chat part of the export
+            const keep = (await columnNames(d, t)).filter((c) => !SECRET_COL.test(c));
+            if (!keep.length) continue;
+            const where = cols.map((c) => `${q(c.col)} = ?`).join(' OR ');
+            const rows = await d.prepare(`SELECT ${keep.map(q).join(', ')} FROM ${q(t)} WHERE ${where} ORDER BY ctid DESC LIMIT ${ROW_LIMIT + 1}`).all(...cols.map(() => userId));
+            if (!rows.length) continue;
+            const content = rows.slice(0, ROW_LIMIT).map((r) => ownAddressOnly(t, r, userId));
+            const size = JSON.stringify(content).length;
+            if (bytes + size > PART_BUDGET) { truncated.push(`${t}.json`); continue; }
+            bytes += size;
+            if (rows.length > ROW_LIMIT) truncated.push(`${t}.json`);
+            // At most 64 files per part: the first 60 tables get their own, the rest share other.json.
+            if (files.length < 60) files.push({ name: `${t}.json`.replace(/[^a-z0-9_.-]/g, '_'), content });
+            else other[t] = content;
+        }
     }
     for (const f of own) {
         if (f.content === null) { truncated.push(f.name); continue; }   // the ceiling left no column: left out, never whole
@@ -260,6 +264,7 @@ async function exportPart(d, userId, { subjects = [] } = {}) {
         else other[f.name.replace(/\.json$/, '')] = f.content;
     }
     if (Object.keys(other).length) files.push({ name: 'other.json', content: other });
+    if (!userId) return { files, truncated, note: 'No Live account: only the rows that name your OpenVibe account.' };
     return { files, truncated, note: 'Recordings and clips are in the media part, pastes and comments in the community part, chat history in the chat part.' };
 }
 
