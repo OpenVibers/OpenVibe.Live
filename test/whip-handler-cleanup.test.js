@@ -24,7 +24,13 @@ db.getStreamById = async (id) => {
     if (holdLookup) { const held = holdLookup; holdLookup = null; lookupReached(); await held; }
     return liveStreams.has(id) ? { id, is_live: true } : null;
 };
-db.endStream = async (id) => { endedStreams.push(id); liveStreams.delete(id); };
+// A case may hold the next end of a stream the same way (holdEnd), the final teardown's slow write.
+let holdEnd = null;
+let endReached = null;
+db.endStream = async (id) => {
+    if (holdEnd) { const held = holdEnd; holdEnd = null; endReached(); await held; }
+    endedStreams.push(id); liveStreams.delete(id);
+};
 db.run = async () => ({ changes: 1 });
 db.computeAndCacheStreamAnalytics = async () => null;
 // Ending a stream reaches the recorder and Calls: neither is what this test is about.
@@ -199,6 +205,88 @@ assert.strictEqual(transportClosed.value, true, 'transport should be closed');
         liveStreams.clear();
     }
     assert.strictEqual(holdLookup, null, 'every held lookup was reached');
+
+    // replacement-during-final-termination: the last session's end has its turn and is in its teardown (the stream's
+    // row being marked over) when the encoder reconnects; its POST found the stream live a moment before. Until 12-27
+    // the reconnect registered right then and the teardown went on under it: its stream ended, its room closed, the
+    // session still tracked. Now the reconnect waits for that end, is not published into the stream that ended, and
+    // its second look (handleWhipPost) publishes into the slot's next session, which nothing closes.
+    const admit = whipHandler._admitWhipSession || ((sid, register) => register());
+    const holdNextEnd = () => {
+        let release;
+        holdEnd = new Promise((r) => { release = r; });
+        const reached = new Promise((r) => { endReached = r; });
+        return { release, reached };
+    };
+    const tracking = (sid) => [...whipHandler.sessions.values()].filter((s) => s.streamId === sid).map((s) => s.resourceId);
+    let nextStream = 30;
+    for (const path of ['keepalive', 'delete']) {
+        liveStreams.add(21); liveStreams.add(22);
+        endedStreams.length = 0; closedRooms.length = 0;
+        const idle = keep(21, `fa-${path}`, { quiet: true });
+        const control = keep(22, `fc-${path}`);
+        const gate = holdNextEnd();
+        let ending;
+        if (path === 'keepalive') {
+            for (let at = 0; at < 2 * minute; at += 30000) await tickAll([idle, control], at);
+            ending = whipHandler._whipKeepaliveTick(idle, 2 * minute);
+        } else {
+            ending = whipHandler.cleanupSession(idle.resourceId, { endStreamIfNoActiveSessions: true, reason: 'delete' });
+        }
+        await gate.reached;
+        let repl = null;
+        const admitting = admit(21, async () => (repl = keep(21, `fb-${path}`)));
+        await new Promise((r) => setImmediate(r));
+        assert.strictEqual(repl, null, `the reconnect waits for the end in its teardown (${path})`);
+        gate.release();
+        await ending;
+        const outcome = await admitting;
+        assert.strictEqual(outcome, whipHandler._STREAM_ENDED, `the stream that ended is not published into (${path})`);
+        assert.deepStrictEqual(tracking(21), [], `no session is left on the stream that ended (${path})`);
+        // The second look: the slot's next session, opened for this offer.
+        const next = ++nextStream;
+        liveStreams.add(next);
+        const current = await admit(next, async () => (repl = keep(next, `fn-${path}`)));
+        assert.strictEqual(current, repl, `the reconnect is admitted into the next session (${path})`);
+        const { key, t } = tracked(repl);
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(endedStreams, [21], `the idle stream ends exactly once (${path})`);
+        assert.deepStrictEqual(closedRooms, ['stream-21'], `only the ended stream's room is closed (${path})`);
+        assert.ok(liveStreams.has(repl.streamId), `the replacement's stream is live (${path})`);
+        assert.ok(whipHandler.sessions.has(repl.resourceId), `the replacement stays tracked (${path})`);
+        assert.ok(webrtcSFU.rooms.get(repl.roomId).transports.get(key) === t && !t.closed, `its transport stays open (${path})`);
+        assert.ok(whipHandler.sessions.has(control.resourceId) && liveStreams.has(22), `another stream is untouched (${path})`);
+        await whipHandler.cleanupSession(repl.resourceId, { endStreamIfNoActiveSessions: false });
+        await whipHandler.cleanupSession(control.resourceId, { endStreamIfNoActiveSessions: false });
+        liveStreams.clear();
+    }
+    assert.strictEqual(holdEnd, null, 'every held end was reached');
+
+    // replacement-admitted-first: a reconnect still being admitted when the last session closes owns the stream: the
+    // end waits for the admission, sees the new session and ends nothing.
+    if (whipHandler._admitWhipSession) {
+        liveStreams.add(21);
+        endedStreams.length = 0; closedRooms.length = 0;
+        const idle = keep(21, 'pa', { quiet: true, iceReady: true });
+        let letIn;
+        const inFlight = new Promise((r) => { letIn = r; });
+        let repl = null;
+        const admitting = admit(21, async () => { await inFlight; return (repl = keep(21, 'pb', { iceReady: false })); });
+        await new Promise((r) => setImmediate(r));
+        const ending = whipHandler.cleanupSession(idle.resourceId, { endStreamIfNoActiveSessions: true, reason: 'delete' });
+        await new Promise((r) => setImmediate(r));
+        assert.deepStrictEqual(endedStreams, [], 'the end waits for the admission in flight');
+        letIn();
+        assert.strictEqual(await admitting, repl, 'the reconnect is admitted');
+        const { key, t } = tracked(repl);
+        await ending;
+        assert.ok(liveStreams.has(21), 'the stream stays live under the reconnect');
+        assert.deepStrictEqual(endedStreams, [], 'no stream is ended');
+        assert.deepStrictEqual(closedRooms, [], 'no room is closed');
+        assert.ok(whipHandler.sessions.has('pb') && webrtcSFU.rooms.get('stream-21').transports.get(key) === t && !t.closed, 'the reconnect stays tracked and open');
+        await whipHandler.cleanupSession('pb', { endStreamIfNoActiveSessions: false });
+        liveStreams.clear();
+    }
     webrtcSFU.closeRoom = realCloseRoom;
     console.log('✅ WHIP cleanup session regression test passed');
 })().catch((err) => { console.error(err); process.exit(1); });
