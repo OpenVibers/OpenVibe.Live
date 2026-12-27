@@ -450,7 +450,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // object) the stamp binds to, captured raw before Live enrichment. Only Live
         // issues source_revision.
         let presentedClipObject = null;
-        try { presentedClipObject = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000 }); } catch { presentedClipObject = null; }
+        try { presentedClipObject = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:clip:${clip.id}`, { timeoutMs: 2000, fresh: true }); } catch { presentedClipObject = null; }
         const presentedClipPlan = clipPlanOf(clip, clipObjectBinding(presentedClipObject));
         delete clip.source_revision;
         // Independent lookups, run together (one after another before, Community's comment count included).

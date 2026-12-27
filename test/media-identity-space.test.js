@@ -54,8 +54,10 @@ assert.ok(/h\['X-OV-User-Id'\] = String\(opts\.actingUser\)/.test(client),
 assert.ok(/if \(opts\.actingUser != null\)/.test(client),
     'an anonymous call must not claim to act as anyone');
 const mediaSource = read('server/lineage/media-source.js');
-assert.ok(/await media\._authHeader\(\)/.test(mediaSource),
-    'media-source reuses media-client\'s token helper (one client)');
+assert.ok(/media\.getObjectV2\(id, \{ timeoutMs, fresh: true \}\)/.test(mediaSource)
+    && /const authorization = _authHeader\(\{ actingUser \}\)/.test(client),
+    "media-source delegates the fresh object read to media-client's one service token helper");
+assert.ok(!/\bfetch\(/.test(mediaSource), 'media-source has no parallel credential/request path');
 assert.ok(!/Authorization/.test(mediaSource), 'media-source names no credential of its own');
 console.log('OK C: service token authenticates, X-OV-User-Id names the acting user');
 
