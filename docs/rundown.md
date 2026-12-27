@@ -63,7 +63,7 @@ its name alone otherwise: the text is chosen before the match, so a negated word
 words nobody may read either. A hide, an opt-out, a
 delete, an episode or recording made non-public (the Share sheet, "Apply to all my existing episodes", Media's event,
 Live's own VOD pages, a recording Media's ready event seeds private) and a deleted VOD each drop the Rundown pages
-rendered for anonymous readers, and once more when the change commits if it was made inside a transaction, so none keeps
+rendered for anons, and once more when the change commits if it was made inside a transaction, so none keeps
 the words in its description; a page read while one of those landed is read again, and never
 kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control `private, max-age=0, must-revalidate`; the first page no-store),
 since only Live can drop its copy at once. A finished row keeps no input, and goes with its topic.

@@ -476,7 +476,7 @@ function _renderHeroStats(stats) {
     const now = [
         { key: 'liveNow', metric: 'liveNow', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h), cls: stats.liveNow > 0 ? 'hero-stat--live' : '', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
         { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow) },
-        { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anonymous chatters and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
+        { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anons and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         ...(stats.streamedWeek != null ? [{ key: 'streamedWeek', icon: 'fa-tower-broadcast', num: stats.streamedWeek, label: 'Went live', title: 'People who went live in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.streamedWeek, stats.prevStreamedWeek) }] : []),
     ];
     // Viewers over the last 24 hours (5-minute samples): trends read better than a snapshot. It opens the
@@ -1989,52 +1989,6 @@ function openHomeFeed() {
     location.href = 'https://openvibe.network/feed';
 }
 
-function _homeFeedMount(feed, glimpse, viewerKey) {
-    const el = document.createElement('div');
-    const entry = { el, viewerKey, until: Infinity, ready: null };
-    entry.ready = new Promise((resolve) => {
-        let observer, timer, ended = false;
-        const finish = (ready) => {
-            if (ended) return;
-            ended = true;
-            observer?.disconnect(); clearTimeout(timer);
-            entry.until = Date.now() + (ready ? HOME_FEED_RECENT_MS : 0);
-            resolve(ready);
-        };
-        const check = () => {
-            if (el.querySelector('.ovfd-glimpse-more')) { finish(true); return; }
-            // Shared leaves its partial page in place when a later page fails. Keep the actual
-            // Shared cards (not copies) and their actions, plus Live's usual way into the full feed.
-            const tail = el.querySelector('.ovfd-more > .ovh-note');
-            if (!tail) return;
-            const cards = el.querySelector('.ovfd-list')?.children.length;
-            if (!cards) { finish(false); return; }
-            const button = document.createElement('button');
-            button.className = 'ovfd-glimpse-more'; button.type = 'button'; button.textContent = 'Open the feed';
-            button.addEventListener('click', openHomeFeed); tail.replaceWith(button);
-            finish(true);
-        };
-        // The pinned Shared feed owns its transport and may finish late. Its one instance only
-        // writes to this private mount. After the deadline that element can never rejoin the page.
-        timer = setTimeout(() => finish(false), HOME_FEED_TIMEOUT_MS);
-        try {
-            if (typeof MutationObserver === 'function') { observer = new MutationObserver(check); observer.observe(el, { childList: true, subtree: true }); }
-            const nav = window.OpenVibeNavbar;
-            feed(el, {
-                glimpse, moreLabel: 'Open the feed', onMore: openHomeFeed, feedMissing: () => finish(false),
-                // The homepage already displays the public counts; the menu owns its preview-view beacons.
-                views: false,
-                get user() { return viewerKey && _homeFeedViewerKey() === viewerKey ? currentUser : null; },
-                get token() { return viewerKey && _homeFeedViewerKey() === viewerKey ? nav?.token?.() : null; },
-                sibling: (file) => nav?.sibling?.(file) || ov.url('/shared/' + file),
-                mountIcons: (box) => window.OpenVibeIcons?.mount?.(box),
-            });
-            check();
-        } catch { finish(false); }
-    });
-    return entry;
-}
-
 function _homeFeedViewerKey() {
     const p = typeof currentUser !== 'undefined' ? currentUser : null;
     return p && !p.is_anon ? String(p.subject_id || p.id || '') : '';
@@ -2069,7 +2023,7 @@ function loadHomeFeedGlimpse() {
         let scriptDeadline;
         try {
             // The menu may already have loaded this exact Shared module; don't ask for it again.
-            if (!window.OpenVibeHome?.glimpse) {
+            if (!window.OpenVibeHome?.glimpse || typeof _homeFeedPlace !== 'function') {
                 await Promise.race([
                     ov.load('homeFeedGlimpse'),
                     new Promise((_, reject) => { scriptDeadline = scope.timeout(() => reject(new Error('Shared feed did not load')), HOME_FEED_TIMEOUT_MS); }),

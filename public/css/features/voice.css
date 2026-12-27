@@ -71,6 +71,11 @@ html.vc-full-open { overflow: hidden; }
 .vc-mini-bar.vc-full #vc-mini-size { display: none; }
 .vc-mini-btn[aria-pressed="true"], .vc-mini-btn[aria-expanded="true"] { background: var(--accent-strong, #3472d8); border-color: transparent; color: var(--on-accent-strong, #fff); }
 .vc-mini-btn:focus-visible { outline: 2px solid var(--accent, #6366f1); outline-offset: 2px; }
+/* On touch every call button is a 44 px target; on a phone they wrap to a second line rather than run off the bar. */
+@media (pointer: coarse) {
+    .vc-mini-btn { min-width: 44px; min-height: 44px; }
+    .vc-mini-controls { flex-wrap: wrap; }
+}
 
 /* The call's settings: a small card above the bar's controls (from the bottom on a phone). */
 .vc-mini-bar { position: fixed; }

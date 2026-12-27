@@ -6009,7 +6009,7 @@ function ctxGlobalBanAnon(anonName, room, msgId) {
     api(anonIpPath(anonName, room, msgId))
         .then(data => {
             if (!data.current_ip) {
-                toast('Could not determine IP for this anonymous user.', 'error');
+                toast('Could not determine IP for this anon.', 'error');
                 return;
             }
             return api('/mod/ip/ban-all', { method: 'POST', body: { ip: data.current_ip, reason: `Banned via chat (${anonName})` } });
@@ -6417,7 +6417,7 @@ function renderAdminToolsAnon(container, data, username) {
 
     let html = `
         <div class="at-section">
-            <h4><i class="fa-solid fa-ghost"></i> Anonymous User</h4>
+            <h4><i class="fa-solid fa-ghost"></i> Anon</h4>
             <div class="at-info-grid">
                 <span class="at-label">Anon ID</span><span class="at-value">${esc(anon_id)}</span>
             </div>
@@ -8312,11 +8312,8 @@ function fcwToggle() {
         if (!chatWs || chatWs.readyState !== WebSocket.OPEN) {
             initChat(null);
         }
-        // Signed in: OpenVibe.Chat itself in the window (chat-window.js). A guest keeps this list, where they can talk
-        // without an account; so does a browser the frame does not work in.
-        if (typeof getStoredAuthToken === 'function' && getStoredAuthToken()) {
-            ov.load('chatWindow').then(() => { if (_fcwOpen) window.OVLiveChatWindow?.mount(); }).catch(() => { /* the list below is there */ });
-        }
+        // OpenVibe.Chat itself in the window (chat-window.js), for an anon too. A browser the frame does not work in keeps this list.
+        ov.load('chatWindow').then(() => { if (_fcwOpen) window.OVLiveChatWindow?.mount(); }).catch(() => { /* the list below is there */ });
         // The widget is its own chat surface on pages without a pane: give it the history —
         // a delta from the newest row it holds, or a fresh page when it has nothing.
         hydrateWidgetOnly({ reason: 'open' });
@@ -8757,7 +8754,7 @@ function renderChatUsersList(users) {
         listHtml += `<div class="chat-users-row"><a href="${esc(ref.href)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
     }
     if (anonCount > 0) {
-        listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anonymous viewer${anonCount !== 1 ? 's' : ''}</span></div>`;
+        listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anon${anonCount !== 1 ? 's' : ''}</span></div>`;
     }
     if (total === 0) {
         listHtml += '<div class="chat-users-empty">No one here yet</div>';

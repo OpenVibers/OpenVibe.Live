@@ -12,6 +12,8 @@
 const { viewerRun } = require('./ai-run');
 
 const clip = (t, n) => String(t == null ? '' : t).slice(0, n);
+const ANON_WORDING = 'Call a viewer who is not signed in an anon (plural: anons).\n';
+const stableWithWording = (text) => ANON_WORDING + clip(text, 40000 - ANON_WORDING.length);
 
 /**
  * Plan a pass: live.viewers.plan (the director's rules and plan schema are AI's; the stream context is Live's).
@@ -24,7 +26,7 @@ const clip = (t, n) => String(t == null ? '' : t).slice(0, n);
 // prepareVolatile(fence): the volatile text rebuilt right before the POST (null = send nothing); it awaits fence last.
 async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, carries = null, onDispatch = null, onUnsent = null, onRefused = null, onOutcome = null, prepareVolatile = null }) {
     const input = {
-        stable: clip(stableText, 40000), volatile: clip(volatileText, 60000), max_lines: Math.max(1, Math.min(12, Math.round(maxLines) || 3)), temperature,
+        stable: stableWithWording(stableText), volatile: clip(volatileText, 60000), max_lines: Math.max(1, Math.min(12, Math.round(maxLines) || 3)), temperature,
     };
     const prepareInput = prepareVolatile && (async (fence) => {
         const text = await prepareVolatile(fence);
@@ -42,7 +44,7 @@ async function plan({ stableText, volatileText, maxLines = 3, provider = null, o
  */
 async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null, idempotencyKey = null, onDispatch = null, onUnsent = null, onRefused = null, onOutcome = null }) {
     const r = await viewerRun('live.viewers.reply', {
-        stable: clip(stableText, 40000), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
+        stable: stableWithWording(stableText), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
     }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries, idempotencyKey, onDispatch, onUnsent, onRefused, onOutcome });
     return r ? { text: r.output.text, usage: r.usage, model: r.model, cost: r.cost } : null;
 }
