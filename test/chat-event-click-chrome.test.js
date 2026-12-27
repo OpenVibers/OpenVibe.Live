@@ -35,13 +35,14 @@ const rows = src.slice(src.indexOf('/* ── Chat rows beside the Shared scroll
 const roomKey = cut('function _chatRoomKey(', '\n}\n') + '\n}\n';
 const delivery = cut('let _chatStaging = null;', 'let _fcwHistoryBuffer');
 const slice = 'let chatStreamId = null, chatChannelUserId = null;\n' + parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3)
-    + rows + roomKey + delivery + src.slice(start, end);
+    + rows + roomKey + delivery + src.slice(src.indexOf('function _chatActions('),src.indexOf('function _applyChatEdited(')) + src.slice(start, end);
 const app = fs.readFileSync(path.join(__dirname, '..', 'public/js/app.js'), 'utf8');
 const sizeHelper = app.slice(app.indexOf('function ovImgW('), app.indexOf('const OV_IMG_RETRY'));
 const themes = require('openvibe-shared/builtin-themes').BUILTIN_THEMES;
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>
 <div id="chat"></div>
 <script>
+window._spoilFree = s => s;
 window.chatSettings = { showTimestamps: true, timestampFormat: '12h' };
 window._loadingHistory = false;
 window.MAIN_CHAT_MAX_MESSAGES = 500;
@@ -117,15 +118,20 @@ const server = http.createServer((req, res) => {
                     renderChatEventCard(_chatEventOf({ id:n, message_type:'system', timestamp:new Date().toISOString(),
                       message:'📰 Fixture: “Topic” at '+url, metadata:{rundown_episode:n,url,picture_url:address} }), {isGlobal:true});
                 }
+                // Main folds adjacent Rundown rows. Open the real disclosure before measuring or waiting for lazy images.
+                const fold = document.querySelector('details.chat-event-fold[data-fold-kind="rundown"]');
+                const wasCollapsed = !!fold && !fold.open;
+                if (fold) fold.querySelector('summary').click();
                 const img=document.querySelector('.chat-ev--rundown img');
                 if (!img) return null;
                 window.bounds=()=>['.chat-ev','.chat-ev-body','.chat-ev-acts'].map(sel=>{
                     const b=document.querySelector(sel).getBoundingClientRect();return [b.x,b.y,b.width,b.height];
                 });
-                return {size:[img.width,img.height],alt:img.alt,lazy:img.loading,fit:getComputedStyle(img).objectFit,
+                return {folded: wasCollapsed && fold.open, size:[img.width,img.height],alt:img.alt,lazy:img.loading,fit:getComputedStyle(img).objectFit,
                     geometry:bounds(), foreign:!!document.querySelector('[data-ev-id="43"] img')};
             })()`);
             assert.ok(result, 'Rundown card reserves an image before its bytes arrive');
+            assert.equal(result.folded,true,'adjacent Rundown rows stay in a disclosure that can be opened');
             assert.deepEqual(result.size,[72,38]); assert.equal(result.alt,'Topic'); assert.equal(result.lazy,'lazy');
             assert.equal(result.fit,'contain'); assert.equal(result.foreign,false);
             await harness.eventually(() => assert.ok(waiting, 'lazy request used 96px helper'));

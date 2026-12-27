@@ -1001,7 +1001,7 @@ function doLogin() { window.location.href = '/api/auth/sso/login'; }
 function doRegister() { window.location.href = '/api/auth/sso/login'; }
 
 // Session hint: 'account' after a successful sign-in (silent SSO may re-sign you in when the
-// site token lapses), 'guest' after an explicit logout / "browse as guest" (never re-sign in).
+// site token lapses), 'guest' after an explicit logout / "browse as an anon" (never re-sign in).
 function _setSsoHint(v) { try { localStorage.setItem('ov_sso_hint', v); } catch { /* */ } }
 // Peer tabs only need to know that a cookie change committed, not who signed in.
 function _signalLiveSessionChange() {
@@ -1125,8 +1125,8 @@ function switchAccount() {
     _setSsoHint('account');
     location.href = '/api/auth/sso/login?prompt=select_account&next=' + encodeURIComponent(location.pathname + location.search);
 }
-/** "Browse as guest": signed out here only — openvibe.network still remembers you, so "Sign in" is one tap. */
-function browseAsGuest() { logout(); try { toast('Browsing as a guest — Sign in brings you straight back.', 'info'); } catch { /* */ } }
+/** "Browse as an anon": signed out here only — openvibe.network still remembers you, so "Sign in" is one tap. */
+function browseAsGuest() { logout(); try { toast('Browsing as an anon — Sign in brings you straight back.', 'info'); } catch { /* */ } }
 function logout() {
     _setSsoHint('guest');
     try { window.OpenVibeSSO && window.OpenVibeSSO.preventSilent(); } catch { /* */ }
@@ -2182,7 +2182,7 @@ async function openAnonChatInsight(anonId) {
     return _openChatInsightModal({
         title: anonId,
         iconClass: 'fa-user-secret',
-        subtitle: 'Anonymous chatter — how they chat today vs. overall, from their public messages.',
+        subtitle: 'Anon chatter — how they chat today vs. overall, from their public messages.',
         fetchUrl: `/chat/ai/anon/${encodeURIComponent(anonId)}`,
     });
 }
@@ -3143,7 +3143,18 @@ document.addEventListener('click', (e) => {
     page.focus({ preventScroll: true }); page.scrollIntoView({ block: 'start' });
 }, true);
 
+// Closing the shared menu, a sheet or a picture takes its own step out of the history, at the same address: the page under it
+// stays as it is. It was drawn anew each time (12-26: closing the menu rebuilt the home and its row of apps stood still).
+const _addressNow = () => location.pathname + location.search + location.hash;
+let _addressSeen = _addressNow();
+for (const name of ['pushState', 'replaceState']) {
+    const step = history[name];
+    history[name] = function () { const out = step.apply(this, arguments); _addressSeen = _addressNow(); return out; };
+}
 window.addEventListener('popstate', () => {
+    const was = _addressSeen;
+    _addressSeen = _addressNow();
+    if (was === _addressSeen) return;
     if (location.pathname.startsWith('/popout')) return; // popout window: no SPA routing
     if (_userLoaded) {
         routeFromURL();

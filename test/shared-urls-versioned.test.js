@@ -66,7 +66,8 @@ assert.deepStrictEqual(bare, [], `a Shared script set bare (use ov.url): ${bare.
 for (const u of used) assert.ok(listed.has(u), `${u} is loaded by public/js but not in SHARED_LOADED (server/web/assets.js)`);
 assert.ok(used.has('/shared/ov-arrange.js'), 'the dashboard loads the Arrange editor by ov.url()');
 assert.ok(!used.has('/shared/ov-home.js'), 'the home uses the feature resolver, not a hand-inserted Feed script');
-assert.deepStrictEqual(block.features.homeFeedGlimpse.js, ['/shared/ov-home.js'], 'the hashed registry gives the lazy feature the canonical renderer');
+// The canonical Shared renderer first, then Live's own layout of its cards (public/js/home-feed-layout.js).
+assert.deepStrictEqual(block.features.homeFeedGlimpse.js, ['/shared/ov-home.js', '/js/home-feed-layout.js'], 'the hashed registry gives the lazy feature the canonical renderer');
 assert.ok(!assets.routeAssets('/').js.includes('/shared/ov-home.js'), 'home HTML does not load the lazy renderer at first paint');
 
 fs.rmSync(base, { recursive: true, force: true });
