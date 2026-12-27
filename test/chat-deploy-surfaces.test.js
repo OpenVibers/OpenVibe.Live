@@ -14,7 +14,9 @@ const grab = (name, kind = 'function') => {
     return m[0];
 };
 const names = ['_deployRowForSurface', '_deployFromRow', '_legacyDeploy', '_fcwAddMessage', '_handleGlobalFeedMessage', 'addChatMessage', '_renderChatHistoryData',
-    '_deployVisible', '_deployAskFiles', '_deployRedraw'];
+    '_deployVisible', '_deployAskFiles', '_deployRedraw',
+    // The live feed's trim counts and drops rows past the list's Shared ov-scroll parts.
+    '_chatIsScrollPart', '_chatRowCount', '_chatDropOldest'];
 const filesState = /^const _deployFiles = [^\n]+\n/m.exec(chat)[0];   // the held-by-files cache (GET /api/updates/held)
 
 const drawn = { widget: [], cross: [], main: [] };
