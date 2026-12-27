@@ -360,10 +360,15 @@ router.delete('/ban/:id', async (req, res) => {
             // Clear is_banned flag if this was a global user ban
             if (ban.user_id) {
                 await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [ban.user_id]);
-                // Remove ALL global bans for this user (user + IP entries)
+                // This user's own site rows, and the one standalone address row performGlobalBan wrote with this ban,
+                // matched exactly: other people's bans with the same reason by the same moderator stay.
                 await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [ban.user_id]);
-                await db.run('DELETE FROM bans WHERE ip_address IS NOT NULL AND banned_by = ? AND stream_id IS NULL AND reason ILIKE ?',
-                    [ban.banned_by, '%' + (ban.reason || '') + '%']);
+                const banned = ban.ip_address ? await db.getUserById(ban.user_id) : null;
+                if (banned) {
+                    await db.run(`DELETE FROM bans WHERE user_id IS NULL AND stream_id IS NULL AND ip_address = ?
+                                  AND reason = ? AND banned_by IS NOT DISTINCT FROM ?`,
+                        [ban.ip_address, (ban.reason || '') + ` (IP of ${banned.username})`, ban.banned_by]);
+                }
             }
         } else {
             if (!(await permissions.canModerateStream(req.user, ban.stream_id))) {

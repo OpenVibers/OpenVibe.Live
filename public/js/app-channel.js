@@ -3963,6 +3963,7 @@ let _aboutIsOwner = false;    // is the viewer the streamer?
 let _aboutCanEdit = false;    // can the viewer edit (streamer, or an allowed mod)?
 let _aboutEditMode = false;
 let _aboutDirty = false;      // has anything changed since entering edit mode?
+let _aboutSaved = null;       // bio, panels and AI overview choice as they were when the editor opened
 let _aboutModsCanEdit = false;// owner setting: may channel mods edit About?
 let _aboutChannelId = null;   // owner's channel id (for saving the mods setting)
 const ABOUT_WIDTHS = ['sm', 'md', 'lg', 'full'];
@@ -3997,6 +3998,7 @@ function _renderChannelAbout(ch, data = null) {
     _aboutData = data;
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
+    _aboutSaved = null;
     _renderAboutView();
 }
 let _aboutAiOverview = '';
@@ -4630,8 +4632,10 @@ function editAboutFromTab() {
 }
 function toggleAboutEdit() {
     if (!_aboutCanEdit) return;
-    _aboutEditMode = !_aboutEditMode;
-    if (_aboutEditMode) _renderAboutEdit(); else _renderAboutView();
+    if (_aboutEditMode) { cancelAboutEdit(); return; }
+    _aboutSaved = { bio: _aboutBio, panels: _aboutPanels.map(p => ({ ...p })), aiPref: _aboutAiPref };
+    _aboutEditMode = true;
+    _renderAboutEdit();
 }
 function _renderAboutEdit() {
     const host = document.getElementById('ch-about-content');
@@ -4746,16 +4750,29 @@ function addAboutPanel(type) {
     _markAboutDirty();
 }
 function removeAboutPanel(i) { _aboutPanels.splice(i, 1); _renderAboutEdit(); _markAboutDirty(); }
-function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; if (window.ChannelSocials) ChannelSocials.reset(); _renderAboutView(); }
+// Leaving the editor without saving puts back the About it opened with: the page shows what visitors see.
+function cancelAboutEdit() {
+    if (_aboutSaved) {
+        _aboutBio = _aboutSaved.bio;
+        _aboutPanels = _aboutSaved.panels.map(p => ({ ...p }));
+        _aboutAiPref = _aboutSaved.aiPref;
+        _aboutSaved = null;
+    }
+    _aboutEditMode = false; _aboutDirty = false;
+    if (window.ChannelSocials) ChannelSocials.reset();
+    _renderAboutView();
+}
 async function uploadAboutPanelImage(i, input) {
     const file = input.files && input.files[0];
     if (!file) return;
+    const panel = _aboutPanels[i];
     try {
         const fd = new FormData(); fd.append('file', file);
         const token = localStorage.getItem('token');
         const res = await fetch(`${API}/api/streams/panel-image`, { method: 'POST', headers: token ? { Authorization: 'Bearer ' + token } : {}, body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Upload failed');
+        if (!_aboutEditMode || _aboutPanels[i] !== panel) return; // cancelled, or the panel is gone: not put in
         _aboutPanels[i].image = data.url;
         _renderAboutEdit();
     } catch (e) { toast(e.message || 'Image upload failed', 'error'); }
@@ -4766,9 +4783,12 @@ async function saveAboutInline() {
         // Targets the channel by username, so an allowed mod writes to the STREAMER's
         // channel (not their own). Server enforces the edit permission.
         const socials = window.ChannelSocials ? ChannelSocials.payload() : undefined;
+        const sent = { bio: _aboutBio, panels: JSON.stringify(_aboutPanels), aiPref: _aboutAiPref };
         const saved = await api(`/streams/channel/${encodeURIComponent(currentChannelUsername)}/about`, {
-            method: 'PUT', body: { bio: _aboutBio, panels: JSON.stringify(_aboutPanels), ai_overview_pref: _aboutAiPref, hide_ai_overview: _aboutAiPref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
+            method: 'PUT', body: { bio: sent.bio, panels: sent.panels, ai_overview_pref: sent.aiPref, hide_ai_overview: sent.aiPref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
         });
+        // The view shows what was stored, also if Cancel was pressed while the save was on its way.
+        _aboutBio = sent.bio; _aboutPanels = JSON.parse(sent.panels); _aboutAiPref = sent.aiPref; _aboutSaved = null;
         if (saved && Array.isArray(saved.social_links)) {
             _aboutSocials = saved.social_links;
             if (_aboutCh) { _aboutCh.social_links = saved.social_links; if (saved.social_links_editor) _aboutCh.social_links_editor = saved.social_links_editor; }
