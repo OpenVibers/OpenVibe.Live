@@ -153,7 +153,7 @@ const read = `(() => {
     return { cut, viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
         shimmer: getComputedStyle(h, '::after').content,
         controlsHeight: t.parentElement.getBoundingClientRect().height,
-        text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
+        text: [...h.children].filter((c) => !c.classList.contains('hero-ghost') && c.getClientRects().length).map((c) => c.innerText).join(' ').replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
         apps: n ? [...n.querySelectorAll('.ov-row-name')].map(e => e.textContent.trim()) : [],
         appLinks: n ? [...n.querySelectorAll('a[href]')].map(a => a.href) : [],
         appsFit: n ? n.getBoundingClientRect().left >= -1 && n.getBoundingClientRect().right <= document.documentElement.clientWidth + 1 && document.documentElement.scrollWidth <= document.documentElement.clientWidth : false,
@@ -329,17 +329,19 @@ const read = `(() => {
             assert.strictEqual(loaded.buttonTop, shown.buttonTop, 'late styles do not move Go Live');
             if (width === 390) assert.ok(loaded.buttonUncovered && loaded.appBarTop !== null && loaded.buttonBottom <= loaded.appBarTop,
                 scheme + ': late styles keep Go Live above the appbar');
-            await page.evaluate('heroFixture.advance(3000)');
+            await page.evaluate('heroFixture.advance(5200)');
             const rotated = await expect(true, 'a confirmed audience actually rotates, without a blank frame', 'weekend astronomy clubs with handheld telescopes');
             assert.equal(rotated.height, loaded.height, 'the long phrase fits the reserved headline');
+            // The words turn in copies over the line: hidden from a screen reader, in its place, and gone when the turn is over.
+            await h.eventually(async () => assert.equal(await page.evaluate("document.querySelectorAll('.hero-ghost').length"), 0), { timeout: 8000 });
             assert.equal(rotated.buttonTop, loaded.buttonTop, 'rotating the headline preserves the CTA top');
             const mode = motion => page.evaluate('OpenVibeThemeLoader.display.set({motion:' + JSON.stringify(motion) + '}, {local:true, noRepaint:true})');
             await mode('off');
             const off = await expect(true, 'Motion Off during rotation keeps the displayed AI copy', 'weekend astronomy clubs with handheld telescopes');
             assert.deepEqual([off.motion, off.pause, await page.evaluate('heroFixture.intervals()')], ['off', false, []]);
             await mode('reduced');
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [6000], 'Calm rotates at half pace');
-            await page.evaluate('heroFixture.advance(6000)');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [10400], 'Calm rotates at half pace');
+            await page.evaluate('heroFixture.advance(10400)');
             await expect(true, 'Calm swaps without animation', 'wooden boat builders');
             assert.equal(await page.evaluate("document.getElementById('hero-rotate').getAnimations().length"), 0);
             // A previous release wrote the full hero response into this cache. It must not reveal
@@ -355,17 +357,17 @@ const read = `(() => {
             await page.evaluate('heroFixture.initial(' + JSON.stringify(overdueWithQuips) + ')');
             await h.eventually(async () => assert.equal(await page.evaluate("!document.getElementById('hero-tagline-generated').hidden"), true), { timeout: 6000 });
             const beforeTimer = await expect(true, 'identical fresh response unlocks the generated audience');
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'full motion starts both text loops');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [5200, 6800], 'full motion starts both text loops');
             // A device that asks for less motion decides for Auto only; a person who chose Full gets Full.
             await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-            for (const [motion, pace] of [['full', [3000, 5000]], ['auto', [6000, 10000]]]) {
+            for (const [motion, pace] of [['full', [5200, 6800]], ['auto', [10400, 13600]]]) {
                 await mode(motion);
                 assert.deepEqual(await page.evaluate('heroFixture.intervals()'), pace, motion + ' on a device that prefers less motion');
             }
             await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: '' }] });
             await mode('full');
             // Activate the visible native button with the keyboard, in the middle of a Full-mode animation.
-            await page.evaluate("heroFixture.advance(5000); document.getElementById('hero-copy-pause').focus()");
+            await page.evaluate("heroFixture.advance(6800); document.getElementById('hero-copy-pause').focus()");
             assert.equal(await page.evaluate('document.activeElement.id'), 'hero-copy-pause');
             await page.send('Input.dispatchKeyEvent', {
                 type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13,
@@ -375,13 +377,14 @@ const read = `(() => {
             assert.deepEqual([paused.paused, paused.quip, paused.quipVisible, await page.evaluate('heroFixture.intervals()')],
                 ['true', 'Synthetic garden quip two', true, []]);
             assert.equal(await page.evaluate("document.getElementById('hero-quip').getAnimations().length"), 0, 'Pause cancels the effect');
+            assert.equal(await page.evaluate("document.querySelectorAll('.hero-ghost').length"), 0, 'and takes the turning words away');
             await page.evaluate("document.getElementById('hero-copy-pause').click()");
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'resume restarts both clocks');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [5200, 6800], 'resume restarts both clocks');
 
             // The fresh countdown arrives alongside a quip long enough to wrap on the phone.
             await page.evaluate('heroFixture.poll(' + JSON.stringify(future) + ', 60000)');
             await h.eventually(async () => assert.ok(await page.evaluate("document.querySelector('#hero-slogan-timer b[data-clock]') !== null")), { timeout: 6000 });
-            await page.evaluate('heroFixture.advance(5000)');
+            await page.evaluate('heroFixture.advance(6800)');
             const withTimer = await expect(true, 'future-dated batch shows the countdown', 'wooden boat builders');
             assert.equal(withTimer.quip, future.slogans.quips[0], 'the long quip is visible beside the countdown');
             assert.ok(withTimer.timerFits && withTimer.timerHeight > 0, 'the countdown fits at its content height');
@@ -389,7 +392,7 @@ const read = `(() => {
             compare(beforeTimer.buttonTop, noTimer.buttonTop, width + 'px: the first fresh batch and the overdue countdown preserve the CTA top');
             // A batch with a longer line takes the room for it once, when it comes; its rotation moves nothing.
             assert.ok(withTimer.buttonTop >= noTimer.buttonTop && withTimer.buttonTop <= noTimer.buttonTop + 20, width + 'px: room for one more line at most: ' + [withTimer.buttonTop, noTimer.buttonTop]);
-            await page.evaluate('heroFixture.advance(5000)');
+            await page.evaluate('heroFixture.advance(6800)');
             await h.eventually(async () => assert.equal((await page.evaluate(read)).quip, future.slogans.quips[1]), { timeout: 6000 });
             assert.equal((await page.evaluate(read)).buttonTop, withTimer.buttonTop, width + 'px: a short quip after the long one keeps the CTA still');
             await page.evaluate('heroFixture.advance(55000)');   // a whole minute: both lines are back where they were
@@ -412,7 +415,7 @@ const read = `(() => {
 
             // Leave during a real quip animation, then come back to the retained home page.
             const keptQuip = await page.evaluate(`(() => {
-                heroFixture.advance(5000);
+                heroFixture.advance(6800);
                 const quip = document.getElementById('hero-quip').textContent;
                 window.keptHome = document.getElementById('page-home');
                 navigate('/content');
@@ -471,7 +474,7 @@ const read = `(() => {
             }
             // Rotating to the batch's short lines and back moves nothing, and larger text is still whole.
             await mode('full');
-            await page.evaluate('heroFixture.advance(5000)');
+            await page.evaluate('heroFixture.advance(6800)');
             const turned = await page.evaluate(read);
             assert.notEqual(turned.text, wideActivity + ' for ' + wideAudience, 'the batch rotated');
             assert.equal(turned.buttonTop, wideTop, width + 'px ' + scheme + ': a short line keeps the long line\'s room');
