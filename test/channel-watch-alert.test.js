@@ -17,7 +17,7 @@ assert.match(src, /_setWatchAlert\(document\.getElementById\('ch-watch-offline'\
 
 const run = (viewer, username) => {
     const a = { hidden: true, href: 'https://openvibe.watch/', title: '', setAttribute(name, value) { this[name] = value; } };
-    const ctx = { currentUser: viewer, URLSearchParams };
+    const ctx = { currentUser: viewer, currentChannelUsername: 'goosely', currentChannelDisplayName: 'Goosely', URLSearchParams };
     vm.createContext(ctx);
     vm.runInContext(`${fn[0]}\n_setWatchAlert(a, ${JSON.stringify(username)});`, Object.assign(ctx, { a }));
     return a;
@@ -27,9 +27,10 @@ const a = run({ username: 'someone' }, 'goosely');
 assert.strictEqual(a.hidden, false);
 const u = new URL(a.href);
 assert.strictEqual(u.origin + u.pathname, 'https://openvibe.watch/watches/new');
-assert.deepStrictEqual(Object.fromEntries(u.searchParams), { template: 'event', event: 'live.stream.started', event_filter: 'goosely', name: '@goosely goes live' });
-assert.match(a.title, /@goosely goes live: by email, a webhook or your agent/);
-assert.strictEqual(a['aria-label'], 'Get an alert when @goosely goes live');
+assert.deepStrictEqual(Object.fromEntries(u.searchParams), { template: 'event', event: 'live.stream.started', event_filter: 'goosely', name: '@Goosely goes live' });
+assert.match(a.title, /@Goosely goes live: by email, a webhook or your agent/);
+assert.strictEqual(a['aria-label'], 'Get an alert when @Goosely goes live');
+assert.strictEqual(new URL(run(null, 'another').href).searchParams.get('name'), '@another goes live', 'a different channel never borrows the previous display name');
 assert.strictEqual(run(null, 'goosely').hidden, false, 'signed out too: Watch asks them to sign in');
 assert.strictEqual(run({ username: 'goosely' }, 'goosely').hidden, true, 'not on one\'s own channel');
 assert.strictEqual(run(null, '').hidden, true, 'not before the channel is known');

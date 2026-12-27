@@ -61,7 +61,7 @@ const MESSAGE_DECOR = {
     wizard: { hatFX: { itemId: 'hat_wizard', mediaId: HAT_WIZARD, animated: 'float' } },
     none: {},
 };
-const PEOPLE = { 7: { username: 'Ann', core_username: 'ann', subject: SUBJ }, 8: { username: 'Ben', core_username: 'ben', subject: SUBJ_BEN } };
+const PEOPLE = { 7: { username: 'ann', display_name: 'Ann', core_username: 'ann', subject: SUBJ }, 8: { username: 'ben', display_name: 'Ben', core_username: 'ben', subject: SUBJ_BEN } };
 const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://test');
     const p = u.pathname;
@@ -80,7 +80,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/emotes/all/9' || p.startsWith('/api/emotes/all/')) return json(res, { defaults: [], channel: [], emote_scale: 100 });
     if (p === '/api/streams/channel/fixtures') return json(res, { channel: { user_id: 7, username: 'fixtures' }, streams: [{ id: 9, title: 'Loopback' }] });
     if (p === '/api/chat/9/history') return json(res, { messages: [{
-        type: 'chat', id: 21, user_id: 7, username: 'Ann', core_username: 'ann', subject: SUBJ, message: 'existing overlay line', role: 'user',
+        type: 'chat', id: 21, user_id: 7, username: 'ann', display_name: 'Ann', core_username: 'ann', subject: SUBJ, message: 'existing overlay line', role: 'user',
         message_type: 'chat', timestamp: '2026-12-18T10:00:00Z',
     }] });
     if (p === '/api/frame/items/equipped') {
@@ -185,7 +185,7 @@ const stateExpr = (text, userId = 7) => `(() => {
     const ur = u.getBoundingClientRect();
     const hr = hat && hat.getBoundingClientRect();
     return {
-        found: true, named: true,
+        found: true, named: true, spelling: u.textContent,
         fx: [...u.classList].filter((c) => /^(ov-fx|name-fx-|ov-px|px-)/.test(c)),
         hatCount: hats.length,
         hatTag: hat ? hat.tagName : '',
@@ -206,6 +206,7 @@ const stateExpr = (text, userId = 7) => `(() => {
 function assertRow(s, width, text, expect) {
     const label = `${width}px ${text} ${expect}`;
     assert.ok(s.found && s.named, `${label}: row exists: ${JSON.stringify(s)}`);
+    assert.match(s.spelling, /Ann|Ben/, `${label}: display spelling survives redraws`);
     assert.strictEqual(s.vw, width, `${label}: viewport`);
     assert.ok(s.overflow <= 1, `${label}: no horizontal overflow (${s.overflow})`);
     assert.ok(s.rowLeft >= -1 && s.rowRight <= s.vw + 1, `${label}: row fits viewport (${s.rowLeft}..${s.rowRight})`);

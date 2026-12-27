@@ -1095,6 +1095,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
     try {
         const isNewChannel = currentChannelUsername !== username;
         currentChannelUsername = username;
+        currentChannelDisplayName = null;
         _applyChatHistoryLinks(username);
         if (isNewChannel) {
             _channelReady(false);
@@ -1143,6 +1144,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             throw Object.assign(new Error('Channel not found'), { status: 404 });
         }
         const ch = data.channel;
+        if (currentChannelUsername === username) currentChannelDisplayName = ch && (ch.display_name || ch.username);
         // The wallet pill shows this channel's points once they are known (Shared 4.212.0, `purse.streamer`): the
         // channel-points ledger keys a streamer by the owner's numeric user id, ch.user_id, and only now is it here.
         if (ch && currentChannelUsername === username && window.LiveNav) window.LiveNav.setStreamer(ch.user_id);
@@ -1418,8 +1420,10 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
 
 // ── Channel Analytics ────────────────────────────────────────
 let _chAnalyticsChart = null;
+let currentChannelDisplayName = null;
 
 async function loadChannelAnalytics(username, days = 30) {
+    const displayName = currentChannelUsername === username ? currentChannelDisplayName : null;
     try {
         const res = await fetch(`/api/analytics/channel/${encodeURIComponent(username)}?days=${days}`);
         if (!res.ok) return; // silently skip if no data
@@ -1466,7 +1470,7 @@ async function loadChannelAnalytics(username, days = 30) {
         if (more) {
             const u = encodeURIComponent(username);
             const last = Array.isArray(streams) && streams.length ? streams[0] : null;
-            more.innerHTML = `<a href="https://openvibe.report/u/${u}"><i class="fa-solid fa-chart-column" aria-hidden="true"></i> All of @${esc(username)} on OpenVibe.Report</a>`
+            more.innerHTML = `<a href="https://openvibe.report/u/${u}"><i class="fa-solid fa-chart-column" aria-hidden="true"></i> All of @${esc(displayName || username)} on OpenVibe.Report</a>`
                 + `<a href="https://openvibe.report/rundown/s/${u}"><i class="fa-solid fa-newspaper" aria-hidden="true"></i> Every show written up</a>`
                 + (last && last.id ? `<a href="https://openvibe.report/after-show/${encodeURIComponent(last.id)}"><i class="fa-solid fa-clapperboard" aria-hidden="true"></i> The latest show's recap</a>` : '');
         }
@@ -4637,10 +4641,11 @@ function _setWatchAlert(a, username) {
     if (!a) return;
     const own = !!(typeof currentUser !== 'undefined' && currentUser && currentUser.username === username);
     if (own || !username) { a.hidden = true; return; }
-    const q = new URLSearchParams({ template: 'event', event: 'live.stream.started', event_filter: username, name: `@${username} goes live` });
+    const name = (currentChannelUsername === username && currentChannelDisplayName) || username;
+    const q = new URLSearchParams({ template: 'event', event: 'live.stream.started', event_filter: username, name: `@${name} goes live` });
     a.href = `https://openvibe.watch/watches/new?${q}`;
-    a.title = `An alert when @${username} goes live: by email, a webhook or your agent (OpenVibe.Watch)`;
-    a.setAttribute('aria-label', `Get an alert when @${username} goes live`);
+    a.title = `An alert when @${name} goes live: by email, a webhook or your agent (OpenVibe.Watch)`;
+    a.setAttribute('aria-label', `Get an alert when @${name} goes live`);
     a.hidden = false;
 }
 

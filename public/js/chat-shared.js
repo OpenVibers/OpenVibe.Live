@@ -358,7 +358,7 @@
                 <div class="ctx-header">
                     <span class="ctx-avatar-letter" style="background:var(--accent)"><i class="fa-solid fa-tower-broadcast"></i></span>
                     <div class="ctx-info">
-                        <span class="ctx-name">${esc(d.username)}</span>
+                        <span class="ctx-name">${esc(d.display_name || d.displayName || d.username)}</span>
                         <span class="ctx-meta"><i class="fa-solid fa-circle-check"></i> Official system account</span>
                     </div>
                 </div>

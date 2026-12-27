@@ -259,7 +259,7 @@ function handleCoinEarned(msg) {
 function renderRedemption(msg, container) {
     const el = document.createElement('div');
     el.className = 'chat-msg redemption';
-    el.innerHTML = `${channelIconHtml(msg.reward_icon, 'gem', { style: 'color:' + (msg.reward_color || 'var(--accent)') })} <strong>${esc(msg.username || 'Someone')}</strong> redeemed <strong>${esc(msg.reward_title || 'a reward')}</strong>${msg.user_input ? `: ${esc(msg.user_input)}` : ''} <span class="muted">(${(msg.cost || 0).toLocaleString()} ${esc(channelPointsName())})</span>`;
+    el.innerHTML = `${channelIconHtml(msg.reward_icon, 'gem', { style: 'color:' + (msg.reward_color || 'var(--accent)') })} <strong>${esc(msg.display_name || msg.displayName || msg.username || 'Someone')}</strong> redeemed <strong>${esc(msg.reward_title || 'a reward')}</strong>${msg.user_input ? `: ${esc(msg.user_input)}` : ''} <span class="muted">(${(msg.cost || 0).toLocaleString()} ${esc(channelPointsName())})</span>`;
     // Follow the live edge only if the reader was already there — measured before the append,
     // since scrollHeight counts the new row the moment it lands.
     const wasPinned = container.scrollHeight - container.scrollTop - container.clientHeight < 100;

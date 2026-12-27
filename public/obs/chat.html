@@ -583,7 +583,8 @@ body.no-shadow .msg { text-shadow: none; }
         if (msg.type !== 'chat') return;
 
         const rawName = msg.username || msg.displayName || (msg.anonId ? `anon${msg.anonId}` : 'anon');
-        const { platform, cleanName } = detectPlatform(rawName);
+        const { platform, cleanName: relayName } = detectPlatform(rawName);
+        const cleanName = platform ? relayName : (msg.display_name || msg.displayName || relayName);
 
         const el = document.createElement('div');
         el.className = 'msg';

@@ -1169,7 +1169,7 @@ function buildFullscreenChatEntry(msg) {
     const _visibleName = _relayBadge ? esc((msg.username || msg.displayName || '').replace(/^\[[^\]]+\]\s*/, '')) : displayName;
     const rawText = msg.message || msg.text || '';
     const text = (typeof parseEmotes === 'function') ? parseEmotes(rawText) : esc(rawText);
-    const replyLine = msg.reply_to ? `<div style="font-size:0.72em;opacity:0.5;margin-bottom:1px"><i class="fa-solid fa-reply fa-flip-horizontal" style="font-size:0.65em"></i> @${esc(msg.reply_to.username || 'unknown')}</div>` : '';
+    const replyLine = msg.reply_to ? `<div style="font-size:0.72em;opacity:0.5;margin-bottom:1px"><i class="fa-solid fa-reply fa-flip-horizontal" style="font-size:0.65em"></i> @${esc(msg.reply_to.display_name || msg.reply_to.displayName || msg.reply_to.username || 'unknown')}</div>` : '';
     const nameAttrs = chatNameAttrs(msg);
     return {
         kind: 'chat',
@@ -2715,14 +2715,14 @@ function handleChatMessage(msg) {
             const _quietAuth = _suppressNextAuthNotice;
             _suppressNextAuthNotice = false;
             if (msg.authenticated) {
-                if (!_quietAuth) addRichSystemMessage(`<i class="fa-solid fa-user-check" style="margin-right:5px;opacity:0.8"></i> Chatting as ${esc(msg.username)}`, 'conn');
+                if (!_quietAuth) addRichSystemMessage(`<i class="fa-solid fa-user-check" style="margin-right:5px;opacity:0.8"></i> Chatting as ${esc(msg.display_name || msg.displayName || msg.username)}`, 'conn');
             } else {
                 // Server didn't authenticate us — show as anon
                 const hasToken = !!localStorage.getItem('token');
                 if (hasToken) {
                     // We think we're logged in but the server rejected the token —
                     // token may be expired/invalid. Reconnect chat after loadUser refreshes auth.
-                    if (!_quietAuth) addRichSystemMessage(`<i class="fa-solid fa-user" style="margin-right:5px;opacity:0.8"></i> Chatting as ${esc(msg.username)} (not logged in)`, 'conn');
+                    if (!_quietAuth) addRichSystemMessage(`<i class="fa-solid fa-user" style="margin-right:5px;opacity:0.8"></i> Chatting as ${esc(msg.display_name || msg.displayName || msg.username)} (not logged in)`, 'conn');
                     console.warn('[Chat] Token rejected by server — will attempt re-auth');
                     // Re-validate token; if still valid, reconnect chat with fresh state. At most once a minute (12-15):
                     // a token Live accepts and Chat refuses made every reconnect answer the same, and chat rebuilt itself
@@ -2745,7 +2745,7 @@ function handleChatMessage(msg) {
                         }).catch(() => { });
                     }
                 } else {
-                    if (!_quietAuth) addRichSystemMessage(`<i class="fa-solid fa-user-check" style="margin-right:5px;opacity:0.8"></i> Chatting as ${esc(msg.username)}`, 'conn');
+                    if (!_quietAuth) addRichSystemMessage(`<i class="fa-solid fa-user-check" style="margin-right:5px;opacity:0.8"></i> Chatting as ${esc(msg.display_name || msg.displayName || msg.username)}`, 'conn');
                 }
             }
             // Sync slow mode state from server on join
@@ -3420,7 +3420,7 @@ function buildChatMessageEl(msg, opts = {}) {
     // Reply header (if this message is a reply)
     let replyHtml = '';
     if (msg.reply_to) {
-        const replyUser = esc(msg.reply_to.username || 'unknown');
+        const replyUser = esc(msg.reply_to.display_name || msg.reply_to.displayName || msg.reply_to.username || 'unknown');
         const replySnippet = esc(_spoilFree(msg.reply_to.message || ''));
         const replyMsgId = msg.reply_to.id ? `data-reply-target="${esc(String(msg.reply_to.id))}"` : '';
         replyHtml = `<div class="chat-reply-header" ${replyMsgId} onclick="scrollToReplyTarget(this)"><i class="fa-solid fa-reply fa-flip-horizontal"></i> <span class="chat-reply-user">@${replyUser}</span> <span class="chat-reply-snippet">${replySnippet}</span></div>`;

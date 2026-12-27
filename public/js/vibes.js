@@ -4,9 +4,9 @@
    ═══════════════════════════════════════════════════════════════ */
 
 /* ── Channel subscriptions ─────────────────────────────────── */
-function openvibeSubscribeModal(username) {
+function openvibeSubscribeModal(username, displayName) {
     return `
-        <h3><i class="fa-solid fa-star"></i> Subscribe to ${username ? username : 'this channel'}</h3>
+        <h3><i class="fa-solid fa-star"></i> Subscribe to ${esc(displayName || username || 'this channel')}</h3>
         <p class="muted" id="sub-price-line" style="margin-bottom:16px">Monthly channel subscription.</p>
         <div id="subscribe-options" data-streamer="${username || ''}">
             <p class="muted" style="font-size:0.85rem;text-align:center"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Loading…</p>
@@ -168,9 +168,9 @@ async function doSubscribe(username, provider) {
 let _subscribeInFlight = false;
 let _subscribeAttempt = null;
 
-function showSubscribeModal(username) {
+function showSubscribeModal(username, displayName) {
     const content = document.getElementById('modal-content');
-    content.innerHTML = openvibeSubscribeModal(username);
+    content.innerHTML = openvibeSubscribeModal(username, displayName);
     document.getElementById('modal-overlay').classList.add('show');
     _initSubscribe();
 }
@@ -182,7 +182,7 @@ function openSubscribeForCurrentStream() {
         || (typeof currentChannelUsername !== 'undefined' && currentChannelUsername)
         || (typeof chatChannel !== 'undefined' && chatChannel) || null;
     if (!username) return toast('No channel selected', 'error');
-    showSubscribeModal(username);
+    showSubscribeModal(username, d.display_name || (typeof currentChannelUsername !== 'undefined' && currentChannelUsername === username && typeof currentChannelDisplayName !== 'undefined' && currentChannelDisplayName));
 }
 
 /**

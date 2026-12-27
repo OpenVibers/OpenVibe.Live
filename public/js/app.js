@@ -1841,11 +1841,11 @@ function showNotFound({ title = 'Page not found', message = 'Nothing lives at th
                 if (!u || !u.username || !box.isConnected) return;
                 const href = `/@${u.username}`;
                 const a = document.createElement('a');
-                a.href = href; a.className = 'btn btn-primary'; a.textContent = `@${u.username}'s channel`;
+                a.href = href; a.className = 'btn btn-primary'; a.textContent = `@${u.display_name || u.username}'s channel`;
                 a.addEventListener('click', (e) => handleLinkClick(e, href));
                 links.querySelectorAll('.btn-primary').forEach((b) => b.classList.replace('btn-primary', 'btn-outline'));
                 links.prepend(a);
-                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.username}?`;
+                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.display_name || u.username}?`;
             }).catch(() => {});
         }
     }
@@ -1891,7 +1891,7 @@ function upgradeNotFound(el, { title, message, bare }) {
     if (bare) {
         asks.push(api(`/auth/user/${encodeURIComponent(bare)}`).then((d) => {
             const u = d && d.user;
-            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.username}'s channel`, meta: 'Channel', icon: 'user' });
+            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.display_name || u.username}'s channel`, meta: 'Channel', icon: 'user' });
         }).catch(() => {}));
     }
     asks.push(api('/streams').then((d) => {
