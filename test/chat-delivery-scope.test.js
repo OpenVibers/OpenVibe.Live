@@ -48,6 +48,9 @@ const vmCode = [
     slice('function _fadeRemoveMsg(', 'function removeUserMessagesFromDom('),
     slice('function _handleGlobalFeedMessage(', 'function _buildCrossfeedEl('),
     slice('function _renderChatHistoryData(', '// Render a single stream/channel history row'),
+    // Both feeds pass every row through the deploy-notice filter (a person's line comes back as it is).
+    slice('const _deployFiles = ', '/** Is this browser sending a live stream'),
+    slice('/** Old rows were prose:', 'function _foldDeployRows('),
     slice('const _CHAT_EV_LIVE_RE', 'function _chatEvCss('),
     `function paint(m, scope, card = false) {
          const el = document.createElement('div'); el.className = 'chat-msg' + (card ? ' fixture-card' : '');
