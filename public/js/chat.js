@@ -5980,7 +5980,7 @@ function ctxGlobalBanAnon(anonName) {
     api(`/mod/ip/anon/${encodeURIComponent(anonName)}`)
         .then(data => {
             if (!data.current_ip) {
-                toast('Could not determine IP for this anonymous user.', 'error');
+                toast('Could not determine IP for this anon.', 'error');
                 return;
             }
             return api('/mod/ip/ban-all', { method: 'POST', body: { ip: data.current_ip, reason: `Banned via chat (${anonName})` } });
@@ -6373,7 +6373,7 @@ function renderAdminToolsAnon(container, data, username) {
 
     let html = `
         <div class="at-section">
-            <h4><i class="fa-solid fa-ghost"></i> Anonymous User</h4>
+            <h4><i class="fa-solid fa-ghost"></i> Anon</h4>
             <div class="at-info-grid">
                 <span class="at-label">Anon ID</span><span class="at-value">${esc(anon_id)}</span>
             </div>
@@ -8712,7 +8712,7 @@ function renderChatUsersList(users) {
         listHtml += `<div class="chat-users-row"><a href="${esc(ref.href)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
     }
     if (anonCount > 0) {
-        listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anonymous viewer${anonCount !== 1 ? 's' : ''}</span></div>`;
+        listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anon${anonCount !== 1 ? 's' : ''}</span></div>`;
     }
     if (total === 0) {
         listHtml += '<div class="chat-users-empty">No one here yet</div>';

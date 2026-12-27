@@ -75,7 +75,10 @@ const FACTS = `(() => {
         f = await w.facts();
         assert.strictEqual(f.dock, 'right');
         assert.deepStrictEqual([f.rows, f.columns, f.panel.w], [6, 1, 212], 'one column at its first size');
-        assert.strictEqual(f.rest, '3 anonymous · 1 private');
+        assert.strictEqual(f.rest, '3 anons · 1 private');
+        await w.p.evaluate(`renderChatUsersList(${JSON.stringify({ logged: people, anonCount: 1 })})`);
+        assert.strictEqual((await w.facts()).rest, '1 anon');
+        await w.p.evaluate(`renderChatUsersList(${JSON.stringify({ logged: people, anonCount: 3, hiddenCount: 1 })})`);
         await w.shot('wide-right');
 
         await w.drag('.pg-edge', f.panel.x - 220, 300, { at: [f.panel.x, 300] });

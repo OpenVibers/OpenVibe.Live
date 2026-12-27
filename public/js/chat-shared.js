@@ -421,7 +421,7 @@
                     <span class="ctx-avatar-letter" style="background:#666">${esc(initial)}</span>
                     <div class="ctx-info">
                         <span class="ctx-name">${esc(username)}</span>
-                        <span class="ctx-meta">Anonymous user</span>
+                        <span class="ctx-meta">Anon</span>
                         <span class="ctx-meta ctx-anon-meta" style="opacity:0.85"><i class="fa-solid fa-clock"></i> …</span>
                     </div>
                 </div>

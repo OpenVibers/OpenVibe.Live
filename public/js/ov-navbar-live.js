@@ -66,7 +66,7 @@
                     { id: 'wallet', label: 'Wallet & items', icon: 'fa-wallet', onClick: () => window.OpenVibeNavbar.openWallet() },
                     { id: 'shot', label: 'Screenshot this page', icon: 'fa-camera', onClick: act('captureScreenshot') },
                     { id: 'docs', label: 'Help & docs', icon: 'fa-book', href: '/documentation' },
-                    { id: 'guest', label: 'Browse as guest', icon: 'fa-user-secret', onClick: act('browseAsGuest'), hidden: !user },
+                    { id: 'guest', label: 'Browse as an anon', icon: 'fa-user-secret', onClick: act('browseAsGuest'), hidden: !user },
                 ] },
             ],
         };
