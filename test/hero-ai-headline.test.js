@@ -329,7 +329,16 @@ const read = `(() => {
             assert.strictEqual(loaded.buttonTop, shown.buttonTop, 'late styles do not move Go Live');
             if (width === 390) assert.ok(loaded.buttonUncovered && loaded.appBarTop !== null && loaded.buttonBottom <= loaded.appBarTop,
                 scheme + ': late styles keep Go Live above the appbar');
-            await page.evaluate('heroFixture.advance(5200)');
+            const turning = await page.evaluate(`(() => {
+                heroFixture.advance(5200);
+                const copies = [...document.querySelectorAll('.hero-ghost')], line = document.getElementById('hero-tagline-generated');
+                const at = line.getBoundingClientRect(), drawn = copies.map((c) => c.getBoundingClientRect());
+                return { copies: copies.length, words: copies.map((c) => c.querySelectorAll('.hero-w').length), last: copies[1]?.textContent.includes('weekend astronomy clubs'),
+                    quiet: copies.every((c) => c.getAttribute('aria-hidden') === 'true' && c.inert && !c.querySelector('[id]')), line: getComputedStyle(line).opacity,
+                    off: Math.max(...drawn.map((r) => Math.max(Math.abs(r.left - at.left), Math.abs(r.top - at.top)))) };
+            })()`);
+            assert.deepEqual([turning.copies, turning.last, turning.quiet, turning.line], [2, true, true, '0'], 'the old and the new words turn in two copies, unseen by a screen reader, while the line itself is hidden');
+            assert.ok(turning.words.every((n) => n > 3) && turning.off <= 1, 'word by word, exactly over the line: ' + JSON.stringify(turning));
             const rotated = await expect(true, 'a confirmed audience actually rotates, without a blank frame', 'weekend astronomy clubs with handheld telescopes');
             assert.equal(rotated.height, loaded.height, 'the long phrase fits the reserved headline');
             // The words turn in copies over the line: hidden from a screen reader, in its place, and gone when the turn is over.

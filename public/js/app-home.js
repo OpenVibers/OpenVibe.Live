@@ -294,7 +294,7 @@ function _syncHeroCopy(view) {
             // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
             // Pause remove both clocks. A headline nobody has in view just changes.
             const box = line?.getBoundingClientRect();
-            if (calm || !line.animate || line.hidden || !box.height || box.bottom < 0 || box.top > innerHeight) { change(); return; }
+            if (calm || !line?.animate || line.hidden || !box.height || box.bottom < 0 || box.top > innerHeight) { change(); return; }
             track.animation = _heroTurn(line, change, head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 });
         }, track.interval * (calm ? 2 : 1));
     }
@@ -309,9 +309,9 @@ function _syncHeroCopy(view) {
 function _mountHeroCopy(view) {
     const find = id => view.page.querySelector('#' + id);
     const none = [];
-    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: none, kept: none, index: 0 });
-    const audience = track('hero-rotate', 5200, 1);
-    const quip = track('hero-quip', 6800, .92);
+    const track = (id, interval) => ({ node: find(id), interval, values: none, kept: none, index: 0 });
+    const audience = track('hero-rotate', 5200);
+    const quip = track('hero-quip', 6800);
     const copy = view.copy = {
         audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
