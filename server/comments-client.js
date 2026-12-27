@@ -98,17 +98,22 @@ async function call(what, fn) {
  * address threads as browsers do). `ids` is every id a Community answer may name this thread by: the access id, and
  * the numeric id Community handed services before C-14 (kept in comment_thread_refs.thread_id for rows made then).
  */
-async function threadFor(type, id, label, { timeoutMs, ip } = {}) {
+async function threadFor(type, id, label, { timeoutMs, ip, refresh = false } = {}) {
     if (!TYPES.includes(type)) throw new CommentsError(400, 'Invalid content type');
     const known = await db.getDb().prepare('SELECT thread_id, access_id FROM comment_thread_refs WHERE content_type = ? AND content_id = ?').get(type, Number(id));
-    if (known) return threadOf(known.access_id, known.thread_id);
+    if (known && !refresh) return threadOf(known.access_id, known.thread_id);
     const ref = { service: 'live', type, id: String(id) };
     if (label) ref.label = String(label).slice(0, 200);
     const out = await call('resolve', (c) => c.comments.resolve(ref, opts({ timeoutMs, ip })));
     const t = out && out.thread;
     if (!t || !ACCESS_ID_RE.test(String(t.access_id || ''))) throw unavailable('resolve');
     const numeric = Number.isInteger(t.id) ? t.id : null;
-    await db.getDb().prepare('INSERT INTO comment_thread_refs (content_type, content_id, thread_id, access_id) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING').run(type, Number(id), numeric, t.access_id);
+    if (known && refresh) {
+        // Replace only the reference we actually re-resolved, not a concurrent newer mapping.
+        await db.getDb().prepare('UPDATE comment_thread_refs SET thread_id = ?, access_id = ? WHERE content_type = ? AND content_id = ? AND access_id = ?').run(numeric, t.access_id, type, Number(id), known.access_id);
+    } else {
+        await db.getDb().prepare('INSERT INTO comment_thread_refs (content_type, content_id, thread_id, access_id) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING').run(type, Number(id), numeric, t.access_id);
+    }
     return threadOf(t.access_id, numeric);
 }
 
