@@ -2324,7 +2324,9 @@ async function takeCamStill() {
             postBtn.addEventListener('click', async () => {
                 postBtn.disabled = true;
                 try {
-                    await api('/cam/post-share', { method: 'POST', body: { stream_id: stream.id, text: share.text } });
+                    const res = await api('/cam/post-share', { method: 'POST', body: { stream_id: stream.id, text: share.text } });
+                    // Chat can refuse the line or be away: only a line Chat took is "Posted".
+                    if (!res || res.posted !== true) throw { message: 'Could not post to chat' };
                     postBtn.textContent = 'Posted to chat';
                 } catch (err) {
                     toast((err && err.message) || 'Could not post to chat', 'error');
@@ -3997,6 +3999,7 @@ function _renderChannelAbout(ch, data = null) {
     _aboutData = data;
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
+    _aboutDirty = false;
     _renderAboutView();
 }
 let _aboutAiOverview = '';
@@ -4631,12 +4634,13 @@ function editAboutFromTab() {
 function toggleAboutEdit() {
     if (!_aboutCanEdit) return;
     _aboutEditMode = !_aboutEditMode;
+    // Changes count from the moment the editor opens; a redraw while editing keeps them (and the Save button).
+    _aboutDirty = false;
     if (_aboutEditMode) _renderAboutEdit(); else _renderAboutView();
 }
 function _renderAboutEdit() {
     const host = document.getElementById('ch-about-content');
     if (!host) return;
-    _aboutDirty = false;
     const modsToggle = _aboutIsOwner ? `
             <label class="ch-about-mods-toggle" title="Let your channel moderators edit your About section & panels">
                 <input type="checkbox" id="ch-about-mods-edit" ${_aboutModsCanEdit ? 'checked' : ''} onchange="_setAboutModsCanEdit(this.checked)">
@@ -4750,13 +4754,17 @@ function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; if (wi
 async function uploadAboutPanelImage(i, input) {
     const file = input.files && input.files[0];
     if (!file) return;
+    const panel = _aboutPanels[i];
     try {
         const fd = new FormData(); fd.append('file', file);
         const token = localStorage.getItem('token');
         const res = await fetch(`${API}/api/streams/panel-image`, { method: 'POST', headers: token ? { Authorization: 'Bearer ' + token } : {}, body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Upload failed');
-        _aboutPanels[i].image = data.url;
+        // The editor may have closed, or the panel gone, while the picture went up.
+        if (!_aboutEditMode || !panel || !_aboutPanels.includes(panel)) return;
+        panel.image = data.url;
+        _markAboutDirty();
         _renderAboutEdit();
     } catch (e) { toast(e.message || 'Image upload failed', 'error'); }
     input.value = '';
@@ -4776,6 +4784,7 @@ async function saveAboutInline() {
         }
         if (_aboutIsOwner && currentUser) currentUser.bio = _aboutBio;
         _aboutEditMode = false;
+        _aboutDirty = false;
         _renderAboutView();
         toast('About saved', 'success');
     } catch (e) { toast(e.message || 'Save failed', 'error'); }
