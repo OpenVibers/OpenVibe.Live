@@ -250,7 +250,9 @@ function loadStudioWithCaptions() {
 
     await check('nothing in the studio takes a phone off the live tab (that ended the owner\'s stream, 10-16)', async () => {
         const chat = read('public/js/chat.js');
-        assert.ok(/const reloadable = opts\.live && !_broadcastingHere\(\);/.test(chat) && /\$\{reloadable \? '<button type="button" class="chat-deploy-reload"/.test(chat), 'no Reload button for the broadcaster');
+        // A redraw (Live names workshop-only commits) keeps the live card's own flag; otherwise it is the caller's opts.live.
+        assert.ok(/const live = redraw \? !!\(el && el\._ovLive\) : !!opts\.live;/.test(chat), 'Reload only on a live update card');
+        assert.ok(/const reloadable = live && !_broadcastingHere\(\);/.test(chat) &&/\$\{reloadable \? '<button type="button" class="chat-deploy-reload"/.test(chat), 'no Reload button for the broadcaster');
         assert.ok(/if \(_broadcastingHere\(\)\) \{[^}]*Reloading would end your stream/.test(chat), 'and a reload click is refused while broadcasting');
         const viewer = extract(bc, 'openViewerPreview');
         assert.ok(/bcStudio\.phone\(\) && getStreamState\(streamId\)\?\.localStream\) \{[\s\S]{0,260}return bcStudio\.showViewer\(player\);/.test(viewer), 'the viewer preview opens in the page on a phone (the player alone, 12-12)');
