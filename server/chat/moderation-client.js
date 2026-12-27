@@ -30,7 +30,7 @@ const TIMEOUT_MS = 5000;
 const DEFAULT_SETTINGS = Object.freeze({
     slow_mode_seconds: 0, followers_only: 0, emote_only: 0, allow_anonymous: 1, links_allowed: 1,
     gifs_enabled: 1, account_age_gate_hours: 0, caps_percentage_limit: 0, aggressive_filter: 0,
-    max_message_length: 500, tts_max_length: 200, slur_filter_enabled: 0, slur_filter_use_builtin: 1,
+    max_message_length: 500, tts_max_length: 200, automod_off: 0, slur_filter_enabled: 0, slur_filter_use_builtin: 1,
     slur_filter_terms: '', slur_filter_regexes: '', slur_filter_nudge_message: '', slur_filter_disabled_categories: '[]',
     ip_approval_mode: 0, soundboard_enabled: 1, soundboard_allow_pitch: 1, soundboard_allow_speed: 1,
     soundboard_banned_ids: '', viewer_auto_delete_enabled: 1, viewer_delete_all_enabled: 1,

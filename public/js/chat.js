@@ -2821,6 +2821,11 @@ function handleChatMessage(msg) {
             addSystemMessage('Chat was cleared by a moderator');
             break;
         }
+        case 'chat_held': {
+            // Automod held these after all (red, for who moderates here), or somebody let them through (no longer red).
+            (Array.isArray(msg.ids) ? msg.ids : []).forEach((id) => document.querySelectorAll(`.chat-msg[data-msg-id="${Number(id)}"]`).forEach((el) => _chatMarkHeld(el, msg.why)));
+            break;
+        }
         case 'delete-messages': {
             // Remove specific messages from the DOM by their IDs (for other viewers;
             // the acting moderator already removed them optimistically).
@@ -3005,7 +3010,7 @@ window.ovFriendlyText = friendlyText;
 window.ovFriendlyReady = () => _friendlyEnsureRules();
 
 function _friendlyHides(msg) {
-    if (!_friendlyOn() || !_friendlyRules || !msg) return false;
+    if (!_friendlyOn() || !_friendlyRules || !msg || msg.held) return false;   // a held line is there to be seen by who moderates
     const type = msg.message_type || 'chat';
     if (type !== 'chat' && type !== 'tts') return false;
     // Never fold a viewer's own words away from them.
@@ -3166,6 +3171,41 @@ function _chatLinkTerms(root) {
 
 if (typeof document !== 'undefined') _chatLinkTerms(document);
 /* ── end term chips ── */
+
+/* ── A message automod holds back (OpenVibe.Chat docs/automod.md) ──
+   Chat sends `held` only to who moderates there: the streamer and their moderators in their room, admins in global chat.
+   The row is red, says why, and carries the two things to do with it. */
+const _HELD_WHY = { word: 'racist or hateful words', name: 'the name it was said under', sender: 'they kept trying' };
+function _chatMarkHeld(el, why) {
+    if (!el) return;
+    el.querySelector(':scope > .chat-held-bar')?.remove();
+    el.classList.toggle('chat-msg-held', !!why);
+    if (!why) return;
+    const bar = document.createElement('div');
+    bar.className = 'chat-held-bar';
+    const say = document.createElement('span');
+    say.textContent = `Hidden from viewers: ${_HELD_WHY[why] || _HELD_WHY.word}`;
+    bar.appendChild(say);
+    for (const [what, label, title] of [['show', 'Show', 'Show it to everyone'], ['delete', 'Delete', 'Delete it, for its writer too']]) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = label;
+        btn.title = title;
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            bar.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+            try {
+                await api(`/chat/held/${encodeURIComponent(el.dataset.msgId)}`, { method: 'POST', body: { do: what } });
+                if (what === 'delete') el.remove(); else _chatMarkHeld(el, null);
+            } catch (err) {
+                bar.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+                toast((err && err.message) || 'That did not work. Try again.', 'error');
+            }
+        });
+        bar.appendChild(btn);
+    }
+    el.appendChild(bar);
+}
 
 /**
  * Build one chat row. Shared by every surface — the stream/channel chat, the global /chat page,
@@ -3483,6 +3523,7 @@ function buildChatMessageEl(msg, opts = {}) {
     if (Array.isArray(msg.embeds) && msg.embeds.length) _chatDrawEmbeds(el, msg.embeds);
     _applyKnownDecor(el);
 
+    if (msg.held && msg.held.why) _chatMarkHeld(el, msg.held.why);
     return el;
 }
 
