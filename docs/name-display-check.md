@@ -2,6 +2,12 @@
 
 Use `display_name || username` (or the matching camel-case fields) for a person’s visible name. Keep usernames in links, lookup keys, mentions and copyable identifiers. Mark an intentionally decorated handle with `data-ov-handle`; Shared still applies its equipment but leaves its spelling alone.
 
-Run `ov test test/visible-names-use-display-spelling.test.js`. It uses Shared’s `name-display-audit` whole-tree check. Exact exceptions and their reasons live in `test/name-display-exceptions.json`; stale entries fail. Do not add a file-wide exemption.
+The whole-tree check is Shared’s `name-display-audit` (OpenVibe.Shared#1230). No released Shared has it yet, so its test is not in this repository: `test/run.js` runs every `*.test.js`, and a test that loads a missing export fails CI. It comes with the pin to the first Shared release that has `name-display-audit`, as `test/visible-names-use-display-spelling.test.js`:
 
-This PR needs the Shared release containing `name-display-audit`, followed by this repo’s normal immutable release pin. No version or pin is advanced here. Before that release, validate against its worktree with `OV_SHARED_NAME_AUDIT_ROOT=/path/to/OpenVibe.Shared ov test test/visible-names-use-display-spelling.test.js`. CI must use the released export; the check never silently skips a missing dependency.
+```js
+const { auditTree } = require('openvibe-shared/name-display-audit');
+const failures = auditTree(path.resolve(__dirname, '..'), { exceptions: require('./name-display-exceptions.json') });
+assert.deepEqual(failures, [], failures.map(f => `${f.file}:${f.line}: ${f.expression} — ${f.reason}`).join('\n'));
+```
+
+The exact exceptions and their reasons are already in `test/name-display-exceptions.json`. Once the check runs, a stale entry fails it. Do not add a file-wide exemption. The check never skips silently when the export is missing.

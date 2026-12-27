@@ -1095,8 +1095,8 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
     try {
         const isNewChannel = currentChannelUsername !== username;
         currentChannelUsername = username;
-        currentChannelDisplayName = null;
         _applyChatHistoryLinks(username);
+        currentChannelDisplayName = null;
         if (isNewChannel) {
             _channelReady(false);
             channelVodsPageByUser[username] = 1;
@@ -1144,10 +1144,10 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             throw Object.assign(new Error('Channel not found'), { status: 404 });
         }
         const ch = data.channel;
-        if (currentChannelUsername === username) currentChannelDisplayName = ch && (ch.display_name || ch.username);
         // The wallet pill shows this channel's points once they are known (Shared 4.212.0, `purse.streamer`): the
         // channel-points ledger keys a streamer by the owner's numeric user id, ch.user_id, and only now is it here.
         if (ch && currentChannelUsername === username && window.LiveNav) window.LiveNav.setStreamer(ch.user_id);
+        if (currentChannelUsername === username) currentChannelDisplayName = ch && (ch.display_name || ch.username);
         // One channel page view counts as one open (Task 14, 12-16); the ref uses the canonical channel name (lower
         // case), so /@Alice and /@alice are one channel item; OpenVibeViews arrives with the shared navbar.
         const channelViewId = String((ch && ch.username) || username).toLowerCase();
@@ -1422,8 +1422,15 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
 let _chAnalyticsChart = null;
 let currentChannelDisplayName = null;
 
+// The open channel's display spelling, for that channel only. Handles compare without case: the address may say
+// /@Goosely while the channel's handle (what callers pass) is goosely. Any other channel gets null.
+function channelDisplayNameFor(username) {
+    if (!username || !currentChannelDisplayName || !currentChannelUsername) return null;
+    return String(currentChannelUsername).toLowerCase() === String(username).toLowerCase() ? currentChannelDisplayName : null;
+}
+
 async function loadChannelAnalytics(username, days = 30) {
-    const displayName = currentChannelUsername === username ? currentChannelDisplayName : null;
+    const displayName = channelDisplayNameFor(username);
     try {
         const res = await fetch(`/api/analytics/channel/${encodeURIComponent(username)}?days=${days}`);
         if (!res.ok) return; // silently skip if no data
@@ -4641,7 +4648,7 @@ function _setWatchAlert(a, username) {
     if (!a) return;
     const own = !!(typeof currentUser !== 'undefined' && currentUser && currentUser.username === username);
     if (own || !username) { a.hidden = true; return; }
-    const name = (currentChannelUsername === username && currentChannelDisplayName) || username;
+    const name = channelDisplayNameFor(username) || username;
     const q = new URLSearchParams({ template: 'event', event: 'live.stream.started', event_filter: username, name: `@${name} goes live` });
     a.href = `https://openvibe.watch/watches/new?${q}`;
     a.title = `An alert when @${name} goes live: by email, a webhook or your agent (OpenVibe.Watch)`;
