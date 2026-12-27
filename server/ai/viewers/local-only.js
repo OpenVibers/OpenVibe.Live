@@ -9,7 +9,7 @@
  *   hear       context.heardBlock (the live transcript and sounds put in the context)
  *   see        context.seenBlock (the frame description), context.wantFreshFrame (a new frame for the site's vision; its
  *              guard, senseNow, runs again in stream-memory-job before the vision call and inside its request after
- *              the frame's conversion, the hearing, the store, the overview rollup and right before the live paste);
+ *              the frame's conversion, the hearing, the store and the overview rollup; the capture posts no live paste);
  *              with hear, context.stablePrefix (the session's AI title, overview and inferred category)
  *   voice      poster.post (Chat speaks the line; asked again right before each attempt of Chat's ingress, retries too)
  *   powerchat  poster.forwardToPowerChat (checked again inside powerchat-oauth.apiRequest right before each POST)

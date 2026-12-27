@@ -25,6 +25,7 @@ const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
 const { createHighlightMomentSource } = require('./highlights');
 const { createRefusalBackoff } = require('./refusal');
+const { createSceneMomentSource } = require('./scene-moments');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
@@ -244,6 +245,8 @@ class AiViewersEngineV3 {
     async _killSwitch() { const v = await db.getSetting('ai_viewers_enabled'); return v === false || v === 'false' || v === 0 || v === '0'; }
     /** The global Kill switch, failing closed if its setting cannot be read. */
     async _killActive() { try { return await this._killSwitch(); } catch { return true; } }
+    /** The worker's own scene-change producer (its baseline leaves with the worker). */
+    _sceneSource(w) { return w.scenes || (w.scenes = createSceneMomentSource()); }
     /** Whether this exact worker still owns its stream slot. */
     _isCurrent(w) { return !!w && !w.stopped && this.workers.get(w.streamId) === w; }
     /** Stop only the worker we still own (a delayed old result never stops a replacement). */
@@ -872,7 +875,15 @@ class AiViewersEngineV3 {
             });
             if (!await this._stillOwned(w)) return;
             const awaiting = tail.threads.some(t => t.awaiting);
-            const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
+            // A new memory row is not a new picture: the vision pass writes one every capture, the same scene included.
+            // Only the scene producer's cue (scene-moments.js: the live frame's description and tags changed since the
+            // last one this worker saw, the first one a silent baseline) wakes a scene-change moment. Asked only while the
+            // tail carries a memory, so 'see' off or resting (viewerPlanTail's seeOk) never looks. The moment is typed
+            // evidence (no frame text reaches the director), and it carries 'see' (planCarries).
+            const sceneCue = s.react_to_scene_changes && tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId
+                ? await this._sceneSource(w).poll(w.stream) : null;
+            const sceneChanged = !!sceneCue;
+            if (!await this._stillOwned(w)) return;
             const changed = tail.hash !== w.lastVolatileHash;
             // The offered intents stay queued until a plan renders them (below); the moment is read from them. It is
             // read before the skips: a fresh highlight or the owner's nudge wakes a pass on its own, with nothing else new.
@@ -882,7 +893,7 @@ class AiViewersEngineV3 {
             if (!changed && !w.intents.length && !awaiting && !sceneChanged && !woke) { this._logSkip(w, 'nothing new'); return; }
             if (!tail.delta.newChat && !tail.delta.speechLines && !w.intents.length && !awaiting && !sceneChanged && !woke && w.scheduler.pending()) { this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
-            if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
+            if (tail.delta.memoryId) w.lastSeenMemoryId = tail.delta.memoryId;
             // The moment (and the nudge) are used up only by a run AI answered (below): one held by the admission, a
             // refusal wait, a withdrawn dispatch or a failed call wakes the next pass again.
             const consume = () => { if (!this._isCurrent(w)) return; Object.assign(w, wake.mark); if (w.nudgedAt === nudged) w.nudgedAt = null; };
