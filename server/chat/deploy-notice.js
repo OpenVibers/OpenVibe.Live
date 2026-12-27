@@ -11,12 +11,15 @@
 // other way to Chat (its ingress has no deploy endpoint), so the commits stay unannounced and the
 // next boot tries again.
 //
-// What is news is decided HERE, with the shared deploy-news rule (public/js/deploy-news.js) and the
-// real Git file lists, which the closed v1 event cannot carry. The event lists only the visitor-news
-// commits, so OpenVibe.Chat (which stores every listed subject as a public card) and every browser
-// surface that re-reads the subjects agree with this side. A release with no visitor news (pin bumps,
-// workshop titles, test/docs/lockfile-only files) is recorded as announced and emits no event, so it
-// is never told later and Chat saves no row. /updates and GitHub keep every commit.
+// The event is the release's raw data: every new commit as Git has it, so other services that read it
+// get the whole release. Only a pin bot's library bump (BUMP_TITLE, the same rule as the home page's
+// list; the owner, 12-24: "openvibe-sdk v0.243.0 (was v0.242.0)" got a rocket in Global chat) is left
+// off, and a release of only bumps emits no event; it is still recorded as announced, so it is never
+// told later. What a room SEES is decided where the card is drawn: public/js/chat.js applies the
+// shared visitor-news rule (public/js/deploy-news.js) to the stored subjects, and asks Live
+// (GET /api/updates/held, server/chat/deploy-summary.js) which commits only touched test, script,
+// docs or lockfile files, since the closed v1 event carries no file lists. /updates and GitHub keep
+// every commit.
 // ═══════════════════════════════════════════════════════════════
 const { execFile } = require('child_process');
 const path = require('path');
@@ -38,8 +41,10 @@ const parseLog = (raw) => raw.trim().split('\n').filter(Boolean).map((line) => {
     return { hash, short, date, subject: rest.join(' ').trim().slice(0, 200) };
 }).filter(c => /^[0-9a-f]{40}$/.test(c.hash || ''));
 
-/** A change a visitor would care about. */
-const isNews = c => Boolean(c && visitorSubject(c.subject, c.files));
+/** A commit the release event carries: anything but a pin bot's library bump (main's data path, unchanged). */
+const isNews = (c) => Boolean(c && c.subject && !isBumpTitle(c.subject));
+/** A change a visitor would notice on the card (title and, when Git gave them, file paths). Display only. */
+const isVisitorNews = c => Boolean(c && visitorSubject(c.subject, c.files));
 
 /** The actual file list, when Git can provide it. No list means title-only classification. */
 function parseFileLists(raw) {
@@ -80,9 +85,9 @@ async function announce({ db, log = console, dir = REPO_DIR }) {
     const { head, previous } = found;
     if (!head || !found.commits.length) return { announced: 0 };
     const all = found.commits;
-    // Raw subjects of the visitor-news commits only: the v1 wire has no file paths, so a commit that
-    // only the file list rules out must not be on it (a title-only reader would show it).
+    // The raw release: every commit but the pin bumps. The card's filtering is the reader's (chat.js).
     const commits = all.filter(isNews);
+    const visible = all.filter(isVisitorNews).length;
 
     // Live's outbox exists before the transaction (idempotent; null while Events is off).
     let outbox = null;
@@ -104,15 +109,15 @@ async function announce({ db, log = console, dir = REPO_DIR }) {
     // Chat's ingress has no deploy endpoint: with Events publishing off the commits are not
     // recorded as announced and the next boot tries again (OpenVibe.Chat docs/chat-ingress.md).
     if (!outbox) { log.warn('[Deploy notice] Events outbox unavailable; left unannounced for the next boot'); return { announced: 0, event_id: null }; }
-    // Nothing a visitor would notice: no event, so no chat card. Recorded as announced, so a later deploy
-    // does not tell it (a failed write: the next boot finds the same commits and skips them again).
+    // Only bumps: no event. Recorded as announced, so the next deploy does not tell them (a failed write: the next boot
+    // finds the same bumps and skips them again).
     if (!commits.length) {
-        try { await db.setSetting(SETTING, head); } catch (err) { log.warn('[Deploy notice] internal release not recorded:', err.message); }
-        return { announced: 0, skipped: all.length, event_id: null };
+        try { await db.setSetting(SETTING, head); } catch (err) { log.warn('[Deploy notice] bumps not recorded:', err.message); }
+        return { announced: 0, skipped: all.length, visible: 0, event_id: null };
     }
     try { await inTransaction(recordDeploy); } catch (err) { log.warn('[Deploy notice] not recorded:', err.message); return { announced: 0, event_id: null }; }
     outbox.kick();
-    return { announced: commits.length, skipped: all.length - commits.length, event_id: eventId };
+    return { announced: commits.length, skipped: all.length - commits.length, visible, event_id: eventId };
 }
 
-module.exports = { announce, newCommits, parseLog, isNews, isBumpTitle, BUMP_TITLE, SETTING, visibleCommits, parseFileLists };
+module.exports = { announce, newCommits, parseLog, isNews, isBumpTitle, BUMP_TITLE, SETTING, visibleCommits, parseFileLists, isVisitorNews };

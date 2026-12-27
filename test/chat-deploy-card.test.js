@@ -11,6 +11,9 @@ const render = /function renderDeployCard\(data, opts = \{\}\) \{[\s\S]*?\n\}/.e
 const fold = /function _foldDeployRows\(msgs\) \{[\s\S]*?\n\}/.exec(chat)[0];
 const historyMain = /function _renderHistoryMainMsg\(m\) \{[\s\S]*?\n\}/.exec(chat)[0];
 const from = /function _deployFromRow\(m\) \{[\s\S]*?\n\}/.exec(chat)[0];
+// The held-by-files cache: chat.js asks Live which commits only touched workshop files (GET /api/updates/held).
+const files = /^const _deployFiles = [^\n]+\n/m.exec(chat)[0];
+const helpers = ['_deployVisible', '_deployAskFiles', '_deployRedraw', '_deployRowForSurface'].map(n => new RegExp(`function ${n}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`).exec(chat)[0]).join('\n');
 const { document } = parseHTML('<html><body><div id="messages"></div></body></html>');
 const container = document.querySelector('#messages');
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -19,11 +22,13 @@ const sandbox = { document, esc, getChatEl: () => ({ messages: container }), _de
     _deployTime: () => '12:00', _broadcastingHere: () => false, _deploySummary: (_, commits) => summaries.push(commits.map(c => c.subject)),
     scrollChat: () => scrolled++, _chatUserScrolledUp: false, _legacyDeploy: () => null,
     _chatMessageGone: () => false, _chatKeep: () => true, _chatActiveScope: () => 'stream', _chatId: id => id,
-    _chatRowAlreadyRendered: () => false, addChatMessage: () => assert.fail('raw deploy prose went into channel history') };
+    _chatRowAlreadyRendered: () => false, addChatMessage: () => assert.fail('raw deploy prose went into channel history'),
+    CSS: { escape: x => String(x) }, _chatSocketRows: new WeakSet(), _fcwHistoryBuffer: null, asked: [], heldAnswer: [],
+    fetch: async (url) => { sandbox.asked.push(url); return { ok: true, json: async () => ({ held: sandbox.heldAnswer }) }; } };
 const news = path.join(__dirname, '..', 'public/js/deploy-news.js');
 vm.createContext(sandbox);
 if (fs.existsSync(news)) vm.runInContext(fs.readFileSync(news, 'utf8'), sandbox);
-vm.runInContext(render + '\n' + from + '\n' + fold + '\n' + historyMain + '\nthis.render = renderDeployCard; this.fold = _foldDeployRows; this.channelHistory = _renderHistoryMainMsg;', sandbox);
+vm.runInContext(files + render + '\n' + from + '\n' + fold + '\n' + historyMain + '\n' + helpers + '\nthis.render = renderDeployCard; this.fold = _foldDeployRows; this.channelHistory = _renderHistoryMainMsg; this.ask = _deployAskFiles;', sandbox);
 const subjects = [
     'Main is red: the replay fixture was stale (#10)', 'Test: recheck draw (#9)', 'CI: pin actions (#8)',
     'openvibe-shared v4.534.0 (was v4.533.0) (#7)', 'Docs: update the guide (#6)', 'Refactor: internal helper (#5)',
@@ -64,4 +69,38 @@ sandbox.channelHistory(row(3, commits.slice(0, 7)));
 assert.equal(container.children.length, 0, 'channel history does not fall through to raw system prose');
 sandbox.channelHistory(row(4, commits.slice(7)));
 assert.match(container.textContent, /3 updates shipped/);
-console.log('chat-deploy-card: actual card filters 3 of 10, hides all-workshop live/history, keeps full-notes link');
+
+// file-only-raw-event-preserved, the card's side: the event keeps a commit whose title looks like news but whose files
+// were all under test/. Drawn first by the title rule (4), Live's held answer takes it off in place (3), and a later
+// live fold of only that commit neither moves nor re-announces the card.
+(async () => {
+    container.replaceChildren();
+    const fileOnly = { hash: 'f'.repeat(40), short: 'fffffff', subject: 'The unrelated output looks different (#204)' };
+    const raw = [fileOnly, ...commits];
+    sandbox.heldAnswer = [fileOnly.hash];
+    sandbox.render({ ...data, id: 7, commits: raw });
+    assert.equal(container.querySelectorAll('ul li').length, 4, 'before the answer: the title rule alone');
+    await sandbox.ask([]);
+    assert.ok(sandbox.asked.some(u => u.startsWith('/api/updates/held?c=') && u.includes('ffffffffffff')), 'the card asked Live about its commits');
+    assert.equal(container.querySelectorAll('.chat-deploy').length, 1, 'redrawn in place, not a second card');
+    assert.deepEqual([...container.querySelectorAll('li span')].map(x => x.textContent), [
+        'The analytics summary can also give each day', 'Captions show their language', 'Make restream setup usable on phones'], 'the test-only commit is off the card');
+    assert.match(container.textContent, /3 updates shipped/);
+    assert.equal(raw[0].subject, 'The unrelated output looks different (#204)', 'the raw commit is untouched');
+    const askedBefore = sandbox.asked.length, scrolledBefore = scrolled;
+    await sandbox.ask(raw);
+    sandbox.render({ ...data, id: 7, commits: raw, fresh: [fileOnly.hash], deploys: 2 }, { live: true });
+    assert.equal(sandbox.asked.length, askedBefore, 'each commit is asked about once');
+    assert.equal(scrolled, scrolledBefore, 'a release of only that commit does not move the card');
+    // A release of only the file-only commit, as a new card: nothing to show.
+    sandbox.render({ ...data, id: 8, commits: [fileOnly] }, { live: true });
+    assert.equal(container.querySelectorAll('.chat-deploy').length, 1);
+    // A failed ask leaves the title rule: the card still shows its commits.
+    container.replaceChildren();
+    sandbox.fetch = async () => { throw new Error('offline'); };
+    const other = { hash: 'e'.repeat(40), short: 'eeeeeee', subject: 'Live: chat loads faster (#300)' };
+    sandbox.render({ ...data, id: 9, commits: [other] });
+    await sandbox.ask([]);
+    assert.equal(container.querySelectorAll('ul li').length, 1);
+    console.log('chat-deploy-card: actual card filters 3 of 10, hides all-workshop live/history, takes file-only commits off on Live\'s answer, keeps full-notes link');
+})().catch((err) => { console.error(err); process.exit(1); });

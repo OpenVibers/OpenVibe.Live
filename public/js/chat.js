@@ -2882,7 +2882,9 @@ function handleChatMessage(msg) {
             break;
         case 'update': {
             // Deploy notice: one rolling card per run of deploys, replaced in place by id (never duplicated).
-            renderDeployCard({ id: msg.id, commits: msg.commits, deploys: msg.deploys, first_at: msg.first_at || msg.timestamp, updated_at: msg.updated_at || msg.timestamp, fresh: msg.fresh }, { live: true });
+            // Asked first which commits only touched workshop files, so a release of those never moves the card.
+            const deploy = { id: msg.id, commits: msg.commits, deploys: msg.deploys, first_at: msg.first_at || msg.timestamp, updated_at: msg.updated_at || msg.timestamp, fresh: msg.fresh };
+            _deployAskFiles(deploy.commits).then(() => renderDeployCard(deploy, { live: true }));
             break;
         }
         case 'coin_earned':
@@ -4371,7 +4373,7 @@ function renderDeployCard(data, opts = {}) {
     let el = id ? container.querySelector('.chat-deploy[data-deploy-id="' + id.replace(/[^\w-]/g, '') + '"]') : null;
     // Raw event subjects remain in the full patch notes. Only visitor news belongs on the card.
     // If the helper has not loaded, do not fall back to showing internal prose.
-    const commits = typeof OpenVibeDeployNews === 'undefined' ? [] : OpenVibeDeployNews.visibleCommits(data.commits);
+    const commits = _deployVisible(data.commits);
     if (!commits.length) { if (el) el.remove(); return; }
     const fresh = new Set(data.fresh || []);
     // An old Chat consumer can fold a workshop-only release into an existing visible card.
@@ -4383,6 +4385,7 @@ function renderDeployCard(data, opts = {}) {
     // One line until opened: a run of deploys is context, not the conversation (the list and notes are a tap away).
     const wasExpanded = el && !el.classList.contains('is-collapsed');
     if (!el) { el = document.createElement('div'); el.className = 'chat-msg system chat-deploy'; if (id) el.dataset.deployId = id.replace(/[^\w-]/g, ''); }
+    el._ovDeploy = data;   // redrawn from this when Live names a commit as workshop-only (_deployRedraw)
     const range = first.getTime() === last.getTime() || Math.abs(last - first) < 60000 ? _deployTime(last) : _deployTime(first, first.toDateString() !== last.toDateString()) + ' – ' + _deployTime(last, first.toDateString() !== last.toDateString());
     const deploys = Number(data.deploys) || 1;
     const rest = commits.length - SHOW;
@@ -4439,6 +4442,58 @@ function _deploySummary(el, commits) {
         if (p) { p.textContent = line; p.hidden = false; }
     });
 }
+/**
+ * Commits that only touched test, script, docs, workflow or lockfile files. The release event keeps every commit with
+ * no file lists, so the page asks Live (GET /api/updates/held, server/chat/deploy-summary.js) and leaves those off every
+ * deploy surface. Until the answer comes the title rule alone decides; when it names one, the cards and plain rows
+ * already drawn are redrawn without it (_deployRedraw). A failed ask leaves the title rule.
+ */
+const _deployFiles = { held: new Set(), asked: new Set(), pending: new Set(), flight: null, rows: new Map() };
+/** The commits a deploy surface shows: the shared visitor-news rule, without the workshop-only ones Live named. */
+function _deployVisible(commits) {
+    if (typeof OpenVibeDeployNews === 'undefined') return [];
+    const list = (Array.isArray(commits) ? commits : []).filter(c => !(c && c.hash && _deployFiles.held.has(c.hash)));
+    _deployAskFiles(list);
+    return OpenVibeDeployNews.visibleCommits(list);
+}
+/** Ask Live about commits not asked yet (40 a request); resolves once every ask so far is answered. */
+function _deployAskFiles(commits) {
+    const f = _deployFiles;
+    for (const c of Array.isArray(commits) ? commits : []) {
+        if (c && /^[0-9a-f]{40}$/.test(c.hash || '') && !f.asked.has(c.hash)) { f.asked.add(c.hash); f.pending.add(c.hash); }
+    }
+    if (f.flight || !f.pending.size) return f.flight || Promise.resolve();
+    f.flight = (async () => {
+        while (f.pending.size) {
+            const batch = [...f.pending].slice(0, 40);
+            batch.forEach(h => f.pending.delete(h));
+            const r = typeof fetch !== 'function' ? null : await fetch(`/api/updates/held?c=${batch.map(h => h.slice(0, 12)).join(',')}`, { credentials: 'same-origin',
+                signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined })   // a live card waits on this
+                .then(x => (x.ok ? x.json() : null)).catch(() => null);
+            let named = false;
+            for (const h of (r && Array.isArray(r.held) ? r.held : [])) if (batch.includes(h) && !f.held.has(h)) { f.held.add(h); named = true; }
+            if (named) { try { _deployRedraw(); } catch { /* a surface went away */ } }
+        }
+    })().catch(() => {}).finally(() => { f.flight = null; if (f.pending.size) _deployAskFiles([]); });
+    return f.flight;
+}
+/** Draw again what is on screen once Live has named workshop-only commits: the cards, the plain rows, the widget's buffer. */
+function _deployRedraw() {
+    const { messages: container } = getChatEl();
+    if (container) for (const el of [...container.querySelectorAll('.chat-deploy[data-deploy-id]')]) if (el._ovDeploy) renderDeployCard(el._ovDeploy);
+    for (const [id, m] of [..._deployFiles.rows]) {
+        const shown = _deployRowForSurface(m);
+        for (const el of [...document.querySelectorAll(`.chat-msg[data-msg-id="${CSS.escape(id)}"]:not(.chat-deploy)`)]) {
+            const text = el.querySelector('.chat-text');
+            if (!text || !/^🚀/.test(text.textContent.trim())) continue;   // only the notice's own line
+            if (!shown) el.remove();
+            else text.textContent = shown.message;
+        }
+    }
+    if (Array.isArray(_fcwHistoryBuffer)) {
+        _fcwHistoryBuffer = _fcwHistoryBuffer.map(b => (b && b.id != null && _deployFiles.rows.has(String(b.id)) ? _deployRowForSurface(_deployFiles.rows.get(String(b.id))) : b)).filter(Boolean);
+    }
+}
 /** Is this browser sending a live stream (the broadcast page's camera or screen)? Then nothing here may reload it. */
 function _broadcastingHere() {
     try { return typeof broadcastState !== 'undefined' && [...broadcastState.streams.values()].some((s) => s && s.localStream); } catch { return false; }
@@ -4468,7 +4523,11 @@ function _deployRowForSurface(m) {
     if (!m || m.message_type !== 'system') return m;
     const d = _deployFromRow(m);
     if (!d) return m;
-    const shown = typeof OpenVibeDeployNews === 'undefined' ? [] : OpenVibeDeployNews.visibleCommits(d.commits);
+    if (m.id != null) {   // kept (the newest 200) so a later answer from Live can redraw it
+        _deployFiles.rows.delete(String(m.id)); _deployFiles.rows.set(String(m.id), m);
+        if (_deployFiles.rows.size > 200) _deployFiles.rows.delete(_deployFiles.rows.keys().next().value);
+    }
+    const shown = _deployVisible(d.commits);
     if (!shown.length) return null;
     const text = `🚀 ${shown.length} update${shown.length === 1 ? '' : 's'} shipped: ${shown.slice(0, 3).map(c => c.subject).join(' · ')}${shown.length > 3 ? ` · and ${shown.length - 3} more` : ''}`;
     const copy = { ...m, message: text };
@@ -4480,7 +4539,7 @@ function _foldDeployRows(msgs) {
     const out = [];
     for (const m of msgs) {
         const d = m.message_type === 'system' ? _deployFromRow(m) : null;
-        if (d && (typeof OpenVibeDeployNews === 'undefined' || !OpenVibeDeployNews.visibleCommits(d.commits).length)) continue;
+        if (d && !_deployVisible(d.commits).length) continue;
         const prev = out[out.length - 1];
         if (d && prev && prev.__deploy) {
             // Newest first inside the card; each subject once.

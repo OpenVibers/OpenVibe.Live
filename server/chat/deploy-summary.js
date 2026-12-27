@@ -5,6 +5,12 @@
  * together and it leverages free ai usage or extremely cheap methods only".
  *
  *   GET /api/updates/summary?c=<short commit hashes, comma separated>  → { summary }
+ *   GET /api/updates/held?c=<short commit hashes, comma separated>     → { held: [full hashes] }
+ *
+ * held: which of these commits touched only test, script, docs, workflow or lockfile files. The release event
+ * (live.release.deployed) keeps every commit and carries no file lists, so the card asks here before it shows a
+ * commit whose title alone looks like news. One git read of the last RECENT commits' files per minute, whatever is
+ * asked; anything older or unknown is not held.
  *
  * The commits' subjects come from git (only commits among the release's last RECENT on HEAD: nobody can ask for a
  * summary of anything else). The cheapest model (role summary, 90 tokens) writes the line once per set of commits, and
@@ -14,7 +20,7 @@
 const express = require('express');
 const { execFile } = require('child_process');
 const path = require('path');
-const { visitorSubject } = require('../../public/js/deploy-news');
+const { visitorSubject, onlyWorkshopFiles } = require('../../public/js/deploy-news');
 const { parseFileLists } = require('./deploy-notice');
 
 const REPO_DIR = path.join(__dirname, '..', '..');
@@ -22,6 +28,7 @@ const MAX = 40;            // commits in one card
 const RECENT = 300;        // how far back on HEAD a commit may be
 const KEEP = 100;          // lines kept
 const AI_PER_HOUR = 30;
+const HELD_FOR_MS = 60 * 1000;   // how long one read of the recent file lists answers /held
 
 const SYSTEM = [
     'You write one short line, at most 25 words, telling the people of a live-streaming site what a batch of updates brings them.',
@@ -66,6 +73,28 @@ function plain(subjects) {
 function createDeploySummary({ llm = null, gitRun = git, now = () => Date.now(), filter = null } = {}) {
     const lines = new Map();   // key → Promise<string>
     let aiTimes = [];
+    let heldRead = null;       // { at, set: Promise<Set of full hashes> }
+
+    /** Full hashes among the last RECENT commits on HEAD whose files are all workshop files (a failed read: none). */
+    function heldSet() {
+        if (!heldRead || now() - heldRead.at >= HELD_FOR_MS) {
+            const set = gitRun(['log', `-n${RECENT}`, '--format=%x1e%H', '--name-only', '--no-renames', 'HEAD']).then((raw) => {
+                const out = new Set();
+                for (const [hash, files] of parseFileLists(raw)) if (onlyWorkshopFiles(files)) out.add(hash);
+                return out;
+            }).catch(() => new Set());
+            heldRead = { at: now(), set };
+        }
+        return heldRead.set;
+    }
+
+    /** → the full hashes of these short hashes that only touched workshop files. */
+    async function held(shorts) {
+        const list = [...new Set(shorts)].filter((h) => /^[0-9a-f]{7,40}$/.test(h)).slice(0, MAX);
+        if (!list.length) return [];
+        const set = await heldSet();
+        return [...set].filter((hash) => list.some((s) => hash.startsWith(s)));
+    }
 
     async function write(subjects) {
         const t = now();
@@ -104,9 +133,15 @@ function createDeploySummary({ llm = null, gitRun = git, now = () => Date.now(),
         res.set('Cache-Control', 'public, max-age=300');
         res.json({ summary: line });
     });
+    router.get('/held', async (req, res) => {
+        const shorts = String(req.query.c || '').toLowerCase().split(',').map((x) => x.trim()).filter(Boolean);
+        const list = await held(shorts).catch(() => []);
+        res.set('Cache-Control', 'public, max-age=300');
+        res.json({ held: list });
+    });
 
-    return { summary, router, plain };
+    return { summary, held, router, plain };
 }
 
 const _default = createDeploySummary();
-module.exports = { createDeploySummary, plain, subjectsOf, router: _default.router, summary: _default.summary, AI_PER_HOUR, RECENT };
+module.exports = { createDeploySummary, plain, subjectsOf, router: _default.router, summary: _default.summary, held: _default.held, AI_PER_HOUR, RECENT, HELD_FOR_MS };

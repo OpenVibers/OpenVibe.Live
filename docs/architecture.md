@@ -236,15 +236,16 @@ transaction as the change it describes.
 | `live.setup.task_completed` | a go-live setup hub task reads as done for the first time ([server/streaming/setup-progress.js](../server/streaming/setup-progress.js)), queued with its `live_setup_tasks` row; payload: `task`, `user`, `title`, `group`, `completed_at`, `done`, `total`. OpenVibe.Quest turns each task into a quest | `user <usr_…>` |
 
 The chat deploy notice is Chat's: Live queues `live.release.deployed` and OpenVibe.Chat folds and
-stores the rolling card (C-84). Live keeps no chat table of its own. Chat saves every commit the event lists
-as a public card, so Live decides what a visitor would notice before it queues the event
-([server/chat/deploy-notice.js](../server/chat/deploy-notice.js), the shared rule in `public/js/deploy-news.js`, with the
-real Git file lists: test/docs/lockfile-only commits and workshop titles are left out). The event lists only
-those commits, and a release with none (a pin bump, a test-only change) emits no event and is only recorded as
-announced. The v1 payload and commit objects are closed schemas (Contracts v0.511.0): no file paths, no extra display
-list, so the wire is unchanged and a reader of the subjects alone (Chat, or `chat.js` on a stored row) gets the same list.
-`chat.js` still filters stored rows by title for notices saved before this (`_deployRowForSurface` in the widget, the cross
-feed and live system rows).
+stores the rolling card (C-84). Live keeps no chat table of its own. The event is the raw release: every new
+commit as Git has it, except a pin bot's library bump (a release of only bumps emits no event and is only recorded
+as announced). Other services read it whole. What a room sees is decided where the card is drawn: `public/js/chat.js`
+applies the shared rule in `public/js/deploy-news.js` to the stored subjects (workshop titles, pins, reverts, docs,
+tests) on the card, the floating widget, the cross feed and live system rows (`_deployVisible`, `_deployRowForSurface`),
+and asks Live `GET /api/updates/held?c=<short hashes>` ([server/chat/deploy-summary.js](../server/chat/deploy-summary.js))
+which commits only touched `test/`, `scripts/`, `docs/`, `.github/` or lockfiles, since the v1 payload is a closed
+schema (Contracts v0.511.0) with no file lists. Until that answer comes the title rule alone decides; then what is drawn
+is redrawn without them. Chat's own `message` text still lists every commit, so a Chat-side filter is still wanted for
+readers other than `chat.js`.
 
 Live consumes, each on its own endpoint with its own subscription secret, signature v2 only, applied once
 through the SDK inbox (`idempotency_receipts`):

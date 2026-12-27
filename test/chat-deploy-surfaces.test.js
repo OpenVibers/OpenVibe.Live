@@ -13,17 +13,20 @@ const grab = (name, kind = 'function') => {
     assert.ok(m, name + ' exists');
     return m[0];
 };
-const names = ['_deployRowForSurface', '_deployFromRow', '_legacyDeploy', '_fcwAddMessage', '_handleGlobalFeedMessage', 'addChatMessage', '_renderChatHistoryData'];
+const names = ['_deployRowForSurface', '_deployFromRow', '_legacyDeploy', '_fcwAddMessage', '_handleGlobalFeedMessage', 'addChatMessage', '_renderChatHistoryData',
+    '_deployVisible', '_deployAskFiles', '_deployRedraw'];
+const filesState = /^const _deployFiles = [^\n]+\n/m.exec(chat)[0];   // the held-by-files cache (GET /api/updates/held)
 
 const drawn = { widget: [], cross: [], main: [] };
 const sandbox = {
-    window: {}, CSS: { escape: s => s }, document: { getElementById: () => ({ querySelector: () => null }) },
+    window: {}, CSS: { escape: s => s }, document: { getElementById: () => ({ querySelector: () => null }), querySelectorAll: sel => (sandbox.onScreen[sel] || []) },
+    onScreen: {}, heldAnswer: [], fetch: async () => ({ ok: true, json: async () => ({ held: sandbox.heldAnswer }) }),
     _chatSocketRows: new WeakSet(), _loadingHistory: false, _fcwHistoryBuffer: null, _fcwIds: new Set(), _fcwOpen: true, _fcwUnread: 0,
     _chatNoteSocketRow: () => {}, _chatKeep: () => true, _chatMessageGone: () => false, _chatLineExpired: () => false,
     _chatObserveRemoved: () => {}, _chatEventOf: () => null, _chatId: id => (id == null ? null : String(id)),
     _chatActiveScope: () => 'stream', _chatHydrating: false, _chatQueuePending: () => {}, _chatRowAlreadyRendered: () => false,
     _chatLiveDuringHydrate: [], _chatLiveCrossfeedDuringHydrate: [], chatSettings: { showAllStreamsInStream: true, showGlobalInStream: true, autoScroll: false },
-    chatMode: 'text', acTrackUser: () => {}, getChatEl: () => ({ messages: { appendChild: el => drawn.main.push(el), children: [], querySelector: () => null }, isGlobal: false }),
+    chatMode: 'text', acTrackUser: () => {}, getChatEl: () => ({ messages: { appendChild: el => drawn.main.push(el), children: [], querySelector: () => null, querySelectorAll: () => [] }, isGlobal: false }),
     _fcwRemember: () => {}, _fcwSourceLabel: () => ({ text: 'Global', cls: 'fcw-src-global' }), esc: s => String(s),
     buildChatMessageEl: msg => { drawn.widget.push(msg.message); return { dataset: {}, classList: { add() {} } }; },
     _chatMarkRow: () => {}, _friendlyHides: () => false, _friendlyAppend: () => {}, _fcwInsertOrdered: () => {}, _chatTrimWidget: () => {},
@@ -37,7 +40,7 @@ const sandbox = {
 };
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public/js/deploy-news.js'), 'utf8'), sandbox);
-vm.runInContext(names.map(n => grab(n)).join('\n') + '\nthis.fn = { surface: _deployRowForSurface, widget: _fcwAddMessage, live: _handleGlobalFeedMessage, main: addChatMessage, history: _renderChatHistoryData };', sandbox);
+vm.runInContext(filesState + names.map(n => grab(n)).join('\n') + '\nthis.fn = { surface: _deployRowForSurface, widget: _fcwAddMessage, live: _handleGlobalFeedMessage, main: addChatMessage, history: _renderChatHistoryData, ask: _deployAskFiles };', sandbox);
 const fn = sandbox.fn;
 
 const hash = i => String(i).padStart(40, '0');
@@ -95,4 +98,31 @@ reset(); sandbox._fcwOpen = true;
 fn.main(row(40, bumpOnly));
 assert.deepEqual(drawn.main, [], 'main: workshop-only notice not drawn');
 assert.deepEqual(drawn.widget, [], 'main: nor mirrored to the widget');
-console.log('chat-deploy-surfaces: widget, cross feed (live and history) and live system rows show visitor news only');
+
+// 5. file-only-raw-event-preserved, the plain rows' side: the event keeps a commit whose title looks like news but whose
+// files were all under test/. Drawn by the title rule first; Live's held answer rewrites the line drawn on screen,
+// removes a line left with nothing, and re-filters the widget's history buffer.
+(async () => {
+    const fileOnly = { hash: 'f'.repeat(40), short: 'fffffff', subject: 'The unrelated output looks different (#204)' };
+    const withFile = [fileOnly, ...mixed];
+    sandbox.heldAnswer = [fileOnly.hash];
+    reset();
+    fn.widget(row(50, withFile));
+    assert.deepEqual(drawn.widget, ['🚀 2 updates shipped: The unrelated output looks different · Captions show their language'], 'before the answer: the title rule alone');
+    sandbox._fcwHistoryBuffer = [];
+    fn.widget(row(51, withFile)); fn.widget(row(52, [fileOnly]));
+    const text = { textContent: drawn.widget[0] };
+    const line = { querySelector: sel => (sel === '.chat-text' ? text : null) };
+    let gone = false;
+    const alone = { querySelector: sel => (sel === '.chat-text' ? { textContent: '🚀 1 update shipped: The unrelated output looks different' } : null), remove: () => { gone = true; } };
+    const person = { querySelector: () => ({ textContent: 'a person said 52' }), remove: () => assert.fail('a person\'s line was removed') };
+    sandbox.onScreen = { '.chat-msg[data-msg-id="50"]:not(.chat-deploy)': [line], '.chat-msg[data-msg-id="52"]:not(.chat-deploy)': [alone, person] };
+    await fn.ask([]);
+    assert.equal(text.textContent, '🚀 1 update shipped: Captions show their language', 'the drawn line now names the visitor change only');
+    assert.ok(gone, 'a line with only the file-only commit is removed');
+    assert.deepEqual(sandbox._fcwHistoryBuffer.map(m => m.message), ['🚀 1 update shipped: Captions show their language'], 'the widget buffer is re-filtered');
+    assert.equal(fn.surface(row(53, [fileOnly])), null, 'once named, the commit is off every later row');
+    assert.equal(withFile[0].subject, 'The unrelated output looks different (#204)', 'the stored commit is untouched');
+    sandbox._fcwHistoryBuffer = null;
+    console.log('chat-deploy-surfaces: widget, cross feed (live and history) and live system rows show visitor news only, file-only commits off on Live\'s answer');
+})().catch((err) => { console.error(err); process.exit(1); });

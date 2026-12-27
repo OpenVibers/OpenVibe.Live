@@ -1,9 +1,11 @@
 'use strict';
 // Library bumps are not news (the owner, 12-24: "openvibe-sdk v0.243.0 (was v0.242.0)" was the newest change on the home
 // page and Global chat announced it with a rocket). A commit titled only "<package> vX (was vY)", or that the pin bot
-// wrote, is left out of the home "Recent Changes" list and out of the chat deploy line; a release with no visitor news (only bumps, or
-// only workshop files) emits no event at all, since Chat saves every commit an event lists as a public card. Each is run against the real code: the home loader with a stubbed changelog feed, the deploy notice
-// over a git repository of its own and a stubbed Events server.
+// wrote, is left out of the home "Recent Changes" list and out of the release event; a release of only bumps emits no
+// event. Every other commit stays on live.release.deployed as Git has it (other services read it); only the card a room
+// sees leaves workshop commits off, by title and, through GET /api/updates/held, by files. Each is run against the real
+// code: the home loader with a stubbed changelog feed, the deploy notice over a git repository of its own and a stubbed
+// Events server, the held lookup over that same repository.
 
 const assert = require('assert');
 const fs = require('fs');
@@ -176,37 +178,56 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     assert.ok(homeRule && dn.BUMP_TITLE, 'both rules exported');
     assert.strictEqual(homeRule.source, dn.BUMP_TITLE.source, 'app-home.js HOME_BUMP_TITLE is deploy-notice.js BUMP_TITLE');
 
-    // Ten commits, three visitor changes, one of them a title that only its files give away. The
-    // closed v1 wire has no file paths, so the event lists the three only; what Chat saves and what
-    // the browser re-reads from the subjects is the same three.
+    // Ten commits, three visitor changes, one of them a title that only its files give away. The event
+    // is the raw release: all ten, subjects untouched. The card's reading (the title rule, then Live's
+    // /api/updates/held answer for the file lists the closed v1 wire cannot carry) shows the three.
+    const repoGit = async (args) => { try { return git(...args); } catch { return ''; } };
+    const summaries = require('../server/chat/deploy-summary').createDeploySummary({ gitRun: repoGit });
     const kept = ['Live: A channel page opens faster (#201)', 'Captions show their language (#202)', 'Make restream setup usable on phones (#203)'];
+    const workshop = ['Main is red: fixture repaired', 'CI: retry build', 'Test: add fixture', 'Docs: guide', 'Refactor: split helper', 'Dependency update: lockfile'];
     for (const title of kept) commit(title);
-    for (const title of ['Main is red: fixture repaired', 'CI: retry build', 'Test: add fixture', 'Docs: guide', 'Refactor: split helper', 'Dependency update: lockfile']) commit(title);
+    for (const title of workshop) commit(title);
     fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'test/fixture.txt'), 'synthetic\n');
     git('add', 'test/fixture.txt'); git('commit', '-qm', 'The unrelated output looks different (#204)');
     head = git('rev-parse', 'HEAD');
     r = await dn.announce({ db, log: quiet, dir: repo });
-    assert.deepStrictEqual([r.announced, r.skipped], [3, 7]);
+    assert.deepStrictEqual([r.announced, r.skipped, r.visible], [10, 0, 3], 'all ten reach the event; three are visitor news');
     all = await rows(); last = all.at(-1);
-    assert.strictEqual(last.payload.commit_count, 3);
-    assert.deepStrictEqual(last.payload.commits.map(c => c.subject), kept.slice().reverse());
+    assert.strictEqual(last.payload.commit_count, 10);
+    assert.deepStrictEqual(last.payload.commits.map(c => c.subject), ['The unrelated output looks different (#204)', ...workshop.slice().reverse(), ...kept.slice().reverse()], 'raw subjects, newest first');
+    assert.strictEqual(last.payload.commits[0].hash, head);
     assert.ok(last.payload.commits.every(c => !('files' in c)), 'v1 raw wire shape unchanged');
     require('openvibe-contracts').assertValid('live.release.deployed@1', last.payload);
-    // file-only-release-roundtrip: the browser's title-only reading of the stored event is the producer's count.
-    assert.strictEqual(dn.visibleCommits(last.payload.commits).length, r.announced, 'raw projection of the event shows what the producer announced');
+    // The card's reading of the stored event: title rule alone gives four, Live's held answer takes the file-only one off.
+    assert.strictEqual(dn.visibleCommits(last.payload.commits).length, 4, 'the title alone cannot tell the test-only commit');
+    let held = await summaries.held(last.payload.commits.map(c => c.short));
+    assert.deepStrictEqual(held, [head], '/api/updates/held names the test-only commit, and only it');
+    assert.deepStrictEqual(dn.visibleCommits(last.payload.commits.filter(c => !held.includes(c.hash))).map(c => c.hash),
+        last.payload.commits.slice(-3).map(c => c.hash), 'the card shows the three visitor changes');
     assert.deepStrictEqual(last.subject, { type: 'release', id: head });
     assert.strictEqual(await db.getSetting(dn.SETTING), head);
 
-    // A release whose only commit is told apart by its files (a test-only change): no event, recorded as announced.
+    // file-only-raw-event-preserved: a release whose only commit touched test files is still a release. The event is
+    // queued with that raw commit and the marker moves with it (main's data path); only the card leaves it off.
     const fixtureRows = (await rows()).length;
+    const prev = head;
     fs.writeFileSync(path.join(repo, 'test/fixture2.txt'), 'synthetic\n');
     git('add', 'test/fixture2.txt'); git('commit', '-qm', 'The output looks different again (#205)');
     head = git('rev-parse', 'HEAD');
     r = await dn.announce({ db, log: quiet, dir: repo });
-    assert.deepStrictEqual([r.announced, r.skipped, r.event_id], [0, 1, null]);
-    assert.strictEqual((await rows()).length, fixtureRows, 'files-only workshop release: no event, no Chat row');
-    assert.strictEqual(await db.getSetting(dn.SETTING), head, 'and it is recorded as announced');
+    assert.deepStrictEqual([r.announced, r.skipped, r.visible], [1, 0, 0]);
+    assert.ok(r.event_id, 'an event was queued');
+    all = await rows(); last = all.at(-1);
+    assert.strictEqual(all.length, fixtureRows + 1, 'files-only release: one durable live.release.deployed');
+    assert.deepStrictEqual(last.payload.commits.map(c => [c.hash, c.subject]), [[head, 'The output looks different again (#205)']], 'the raw commit as Git has it');
+    assert.deepStrictEqual([last.payload.commit_count, last.payload.previous, last.payload.commit], [1, prev, head]);
+    require('openvibe-contracts').assertValid('live.release.deployed@1', last.payload);
+    assert.strictEqual(await db.getSetting(dn.SETTING), head, 'and it is recorded as announced, in the same transaction');
+    // A fresh server process (a deploy restarts Live) reads the new HEAD's file lists.
+    held = await require('../server/chat/deploy-summary').createDeploySummary({ gitRun: repoGit }).held(last.payload.commits.map(c => c.short));
+    assert.deepStrictEqual(held, [head], 'the card asks and leaves it off');
+    assert.deepStrictEqual(await summaries.held(['zzz', '12']), [], 'nothing asked that is a hash: nothing held');
 
     // The same boot again: nothing new.
     r = await dn.announce({ db, log: quiet, dir: repo });
@@ -216,6 +237,6 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     streamEvents._reset();
     stub.close();
     fs.rmSync(repo, { recursive: true, force: true });
-    console.log('deploy-notice-news: library bumps and workshop-only releases post nothing; 3 of 10 reach the event — all checks passed');
+    console.log('deploy-notice-news: bump-only releases post nothing; the event keeps the raw release (10 of 10, and a test-only one); the card shows 3 — all checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
