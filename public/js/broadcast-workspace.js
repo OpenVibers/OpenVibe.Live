@@ -484,6 +484,11 @@ function _wsRenderPanel() {
                                         </select>
                                     </div>
                                 </div>
+                                <label class="bc-setup-row bc-setup-sub bc-setup-switch">
+                                    <span class="bc-setup-label">Cut background noise</span>
+                                    <span class="bc-setup-pick">For a noisy place</span>
+                                    <span class="bc-toggle"><input type="checkbox" role="switch" id="gl-noise-cut" onchange="_bcSetNoiseCut(this.checked)"${broadcastState.settings.noiseSuppression ? ' checked' : ''}><span class="bc-toggle-slider"></span></span>
+                                </label>
                             </div>
                         </div>
                         <div class="gl-device-extras"><label>Resolution <select id="gl-sheet-resolution" onchange="document.getElementById('bc-ws-resolution').value=this.value;document.getElementById('bc-ws-resolution').dispatchEvent(new Event('change',{bubbles:true}))"><option value="480">480p</option><option value="720" selected>720p</option><option value="1080">1080p</option></select></label><label>Mirror my preview <input id="gl-sheet-mirror" type="checkbox" onchange="_glSheetMirror(this.checked)"></label></div>
@@ -2245,7 +2250,9 @@ function _glPreviewWant() {
     if (mode === 'screen') return '';
     const cam = mode === 'mic_only' ? '-' : (document.getElementById('bc-create-camera')?.value || 'default');
     const mic = mode === 'camera_only' ? '-' : (document.getElementById('bc-create-audio')?.value || 'default');
-    return `${mode}|${cam}|${mic}|${document.getElementById('bc-ws-resolution')?.value || '720'}`;
+    // The sound's choice is part of it: a phone changes how its microphone hears only when it is opened again.
+    const sound = mic === '-' ? '' : Object.values(_bcSoundWishes()).map(Number).join('');
+    return `${mode}|${cam}|${mic}|${document.getElementById('bc-ws-resolution')?.value || '720'}|${sound}`;
 }
 
 function _glPreviewStop() {
@@ -2285,6 +2292,8 @@ function _glCaptureSetup() {
             const { facingMode, deviceId, ...rest } = c.video;
             c.video = { ...rest, deviceId: { exact: o.lens } };
         }
+        // The preview's microphone is the one that goes live: heard as chosen, never in the browser's call mode.
+        if (c.audio) c.audio = { ...(typeof c.audio === 'object' ? c.audio : {}), ..._bcSoundWishes() };
         return c;
     });
     OVCapture.strategies.add({
@@ -2294,9 +2303,13 @@ function _glCaptureSetup() {
             if (!o.facing || o.video === false || o.mode === 'mic_only') throw new DOMException('No side to ask for', 'NotFoundError');
             const v = { facingMode: { exact: o.facing } };
             const h = Number(o.resolution) || 720;
-            return c.part('getUserMedia')({ video: { ...v, width: { ideal: Math.round(h * 16 / 9) }, height: { ideal: h } }, audio: o.mode !== 'camera_only' && o.audio !== false });
+            return c.part('getUserMedia')({ video: { ...v, width: { ideal: Math.round(h * 16 / 9) }, height: { ideal: h } }, audio: o.mode !== 'camera_only' && o.audio !== false && _bcSoundWishes() });
         },
     }, { before: 'basic' });
+    OVCapture.strategies.replace('basic', {
+        note: 'Any camera and any microphone, heard as chosen.',
+        open: (o, c) => c.part('getUserMedia')({ video: o.mode !== 'mic_only' && o.video !== false, audio: o.mode !== 'camera_only' && o.audio !== false && _bcSoundWishes() }),
+    });
 }
 /** The side of the camera chosen in the go-live select ('user' | 'environment' | null for a USB camera). */
 function _glChosenFacing() {

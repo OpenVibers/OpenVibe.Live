@@ -74,23 +74,25 @@ async function main() {
             assert.deepEqual((await rows()).map(r => r.id), [prior.id]);
             assert.deepEqual(publicFiles(), [path.basename(disk)]);
 
+            // Main's #1655: the row is inserted without the frame's URL and names it only in the handoff transaction
+            // that moves the finished JPEG into place (stream-memory-job _publishMomentFrame), so a stored URL always
+            // names bytes that exist and prepared bytes are never public without a row naming them.
+            const frameUrl = url => typeof url === 'string' && url.startsWith('/data/ai-moments/');
             clock += 1000;
             db.addStreamMemory = async (...args) => {
-                const url = args[0].thumbnail_url;
-                const file = path.join(dir, path.basename(url));
-                assert.ok(fs.existsSync(file), 'bytes exist before the row can be seen');
-                assert.equal((await request(url)).status, 404, 'prepared bytes are not public without a row');
-                const inserted = await originalAdd(...args);
-                assert.ok((await rows()).some(row => row.thumbnail_url === url), 'another reader can see the committed pointer');
-                const beforeWriterReturns = await request(url);
-                assert.equal(beforeWriterReturns.status, 200, 'a reader of the first committed row can fetch its JPEG');
-                assert.equal(beforeWriterReturns.headers.get('cache-control'), 'private, no-store');
-                assert.deepEqual(Buffer.from(await beforeWriterReturns.arrayBuffer()), fs.readFileSync(file));
-                return inserted;
+                assert.equal(frameUrl(args[0].thumbnail_url), false, 'the insert never names the staged frame');
+                assert.equal(publicFiles().length, 1, 'prepared bytes are not public before the row');
+                return await originalAdd(...args);
             };
             assert.equal(await job.captureMemoryNow(stream), true);
             assert.equal((await rows()).length, 2);
             assert.equal(publicFiles().length, 2);
+            const named = (await rows()).find(row => row.id !== prior.id);
+            assert.ok(frameUrl(named.thumbnail_url), 'the handoff names the frame once its JPEG is in place');
+            const served = await request(named.thumbnail_url);
+            assert.equal(served.status, 200, 'a reader of the committed pointer can fetch its JPEG');
+            assert.equal(served.headers.get('cache-control'), 'private, no-store');
+            assert.deepEqual(Buffer.from(await served.arrayBuffer()), fs.readFileSync(path.join(dir, path.basename(named.thumbnail_url))));
 
             clock += 1000;
             db.addStreamMemory = async () => { throw Error('ordinary fixture storage interruption'); };
@@ -99,36 +101,33 @@ async function main() {
             assert.equal(fs.readdirSync(dir).length, 2, 'a failed write cleans staged bytes');
 
             clock += 1000;
-            let ambiguous;
             db.addStreamMemory = async (...args) => {
-                ambiguous = args[0].thumbnail_url;
                 await originalAdd(...args);
                 throw Error('fixture lost commit reply');
             };
             assert.equal(await job.captureMemoryNow(stream), false, 'no write success claimed without the receipt');
             assert.equal((await rows()).length, 3);
-            const afterLost = await request(ambiguous);
-            assert.equal(afterLost.status, 200);
-            const surviving = Buffer.from(await afterLost.arrayBuffer());
+            const lost = (await rows()).find(row => ![prior.id, named.id].includes(row.id));
+            assert.equal(frameUrl(lost.thumbnail_url), false, 'a lost reply leaves a row that names no missing bytes');
+            assert.equal(fs.readdirSync(dir).length, 2, 'and its staged bytes are gone');
             db.addStreamMemory = originalAdd;
             frame = positive;
-            assert.equal(await job.captureMemoryNow(stream), false, 'the same offset cannot replace the committed frame');
-            assert.deepEqual(Buffer.from(await (await request(ambiguous)).arrayBuffer()), surviving);
-            assert.equal(publicFiles().length, 3);
+            assert.equal(await job.captureMemoryNow(stream), false, 'the same offset cannot replace the committed row');
+            assert.equal(publicFiles().length, 2);
 
             clock += 1000;
-            let rejected;
             db.addStreamMemory = async (...args) => {
-                rejected = args[0].thumbnail_url;
                 const receipt = await originalAdd(...args);
                 if (receipt.changes) await raw.prepare('UPDATE channels SET ai_derivation_enabled = 0 WHERE user_id = ?').run(owner);
                 return receipt;
             };
-            assert.equal(await job.captureMemoryNow(stream), false);
-            assert.equal((await rows()).length, 3, 'denied handoff discards only that receipt');
-            assert.equal(fs.readdirSync(dir).length, 3);
-            assert.equal((await request(rejected)).status, 404);
-            assert.equal((await request(ambiguous, {method:'HEAD'})).status, 404, 'current opt-out also gates existing frames');
+            // Valid at its commit, the memory is kept (main's #1655); the opt-out after it names no frame for it.
+            assert.equal(await job.captureMemoryNow(stream), true);
+            assert.equal((await rows()).length, 4);
+            const refused = (await rows()).find(row => ![prior.id, named.id, lost.id].includes(row.id));
+            assert.equal(frameUrl(refused.thumbnail_url), false, 'a denied handoff names no frame');
+            assert.equal(fs.readdirSync(dir).length, 2, 'and keeps no bytes of it, staged or public');
+            assert.equal((await request(named.thumbnail_url, {method:'HEAD'})).status, 404, 'current opt-out also gates existing frames');
             await raw.prepare('UPDATE channels SET ai_derivation_enabled = 1 WHERE user_id = ?').run(owner);
             db.addStreamMemory = originalAdd;
             const priorCalls = analyzed;

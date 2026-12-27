@@ -32,6 +32,7 @@ const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
 const highlightGates = require('./highlights-live');
 const { createRefusalBackoff } = require('./refusal');
+const { createSceneMomentSource } = require('./scene-moments');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
@@ -215,6 +216,8 @@ class AiViewersEngineV3 {
     async _killSwitch() { const v = await db.getSetting('ai_viewers_enabled'); return v === false || v === 'false' || v === 0 || v === '0'; }
     /** The global Kill switch, failing closed if its setting cannot be read. */
     async _killActive() { try { return await this._killSwitch(); } catch { return true; } }
+    /** The worker's own scene-change producer (its baseline leaves with the worker). */
+    _sceneSource(w) { return w.scenes || (w.scenes = createSceneMomentSource()); }
     /** Whether this exact worker still owns its stream slot. */
     _isCurrent(w) { return !!w && !w.stopped && this.workers.get(w.streamId) === w; }
     /** Stop only the worker we still own (a delayed old result never stops a replacement). */
@@ -1297,7 +1300,14 @@ class AiViewersEngineV3 {
             w.stream = dispatchPre.fresh;
             w.mode = dispatchPre.st.mode;
             const awaiting = tail.threads.some(t => t.awaiting);
-            const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
+            // A new memory row is not a new picture: the vision pass writes one every capture, the same scene included.
+            // Only the scene producer's cue (scene-moments.js: the live frame's description and tags changed since the
+            // last one this worker saw, the first one a silent baseline) invites a reaction. Asked only while the tail
+            // carries a memory, so 'see' off or resting (context.seenBlock) never looks.
+            const sceneCue = s.react_to_scene_changes && tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId
+                ? await this._sceneSource(w).poll(w.stream) : null;
+            const sceneChanged = !!sceneCue;
+            if (!await this._stillOwned(w)) return;
             const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
             const changed = tail.hash !== w.lastVolatileHash;
             const observed = () => tail.observationHash ?? tail.hash;
@@ -1311,15 +1321,23 @@ class AiViewersEngineV3 {
             if (!changed && !presented.length && !awaiting && !sceneChanged) { await this._logSkip(w, 'nothing new'); return; }
             if (!tail.delta.newChat && !tail.delta.speechLines && !presented.length && !awaiting && !sceneChanged && w.scheduler.pending()) { await this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
-            if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
+            if (tail.delta.memoryId) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
-            const addTailNotes = (text) => {
-                let out = text;
-                if (sceneChanged && !presented.length) out += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
+            let tailCarries = tail.carries || ['hear', 'see'];
+            const addTailNotes = (t) => {
+                let out = t.text;
+                tailCarries = t.carries || ['hear', 'see'];
+                if (sceneChanged && !presented.length) {
+                    // The tail shows the newest memory of any source (a cached thumbnail can follow the live frame), the cue
+                    // is the live frame that changed: the invitation is about that frame, shown in the tail's picture slot.
+                    const bound = context.bindScene(t, sceneCue);
+                    out = bound.text + '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
+                    tailCarries = bound.carries;
+                }
                 if (sound) out += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
                 return out;
             };
-            volatileText = addTailNotes(volatileText);
+            volatileText = addTailNotes(tail);
 
             let provider = null;
             try { provider = await this._providerFor(w); } catch { this._deferPresented(w, presented); await poster.log(w, { event: 'error', reason: 'provider unavailable' }); return; }
@@ -1330,7 +1348,7 @@ class AiViewersEngineV3 {
                 dispatchPost = next.dispatch;
                 w.stream = dispatchPost.fresh;
                 w.mode = dispatchPost.st.mode;
-                volatileText = addTailNotes(tail.text);
+                volatileText = addTailNotes(tail);
                 w.lastVolatileHash = tail.hash;
             };
             const rebuildBudget = async () => {
@@ -1426,7 +1444,7 @@ class AiViewersEngineV3 {
                     res = await director.plan({
                         stableText: stable.text, volatileText, maxLines: linesAllowed,
                         provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit,
-                        carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
+                        carries: [...new Set([...(stable.carries || ['hear', 'see']), ...tailCarries])],
                         onDispatch, onUnsent, onRefused, onOutcome: (a) => { runAttempt = a; },
                         // The channel's real-chat style is read right before the POST (main's #1667), after this
                         // pass's own dispatch fence; a withdrawn input sends nothing and counts as never sent.

@@ -286,6 +286,11 @@ console.warn = () => {};
         const realJpeg = llm.toVisionJpeg; const realHeaders = principal.serviceHeaders; const realFetch = global.fetch;
         const realLastOf = registry.lastOfKind; const realUsed = registry.usedReason; const realRecord = registry.record;
         const realCreatePaste = pastes.createPaste; const realDerive = db.isAiDerivationEnabled;
+        // The capture reads its stream part (and the slot's unlisted switch) from the database before and after the
+        // look (#1655); the stream this block grabs is not a row, so its part is given here: live, listed, consenting.
+        const realScene = db.getCurrentSceneStream;
+        db.getCurrentSceneStream = async (id) => ({ id, user_id: U, is_live: 1, ended_at: null, started_at: stream.started_at,
+            managed_stream_id: null, broadcast_id: id, ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false });
         // Media says the stream's recording is public now: its live frames may go (server/ai/frame-visibility.js).
         const mediaClient = require('../server/media-client'); const realListVods = mediaClient.listVods;
         mediaClient.listVods = async () => ({ vods: [{ id: 1, visibility: 'public' }] });
@@ -403,7 +408,8 @@ console.warn = () => {};
             db.addStreamMemory = realAdd; db.getStreamMemories = realMems; db.inferStreamContentLabels = realLabels; db.updateStreamAiOverview = realOverview;
             llm.toVisionJpeg = realJpeg; principal.serviceHeaders = realHeaders; global.fetch = realFetch;
             registry.lastOfKind = realLastOf; registry.usedReason = realUsed; registry.record = realRecord;
-            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive; mediaClient.listVods = realListVods;
+            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive; db.getCurrentSceneStream = realScene;
+            mediaClient.listVods = realListVods;
         }
     }
 

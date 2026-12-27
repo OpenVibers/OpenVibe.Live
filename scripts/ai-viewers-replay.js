@@ -260,6 +260,10 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         getCurrentViewerDirectorStream: async (sid, uid) => (Number(sid) === stream.id && Number(uid) === stream.user_id
             ? { id: stream.id, started_at: stream.started_at, broadcast_id: null, style_allowed: false } : null),
         getLatestStreamMemory: async () => { memoryReads++; return memories.at(-1) || null; },
+        // The scene producer's reads (scene-moments.js): the current part and its latest live-captured memory.
+        getCurrentSceneStream: async (sid) => (sid === stream.id ? { ...stream, broadcast_id: stream.id,
+            ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false } : null),
+        getLatestLiveStreamMemory: async (sid) => (sid === stream.id ? memories.at(-1) || null : null),
         getTimeline: async (_sid, { from = 0, to = Infinity, limit = 80 } = {}) =>
             timeline.filter((e) => e.start_sec >= from && e.start_sec <= to).slice(-limit),
         addAiViewerLog: async (row) => {
@@ -339,6 +343,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
         'server/ai/viewers/moments.js', 'server/ai/viewers/highlights.js', 'server/ai/viewers/highlights-live.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/viewers/style-guide.js', 'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
+        'server/ai/viewers/scene-moments.js',
         'server/streaming/category.js',
     ]);
     const sandbox = vm.createContext({ ...clock.globals, URL, AbortController,
@@ -383,7 +388,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
                 label: SOUND_LABEL[label] || label, confidence: e.confidence ?? 1,
                 start_sec: e.at_ms / 1000, end_sec: (e.end_ms ?? e.at_ms) / 1000 });
         } else if (e.type === 'vision' || e.type === 'highlight') {
-            memories.push({ id: ++memoryId, description: e.text, offset_seconds: e.at_ms / 1000, tags: JSON.stringify(e.tags || []) });
+            memories.push({ id: ++memoryId, stream_id: stream.id, description: e.text, offset_seconds: e.at_ms / 1000, tags: JSON.stringify(e.tags || []),
+                source: 'live', captured_at: new Date(EPOCH + e.at_ms).toISOString(), scene_broadcast_id: stream.id });
         } else if (e.type === 'chat') {
             const username = e.actor || 'viewer';
             const bot = username.startsWith('historical-bot');

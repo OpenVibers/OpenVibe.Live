@@ -113,6 +113,8 @@ require.cache[asrRunPath].exports = { ...realAsrRun, asrRun: () => fakeRun };
 // ── The timeline job's collaborators (its decoder is the real transcribe.js) ─
 const stub = (rel, exports) => { const id = require.resolve(rel); require.cache[id] = { id, filename: id, loaded: true, exports }; };
 const world = { live: [], spool: new Map(), lang: 'en', timeline: true, published: new Map() };    // spool: stream id → [{ name, path, offsetSec }]
+// parts: stream id → the live part the stream-memory job reads before it captures (#1655: getCurrentSceneStream)
+world.parts = new Map();
 stub('../server/db/database', {
     async getSetting(k) { return k === 'ai_timeline_enabled' ? String(world.timeline) : undefined; },
     async getLiveStreams() { return world.live; },
@@ -121,7 +123,8 @@ stub('../server/db/database', {
     async isStreamUnlisted() { return false; },
     async getTimelineVodId() { return null; },
     async addTimelineEvents(rows) { return rows.length; },
-    // The stream-memory job's writes (case 8).
+    // The stream-memory job reads the current part before it captures, and writes (case 8).
+    async getCurrentSceneStream(id) { return world.parts.get(Number(id)) || null; },
     async addStreamMemory() { return { changes: 1, lastInsertRowid: 1 }; },
     // A memory capture needs its stream's current publication (stream-memory-job): cases 8 and 9 publish theirs.
     async getCurrentPublishedBroadcast(id) { return world.published.get(Number(id)) || null; },
@@ -293,6 +296,8 @@ const { createCaptionSessions } = require('../server/ai/caption-sessions');
     const started = new Date(Date.now() - 600000).toISOString().replace('T', ' ').slice(0, 19);
     const s81 = { id: 81, user_id: 8, is_live: 1, started_at: started };
     world.published.set(81, s81);
+    world.parts.set(81, { id: 81, user_id: 8, is_live: 1, ended_at: null, started_at: started, managed_stream_id: null, broadcast_id: 81,
+        ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false });
     const memory8 = memoryJob.captureMemoryNow(s81, { reason: 'periodic' });
     for (let k = 0; k < 25; k++) await turn();
     assert.ok(![...open].some((r) => r.kind === 'memory'), 'the memory chunk waits for its stream\'s caption decode');

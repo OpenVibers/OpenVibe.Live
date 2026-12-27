@@ -4,7 +4,6 @@
  * the dashboard through PUT /api/streams/channel, is read by every job that makes Moments:
  *   - the auto-clip job (live spikes, VOD backfill pool, clipVodMoment) cuts nothing;
  *   - the AI moments job never picks the channel's VODs (so no moment pastes, no clips from them);
- *   - the stream-memory job posts no "caught live" pastes;
  *   - the after-show report is the stats-only one (no model call, not an AI Moment).
  * Channels that did not opt out are unaffected. The channel page's category chip says "auto"
  * when the AI chose it (public/js/app-channel.js, run against a small stand-in DOM).
@@ -62,6 +61,8 @@ media.listVods = async () => ({ vods: [
 media.listClips = async () => ({ clips: [] });
 media.getVod = async () => { throw new media.MediaApiError('stubbed', 0, null); };
 media.request = async () => { throw new media.MediaApiError('stubbed', 0, null); };
+const pastesClient = require('../server/pastes-client');
+pastesClient.createPaste = async () => { throw new Error('No paste should be sent from the opt-out fixture'); };
 const recorder = require('../server/streaming/recorder');
 const recorderAsked = [];
 recorder.getActiveRecording = (streamId) => { recorderAsked.push(streamId); return null; };

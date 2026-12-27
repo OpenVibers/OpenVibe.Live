@@ -2069,7 +2069,15 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             // this channel looks when addressed.
             patch(dbm, 'getChannelAiConfig', async (uid) => ({ user_id: uid, enabled: 1, use_shared_key: 1, settings_json: JSON.stringify({ vision_policy: 'when_addressed' }) }));
             patch(dbm, 'getCurrentPublishedBroadcast', async (id) => ({ id, user_id: USER_ID, started_at: '2026-12-20 10:00:00' }));
-            patch(dbm, 'discardStreamMemory', async () => ({ changes: 1 }));
+            // Main's #1655: the capture reads its current part before and after the look, and the frame is named in its
+            // own transaction once the JPEG is in place (stream-memory-job _publishMomentFrame).
+            const part = (id) => ({ id, user_id: USER_ID, is_live: 1, ended_at: null, started_at: '2026-12-20 10:00:00', managed_stream_id: null,
+                broadcast_id: id, ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false });
+            patch(dbm, 'getCurrentSceneStream', async (id) => part(id));
+            patch(dbm, 'lockCurrentSceneStream', async (id) => part(id));
+            patch(dbm, 'setStreamMemoryThumbnail', async () => ({ changes: 1 }));
+            patch(dbm, 'tx', async (fn) => await fn());
+            patch(dbm, 'get', async (sql) => (/pg_current_xact_id/.test(sql) ? { xid: '1' } : /pg_xact_status/.test(sql) ? { state: 'aborted' } : null));
             patch(dbm, 'addStreamMemory', async () => { counts.persist++; return { changes: 1, lastInsertRowid: 1 }; });
             patch(dbm, 'inferStreamContentLabels', async () => {});
             patch(dbm, 'getStreamMemories', async () => []);
@@ -2639,7 +2647,15 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             patch(titleSources, 'enabled', () => false);
             patch(db, 'getSetting', async () => null);
             patch(db, 'getCurrentPublishedBroadcast', async (id) => ({ id, user_id: USER_ID, started_at: '2026-12-20 10:00:00' }));
-            patch(db, 'discardStreamMemory', async () => ({ changes: 1 }));
+            // Main's #1655: the capture reads its current part before and after the look, and the frame is named in its
+            // own transaction once the JPEG is in place (stream-memory-job _publishMomentFrame).
+            const part = (id) => ({ id, user_id: USER_ID, is_live: 1, ended_at: null, started_at: '2026-12-20 10:00:00', managed_stream_id: null,
+                broadcast_id: id, ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false });
+            patch(db, 'getCurrentSceneStream', async (id) => part(id));
+            patch(db, 'lockCurrentSceneStream', async (id) => part(id));
+            patch(db, 'setStreamMemoryThumbnail', async () => ({ changes: 1 }));
+            patch(db, 'tx', async (fn) => await fn());
+            patch(db, 'get', async (sql) => (/pg_current_xact_id/.test(sql) ? { xid: '1' } : /pg_xact_status/.test(sql) ? { state: 'aborted' } : null));
             patch(db, 'addStreamMemory', async () => { counts.persist++; return { changes: 1, lastInsertRowid: 1 }; });
             patch(db, 'inferStreamContentLabels', async () => {});
             patch(db, 'getStreamMemories', async () => []);
