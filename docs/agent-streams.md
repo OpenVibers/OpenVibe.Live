@@ -75,7 +75,7 @@ The owner's session gets one. So does a person the sharing system allows (`openv
 links. A view ticket lives ten minutes and renews itself while the page is open, at most four hours from the first mint
 (renewing with `renew=` or reading the stream with `?vt=` continues the same chain).
 
-Rotating the link or changing the visibility stops every guest's ticket at once (a link or share ticket: renewing it
+Rotating the link or changing the visibility stops every invited viewer's ticket at once (a link or share ticket: renewing it
 answers `403`, reading with it `404`, a WHEP offer `401`, the socket `4003`). The owner's tickets, their page's and the
 embed's they minted, keep renewing.
 
@@ -169,7 +169,7 @@ owner's clip default, and the UTC timeline of a private or unlisted agent stream
 `GET /api/streams/agent/<ags_id>/chapters` answers `{ vod_id, chapters: [{ at, title, step_id }] }`. A failed step and
 the final passed step can be clipped in one tap (`POST /api/streams/agent/<ags_id>/clips { step_id }`), which cuts five
 seconds before the step and fifteen after through OpenVibe.Media's own clip tools. A private or unlisted stream is
-clipped by its owner only (the link, a share or a view ticket lets a guest watch, not clip: Media keeps a clip with its
+clipped by its owner only (the link, a share or a view ticket lets an invited viewer watch, not clip: Media keeps a clip with its
 maker, so it would outlast the share taken back); anyone else gets the missing-stream answer, and the visibility is
 read again right before the clip is made. `GET /api/streams/agent/<ags_id>` answers `can_clip`, and the page shows
 Clip it only when it is true. The general clip route (`POST /api/vods/clips`: a window of the recording, the live edge,

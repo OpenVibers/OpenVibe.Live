@@ -46,6 +46,7 @@ async function main() {
         assert.ok(/^text\/plain/.test(res.headers.get('content-type')), res.headers.get('content-type'));
         assert.ok(text.startsWith('# OpenVibe.Live\n\n> '), 'an llmstxt.org title and summary');
         assert.ok(!/<html/i.test(text));
+        assert.match(text, /Anons can watch public streams\. Sign in to go live\./);
     });
     await check('the example channel is the owner\'s, by its current name', async () => {
         const named = (t) => (/\[Channel pages \(for example @([^)]+)\)\]\(([^)]+)\)/.exec(t) || []).slice(1);

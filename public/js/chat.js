@@ -3249,9 +3249,23 @@ function _chatMarkHeld(el, why) {
  * timestamp or hover actions, with opts.prefixHtml as its source badge) — so they all get the
  * same badges, cosmetics, reply headers, translations and the tap-for-menu username.
  */
+// The room a line was said in: a line from another slot or stream (source_stream_id) is not this room's. A guest's
+// label names a guest in one room only, so moderation on a line goes to the line's room (chatLineRoomFor).
+function chatLineRoom(msg) {
+    const id = msg && (msg.source_stream_id || msg.stream_id || msg.streamId);
+    return id ? String(id) : '';
+}
+// The room the menu's actions on a guest go to: the clicked line's (a forwarded line carries its own, '' when it was
+// said in no stream room), else the room on screen.
+function chatLineRoomFor(msgEl) {
+    if (msgEl && msgEl.dataset && msgEl.dataset.room !== undefined) return msgEl.dataset.room;
+    return chatStreamId ? String(chatStreamId) : '';
+}
+
 function buildChatMessageEl(msg, opts = {}) {
     const el = document.createElement('div');
     el.className = 'chat-msg';
+    if (chatLineRoom(msg)) el.dataset.room = chatLineRoom(msg);
 
     // Attach message ID for reply targeting
     if (msg.id) el.dataset.msgId = msg.id;
@@ -3448,7 +3462,8 @@ function buildChatMessageEl(msg, opts = {}) {
             text = `<span class="channel-sound-pill" style="display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:12px;background:color-mix(in srgb,var(--accent,#e0a44a) 18%,transparent);color:var(--accent,#e0a44a);font-weight:600;font-size:0.92em"><i class="fa-solid fa-volume-high"></i> ${label}${modBadges}</span>`;
         }
     }
-    const isAnon = displayName.startsWith('anon');
+    // A guest gets the guest menu: also a Guest-XXXXX line with no anon_id (Chat's guest labels, plan 139).
+    const isAnon = displayName.startsWith('anon') || OpenVibeChat.isGuestLine(msg);
 
     // Mention highlighting
     const currentUsername = getCurrentUsername();
@@ -5634,6 +5649,7 @@ function showChatContextMenu(event) {
     menu.dataset.msgId = msgId || '';
     menu.dataset.isRelay = isRelay ? '1' : '';
     menu.dataset.sourcePlatform = sourcePlatform;
+    menu.dataset.room = chatLineRoomFor(msgEl);
     // The basic card at once (the name, Message, Channel), upgraded when the profile arrives: a click never waits on a
     // "Loading..." box (11-03: Maticus's sat for minutes while Chat restarted in a deploy round).
     menu.innerHTML = basicContextCard(username);
@@ -5824,7 +5840,7 @@ function renderSystemContextMenu(menu, username) {
 function renderAnonContextMenu(menu, username, userId) {
     // Markup lives in chat-shared.js (OpenVibeChat.buildUserMenu) — shared with the /kiosk page.
     menu.innerHTML = OpenVibeChat.buildUserMenu({
-        kind: 'anon', username, userId,
+        kind: 'anon', username, userId, room: menu.dataset.room,
         msgId: menu.dataset.msgId, replyMsgId: menu.dataset.replyMsgId,
         ctx: { currentUser, chatStreamId, currentStreamData, canMod: canModerateCurrentStream() },
     });
@@ -5948,13 +5964,18 @@ function canModerateCurrentStream() {
     return false;
 }
 
-function ctxStreamBan(username, userId, anonId) {
+const _roomOr = (room) => (room === undefined || room === null ? (chatStreamId ? String(chatStreamId) : '') : String(room));
+
+function ctxStreamBan(username, userId, anonId, room, msgId) {
     dismissContextMenu();
-    if (!chatStreamId) return toast('Not in a stream chat', 'error');
-    if (!confirm(`Ban ${username} from this stream?`)) return;
-    const body = { stream_id: chatStreamId, reason: 'Banned via chat' };
+    const streamId = _roomOr(room);
+    if (!streamId) return toast('Not in a stream chat', 'error');
+    const where = streamId === String(chatStreamId || '') ? 'this stream' : 'the stream this line came from';
+    if (!confirm(`Ban ${username} from ${where}?`)) return;
+    const body = { stream_id: streamId, reason: 'Banned via chat' };
     if (userId) body.user_id = userId;
     if (anonId) body.anon_id = anonId;
+    if (msgId) body.message_id = msgId;   // a guest label is banned as the author of this line
     api('/mod/stream-ban', { method: 'POST', body })
         .then(() => toast(`${username} banned from stream`, 'success'))
         .catch(e => toast(e.message || 'Ban failed', 'error'));
@@ -5973,14 +5994,22 @@ function ctxGlobalBan(username, userId) {
         .catch(e => toast(e.message || 'Ban failed', 'error'));
 }
 
-function ctxGlobalBanAnon(anonName) {
+// A guest's address lookup. A guest label (Guest-XXXXX) names a guest in one room only, so it goes with the room the
+// clicked line was said in (room; undefined: the room on screen) and that line (msgId): its author is the one looked up.
+function anonIpPath(anonName, room, msgId) {
+    const sid = _roomOr(room);
+    const q = [sid ? `stream_id=${encodeURIComponent(sid)}` : '', msgId ? `message_id=${encodeURIComponent(msgId)}` : ''].filter(Boolean).join('&');
+    return `/mod/ip/anon/${encodeURIComponent(anonName)}${q ? `?${q}` : ''}`;
+}
+
+function ctxGlobalBanAnon(anonName, room, msgId) {
     dismissContextMenu();
     if (!confirm(`⚠️ GLOBAL BAN: Ban ${anonName} from the entire site? This will IP-ban them and all associated accounts.`)) return;
     // Look up anon IP first, then ban-all on that IP
-    api(`/mod/ip/anon/${encodeURIComponent(anonName)}`)
+    api(anonIpPath(anonName, room, msgId))
         .then(data => {
             if (!data.current_ip) {
-                toast('Could not determine IP for this anonymous user.', 'error');
+                toast('Could not determine IP for this anon.', 'error');
                 return;
             }
             return api('/mod/ip/ban-all', { method: 'POST', body: { ip: data.current_ip, reason: `Banned via chat (${anonName})` } });
@@ -6083,15 +6112,30 @@ function ctxDeleteAllUserMessages(userId) {
         .catch(e => toast(e.message || 'Delete failed', 'error'));
 }
 
-function ctxDeleteAllAnonMessages(anonId) {
+function ctxDeleteAllAnonMessages(anonId, room, msgId) {
     dismissContextMenu();
     if (!anonId) return;
+    // The clicked line's room; a line said in no stream room (a forwarded Global line) keeps the room on screen, as
+    // before: a global mod's Delete all is never widened to every stream by the line it was clicked on. (A guest label
+    // on such a line is refused by the server: its line is not this room's.)
+    const streamId = room ? String(room) : _roomOr(undefined);
+    // An offline channel's chat has no stream to send, and Chat deletes a guest's lines in one stream or everywhere,
+    // never in one channel: Delete all by a guest label there (on the channel's line or a forwarded Global one) would
+    // erase that guest's lines in every stream. Refused before the confirmation; its lines go one by one.
+    const offlineChannel = !streamId && chatChannelUserId ? String(chatChannelUserId) : '';
+    if (offlineChannel && OpenVibeChat.isGuestLabel(anonId)) {
+        return toast(`Delete all for ${anonId} cannot be kept to this channel's chat: delete its lines one by one`, 'error');
+    }
     const scope = currentUser?.capabilities?.moderate_global ? 'globally' : 'from this stream';
     if (!confirm(`Delete ALL messages from ${anonId} ${scope}?`)) return;
     const body = { anon_id: anonId };
-    if (chatStreamId) body.stream_id = chatStreamId;
+    if (streamId) body.stream_id = streamId;
+    else if (offlineChannel) body.channel_user_id = offlineChannel;   // the room on screen, so the server can refuse too
+    if (msgId) body.message_id = msgId;   // a guest label's messages are its line's author's
+    // The page takes down the lines Chat deleted (their ids), never every line showing this name: a label can be two
+    // guests' at once, or another's after its holder left.
     api('/mod/delete-user-messages', { method: 'POST', body })
-        .then(r => { removeUserMessagesFromDom({ username: anonId }); toast(`Deleted ${r.count || 0} message(s)`, 'success'); })
+        .then(r => { removeMessagesFromDom(Array.isArray(r && r.ids) ? r.ids : []); toast(`Deleted ${r.count || 0} message(s)`, 'success'); })
         .catch(e => toast(e.message || 'Delete failed', 'error'));
 }
 
@@ -6223,7 +6267,7 @@ function renderRelayContextMenu(menu, username, sourcePlatform) {
  * Open the Admin Tools modal for a user or anon.
  * Shows: IP info, GeoIP, IP history, linked accounts (alts), ban controls.
  */
-async function ctxAdminTools(username, userId, anonId) {
+async function ctxAdminTools(username, userId, anonId, room, msgId) {
     dismissContextMenu();
     closeModal();
 
@@ -6250,7 +6294,7 @@ async function ctxAdminTools(username, userId, anonId) {
     try {
         let data;
         if (isAnon) {
-            data = await api(`/mod/ip/anon/${encodeURIComponent(anonId || username)}`);
+            data = await api(anonIpPath(anonId || username, room, msgId));
             renderAdminToolsAnon(content.querySelector('.admin-tools-body'), data, username);
         } else {
             data = await api(`/mod/ip/user/${encodeURIComponent(userId)}`);
@@ -6373,7 +6417,7 @@ function renderAdminToolsAnon(container, data, username) {
 
     let html = `
         <div class="at-section">
-            <h4><i class="fa-solid fa-ghost"></i> Anonymous User</h4>
+            <h4><i class="fa-solid fa-ghost"></i> Anon</h4>
             <div class="at-info-grid">
                 <span class="at-label">Anon ID</span><span class="at-value">${esc(anon_id)}</span>
             </div>
@@ -7056,6 +7100,7 @@ function _buildCrossfeedEl(msg) {
     const hasStreamChannel = !!msg.stream_channel;
     const el = document.createElement('div');
     el.className = 'chat-msg chat-msg-crossfeed';
+    el.dataset.room = chatLineRoom(msg);   // always: a forwarded line is never the viewed room's by default
     let sourceBadge = '';
     if (hasStreamChannel) {
         // Real anchor so middle-click / ctrl-click opens the stream in a new tab; left-click stays SPA.
@@ -8267,11 +8312,8 @@ function fcwToggle() {
         if (!chatWs || chatWs.readyState !== WebSocket.OPEN) {
             initChat(null);
         }
-        // Signed in: OpenVibe.Chat itself in the window (chat-window.js). A guest keeps this list, where they can talk
-        // without an account; so does a browser the frame does not work in.
-        if (typeof getStoredAuthToken === 'function' && getStoredAuthToken()) {
-            ov.load('chatWindow').then(() => { if (_fcwOpen) window.OVLiveChatWindow?.mount(); }).catch(() => { /* the list below is there */ });
-        }
+        // OpenVibe.Chat itself in the window (chat-window.js), for an anon too. A browser the frame does not work in keeps this list.
+        ov.load('chatWindow').then(() => { if (_fcwOpen) window.OVLiveChatWindow?.mount(); }).catch(() => { /* the list below is there */ });
         // The widget is its own chat surface on pages without a pane: give it the history —
         // a delta from the newest row it holds, or a fresh page when it has nothing.
         hydrateWidgetOnly({ reason: 'open' });
@@ -8712,7 +8754,7 @@ function renderChatUsersList(users) {
         listHtml += `<div class="chat-users-row"><a href="${esc(ref.href)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
     }
     if (anonCount > 0) {
-        listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anonymous viewer${anonCount !== 1 ? 's' : ''}</span></div>`;
+        listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anon${anonCount !== 1 ? 's' : ''}</span></div>`;
     }
     if (total === 0) {
         listHtml += '<div class="chat-users-empty">No one here yet</div>';
