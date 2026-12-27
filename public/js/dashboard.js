@@ -615,7 +615,54 @@ async function loadDashElements() {
         finally { box.disabled = false; }
     });
 }
-window._dashTabLoaders.money = () => { _call('loadDashFunds'); _call('loadDashGoals'); _call('loadDashTipsPage'); _call('loadPowerchatStatus'); };
+window._dashTabLoaders.money = async () => {
+    if (!await _dashMoneyTab()) return;
+    _call('loadDashFunds'); _call('loadDashGoals'); _call('loadDashTipsPage'); _call('loadPowerchatStatus');
+};
+
+/**
+ * Whether OpenVibe is taking money at all, in Billing's own words (/api/payments/config). No answer from Billing
+ * counts as closed. While it is closed the money tab says so plainly, and the card that asks the streamer to take
+ * real donations is not offered: there is nothing to take yet. What people already hold still works.
+ */
+async function _dashPaymentsOpen() {
+    try {
+        const cfg = await api('/payments/config');
+        const p = cfg && cfg.payments;
+        return !!(p && p.open === true);
+    } catch { return false; }
+}
+
+/** The money tab, once: the plain notice while payments are closed, and the real-donations card back when they open. */
+async function _dashMoneyTab() {
+    const open = await _dashPaymentsOpen();
+    const cards = ['dash-card-bucks', 'dash-card-goals', 'dash-card-tips-page', 'dash-powerchat-card'];
+    const notice = document.getElementById('dash-card-money-closed');
+    for (const id of cards) {
+        const card = document.getElementById(id);
+        if (card) card.style.display = open ? '' : 'none';
+    }
+    if (open) {
+        if (notice) notice.remove();
+        return true;
+    }
+    if (notice || !document.getElementById('dash-grid-money')) return false;
+    const card = document.createElement('div');
+    card.className = 'dash-card';
+    card.id = 'dash-card-money-closed';
+    const h = document.createElement('h3');
+    const icon = document.createElement('i');
+    icon.className = 'fa-solid fa-circle-info';
+    icon.setAttribute('aria-hidden', 'true');
+    h.append(icon, document.createTextNode(' Payments are off'));
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.style.fontSize = '0.9rem';
+    p.textContent = 'Payments are off. Tips, subscriptions, purchases and cashout are unavailable here.';
+    card.append(h, p);
+    document.getElementById('dash-grid-money').prepend(card);
+    return false;
+}
 window._dashTabLoaders.points = () => { _call('loadDashPointsConfig'); _call('loadDashRewards'); _call('loadDashRedemptions'); };
 window._dashTabLoaders.content = () => { switchDashContentTab('videos', document.querySelector('#dash-content-subtabs .ch-tab[data-cdtab="videos"]')); _call('loadDashAiMomentsCount'); };
 // moderation loader is registered by dashboard-moderation.js
