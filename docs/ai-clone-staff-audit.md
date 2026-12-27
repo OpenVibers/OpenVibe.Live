@@ -15,7 +15,7 @@ erase the audit; this PR adds no automated retention job.
 A singly linked OpenVibe user can see one undismissed notice in the **signed-in Live web app**. Live looks it up using
 both the authenticated immutable subject and its current unique Live binding in the same database query. A changed
 binding cannot take over an old notice. The account can dismiss that specific notice; dismissed does not establish
-that the person read it. Guest, API-token, wrong account, ambiguous binding and unavailable lookups reveal nothing.
+that the person read it. Anons, API-token callers, wrong accounts, ambiguous bindings and unavailable lookups reveal nothing.
 Sight is not guaranteed: this is not an alert on another site, and people who do not open Live may not see it.
 
 The notice is private, never cached or part of anonymous/SSR HTML, and carries no actor, roster or conversation detail.
