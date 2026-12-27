@@ -18,12 +18,18 @@ const below = html.slice(html.indexOf('<div class="channel-below-fold">'));
 assert.ok(!/role="tab(list|panel)?"/.test(below), 'no tab roles under the player: the row is a jump bar');
 assert.match(below, /<nav class="ch-tabs ch-jump" id="ch-tabs" aria-label="Jump to a section">/);
 
-const SECTIONS = ['about', 'videos', 'agents', 'clips', 'clips-taken', 'pastes', 'media', 'ai-timeline', 'analytics'];
+const SECTIONS = ['about', 'videos', 'agents', 'clips', 'pastes', 'media', 'ai-timeline', 'analytics'];
 for (const tab of SECTIONS) {
     assert.match(below, new RegExp(`<section class="ch-tab-panel" id="ch-panel-${tab}" aria-labelledby="ch-h-${tab}">`), `${tab} is a section`);
     assert.match(below, new RegExp(`id="ch-h-${tab}"`), `${tab} has its own heading`);
     assert.match(below, new RegExp(`switchChannelTab\\('${tab}', this, true\\)`), `${tab}'s jump link scrolls to it`);
 }
+// Clips taken remains reachable through a real filter and old bookmarks, not a duplicate jump link.
+assert.doesNotMatch(below, /class="ch-tab"[^>]*data-tab="clips-taken"/);
+assert.match(below, /<select id="ch-clip-kind"[^>]*onchange="setChannelClipMode\(this.value\)"/);
+assert.match(below, /<option id="ch-clip-taken-option" value="taken">Clips taken<\/option>/);
+assert.match(below, /<section class="ch-clip-mode" id="ch-panel-clips-taken"[^>]*hidden>/);
+assert.match(js, /if \(tab === 'clips-taken'\) \{ setChannelClipMode\('taken'\); tab = 'clips'; \}/);
 for (const fold of ['ai-timeline', 'analytics']) assert.match(below, new RegExp(`<details class="ch-fold" data-ch-fold="${fold}">`), `${fold} is a counted fold`);
 
 // Every section shows on the channel page; only an empty one (its link hidden) is hidden, and the dashboard keeps its tabs.

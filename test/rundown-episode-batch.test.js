@@ -127,6 +127,8 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual((await episode(off)).title, 'Episode of Fridges');
         assert.ok(await picture(off), 'the picture is queued');
         assert.strictEqual(linesFor(off).length, 1, 'announced');
+        assert.equal(linesFor(off)[0].metadata.picture_url, new URL(`/api/rundown/e/${off}/picture`, linesFor(off)[0].metadata.url).href,
+            'a notice keeps the public resolver even before its art finishes');
         assert.strictEqual(await job(off), undefined, 'no batch row while the switch is off');
 
         process.env.RUNDOWN_EPISODE_BATCH = 'on';
