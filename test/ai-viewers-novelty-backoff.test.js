@@ -157,8 +157,9 @@ const stale = () => [L('ana', 'boss dungeon fight is huge'), L('bo', 'boss dunge
             // Main's thread rule (#1606): an accepted line that opens a thread gets its ready promise before
             // _acceptPlan awaits anything, so the scheduler can never post it with thread_id null. The
             // backoff note is awaited only after that: while the note's log write hangs, the line
-            // already waits on its thread. Under the director's scoped context (#1568) only a bot-to-bot
-            // line (target `bot`, `reply_to` another bot) continues or opens a thread, so that is the line here.
+            // already waits on its thread.
+            // Under the director's scoped context (#1568) only a bot-to-bot line (target `bot`, `reply_to`
+            // another bot) continues or opens a thread, so that is the line here.
             {
                 const realOpen = db.getOpenAiViewerThreads;
                 const realCreate = db.createAiViewerThread;

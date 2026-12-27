@@ -5,7 +5,8 @@
 // the next tick used to invite a reaction to the empty desk, and the cat never got a cue of its own.
 // The director's context (Live#1568, context.viewerPlanTail) carries no picture text at all, so the invitation is the
 // typed scene_change moment, woken only by the producer's live cue.
-// The real engine _tick, the real context.viewerPlanTail, the real scene producer and a real Scheduler run; the stream rows, chat reads, budget, director and log are stubs, the scheduler's timer never fires:
+// The real engine _tick, the real context.viewerPlanTail, the real scene producer and a real
+// Scheduler run; the stream rows, chat reads, budget, director and log are stubs, the scheduler's timer never fires:
 // nothing is posted to chat and no AI provider is called.
 const assert = require('node:assert/strict');
 const db = require('../server/db/database');
@@ -103,7 +104,7 @@ async function pass(w) {
     write('cached', 'An empty desk', ['desk']);
     r = await pass(w);
     assert.equal(r.invited, true, 'the live change invites a reaction');
-    assert.ok(r.carries.includes('see'), 'the scene moment is vision: the local-only fence sees it');
+    assert.ok(r.carries.includes('see'), 'the frame is vision: the local-only fence sees it');
 
     // The live cat again (a new row of the same picture): no second invitation, and the tail shows it as usual.
     write('live', 'A cat walks across the keyboard', ['keyboard', 'cat', 'desk']);
