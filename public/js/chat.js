@@ -3850,8 +3850,10 @@ function addGottiMessage(msg) {
         if (wrap) spawnChatParticles(wrap, msg.particleFX.chars);
     }
 
-    _chatRowReply(el, _chatMessageReply(msg, msg.message || 'Gotti'));
-    if (msg.id != null) _chatMarkRow(el, msg, _chatActiveScope());
+    if (msg.id) {
+        _chatRowReply(el, _chatMessageReply(msg, msg.message || 'Gotti'));
+        _chatMarkRow(el, msg, _chatActiveScope());
+    }
     container.appendChild(el);
     _applyKnownDecor(el);
     if (chatSettings.autoScroll) {
@@ -5168,7 +5170,8 @@ function sendChat(overrideInput = null) {
     }
 
     const reply = !_chatReplyTo?.widget ? _chatReplyTo : null;
-    _chatAttachReply(msg, reply, chatWs._replyRefSupported === true, input.maxLength > 0 ? input.maxLength : _channelChatLimits.max_message_length, messageHitsSlurPolicy);
+    const replyLimit = input.id !== 'pc-input' && input.maxLength > 0 ? input.maxLength : _channelChatLimits.max_message_length;
+    _chatAttachReply(msg, reply, chatWs._replyRefSupported === true, replyLimit, messageHitsSlurPolicy);
 
     // Tag message with voice channel ID if in voice call chat mode
     if (chatMode === 'voice' && typeof callState !== 'undefined' && callState.joined && callState.channelId) {
@@ -7406,7 +7409,7 @@ function applyChatLimits(limits) {
     }
     window._channelChatLimits = _channelChatLimits;
     // Cap the chat input(s) to the streamer's max message length.
-    ['chat-input', 'fullscreen-chat-input', 'offline-chat-input'].forEach(id => {
+    ['chat-input', 'fullscreen-chat-input', 'offline-chat-input', 'pc-input'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.setAttribute('maxlength', String(_channelChatLimits.max_message_length));
     });
