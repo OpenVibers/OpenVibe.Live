@@ -2079,7 +2079,8 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 /* As wide as the hero, not as the window: 100vw counts the scrollbar, so beside a classic one the row sat 7.5 px to the left. */
 .hero { container: hero / inline-size; }
 .hero-apps { width: 100vw; width: 100cqw; max-width: none; margin: 10px calc(50% - 50vw) 8px; margin-inline: calc(50% - 50cqw); min-height: 196px; }
-@media (min-width: 700px) { .hero-apps { min-height: 216px; } }
+/* openvibe-shared 4.545.0's row is 218 px before it mounts and 216 px after (its words step up 2 px): the place holds both. */
+@media (min-width: 700px) { .hero-apps { min-height: 220px; } }
 .hero-primary { display: grid; justify-items: center; gap: 12px; width: 100%; }
 .hb-stream {
     display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 24px;
