@@ -1,0 +1,73 @@
+'use strict';
+// The floating Global Chat window (public/js/chat-window.js): OpenVibe.Chat's own page in it for somebody signed in, Live's
+// own list for a guest (who may talk there without an account) and wherever the frame does not work.
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+
+const el = (cls = '') => {
+    const classes = new Set(cls.split(' ').filter(Boolean));
+    const e = { style: {}, kids: [], isConnected: false, classList: { add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)), contains: (c) => classes.has(c) },
+        appendChild(k) { e.kids.push(k); k.isConnected = true; k.up = e; return k; }, remove() { e.isConnected = false; if (e.up) e.up.kids = e.up.kids.filter((x) => x !== e); }, querySelector: () => null };
+    return e;
+};
+function page({ ends = false } = {}) {
+    const body = el('fcw-body'), widget = el(), heard = {}, went = [], mounts = [];
+    widget.querySelector = (s) => (s === '.fcw-body' ? body : null);
+    const frame = { contentWindow: { posted: [], postMessage(m, o) { this.posted.push([m, o]); } } };
+    const root = { document: { getElementById: (id) => (id === 'floating-chat-widget' ? widget : null), createElement: () => el() },
+        addEventListener: (n, fn) => { heard[n] = fn; }, removeEventListener: (n) => { delete heard[n]; },
+        OpenVibeChatEmbed: { mount(host, o) { const h = { frame, gone: 0, destroy() { h.gone++; } }; mounts.push({ host, o, h }); return h; } } };
+    new Function('window', 'getStoredAuthToken', 'doLogin', 'fcwMinimize', 'navigate', '_chatHopWouldEndBroadcast', 'toast', 'console', read('public/js/chat-window.js'))(
+        root, () => 'person-token', () => went.push('login'), () => went.push('minimized'), (p) => went.push(p), () => ends, (t) => went.push(['toast', t]), { info() {} });
+    return { root, widget, body, heard, went, mounts, frame, chat: root.OVLiveChatWindow };
+}
+
+{
+    const p = page();
+    assert.strictEqual(p.chat.mount(), true);
+    assert.strictEqual(p.chat.mount(), true);
+    assert.strictEqual(p.mounts.length, 1, 'opened twice: one frame');
+    const { o } = p.mounts[0];
+    assert.deepStrictEqual([o.base, o.path, o.shell, o.token()], ['https://openvibe.chat', '/', 'channel', 'person-token']);
+    assert.ok(p.widget.classList.contains('is-chat-app') && !p.widget.classList.contains('is-chat-ready'));
+    o.onReady(); assert.ok(p.widget.classList.contains('is-chat-ready'));
+    o.onEscape(); assert.deepStrictEqual(p.went, ['minimized']);
+
+    const say = (data, over = {}) => p.heard.message({ origin: 'https://openvibe.chat', source: p.frame.contentWindow, data, ...over });
+    say({ type: 'ov-chat-hello' });
+    assert.deepStrictEqual(p.frame.contentWindow.posted, [[{ type: 'ov-chat-capabilities', navigate: true }, 'https://openvibe.chat']]);
+    say({ type: 'ov-chat-navigate', href: 'https://openvibe.live/@maticus' }, { origin: 'https://evil.example' });
+    say({ type: 'ov-chat-navigate', href: 'https://openvibe.live/@maticus' }, { source: {} });
+    say({ type: 'ov-chat-navigate', href: 'https://evil.example/@maticus' });
+    say({ type: 'ov-chat-navigate', href: 'javascript:alert(1)' });
+    say({ type: 'ov-chat-navigate', href: 'https://openvibe.live/admin' });
+    assert.strictEqual(p.went.length, 1, 'only a Live channel, only from the frame');
+    say({ type: 'ov-chat-navigate', href: 'https://openvibe.live/@maticus' });
+    assert.strictEqual(p.went[1], '/@maticus', 'opens in this page, which keeps the window');
+
+    p.heard['openvibe-auth-changed']();
+    assert.deepStrictEqual([p.mounts.length, p.mounts[0].h.gone, p.body.kids.length], [2, 1, 1], 'another account: a new frame in the place of the old one');
+}
+{
+    const p = page();
+    p.chat.mount();
+    p.mounts[0].o.onFallback('no answer');
+    assert.ok(!p.widget.classList.contains('is-chat-app') && !p.body.kids.length && !p.heard.message, 'Live\'s own list is back');
+    assert.strictEqual(p.chat.mount(), false, 'and is not taken away again on the next opening');
+}
+{
+    const p = page({ ends: true });
+    p.chat.mount();
+    p.heard.message({ origin: 'https://openvibe.chat', source: p.frame.contentWindow, data: { type: 'ov-chat-navigate', href: 'https://openvibe.live/@maticus' } });
+    assert.ok(Array.isArray(p.went[0]) && /live in this tab/.test(p.went[0][1]) && p.went.length === 1, 'a broadcast in this tab is not ended by a link');
+}
+{
+    const f = JSON.parse(read('public/features.json')).features.chatWindow;
+    assert.deepStrictEqual(f.js, ['/shared/ov-chat-embed.js', '/js/chat-window.js']);
+    const chat = read('public/js/chat.js'), toggle = chat.slice(chat.indexOf('function fcwToggle()'), chat.indexOf('function fcwMinimize()'));
+    assert.match(toggle, /if \(typeof getStoredAuthToken === 'function' && getStoredAuthToken\(\)\) \{\s+ov\.load\('chatWindow'\)/, 'loaded when the window opens, for somebody signed in');
+    assert.ok(!/chat-window|ov-chat-embed/.test(read('public/index.html')), 'no page pays for it before');
+}
+console.log('chat window: all checks passed');

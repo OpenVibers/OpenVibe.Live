@@ -8231,6 +8231,11 @@ function fcwToggle() {
         if (!chatWs || chatWs.readyState !== WebSocket.OPEN) {
             initChat(null);
         }
+        // Signed in: OpenVibe.Chat itself in the window (chat-window.js). A guest keeps this list, where they can talk
+        // without an account; so does a browser the frame does not work in.
+        if (typeof getStoredAuthToken === 'function' && getStoredAuthToken()) {
+            ov.load('chatWindow').then(() => { if (_fcwOpen) window.OVLiveChatWindow?.mount(); }).catch(() => { /* the list below is there */ });
+        }
         // The widget is its own chat surface on pages without a pane: give it the history —
         // a delta from the newest row it holds, or a fresh page when it has nothing.
         hydrateWidgetOnly({ reason: 'open' });
@@ -8393,6 +8398,7 @@ function fcwStartDrag(e) {
     _fcwDragging = true;
     const widget = document.getElementById('floating-chat-widget');
     if (!widget) return;
+    widget.classList.add('is-moving');
     const rect = widget.getBoundingClientRect();
     _fcwDragOffset.x = e.clientX - rect.left;
     _fcwDragOffset.y = e.clientY - rect.top;
@@ -8415,6 +8421,7 @@ function _fcwDrag(e) {
 
 function _fcwStopDrag() {
     _fcwDragging = false;
+    document.getElementById('floating-chat-widget')?.classList.remove('is-moving');
     document.removeEventListener('mousemove', _fcwDrag);
     document.removeEventListener('mouseup', _fcwStopDrag);
 }
@@ -8430,6 +8437,7 @@ function fcwStartResize(e) {
     _fcwResizing = true;
     const widget = document.getElementById('floating-chat-widget');
     if (!widget) return;
+    widget.classList.add('is-moving');
     const rect = widget.getBoundingClientRect();
     _fcwResizeStart = { x: e.clientX, y: e.clientY, w: rect.width, h: rect.height };
     document.addEventListener('mousemove', _fcwResize);
@@ -8450,6 +8458,7 @@ function _fcwResize(e) {
 
 function _fcwStopResize() {
     _fcwResizing = false;
+    document.getElementById('floating-chat-widget')?.classList.remove('is-moving');
     document.removeEventListener('mousemove', _fcwResize);
     document.removeEventListener('mouseup', _fcwStopResize);
 }
