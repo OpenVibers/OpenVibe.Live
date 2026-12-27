@@ -83,6 +83,69 @@ const server=http.createServer((req,res)=>{
 });
 const wait=async(p,expr)=>h.eventually(async()=>assert.ok(await p.evaluate(expr),await p.evaluate('window.fixtureError||"not ready"')),{timeout:6500});
 async function shot(p,name){if(!shots)return;fs.mkdirSync(shots,{recursive:true});const image=await p.send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});fs.writeFileSync(path.join(shots,name+'.png'),Buffer.from(image.data,'base64'));}
+// Run in a mounted fixture, using the real renderers, sentinels, buttons, and requests.
+async function railRecoveryByKind() {
+ const settle=()=>new Promise(ok=>setTimeout(ok,0));
+ const rows=Array.from({length:15},(_,i)=>({...F.clips[0],id:800+i,slug:'row-'+i,title:'Row '+i}));
+ const grids={videos:'ch-vods-grid',clips:'ch-clips-grid',clipsOf:'ch-clips-of-grid',taken:'ch-clips-grid',pastes:'ch-pastes-grid'};
+ const facts={};
+ window.IntersectionObserver=undefined;
+ for(const [kind,id] of Object.entries(grids)) {
+  const grid=document.getElementById(id), cards=()=>[...grid.querySelectorAll('.stream-card,.ch-paste-card')];
+  const offsets=[]; let fail=true;
+  window.fixtureApi=async raw=>{
+   const url=new URL(raw,location.href), q=url.searchParams;
+   if(kind==='videos' && url.pathname.includes('/pastes/'))return {pastes:[],total:0};
+   const key={videos:'vodOffset',clips:'clipOffset',clipsOf:'clipsOfOffset',taken:'offset',pastes:'offset'}[kind];
+   if(!q.has(key))throw Error('unexpected rail request: '+raw);
+   const offset=Number(q.get(key)); offsets.push(offset);
+   if(offset===12 && fail)throw Error('temporary fixture failure');
+   const items=rows.slice(offset,offset+12);
+   return {videos:{vods:items,vodTotal:15,vodOffset:offset},clips:{clips:items,clipTotal:15,clipOffset:offset},
+    clipsOf:{clipsOfStreams:items,clipsOfTotal:15},taken:{clips:items,total:15,offset},pastes:{pastes:items,total:15}}[kind];
+  };
+  const meta={total:15,limit:12,offset:0};
+  if(kind==='videos')await renderChannelVodsSection('fixture',[],rows.slice(0,12),meta);
+  if(kind==='clips')renderChannelClipsSection('fixture',rows.slice(0,12),meta);
+  if(kind==='clipsOf')renderChannelClipsOfSection('fixture',rows.slice(0,12),meta);
+  if(kind==='taken')await loadClipsTaken('fixture',{reset:true});
+  if(kind==='pastes')await loadChannelPastes('fixture');
+  const original=cards();
+  grid.querySelector('.ch-rail-manual button')?.click();await settle();
+  const retry=grid.querySelector('.ch-rail-manual button'), retained=cards();
+  fail=false;retry?.click();await settle();
+  const recovered=cards();
+  facts[kind]={initial:original.length,retained:retained.length,
+   same:original.every((card,i)=>card===retained[i]),retry:retry?.textContent==='Try loading more again',
+   offsets:offsets.filter(n=>n===12),titles:recovered.map(c=>c.querySelector('.stream-card-title,.ch-paste-title')?.textContent.trim())};
+ }
+ clearInterval(_channelPastesTimer);
+ return facts;
+}
+async function clipsOfRevisit() {
+ window.IntersectionObserver=undefined;
+ const grid=document.getElementById('ch-clips-of-grid');
+ const first=(who)=>{currentChannelUsername=who;renderChannelClipsOfSection(who,F.clips,{total:15,limit:12,offset:0});};
+ const ids=()=>[...grid.querySelectorAll('.stream-card')].map(e=>e.getAttribute('href'));
+ let calls=0,late;
+ const answer=(id)=>({clipsOfTotal:15,clipsOfStreams:F.extraClips.map((r,i)=>({...r,id:id+i}))});
+ window.fixtureApi=async()=>{calls++;return answer(1000);};
+ first('fixture');await setChannelClipsOfPage(2);const original=ids().length;
+ first('other');first('fixture');await setChannelClipsOfPage(2);const revisit=ids().length;
+ first('other');first('fixture');
+ window.fixtureApi=()=>{calls++;return new Promise(ok=>{late=ok;});};
+ const pending=setChannelClipsOfPage(2);
+ first('other');first('fixture');
+ window.fixtureApi=async()=>{calls++;return answer(2000);};
+ await setChannelClipsOfPage(2);const fresh=ids();late?.(answer(3000));await pending;
+ return {calls,original,revisit,fresh:fresh.slice(12),final:ids().slice(12)};
+}
+function balancedBioDestination() {
+ const host=document.createElement('div');
+ const raw='See (https://example.invalid/Foo_(one_(two))). Also https://example.invalid/page). Third https://example.invalid/a)b_(c).';
+ _chLinkText(host,raw);
+ return {urls:[...host.querySelectorAll('a')].map(a=>a.href), unchanged:host.textContent===raw};
+}
 (async()=>{
  await new Promise(ok=>server.listen(0,'127.0.0.1',ok));
  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ov-under-stream-')); const browser=await h.launch({tmpDir:tmp,args:localChromeArgs});
@@ -135,6 +198,20 @@ async function shot(p,name){if(!shots)return;fs.mkdirSync(shots,{recursive:true}
      return {first,manual,retry,retained,second,third,ended,calls,revisited,after,cleaned,follower};
     })()`);
     assert.deepEqual(facts,{first:12,manual:'Load more',retry:'Try loading more again',retained:12,second:24,third:25,ended:true,calls:3,revisited:12,after:24,cleaned:['https://example.invalid/page','See https://example.invalid/page.'],follower:'7 followers'});
+   }finally{await p.close();}
+  }
+  if(!captureOnly){
+   const p=await h.openPage(browser,await browser.newContext(),{width:1280,height:950});
+   try{
+    await p.goto(base+'/?kind=rich',{maxMs:6000});await wait(p,'window.fixtureReady===true');
+    const recovery=await p.evaluate('('+railRecoveryByKind.toString()+')()');
+    const visit=await p.evaluate('('+clipsOfRevisit.toString()+')()');
+    const links=await p.evaluate('('+balancedBioDestination.toString()+')()');
+    const expectedTitles=Array.from({length:15},(_,i)=>'Row '+i);
+    for(const [kind,result] of Object.entries(recovery))assert.deepEqual(result,{initial:12,retained:12,same:true,retry:true,offsets:[12,12],titles:expectedTitles},'rail-recovery-by-kind: '+kind);
+    const tail=[2000,2001,2002].map(n=>'/fictional/clip/'+n);
+    assert.deepEqual(visit,{calls:4,original:15,revisit:15,fresh:tail,final:tail},'clips-of-revisit');
+    assert.deepEqual(links,{urls:['https://example.invalid/Foo_(one_(two))','https://example.invalid/page','https://example.invalid/a)b_(c)'],unchanged:true},'balanced-bio-destination');
    }finally{await p.close();}
   }
   if(!captureOnly)for(const theme of ['light','black','custom']){

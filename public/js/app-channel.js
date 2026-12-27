@@ -214,7 +214,8 @@ const CHANNEL_VODS_PAGE_SIZE = 12;
 const CHANNEL_CLIPS_PAGE_SIZE = 12;
 const channelVodsPageByUser = Object.create(null);
 const channelClipsPageByUser = Object.create(null);
-const channelClipsOfPageByUser = Object.create(null);
+let _channelVisit = 0;
+let _clipsOfList = { username: null, page: 1, pending: false };
 let _aiClipList = { username: null, page: 1, pending: false };
 /**
  * The rails' arrows, measured together (2026-11-19): each rail read its size and then changed its arrows in a frame of
@@ -590,12 +591,12 @@ let _clipsTaken = { username: null, sort: 'newest', of: null, includeSelf: false
 const CLIPS_TAKEN_PAGE_SIZE = 12;
 let _clipsTakenRead = 0;
 
-async function loadClipsTaken(username = currentChannelUsername, { reset = false } = {}) {
+async function loadClipsTaken(username = currentChannelUsername, { reset = false, fromRail = false } = {}) {
     if (!username) return;
     if (reset || _clipsTaken.username !== username) {
         _clipsTaken = { username, sort: 'newest', of: null, includeSelf: false, page: 1, facets: [], total: 0 };
     }
-    const st = _clipsTaken;
+    const st = _clipsTaken, visit = _channelVisit;
     const grid = document.getElementById('ch-clips-grid');
     const offset = (st.page - 1) * CLIPS_TAKEN_PAGE_SIZE;
     const params = new URLSearchParams({ sort: st.sort, limit: String(CLIPS_TAKEN_PAGE_SIZE), offset: String(offset) });
@@ -605,8 +606,14 @@ async function loadClipsTaken(username = currentChannelUsername, { reset = false
     const read = ++_clipsTakenRead;
     let data;
     try { data = await api(`/streams/channel/${encodeURIComponent(username)}/clips-taken?${params.toString()}`); }
-    catch { if (read === _clipsTakenRead && currentChannelUsername === username && grid) grid.innerHTML = '<p class="muted">Failed to load clips</p>'; return; }
-    if (read !== _clipsTakenRead || _clipsTaken.username !== username || currentChannelUsername !== username) return; // navigated away mid-fetch
+    catch (err) {
+        if (read !== _clipsTakenRead || visit !== _channelVisit || currentChannelUsername !== username) return;
+        if (fromRail) throw err; // Keep page one; the rail owns its Retry button.
+        if (offset) return; // A background refresh must not clear existing cards.
+        if (grid) grid.innerHTML = '<p class="muted">Failed to load clips</p>';
+        return;
+    }
+    if (visit !== _channelVisit || read !== _clipsTakenRead || _clipsTaken.username !== username || currentChannelUsername !== username) return; // navigated away mid-fetch
     st.facets = data.facets || [];
     st.total = data.total || 0;
     _renderClipsTakenBar();
@@ -678,7 +685,7 @@ function setClipsTakenFilter(of, isSelf) {
     _clipsTaken.page = 1;
     loadClipsTaken(_clipsTaken.username);
 }
-function setClipsTakenPage(page) { _clipsTaken.page = page; loadClipsTaken(_clipsTaken.username); }
+function setClipsTakenPage(page) { _clipsTaken.page = page; return loadClipsTaken(_clipsTaken.username, { fromRail: true }); }
 
 function renderChannelClipsOfSection(username, clips, meta = {}) {
     const grid = document.getElementById('ch-clips-of-grid');
@@ -691,6 +698,7 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
     const total = meta.total || clips.length;
     const page = Math.floor(offset / pageSize) + 1;
 
+    if (!offset) _clipsOfList = { username, page: 1, pending: false };
     if (total === 0) { grid.innerHTML = '<p class="muted">No one has clipped these streams yet</p>'; return; }
 
     if (clips.length) {
@@ -787,6 +795,7 @@ async function setChannelAiClipsPage(page) {
 async function refreshChannelVodsPage(username = currentChannelUsername) {
     if (!username) return;
 
+    const visit = _channelVisit;
     const page = channelVodsPageByUser[username] || 1;
     const limit = CHANNEL_VODS_PAGE_SIZE;
     const offset = (page - 1) * limit;
@@ -800,6 +809,7 @@ async function refreshChannelVodsPage(username = currentChannelUsername) {
     }
 
     const data = await api(`/streams/channel/${username}?vodLimit=${limit}&vodOffset=${offset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${clipOffset}${extraParams}`);
+    if (visit !== _channelVisit || username !== currentChannelUsername || page !== (channelVodsPageByUser[username] || 1)) return;
     const liveStreams = (data.streams || []).filter(s => s && s.is_live);
     const totalPages = Math.max(1, Math.ceil((data.vodTotal || 0) / limit));
 
@@ -840,6 +850,7 @@ async function loadChannelPastes(username = currentChannelUsername, { append = f
     const pager = document.getElementById('ch-pastes-pagination');
     const sortHost = document.getElementById('ch-pastes-sort');
     if (!grid) return;
+    const visit = _channelVisit;
     const sort = channelPastesSortByUser[username] || 'newest';
     if (sortHost) {
         const name = sort === 'oldest' ? 'Oldest first' : 'Newest first';
@@ -850,6 +861,7 @@ async function loadChannelPastes(username = currentChannelUsername, { append = f
         const oldCards = append ? [...grid.children].filter((el) => !el.classList.contains('ch-rail-skeleton')) : [];
         const offset = append ? oldCards.length : 0;
         const data = await api(`/pastes/by-user/${encodeURIComponent(username)}?limit=12&offset=${offset}&sort=${sort}`);
+        if (visit !== _channelVisit || username !== currentChannelUsername || sort !== (channelPastesSortByUser[username] || 'newest')) return;
         const pastes = data.pastes || [];
         if (!pastes.length) {
             if (append) { grid.querySelector('.ch-rail-skeleton')?.remove(); return; }
@@ -870,7 +882,7 @@ async function loadChannelPastes(username = currentChannelUsername, { append = f
         _secCount('ch-pastes-n', total);
         if (pager) { pager.style.display = 'none'; pager.innerHTML = ''; }
         _selSyncAllBtns();
-    } catch { /* silent */ }
+    } catch (err) { if (append) throw err; } // Let the rail retry its failed page, keeping the cards.
 }
 
 function setChannelPastesSort(sort) {
@@ -916,8 +928,13 @@ async function setChannelVodsPage(page) {
     const safePage = Math.max(1, page | 0);
     if (safePage === (channelVodsPageByUser[currentChannelUsername] || 1)) return;
 
-    channelVodsPageByUser[currentChannelUsername] = safePage;
-    await refreshChannelVodsPage(currentChannelUsername);
+    const username = currentChannelUsername, prior = channelVodsPageByUser[username] || 1, visit = _channelVisit;
+    channelVodsPageByUser[username] = safePage;
+    try { await refreshChannelVodsPage(username); }
+    catch (err) {
+        if (visit === _channelVisit && channelVodsPageByUser[username] === safePage) channelVodsPageByUser[username] = prior;
+        throw err;
+    }
 }
 
 async function setChannelClipsPage(page) {
@@ -925,13 +942,20 @@ async function setChannelClipsPage(page) {
     const safePage = Math.max(1, page | 0);
     if (safePage === (channelClipsPageByUser[currentChannelUsername] || 1)) return;
 
-    channelClipsPageByUser[currentChannelUsername] = safePage;
+    const username = currentChannelUsername, prior = channelClipsPageByUser[username] || 1, visit = _channelVisit;
+    channelClipsPageByUser[username] = safePage;
 
     const vodPage = channelVodsPageByUser[currentChannelUsername] || 1;
     const vodOffset = (vodPage - 1) * CHANNEL_VODS_PAGE_SIZE;
     const clipOffset = (safePage - 1) * CHANNEL_CLIPS_PAGE_SIZE;
-    const data = await api(`/streams/channel/${currentChannelUsername}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${vodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${clipOffset}`);
-    renderChannelClipsSection(currentChannelUsername, data.clips || [], {
+    let data;
+    try { data = await api(`/streams/channel/${username}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${vodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${clipOffset}`); }
+    catch (err) {
+        if (visit === _channelVisit && channelClipsPageByUser[username] === safePage) channelClipsPageByUser[username] = prior;
+        throw err;
+    }
+    if (visit !== _channelVisit || username !== currentChannelUsername || channelClipsPageByUser[username] !== safePage) return;
+    renderChannelClipsSection(username, data.clips || [], {
         total: data.clipTotal || (data.clips || []).length,
         limit: data.clipLimit || CHANNEL_CLIPS_PAGE_SIZE,
         offset: data.clipOffset || clipOffset,
@@ -942,20 +966,17 @@ async function setChannelClipsPage(page) {
 async function setChannelClipsOfPage(page) {
     if (!currentChannelUsername) return;
     const safePage = Math.max(1, page | 0);
-    if (safePage === (channelClipsOfPageByUser[currentChannelUsername] || 1)) return;
-
-    channelClipsOfPageByUser[currentChannelUsername] = safePage;
-
+    const list = _clipsOfList, username = currentChannelUsername;
+    if (username !== list.username || list.pending || safePage !== list.page + 1) return;
+    list.pending = true;
     const offset = (safePage - 1) * CHANNEL_CLIPS_PAGE_SIZE;
-    const username = currentChannelUsername;
-    const data = await api(`/streams/channel/${encodeURIComponent(username)}?clipsOfLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipsOfOffset=${offset}`);
-    if (username !== currentChannelUsername || channelClipsOfPageByUser[username] !== safePage) return;
-    renderChannelClipsOfSection(username, data.clipsOfStreams || [], {
-        total: data.clipsOfTotal || 0,
-        limit: CHANNEL_CLIPS_PAGE_SIZE,
-        offset,
-    });
-
+    try {
+        const data = await api(`/streams/channel/${encodeURIComponent(username)}?clipsOfLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipsOfOffset=${offset}`);
+        if (list !== _clipsOfList || username !== currentChannelUsername) return;
+        if (!Array.isArray(data?.clipsOfStreams)) throw Error('Missing clips page');
+        renderChannelClipsOfSection(username, data.clipsOfStreams, {total: data.clipsOfTotal || 0, limit: CHANNEL_CLIPS_PAGE_SIZE, offset});
+        list.page = safePage;
+    } finally { list.pending = false; }
 }
 
 /** Hide or show the channel page's chat column on desktop (the stream or offline page then takes the full width). Remembered per browser. */
@@ -1136,6 +1157,8 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         currentChannelUsername = username;
         _applyChatHistoryLinks(username);
         if (isNewChannel) {
+            ++_channelVisit;
+            _clipsOfList = { username, page: 1, pending: false };
             _aiClipList = { username, page: 1, pending: false };
             _channelReady(false);
             channelVodsPageByUser[username] = 1;
@@ -4104,7 +4127,17 @@ function _chNode(tag, cls, text) {
 function _chLinkText(el, text) {
     for (const part of String(text || '').split(/(https?:\/\/[^\s<]+)/g)) {
         if (/^https?:\/\//.test(part)) {
-            const href = part.replace(/[.,;:!?)\]]+$/, '');
+            // Strip sentence punctuation and unmatched closing delimiters, not URL content.
+            let end = 0, parens = 0, brackets = 0;
+            for (let i = 0; i < part.length; i++) {
+                const ch = part[i];
+                if (ch === '(') parens++;
+                if (ch === '[') brackets++;
+                if (ch === ')') { if (!parens) continue; parens--; }
+                if (ch === ']') { if (!brackets) continue; brackets--; }
+                if (!'.,;:!?'.includes(ch)) end = i + 1;
+            }
+            const href = part.slice(0, end);
             const a = _chNode('a', '', href); a.href = href; a.target = '_blank'; a.rel = 'noopener'; el.append(a);
             if (href.length < part.length) el.append(document.createTextNode(part.slice(href.length)));
         } else el.append(document.createTextNode(part));
