@@ -96,9 +96,12 @@ let browser;
             await p.evaluate(`document.getElementById('global-chat-messages').appendChild(buildChatMessageEl(${JSON.stringify(row(503, PANE, { held: { why: 'word' } }))})); true`);
             assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg-held', PANE)), 'the Global page draws a held line too');
 
+            await p.evaluate("_chatCacheLive.room = 'global'; _chatCacheLive.entry = window.__mine = { kind: 'global', data: { messages: [] } }; window.__gen = _chatHydrateGen; true");
             await p.evaluate(signOut);
+            await p.evaluate('window.__late = { kept: _chatCacheLive.entry === window.__mine, moved: _chatHydrateGen > window.__gen }; true');
             assert.ok(!await p.evaluate(has('body', HELD)), 'signed out: the floating list no longer shows the held line');
             assert.ok(!await p.evaluate(has('body', PANE)), 'signed out: no list keeps a red row');
+            assert.deepStrictEqual(await p.evaluate('window.__late'), { kept: false, moved: true }, 'the room\'s copy in the making and a read on its way end with the admin');
             await waitFor(p, has('#fcw-messages .chat-msg', PLAIN), 'the floating list is the guest\'s again');
             await p.evaluate('hydrateWidgetOnly().then(() => true)');
             assert.ok(!await p.evaluate(has('body', HELD)), 'nor does the next refresh bring it back');

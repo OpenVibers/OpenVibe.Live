@@ -1547,6 +1547,12 @@ function _chatReaderChanged() {
     _chatReaderSeen = now;
     if (was === now || (now !== 'anon' && (was === null || was === 'anon'))) return false;
     document.querySelectorAll('.chat-msg.chat-msg-held').forEach((el) => el.remove());
+    // The room's copy in the making belongs to who left: it is dropped, with its timer, and a history read of theirs that is
+    // still on its way is not drawn or kept for the next reader.
+    clearTimeout(_chatCacheLive.timer);
+    _chatCacheLive.room = null; _chatCacheLive.entry = null;
+    _chatHydrateGen++;
+    _chatHydrating = false;
     _fcwGen++;
     _fcwHydrating = false;
     const container = document.getElementById('fcw-messages');
