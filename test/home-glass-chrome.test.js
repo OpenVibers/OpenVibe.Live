@@ -22,11 +22,13 @@ const palettes = Object.fromEntries(BUILTIN_THEMES.filter(t => ['vibe', 'cloud']
 const ui = [
     '<section class="hero"><div class="hero-content"><div class="hero-stats"><div class="hero-stat-strip">',
     ...[42, 64, 31].map((n, i) => '<div class="hero-stat hero-stat--clickable" role="button" tabindex="0"><i>◈</i><div class="hero-stat-meta"><span class="hero-stat-num">' + n + '</span><span class="hero-stat-label">' + ['Watching', 'Following', 'Clips'][i] + '</span></div></div>'),
+    // The page's own order (public/fragments/home.html): the featured card sits above the Feed glimpse, so taller
+    // feed cards never push it out of view (it polls its chat only while on screen).
     '</div></div></div></section><div class="container">',
+    '<div class="home-featured" id="home-featured" hidden></div>',
     '<section class="home-feed-glimpse" id="home-feed-glimpse" aria-label="Feed"><div id="home-feed-glimpse-list" class="home-feed-glimpse-list is-ready">',
     '<div class="home-fg-list"><a class="home-fg-card" href="#legacy"><strong class="home-fg-title">A Live update</strong><span class="home-fg-text">The earlier Live feed card stays readable.</span></a></div>',
     '<div id="shared-glimpse"></div></div></section>',
-    '<div class="home-featured" id="home-featured" hidden></div>',
     '<aside class="ovfd-post" id="unrelated">A Shared card outside the Home feed</aside></div>',
 ].join('');
 
