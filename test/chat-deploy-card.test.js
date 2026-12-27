@@ -8,6 +8,7 @@ const vm = require('vm');
 const { parseHTML } = require('linkedom');
 const chat = fs.readFileSync(path.join(__dirname, '..', 'public/js/chat.js'), 'utf8');
 const broadcasting = /function _broadcastingHere\(\) \{[\s\S]*?\n\}/.exec(chat)[0];
+const replies = chat.slice(chat.indexOf('function _chatActions('),chat.indexOf('function _applyChatEdited('));
 const render = /function renderDeployCard\(data, opts = \{\}\) \{[\s\S]*?\n\}/.exec(chat)[0];
 const fold = /function _foldDeployRows\(msgs\) \{[\s\S]*?\n\}/.exec(chat)[0];
 const historyMain = /function _renderHistoryMainMsg\(m\) \{[\s\S]*?\n\}/.exec(chat)[0];
@@ -19,7 +20,7 @@ const { document } = parseHTML('<html><body><div id="messages"></div></body></ht
 const container = document.querySelector('#messages');
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 let summaries = [], scrolled = 0;
-const sandbox = { document, esc, getChatEl: () => ({ messages: container }), _deployCss() {}, _parseMsgTime: s => new Date(s),
+const sandbox = { document, esc, URL, _spoilFree: String, getChatEl: () => ({ messages: container }), _deployCss() {}, _parseMsgTime: s => new Date(s),
     _deployTime: () => '12:00', broadcastState: { streams: new Map() }, location: { pathname: '/fixture', href: '/fixture' },
     toasts: [], toast: (message) => sandbox.toasts.push(message), _deploySummary: (_, commits) => summaries.push(commits.map(c => c.subject)),
     scrollChat: () => scrolled++, _chatUserScrolledUp: false, _legacyDeploy: () => null,
@@ -30,7 +31,7 @@ const sandbox = { document, esc, getChatEl: () => ({ messages: container }), _de
 const news = path.join(__dirname, '..', 'public/js/deploy-news.js');
 vm.createContext(sandbox);
 if (fs.existsSync(news)) vm.runInContext(fs.readFileSync(news, 'utf8'), sandbox);
-vm.runInContext(files + broadcasting + '\n' + render + '\n' + from + '\n' + fold + '\n' + historyMain + '\n' + helpers + '\nthis.render = renderDeployCard; this.fold = _foldDeployRows; this.channelHistory = _renderHistoryMainMsg; this.ask = _deployAskFiles;', sandbox);
+vm.runInContext(replies + '\n' + files + broadcasting + '\n' + render + '\n' + from + '\n' + fold + '\n' + historyMain + '\n' + helpers + '\nthis.render = renderDeployCard; this.fold = _foldDeployRows; this.channelHistory = _renderHistoryMainMsg; this.ask = _deployAskFiles;', sandbox);
 const subjects = [
     'Main is red: the replay fixture was stale (#10)', 'Test: recheck draw (#9)', 'CI: pin actions (#8)',
     'openvibe-shared v4.534.0 (was v4.533.0) (#7)', 'Docs: update the guide (#6)', 'Refactor: internal helper (#5)',
