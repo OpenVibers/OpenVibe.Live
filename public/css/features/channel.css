@@ -2973,9 +2973,12 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 html[data-ov-motion=off] #page-channel :is(.ch-elsewhere-link,.ch-social-tile,.ch-tabs-wrap,.ch-tab-panel,.ch-rail-skeleton) { animation:none; transition:none; transform:none; }
 #page-channel :is(#ch-panel-videos,#ch-panel-clips-taken,#ch-panel-pastes):not(:has(.ch-owner-tools[open])) .sel-card-check { display:none; }
 #page-channel .ch-person-main .ch-about-panels { grid-template-columns:repeat(12,minmax(0,1fr)); }
-/* Beside the person's card this grid is two thirds of the page: a quarter of it is too narrow for a panel, and one panel alone takes the row. */
-#page-channel .ch-person-main .ch-about-panels > .ch-panel-w-sm { grid-column:span 6; }
-#page-channel .ch-person-main .ch-about-panels > :only-child { grid-column:1/-1; }
+/* Beside the person's card this grid is two thirds of the page: a quarter of it is too narrow for a panel, and one panel alone takes the row.
+   Only above the 640 px container: below it the grid is one column and every panel stacks (these selectors out-rank that rule's "> *"). */
+@container channel-content (width > 640px) {
+    #page-channel .ch-person-main .ch-about-panels > .ch-panel-w-sm { grid-column:span 6; }
+    #page-channel .ch-person-main .ch-about-panels > :only-child { grid-column:1/-1; }
+}
 @container channel-content (max-width: 640px) {
     #page-channel .ch-person-main .ch-about-panels { grid-template-columns:minmax(0,1fr); }
     #page-channel .ch-person-main .ch-about-panels > * { grid-column:1/-1; }

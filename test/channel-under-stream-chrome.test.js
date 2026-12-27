@@ -27,7 +27,7 @@ const app=read('public/js/app.js');
 const extract=(name,next)=>app.slice(app.indexOf('function '+name+'('),app.indexOf('\nfunction '+next+'(',app.indexOf('function '+name+'(')));
 const helpers=[extract('_cardAiHTML','toggleCardAi'),extract('ovViewsBadge','cardViews'),extract('cardViews','ovViewsOptedOut'),extract('_isContentAdmin','_selSetContext'),extract('_selSetContext','_currentUserIsOwner'),extract('_currentUserIsOwner','_selCount'),extract('_selSyncAllBtns','_selRenderBar')].join('\n');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fixture=(kind,live,owner,theme,narrow)=>{
+const fixture=(kind,live,owner,theme,narrow,panels)=>{
  const rich=kind==='rich', ordinary=kind==='ordinary', total=rich?8:ordinary?2:0;
  const date='2026-12-18T21:00:00Z';
  const media=(n,prefix)=>Array.from({length:n},(_,i)=>({id:i+1+(prefix==='AI'?100:0),title:prefix+' '+(i+1)+(i===2?' — a long title that wraps on a narrow screen':''),thumbnail_url:'/image.svg?i='+i,duration_seconds:95+i*12,created_at:date,counts:{views:i===0?0:24+i*12},is_public:true,visibility:'public',clip_creator_display_name:'A viewer',ai_overview_short:i%2?'A quiet highlight from the session.':''}));
@@ -40,6 +40,10 @@ const fixture=(kind,live,owner,theme,narrow)=>{
    {kind:'openvibe',name:'OpenVibe',handle:'fixture',url:'https://example.invalid/profile',icon:'fa-solid fa-user',color:'#3b82f6'}
  ];
  const channel={username:'fixture',display_name:rich?'River & Friends':ordinary?'Little Studio':'New Channel',bio:rich?'We build useful things, talk about art, and try different games. Come say hello!':ordinary?'Sometimes I stream games.':'',panels:rich?[{type:'info',title:'The studio',body:'A place to make and share things.',width:'full'}]:[],social_links:rich?social:ordinary?[social[0]]:[],follower_count:rich?243:ordinary?8:0,created_at:'2026-01-01',viewer_can_edit_about:owner,avatar_url:total?'/face.svg':null,category:rich?'Creative':ordinary?'Games':null,total_duration_seconds:rich?126000:undefined};
+ // Two small panels (the owner's "sm" width) and a medium one: the small ones side by side beside the person's card, all
+ // three stacked at full width in a column of 640 px or less (a span-6 small panel there made 5 implicit tracks, and the
+ // medium panel's 1/-1 then reached only the first one).
+ if(panels==='sm')channel.panels=[{type:'info',title:'Schedule',body:'Weeknights from seven, and a long Saturday build when the week allows it.',width:'sm'},{type:'info',title:'Gear',body:'A borrowed camera, a desk microphone, and a lamp that never sits still.',width:'sm'},{type:'info',title:'Say hello',body:'Questions in chat are answered on stream.',width:'md'}];
  const streams=live?[{id:999,is_live:true,title:'Making a table',started_at:date}]:[];
  const extraClips=rich?media(3,'Next clip').map((x,i)=>({...x,id:1000+i})):[];
  const data={channel,streams,vods,vodTotal:vods.length,clipsOfTotal:clips.length+extraClips.length,aiClipsTotal:ai.length,clipsTakenTotal:taken.length,pasteTotal:total?2:0,aiEventTotal:0,last_session:total?{title:'A little project',ended_at:date,duration_seconds:5100}:null};
@@ -79,7 +83,7 @@ const server=http.createServer((req,res)=>{
  if(url.pathname==='/face.svg'){res.writeHead(200,{'content-type':'image/svg+xml'});return res.end('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#6d93a4"/><circle cx="50" cy="37" r="22" fill="#f5e0c2"/><ellipse cx="50" cy="100" rx="44" ry="37" fill="#243f5f"/></svg>');}
  if(url.pathname==='/image.svg'){res.writeHead(200,{'content-type':'image/svg+xml'});return res.end('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><defs><linearGradient id="g"><stop stop-color="#446b84"/><stop offset="1" stop-color="#927daf"/></linearGradient></defs><path fill="url(#g)" d="M0 0h320v180H0z"/><path fill="#e6edf7" d="m139 65 47 25-47 25z"/></svg>');}
  if(Object.hasOwn(files,url.pathname)){res.writeHead(200,{'content-type':url.pathname.endsWith('.css')?'text/css':'application/javascript'});return res.end(files[url.pathname]);}
- res.writeHead(200,{'content-type':'text/html'});res.end(page(fixture(url.searchParams.get('kind')||'rich',url.searchParams.has('live'),url.searchParams.has('owner'),url.searchParams.get('theme')||'dark',url.searchParams.has('narrow'))));
+ res.writeHead(200,{'content-type':'text/html'});res.end(page(fixture(url.searchParams.get('kind')||'rich',url.searchParams.has('live'),url.searchParams.has('owner'),url.searchParams.get('theme')||'dark',url.searchParams.has('narrow'),url.searchParams.get('panels'))));
 });
 const wait=async(p,expr)=>h.eventually(async()=>assert.ok(await p.evaluate(expr),await p.evaluate('window.fixtureError||"not ready"')),{timeout:6500});
 async function shot(p,name){if(!shots)return;fs.mkdirSync(shots,{recursive:true});const image=await p.send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});fs.writeFileSync(path.join(shots,name+'.png'),Buffer.from(image.data,'base64'));}
@@ -219,6 +223,27 @@ function balancedBioDestination() {
     const tail=[2000,2001,2002].map(n=>'/fictional/clip/'+n);
     assert.deepEqual(visit,{calls:4,original:15,revisit:15,fresh:tail,final:tail},'clips-of-revisit');
     assert.deepEqual(links,{urls:['https://example.invalid/Foo_(one_(two))','https://example.invalid/page','https://example.invalid/a)b_(c)'],unchanged:true},'balanced-bio-destination');
+   }finally{await p.close();}
+  }
+  if(!captureOnly)for(const [width,narrow] of [[1280,false],[1900,true],[640,false],[960,true]]){
+   const p=await h.openPage(browser,await browser.newContext(),{width,height:950});
+   const label='two-small-panels-'+width+(narrow?'-chat':'');
+   try{
+    await p.goto(base+'/?kind=rich&panels=sm'+(narrow?'&narrow':''),{maxMs:6000});await wait(p,'window.fixtureReady===true');await afterPaint(p);await shot(p,label);
+    const f=await p.evaluate(`(()=>{const c=document.querySelector('#page-channel .channel-below-fold > .container'),cs=getComputedStyle(c),g=document.querySelector('.ch-person-main .ch-about-panels'),b=g.getBoundingClientRect(),kids=[...g.children],rs=kids.map(e=>e.getBoundingClientRect());
+     return {container:c.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight),count:kids.length,widthsOf:kids.map(e=>['sm','md','lg','full'].find(w=>e.classList.contains('ch-panel-w-'+w))).join(),grid:b.width,gap:parseFloat(getComputedStyle(g).columnGap)||0,
+      tops:rs.map(r=>r.top),bottoms:rs.map(r=>r.bottom),widths:rs.map(r=>r.width),inside:rs.every(r=>r.left>=b.left-1&&r.right<=b.right+1),gridSpill:g.scrollWidth-g.clientWidth,
+      panelSpill:kids.filter(e=>e.scrollWidth>e.clientWidth+1).length,beyond:Math.max(b.right-c.getBoundingClientRect().right,c.getBoundingClientRect().left-b.left)};})()`);
+    console.log(label,JSON.stringify(f));
+    assert.equal(f.widthsOf,'sm,sm,md',label+' two small panels and a medium one rendered');
+    assert.ok(f.inside&&f.gridSpill<=1&&f.panelSpill===0&&f.beyond<=1,label+' panels stay inside their grid and the content column '+JSON.stringify(f));
+    if(width>=1280){
+     assert.ok(f.container>640,label+' wide content column '+f.container);
+     assert.ok(Math.abs(f.tops[0]-f.tops[1])<=1&&f.widths.slice(0,2).every(w=>Math.abs(w-(f.grid-f.gap)/2)<=1)&&f.tops[2]>=f.bottoms[0]-1,label+' small panels side by side, half the grid each '+JSON.stringify(f));
+    }else{
+     assert.ok(f.container>560&&f.container<=640,label+' content column between 561 and 640 px '+f.container);
+     assert.ok(f.tops.every((t,i)=>!i||t>=f.bottoms[i-1]-1)&&f.widths.every(w=>Math.abs(w-f.grid)<=1),label+' stacked, each the full width '+JSON.stringify(f));
+    }
    }finally{await p.close();}
   }
   if(!captureOnly)for(const theme of ['light','black','custom']){
