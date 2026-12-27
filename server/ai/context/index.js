@@ -417,14 +417,15 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     if (heard.text) parts.push(`Heard on stream (last ${settings.hear_window_sec || 90}s, latest speech ${ago(heard.ageMs)}):\n${heard.text}`);
     else if (settings.hear_enabled && !heard.resting) parts.push('Heard on stream: (no speech in the last window)');
     if (heard.sounds.length) parts.push(`Sounds detected: ${heard.sounds.join(', ')}`);
-    if (seen.text) parts.push(`On screen (${ago(seen.ageMs)}): ${seen.text}${seen.tags.length ? ` [${seen.tags.join(', ')}]` : ''}`);
+    // The picture's slot stays addressable ('' when nothing is shown): bindScene puts the scene cue's live frame there.
+    const seenAt = parts.push(seen.text ? seenLine(seen) : '') - 1;
     if (mood) parts.push(`Site-wide chat mood: ${mood}`);
     parts.push(chat.text ? `New chat since last look:\n${chat.text}` : 'New chat since last look: (nothing new)');
     if (people.length) parts.push(`About the people in that chat:\n${people.join('\n')}`);
     if (threads.text) parts.push(`Open conversations:\n${threads.text}`);
     if (intents.length) parts.push(`Must handle now:\n${intents.map(i => `- ${i.text}`).join('\n')}`);
     parts.push(`Plan budget: mode ${mode}; up to ${linesAllowed} line(s) this pass${botShare != null ? `; bot-to-bot share so far ${Math.round(botShare * 100)}% (target ≤ ${Math.round((settings.bot_to_bot_ratio || 0) * 100)}%)` : ''}.`);
-    const text = parts.join('\n\n');
+    const text = parts.filter(Boolean).join('\n\n');
     const changeKey = hash([heard.text, seen.memoryId, chat.maxId, intents.map(i => i.text).join('|')].join(''));
     return {
         text, hash: changeKey, chatMaxId: chat.maxId,
@@ -433,7 +434,35 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
         chatLines: chat.lines, threads: threads.rows,
         // The senses whose text is in this tail: the run's "Nothing leaves this computer" fence refuses it once on.
         carries: carriedBy(heard, seen),
+        parts, seenAt,
     };
+}
+
+/** The tail's "On screen" line for a picture ({ text, tags, ageMs }); '' when it has no words and no tags. */
+function seenLine(seen) {
+    const tags = seen && Array.isArray(seen.tags) ? seen.tags : [];
+    if (!seen || (!seen.text && !tags.length)) return '';
+    if (!seen.text) return `On screen (${ago(seen.ageMs)}): [${tags.join(', ')}]`;
+    return `On screen (${ago(seen.ageMs)}): ${seen.text}${tags.length ? ` [${tags.join(', ')}]` : ''}`;
+}
+
+/**
+ * The tail with its picture bound to a scene cue (scene-moments.js): the latest memory by offset may be a cached
+ * thumbnail or a recording while the cue is the verified live frame that changed, so a reaction invited by the cue
+ * is asked about that frame, never about whatever row happens to be newest. Returns { text, carries }; the cue's
+ * words are vision, so 'see' is carried (the local-only fence refuses the run if it was switched on meanwhile).
+ */
+function bindScene(tail, cue, nowMs = Date.now()) {
+    const at = Number(cue && cue.at);
+    const line = seenLine({ text: clip(cue && cue.text, 300), tags: Array.isArray(cue && cue.tags) ? cue.tags.slice(0, 6) : [],
+        ageMs: Number.isFinite(at) ? Math.max(0, nowMs - at) : null });
+    const carries = [...new Set([...(tail.carries || ['hear', 'see']), 'see'])];
+    if (Array.isArray(tail.parts) && Number.isInteger(tail.seenAt) && tail.seenAt >= 0 && tail.seenAt < tail.parts.length) {
+        const parts = tail.parts.slice();
+        parts[tail.seenAt] = line;
+        return { text: parts.filter(Boolean).join('\n\n'), carries };
+    }
+    return { text: line ? `${tail.text}\n\n${line}` : tail.text, carries };
 }
 
 /** The senses a heardBlock / seenBlock pair put in a prompt (ai-run.js refuses them once the switch is on). */
@@ -468,4 +497,4 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, met
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, publicChannelUrl, volatileTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, publicChannelUrl, volatileTail, bindScene, seenLine, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };

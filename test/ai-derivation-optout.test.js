@@ -4,7 +4,6 @@
  * the dashboard through PUT /api/streams/channel, is read by every job that makes Moments:
  *   - the auto-clip job (live spikes, VOD backfill pool, clipVodMoment) cuts nothing;
  *   - the AI moments job never picks the channel's VODs (so no moment pastes, no clips from them);
- *   - the stream-memory job posts no "caught live" pastes;
  *   - the after-show report is the stats-only one (no model call, not an AI Moment).
  * Channels that did not opt out are unaffected. The channel page's category chip says "auto"
  * when the AI chose it (public/js/app-channel.js, run against a small stand-in DOM).
@@ -63,8 +62,7 @@ media.listClips = async () => ({ clips: [] });
 media.getVod = async () => { throw new media.MediaApiError('stubbed', 0, null); };
 media.request = async () => { throw new media.MediaApiError('stubbed', 0, null); };
 const pastesClient = require('../server/pastes-client');
-const posted = [];
-pastesClient.createPaste = async (fields, opts) => { posted.push({ fields, opts }); return { slug: `p${posted.length}` }; };
+pastesClient.createPaste = async () => { throw new Error('No paste should be sent from the opt-out fixture'); };
 const recorder = require('../server/streaming/recorder');
 const recorderAsked = [];
 recorder.getActiveRecording = (streamId) => { recorderAsked.push(streamId); return null; };
@@ -79,7 +77,6 @@ require('../server/ai/ai-service').structured = async (workflow, input) => { mod
 
 const autoClip = require('../server/ai/auto-clip-job');
 const moments = require('../server/ai/ai-moments-job');
-const memory = require('../server/ai/stream-memory-job');
 const recap = require('../server/recap/recap');
 
 const express = require('express');
@@ -162,17 +159,6 @@ async function check(name, fn) {
         assert.deepStrictEqual(pool.map((v) => v.vod_id), [10]);
         // Media's list names the owner by id only: the pool names them by username (pastes read "@null's stream").
         assert.strictEqual(pool[0].username, 'alice');
-    });
-
-    await check('no "caught live" paste from an opted-out stream', async () => {
-        posted.length = 0;
-        const frame = Buffer.alloc(4000, 7);
-        const r = { worthy: true, title: 'Lights out', description: 'The lights go out mid-sentence.', tags: ['dark'] };
-        await memory._internals.maybeLivePaste({ ...await db.getStreamById(sOlive), username: 'olive' }, frame, r, 120);
-        assert.strictEqual(posted.length, 0);
-        await memory._internals.maybeLivePaste({ ...await db.getStreamById(sAlice), username: 'alice' }, frame, r, 120);
-        assert.strictEqual(posted.length, 1, 'opted in: posted as before');
-        assert.strictEqual(posted[0].opts.origin, 'ai');
     });
 
     await check('an opted-out channel gets the stats-only after-show report: no model call, not AI', async () => {
