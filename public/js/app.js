@@ -141,6 +141,7 @@ function channelPath(username, managedStreamIdOrSlug = null) {
     once if the sized copy fails (Media answers 404 for an object it cannot resize). */
 function ovImgW(url, w) {
     const s = String(url || '');
+    if (/^\/api\/rundown\/e\/[1-9]\d{0,11}\/picture$/.test(s)) return `${s}?w=${w}`;
     return /^https:\/\/openvibe\.media\/o\/med_[0-9A-Za-z]+$/.test(s) ? `${s}?w=${w}` : s;
 }
 const OV_IMG_RETRY = 'if(this.dataset.full&&this.src!==this.dataset.full){this.src=this.dataset.full;return}';

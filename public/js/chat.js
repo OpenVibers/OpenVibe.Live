@@ -3825,7 +3825,12 @@ function _chatEventOf(m) {
     if ((meta && meta.rundown_episode) || rd) {
         const url = _chatEvSafeUrl((meta && meta.url) || (rd && rd[3]));
         if (!url) return null;
-        return { kind: 'rundown', id: m.id, name: rd ? rd[1] : 'A streamer', title: rd ? rd[2] : 'A new episode', url, at, key: `rundown:${url}` };
+        const episode = /^\/rundown\/e\/([1-9]\d{0,11})$/.exec(new URL(url).pathname);
+        const path = episode && `/api/rundown/e/${episode[1]}/picture`;
+        // Never take an image origin from chat. Older notices lack the field but name the same episode.
+        const picture = path && (!meta || ((meta.rundown_episode == null || String(meta.rundown_episode) === episode[1]) &&
+            (meta.picture_url == null || meta.picture_url === new URL(path, url).href))) ? path : null;
+        return { kind: 'rundown', picture, id: m.id, name: rd ? rd[1] : 'A streamer', title: rd ? rd[2] : 'A new episode', url, at, key: `rundown:${url}` };
     }
     const vod = text.match(_CHAT_EV_VOD_RE);
     if ((meta && meta.kind === 'vod_link') || vod) {
@@ -3857,6 +3862,8 @@ function _chatEvCss() {
 .chat-ev--live{--ev-ink:#fff;--ev:var(--live,#ef4444)}
 .chat-ev--rundown,.chat-ev--vod{border-radius:14px;padding:8px 8px 8px 8px;gap:0 10px}
 .chat-ev--rundown .chat-ev-icon,.chat-ev--vod .chat-ev-icon{width:34px;height:34px;border-radius:10px;font-size:.85rem}
+.chat-ev--rundown .chat-ev-icon--picture{width:72px;height:38px;overflow:hidden}
+.chat-ev-icon--picture img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;border-radius:inherit}
 .chat-ev--rundown .chat-ev-body,.chat-ev--vod .chat-ev-body{display:flex;flex-direction:column;gap:2px}
 .chat-ev--rundown .chat-ev-line,.chat-ev--vod .chat-ev-line{font-size:.75rem;color:var(--text-secondary,#a8b3c4)}
 .chat-ev--rundown .chat-ev-title,.chat-ev--vod .chat-ev-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal;overflow-wrap:anywhere;color:var(--text-primary,#e6edf7);font-weight:650;font-size:.86rem;line-height:1.28}
@@ -4242,7 +4249,20 @@ function renderChatEventCard(ev, opts = {}) {
     const icon = document.createElement('span');
     icon.className = 'chat-ev-icon';
     icon.setAttribute('aria-hidden', 'true');
-    if (ev.kind === 'rundown') icon.innerHTML = '<i class="fa-solid fa-newspaper"></i>';
+    if (ev.kind === 'rundown') {
+        icon.innerHTML = '<i class="fa-solid fa-newspaper" aria-hidden="true"></i>';
+        if (ev.picture) {
+            icon.classList.add('chat-ev-icon--picture');
+            icon.removeAttribute('aria-hidden');
+            const img = document.createElement('img');
+            img.alt = ev.title; img.width = 72; img.height = 38; img.loading = 'lazy'; img.decoding = 'async';
+            img.style.opacity = '0';
+            img.onload = () => { img.style.opacity = '1'; icon.firstElementChild.hidden = true; };
+            img.onerror = () => img.remove();
+            img.src = typeof ovImgW === 'function' ? ovImgW(ev.picture, 96) : ev.picture;
+            icon.appendChild(img);
+        }
+    }
     if (ev.kind === 'vod') icon.innerHTML = '<i class="fa-solid fa-film"></i>';
     // The streamer's own picture: by verified subject, else by the producer-stamped
     // username. A legacy row with neither keeps the live dot -- a display name is not

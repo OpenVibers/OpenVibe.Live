@@ -431,3 +431,9 @@ GIN index, English configuration). A streamer's name is matched by prefix, not b
 Only the plain front page, a single streamer's page and a single topic's page are indexable. Every filter
 combination and every search is `noindex,follow`, with a canonical to the nearest of those, so a crawler never gets
 an endless filter space.
+
+### Pictures in chat notices
+Live sends `metadata.picture_url` with its `rundown_episode` chat message. Chat and feed consumers can
+load that Live URL lazily at 72 px, falling back to the newspaper icon on error. It resolves again on
+each open, so a later illustration appears without editing the message; it never redirects to a
+non-OpenVibe address, and an episode no longer public returns no picture. Do not persist the redirect.
