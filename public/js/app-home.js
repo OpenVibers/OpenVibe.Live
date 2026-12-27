@@ -449,6 +449,12 @@ function _heroCountUp(el, target) {
     };
     requestAnimationFrame(step);
 }
+/* "Right now": the live numbers, and with nobody live what there is instead (home-hero-copy.js `now`, which the server's
+   first paint draws with too). Without that script, or an answer from before it, the live numbers alone as before. */
+function _heroNowSection(row, spark, quiet) {
+    if (window.OVHomeHeroCopy && OVHomeHeroCopy.now) return OVHomeHeroCopy.now.section(row, spark, quiet || null);
+    return `<section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${row}</div>${spark}</section>`;
+}
 function renderHeroStats(stats) {
     try { _renderHeroStats(stats); }
     catch (err) {
@@ -651,7 +657,7 @@ function _renderHeroStats(stats) {
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join('')}</div>${spark ? spark.html : ''}</section><section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
+        <div class="hero-stat-strip hsd">${_heroNowSection(['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join(''), spark ? spark.html : '', stats.quiet)}<section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
             <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
             <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
@@ -881,6 +887,8 @@ function _startHeroStatsLive() {
                 });
             }
             _markHeroChatStatsStale(wrap, outages);
+            // Somebody went live, or the last one ended: the panel turns in place, the same height either way.
+            if (window.OVHomeHeroCopy && OVHomeHeroCopy.now && d.quiet) OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet);
             // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
             // disclosure follow the same poll, not just the first render.
             const aiNow = Number(d.aiViewersNow) || 0;

@@ -1,4 +1,4 @@
-/* The public hero batch contract is shared by the API, first paint and hydration. */
+/* The public hero batch contract is shared by the API, first paint and hydration; so is the stat board's "Right now". */
 (function (root) {
     'use strict';
 
@@ -71,7 +71,62 @@
 
     const compactActivity = (text) => text.length > 31;
 
-    const api = { parse, activity, cleanActivities, compactActivity, clock, overdueHideMs };
+    /* "Right now" on the hero's stat board (`now`), drawn the same by the server's first paint (server/seo/pages.js) and
+       the browser's board (app-home.js). With nobody live (the owner, 12-27) it tells what there is instead of three
+       zeros: the last stream that ended, how many chatted today, the next scheduled stream. Both layers sit in one grid
+       cell, the hidden one inert, so the panel has the same height live and quiet and nothing moves when it turns. `q` is
+       server/home/quiet-now.js view(): its words are chosen there; without it (an answer from before it) the panel is the
+       live numbers alone, as before. */
+    const escHTML = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    const channel = (u) => (/^[a-z0-9_-]{1,64}$/i.test(String(u || '')) ? `/@${encodeURIComponent(u)}` : null);
+    const name = (x) => escHTML(x.display_name || x.username);
+    const isQuiet = (q) => !!q && q.live === 0;
+
+    /** The quiet layer: who was on last and Watch, the day's chat, and what comes next (else a way to go live). Names and
+     *  titles are no <b>: home-fx.js counts up every <b> on the board that reads as a number (a channel called "2024"). */
+    function quietHTML(q, hidden) {
+        const last = q.last && channel(q.last.username) && q.last.when ? q.last : null;
+        const next = q.next && channel(q.next.username) && q.next.when ? q.next : null;
+        const chatted = Number.isSafeInteger(q.chatted) && q.chatted > 0 ? q.chatted : 0;
+        const ended = last ? (last.when.ago ? `<time datetime="${escHTML(last.when.iso)}" data-ovk-ago>${escHTML(last.when.text)}</time>`
+            : `${last.when.text === 'Yesterday' ? '' : 'on '}<time datetime="${escHTML(last.when.iso)}">${escHTML(last.when.text === 'Yesterday' ? 'yesterday' : last.when.text)}</time>`) : '';
+        const lead = `<p class="hsd-q-lead">Nobody is live${chatted ? ` · <b>${chatted.toLocaleString('en-US')}</b> chatted today` : ''}</p>`;
+        const card = last ? `<a class="hsd-q-last" href="${channel(last.username)}"><span class="hsd-q-who"><span class="hsd-q-em">${name(last)}</span>${last.title ? `<span class="hsd-q-title">${escHTML(last.title)}</span>` : ''}</span><small class="hsd-q-when">Ended ${ended}</small><span class="hsd-q-watch"><i class="fa-solid fa-play" aria-hidden="true"></i>Watch</span></a>` : '';
+        const after = next ? `<a class="hsd-q-next" href="${channel(next.username)}/agents"><i class="fa-regular fa-clock" aria-hidden="true"></i><span>Next: <span class="hsd-q-em">${next.title ? escHTML(next.title) : name(next)}</span>${next.title ? ` · ${name(next)}` : ''} · <time datetime="${escHTML(next.when.iso)}">${escHTML(next.when.text)}</time></span></a>`
+            : last ? '' : '<a class="hsd-q-next" href="/broadcast"><i class="fa-solid fa-tower-broadcast" aria-hidden="true"></i><span>Be the first on air: <span class="hsd-q-em">Go live</span></span></a>';
+        return `<div class="hsd-quiet"${hidden ? ' aria-hidden="true" inert' : ''}>${lead}${card}${after}</div>`;
+    }
+
+    /** The whole "Right now" section: the live numbers (`row`, their chips) and the quiet layer, then the viewers line. */
+    function section(row, spark, q) {
+        const head = '<h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3>';
+        if (!q) return `<section class="hsd-now" aria-label="Right now">${head}<div class="hsd-now-row">${row}</div>${spark || ''}</section>`;
+        const quiet = isQuiet(q);
+        return `<section class="hsd-now" aria-label="Right now"${quiet ? ' data-quiet' : ''}>${head}<div class="hsd-now-stack"><div class="hsd-now-row"${quiet ? ' aria-hidden="true" inert' : ''}>${row}</div>${quietHTML(q, !quiet)}</div>${spark || ''}</section>`;
+    }
+
+    /** In the page: turn a drawn section to what a newer answer says (live or quiet), in place, with no change of size. */
+    function apply(el, q) {
+        const stack = el && q ? el.querySelector('.hsd-now-stack') : null;
+        if (!stack) return false;
+        const quiet = isQuiet(q);
+        const row = stack.querySelector('.hsd-now-row');
+        const old = stack.querySelector('.hsd-quiet');
+        // Drawn again only when the words change (the page's serialisation of the layer differs from the markup).
+        const html = quietHTML(q, !quiet);
+        if (!old || stack._ovQuiet !== html) {
+            if (old) old.outerHTML = html; else stack.insertAdjacentHTML('beforeend', html);
+            stack._ovQuiet = html;
+            if (root.OpenVibeKitWeb && typeof root.OpenVibeKitWeb.enhance === 'function') { try { root.OpenVibeKitWeb.enhance(stack); } catch { /* the time stays as drawn */ } }
+        }
+        if (row) { row.toggleAttribute('inert', quiet); if (quiet) row.setAttribute('aria-hidden', 'true'); else row.removeAttribute('aria-hidden'); }
+        el.toggleAttribute('data-quiet', quiet);
+        return true;
+    }
+
+    const now = { section, quietHTML, apply, isQuiet };
+
+    const api = { parse, activity, cleanActivities, compactActivity, clock, overdueHideMs, now };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.OVHomeHeroCopy = api;
 })(typeof window !== 'undefined' ? window : globalThis);
