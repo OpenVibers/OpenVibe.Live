@@ -158,7 +158,7 @@ async function loadRewardsPanel() {
         _applyChannelPointsBranding(data.config);
 
         const html = !rewards.length
-            ? '<p class="muted" style="padding:8px">No rewards configured for this channel</p>'
+            ? '<p class="rewards-empty">No rewards on this channel yet</p>'
             : rewards.map(r => {
                 const safeId = parseInt(r.id) || 0;
                 const safeCost = parseInt(r.cost) || 0;
