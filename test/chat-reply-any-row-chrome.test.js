@@ -117,6 +117,8 @@ async function touchRow(p, sel, hold = false) {
         await p.evaluate(`(() => {document.activeElement.blur(); ${expr}.scrollIntoView({block:'center',behavior:'instant'});})()`);
         await p.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
         const point=await p.evaluate(`(() => {const row=${expr},r=row.getBoundingClientRect();for(const dx of [20,35,60,90,110]){const x=r.left+dx,y=r.top+r.height/2,t=document.elementFromPoint(x,y);if(t&&row.contains(t)&&!t.closest('button,input,textarea,summary,.chat-user,.chat-name'))return{x,y};}return null;})()`);
+        // A slow machine can still be laying the list out here: measure again, and only the last try decides.
+        if(!point&&attempt<3) { await new Promise(r=>setTimeout(r,250)); continue; }
         assert.ok(point,sel+' reachable touch row');
         await p.evaluate(`(() => {window.__replyTouchStarted=null;const expected=${expr};document.addEventListener('touchstart',e=>{window.__replyTouchStarted=expected.contains(e.target);},{capture:true,once:true});})()`);
         await p.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
