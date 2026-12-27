@@ -39,7 +39,7 @@ const fixture=(kind,live,owner,theme,narrow)=>{
    {kind:'kick',name:'Kick',handle:'fixture',url:'https://example.invalid/kick',icon:'fa-solid fa-k',color:'#53fc18'},
    {kind:'openvibe',name:'OpenVibe',handle:'fixture',url:'https://example.invalid/profile',icon:'fa-solid fa-user',color:'#3b82f6'}
  ];
- const channel={username:'fixture',display_name:rich?'River & Friends':ordinary?'Little Studio':'New Channel',bio:rich?'We build useful things, talk about art, and try different games. Come say hello!':ordinary?'Sometimes I stream games.':'',panels:rich?[{type:'info',title:'The studio',body:'A place to make and share things.',width:'full'}]:[],social_links:rich?social:ordinary?[social[0]]:[],follower_count:rich?243:ordinary?8:0,created_at:'2026-01-01',viewer_can_edit_about:owner,avatar_url:total?'/face.svg':null,category:rich?'Creative':ordinary?'Games':null,total_duration_seconds:rich?126000:undefined};
+ const channel={username:'fixture',display_name:rich?'River & Friends':ordinary?'Little Studio':'New Channel',bio:rich?'We build useful things, talk about art, and try different games. Come say hello!':ordinary?'Sometimes I stream games.':'',panels:rich?[{type:'info',title:'The studio',body:'A place to make and share things.',width:'full'},{type:'info',title:'Small one',body:'First.',width:'sm'},{type:'info',title:'Small two',body:'Second.',width:'sm'}]:[],social_links:rich?social:ordinary?[social[0]]:[],follower_count:rich?243:ordinary?8:0,created_at:'2026-01-01',viewer_can_edit_about:owner,avatar_url:total?'/face.svg':null,category:rich?'Creative':ordinary?'Games':null,total_duration_seconds:rich?126000:undefined};
  const streams=live?[{id:999,is_live:true,title:'Making a table',started_at:date}]:[];
  const extraClips=rich?media(3,'Next clip').map((x,i)=>({...x,id:1000+i})):[];
  const data={channel,streams,vods,vodTotal:vods.length,clipsOfTotal:clips.length+extraClips.length,aiClipsTotal:ai.length,clipsTakenTotal:taken.length,pasteTotal:total?2:0,aiEventTotal:0,last_session:total?{title:'A little project',ended_at:date,duration_seconds:5100}:null};
@@ -169,6 +169,17 @@ function balancedBioDestination() {
       assert.deepEqual(spill,[],label+' words inside their buttons');
       const near=await p.evaluate(`(()=>{const r=[...document.querySelectorAll('.ch-person-identity > *')].filter(e=>e.offsetWidth).map(e=>e.getBoundingClientRect());return r.some((a,i)=>r.some((b,j)=>j>i&&a.right>b.left-3&&b.right>a.left-3&&a.bottom>b.top+2&&b.bottom>a.top+2))})()`);
       assert.equal(near,false,label+' name and handle apart');
+      if(kind==='rich'){
+        // Two small panels share a row while the column is wide, and stand one under the other, full width, at 640 px and less.
+        const panels=async()=>p.evaluate(`(()=>{const g=document.querySelector('.ch-about-panels'),w=g.getBoundingClientRect().width,r=[...g.querySelectorAll('.ch-panel-w-sm')].map(e=>e.getBoundingClientRect());return{n:r.length,share:r.map(x=>Math.round(x.width/w*100)),row:Math.abs(r[0].top-r[1].top)<2,over:g.scrollWidth-g.clientWidth,room:document.querySelector('.channel-below-fold > .container').getBoundingClientRect().width}})()`);
+        const check=(m,at)=>{assert.equal(m.n,2,at);assert.ok(m.over<=1,at+' panels inside their column');assert.equal(m.row,m.room>640,at+' '+JSON.stringify(m));assert.ok(m.share.every(n=>m.room>640?n>=45&&n<=50:n>=99),at+' '+JSON.stringify(m));};
+        check(await panels(),label);
+        if(width===768){
+          await p.evaluate("document.querySelector('.channel-below-fold > .container').style.width='600px'");await afterPaint(p);
+          const m=await panels();assert.ok(m.room<=640,label+' narrowed');check(m,label+' at 600');
+          await p.evaluate("document.querySelector('.channel-below-fold > .container').style.width=''");await afterPaint(p);
+        }
+      }
     }
     if(!captureOnly){assert.ok(facts.person,label+' person card');assert.ok(facts.overflow<=1,label+' page no horizontal overflow');assert.equal(facts.owners,0,label+' no visitor management');assert.equal(facts.tabTaken,false);assert.ok(facts.buttons.every(n=>n>=43.99));if(kind==='rich'){assert.equal(facts.links,2);assert.equal(facts.tiles,12);assert.ok(await p.evaluate(`(()=>{const strip=document.querySelector('.ch-collection-strip'),link=document.querySelector('.ch-collection-all'),r=strip.getBoundingClientRect(),a=link.getBoundingClientRect();return link.textContent==='58 items' && link.scrollWidth<=link.clientWidth+1 && a.left-r.right<16 && [...strip.children].every(t=>t.title&&t.getAttribute('aria-label')) && !document.querySelector('.ch-elsewhere-count:not([hidden])')?.textContent.includes('0 followers');})()`),'adjacent whole-shelf link, real count, named items, no 0 metric');}if(width===390)assert.ok(facts.columns[0]<facts.columns[1],'person first on phone');else if(width>=1280)assert.ok(Math.abs(facts.columns[0]-facts.columns[1])<2&&facts.columns[2]>=facts.columns[3]*.42,'two useful columns');if(kind==='empty')assert.ok(facts.tabs.includes('videos')===live&&!facts.tabs.includes('clips')&&!facts.tabs.includes('pastes'),'empty visitor omits empty tabs');}
     if(kind==='rich'){
