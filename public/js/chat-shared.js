@@ -339,6 +339,8 @@
         const name = String(m.username || '');
         return name.startsWith('anon') || _GUEST_LABEL.test(name);
     }
+    // A guest label itself (Guest-7Q4KM), not an anon id: the name for one room today.
+    const isGuestLabel = (name) => typeof name === 'string' && _GUEST_LABEL.test(name);
     // Platform → Font Awesome badge (brand icon where one exists, styled letter otherwise).
     function relayPlatformBadge(platform) {
         const p = String(platform || '').toLowerCase();
@@ -594,6 +596,7 @@
         viewEarlierVersions,
         parseRelayUsername,
         isGuestLine,
+        isGuestLabel,
         relayPlatformBadge,
         badgeHTML: _badgeHTML,
     };

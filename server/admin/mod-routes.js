@@ -518,7 +518,10 @@ router.post('/delete-user-messages', async (req, res) => {
             // A line of an offline channel's chat (no stream, one channel): Chat deletes a guest's lines in one stream
             // or everywhere, never in one channel, so Delete all there would erase the guest's lines in every stream.
             // Refused; its lines can be deleted one by one. (A channel Chat did not say is read as one: refused too.)
-            if (!line.stream_id && line.channel_user_id !== null) {
+            // So is a line said in no room (a forwarded Global line) clicked on an offline channel's page, which names
+            // that channel (channel_user_id) and no stream: the delete would reach every stream, not that chat.
+            const viewedChannel = !stream_id && req.body.channel_user_id != null && req.body.channel_user_id !== '';
+            if (!line.stream_id && (line.channel_user_id !== null || viewedChannel)) {
                 return res.status(409).json({ error: `Delete all for ${label} cannot be kept to this channel's chat: delete its lines one by one` });
             }
             anonId = line.anon_id;

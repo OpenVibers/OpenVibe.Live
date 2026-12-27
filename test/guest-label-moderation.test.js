@@ -81,11 +81,11 @@ assert.ok(!sandbox.window.OpenVibeChat.buildUserMenu({ kind: 'anon', username: '
     'no room given: no data-room, the actions use the room on screen');
 
 // The actions send it: Admin Tools, Ban from site, Ban from stream and Delete all, viewing stream 42 on a line from 77.
-const clientCalls = [], removedIds = [], removedNames = [];
+const clientCalls = [], removedIds = [], removedNames = [], toasts = [], confirms = [];
 let apiReply = { current_ip: null, count: 0 };
 const actionCtx = {
-    chatStreamId: 42, currentUser: { capabilities: { moderate_global: true } },
-    dismissContextMenu() {}, closeModal() {}, confirm: () => true, toast() {}, esc: String, renderAdminToolsAnon() {},
+    chatStreamId: 42, chatChannelUserId: null, currentUser: { capabilities: { moderate_global: true } }, OpenVibeChat: sandbox.window.OpenVibeChat,
+    dismissContextMenu() {}, closeModal() {}, confirm: (q) => { confirms.push(q); return true; }, toast: (m, kind) => { toasts.push([m, kind]); }, esc: String, renderAdminToolsAnon() {},
     removeUserMessagesFromDom(o) { removedNames.push(o); }, removeMessagesFromDom(ids) { removedIds.push(ids); },
     document: { getElementById: () => ({ classList: { add() {} }, querySelector: () => ({}), set innerHTML(v) {} }) },
     api: (p, o) => { clientCalls.push({ path: p, body: o && o.body }); return Promise.resolve(apiReply); },
@@ -405,6 +405,32 @@ vm.runInContext([roomOrSrc, anonIpSrc, fnSrc('async function ctxAdminTools(usern
         r = await call('/api/mod/delete-user-messages', gmod, clientCalls[1].body);
         assert.strictEqual(r.status, 409, r.text);
         assert.strictEqual(moderated.length, 0, 'nothing is deleted anywhere');
+
+        // 10. An offline channel's page (no stream, host1's channel) shows Global chat too (_syncGlobalFeed). Delete all
+        // by a label on a forwarded Global line, or on the channel's own line, has no stream to keep it in: the page
+        // refuses before the confirmation and sends nothing, so the guest's lines in every stream stay up.
+        assert.strictEqual(sandbox.window.OpenVibeChat.isGuestLabel('guest-pp3qr'), true);
+        assert.strictEqual(sandbox.window.OpenVibeChat.isGuestLabel('anon9'), false, 'an anon id is not a label');
+        actionCtx.chatStreamId = null;
+        actionCtx.chatChannelUserId = host1;
+        clientCalls.length = 0; toasts.length = 0; confirms.length = 0;
+        actionCtx.ctxDeleteAllAnonMessages('Guest-PP3QR', '', '170');   // the forwarded Global line
+        actionCtx.ctxDeleteAllAnonMessages('Guest-PP3QR', '', '175');   // the channel's own line
+        assert.deepStrictEqual(clientCalls, [], 'nothing is sent');
+        assert.deepStrictEqual(confirms, [], 'no global confirmation is shown');
+        assert.deepStrictEqual(toasts, [["Delete all for Guest-PP3QR cannot be kept to this channel's chat: delete its lines one by one", 'error'],
+            ["Delete all for Guest-PP3QR cannot be kept to this channel's chat: delete its lines one by one", 'error']]);
+        // An anon id there is as before (Chat's own anon id, the global confirmation), and the page names the channel.
+        actionCtx.ctxDeleteAllAnonMessages('anon9', '');
+        assert.deepStrictEqual(clientCalls.map((c) => JSON.parse(JSON.stringify(c.body))), [{ anon_id: 'anon9', channel_user_id: String(host1) }]);
+        assert.strictEqual(confirms.length, 1);
+        // The server refuses it too when the page names the channel it shows: a Global line there is no stream's.
+        r = await call('/api/mod/delete-user-messages', gmod, { anon_id: 'Guest-PP3QR', message_id: '170', channel_user_id: String(host1) });
+        assert.strictEqual(r.status, 409, r.text);
+        assert.strictEqual(r.json.error, "Delete all for Guest-PP3QR cannot be kept to this channel's chat: delete its lines one by one");
+        assert.ok(!r.text.includes('anon9'));
+        assert.strictEqual(moderated.length, 0, "nothing is deleted in any stream");
+        actionCtx.chatChannelUserId = null;
         console.log('guest-label-moderation: ok');
     } finally {
         server.close();

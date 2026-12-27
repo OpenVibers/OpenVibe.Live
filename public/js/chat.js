@@ -6038,14 +6038,22 @@ function ctxDeleteAllUserMessages(userId) {
 function ctxDeleteAllAnonMessages(anonId, room, msgId) {
     dismissContextMenu();
     if (!anonId) return;
-    const scope = currentUser?.capabilities?.moderate_global ? 'globally' : 'from this stream';
-    if (!confirm(`Delete ALL messages from ${anonId} ${scope}?`)) return;
-    const body = { anon_id: anonId };
     // The clicked line's room; a line said in no stream room (a forwarded Global line) keeps the room on screen, as
     // before: a global mod's Delete all is never widened to every stream by the line it was clicked on. (A guest label
     // on such a line is refused by the server: its line is not this room's.)
     const streamId = room ? String(room) : _roomOr(undefined);
+    // An offline channel's chat has no stream to send, and Chat deletes a guest's lines in one stream or everywhere,
+    // never in one channel: Delete all by a guest label there (on the channel's line or a forwarded Global one) would
+    // erase that guest's lines in every stream. Refused before the confirmation; its lines go one by one.
+    const offlineChannel = !streamId && chatChannelUserId ? String(chatChannelUserId) : '';
+    if (offlineChannel && OpenVibeChat.isGuestLabel(anonId)) {
+        return toast(`Delete all for ${anonId} cannot be kept to this channel's chat: delete its lines one by one`, 'error');
+    }
+    const scope = currentUser?.capabilities?.moderate_global ? 'globally' : 'from this stream';
+    if (!confirm(`Delete ALL messages from ${anonId} ${scope}?`)) return;
+    const body = { anon_id: anonId };
     if (streamId) body.stream_id = streamId;
+    else if (offlineChannel) body.channel_user_id = offlineChannel;   // the room on screen, so the server can refuse too
     if (msgId) body.message_id = msgId;   // a guest label's messages are its line's author's
     // The page takes down the lines Chat deleted (their ids), never every line showing this name: a label can be two
     // guests' at once, or another's after its holder left.
