@@ -1915,52 +1915,6 @@ function openHomeFeed() {
     location.href = 'https://openvibe.network/feed';
 }
 
-function _homeFeedMount(feed, glimpse, viewerKey) {
-    const el = document.createElement('div');
-    const entry = { el, viewerKey, until: Infinity, ready: null };
-    entry.ready = new Promise((resolve) => {
-        let observer, timer, ended = false;
-        const finish = (ready) => {
-            if (ended) return;
-            ended = true;
-            observer?.disconnect(); clearTimeout(timer);
-            entry.until = Date.now() + (ready ? HOME_FEED_RECENT_MS : 0);
-            resolve(ready);
-        };
-        const check = () => {
-            if (el.querySelector('.ovfd-glimpse-more')) { finish(true); return; }
-            // Shared leaves its partial page in place when a later page fails. Keep the actual
-            // Shared cards (not copies) and their actions, plus Live's usual way into the full feed.
-            const tail = el.querySelector('.ovfd-more > .ovh-note');
-            if (!tail) return;
-            const cards = el.querySelector('.ovfd-list')?.children.length;
-            if (!cards) { finish(false); return; }
-            const button = document.createElement('button');
-            button.className = 'ovfd-glimpse-more'; button.type = 'button'; button.textContent = 'Open the feed';
-            button.addEventListener('click', openHomeFeed); tail.replaceWith(button);
-            finish(true);
-        };
-        // The pinned Shared feed owns its transport and may finish late. Its one instance only
-        // writes to this private mount. After the deadline that element can never rejoin the page.
-        timer = setTimeout(() => finish(false), HOME_FEED_TIMEOUT_MS);
-        try {
-            if (typeof MutationObserver === 'function') { observer = new MutationObserver(check); observer.observe(el, { childList: true, subtree: true }); }
-            const nav = window.OpenVibeNavbar;
-            feed(el, {
-                glimpse, moreLabel: 'Open the feed', onMore: openHomeFeed, feedMissing: () => finish(false),
-                // The homepage already displays the public counts; the menu owns its preview-view beacons.
-                views: false,
-                get user() { return viewerKey && _homeFeedViewerKey() === viewerKey ? currentUser : null; },
-                get token() { return viewerKey && _homeFeedViewerKey() === viewerKey ? nav?.token?.() : null; },
-                sibling: (file) => nav?.sibling?.(file) || ov.url('/shared/' + file),
-                mountIcons: (box) => window.OpenVibeIcons?.mount?.(box),
-            });
-            check();
-        } catch { finish(false); }
-    });
-    return entry;
-}
-
 function _homeFeedViewerKey() {
     const p = typeof currentUser !== 'undefined' ? currentUser : null;
     return p && !p.is_anon ? String(p.subject_id || p.id || '') : '';
@@ -1995,7 +1949,7 @@ function loadHomeFeedGlimpse() {
         let scriptDeadline;
         try {
             // The menu may already have loaded this exact Shared module; don't ask for it again.
-            if (!window.OpenVibeHome?.glimpse) {
+            if (!window.OpenVibeHome?.glimpse || typeof _homeFeedPlace !== 'function') {
                 await Promise.race([
                     ov.load('homeFeedGlimpse'),
                     new Promise((_, reject) => { scriptDeadline = scope.timeout(() => reject(new Error('Shared feed did not load')), HOME_FEED_TIMEOUT_MS); }),

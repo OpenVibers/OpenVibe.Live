@@ -97,7 +97,7 @@ const head = [
 const markup = '<!doctype html><html data-theme-mode="dark"><head>' + head.join('') + '</head><body>' +
     '<main id="page-home" class="page active"><div class="container"><div style="height:2100px"></div>' +
     section + '</div></main><button id="openvibe-login-btn" hidden>Sign in</button><script src="/fixture.js"></script></body></html>';
-const localAssets = new Set(['/css/style.css', '/css/features/home.css', '/js/ov-loader.js', '/js/app-home.js']);
+const localAssets = new Set(['/css/style.css', '/css/features/home.css', '/js/ov-loader.js', '/js/app-home.js', '/js/home-feed-layout.js']);
 const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://test');
     const p = url.pathname;

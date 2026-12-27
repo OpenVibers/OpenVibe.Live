@@ -1719,6 +1719,115 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
     .home-feed-glimpse-list .ovfd-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
 }
 
+/* The Shared post and its nested card each use an implicit grid: when one
+   deal list grows the row, the other grids stretch their tracks (including
+   the header and action row). Live owns only the home glimpse's frame. */
+#page-home .home-feed-glimpse .ovfd-list { align-items: stretch; gap: 14px; }
+#page-home .home-feed-glimpse .ovfd-post {
+    display: flex; flex-direction: column; align-items: stretch; min-width: 0;
+    min-height: 280px; border-radius: 18px;
+    transition: transform .25s ease, box-shadow .25s ease;
+}
+#page-home .home-feed-glimpse .ovfd-post > .ovfd-card {
+    --ovfd-px: 14px;
+    display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start;
+    flex: 1 1 auto; min-width: 0; min-height: 0; gap: 10px;
+    padding: 14px var(--ovfd-px) 10px;
+}
+#page-home .home-feed-glimpse .ovfd-post > :is(.ovfd-act,.ovfd-update) {
+    flex: 1 1 auto; align-content: start; align-items: start;
+}
+#page-home .home-feed-glimpse .ovfd-card > .ovfd-head {
+    position: relative; align-items: flex-start; flex: none; gap: 10px;
+    min-height: 83px;
+}
+#page-home .home-feed-glimpse .ovfd-who { min-width: 0; flex: 1; align-content: start; }
+#page-home .home-feed-glimpse .ovfd-who > b {
+    font-size: 16px; font-weight: 750; line-height: 1.22; white-space: normal;
+    overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+#page-home .home-feed-glimpse .ovfd-card:not(.is-coupon) .ovfd-title {
+    font-size: 16px; line-height: 1.3; -webkit-line-clamp: 2;
+}
+#page-home .home-feed-glimpse .ovfd-who small {
+    flex-wrap: nowrap; white-space: nowrap; font-size: 12px; gap: 4px; line-height: 18px;
+    overflow: visible; min-width: 0;
+}
+#page-home .home-feed-glimpse .ovfd-who small .ovfd-mp { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#page-home .home-feed-glimpse .ovfd-who small .ovfd-mp:has(.ovfd-sitename) { display: inline; overflow-wrap: normal; }
+#page-home .home-feed-glimpse .ovfd-who small .ovfd-mp:has(.ovfd-sitename) + .ovfd-sep { display: inline; }
+#page-home .home-feed-glimpse .ovfd-head .ovfd-line {
+    position: absolute; inset-inline-start: 52px; top: 62px; margin: 0;
+    display: block; max-width: calc(100% - 52px); overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; font-size: 11.5px; line-height: 16px; box-sizing: border-box;
+}
+#page-home .home-feed-glimpse .ovfd-head .ovfd-line::before { display: inline-block; margin-inline-end: 4px; }
+#page-home .home-feed-glimpse .ovfd-post > .ovfd-acts {
+    flex: none; margin-top: auto; padding-block: 3px 4px; align-items: center;
+}
+#page-home .home-feed-glimpse .ovfd-post > .ovfd-acts .ovfd-act-b { min-width: 44px; min-height: 44px; padding-inline: 4px; gap: 4px; }
+
+/* Quote-like text cards get the space left by the taller row, rather than
+   making a line-clamped grid track taller. The padding keeps a whole short
+   text out of the soft fade; only overflowing lines reach it. Coupon terms
+   are excluded: their restrictions must remain readable as Shared intends. */
+#page-home .home-feed-glimpse .ovfd-card:not(.is-coupon):has(> .ovfd-text):not(:has(> :is(.ovfd-media,.ovfd-reel,.ovfd-group,.ovfd-stat,.ovfd-pulse-grid))) > .ovfd-head .ovfd-who > b {
+    font-size: 18px; line-height: 1.18;
+}
+#page-home .home-feed-glimpse .ovfd-card:not(.is-coupon):has(> .ovfd-text):not(:has(> :is(.ovfd-media,.ovfd-reel,.ovfd-group,.ovfd-stat,.ovfd-pulse-grid))) > .ovfd-title { font-size: 18px; }
+#page-home .home-feed-glimpse .ovfd-card:not(.is-coupon):has(> .ovfd-text):not(:has(> :is(.ovfd-media,.ovfd-reel,.ovfd-group,.ovfd-stat,.ovfd-pulse-grid))) > .ovfd-text {
+    flex: 1 1 0; min-height: 112px; contain: size; margin: 0;
+    display: block; -webkit-line-clamp: unset; overflow: hidden; overflow-wrap: anywhere;
+    box-sizing: border-box; padding: 12px 11px 21px; border-inline-start: 3px solid var(--home-fg-site, var(--accent));
+    border-radius: 0 12px 12px 0; font-size: 15px; line-height: 1.5; color: var(--text-primary);
+    background: color-mix(in srgb, var(--home-fg-site, var(--accent)) 7%, transparent);
+    mask-image: linear-gradient(#000 calc(100% - 21px), transparent);
+}
+#page-home .home-feed-glimpse .ovfd-card > :is(.ovfd-media,.ovfd-reel) { flex: none; }
+#page-home .home-feed-glimpse .ovfd-card > .ovfd-media {
+    width: 100%; min-height: 136px; margin: 0; border-radius: 12px;
+}
+#page-home .home-feed-glimpse .ovfd-group.is-deals { gap: 5px; }
+#page-home .home-feed-glimpse .ovfd-group.is-deals:not(.is-coupons) {
+    --home-fg-deal-tracks: repeat(var(--home-fg-deal-rows, 4), minmax(62px, 1fr));
+    grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--home-fg-deal-tracks);
+}
+#page-home .home-feed-glimpse .ovfd-group.is-deals:not(.is-coupons):has(> .ovfd-group-sum) { grid-template-rows: auto var(--home-fg-deal-tracks); }
+#page-home .home-feed-glimpse .ovfd-group.is-deals:not(.is-coupons):has(> .ovfd-group-more) { grid-template-rows: var(--home-fg-deal-tracks) auto; }
+#page-home .home-feed-glimpse .ovfd-group.is-deals:not(.is-coupons):has(> .ovfd-group-sum):has(> .ovfd-group-more) { grid-template-rows: auto var(--home-fg-deal-tracks) auto; }
+#page-home .home-feed-glimpse .ovfd-group.is-deals .ovfd-group-i { min-height: 62px; box-sizing: border-box; gap: 8px; padding: 7px; }
+#page-home .home-feed-glimpse .ovfd-group.is-deals .ovfd-group-i img,
+#page-home .home-feed-glimpse .ovfd-group-ph.is-deal { width: 46px; height: 46px; }
+#page-home .home-feed-glimpse .ovfd-pulse-grid { display: grid; grid-template-columns: minmax(0,1fr); gap: 5px; }
+#page-home .home-feed-glimpse .ovfd-pulse-c {
+    display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+    grid-template-rows: 1fr 1fr; align-items: center; column-gap: 7px; row-gap: 1px;
+    min-width: 0; min-height: 58px; height: 58px; box-sizing: border-box; padding: 7px 8px;
+}
+#page-home .home-feed-glimpse .ovfd-pulse-c .ovfd-pulse-n { grid-column: 1; grid-row: 1 / -1; font-size: 22px; text-align: start; }
+#page-home .home-feed-glimpse .ovfd-pulse-c .ovfd-pulse-h { grid-column: 2; grid-row: 1; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#page-home .home-feed-glimpse .ovfd-pulse-c .ovfd-pulse-l { grid-column: 2; grid-row: 2; font-size: 12px; -webkit-line-clamp: 2; align-self: start; }
+#page-home .home-feed-glimpse .ovfd-pulse-c .ovfd-trend { grid-column: 3; grid-row: 1 / -1; justify-self: end; white-space: nowrap; padding-inline: 5px; }
+#page-home .home-feed-glimpse .ovfd-stat { grid-template-columns: auto minmax(0,1fr) auto; align-items: center; }
+#page-home .home-feed-glimpse .ovfd-stat-n { grid-column: 1; grid-row: 1 / span 2; font-size: 30px; }
+#page-home .home-feed-glimpse .ovfd-stat-l { grid-column: 2; grid-row: 1; }
+#page-home .home-feed-glimpse .ovfd-stat > .ovfd-trend { grid-column: 3; grid-row: 1 / span 2; justify-self: end; white-space: nowrap; }
+#page-home .home-feed-glimpse .ovfd-stat-was { grid-column: 2; grid-row: 2; }
+#page-home .home-feed-glimpse .is-ready .ovfd-post { animation: homeFeedCardIn .36s ease-out backwards; }
+@keyframes homeFeedCardIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+@media (hover: hover) { #page-home .home-feed-glimpse .ovfd-post:hover { transform: translateY(-3px); } }
+#page-home .home-feed-glimpse .ovfd-post:has(:focus-visible) { transform: translateY(-3px); outline: 2px solid var(--accent); outline-offset: 2px; }
+@keyframes homeFeedCardCalm { from { opacity: .75; } to { opacity: 1; } }
+html[data-ov-motion=reduced] #page-home .home-feed-glimpse .is-ready .ovfd-post { animation: homeFeedCardCalm .2s ease-out backwards; transition: transform .18s, box-shadow .18s; }
+@media (hover: hover) { html[data-ov-motion=reduced] #page-home .home-feed-glimpse .ovfd-post:hover { transform: translateY(-1px); } }
+html[data-ov-motion=reduced] #page-home .home-feed-glimpse .ovfd-post:has(:focus-visible) { transform: translateY(-1px); }
+html[data-ov-motion=off] #page-home .home-feed-glimpse .is-ready .ovfd-post,
+html[data-ov-motion=off] #page-home .home-feed-glimpse .ovfd-post:is(:hover,:focus-within) { animation: none; transition: none; transform: none; }
+@media (prefers-reduced-motion: reduce) {
+    html:not([data-ov-motion]) #page-home .home-feed-glimpse .is-ready .ovfd-post,
+    html:not([data-ov-motion]) #page-home .home-feed-glimpse .ovfd-post:is(:hover,:focus-within) { animation: none; transition: none; transform: none; }
+}
+
 /* The go-live pill in the "No one is streaming" panel, at first paint (2026-11-28). The server draws that panel when no
    one is live (server/seo/pages.js _liveGrid), and home-tour.css, which styles the pill, loads without blocking: without
    its size the panel grew 20-25 px when that file landed and moved everything under it. These are home-tour.css's own
