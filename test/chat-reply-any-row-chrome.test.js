@@ -90,13 +90,23 @@ async function mouseRow(p,sel) {
             assert.ok(pt.hit,sel+' button hit target '+JSON.stringify(pt));
         });
         await p.send('Input.dispatchMouseEvent',{type:'mouseMoved',x:pt.x,y:pt.y});
-        await p.evaluate(`(() => {window.__replyMouseStarted=null;const b=${expr}.querySelector(':scope > .chat-msg-actions .chat-reply-btn');document.addEventListener('mousedown',e=>{window.__replyMouseStarted=b.contains(e.target);if(!window.__replyMouseStarted)e.preventDefault();},{capture:true,once:true});})()`);
-        await p.send('Input.dispatchMouseEvent',{type:'mousePressed',x:pt.x,y:pt.y,button:'left',clickCount:1});
-        await h.eventually(async()=>assert.notEqual(await p.evaluate('window.__replyMouseStarted'),null,sel+' browser delivered mouse press'));
-        const hit=await p.evaluate('window.__replyMouseStarted');
-        if(!hit) await p.evaluate("document.addEventListener('click',e=>{e.preventDefault();e.stopImmediatePropagation()},{capture:true,once:true})");
-        await p.send('Input.dispatchMouseEvent',{type:'mouseReleased',x:pt.x,y:pt.y,button:'left',clickCount:1});
-        if(hit)return attempt;
+        // Native focus can scroll a nested pane between press and release. Observe the
+        // complete click, not merely mousedown; never retry a click delivered to the button.
+        await p.evaluate(`(() => {const b=${expr}.querySelector(':scope > .chat-msg-actions .chat-reply-btn');
+            b.focus({preventScroll:true}); const q=b.getBoundingClientRect();
+            window.__replyMouseProbe={down:false,up:false,click:false,x:q.x+q.width/2,y:q.y+q.height/2};
+            const clean=new AbortController();window.__replyMouseStop=()=>clean.abort();
+            for(const [event,key] of [['mousedown','down'],['mouseup','up'],['click','click']]){
+                document.addEventListener(event,e=>{window.__replyMouseProbe[key]=b.contains(e.target);
+                    if(!b.contains(e.target)){e.preventDefault();e.stopImmediatePropagation();}}, {capture:true,signal:clean.signal});
+            }
+        })()`);
+        const dest=await p.evaluate('window.__replyMouseProbe');
+        await p.send('Input.dispatchMouseEvent',{type:'mousePressed',x:dest.x,y:dest.y,button:'left',clickCount:1});
+        await p.send('Input.dispatchMouseEvent',{type:'mouseReleased',x:dest.x,y:dest.y,button:'left',clickCount:1});
+        const delivered=await p.evaluate('window.__replyMouseStop();window.__replyMouseProbe');
+        if(delivered.down && delivered.up){assert.equal(delivered.click,true,sel+' complete press produced a button click');return attempt;}
+
     }
     assert.fail(sel+' actual mouse press never reached the measured button');
 }
