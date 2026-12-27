@@ -849,7 +849,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // consumers downstream (OpenVibe.Video) need the authoritative med_ id under the same
         // visibility gate this handler already applied. Fail-soft: absent when unresolvable.
         try {
-            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vod.id}`, { timeoutMs: 2000 });
+            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vod.id}`, { timeoutMs: 2000, fresh: Boolean(authority) });
             const oid = obj && (obj.id || obj.object_id);
             if (typeof oid === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(oid)) vod.object_id = oid;
         } catch { /* best-effort projection */ }
