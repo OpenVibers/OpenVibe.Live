@@ -2663,7 +2663,7 @@ function _chatMessageReply(msg, text) {
     return { id: msg.id, username: msg.username || msg.displayName || 'anon', display_name: msg.display_name || msg.displayName || null,
         source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id, message: chatReplySnippet(text) };
 }
-function _chatAttachReply(msg, reply, supported) {
+function _chatAttachReply(msg, reply, supported, limit = 500, blocked = () => false) {
     if (!reply) return;
     if (!reply.ref && !reply.localEvent) { if (reply.id != null) msg.reply_to_id = reply.id; return; }
     const ref = reply.ref;
@@ -2676,7 +2676,8 @@ function _chatAttachReply(msg, reply, supported) {
     // message; no second send or retry. Preserve the existing muted-TTS leading dot.
     if ((!supported || !msg.reply_ref) && title) {
         const muted = msg.message.startsWith('.');
-        msg.message = (muted ? '.' : '') + title + ' — ' + (muted ? msg.message.slice(1) : msg.message);
+        const candidate = (muted ? '.' : '') + title + ' — ' + (muted ? msg.message.slice(1) : msg.message);
+        if (candidate.length <= limit && !blocked(candidate)) msg.message = candidate;
     }
 }
 function _chatNewQuote(reply) {
@@ -5151,8 +5152,8 @@ function sendChat(overrideInput = null) {
         msg.auto_delete_minutes = autoDeleteMinutes;
     }
 
-    _chatAttachReply(msg, _chatReplyTo, chatWs._replyRefSupported === true);
-    if (messageHitsSlurPolicy(msg.message)) { showSlurNudgeModal(); return; }
+    const reply = !_chatReplyTo?.widget ? _chatReplyTo : null;
+    _chatAttachReply(msg, reply, chatWs._replyRefSupported === true, input.maxLength > 0 ? input.maxLength : _channelChatLimits.max_message_length, messageHitsSlurPolicy);
 
     // Tag message with voice channel ID if in voice call chat mode
     if (chatMode === 'voice' && typeof callState !== 'undefined' && callState.joined && callState.channelId) {
@@ -5168,7 +5169,7 @@ function sendChat(overrideInput = null) {
     // the menu, then Send, with no keyboard at all).
     let touch = false; try { touch = window.matchMedia('(pointer: coarse)').matches; } catch { /* a mouse */ }
     if (!touch || document.activeElement === input) input.focus();
-    clearChatReply();
+    if (reply) clearChatReply();
     if (input.id === 'fullscreen-chat-input') markFullscreenChatActivity();
     startSlowModeCooldown();
 }
@@ -5180,12 +5181,15 @@ function sendChat(overrideInput = null) {
  */
 function setChatReply(replyData, row = null) {
     if (_chatEditing) clearChatEdit();
+    if (_chatReplyTo) clearChatReply();
+    const widget = !!row?.closest('#fcw-messages');
+    replyData = { ...replyData, widget };
     _chatReplyTo = replyData;
-    // Show/update reply bar on all chat input areas
+    // Pane and popout mirror the room; the floating composer sends to global.
     const event = replyData.ref || replyData.localEvent;
     const name = event ? (replyData.glyph || '↪') + ' ' + (replyData.ref?.title || replyData.title) : chatPersonLabel(replyData);
     const snippet = event ? '' : _spoilFree(replyData.message || '');
-    document.querySelectorAll('.chat-input-area, .pc-input-area, .fcw-input-area').forEach(area => {
+    document.querySelectorAll(widget ? '.fcw-input-area' : '.chat-input-area:not(.fcw-input-area), .pc-input-area:not(.fcw-input-area)').forEach(area => {
         // The shared box says it inside itself, joined to it, with its own × (ask 371, 11-13: "more connected to the
         // actual composer"); clearing it there clears the reply here.
         const ovc = area.querySelector('form.ovc-v2')?.__ovc;
@@ -5224,7 +5228,7 @@ function setChatReply(replyData, row = null) {
 function clearChatReply() {
     const was = _chatReplyTo;
     _chatReplyTo = null;
-    if (was) document.querySelectorAll('.chat-input-area form.ovc-v2, .pc-input-area form.ovc-v2').forEach(f => { if (f.__ovc && f.classList.contains('is-replying')) f.__ovc.clearBar(); });
+    if (was) document.querySelectorAll('.chat-input-area form.ovc-v2, .pc-input-area form.ovc-v2, .fcw-input-area form.ovc-v2').forEach(f => { if (f.__ovc && f.classList.contains('is-replying')) f.__ovc.clearBar(); });
     document.querySelectorAll('.chat-reply-bar:not(.chat-edit-bar)').forEach(bar => {
         bar.style.display = 'none';
     });
@@ -5780,6 +5784,7 @@ function showChatContextMenu(event) {
         // which is what Edit and Delete act on), and the quote is the message's own text: the row shows a display name
         // or a relay name without its "[Twitch] " prefix, so splitting the row's text on the handle found nothing.
         const person = msgEl && (msgEl._ovMsg || msgEl._ovReply);
+        menu._replyRow = msgEl;
         if (msgEl?._ovReply?.ref) menu._eventReply = msgEl._ovReply;
         if (person) menu.dataset.replyName = chatPersonLabel(person);
         menu.dataset.replyUserId = userId || '';
@@ -6028,14 +6033,14 @@ function renderContextMenu(menu, profile, username) {
 function ctxReply() {
     const menu = activeContextMenu;
     if (!menu?.dataset?.replyMsgId) return;
-    if (menu._eventReply) { setChatReply({...menu._eventReply}); dismissContextMenu(); return; }
+    if (menu._eventReply) { setChatReply({...menu._eventReply}, menu._replyRow); dismissContextMenu(); return; }
     setChatReply({
         id: parseInt(menu.dataset.replyMsgId),
         username: menu.dataset.replyUsername,
         display_name: menu.dataset.replyName || undefined,
         user_id: menu.dataset.replyUserId ? parseInt(menu.dataset.replyUserId) : null,
         message: menu.dataset.replyMessage || '',
-    });
+    }, menu._replyRow);
     dismissContextMenu();
 }
 
@@ -8491,9 +8496,10 @@ function fcwSendChat() {
     _chatHistoryDraft = '';
 
     const msg = { type: 'chat', message: text, streamId: null };
-    _chatAttachReply(msg, _chatReplyTo, chatWs._replyRefSupported === true);
+    const reply = _chatReplyTo?.widget ? _chatReplyTo : null;
+    _chatAttachReply(msg, reply, chatWs._replyRefSupported === true, input.maxLength > 0 ? input.maxLength : 500, messageHitsSlurPolicy);
     chatWs.send(JSON.stringify(msg));
-    clearChatReply();
+    if (reply) clearChatReply();
     input.value = '';
     input.dispatchEvent(new Event('input', { bubbles: true }));
     _autoResizeTextarea(input);

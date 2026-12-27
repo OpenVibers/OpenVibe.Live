@@ -16,6 +16,7 @@ const spoken = [];
 const notice = [];
 const noop = () => {};
 const tab = vm.createContext({
+    chatWs: {},
     currentUser: { id: 15, username: 'oldname', display_name: 'OldName' },
     chatSettings: { ttsHearWatching: true, ttsHearOwn: false },
     chatSlurPolicy: {}, CHAT_SELF_DELETE_MINUTES: 5,

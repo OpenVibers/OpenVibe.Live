@@ -27,7 +27,7 @@ const coreFiles = ['/js/chat-spoilers.js', '/js/chat-shared.js', '/js/chat-core.
 const page = '<!doctype html><html lang="en" data-theme-mode="dark"><head><meta charset="utf-8">'
     + '<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/css/style.css">' + deps
     + '<script src="/fixture-app.js"></script></head><body><section id="page-chat" class="page active">' + read('fragments/chat.html')
-    + '</section><div id="fcw-messages"></div>' + ['/css/chat-shared.css', ...coreFiles, '/js/app-chatpage.js'].map(asset).join('')
+    + '</section><div id="fcw-messages"></div><div class="fcw-input-area"><textarea id="fcw-chat-input" maxlength="500"></textarea></div>' + ['/css/chat-shared.css', ...coreFiles, '/js/app-chatpage.js'].map(asset).join('')
     + '<script>chatSettings.showBadges = false; chatSettings.chatTermChips = false; loadChatPage();</script></body></html>';
 const app = [
     "var currentUser = { id: 99, username: 'viewer', display_name: 'Viewer' }, currentStreamData = null, dvrState = null;",
@@ -169,17 +169,17 @@ async function touchRow(p, sel, hold = false) {
                     const fold=r.closest('details'); if(fold)fold.open=true;
                     const b=r.querySelector(':scope > .chat-msg-actions .chat-reply-btn'); if(!b)return {missing:'button'};
                     r.scrollIntoView({block:'center'}); const before=r.getBoundingClientRect().height;
-                    r.focus(); const size=b.getBoundingClientRect();
-                    const after=r.getBoundingClientRect().height;
+                    r.focus(); const size=b.getBoundingClientRect(), bw=b.offsetWidth, bh=b.offsetHeight;
+                    const after=r.getBoundingClientRect().height,layout=r.offsetHeight;
                     b.click(); const msg={message:'A fixture answer'}; _chatAttachReply(msg,_chatReplyTo,true);
-                    return {id:msg.reply_to_id,ref:msg.reply_ref?.id,title:msg.reply_ref?.title,before,after,w:size.width,h:size.height,bar:document.querySelector('.chat-reply-bar:not(.chat-edit-bar),.ovc-reply')?.textContent}; })()`);
+                    return {id:msg.reply_to_id,ref:msg.reply_ref?.id,title:msg.reply_ref?.title,before,after,layout,bw,bh,w:size.width,h:size.height,bar:document.querySelector('.chat-reply-bar:not(.chat-edit-bar),.ovc-reply')?.textContent}; })()`);
                 assert.ok(!result.missing, `${width} ${theme} ${sel}: ${result.missing}`);
                 if(ref) {assert.equal(result.ref, ref, sel); assert.ok(result.title.length <= 140 && result.title.length > 0,sel);}
                 else assert.equal(result.id,id,sel);
                 assert.ok(result.bar && result.bar.trim().length > 8,sel+' reply bar: '+result.bar); assert.equal(result.before,result.after,sel+' no row jump');
-                assert.ok(result.w>=44 && result.h>=44,sel+' touch target '+JSON.stringify(result));
-                if(sel.includes('71')||sel.includes('72')) assert.equal(result.after,64,sel+' picture card height');
-                if(sel.includes('73')||sel.includes('74')||sel.includes('75')) assert.equal(result.after,44,sel+' one-line card height');
+                assert.ok(result.bw>=44 && result.bh>=44 && result.w>=44-0.001 && result.h>=44-0.001,sel+' touch target '+JSON.stringify(result));
+                if(sel.includes('71')||sel.includes('72')) { assert.equal(result.layout,64,sel+' picture layout height'); assert.ok(Math.abs(result.after-64)<0.001,sel+' picture drawn height '+result.after); }
+                if(sel.includes('73')||sel.includes('74')||sel.includes('75')) { assert.equal(result.layout,44,sel+' one-line layout height'); assert.ok(Math.abs(result.after-44)<0.001,sel+' one-line drawn height '+result.after); }
                 await p.evaluate('clearChatReply()');
                 const focusRow = `document.querySelector(${JSON.stringify(sel)})`;
                 const selected = `(() => {const m={message:'fixture'};_chatAttachReply(m,_chatReplyTo,true);return m.reply_ref?.id ?? m.reply_to_id})()`;
@@ -236,6 +236,28 @@ async function touchRow(p, sel, hold = false) {
             assert.equal(sent[0].reply_to_id,41);assert.equal(sent[0].reply_ref,undefined);
             assert.equal(sent[1].reply_ref.id,'chat:81');assert.equal(sent[1].message,'Fixture answer');
             assert.equal(sent[2].reply_ref.id,'chat:81');assert.match(sent[2].message,/updates shipped — Fixture answer$/);
+            // Use the two real send functions, an inert socket, and a harmless sentinel moderation term.
+            const cross=await p.evaluate(`(() => {
+                const old=chatWs, prior=chatSlurPolicy, out=[], remains=[], pane=getChatEl().input, floating=document.getElementById('fcw-chat-input');
+                const row=document.querySelector('[data-deploy-id="81"]'), mirror=document.createElement('div');
+                document.getElementById('fcw-messages').append(mirror);
+                try {
+                    chatWs={readyState:WebSocket.OPEN,_replyRefSupported:false,send:s=>out.push(JSON.parse(s))};
+                    setChatReply({id:41,username:'Viewer'},row);floating.value='global';fcwSendChat(); remains.push(_chatReplyTo?.id);
+                    pane.value='room';sendChat(pane);
+                    setChatReply({id:42,username:'Viewer'},mirror);pane.value='room again';sendChat(pane); remains.push(_chatReplyTo?.id);
+                    floating.value='global again';fcwSendChat();
+                    chatSlurPolicy={enabled:true,terms:['fixtureblocked'],regexes:[],useBuiltin:false};
+                    const target={ref:{kind:'event',id:'chat:81',title:'fixtureblocked title'}};
+                    setChatReply(target,row);pane.value='allowed answer';sendChat(pane);
+                    setChatReply(target,row);pane.value='fixtureblocked own text';sendChat(pane);
+                    return {out,remains,kept:pane.value,nudge:!!document.getElementById('chat-slur-nudge-modal')};
+                } finally {chatWs=old;chatSlurPolicy=prior;clearChatReply();mirror.remove();}
+            })()`);
+            assert.deepEqual(cross.remains,[41,42],'sending from the other surface preserves the selected reply');
+            assert.deepEqual(cross.out.map(m=>m.reply_to_id??null),[null,41,null,42,null],'only the owning surface attaches the reference');
+            assert.equal(cross.out[4].message,'allowed answer');assert.equal(cross.out[4].reply_ref.id,'chat:81');
+            assert.equal(cross.kept,'fixtureblocked own text');assert.equal(cross.nudge,true,'original-text moderation remains in place');
             assert.deepStrictEqual(p.state.errors || [], [], 'no page errors');
             await p.close();
             console.log(`reply-any-row ${width}px ${theme}: all ${kinds.length} choices, quote, fallback, no jump (input delivery resamples ${deliveryRetries})`);
