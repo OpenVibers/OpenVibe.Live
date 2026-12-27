@@ -113,6 +113,9 @@ async function mouseRow(p,sel) {
 async function touchRow(p, sel, hold = false) {
     const expr = `document.querySelector(${JSON.stringify(sel)})`;
     await p.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    // A swipe, a long press and a cancelled touch press nothing: any click while touching is held and fails the test.
+    await p.evaluate(`(() => {window.__replyTouchClicks=[];const stop=new AbortController();window.__replyTouchClickStop=()=>stop.abort();
+        document.addEventListener('click',e=>{window.__replyTouchClicks.push(String(e.target.className||e.target.tagName));e.preventDefault();e.stopImmediatePropagation();},{capture:true,signal:stop.signal});})()`);
     for(let attempt=0;attempt<4;attempt++) {
         await p.evaluate(`(() => {document.activeElement.blur(); ${expr}.scrollIntoView({block:'center',behavior:'instant'});})()`);
         await p.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
@@ -123,13 +126,17 @@ async function touchRow(p, sel, hold = false) {
         await p.evaluate(`(() => {window.__replyTouchStarted=null;const expected=${expr};document.addEventListener('touchstart',e=>{window.__replyTouchStarted=expected.contains(e.target);},{capture:true,once:true});})()`);
         await p.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
         await h.eventually(async()=>assert.notEqual(await p.evaluate('window.__replyTouchStarted'),null,sel+' browser delivered touchstart'));
-        if(!await p.evaluate('window.__replyTouchStarted')) { await p.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]}); continue; }
+        // A touch that began on another row is cancelled, not lifted: lifting it is a tap, and that tap would press
+        // whatever is there (the deploy card's header folds it to one line, a card's link leaves the page).
+        if(!await p.evaluate('window.__replyTouchStarted')) { await p.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]}); continue; }
         if(hold) await new Promise(r=>setTimeout(r,550));
         else {
             await p.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:point.x+25,y:point.y}]});
             await p.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:point.x+64,y:point.y}]});
         }
         await p.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await p.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+        assert.deepStrictEqual(await p.evaluate('window.__replyTouchClickStop();window.__replyTouchClicks'),[],sel+' touch pressed nothing');
         return attempt;
     }
     assert.fail(sel+' actual touch never reached the measured row');
