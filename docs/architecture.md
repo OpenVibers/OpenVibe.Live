@@ -236,7 +236,13 @@ transaction as the change it describes.
 | `live.setup.task_completed` | a go-live setup hub task reads as done for the first time ([server/streaming/setup-progress.js](../server/streaming/setup-progress.js)), queued with its `live_setup_tasks` row; payload: `task`, `user`, `title`, `group`, `completed_at`, `done`, `total`. OpenVibe.Quest turns each task into a quest | `user <usr_…>` |
 
 The chat deploy notice is Chat's: Live queues `live.release.deployed` and OpenVibe.Chat folds and
-stores the rolling card (C-84). Live keeps no chat table of its own.
+stores the rolling card (C-84). Live keeps no chat table of its own. The release event contains all raw
+commits, even if the visitor-news section is empty. Live's browser/summary share `public/js/deploy-news.js`
+to suppress workshop subjects, but updating Chat's own consumer to apply the same selection before storing
+or folding the card is required before enabling this producer change. In Contracts v0.511.0 the v1 payload
+and commit objects are closed schemas; they cannot carry an extra display list or file paths without a
+compatible contract/consumer change. File-only classification uses the path list where it is available
+(Live Git reads); raw v1 history can otherwise only be classified from its subjects.
 
 Live consumes, each on its own endpoint with its own subscription secret, signature v2 only, applied once
 through the SDK inbox (`idempotency_receipts`):

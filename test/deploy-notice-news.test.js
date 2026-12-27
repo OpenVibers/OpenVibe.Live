@@ -1,8 +1,8 @@
 'use strict';
 // Library bumps are not news (the owner, 12-24: "openvibe-sdk v0.243.0 (was v0.242.0)" was the newest change on the home
 // page and Global chat announced it with a rocket). A commit titled only "<package> vX (was vY)", or that the pin bot
-// wrote, is left out of the home "Recent Changes" list and out of the chat deploy line; a release of only bumps posts
-// no line at all. Each is run against the real code: the home loader with a stubbed changelog feed, the deploy notice
+// wrote, is left out of the home "Recent Changes" list and out of the chat deploy line; a release of only bumps still emits its raw durable event but has
+// no visitor news. Each is run against the real code: the home loader with a stubbed changelog feed, the deploy notice
 // over a git repository of its own and a stubbed Events server.
 
 const assert = require('assert');
@@ -82,7 +82,14 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     // list a bump; its summary is written from the real changes only.
     const stubLog = async () => [`${'a'.repeat(40)}\x1f${BUMP}`, `${'b'.repeat(40)}\x1f${REAL}`, `${'c'.repeat(40)}\x1f${PAST_BUMP}`, `${'d'.repeat(40)}\x1f${BOT_ONLY}`].join('\n');
     assert.deepStrictEqual(await require('../server/chat/deploy-summary').subjectsOf(['aaaaaaa', 'bbbbbbb', 'ccccccc', 'ddddddd'], { gitRun: stubLog }),
-        ['Home: Recent Changes leaves out library bumps', "openvibe-shared v4.15.0 (was v4.14.0), and a channel's footer is compact only while it is live"], 'the summary leaves the bumps out, not the real changes');
+        ['Home: Recent Changes leaves out library bumps', "Openvibe-shared v4.15.0 (was v4.14.0), and a channel's footer is compact only while it is live"], 'the summary leaves the bumps out, not the real changes');
+
+    const fileOnly = 'A fixture looks different (#199)';
+    const titleWithPaths = async args => args.includes('--name-only')
+        ? `\x1e${'a'.repeat(40)}\ntest/fixture.js\n\x1e${'b'.repeat(40)}\npublic/js/card.js\n`
+        : `${'a'.repeat(40)}\x1f${fileOnly}\n${'b'.repeat(40)}\x1f${REAL}`;
+    assert.deepStrictEqual(await require('../server/chat/deploy-summary').subjectsOf(['aaaaaaa', 'bbbbbbb'], { gitRun: titleWithPaths }),
+        ['Home: Recent Changes leaves out library bumps'], 'available file list also filters summary subjects');
 
     // ── 2. The chat deploy line (server/chat/deploy-notice.js → live.release.deployed) ──
     const published = [];
@@ -128,7 +135,11 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     r = await dn.announce({ db, log: quiet, dir: repo });
     assert.strictEqual(r.announced, 0, 'only bumps: nothing announced');
     assert.strictEqual(r.skipped, 2);
-    assert.strictEqual((await rows()).length, before, 'only bumps: no event, so no chat line');
+    const bumpRows = await rows();
+    assert.strictEqual(bumpRows.length, before + 1, 'the complete release event is kept even for no visitor news');
+    assert.deepStrictEqual(bumpRows.at(-1).payload.commits.map(c => c.subject), [BOT_ONLY, BUMP]);
+    assert.strictEqual(bumpRows.at(-1).payload.commit_count, 2);
+    assert.deepStrictEqual(dn.visibleCommits(bumpRows.at(-1).payload.commits), []);
     assert.strictEqual(await db.getSetting(dn.SETTING), head, 'only bumps: recorded as announced');
 
     // A bump and a real change: the line names the real one only (the bump is the head).
@@ -137,11 +148,12 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     r = await dn.announce({ db, log: quiet, dir: repo });
     assert.strictEqual(r.announced, 1);
     let all = await rows();
-    assert.strictEqual(all.length, before + 1);
+    assert.strictEqual(all.length, before + 2);
     let last = all[all.length - 1];
-    assert.deepStrictEqual(last.payload.commits.map((c) => c.subject), [REAL], 'the line names the real change, not the bumps');
-    assert.strictEqual(last.payload.commits[0].hash, real);
-    assert.strictEqual(last.payload.commit_count, 1);
+    assert.deepStrictEqual(last.payload.commits.map((c) => c.subject), ['openvibe-contracts v0.495.0 (was v0.494.0) (#1881)', REAL], 'all raw subjects reach Events');
+    assert.deepStrictEqual(dn.visibleCommits(last.payload.commits).map(c => c.subject), ['Home: Recent Changes leaves out library bumps']);
+    assert.strictEqual(last.payload.commits[1].hash, real);
+    assert.strictEqual(last.payload.commit_count, 2);
     assert.deepStrictEqual(last.subject, { type: 'release', id: head }, 'the release is still the deployed head');
     require('openvibe-contracts').assertValid('live.release.deployed@1', last.payload);
 
@@ -169,6 +181,25 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     assert.ok(homeRule && dn.BUMP_TITLE, 'both rules exported');
     assert.strictEqual(homeRule.source, dn.BUMP_TITLE.source, 'app-home.js HOME_BUMP_TITLE is deploy-notice.js BUMP_TITLE');
 
+    // Ten commits, three visitor changes; file-only work is classified in the producer when
+    // the real Git path list is available, yet the complete raw event still conforms to v1.
+    const kept = ['Live: A channel page opens faster (#201)', 'Captions show their language (#202)', 'Make restream setup usable on phones (#203)'];
+    for (const title of kept) commit(title);
+    for (const title of ['Main is red: fixture repaired', 'CI: retry build', 'Test: add fixture', 'Docs: guide', 'Refactor: split helper', 'Dependency update: lockfile']) commit(title);
+    fs.mkdirSync(path.join(repo, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'test/fixture.txt'), 'synthetic\n');
+    git('add', 'test/fixture.txt'); git('commit', '-qm', 'The unrelated output looks different (#204)');
+    head = git('rev-parse', 'HEAD');
+    r = await dn.announce({ db, log: quiet, dir: repo });
+    assert.deepStrictEqual([r.announced, r.skipped], [3, 7]);
+    all = await rows(); last = all.at(-1);
+    assert.strictEqual(last.payload.commit_count, 10);
+    assert.strictEqual(last.payload.commits.length, 10);
+    assert.deepStrictEqual(last.payload.commits.map(c => c.subject).slice(-3), kept.slice().reverse());
+    assert.ok(last.payload.commits.every(c => !('files' in c)), 'v1 raw wire shape unchanged');
+    require('openvibe-contracts').assertValid('live.release.deployed@1', last.payload);
+    assert.strictEqual(await db.getSetting(dn.SETTING), head);
+
     // The same boot again: nothing new.
     r = await dn.announce({ db, log: quiet, dir: repo });
     assert.strictEqual(r.announced, 0);
@@ -177,6 +208,6 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     streamEvents._reset();
     stub.close();
     fs.rmSync(repo, { recursive: true, force: true });
-    console.log('deploy-notice-news: library bumps stay off the home list and the chat line; a release of only bumps posts nothing — all checks passed');
+    console.log('deploy-notice-news: library bumps stay off visitor news; every raw release is recorded, including 3/10 — all checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

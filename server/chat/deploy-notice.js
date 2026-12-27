@@ -11,12 +11,10 @@
 // other way to Chat (its ingress has no deploy endpoint), so the commits stay unannounced and the
 // next boot tries again.
 //
-// Library bumps are not news (the owner, 12-24: "openvibe-sdk v0.243.0 (was v0.242.0)" got a rocket in Global chat):
-// a commit whose whole title is a pin bot's title (BUMP_TITLE, the same rule as the home page's list) is left out of
-// the line. A title that goes on past the bump ("openvibe-shared v4.15.0 (was v4.14.0), and a channel's footer …", #387)
-// is a real change, and so is a squash whose message only quotes a bot commit it took in (#741 "Signed-in pages stop
-// throwing: …" carries "Opened by scripts/pin-bump.js"). A deploy of only bumps posts no line at all; it is still
-// recorded as announced, so it is never told later. /updates and GitHub keep every commit.
+// The durable release event contains every raw commit. Live's visitor card and summary select
+// visitor news with the shared deploy-news rule. A wholly internal release still advances the
+// announcement marker and emits its full release event for other consumers; Chat must likewise
+// filter before saving/folding a public card.
 // ═══════════════════════════════════════════════════════════════
 const { execFile } = require('child_process');
 const path = require('path');
@@ -25,10 +23,7 @@ const REPO_DIR = path.join(__dirname, '..', '..');
 const SETTING = 'deploy_last_announced';
 const MAX_COMMITS = 40;
 
-// scripts/pin-bump.js (OpenVibe.Shared) titles: "<library> <tag> (was <versions or commit <sha>>)" and "CI: pin the
-// OpenVibe.Shared security workflow at <sha>", with the PR number GitHub adds. Nothing may follow them.
-const BUMP_TITLE = /^(?:openvibe-[a-z][a-z0-9-]* v\d+\.\d+\.\d+[0-9A-Za-z.+-]* \(was [^()]+\)|CI: pin the OpenVibe\.Shared security workflow at [0-9a-f]{7,40})(?: \(#\d+\))?$/;
-const isBumpTitle = (subject) => BUMP_TITLE.test(String(subject || '').trim());
+const { BUMP_TITLE, isBumpTitle, visibleCommits, visitorSubject } = require('../../public/js/deploy-news');
 
 const gitIn = (args, timeout = 5000, cwd = REPO_DIR) => new Promise((resolve) => {
     // -c safe.directory=*: the release layout's worktrees are root-owned and the service user only reads them.
@@ -41,8 +36,18 @@ const parseLog = (raw) => raw.trim().split('\n').filter(Boolean).map((line) => {
     return { hash, short, date, subject: rest.join(' ').trim().slice(0, 200) };
 }).filter(c => /^[0-9a-f]{40}$/.test(c.hash || ''));
 
-/** A change a visitor would care about: anything but a pin bot's library bump. */
-const isNews = (c) => Boolean(c && c.subject && !isBumpTitle(c.subject));
+/** A change a visitor would care about. */
+const isNews = c => Boolean(c && visitorSubject(c.subject, c.files));
+
+/** The actual file list, when Git can provide it. No list means title-only classification. */
+function parseFileLists(raw) {
+    const byHash = new Map();
+    for (const record of String(raw || '').split('\x1e')) {
+        const [hash, ...lines] = record.trim().split('\n');
+        if (/^[0-9a-f]{40}$/.test(hash || '')) byHash.set(hash, lines.filter(Boolean));
+    }
+    return byHash;
+}
 
 /** Commits on HEAD that have not been announced yet (newest first). */
 async function newCommits(db, dir = REPO_DIR) {
@@ -56,7 +61,12 @@ async function newCommits(db, dir = REPO_DIR) {
     if (/^[0-9a-f]{40}$/.test(last)) raw = await git(['--no-pager', 'log', FMT, '-n', String(MAX_COMMITS), `${last}..${head}`]);
     // First run, or history was rewritten: announce the current commit only, never a backlog.
     if (!raw.trim()) raw = await git(['--no-pager', 'log', FMT, '-n', '1', head]);
-    return { head, previous, commits: parseLog(raw) };
+    const commits = parseLog(raw);
+    if (commits.length) {
+        const lists = parseFileLists(await git(['log', '--no-walk', '--format=%x1e%H', '--name-only', '--no-renames', ...commits.map(c => c.hash)]));
+        for (const c of commits) if (lists.has(c.hash)) c.files = lists.get(c.hash);
+    }
+    return { head, previous, commits };
 }
 
 /**
@@ -67,7 +77,8 @@ async function announce({ db, log = console, dir = REPO_DIR }) {
     const found = await newCommits(db, dir);
     const { head, previous } = found;
     if (!head || !found.commits.length) return { announced: 0 };
-    const commits = found.commits.filter(isNews);
+    const commits = found.commits;
+    const shown = visibleCommits(commits);
 
     // Live's outbox exists before the transaction (idempotent; null while Events is off).
     let outbox = null;
@@ -89,15 +100,9 @@ async function announce({ db, log = console, dir = REPO_DIR }) {
     // Chat's ingress has no deploy endpoint: with Events publishing off the commits are not
     // recorded as announced and the next boot tries again (OpenVibe.Chat docs/chat-ingress.md).
     if (!outbox) { log.warn('[Deploy notice] Events outbox unavailable; left unannounced for the next boot'); return { announced: 0, event_id: null }; }
-    // Only bumps: no line. Recorded as announced, so the next deploy does not tell them (a failed write: the next boot
-    // finds the same bumps and skips them again).
-    if (!commits.length) {
-        try { await db.setSetting(SETTING, head); } catch (err) { log.warn('[Deploy notice] bumps not recorded:', err.message); }
-        return { announced: 0, skipped: found.commits.length, event_id: null };
-    }
     try { await inTransaction(recordDeploy); } catch (err) { log.warn('[Deploy notice] not recorded:', err.message); return { announced: 0, event_id: null }; }
     outbox.kick();
-    return { announced: commits.length, event_id: eventId };
+    return { announced: shown.length, skipped: commits.length - shown.length, event_id: eventId };
 }
 
-module.exports = { announce, newCommits, parseLog, isNews, isBumpTitle, BUMP_TITLE, SETTING };
+module.exports = { announce, newCommits, parseLog, isNews, isBumpTitle, BUMP_TITLE, SETTING, visibleCommits, parseFileLists };

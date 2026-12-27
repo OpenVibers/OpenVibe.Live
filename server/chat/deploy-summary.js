@@ -14,14 +14,14 @@
 const express = require('express');
 const { execFile } = require('child_process');
 const path = require('path');
-const { isBumpTitle } = require('./deploy-notice');
+const { visitorSubject } = require('../../public/js/deploy-news');
+const { parseFileLists } = require('./deploy-notice');
 
 const REPO_DIR = path.join(__dirname, '..', '..');
 const MAX = 40;            // commits in one card
 const RECENT = 300;        // how far back on HEAD a commit may be
 const KEEP = 100;          // lines kept
 const AI_PER_HOUR = 30;
-const DOCS_ONLY = /^(readme|changelog|docs?|agents(\.md)?|contributing)\b\s*[:\-]/i;
 
 const SYSTEM = [
     'You write one short line, at most 25 words, telling the people of a live-streaming site what a batch of updates brings them.',
@@ -37,14 +37,19 @@ const git = (args, timeout = 5000) => new Promise((resolve) => {
 async function subjectsOf(shorts, { gitRun = git } = {}) {
     const raw = await gitRun(['--no-pager', 'log', `-n${RECENT}`, '--format=%H%x1f%s', 'HEAD']);
     const want = new Set(shorts);
-    const out = [];
+    const selected = [];
     for (const line of raw.split('\n')) {
         const [hash, subject] = line.split('\x1f');
-        if (!hash || !subject) continue;
+        if (!/^[0-9a-f]{40}$/.test(hash || '') || !subject) continue;
         if (![...want].some((s) => hash.startsWith(s))) continue;
-        const clean = subject.replace(/\s*\(#\d+\)\s*$/, '').trim();
-        // Library bumps are not news (12-24): a card stored before deploy-notice.js left them out may still hold them.
-        if (clean && !DOCS_ONLY.test(clean) && !isBumpTitle(clean)) out.push(clean.slice(0, 200));
+        selected.push({ hash, subject });
+    }
+    if (!selected.length) return [];
+    const lists = parseFileLists(await gitRun(['log', '--no-walk', '--format=%x1e%H', '--name-only', '--no-renames', ...selected.map(c => c.hash)]));
+    const out = [];
+    for (const { hash, subject } of selected) {
+        const clean = visitorSubject(subject, lists.get(hash));
+        if (clean) out.push(clean);
     }
     return out;
 }

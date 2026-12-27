@@ -4264,19 +4264,18 @@ function renderDeployCard(data, opts = {}) {
     const { messages: container } = getChatEl();
     if (!container) return;
     _deployCss();
-    const seen = new Set();
-    // What changed for the people in chat: a commit that only touched the docs (README, CHANGELOG, docs/) is not news
-    // to a viewer, and "(#843)" is our number, not theirs (the 11-12 review: "README: the event list no longer includes
-    // merge events (#841)" was in a channel's chat).
-    const DOCS_ONLY = /^(readme|changelog|docs?|agents(\.md)?|contributing)\b\s*[:\-]/i;
-    const commits = (Array.isArray(data.commits) ? data.commits : []).filter(c => c && c.subject && !DOCS_ONLY.test(c.subject) && !seen.has(c.hash || c.subject) && seen.add(c.hash || c.subject))
-        .map(c => ({ ...c, subject: String(c.subject).replace(/\s*\(#\d+\)\s*$/, '') }));
-    if (!commits.length) return;
-    const fresh = new Set(data.fresh || []);
-    const first = _parseMsgTime(data.first_at) || new Date(), last = _parseMsgTime(data.updated_at) || first;
-    const SHOW = 3;
     const id = data.id != null ? String(data.id) : '';
     let el = id ? container.querySelector('.chat-deploy[data-deploy-id="' + id.replace(/[^\w-]/g, '') + '"]') : null;
+    // Raw event subjects remain in the full patch notes. Only visitor news belongs on the card.
+    // If the helper has not loaded, do not fall back to showing internal prose.
+    const commits = typeof OpenVibeDeployNews === 'undefined' ? [] : OpenVibeDeployNews.visibleCommits(data.commits);
+    if (!commits.length) { if (el) el.remove(); return; }
+    const fresh = new Set(data.fresh || []);
+    // An old Chat consumer can fold a workshop-only release into an existing visible card.
+    // Do not move or re-announce that card when no fresh commit is visitor news.
+    if (opts.live && fresh.size && !commits.some(c => fresh.has(c.hash))) return;
+    const first = _parseMsgTime(data.first_at) || new Date(), last = _parseMsgTime(data.updated_at) || first;
+    const SHOW = 3;
     const wasOpen = el && el.classList.contains('is-open');
     // One line until opened: a run of deploys is context, not the conversation (the list and notes are a tap away).
     const wasExpanded = el && !el.classList.contains('is-collapsed');
@@ -4288,6 +4287,10 @@ function renderDeployCard(data, opts = {}) {
     // owner: "rename 'Reload to update' to just Reload and make it a nice icon button"); under it, a line saying what
     // the run brings, written once per run on the server (_deploySummary).
     const reloadable = opts.live && !_broadcastingHere();
+    const summaryKey = commits.map(c => c.hash).filter(h => /^[0-9a-f]{40}$/.test(h || '')).sort().join(',');
+    if (el.dataset.summaryKey !== summaryKey) {
+        delete el.dataset.summary; el.dataset.summaryKey = summaryKey;
+    }
     el.innerHTML = `<div class="chat-deploy-top"><button type="button" class="chat-deploy-h" aria-expanded="${wasExpanded ? 'true' : 'false'}"><b>🚀 ${commits.length} update${commits.length === 1 ? '' : 's'} shipped</b><span class="chat-deploy-t" title="${esc(last.toLocaleString())}">${esc(range)}${deploys > 1 ? ' · ' + deploys + ' deploys' : ''}</span></button>${reloadable ? '<button type="button" class="chat-deploy-reload" title="Reload to get the new version" aria-label="Reload to get the new version"><i class="fa-solid fa-rotate-right" aria-hidden="true"></i><span>Reload</span></button>' : ''}</div>
         <p class="chat-deploy-d"${el.dataset.summary ? '' : ' hidden'}>${esc(el.dataset.summary || '')}</p>
         <ul>${commits.map((c, i) => `<li class="${i >= SHOW ? 'is-hidden' : ''}${fresh.has(c.hash) ? ' is-fresh' : ''}">${c.hash ? `<a href="https://github.com/OpenVibers/OpenVibe.Live/commit/${esc(c.hash)}" target="_blank" rel="noopener">${esc(c.short || String(c.hash).slice(0, 7))}</a>` : '<i></i>'}<span>${esc(c.subject)}</span></li>`).join('')}</ul>
@@ -4327,7 +4330,7 @@ function _deploySummary(el, commits) {
             .then((r) => (r.ok ? r.json() : null)).then((d) => (d && typeof d.summary === 'string' ? d.summary : '')).catch(() => ''));
     }
     _deploySummaries.get(key).then((line) => {
-        if (!line || !el.isConnected) return;
+        if (!line || !el.isConnected || el.dataset.summaryKey !== key) return;
         el.dataset.summaryKey = key; el.dataset.summary = line;
         const p = el.querySelector('.chat-deploy-d');
         if (p) { p.textContent = line; p.hidden = false; }
@@ -4356,6 +4359,7 @@ function _foldDeployRows(msgs) {
     const out = [];
     for (const m of msgs) {
         const d = m.message_type === 'system' ? _deployFromRow(m) : null;
+        if (d && (typeof OpenVibeDeployNews === 'undefined' || !OpenVibeDeployNews.visibleCommits(d.commits).length)) continue;
         const prev = out[out.length - 1];
         if (d && prev && prev.__deploy) {
             // Newest first inside the card; each subject once.
@@ -5063,6 +5067,8 @@ function _renderChatHistoryData(data, globalMsgs = []) {
 function _renderHistoryMainMsg(m) {
     if (_chatMessageGone(m)) { _chatObserveRemoved([m], _chatActiveScope()); return; }
     if (!_chatKeep(m, _chatActiveScope()) || _chatRowAlreadyRendered(getChatEl().messages, _chatId(m.id))) return;
+    const deploy = m.message_type === 'system' ? _deployFromRow(m) : null;
+    if (deploy) { renderDeployCard(deploy); return; }
     // Sound rows persist their rich payload in metadata — rebuild the fields
     // the live renderer expects (audio is never replayed from history).
     if ((m.message_type === 'channel-sound' || m.message_type === 'soundboard') && m.metadata) {

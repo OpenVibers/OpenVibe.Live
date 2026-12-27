@@ -14,8 +14,8 @@
  *               head or null>, commit_count, commits: [{ hash, short, subject, date }] (newest
  *               first, at most 40), deployed_at, notes_url }
  *
- * Visibility is `internal`: the commit subjects are public in chat and on /updates already, but
- * the consumer (the chat notice) decides what is shown. Contract: live.release.deployed@1
+ * Visibility is `internal`: the complete raw commit subjects remain on /updates; the consumer
+ * selects visitor news for its chat card. Never sanitize/filter the event payload for the room. Contract: live.release.deployed@1
  * (openvibe-contracts 0.32.0).
  */
 const EVENT_TYPE = 'live.release.deployed';
