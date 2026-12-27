@@ -1160,6 +1160,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // The tab says whose channel this is, as the server-rendered <title> did (a live stream
         // replaces it with the stream's title in activateChannelStream).
         if (ch && ch.username) setPageTitle(`${ch.display_name || ch.username} (@${ch.username})`);
+        if (ch && ch.username) document.querySelectorAll('#page-channel .ch-chat-title').forEach(el => { el.textContent = (ch.display_name || ch.username) + ' chat'; });
         if (typeof applyChatLimits === 'function') applyChatLimits(ch && ch.chat_limits);
         if (typeof setChatLimitsContext === 'function') {
             const _canManageChat = !!(currentUser && ch && (ch.user_id === currentUser.id || currentUser.role === 'admin' || ch.viewer_can_edit_about));

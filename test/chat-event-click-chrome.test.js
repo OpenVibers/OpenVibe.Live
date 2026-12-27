@@ -35,10 +35,11 @@ const rows = src.slice(src.indexOf('/* ── Chat rows beside the Shared scroll
 const roomKey = cut('function _chatRoomKey(', '\n}\n') + '\n}\n';
 const delivery = cut('let _chatStaging = null;', 'let _fcwHistoryBuffer');
 const slice = 'let chatStreamId = null, chatChannelUserId = null;\n' + parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3)
-    + rows + roomKey + delivery + src.slice(start, end);
+    + rows + roomKey + delivery + src.slice(src.indexOf('function _chatActions('),src.indexOf('function _applyChatEdited(')) + src.slice(start,end);
 const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
 <div id="chat"></div>
 <script>
+window._spoilFree = s => s;
 window.chatSettings = { showTimestamps: true, timestampFormat: '12h' };
 window._loadingHistory = false;
 window.MAIN_CHAT_MAX_MESSAGES = 500;
