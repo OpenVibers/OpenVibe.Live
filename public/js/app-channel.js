@@ -3343,7 +3343,8 @@ function _applyBotEmbed(botEmbed, username) {
         _applyBotEmbed.presenceVisit.stop(); _applyBotEmbed.presenceVisit = null;
     }
     const visitOf = () => _applyBotEmbed.presenceVisit && _applyBotEmbed.presenceVisit.key === visitKey ? _applyBotEmbed.presenceVisit : null;
-    const presenceState = () => { const visit = visitOf(); return visit ? visit.availability.state() : null; };
+    // A visit Bot refused keeps its place (so a redraw does not start watching again) but shows nothing it saw before.
+    const presenceState = () => { const visit = visitOf(); return visit && !visit.refused ? visit.availability.state() : null; };
     // Only the confirmed status and observed last-online time belong in the row. Missing or refused status is not offline.
     function presenceUI() {
         if (!presenceRow) return;
@@ -3459,7 +3460,7 @@ function _applyBotEmbed(botEmbed, username) {
                 onRefused: () => {
                     if (currentUser && currentUser.username === username) return;
                     const visit = visitOf(); if (visit) { visit.refused = true; visit.stop(); }
-                    if (presenceRow) presenceRow.hidden = true;
+                    presenceUI();
                     stopFrame();
                     clear(slot); clear(box);
                     if (slot) slot.hidden = true;

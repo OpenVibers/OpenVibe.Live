@@ -23,6 +23,13 @@ a.toggle(); a.update(true); assert.equal(a.state().collapsed, true, 'manual clos
 a.stop(); t.advance(600000); assert.equal(t.timers.size, 0);
 const b = createAvailability({ ...t }); b.update(true); b.unavailable(); t.advance(600000); assert.equal(b.state().collapsed, false, 'unknown is not offline');
 b.update(false); t.advance(599999); assert.equal(b.state().collapsed, false); b.stop();
+// A refused watch forgets what it saw, and nothing after Stop brings it back.
+const r = createAvailability({ ...t }); const seenAt = t.now(); r.update(true); t.advance(5000); r.update(false);
+assert.equal(r.state().lastOnlineAt, seenAt);
+r.unavailable({ refused: true });
+assert.deepEqual(r.state(), { online: null, collapsed: false, forcePanel: false, lastOnlineAt: null }, 'refused: nothing of the robot is left');
+r.stop(); r.update(false); r.toggle(); r.select('hidden'); t.advance(600000);
+assert.deepEqual(r.state(), { online: null, collapsed: false, forcePanel: false, lastOnlineAt: null }, 'late updates after Stop are ignored');
 
 // Fake public status-only observer; no actual socket opens or device action is sent.
 const fake = { sockets: [], WebSocket: class { constructor(url) { this.url = url; this.sent = []; fake.sockets.push(this); } send(value) { this.sent.push(JSON.parse(value)); } close() { if (this.onclose) this.onclose({ code: 1000 }); } }, setTimeout: t.setTimeout, clearTimeout: t.clearTimeout };
@@ -35,4 +42,13 @@ sock.onmessage({ data: JSON.stringify({ type: 'robot_state', state: { robot_id: 
 sock.onmessage({ data: JSON.stringify({ type: 'robot_state', state: { robot_id: 'rob_fake123', online: 'true' } }) });
 sock.onmessage({ data: JSON.stringify({ type: 'robot_state', state: { robot_id: 'rob_fake123', online: true } }) });
 assert.deepEqual(statuses, [false, true]); stop(); assert.equal(t.timers.size, 0);
+// Bot refuses the watch (an error or close 4003): one refused answer, no retry, and the old socket's late message is ignored.
+for (const refuse of [s => s.onmessage({ data: JSON.stringify({ type: 'error', code: 'bot.not_an_operator' }) }), s => s.onclose({ code: 4003 })]) {
+    const seen = [], before = fake.sockets.length;
+    watchStatus({ robot_id: 'rob_fake123', url: 'https://openvibe.bot/panel/rob_fake123/embed' }, { win: fake, onStatus: v => seen.push(v), onUnavailable: (why) => seen.push(why || null) });
+    const s = fake.sockets[before], late = s.onmessage; s.onopen(); refuse(s);
+    late({ data: JSON.stringify({ type: 'robot_state', state: { robot_id: 'rob_fake123', online: false } }) });
+    t.advance(60000);
+    assert.deepEqual(seen, [{ refused: true }]); assert.equal(fake.sockets.length, before + 1, 'no reconnect after a refusal'); assert.equal(t.timers.size, 0);
+}
 console.log('bot-offline-ui: status, exact ten-minute grace, manual choice, unknown and observation all passed');

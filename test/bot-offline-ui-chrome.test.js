@@ -28,7 +28,7 @@ window.fixtureStatus=online=>observer&&observer.onmessage({data:JSON.stringify({
 const embed={robot_id:'rob_fixture123', robot_name:'Fixture Rover', controls_mode:'panel',url:'http://localhost:${port}/panel/rob_fixture123/embed'};
 BotEmbed.writeChoice(window,'fixture',embed.robot_id,'panel');_applyBotEmbed(embed,'fixture');
 </script></body></html>`;
-const fakePanel = '<!doctype html><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#222a3b;color:white;font:16px system-ui}h2{font-size:18px}p{line-height:1.4} .tile{padding:12px;background:#2f394b;border-radius:10px}</style><h2>Fake robot panel</h2><p class="tile">Synthetic viewer display only. No device actions.</p><p>Robot information and panel appear here.</p>';
+const fakePanel = '<!doctype html><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#222a3b;color:white;font:16px system-ui}h2{font-size:18px}p{line-height:1.4} .tile{padding:12px;background:#2f394b;border-radius:10px}</style><h2>Fake robot panel</h2><p class="tile">Synthetic viewer display only. No device actions.</p><p>Robot information and panel appear here.</p><script>addEventListener(\'message\',e=>{if(e.source===parent&&e.data===\'refuse\')parent.postMessage({type:\'ov-bot-embed-refused\',robot_id:\'rob_fixture123\'},\'*\');});</script>';
 const server = http.createServer((req,res)=>{
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src http://localhost:*; connect-src 'none'; img-src 'self' data:");
     const assets={'/style.css':['text/css','public/css/style.css'],'/channel.css':['text/css','public/css/features/channel.css'],'/bot-embed.js':['application/javascript','public/js/bot-embed.js']};
@@ -66,6 +66,26 @@ const keyEnter = async p=>{await p.evaluate(`document.getElementById('ch-bot-off
             assert.equal(await p.evaluate('advanceGrace()'),true);await afterPaint(p,['#ch-bot-section']);const after=await facts(p);
             assert.ok(after.row&&!after.frame&&after.expanded==='false'&&Math.abs(after.videoTop-folded.videoTop)<=1);
             console.log(`bot-offline-ui-chrome ${width}/${theme}: offline row ${folded.rowHeight}px, video top ${folded.videoTop}→${online.videoTop}→${after.videoTop}, keyboard + grace passed`);
+            await context.dispose();
+        }
+        {
+            // Bot's frame refuses this channel for a viewer while the row says offline and when it was last seen. That
+            // status is no longer this page's to show: a redraw (a turn of the phone, a new choice) must not bring it back.
+            const context=await browser.newContext(),p=await h.openPage(browser,context,{width:1280,height:900});
+            await gotoReady(p,`http://127.0.0.1:${server.address().port}/?dark`,{mounted:'#video-container'});
+            await p.evaluate('fixtureStatus(true);fixtureStatus(false)');await afterPaint(p,['#ch-bot-section']);
+            let f=await facts(p);assert.ok(f.row&&f.frame&&f.text.includes('Last seen'),`offline in its grace before the refusal: ${JSON.stringify(f)}`);
+            await p.evaluate('window.lateStatus=observer.onmessage');   // the status socket's handler, for a message that arrives after
+            await h.eventually(async()=>assert.equal(await p.evaluate(`(()=>{const s=document.getElementById('ch-bot-section'),fr=document.querySelector('#ch-bot-container iframe');if(!s.hidden&&fr)fr.contentWindow.postMessage('refuse','*');return s.hidden;})()`),true,'the frame refused'),{timeout:10000,every:25});
+            f=await facts(p);assert.ok(!f.row,`refused: no row: ${JSON.stringify(f)}`);
+            for(let i=0;i<2;i++){
+                await p.evaluate('_applyBotEmbed.render()');await afterPaint(p,['#ch-bot-section']);f=await facts(p);
+                assert.ok(!f.row,`redraw ${i+1} after the refusal shows no stale row: ${JSON.stringify(f)}`);
+                assert.equal(await p.evaluate(`document.getElementById('page-channel').classList.contains('ch-bot-presence-row')||document.getElementById('ch-bot-section').classList.contains('ch-bot-offline-folded')`),false);
+            }
+            await p.evaluate(`lateStatus({data:JSON.stringify({type:'robot_state',state:{robot_id:'rob_fixture123',online:false}})})`);assert.equal(await p.evaluate('advanceGrace()'),false,'a late status after the refusal starts no fold');
+            await p.evaluate('_applyBotEmbed.render()');f=await facts(p);assert.ok(!f.row,`a late status after the refusal shows nothing: ${JSON.stringify(f)}`);
+            console.log('bot-offline-ui-chrome refused: the row stays gone after redraws and a late status');
             await context.dispose();
         }
     }finally{await browser.close();server.close();fs.rmSync(tmp,{recursive:true,force:true});}
