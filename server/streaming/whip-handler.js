@@ -189,27 +189,42 @@ async function touchWhipHeartbeat(streamId, reason = 'whip_session') {
     } catch (e) { console.warn(`[WHIP] heartbeat for stream ${streamId} (${reason}) failed: ${e.message}`); }
 }
 
+// findSessionsByStreamId answers { resourceId, session } pairs: the ICE state is the session's. Until 12-27 this read
+// the pair's (always undefined), so closing one session ended the stream under a connected sibling.
 function hasActiveSessionsForStream(streamId) {
-    return findSessionsByStreamId(streamId).some(session => session.iceReady === true);
+    return findSessionsByStreamId(streamId).some(({ session }) => session.iceReady === true);
 }
 
 function ensureWhipHeartbeatTimer(session) {
     if (!session || session.heartbeatTimer || !session.iceReady) return;
-    session.heartbeatTimer = setInterval(async () => {
-        if (!sessions.has(session.resourceId) || !session.iceReady) {
-            if (session.heartbeatTimer) {
-                clearInterval(session.heartbeatTimer);
-                session.heartbeatTimer = null;
-            }
-            return;
-        }
-        if (await senderGone(session)) {
-            console.warn(`[WHIP] No packet from stream ${session.streamId} (session ${session.resourceId}) for ${Math.round(_WHIP_GONE_MS / 1000)} s: its sender is gone`);
-            await cleanupSession(session.resourceId, { reason: 'sender_gone' });
-            return;
-        }
-        await touchWhipHeartbeat(session.streamId, 'whip_keepalive');
+    // A throw from a timer would exit the process (see server/index.js).
+    session.heartbeatTimer = setInterval(() => {
+        whipKeepaliveTick(session).catch(err => console.warn(`[WHIP] keepalive for stream ${session.streamId} failed: ${err.message}`));
     }, _WHIP_KEEPALIVE_INTERVAL_MS);
+}
+
+/**
+ * One keepalive beat of a session: touch the stream's heartbeat, or close the session once its sender is gone. A
+ * quiet session ends the stream only when it was the stream's last session: a second one (a reconnect that raced the
+ * first, its ICE still settling) is the encoder that is there, and ending the stream would close its room under it.
+ * If that one never connects, its own ICE failure or the lost heartbeat ends the stream.
+ */
+async function whipKeepaliveTick(session, now = Date.now()) {
+    if (!sessions.has(session.resourceId) || !session.iceReady) {
+        if (session.heartbeatTimer) {
+            clearInterval(session.heartbeatTimer);
+            session.heartbeatTimer = null;
+        }
+        return;
+    }
+    if (await senderGone(session, now)) {
+        if (!sessions.has(session.resourceId)) return; // closed while the stats were read
+        console.warn(`[WHIP] No packet from stream ${session.streamId} (session ${session.resourceId}) for ${Math.round(_WHIP_GONE_MS / 1000)} s: its sender is gone`);
+        await cleanupSession(session.resourceId, { endStreamIfNoActiveSessions: false, reason: 'sender_gone' });
+        if (findSessionsByStreamId(session.streamId).length === 0) await endWhipStreamForSession(session, 'sender_gone');
+        return;
+    }
+    await touchWhipHeartbeat(session.streamId, 'whip_keepalive');
 }
 
 /** True once a session's transport has received nothing at all for _WHIP_GONE_MS. Unknown counts as there. */
@@ -1370,16 +1385,21 @@ async function cleanupSession(resourceId, { endStreamIfNoActiveSessions = true, 
     }
 
     if (endStreamIfNoActiveSessions && !hasActiveSessionsForStream(session.streamId)) {
-        await endActiveWhipStream(session.streamId, reason || 'session_cleanup');
-        // An agent stream lives exactly as long as its one WHIP session: when the desk leaves, the card stays but the
-        // state ends (and the worked time and the last frame are what remain).
-        if (session.agentManagedStreamId) {
-            try {
-                const service = require('../agent-streams/service');
-                const row = await service.getByManagedStreamId(session.agentManagedStreamId);
-                if (row && row.state !== 'ended') await service.end(row, { reason: 'session_ended' });
-            } catch (err) { console.warn(`[WHIP] agent stream ${session.agentStreamId} not ended: ${err.message}`); }
-        }
+        await endWhipStreamForSession(session, reason || 'session_cleanup');
+    }
+}
+
+/** End the stream a closed WHIP session belonged to, and the agent stream it carried. */
+async function endWhipStreamForSession(session, reason) {
+    await endActiveWhipStream(session.streamId, reason);
+    // An agent stream lives exactly as long as its one WHIP session: when the desk leaves, the card stays but the
+    // state ends (and the worked time and the last frame are what remain).
+    if (session.agentManagedStreamId) {
+        try {
+            const service = require('../agent-streams/service');
+            const row = await service.getByManagedStreamId(session.agentManagedStreamId);
+            if (row && row.state !== 'ended') await service.end(row, { reason: 'session_ended' });
+        } catch (err) { console.warn(`[WHIP] agent stream ${session.agentStreamId} not ended: ${err.message}`); }
     }
 }
 
@@ -1425,4 +1445,5 @@ module.exports = {
     _getDtlsSetupAttribute: getDtlsSetupAttribute,
     _sendWhipError: sendWhipError,
     _senderGone: senderGone,
+    _whipKeepaliveTick: whipKeepaliveTick,
 };

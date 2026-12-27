@@ -12,7 +12,17 @@ const path = require('path');
 // endActiveWhipStream on its first line, which is the path this test wants anyway — what
 // it asserts is that the producer, transport and session are released.
 let streamLookups = 0;
-require('../server/db/database').getStreamById = () => { streamLookups++; return null; };
+const db = require('../server/db/database');
+// Streams the keepalive cases below hold live; every other id is "no such stream", as above.
+const liveStreams = new Set();
+const endedStreams = [];
+db.getStreamById = async (id) => { streamLookups++; return liveStreams.has(id) ? { id, is_live: true } : null; };
+db.endStream = async (id) => { endedStreams.push(id); liveStreams.delete(id); };
+db.run = async () => ({ changes: 1 });
+db.computeAndCacheStreamAnalytics = async () => null;
+// Ending a stream reaches the recorder and Calls: neither is what this test is about.
+require('../server/streaming/recorder').isFinalizingStream = () => true;
+require('../server/streaming/calls-authority').removeStreamChannel = async () => null;
 
 const webrtcSFU = require('../server/streaming/webrtc-sfu');
 const whipHandler = require('../server/streaming/whip-handler');
@@ -86,5 +96,56 @@ assert.strictEqual(transportClosed.value, true, 'transport should be closed');
     assert.strictEqual(await whipHandler._senderGone(gone, 4 * minute), true, 'two minutes without one packet: gone');
     broken = true;
     assert.strictEqual(await whipHandler._senderGone(gone, 9 * minute), false, 'a count that cannot be read never ends a stream');
+
+    // quiet-session-keeps-healthy-sibling: the keepalive that finds a quiet session closes that one, and ends the
+    // stream only when it was the stream's last session. A second session of the same stream (a reconnect that raced
+    // the first) still sending, connected or with its ICE still settling, keeps the stream and its room.
+    const closedRooms = [];
+    const realCloseRoom = webrtcSFU.closeRoom;
+    webrtcSFU.closeRoom = (roomId) => { closedRooms.push(roomId); };
+    const counters = {};
+    const keep = (sid, id, { iceReady = true, quiet = false } = {}) => {
+        const r = webrtcSFU.rooms.get(`stream-${sid}`) || { producers: new Map(), transports: new Map() };
+        webrtcSFU.rooms.set(`stream-${sid}`, r);
+        counters[id] = 100;
+        r.transports.set(`whip-${id}-t-${id}`, { close() {}, getStats: async () => [{ bytesReceived: quiet ? 100 : (counters[id] += 50) }] });
+        const s = { streamId: sid, roomId: `stream-${sid}`, peerId: `whip-${id}`, transportId: `t-${id}`, producerIds: [], resourceId: id, iceReady, heartbeatTimer: null };
+        whipHandler.sessions.set(id, s);
+        return s;
+    };
+    const tickAll = async (list, at) => { for (const s of list) await whipHandler._whipKeepaliveTick(s, at); };
+    for (const siblingReady of [true, false]) {
+        liveStreams.add(21); liveStreams.add(22);
+        endedStreams.length = 0; closedRooms.length = 0;
+        const a = keep(21, `qa-${siblingReady}`, { quiet: true });
+        const b = keep(21, `qb-${siblingReady}`, { iceReady: siblingReady });
+        const other = keep(22, `qo-${siblingReady}`);
+        assert.strictEqual(whipHandler.hasActiveSessionsForStream(21), true, 'a connected session makes the stream active');
+        for (let at = 0; at <= 4 * minute; at += 30000) await tickAll([a, b, other], at);
+        assert.strictEqual(whipHandler.hasActiveSessionsForStream(21), siblingReady, 'the sibling\'s own ICE state decides');
+        assert.ok(!whipHandler.sessions.has(a.resourceId), `the quiet session is closed (sibling ready: ${siblingReady})`);
+        assert.ok(whipHandler.sessions.has(b.resourceId), `its sending sibling stays (sibling ready: ${siblingReady})`);
+        assert.ok(webrtcSFU.rooms.get('stream-21').transports.has(`whip-${b.resourceId}-t-${b.resourceId}`), 'the sibling\'s transport stays');
+        assert.ok(liveStreams.has(21), `the stream stays live (sibling ready: ${siblingReady})`);
+        assert.deepStrictEqual(endedStreams, [], 'no stream is ended');
+        assert.deepStrictEqual(closedRooms, [], 'no room is closed');
+        assert.ok(whipHandler.sessions.has(other.resourceId) && liveStreams.has(22), 'another stream is untouched');
+        await whipHandler.cleanupSession(b.resourceId, { endStreamIfNoActiveSessions: false });
+        await whipHandler.cleanupSession(other.resourceId, { endStreamIfNoActiveSessions: false });
+        liveStreams.clear();
+    }
+
+    // A single session that goes quiet is the stream's last: the stream ends, once, and another stream stays.
+    liveStreams.add(23); liveStreams.add(24);
+    endedStreams.length = 0; closedRooms.length = 0;
+    const alone = keep(23, 'qs', { quiet: true });
+    const control = keep(24, 'qc');
+    for (let at = 0; at <= 6 * minute; at += 30000) await tickAll([alone, control], at);
+    assert.ok(!whipHandler.sessions.has('qs'), 'the quiet session is closed');
+    assert.deepStrictEqual(endedStreams, [23], 'its stream ends exactly once');
+    assert.deepStrictEqual(closedRooms, ['stream-23'], 'and only its room is closed');
+    assert.ok(whipHandler.sessions.has('qc') && liveStreams.has(24), 'the sending stream stays live');
+    await whipHandler.cleanupSession('qc', { endStreamIfNoActiveSessions: false });
+    webrtcSFU.closeRoom = realCloseRoom;
     console.log('✅ WHIP cleanup session regression test passed');
 })().catch((err) => { console.error(err); process.exit(1); });
