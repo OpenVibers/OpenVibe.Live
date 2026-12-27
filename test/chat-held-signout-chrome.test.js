@@ -1,0 +1,142 @@
+'use strict';
+// The lines automod holds back (`held`) are Chat's to give only to who moderates and to their writer. Live's floating window
+// list outlives every page and only asks for what came after its newest row, so an admin who signed out left their red rows
+// (words held from viewers, with Show and Delete) on screen for whoever uses the browser next. The same happened when the
+// admin's history answer came back after the sign-out: it was drawn, and kept in the guest's copy of the room. Real
+// Chromium runs Live's chat.js against a Chat that answers per reader.
+//   node test/chat-held-signout-chrome.test.js
+const assert = require('assert');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const h = require('openvibe-shared/browser-harness');
+
+if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
+    console.log('chat-held-signout-chrome: skipped (no Chrome)');
+    process.exit(0);
+}
+
+const root = path.join(__dirname, '../public');
+const feature = JSON.parse(fs.readFileSync(path.join(root, 'features.json'), 'utf8')).features;
+const asset = (src) => (src.endsWith('.css') ? `<link rel="stylesheet" href="${src}">` : `<script src="${src}"></script>`);
+const NOW = Date.now();
+const row = (id, message, extra) => ({ id, username: 'someone', message, message_type: 'chat', is_global: 1, timestamp: new Date(NOW - (600 - id) * 1000).toISOString(), ...extra });
+const PLAIN = 'everyone may read this line', HELD = 'automod held this hateful line', PANE = 'a held line in the Global page';
+
+const app = [
+    "var currentUser = { id: 1, username: 'boss', display_name: 'Boss', role: 'admin' }, currentStreamData = null, dvrState = null;",
+    "var ovDateText = (d, _x, opts) => d.toLocaleTimeString('en-US', opts);",
+    "var esc = (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'})[c]);",
+    // Live's api(): the token of the moment goes with the request; a test can hold the answer of a history read.
+    "var api = async (p, opts) => { const t = localStorage.getItem('token'); const r = await fetch('/api' + p, { ...(opts || {}), headers: t ? { Authorization: 'Bearer ' + t } : {} });" +
+    " if (window.__gate && p.startsWith('/chat/global/history')) { window.__asked = true; await window.__gate; } if (!r.ok) throw new Error(p); return r.json(); };",
+    "localStorage.setItem('token', 'admin-token');",
+    "window.__w = []; const __cw = console.warn; console.warn = (...a) => { window.__w.push(a.map((x) => String(x && x.stack || x)).join(' ')); __cw(...a); };",
+].join('\n');
+const page = '<!doctype html><html lang="en"><head><meta charset="utf-8"><script src="/fixture-app.js"></script></head><body>' +
+    '<div id="global-chat-messages"></div><div id="fcw-messages"></div>' +
+    [...feature.chatAiMark.css, ...feature.chatAiMark.js, '/css/chat-shared.css', '/js/chat-shared.js', '/js/chat-core.js', '/js/chat.js'].map(asset).join('') + '</body></html>';
+
+const json = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); };
+const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://test'), p = u.pathname;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-src 'none'");
+    if (p === '/') { res.setHeader('content-type', 'text/html; charset=utf-8'); return res.end(page); }
+    if (p.startsWith('/shared/')) {
+        const file = path.join(__dirname, '../node_modules/openvibe-shared', path.basename(p));
+        res.setHeader('content-type', p.endsWith('.css') ? 'text/css' : 'text/javascript');
+        return res.end(fs.existsSync(file) ? fs.readFileSync(file) : '');
+    }
+    if (/\.(?:js|css)$/.test(p)) {
+        res.setHeader('content-type', p.endsWith('.css') ? 'text/css' : 'text/javascript');
+        if (p === '/fixture-app.js') return res.end(app);
+        const file = path.join(root, p.slice(1));
+        return res.end(fs.existsSync(file) ? fs.readFileSync(file) : '');
+    }
+    // Chat's Global history, as OpenVibe.Chat's held-lines.js answers it: the held line, marked, to an admin only.
+    if (p === '/api/chat/global/history') {
+        const admin = req.headers.authorization === 'Bearer admin-token';
+        if (u.searchParams.get('after_id')) return json(res, { messages: [], complete: true });
+        return json(res, { messages: admin ? [row(501, PLAIN), row(502, HELD, { held: { why: 'word' } })] : [row(501, PLAIN)] });
+    }
+    return json(res, {});
+});
+
+async function waitFor(p, expr, what) {
+    for (let i = 0; i < 100; i++) {
+        if (await p.evaluate(expr)) return;
+        await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error(`Timed out: ${what}; page errors: ${JSON.stringify(p.state.errors)}; warnings: ${await p.evaluate('JSON.stringify(window.__w)')}`);
+}
+const has = (sel, text) => `[...document.querySelectorAll(${JSON.stringify(sel)})].some((el) => el.textContent.includes(${JSON.stringify(text)}))`;
+// Network's terms registry is outside this local page (its CSP refuses it); anything else is an error.
+const errorsOf = (p) => p.state.errors.filter((e) => !/openvibe\.network\/api\/v1\/terms/.test(e.text + ' ' + (e.url || '')));
+const signedIn = "window.dispatchEvent(new CustomEvent('openvibe-auth-changed', { detail: { user: currentUser, token: localStorage.getItem('token') } })); true";
+// What app.js logout() does: the token goes, then currentUser, then the event.
+const signOut = "localStorage.removeItem('token'); currentUser = null; window.dispatchEvent(new CustomEvent('openvibe-auth-changed', { detail: { user: null, token: null } })); true";
+
+let browser;
+(async () => {
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    const base = `http://127.0.0.1:${server.address().port}/`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-live-held-signout-'));
+    try {
+        browser = await h.launch({ tmpDir, args: ['--disable-dev-shm-usage', '--disable-background-networking'] });
+
+        // 1. The admin's list is on screen, then they sign out.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base, { maxMs: 5000 });
+            await p.evaluate(signedIn);
+            await p.evaluate('hydrateWidgetOnly().then(() => true)');
+            await waitFor(p, has('#fcw-messages .chat-msg.chat-msg-held', HELD), 'the admin sees the held line in red');
+            await p.evaluate(`document.getElementById('global-chat-messages').appendChild(buildChatMessageEl(${JSON.stringify(row(503, PANE, { held: { why: 'word' } }))})); true`);
+            assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg-held', PANE)), 'the Global page draws a held line too');
+
+            await p.evaluate(signOut);
+            assert.ok(!await p.evaluate(has('body', HELD)), 'signed out: the floating list no longer shows the held line');
+            assert.ok(!await p.evaluate(has('body', PANE)), 'signed out: no list keeps a red row');
+            await waitFor(p, has('#fcw-messages .chat-msg', PLAIN), 'the floating list is the guest\'s again');
+            await p.evaluate('hydrateWidgetOnly().then(() => true)');
+            assert.ok(!await p.evaluate(has('body', HELD)), 'nor does the next refresh bring it back');
+            assert.ok(!(await p.evaluate("localStorage.getItem('ovchat:v1:anon:global') || ''")).includes(HELD), 'the guest\'s copy holds no held line');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
+        // 2. The admin's history read answers after they signed out.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
+            await p.goto(base, { maxMs: 5000 });
+            await p.evaluate(signedIn);
+            await p.evaluate("window.__gate = new Promise((r) => { window.__let = r; }); window.__h = hydrateWidgetOnly(); true");
+            await waitFor(p, 'window.__asked === true', 'the admin\'s read was sent');
+            await p.evaluate(signOut);
+            await p.evaluate('window.__gate = null; window.__let(); window.__h.then(() => true)');
+            await p.evaluate('hydrateWidgetOnly().then(() => true)');
+            assert.ok(!await p.evaluate(has('body', HELD)), 'a late answer of the admin\'s read is not drawn for the guest');
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', PLAIN)), 'the guest\'s own read is');
+            assert.ok(!(await p.evaluate("localStorage.getItem('ovchat:v1:anon:global') || ''")).includes(HELD), 'nor kept in the guest\'s copy');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
+        // 3. Signing in from a guest, or a profile refresh of the same account, takes nothing away.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base, { maxMs: 5000 });
+            await p.evaluate(signedIn);
+            await p.evaluate('hydrateWidgetOnly().then(() => true)');
+            await waitFor(p, has('#fcw-messages .chat-msg.chat-msg-held', HELD), 'the admin sees the held line in red');
+            await p.evaluate(signedIn);
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg.chat-msg-held', HELD)), 'the same account again keeps its list');
+            await p.close();
+        }
+        console.log('chat-held-signout-chrome: signed out, no list keeps a held line, a late answer of the admin\'s read is dropped, and the same account keeps its list');
+    } finally {
+        try { await browser?.close(); } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+    }
+})().catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => server.close());
