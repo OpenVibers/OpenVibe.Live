@@ -20,6 +20,7 @@ const names = ['_deployRowForSurface', '_deployFromRow', '_legacyDeploy', '_fcwA
 const filesState = /^const _deployFiles = [^\n]+\n/m.exec(chat)[0];   // the held-by-files cache (GET /api/updates/held)
 
 const drawn = { widget: [], cross: [], main: [] };
+const renderedCards = [];
 const sandbox = {
     window: {}, CSS: { escape: s => s }, document: { getElementById: () => ({ querySelector: () => null }), querySelectorAll: sel => (sandbox.onScreen[sel] || []) },
     onScreen: {}, heldAnswer: [], fetch: async () => ({ ok: true, json: async () => ({ held: sandbox.heldAnswer }) }),
@@ -34,7 +35,15 @@ const sandbox = {
     _chatMarkRow: () => {}, _friendlyHides: () => false, _friendlyAppend: () => {}, _fcwInsertOrdered: () => {}, _chatTrimWidget: () => {},
     requestAnimationFrame: () => {}, setUnreadBadge: () => {},
     _buildCrossfeedEl: msg => { drawn.cross.push(msg.message); return { dataset: {} }; },
-    renderChatEventCard: () => {}, _chatTrim: () => {}, _chatCacheNoteLive: () => {}, scrollChat: () => {}, scrollChatToBottom: () => {},
+    renderDeployCard: (data, opts = {}) => {
+        const commits = vm.runInContext('_deployVisible', sandbox)(data.commits);
+        if (!commits.length) return null;
+        const text = '🚀 ' + commits.length + ' update' + (commits.length === 1 ? '' : 's') + ' shipped: ' + commits.slice(0,3).map(c => c.subject).join(' · ');
+        const el = { dataset:{}, classList:{add(){}}, _ovDeploy:data };
+        renderedCards.push(data.id);
+        (opts.container ? drawn.widget : drawn.main).push(text);
+        return el;
+    }, renderChatEventCard: () => {}, _chatTrim: () => {}, _chatCacheNoteLive: () => {}, scrollChat: () => {}, scrollChatToBottom: () => {},
     _onNewChatMessageWhileScrolledUp: () => {}, _chatUserScrolledUp: false, queueFullscreenChatEntry: () => {}, buildFullscreenChatEntry: () => ({}),
     removeMessagesFromDom: () => {}, _applyDecorUpdated: () => {}, _chatApplyPurgeRange: () => {}, _chatApplyClear: () => {},
     MAIN_CHAT_MAX_MESSAGES: 500, chatCurrentManagedId: null, chatLiveSlots: [], currentStreamData: null, currentChannelUsername: null, chatChannel: null, chatChannelUserId: null,
@@ -75,6 +84,7 @@ reset(); fn.widget(row(10, bumpOnly));
 assert.deepEqual(drawn.widget, [], 'widget: workshop-only notice not drawn');
 fn.widget(row(11, mixed));
 assert.deepEqual(drawn.widget, ['🚀 1 update shipped: Captions show their language'], 'widget: only the visitor change');
+assert.ok(renderedCards.includes(11), 'widget uses card renderer with durable row id');
 reset(); fn.widget(person);
 assert.equal(drawn.widget.length, 1, 'widget: a person\'s line still shows');
 reset(); sandbox._fcwHistoryBuffer = [];
