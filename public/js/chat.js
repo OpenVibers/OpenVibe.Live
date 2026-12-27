@@ -1476,7 +1476,7 @@ function _renderHistoryPayload(p) {
  * be fetched exclusively through the main pane's hydrate, so the widget opened empty there and
  * stayed empty until someone typed. Fill it directly: cached copy first, then the network.
  */
-let _fcwHydratedAt = 0, _fcwHydrating = false, _fcwRefreshedAt = 0, _fcwSendRetries = 0;
+let _fcwHydratedAt = 0, _fcwHydrating = false, _fcwRefreshedAt = 0, _fcwSendRetries = 0, _fcwGen = 0;
 const _FCW_PAGE = '/chat/global/history?limit=500';
 /**
  * Bring the widget up to date: empty → the cached copy, then a delta from its cursor; rows → a delta (ids newer than
@@ -1489,6 +1489,9 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
     const hasRows = !!container.querySelector('.chat-msg');
     if (hasRows && _fcwLastId && Date.now() - _fcwRefreshedAt < 1500) return;
     _fcwHydrating = true;
+    // An answer asked for by the account that was here before (signed out while it came: _chatReaderChanged) is that
+    // account's: neither drawn nor kept in this browser's copy.
+    const gen = _fcwGen, stale = () => gen !== _fcwGen;
     const feed = (rows) => {
         if (!Array.isArray(rows) || !rows.length) return 0;
         const prev = _loadingHistory; _loadingHistory = true;
@@ -1498,6 +1501,7 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
     };
     const fresh = async () => {
         const page = await api(_FCW_PAGE);
+        if (stale()) return;
         container.replaceChildren();
         _fcwIds.clear(); _fcwLastId = 0;
         feed(page && page.messages);
@@ -1508,9 +1512,11 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
             const cached = _chatCacheRead('global');
             if (cached) feed(cached.data.messages);
             try { if (typeof loadEmotes === 'function') await loadEmotes(); } catch { /* plain text is fine */ }
+            if (stale()) return;
         }
         if (_fcwLastId) {
             const d = await api(`/chat/global/history?after_id=${_fcwLastId}&limit=200`);
+            if (stale()) return;
             if (!d || d.complete === false) await fresh();
             else {
                 if (d.messages && d.messages.length) { feed(d.messages); _fcwCacheAppend(d.messages); }
@@ -1520,10 +1526,42 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
         } else {
             await fresh();
         }
+        if (stale()) return;
         _fcwHydratedAt = _fcwRefreshedAt = Date.now();
     } catch (err) {
         console.warn(`[chat] widget history (${reason}) failed:`, err && err.message);
-    } finally { _fcwHydrating = false; }
+    } finally { if (!stale()) _fcwHydrating = false; }
+}
+/**
+ * Whose rows these are. Chat gives who moderates the lines automod holds back (`held`, drawn red with Show and Delete)
+ * and a writer their own held line, and both were drawn for that account. Signed out (or another account in this page)
+ * the red rows go from every list, and the floating window's list, which outlives pages and only asks for what came
+ * after its newest row, starts again as the one here now. Signing in from a guest loses nothing a guest may not see.
+ */
+let _chatReaderSeen = null;
+function _chatReaderNow() {
+    return (typeof currentUser !== 'undefined' && currentUser && currentUser.id != null) ? `u${currentUser.id}` : 'anon';
+}
+function _chatReaderChanged() {
+    const was = _chatReaderSeen, now = _chatReaderNow();
+    _chatReaderSeen = now;
+    if (was === now || (now !== 'anon' && (was === null || was === 'anon'))) return false;
+    document.querySelectorAll('.chat-msg.chat-msg-held').forEach((el) => el.remove());
+    // The room's copy in the making belongs to who left: it is dropped, with its timer, and a history read of theirs that is
+    // still on its way is not drawn or kept for the next reader.
+    clearTimeout(_chatCacheLive.timer);
+    _chatCacheLive.room = null; _chatCacheLive.entry = null;
+    _chatHydrateGen++;
+    _chatHydrating = false;
+    _fcwGen++;
+    _fcwHydrating = false;
+    const container = document.getElementById('fcw-messages');
+    if (!container) return true;
+    const had = !!container.querySelector('.chat-msg');
+    container.replaceChildren();
+    _fcwIds.clear(); _fcwLastId = 0;
+    if (_fcwOpen || had) hydrateWidgetOnly({ reason: 'account' }).catch(() => {});
+    return true;
 }
 /**
  * A viewer who stayed through a break and re-joined the same channel's new live part keeps the
@@ -2821,6 +2859,11 @@ function handleChatMessage(msg) {
             addSystemMessage('Chat was cleared by a moderator');
             break;
         }
+        case 'chat_held': {
+            // Automod held these after all (red, for who moderates here), or somebody let them through (no longer red).
+            (Array.isArray(msg.ids) ? msg.ids : []).forEach((id) => document.querySelectorAll(`.chat-msg[data-msg-id="${Number(id)}"]`).forEach((el) => _chatMarkHeld(el, msg.why)));
+            break;
+        }
         case 'delete-messages': {
             // Remove specific messages from the DOM by their IDs (for other viewers;
             // the acting moderator already removed them optimistically).
@@ -3005,7 +3048,7 @@ window.ovFriendlyText = friendlyText;
 window.ovFriendlyReady = () => _friendlyEnsureRules();
 
 function _friendlyHides(msg) {
-    if (!_friendlyOn() || !_friendlyRules || !msg) return false;
+    if (!_friendlyOn() || !_friendlyRules || !msg || msg.held) return false;   // a held line is there to be seen by who moderates
     const type = msg.message_type || 'chat';
     if (type !== 'chat' && type !== 'tts') return false;
     // Never fold a viewer's own words away from them.
@@ -3166,6 +3209,39 @@ function _chatLinkTerms(root) {
 
 if (typeof document !== 'undefined') _chatLinkTerms(document);
 /* ── end term chips ── */
+
+/* ── A message for who moderates the room (`held`) ── a red row with its reason and the two things to do with it. */
+const _HELD_WHY = { word: 'racist or hateful words', name: 'the name it was said under', sender: 'they kept trying' };
+function _chatMarkHeld(el, why) {
+    if (!el) return;
+    el.querySelector(':scope > .chat-held-bar')?.remove();
+    el.classList.toggle('chat-msg-held', !!why);
+    if (!why) return;
+    const bar = document.createElement('div');
+    bar.className = 'chat-held-bar';
+    const say = document.createElement('span');
+    say.textContent = `Hidden from viewers: ${_HELD_WHY[why] || _HELD_WHY.word}`;
+    bar.appendChild(say);
+    for (const [what, label, title] of [['show', 'Show', 'Show it to everyone'], ['delete', 'Delete', 'Delete it, for its writer too']]) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = label;
+        btn.title = title;
+        btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            bar.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+            try {
+                await api(`/chat/held/${encodeURIComponent(el.dataset.msgId)}`, { method: 'POST', body: { do: what } });
+                if (what === 'delete') el.remove(); else _chatMarkHeld(el, null);
+            } catch (err) {
+                bar.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+                toast((err && err.message) || 'That did not work. Try again.', 'error');
+            }
+        });
+        bar.appendChild(btn);
+    }
+    el.appendChild(bar);
+}
 
 /**
  * Build one chat row. Shared by every surface — the stream/channel chat, the global /chat page,
@@ -3483,6 +3559,7 @@ function buildChatMessageEl(msg, opts = {}) {
     if (Array.isArray(msg.embeds) && msg.embeds.length) _chatDrawEmbeds(el, msg.embeds);
     _applyKnownDecor(el);
 
+    if (msg.held && msg.held.why) _chatMarkHeld(el, msg.held.why);
     return el;
 }
 
@@ -8190,6 +8267,11 @@ function fcwToggle() {
         if (!chatWs || chatWs.readyState !== WebSocket.OPEN) {
             initChat(null);
         }
+        // Signed in: OpenVibe.Chat itself in the window (chat-window.js). A guest keeps this list, where they can talk
+        // without an account; so does a browser the frame does not work in.
+        if (typeof getStoredAuthToken === 'function' && getStoredAuthToken()) {
+            ov.load('chatWindow').then(() => { if (_fcwOpen) window.OVLiveChatWindow?.mount(); }).catch(() => { /* the list below is there */ });
+        }
         // The widget is its own chat surface on pages without a pane: give it the history —
         // a delta from the newest row it holds, or a fresh page when it has nothing.
         hydrateWidgetOnly({ reason: 'open' });
@@ -8352,6 +8434,7 @@ function fcwStartDrag(e) {
     _fcwDragging = true;
     const widget = document.getElementById('floating-chat-widget');
     if (!widget) return;
+    widget.classList.add('is-moving');
     const rect = widget.getBoundingClientRect();
     _fcwDragOffset.x = e.clientX - rect.left;
     _fcwDragOffset.y = e.clientY - rect.top;
@@ -8374,6 +8457,7 @@ function _fcwDrag(e) {
 
 function _fcwStopDrag() {
     _fcwDragging = false;
+    document.getElementById('floating-chat-widget')?.classList.remove('is-moving');
     document.removeEventListener('mousemove', _fcwDrag);
     document.removeEventListener('mouseup', _fcwStopDrag);
 }
@@ -8389,6 +8473,7 @@ function fcwStartResize(e) {
     _fcwResizing = true;
     const widget = document.getElementById('floating-chat-widget');
     if (!widget) return;
+    widget.classList.add('is-moving');
     const rect = widget.getBoundingClientRect();
     _fcwResizeStart = { x: e.clientX, y: e.clientY, w: rect.width, h: rect.height };
     document.addEventListener('mousemove', _fcwResize);
@@ -8409,6 +8494,7 @@ function _fcwResize(e) {
 
 function _fcwStopResize() {
     _fcwResizing = false;
+    document.getElementById('floating-chat-widget')?.classList.remove('is-moving');
     document.removeEventListener('mousemove', _fcwResize);
     document.removeEventListener('mouseup', _fcwStopResize);
 }
@@ -8432,6 +8518,7 @@ document.addEventListener('ov:fragment', () => {
 // message with the new token so the server upgrades the connection.
 // On logout, reconnect so the server assigns a fresh anon identity.
 window.addEventListener('openvibe-auth-changed', (e) => {
+    _chatReaderChanged();
     const token = e.detail?.token || null;
     // The socket remembers the token it authenticated with (set when it was created and on join).
     // That is the identity to compare against. The old check looked at a flag set only when someone
