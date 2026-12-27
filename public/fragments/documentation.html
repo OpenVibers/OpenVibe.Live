@@ -167,7 +167,7 @@ openvibe.network /api/admin/streamer-mod/*  maps to  OpenVibe.Live /api/mod/*</c
 <li><strong>API token</strong> &mdash; a string starting with <code>hbt_</code>. Best for bots/integrations. Cannot itself create/list/revoke tokens.</li>
 <li><strong>openvibe.network JWT (RS256)</strong> &mdash; from the SSO login flow; auto-links/creates a local account. Roles come from the token.</li>
 </ul>
-<p><strong>Roles:</strong> <code>admin</code> &gt; <code>global_mod</code> &gt; <code>streamer</code> &gt; <code>user</code> (+ anonymous). Banned accounts get <code>403</code>.</p>
+<p><strong>Roles:</strong> <code>admin</code> &gt; <code>global_mod</code> &gt; <code>streamer</code> &gt; <code>user</code> (plus anons). Banned accounts get <code>403</code>.</p>
 
 <h3>REST Endpoints</h3>
 <table class="doc-table" tabindex="0">
@@ -498,7 +498,7 @@ while True:
 <tr><td>mod</td><td>Platform moderator</td></tr>
 <tr><td>streamer</td><td>Registered streamer</td></tr>
 <tr><td>user</td><td>Registered viewer</td></tr>
-<tr><td>anon</td><td>Anonymous visitor (anonXXXXX identity)</td></tr>
+<tr><td>anon</td><td>Anon (anonXXXXX identity)</td></tr>
 </tbody>
 </table>
 
@@ -825,7 +825,7 @@ https://www.101soundboards.com/sounds/12345 150p 2</code></pre>
 <table class="doc-table" tabindex="0">
 <thead><tr><th>Method</th><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td>GET</td><td>/api/robotstreamer/integration</td><td>Load a slot's RS settings + available robots (<code>?managed_stream_id</code>; without it only the server's passthrough capability, <code>exists:false</code>)</td></tr>
+<tr><td>GET</td><td>/api/robotstreamer/integration</td><td>Load a slot's RS settings + available robots (<code>?managed_stream_id</code>; add <code>&amp;settings_only=1</code> to return saved settings without waiting for the robot list; without a slot only the server's passthrough capability, <code>exists:false</code>)</td></tr>
 <tr><td>POST</td><td>/api/robotstreamer/integration/validate &middot; /login</td><td>Validate token+robot / log in with RS credentials to auto-fetch token+robots</td></tr>
 <tr><td>PUT / DELETE</td><td>/api/robotstreamer/integration</td><td>Save config (starts publish + optional chat bridge on live streams) / remove</td></tr>
 </tbody>

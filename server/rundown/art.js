@@ -57,7 +57,7 @@ async function framesOf(episode, times) {
     const media = require('../media-client');
     const objectId = `legacy:${media.MEDIA_APP_ID}:vod:${vodId}`;
     try {
-        const meta = await media.getObjectV2(objectId, { timeoutMs: 15000 });
+        const meta = await media.getObjectV2(objectId, { timeoutMs: 15000, fresh: true });
         const obj = (meta && (meta.object || meta)) || {};
         if (obj.visibility && obj.visibility !== 'public') return { state: 'none', why: 'the recording is not public' };
     } catch (e) {

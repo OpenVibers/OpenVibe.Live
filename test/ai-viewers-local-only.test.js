@@ -284,6 +284,11 @@ console.warn = () => {};
         const realJpeg = llm.toVisionJpeg; const realHeaders = principal.serviceHeaders; const realFetch = global.fetch;
         const realLastOf = registry.lastOfKind; const realUsed = registry.usedReason; const realRecord = registry.record;
         const realCreatePaste = pastes.createPaste; const realDerive = db.isAiDerivationEnabled;
+        // The capture reads its stream part (and the slot's unlisted switch) from the database before and after the
+        // look (#1655); the stream this block grabs is not a row, so its part is given here: live, listed, consenting.
+        const realScene = db.getCurrentSceneStream;
+        db.getCurrentSceneStream = async (id) => ({ id, user_id: U, is_live: 1, ended_at: null, started_at: stream.started_at,
+            managed_stream_id: null, broadcast_id: id, ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false });
         // Media says the stream's recording is public now: its live frames may go (server/ai/frame-visibility.js).
         const mediaClient = require('../server/media-client'); const realListVods = mediaClient.listVods;
         mediaClient.listVods = async () => ({ vods: [{ id: 1, visibility: 'public' }] });
@@ -325,7 +330,8 @@ console.warn = () => {};
             assert.strictEqual(seenCalls.length, 1, 'unchanged: the frame goes to the site vision');
             assert.strictEqual(heardCalls.length, 1, 'unchanged: the speech is folded in');
             assert.strictEqual(stored.length, 1, 'unchanged: the memory is stored'); assert.strictEqual(rolled.length, 1, 'and rolled up');
-            assert.strictEqual(pasted.length, 1, 'unchanged: the screenshot-worthy frame is posted as a live paste');
+            // Automatic live pastes are off (#1655) until Community can fence the exact part and consent itself.
+            assert.strictEqual(pasted.length, 0, 'no automatic live paste, even for a screenshot-worthy frame');
             for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
                 await setCfg({}, {});
                 onGrab = async () => setCfg({}, change);
@@ -350,22 +356,28 @@ console.warn = () => {};
                 assert.strictEqual(stored.length, 1, 'the memory was stored before the change');
                 assert.strictEqual(pasted.length, 0, `${label} during the paste's dedupe: the screenshot is not posted`);
             }
-            // Community's own client: the screenshot's POST waits for its service token after the last check in the
-            // capture, and resends once on a 401. Changed in either wait, the screenshot does not leave (again).
+            // Community's own client: a screenshot's POST waits for its service token after the caller's last check,
+            // and resends once on a 401. Changed in either wait, the screenshot does not leave (again). The capture
+            // posts no live paste any more (#1655), so the real client is driven with the capture's own guard.
             pastes.createPaste = realCreatePaste;
             try {
                 await setCfg({}, {});
                 pastePosts.length = 0; await grab();
-                assert.strictEqual(pastePosts.length, 1, 'unchanged: the real client posts the live paste');
+                assert.strictEqual(pastePosts.length, 0, 'the capture itself posts no live paste');
+                const shot = () => realCreatePaste({ title: 'The passport', content: 'a passport on the desk', language: 'text', visibility: 'public',
+                    screenshot: { buffer: Buffer.alloc(4096, 7), filename: 'live.jpg', contentType: 'image/jpeg' } },
+                { origin: 'ai', guard: () => localOnly.senseNow(U, 'see') });
+                await setCfg({}, {});
+                pastePosts.length = 0; await shot();
+                assert.strictEqual(pastePosts.length, 1, 'unchanged: the real client posts a screenshot its guard allows');
                 for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
                     await setCfg({}, {});
                     pastePosts.length = 0; onPasteToken = async () => { onPasteToken = null; await setCfg({}, change); };
-                    await grab(); onPasteToken = null;
-                    assert.strictEqual(stored.length, 1, 'the memory was stored before the change');
+                    await shot(); onPasteToken = null;
                     assert.strictEqual(pastePosts.length, 0, `${label} while Community's token is fetched: the screenshot is not posted`);
                     await setCfg({}, {});
                     pastePosts.length = 0; pasteStatus = 401; onPasteAnswer = async () => { onPasteAnswer = null; await setCfg({}, change); };
-                    await grab(); onPasteAnswer = null; pasteStatus = 200;
+                    await shot(); onPasteAnswer = null; pasteStatus = 200;
                     assert.strictEqual(pastePosts.length, 1, `${label} as Community answers 401: the screenshot is not sent again`);
                 }
             } finally { pastes.createPaste = async (p) => { pasted.push(p); return { id: 1 }; }; onPasteToken = null; onPasteAnswer = null; pasteStatus = 200; }
@@ -394,7 +406,8 @@ console.warn = () => {};
             db.addStreamMemory = realAdd; db.getStreamMemories = realMems; db.inferStreamContentLabels = realLabels; db.updateStreamAiOverview = realOverview;
             llm.toVisionJpeg = realJpeg; principal.serviceHeaders = realHeaders; global.fetch = realFetch;
             registry.lastOfKind = realLastOf; registry.usedReason = realUsed; registry.record = realRecord;
-            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive; mediaClient.listVods = realListVods;
+            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive; db.getCurrentSceneStream = realScene;
+            mediaClient.listVods = realListVods;
         }
     }
 

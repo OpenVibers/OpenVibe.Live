@@ -720,8 +720,9 @@ router.get('/:id/agent-steps', optionalAuth, async (req, res) => {
         if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
         const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
         if (!vod) return;
+        if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         const row = await db.get('SELECT a.*, m.public_id, m.title FROM agent_streams a JOIN managed_streams m ON m.id = a.managed_stream_id WHERE a.vod_id = ?', [String(vod.id)]);
-        if (!row) return res.status(404).json({ error: 'No agent steps for this recording' });
+        if (!row) return res.json({ task: null, stream_id: null, steps: [] });
         const { stepView } = require('../agent-streams/steps');
         const rows = await db.all('SELECT * FROM agent_stream_steps WHERE managed_stream_id = ? ORDER BY at ASC, id ASC LIMIT 2000', [row.managed_stream_id]);
         const started = row.started_at ? new Date(row.started_at).getTime() : NaN;
@@ -731,7 +732,6 @@ router.get('/:id/agent-steps', optionalAuth, async (req, res) => {
             const step = stepView(r);
             return { ...step, offset_seconds: Math.max(0, (new Date(step.at).getTime() - started) / 1000 - offset) };
         }).filter((step) => Number.isFinite(step.offset_seconds));
-        if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         const task = typeof row.task === 'string' ? JSON.parse(row.task) : row.task;
         res.json({ task: task && task.title || row.title || vod.title, stream_id: row.public_id, steps });
     } catch (err) { mediaErr(res, err, 'Agent steps unavailable'); }
@@ -849,7 +849,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // consumers downstream (OpenVibe.Video) need the authoritative med_ id under the same
         // visibility gate this handler already applied. Fail-soft: absent when unresolvable.
         try {
-            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vod.id}`, { timeoutMs: 2000 });
+            const obj = await media.getObjectV2(`legacy:${media.MEDIA_APP_ID}:vod:${vod.id}`, { timeoutMs: 2000, fresh: Boolean(authority) });
             const oid = obj && (obj.id || obj.object_id);
             if (typeof oid === 'string' && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(oid)) vod.object_id = oid;
         } catch { /* best-effort projection */ }
@@ -1039,6 +1039,27 @@ router.get('/:id/related', requireAuth, async (req, res) => {
     });
 });
 
+// What Media did with the video's stored copies (OpenVibe.Media #799, plan 16): { state, copies: [{ where, file?, primary,
+// result, retry_in_s?, reason? }] }, passed on checked so the delete sheet can say which copies went and which Media is
+// still retrying. A Media without it answers a bare message: deletion is null, and the sheet says only what Live did.
+const DELETION_STATES = new Set(['deleted', 'retrying', 'in_progress', 'incomplete', 'held', 'nothing_stored']);
+const COPY_RESULTS = new Set(['deleted', 'not_there', 'retrying', 'failed']);
+function deletionOf(out) {
+    const d = out && typeof out === 'object' ? out.deletion : null;
+    if (!d || !DELETION_STATES.has(d.state)) return null;
+    const copies = (Array.isArray(d.copies) ? d.copies : []).slice(0, 12)
+        .filter((c) => c && /^[a-z0-9]{1,12}$/.test(String(c.where)) && COPY_RESULTS.has(c.result))
+        .map((c) => {
+            const copy = { where: String(c.where), primary: c.primary === true, result: c.result };
+            if (c.file === 'master') copy.file = 'master';
+            const wait = Number(c.retry_in_s);
+            if (c.result === 'retrying' && Number.isFinite(wait) && wait > 0) copy.retry_in_s = Math.min(86400, Math.ceil(wait));
+            if (c.result === 'failed' && c.reason === 'not_configured') copy.reason = 'not_configured';
+            return copy;
+        });
+    return { state: d.state, copies };
+}
+
 router.delete('/:id', requireAuth, async (req, res) => {
     const vod = await ownVodOrModerator(req, res);
     if (!vod) return;
@@ -1046,7 +1067,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
     const wanted = new Set(Array.isArray(req.body && req.body.with) ? req.body.with.map(String) : []);
     const related = wanted.has('clips') || wanted.has('moments') || wanted.has('pastes') ? await relatedOf(vod, req.user.id).catch(() => null) : null;
     try {
-        await media.deleteVod(req.params.id);
+        const deletion = deletionOf(await media.deleteVod(req.params.id));
         await purge.afterDelete('vod', req.params.id);
         // The stream remembers its replay was deleted (migration 0044): once Media has no part left for it, the home's
         // Recently Online says "Replay deleted by the streamer", not "Not recorded" (11-20, RePlayer009's VOD 6632).
@@ -1075,7 +1096,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
         if (related && wanted.has('moments') && related.moments && vod.stream_id) {
             try { await db.run('DELETE FROM stream_memories WHERE stream_id = ?', [vod.stream_id]); removed.moments = related.moments; } catch (err) { console.warn('[VOD] could not drop the stream\'s AI moments:', err.message); }
         }
-        res.json({ message: 'VOD deleted', removed });
+        res.json({ message: 'VOD deleted', removed, deletion });
     } catch (err) {
         mediaErr(res, err, 'Failed to delete VOD');
     }

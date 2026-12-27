@@ -14,7 +14,10 @@ const { gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 const root = path.join(__dirname, '..');
 const chatJs = fs.readFileSync(path.join(root, 'public/js/chat.js'), 'utf8');
 const coreJs = fs.readFileSync(path.join(root, 'public/js/chat-core.js'), 'utf8');
-const slice = chatJs.slice(chatJs.indexOf('/* ── Broadcast timeline cards'), chatJs.indexOf('/* ── Deploy notices'));
+// With the helpers it calls for a list's last row (a list can also hold Shared ov-scroll's parts).
+const slice = chatJs.slice(chatJs.indexOf('/* ── Chat rows beside the Shared scroll parts ── */'), chatJs.indexOf('/* ── end of chat rows beside the Shared scroll parts ── */'))
+    + chatJs.slice(chatJs.indexOf('function _chatActions('),chatJs.indexOf('function _applyChatEdited('))
+    + chatJs.slice(chatJs.indexOf('/* ── Broadcast timeline cards'), chatJs.indexOf('/* ── Deploy notices'));
 
 // Settings exist, default on, and the panel offers the persisted setting.
 assert.ok(/showStreamEvents: true/.test(coreJs), 'Show stream events defaults on');
@@ -25,6 +28,7 @@ const chatScripts = `<script>
 window.alert = () => { window.__xss = (window.__xss || 0) + 1; };
 window.__xss = 0;
 window.esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+window._spoilFree = s => s;
 window.chatSettings = { showTimestamps: false, timestampFormat: '12h', autoScroll: true, showStreamEvents: true };
 window._loadingHistory = false;
 window._chatUserScrolledUp = false;

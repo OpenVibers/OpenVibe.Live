@@ -138,6 +138,12 @@
                          panel are one; pop-out and hide are icons, not tabs). Hidden keeps this row. On a phone the row
                          steps aside: the Chat/Robot tabs are in the chat's header. -->
                     <section id="ch-bot-section" aria-labelledby="ch-bot-heading" hidden>
+                        <div class="ch-bot-offline-row" id="ch-bot-offline-row" hidden>
+                            <span class="ch-bot-offline-name" id="ch-bot-offline-name">Robot</span>
+                            <span class="ch-bot-offline-status" id="ch-bot-offline-status" role="status">offline</span>
+                            <time id="ch-bot-last-online" hidden></time>
+                            <button type="button" id="ch-bot-offline-show" aria-controls="ch-bot-container" aria-expanded="false">Show</button>
+                        </div>
                         <div class="ch-bot-head" id="ch-bot-card-bar" hidden>
                             <h3 id="ch-bot-heading">Robot</h3>
                             <div class="ch-bot-switch" id="ch-bot-card-switch" role="group" aria-label="Where the robot's controls go">
@@ -289,7 +295,7 @@
                                 <span class="rewards-coin-bal"><i class="fa-solid fa-coins"></i> <span class="rewards-coin-balance">0</span></span>
                             </div>
                             <div class="rewards-grid ch-rewards-grid">
-                                <p class="muted">No rewards configured for this channel</p>
+                                <p class="rewards-empty">No rewards on this channel yet</p>
                             </div>
                         </div>
                     </div>
@@ -346,7 +352,7 @@
             <div class="offline-global-chat chat-sidebar" id="offline-global-chat">
                 <div class="chat-header">
                     <button type="button" class="chat-settings-btn ch-chat-collapse" onclick="toggleChannelChat(true)" title="Hide chat" aria-label="Hide chat"><i class="fa-solid fa-angles-right ch-ic-side" aria-hidden="true"></i><i class="fa-solid fa-chevron-down ch-ic-sheet" aria-hidden="true"></i></button>
-                    <span><i class="fa-solid fa-comments"></i> STREAM CHAT</span>
+                    <span class="ch-chat-title">STREAM CHAT</span>
                     <div class="chat-header-actions">
                         <button class="chat-settings-btn" onclick="toggleChatUsers(this)" title="Users">
                             <i class="fa-solid fa-users"></i>
@@ -411,7 +417,7 @@
                             <span class="rewards-coin-bal"><i class="fa-solid fa-coins"></i> <span class="rewards-coin-balance">0</span></span>
                         </div>
                         <div class="rewards-grid ch-rewards-grid">
-                            <p class="muted">No rewards configured for this channel</p>
+                            <p class="rewards-empty">No rewards on this channel yet</p>
                         </div>
                     </div>
                 </div>

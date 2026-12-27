@@ -23,18 +23,10 @@ async function read(fn) {
 
 /** GET /api/v2/<app>/objects/<id>: the canonical object (legacy_ref, kind, owner { subject, user_id }). */
 async function fetchObject(id, { timeoutMs = 10000 } = {}) {
-    const url = `${media.MEDIA_URL}/api/v2/${encodeURIComponent(media.MEDIA_APP_ID)}/objects/${encodeURIComponent(id)}`;
-    const headers = { Accept: 'application/json', ...(await media._authHeader()) };
-    let res;
-    let body = null;
-    try {
-        res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-        body = await res.json().catch(() => null);
-    } catch (err) {
-        throw new media.MediaApiError(`Media unreachable (GET objects/${id}): ${err.message}`, 0, null);
-    }
-    if (!res.ok) throw new media.MediaApiError((body && (body.detail || body.error)) || `Media API ${res.status} on GET objects/${id}`, res.status, body);
-    return body;
+    // This read establishes lineage/ownership. It may share a simultaneous
+    // verified public response, but never substitutes a kept or stale result
+    // for Media's current answer.
+    return media.getObjectV2(id, { timeoutMs, fresh: true });
 }
 
 module.exports = {

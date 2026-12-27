@@ -416,7 +416,7 @@ app.use(helmet({
             imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
             // https://cloudflareinsights.com is where Cloudflare Web Analytics' beacon (script-src static.cloudflareinsights.com) reports.
             // https://openvibe.chat: the channel chat's feed card asks Chat which feed a slot shows (public/js/chat.js).
-            connectSrc: ["'self'", "wss:", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
+            connectSrc: ["'self'", "wss:", "https://openvibe.design/api/v1/overlays/lint", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
             // VODs/clips play from openvibe.media (the /api proxies 302 there), which may
             // itself redirect to presigned B2/R2 object-store URLs or, for a B2 copy, to its
             // origin shield edge.openvibe.media — all must be allowed or the browser blocks
@@ -864,16 +864,11 @@ app.post('/internal/openre-events', require('./openre/mirror').webhookHandler);
 
 // Internal (server-to-server) routes — allow openvibe.network to call into this service
 // Summary numbers for the Network's navigation service (ordering sites by real use).
-// A service token with live.analytics.read (loopback only); returns totals, never rows.
+// A service token with live.analytics.read (loopback only); totals and opt-in aggregate daily counts, never raw events.
 // The window's totals from the daily rollups, one computation per window per 10 minutes (./analytics/summary-cache).
-const { createSummaryCache, rollupSummary } = require('./analytics/summary-cache');
-const analyticsSummary = createSummaryCache(async (days) => ({ summary: await rollupSummary(db.getDb(), { days }) }));
-app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), async (req, res) => {
-    try {
-        const days = Math.min(parseInt(req.query.days, 10) || 7, 90);
-        res.json({ ok: true, summary: await analyticsSummary(days) });
-    } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
-});
+const { createSummaryCache, rollupSummary, createSummaryHandler } = require('./analytics/summary-cache');
+const analyticsSummary = createSummaryCache((days) => rollupSummary(db.getDb(), { days, daily: true }));
+app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), createSummaryHandler(analyticsSummary));
 
 // OpenVibe.Chat reads Live data and asks for side effects here, with Network service tokens
 // (server/chat/live-context-routes.js); mounted before the X-Internal-Key routes below.
@@ -999,6 +994,20 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
 app.use('/api/comments', commentRoutes);
+// Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
+require('./streaming/capabilities').mountAdminCapabilities(app, {
+    config,
+    contracts: require('openvibe-contracts'),
+    requireAuth,
+    requireAdmin: permissions.requireAdmin,
+    readRuntime: () => ({
+        drill: drill.enabled,
+        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
+        broadcast: !!broadcastServer.wss,
+        whip: whipHandler.available === true,
+        rtmp: rtmpServer.hasIngestListener(),
+    }),
+});
 app.use('/api/admin/openre', require('./openre/routes'));
 // The Rundown's episode pictures: owner-only settings before the general admin router (which also serves /api/admin).
 app.use('/api/admin/rundown', require('./rundown/admin').router);

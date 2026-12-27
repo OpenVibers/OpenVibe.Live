@@ -71,13 +71,13 @@ async function populateDeviceLists() {
                 await window.bcMediaSetup.request('camera').catch(() => null);
             } else {
                 try {
-                    tempStream = await _getUserMediaWithTimeout({ audio: true, video: true }, 8000);
+                    tempStream = await _getUserMediaWithTimeout({ audio: _bcSoundWishes(), video: true }, 8000);
                 } catch {
                     // Separate fallback for Android
                     try {
                         tempStream = new MediaStream();
                         const vs = await _getUserMediaWithTimeout({ video: true }, 6000).catch(() => null);
-                        const as = await _getUserMediaWithTimeout({ audio: true }, 6000).catch(() => null);
+                        const as = await _getUserMediaWithTimeout({ audio: _bcSoundWishes() }, 6000).catch(() => null);
                         if (vs) vs.getTracks().forEach(t => tempStream.addTrack(t));
                         if (as) as.getTracks().forEach(t => tempStream.addTrack(t));
                     } catch {}
@@ -535,7 +535,11 @@ function _getUserMediaWithTimeout(constraints, timeoutMs = 15000) {
             if (err.name === 'OverconstrainedError') {
                 const relaxed = {};
                 if (constraints.video) relaxed.video = typeof constraints.video === 'object' ? { facingMode: constraints.video.facingMode || 'user' } : true;
-                if (constraints.audio) relaxed.audio = typeof constraints.audio === 'object' ? { echoCancellation: true } : true;
+                if (constraints.audio) {
+                    // Any microphone, heard the way the caller asked (never the browser's call mode in its place).
+                    const { autoGainControl, echoCancellation, noiseSuppression } = constraints.audio;
+                    relaxed.audio = typeof constraints.audio === 'object' ? { autoGainControl, echoCancellation, noiseSuppression } : true;
+                }
                 console.warn('[Broadcast] OverconstrainedError, retrying with relaxed constraints:', relaxed);
                 ask(relaxed).then(take).catch(fail);
                 return;
@@ -597,6 +601,7 @@ async function _bcAskMediaPermissions() {
         // timed); a refusal stops at once, because asking another way would only ask again.
         const mode = _wsState.selectedMs?.browser_mode || _wsState.profile?.browserMode || 'camera';
         if (dbg) dbg.textContent = 'Requesting camera + mic...';
+        if (typeof _glCaptureSetup === 'function') _glCaptureSetup();
         const tempStream = await OVCapture.open({ mode, facing: window._glCamSettings?.facing || 'user', resolution: window._glCamSettings?.resolution || '720' });
         const hasVideo = tempStream.getVideoTracks().length > 0;
         const hasAudio = tempStream.getAudioTracks().length > 0;

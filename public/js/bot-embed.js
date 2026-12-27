@@ -147,6 +147,106 @@
         } catch { return false; }
     }
 
+    // A visit's offline presentation is independent of the saved control placement. Unknown is not offline.
+    const OFFLINE_GRACE_MS = 10 * 60 * 1000;
+    function createAvailability({ now = Date.now, setTimeout: later = setTimeout, clearTimeout: cancel = clearTimeout, onChange = () => {} } = {}) {
+        let online = null, collapsed = false, manual = null, forcePanel = false, lastOnlineAt = null;
+        let offlineSince = null, timer = null, stopped = false;
+        const state = () => ({ online, collapsed, forcePanel, lastOnlineAt });
+        const stopTimer = () => { if (timer !== null) cancel(timer); timer = null; };
+        const changed = (before) => { if (before.online !== online || before.collapsed !== collapsed || before.forcePanel !== forcePanel) onChange(before, state()); };
+        function schedule() {
+            if (timer !== null || manual || online !== false || offlineSince === null) return;
+            timer = later(() => {
+                timer = null;
+                if (stopped || manual || online !== false) return;
+                const before = state(); collapsed = true; changed(before);
+            }, Math.max(0, offlineSince + OFFLINE_GRACE_MS - now()));
+        }
+        function update(value) {
+            if (stopped || typeof value !== 'boolean') return;
+            const before = state(); online = value;
+            if (value) {
+                lastOnlineAt = now(); offlineSince = null; stopTimer();
+                if (!manual) collapsed = false;
+            } else if (manual) {
+                // The existing hide/placement controls and the row toggle both express a choice for this visit.
+                collapsed = manual === 'closed';
+            } else if (lastOnlineAt === null) {
+                collapsed = true;
+            } else {
+                if (offlineSince === null) offlineSince = now();
+                if (!collapsed) schedule();
+            }
+            changed(before);
+        }
+        function unavailable({ refused = false } = {}) {
+            if (stopped) return;
+            const before = state(); online = null; offlineSince = null; stopTimer();
+            // A refused public watch must not leave the robot's last public status visible.
+            if (refused) { collapsed = false; forcePanel = false; lastOnlineAt = null; }
+            changed(before);
+        }
+        function select(mode) {
+            if (stopped) return;
+            manual = mode === 'hidden' ? 'closed' : 'open';
+            forcePanel = false; collapsed = manual === 'closed' && online === false; stopTimer();
+        }
+        function toggle(open = collapsed) {
+            if (stopped) return;
+            const before = state(); collapsed = !open; manual = collapsed ? 'closed' : 'open'; forcePanel = !collapsed;
+            stopTimer(); changed(before);
+        }
+        return { state, update, unavailable, select, toggle, stop() { stopped = true; stopTimer(); } };
+    }
+
+    // Bot's public embed already watches this same read-only status feed. The framed panel does not post its
+    // online flag to the parent today. Keep only the Boolean for this bound robot; no ticket, controls or telemetry.
+    function watchStatus(botEmbed, { win = typeof window !== 'undefined' ? window : null, onStatus = () => {}, onUnavailable = () => {} } = {}) {
+        const src = embedSrc(botEmbed), id = botEmbed && botEmbed.robot_id;
+        if (!src || typeof id !== 'string' || !win || typeof win.WebSocket !== 'function') return () => {};
+        const url = new URL(src);
+        if (url.pathname !== `/panel/${encodeURIComponent(id)}/embed`) return () => {};
+        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+        url.pathname = '/watch'; url.search = ''; url.hash = '';
+        let socket = null, timer = null, stopped = false, tries = 0;
+        const connect = () => {
+            if (stopped) return;
+            let ws;
+            try { ws = new win.WebSocket(url.href); } catch { onUnavailable(); return; }
+            socket = ws;
+            ws.onopen = () => { if (!stopped && socket === ws) ws.send(JSON.stringify({ v: 1, type: 'join', robot_id: id })); };
+            ws.onmessage = (event) => {
+                if (stopped || socket !== ws || typeof event.data !== 'string' || event.data.length > 262144) return;
+                let msg; try { msg = JSON.parse(event.data); } catch { return; }
+                if (!msg) return;
+                if (msg.type === 'error' && (msg.code === 'bot.not_an_operator' || msg.code === 'bot.robot_not_found')) {
+                    stop(); onUnavailable({ refused: true }); return;
+                }
+                const s = msg.state;
+                if ((msg.type !== 'joined' && msg.type !== 'robot_state') || !s || s.robot_id !== id || typeof s.online !== 'boolean') return;
+                tries = 0; onStatus(s.online);
+            };
+            ws.onclose = (event) => {
+                if (socket !== ws || stopped) return;
+                socket = null;
+                if (event && event.code === 4003) { stop(); onUnavailable({ refused: true }); return; }
+                onUnavailable();
+                timer = win.setTimeout(() => { timer = null; connect(); }, Math.min(30000, 1000 * 2 ** Math.min(5, tries++)));
+            };
+            ws.onerror = () => { if (!stopped && socket === ws) onUnavailable(); };
+        };
+        function stop() {
+            stopped = true;
+            if (timer !== null) win.clearTimeout(timer);
+            timer = null;
+            const ws = socket; socket = null;
+            if (ws) { ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null; try { ws.close(); } catch { /* closed */ } }
+        }
+        connect();
+        return stop;
+    }
+
     /** The control rectangles from ov-bot-size.hit → a clip-path path, or null when there is nothing usable. */
     function clipPathFor(hit) {
         if (!Array.isArray(hit)) return null;
@@ -592,5 +692,5 @@
         };
     }
 
-    return { drawnRect, shownPicture, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
+    return { createAvailability, watchStatus, OFFLINE_GRACE_MS, drawnRect, shownPicture, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
 });

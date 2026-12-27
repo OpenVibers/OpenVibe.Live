@@ -627,7 +627,9 @@
 @media (prefers-reduced-motion: reduce) { .dash-ovl-steps { animation: none !important; } }
 /* The screens card spans the tab too, its three screens side by side where they fit. */
 .dash-grid > #dash-card-scenes { grid-column: 1 / -1; }
-#dash-card-scenes .dash-scenes { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px 20px; }
+#dash-card-scenes .dash-scenes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 14px 20px; }
+#dash-card-scenes [data-scene-lint] { margin: 6px 0 0; color: var(--text-secondary); font-size: .875rem; overflow-wrap: anywhere; }
+#dash-card-scenes select, #dash-card-scenes .btn { min-height: 44px; }
 .dash-ovl-tests .btn { justify-content: center; text-align: center; }
 /* One column at a reading width: every card in the tab the same width, settings beside the preview where it fits. */
 #dash-grid-overlays { grid-template-columns: minmax(0, 1fr); max-width: 1100px; }

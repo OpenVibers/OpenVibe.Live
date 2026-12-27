@@ -17,6 +17,7 @@
         "/js/chat-shared.js",
         "/shared/ov-composer.js",
         "/js/composer.js",
+        "/js/deploy-news.js",
         "/js/chat.js"
       ],
       "stubs": [
@@ -84,7 +85,7 @@
       ]
     },
     "homeFeedGlimpse": {
-      "js": ["/shared/ov-home.js"]
+      "js": ["/shared/ov-home.js", "/js/home-feed-layout.js"]
     },
     "feeds": {
       "css": [
@@ -241,6 +242,15 @@
         "vcDockCycleSize",
         "vcOpenFullCall",
         "vcToggleDockSettings"
+      ]
+    },
+    "chatWindow": {
+      "css": [
+        "/css/features/chat-window.css"
+      ],
+      "js": [
+        "/shared/ov-chat-embed.js",
+        "/js/chat-window.js"
       ]
     },
     "chatpage": {
