@@ -238,7 +238,8 @@ transaction as the change it describes.
 The chat deploy notice is Chat's: Live queues `live.release.deployed` and OpenVibe.Chat folds and
 stores the rolling card (C-84). Live keeps no chat table of its own. The release event contains all raw
 commits, even if the visitor-news section is empty. Live's browser/summary share `public/js/deploy-news.js`
-to suppress workshop subjects, but updating Chat's own consumer to apply the same selection before storing
+to suppress workshop subjects on the card, in the summary and, because Chat stores the unfiltered text, in the
+floating widget, the cross feed and any live system row (`_deployRowForSurface` in `chat.js`); updating Chat's own consumer to apply the same selection before storing
 or folding the card is required before enabling this producer change. In Contracts v0.511.0 the v1 payload
 and commit objects are closed schemas; they cannot carry an extra display list or file paths without a
 compatible contract/consumer change. File-only classification uses the path list where it is available

@@ -3458,6 +3458,8 @@ function addChatMessage(msg) {
     _chatNoteSocketRow(msg);
     if (_chatMessageGone(msg)) { _chatObserveRemoved([msg], scope); return; }
     if (!_chatKeep(msg, scope, !_loadingHistory)) return;
+    msg = _deployRowForSurface(msg);   // a release notice shows its visitor news only
+    if (!msg) return;
     if (_chatHydrating && !_loadingHistory) _chatQueuePending(_chatLiveDuringHydrate, msg);
     if (_chatRowAlreadyRendered(container, _chatId(msg.id))) return;
     if (typeof acTrackUser === 'function') acTrackUser(msg);
@@ -4456,6 +4458,24 @@ function _deployFromRow(m) {
     const legacy = _legacyDeploy(m);
     return legacy ? { id: null, legacy: true, commits: legacy, deploys: 1, first_at: m.timestamp || m.created_at, updated_at: m.timestamp || m.created_at } : null;
 }
+/**
+ * A stored deploy notice as a plain chat line (the floating widget, the cross feed, a live system row) may draw it.
+ * Chat keeps the unfiltered subjects as text, so those surfaces must not print `message`: null when the notice has no
+ * visitor news (also when the news helper did not load), else a copy whose text lists only the visitor news. Any other
+ * row comes back as it is.
+ */
+function _deployRowForSurface(m) {
+    if (!m || m.message_type !== 'system') return m;
+    const d = _deployFromRow(m);
+    if (!d) return m;
+    const shown = typeof OpenVibeDeployNews === 'undefined' ? [] : OpenVibeDeployNews.visibleCommits(d.commits);
+    if (!shown.length) return null;
+    const text = `🚀 ${shown.length} update${shown.length === 1 ? '' : 's'} shipped: ${shown.slice(0, 3).map(c => c.subject).join(' · ')}${shown.length > 3 ? ` · and ${shown.length - 3} more` : ''}`;
+    const copy = { ...m, message: text };
+    if ('text' in copy) copy.text = text;
+    if (_chatSocketRows.has(m)) _chatSocketRows.add(copy);
+    return copy;
+}
 function _foldDeployRows(msgs) {
     const out = [];
     for (const m of msgs) {
@@ -5136,13 +5156,15 @@ function _renderChatHistoryData(data, globalMsgs = []) {
     const seenCross = new Set();
     for (const g of (globalMsgs || [])) {
         if (!_chatKeep(g, 'global')) continue;
+        const shown = _deployRowForSurface(g);   // Chat stores a release notice as unfiltered text
+        if (!shown) continue;
         const gid = _chatId(g.id);
         if (gid != null && (mainIds.has(gid) || seenCross.has(gid))) continue;             // already in main or repeated history
         const hasStreamChannel = !!g.stream_channel;
         if (!chatSettings.showAllStreamsInStream && hasStreamChannel) continue;            // pure-global only when "all streams" off
         if (hasStreamChannel && curChan && String(g.stream_channel).trim().toLowerCase() === curChan) continue; // our own channel (already in main)
         if (gid != null) seenCross.add(gid);
-        cross.push(g);
+        cross.push(shown);
     }
 
     // Interleave by timestamp so the reloaded timeline reads chronologically.
@@ -6757,6 +6779,7 @@ function _handleGlobalFeedMessage(msg) {
     if (_chatMessageGone(msg)) { _chatObserveRemoved([msg], 'global'); return; }
     const ev = _chatEventOf(msg);
     if ((!ev && msg.type !== 'chat') || !_chatKeep(msg, 'global', !_loadingHistory)) return;
+    if (!ev) { msg = _deployRowForSurface(msg); if (!msg) return; }
 
     const hasStreamChannel = !!msg.stream_channel;
 
@@ -8163,6 +8186,8 @@ function _fcwInsertOrdered(container, el, id) {
 function _fcwAddMessage(msg) {
     _chatNoteSocketRow(msg);
     if (!_chatKeep(msg, 'global')) return;
+    msg = _deployRowForSurface(msg);   // a release notice shows its visitor news only, here too
+    if (!msg) return;
     if (_fcwHistoryBuffer) { _fcwHistoryBuffer.push(msg); return; }
     const container = document.getElementById('fcw-messages');
     if (!container) return;
