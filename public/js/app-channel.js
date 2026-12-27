@@ -3965,6 +3965,9 @@ let _aboutIsOwner = false;    // is the viewer the streamer?
 let _aboutCanEdit = false;    // can the viewer edit (streamer, or an allowed mod)?
 let _aboutEditMode = false;
 let _aboutDirty = false;      // has anything changed since entering edit mode?
+let _aboutSession = 0;        // bumps whenever the editor opens or closes: late answers from an older session change nothing
+let _aboutRevision = 0;       // bumps on every change: a save's answer only closes the editor for the revision it sent
+const _aboutPanelUploads = new WeakMap(); // panel → its latest picture request; an older one that lands later is dropped
 let _aboutModsCanEdit = false;// owner setting: may channel mods edit About?
 let _aboutChannelId = null;   // owner's channel id (for saving the mods setting)
 const ABOUT_WIDTHS = ['sm', 'md', 'lg', 'full'];
@@ -4000,6 +4003,7 @@ function _renderChannelAbout(ch, data = null) {
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
     _aboutDirty = false;
+    _aboutSession++;
     _renderAboutView();
 }
 let _aboutAiOverview = '';
@@ -4636,6 +4640,7 @@ function toggleAboutEdit() {
     _aboutEditMode = !_aboutEditMode;
     // Changes count from the moment the editor opens; a redraw while editing keeps them (and the Save button).
     _aboutDirty = false;
+    _aboutSession++;
     if (_aboutEditMode) _renderAboutEdit(); else _renderAboutView();
 }
 function _renderAboutEdit() {
@@ -4680,7 +4685,7 @@ function _renderAboutEdit() {
     _updateAboutSaveBtn();
     if (_aboutIsOwner && _aboutChannelId === null) _loadAboutModsSetting();
 }
-function _markAboutDirty() { _aboutDirty = true; _updateAboutSaveBtn(); }
+function _markAboutDirty() { _aboutDirty = true; _aboutRevision++; _updateAboutSaveBtn(); }
 function _updateAboutSaveBtn() {
     const btn = document.getElementById('ch-about-save-btn');
     if (btn) btn.classList.toggle('is-visible', !!_aboutDirty);
@@ -4738,7 +4743,7 @@ function _aboutPanelEditHTML(p, i) {
         <div class="ch-panel-img-row">
             <img class="ch-panel-img-preview" src="${p.image ? esc(p.image) : ''}" style="${p.image ? '' : 'display:none'}">
             <input type="file" accept="image/*" onchange="uploadAboutPanelImage(${i}, this)">
-            ${p.image ? `<button class="btn btn-xs btn-outline" onclick="_aboutPanels[${i}].image='';_markAboutDirty();_renderAboutEdit()">Remove image</button>` : ''}
+            ${p.image ? `<button class="btn btn-xs btn-outline" onclick="_removeAboutPanelImage(${i})">Remove image</button>` : ''}
         </div>
         <textarea rows="2" placeholder="Text (URLs become links)" oninput="_aboutPanels[${i}].body=this.value;_markAboutDirty()">${esc(p.body)}</textarea>
         <input type="text" placeholder="Link URL (optional)" value="${esc(p.link)}" oninput="_aboutPanels[${i}].link=this.value;_markAboutDirty()">
@@ -4750,42 +4755,78 @@ function addAboutPanel(type) {
     _markAboutDirty();
 }
 function removeAboutPanel(i) { _aboutPanels.splice(i, 1); _renderAboutEdit(); _markAboutDirty(); }
-function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; if (window.ChannelSocials) ChannelSocials.reset(); _renderAboutView(); }
+function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; _aboutSession++; if (window.ChannelSocials) ChannelSocials.reset(); _renderAboutView(); }
+// Remove image is the panel's newest picture choice: a picture still going up for it is dropped when it lands.
+function _removeAboutPanelImage(i) {
+    const panel = _aboutPanels[i];
+    if (!panel) return;
+    _aboutPanelUploads.set(panel, {});
+    panel.image = '';
+    _markAboutDirty();
+    _renderAboutEdit();
+}
 async function uploadAboutPanelImage(i, input) {
     const file = input.files && input.files[0];
     if (!file) return;
     const panel = _aboutPanels[i];
+    const session = _aboutSession;
+    const request = {};
+    if (panel) _aboutPanelUploads.set(panel, request);
+    // Only the open editor this picture was chosen in, for its panel's newest request, may take it:
+    // Cancel/close (also when reopened with the same panels), a removed panel, or a later pick for the panel drop it.
+    const current = () => _aboutEditMode && session === _aboutSession && !!panel && _aboutPanels.includes(panel) && _aboutPanelUploads.get(panel) === request;
     try {
         const fd = new FormData(); fd.append('file', file);
         const token = localStorage.getItem('token');
         const res = await fetch(`${API}/api/streams/panel-image`, { method: 'POST', headers: token ? { Authorization: 'Bearer ' + token } : {}, body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Upload failed');
-        // The editor may have closed, or the panel gone, while the picture went up.
-        if (!_aboutEditMode || !panel || !_aboutPanels.includes(panel)) return;
+        if (!current()) return;
         panel.image = data.url;
         _markAboutDirty();
         _renderAboutEdit();
-    } catch (e) { toast(e.message || 'Image upload failed', 'error'); }
+    } catch (e) { if (current()) toast(e.message || 'Image upload failed', 'error'); }
     input.value = '';
 }
 async function saveAboutInline() {
+    // The answer acknowledges what was sent, nothing newer: remember the session, the revision and the bio sent.
+    const session = _aboutSession;
+    const revision = _aboutRevision;
+    const ch = _aboutCh;
+    const me = currentUser;
+    const wasOwner = _aboutIsOwner;
+    const bio = _aboutBio;
     try {
         // Targets the channel by username, so an allowed mod writes to the STREAMER's
         // channel (not their own). Server enforces the edit permission.
         const socials = window.ChannelSocials ? ChannelSocials.payload() : undefined;
         const saved = await api(`/streams/channel/${encodeURIComponent(currentChannelUsername)}/about`, {
-            method: 'PUT', body: { bio: _aboutBio, panels: JSON.stringify(_aboutPanels), ai_overview_pref: _aboutAiPref, hide_ai_overview: _aboutAiPref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
+            method: 'PUT', body: { bio, panels: JSON.stringify(_aboutPanels), ai_overview_pref: _aboutAiPref, hide_ai_overview: _aboutAiPref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
         });
-        if (saved && Array.isArray(saved.social_links)) {
+        if (wasOwner && me && currentUser === me) me.bio = bio;
+        const sameEditor = _aboutEditMode && session === _aboutSession && _aboutCh === ch;
+        // Changed after Save was pressed: those changes are not in this answer, so the editor stays open with Save.
+        const newer = sameEditor && revision !== _aboutRevision;
+        if (saved && Array.isArray(saved.social_links) && _aboutCh === ch) {
             _aboutSocials = saved.social_links;
             if (_aboutCh) { _aboutCh.social_links = saved.social_links; if (saved.social_links_editor) _aboutCh.social_links_editor = saved.social_links_editor; }
-            if (window.ChannelSocials) { ChannelSocials.reset(); ChannelSocials.pills(document.getElementById('ch-socials-offline'), _aboutSocials); }
+            if (window.ChannelSocials) {
+                // Only an editor this answer closes (or none open) starts the socials over; open edits stay.
+                if (!_aboutEditMode || (sameEditor && !newer)) ChannelSocials.reset();
+                ChannelSocials.pills(document.getElementById('ch-socials-offline'), _aboutSocials);
+            }
         }
-        if (_aboutIsOwner && currentUser) currentUser.bio = _aboutBio;
-        _aboutEditMode = false;
-        _aboutDirty = false;
-        _renderAboutView();
+        if (newer) {
+            _updateAboutSaveBtn();
+            toast('About saved; your newer changes are not saved yet', 'info');
+            return;
+        }
+        if (sameEditor) {
+            _aboutEditMode = false;
+            _aboutDirty = false;
+            _aboutSession++;
+            _renderAboutView();
+        }
         toast('About saved', 'success');
     } catch (e) { toast(e.message || 'Save failed', 'error'); }
 }
