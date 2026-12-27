@@ -38,7 +38,6 @@ const BILLING_READS = /^\/api\/funds\/(balance|history)$/;
 // Live's own Terms page moved to /terms on 12-24 (openvibe-shared/legal): an N-1 tab's link to /tos answers a 301 there,
 // which a browser follows (server/web/legal-pages.js, test/legal-pages.test.js). /privacy and /dmca keep their address.
 const MOVED_PAGES = /^\/tos$/;
-
 function freePort() {
     return new Promise((resolve) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
 }

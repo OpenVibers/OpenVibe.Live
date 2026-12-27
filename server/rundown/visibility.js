@@ -306,6 +306,12 @@ async function vodIdsFor(streamId) {
     return first ? [first, ...ids] : ids;
 }
 
+/** A stream with no write-up still has its own recorded parts. Keep one extra to detect an incomplete read. */
+async function sourceVodIdsFor(streamId) {
+    const rows = await db.all("SELECT DISTINCT vod_id FROM stream_history WHERE stream_id = ? AND kind = 'part' AND vod_id IS NOT NULL ORDER BY vod_id LIMIT ?", [Number(streamId), MAX_PARTS + 1]);
+    return rows.map((r) => Number(r.vod_id));
+}
+
 const RECHECK_MS = 60 * 1000;
 const _rechecked = new Map();      // stream id → { at, audience }
 
@@ -313,7 +319,7 @@ const _rechecked = new Map();      // stream id → { at, audience }
  * Ask Media what the recording is now, until its event says the same thing (design: "until the event lands, the episode
  * page re-checks the VOD's visibility through media-client when it is opened, cached 60 s").
  */
-async function recheck(streamId, { fresh = false } = {}) {
+async function recheck(streamId, { fresh = false, sourceParts = null } = {}) {
     const id = Number(streamId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
     // A fresh authority read (06:13) skips the 60 s cache entirely and asks Media on
@@ -324,7 +330,7 @@ async function recheck(streamId, { fresh = false } = {}) {
     // Every part, not only the first: the takes (and so the episode's words) come from all of them, and one part
     // the owner made private must not be read as the stream's audience being Everyone. The strictest part decides;
     // a part Media does not answer for leaves the audience unknown, unless another is already Only me.
-    const parts = await vodIdsFor(id);
+    const parts = sourceParts === null ? await vodIdsFor(id) : sourceParts;
     if (!parts.length) return null;
     const before = writesOf(id);
     const media = require('../media-client');
@@ -334,6 +340,10 @@ async function recheck(streamId, { fresh = false } = {}) {
     const answers = await Promise.all(asked.map(async (vodId) => {
         try {
             const vod = await media.getVod(vodId, fresh ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
+            // For a new empty-episode answer the recording itself must be the stream's current source.
+            if (sourceParts !== null && (!vod || Number(vod.id) !== Number(vodId) || Number(vod.stream_id) !== id)) {
+                return { audience: null, members: null, watchId: null };
+            }
             // Media's `audience` is the share.v1 answer (people included); `visibility` keeps old servers working.
             const said = vod && (vod.audience || vod.visibility) ? mediaAudience(vod.audience || vod.visibility) : null;
             const list = vod && Array.isArray(vod.members) ? vod.members : (vod && Array.isArray(vod.share_members) ? vod.share_members : null);
@@ -406,5 +416,5 @@ module.exports = {
     AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL,
     stricter, mediaAudience, mediaWord, label,
     ownAudience, vodAudience, agentAudience, vodMembers, memberSubjects, effective,
-    noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, recheck, narrow, forget,
+    noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, sourceVodIdsFor, recheck, narrow, forget,
 };
