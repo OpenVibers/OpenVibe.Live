@@ -206,6 +206,7 @@ function _setChannelPresence(data, liveStreams) {
             schedule.className = 'ch-usual-schedule';
             schedule.textContent = `Usually live ${label}${evening ? ' evenings' : ''}`;
             offline.append(schedule);
+            const about = document.getElementById('ch-about-facts'); if (about) about.append(schedule.cloneNode(true));
         }
     }
 }
@@ -240,8 +241,8 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
     if (old.length) grid.prepend(...old);
     grid.querySelectorAll('img').forEach((img) => { img.width = 320; img.height = 180; img.loading = 'lazy'; });
     grid._railObserver?.disconnect();
-    const panel = grid.closest('.ch-tab-panel');
-    const bar = panel?.querySelector(':scope > .ch-panel-bar');
+    const panel = grid.closest('.ch-clip-mode') || grid.closest('.ch-tab-panel');
+    const bar = panel?.querySelector(':scope > .ch-panel-bar') || grid.closest('.ch-tab-panel')?.querySelector(':scope > .ch-panel-bar');
     if (bar && !bar.querySelector(`[data-rail-for="${grid.id}"]`)) {
         for (const [dir, icon] of [['prev', 'fa-chevron-left'], ['next', 'fa-chevron-right']]) {
             const arrow = document.createElement('button');
@@ -260,7 +261,7 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
             const atStart = grid.scrollLeft < 2;
             const atEnd = grid.scrollLeft + grid.clientWidth >= grid.scrollWidth - 2;
             return () => bar.querySelectorAll(`[data-rail-for="${grid.id}"]`).forEach((arrow) => {
-                const hide = !overflow;
+                const hide = !overflow || !grid.getClientRects().length;
                 const off = arrow.dataset.dir === 'prev' ? atStart : atEnd;
                 if (arrow.hidden !== hide) arrow.hidden = hide;
                 if (arrow.disabled !== off) arrow.disabled = off;
@@ -268,6 +269,7 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
         };
         grid.addEventListener('scroll', () => _railFrame(update), { passive: true });
         window.addEventListener('resize', () => _railFrame(update), { passive: true });
+        if (typeof ResizeObserver === 'function') { grid._railResize?.disconnect(); grid._railResize = new ResizeObserver(() => _railFrame(update)); grid._railResize.observe(grid); }
         _railFrame(update);
     }
     if (!loadNext || offset + count >= total || !('IntersectionObserver' in window)) return;
@@ -281,10 +283,10 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
         if (!entries.some((entry) => entry.isIntersecting)) return;
         observer.disconnect();
         sentinel.classList.add('is-loading');
-        loadNext();
+        Promise.resolve().then(loadNext).catch(() => { if (sentinel.isConnected) { sentinel.classList.remove('is-loading'); sentinel.textContent = 'More items could not load.'; } });
     // 12-13 (the owner: "doom scrollable w/ lazy load"): in a phone's tab the rail is a vertical feed, so the viewport is
     // the root and the next page comes 600 px before the end; in a sideways rail the grid clips it until it is near.
-    }, { root: null, rootMargin: '600px 600px 600px 600px' });
+    }, { root: null, rootMargin: '160px' });
     grid._railObserver = observer;
     observer.observe(sentinel);
 }
@@ -357,6 +359,12 @@ let currentChannelVodFilter = null;   // numeric managed stream id or null = all
 let currentChannelVodOrder = 'newest'; // newest|oldest|views|peak_viewers
 let currentChannelManagedStreams = [];
 
+function _chCardNoteHTML(item) {
+    const note = String(item.ai_overview_short || item.ai_overview || '').trim();
+    if (!note) return '';
+    const el = document.createElement('div'); el.className = 'ch-card-note'; el.textContent = note; return el.outerHTML;
+}
+
 async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) {
     const vodsGrid = document.getElementById('ch-vods-grid');
     if (!vodsGrid) return;
@@ -395,6 +403,10 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                 </select>
             </label>
         `;
+        const menu = _chNode('details', 'ch-filter-menu');
+        const summary = _chNode('summary', 'ch-ib', 'Sort and filter');
+        const controls = _chNode('div', 'ch-tool-menu'); controls.append(...filterBar.children);
+        menu.append(summary, controls); filterBar.replaceChildren(menu);
         filterBar.style.display = '';
     } else if (filterBar) {
         filterBar.style.display = 'none';
@@ -415,7 +427,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
     const page = Math.floor(offset / pageSize) + 1;
     let liveVodHtml = '';
 
-    if (liveStreams.length > 0) {
+    if (offset === 0 && liveStreams.length > 0) {
         for (const ls of liveStreams) {
             try {
                 const liveVod = await api(`/vods/stream/${ls.id}/live`);
@@ -454,12 +466,12 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                     ${_visBadge(v.visibility, v.is_public, canManage)}
                     ${audioChip(v)}
                     ${v.stream_protocol ? protocolBadge(v.stream_protocol) : ''}
-                    <span class="stream-card-viewers"><i class="fa-solid fa-clock"></i> ${formatDuration(v.duration_seconds || v.duration)}</span>
+                    ${ovViewsBadge(cardViews(v))}<span class="stream-card-duration">${formatDuration(v.duration_seconds || v.duration)}</span>
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(v.title || 'VOD')}</div>
-                    <div class="stream-card-streamer muted">${formatDateTime(v.created_at)} · ${ovNumber(cardViews(v) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', v, { channelOwner: username }) : ''}</div>
-                    ${_cardAiHTML(v.ai_overview_short, v.ai_overview)}
+                    <div class="stream-card-streamer muted">${formatDateTime(v.created_at)}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', v, { channelOwner: username }) : ''}</div>
+                    ${_chCardNoteHTML(v)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!v.owner_is_owner)).join('');
@@ -539,12 +551,12 @@ function renderChannelClipsSection(username, clips, meta = {}) {
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${_visBadge(cl.visibility, cl.is_public, canManage)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
-                    <span class="stream-card-viewers"><i class="fa-solid fa-clock"></i> ${formatDuration(cl.duration_seconds)}</span>
+                    ${ovViewsBadge(cardViews(cl))}<span class="stream-card-duration">${formatDuration(cl.duration_seconds)}</span>
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Clip')}</div>
-                    <div class="stream-card-streamer muted">${formatDateTime(cl.created_at)} · ${ovNumber(cardViews(cl) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}</div>
-                    ${_cardAiHTML(cl.ai_overview_short, cl.ai_overview)}
+                    <div class="stream-card-streamer muted">${formatDateTime(cl.created_at)}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}</div>
+                    ${_chCardNoteHTML(cl)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!(cl.owner_is_owner || cl.streamer_is_owner))).join('');
@@ -561,6 +573,7 @@ function renderChannelClipsSection(username, clips, meta = {}) {
 // ── "Clips Taken" tab: filterable clips this streamer created ──
 let _clipsTaken = { username: null, sort: 'newest', of: null, includeSelf: false, page: 1, facets: [], total: 0 };
 const CLIPS_TAKEN_PAGE_SIZE = 12;
+let _clipsTakenRead = 0;
 
 async function loadClipsTaken(username = currentChannelUsername, { reset = false } = {}) {
     if (!username) return;
@@ -574,10 +587,11 @@ async function loadClipsTaken(username = currentChannelUsername, { reset = false
     if (st.of) params.set('of', String(st.of));
     if (st.includeSelf) params.set('includeSelf', '1');
     if (grid && st.page === 1) grid.innerHTML = '<div class="ch-rail-skeleton"></div>';
+    const read = ++_clipsTakenRead;
     let data;
     try { data = await api(`/streams/channel/${encodeURIComponent(username)}/clips-taken?${params.toString()}`); }
-    catch { if (grid) grid.innerHTML = '<p class="muted">Failed to load clips</p>'; return; }
-    if (_clipsTaken.username !== username) return; // navigated away mid-fetch
+    catch { if (read === _clipsTakenRead && currentChannelUsername === username && grid) grid.innerHTML = '<p class="muted">Failed to load clips</p>'; return; }
+    if (read !== _clipsTakenRead || _clipsTaken.username !== username || currentChannelUsername !== username) return; // navigated away mid-fetch
     st.facets = data.facets || [];
     st.total = data.total || 0;
     _renderClipsTakenBar();
@@ -628,7 +642,7 @@ function _renderClipsTakenGrid(username, data) {
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Clip')}</div>
                     <div class="stream-card-streamer muted">${cl.source_streamer_username ? 'of ' + esc(cl.source_streamer_display_name || cl.source_streamer_username) + ' · ' : ''}${formatDateTime(cl.created_at)}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}</div>
-                    ${_cardAiHTML(cl.ai_overview_short, cl.ai_overview)}
+                    ${_chCardNoteHTML(cl)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!(cl.owner_is_owner || cl.streamer_is_owner))).join('');
@@ -670,12 +684,12 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
                 <div class="stream-card-thumb">
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
-                    <span class="stream-card-viewers"><i class="fa-solid fa-clock"></i> ${formatDuration(cl.duration_seconds)}</span>
+                    ${ovViewsBadge(cardViews(cl))}<span class="stream-card-duration">${formatDuration(cl.duration_seconds)}</span>
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Clip')}</div>
                     <div class="stream-card-streamer muted">by ${esc(cl.clip_creator_display_name || cl.clip_creator_username || 'Unknown')} &middot; ${formatDateTime(cl.created_at)}</div>
-                    ${_cardAiHTML(cl.ai_overview_short, cl.ai_overview)}
+                    ${_chCardNoteHTML(cl)}
                 </div>
             </a>
         `).join('');
@@ -686,7 +700,6 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
     _channelRail(grid, offset, clips.length, total, () => setChannelClipsOfPage(page + 1), oldCards);
     const all = document.getElementById('ch-clips-of-all');
     if (all) all.href = `/@${encodeURIComponent(username)}?section=clips`;
-    _secCount('ch-clips-of-n', total);
     document.getElementById('ch-clips-of-pagination').style.display = 'none';
 }
 
@@ -701,6 +714,7 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
     const offset = meta.offset || 0;
     const total = meta.total || clips.length;
     section.hidden = !(total > 0);
+    const old = offset > 0 ? [...grid.children].filter(el => !el.classList.contains('ch-rail-skeleton')) : [];
     grid.textContent = '';
     if (!total) { renderVodsPagination('ch-ai-clips-pagination', 1, 0, pageSize, 'setChannelAiClipsPage', 'AI clips'); return; }
     for (const cl of clips) {
@@ -717,9 +731,9 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
         badge.className = 'ch-ai-badge';
         badge.textContent = 'AI clip';
         const dur = document.createElement('span');
-        dur.className = 'stream-card-viewers';
-        dur.innerHTML = '<i class="fa-solid fa-clock"></i> ';
-        dur.append(formatDuration(cl.duration_seconds));
+        dur.className = 'stream-card-duration';
+        dur.textContent = formatDuration(cl.duration_seconds);
+        thumb.insertAdjacentHTML('beforeend', ovViewsBadge(cardViews(cl)));
         thumb.append(badge, dur);
         const info = document.createElement('div');
         info.className = 'stream-card-info';
@@ -730,11 +744,12 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
         by.className = 'stream-card-streamer muted';
         by.textContent = `from ${cl.source_streamer_display_name || cl.source_streamer_username || username}'s stream · ${formatDateTime(cl.created_at)}`;
         info.append(title, by);
-        if (cl.ai_overview_short) info.insertAdjacentHTML('beforeend', _cardAiHTML(cl.ai_overview_short, cl.ai_overview));
+        if (cl.ai_overview_short || cl.ai_overview) { const note = document.createElement('div'); note.className = 'ch-card-note'; note.textContent = cl.ai_overview_short || cl.ai_overview; info.append(note); }
         card.append(thumb, info);
         grid.append(card);
     }
-    renderVodsPagination('ch-ai-clips-pagination', Math.floor(offset / pageSize) + 1, total, pageSize, 'setChannelAiClipsPage', 'AI clips');
+    _channelRail(grid, offset, clips.length, total, () => setChannelAiClipsPage(Math.floor(offset / pageSize) + 2), old);
+    const pager = document.getElementById('ch-ai-clips-pagination'); if (pager) pager.style.display = 'none';
 }
 
 async function setChannelAiClipsPage(page) {
@@ -743,10 +758,10 @@ async function setChannelAiClipsPage(page) {
     if (safePage === (channelAiClipsPageByUser[currentChannelUsername] || 1)) return;
     channelAiClipsPageByUser[currentChannelUsername] = safePage;
     const offset = (safePage - 1) * CHANNEL_CLIPS_PAGE_SIZE;
-    const data = await api(`/streams/channel/${currentChannelUsername}?aiClipsLimit=${CHANNEL_CLIPS_PAGE_SIZE}&aiClipsOffset=${offset}`);
-    renderChannelAiClipsSection(currentChannelUsername, data.aiClips || [], { total: data.aiClipsTotal || 0, limit: CHANNEL_CLIPS_PAGE_SIZE, offset });
-    const top = document.getElementById('ch-ai-clips-section');
-    if (top) top.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const username = currentChannelUsername;
+    const data = await api(`/streams/channel/${encodeURIComponent(username)}?aiClipsLimit=${CHANNEL_CLIPS_PAGE_SIZE}&aiClipsOffset=${offset}`);
+    if (username !== currentChannelUsername) return;
+    renderChannelAiClipsSection(username, data.aiClips || [], { total: data.aiClipsTotal || 0, limit: CHANNEL_CLIPS_PAGE_SIZE, offset });
 }
 
 async function refreshChannelVodsPage(username = currentChannelUsername) {
@@ -912,8 +927,10 @@ async function setChannelClipsOfPage(page) {
     channelClipsOfPageByUser[currentChannelUsername] = safePage;
 
     const offset = (safePage - 1) * CHANNEL_CLIPS_PAGE_SIZE;
-    const data = await api(`/streams/channel/${currentChannelUsername}?clipsOfLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipsOfOffset=${offset}`);
-    renderChannelClipsOfSection(currentChannelUsername, data.clipsOfStreams || [], {
+    const username = currentChannelUsername;
+    const data = await api(`/streams/channel/${encodeURIComponent(username)}?clipsOfLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipsOfOffset=${offset}`);
+    if (username !== currentChannelUsername || channelClipsOfPageByUser[username] !== safePage) return;
+    renderChannelClipsOfSection(username, data.clipsOfStreams || [], {
         total: data.clipsOfTotal || 0,
         limit: CHANNEL_CLIPS_PAGE_SIZE,
         offset,
@@ -1027,6 +1044,8 @@ async function _loadNextStream(username) {
         box.append(more);
     }
     box.hidden = false;
+    const aboutNext = document.getElementById('ch-about-next');
+    if (aboutNext) { aboutNext.replaceChildren(...Array.from(box.childNodes, n => n.cloneNode(true))); aboutNext.hidden = false; }
 }
 
 // The channel's first answers, asked for by the page's own head before any script ran (server/seo/pages.js
@@ -1200,7 +1219,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
 
         // Reset the channel tabs + render the About tab (About is default/first when set).
         // Weather is rendered on demand inside weather panels (see _fillWeatherPanels).
-        _renderChannelAbout(ch);
+        _renderChannelAbout(ch, data);
         _applyChannelLanguage(data.language, ch, liveStreams.length > 0);
         _resetChannelTabs(ch);
         _applyChannelTabMeta(data);
@@ -1380,7 +1399,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         });
 
         // Clips section (clips BY this user)
-        renderChannelClipsSection(username, clips, {
+        if (!_chTabLoaded.clipsTaken) renderChannelClipsSection(username, clips, {
             total: data.clipTotal || clips.length,
             limit: data.clipLimit || CHANNEL_CLIPS_PAGE_SIZE,
             offset: data.clipOffset || channelClipOffset,
@@ -1430,6 +1449,8 @@ async function loadChannelAnalytics(username, days = 30) {
         if (!header || !section) return;
 
         const { summary, streams, all_time } = data;
+        const hours = document.getElementById('ch-person-hours');
+        if (hours && username === currentChannelUsername && all_time && all_time.total_duration_seconds != null) hours.textContent = `${ovNumber(Math.round(Number(all_time.total_duration_seconds) / 3600))} hours streamed`;
         if (!summary || (!summary.total_streams && !all_time?.total_streams)) return;
 
         header.style.display = '';
@@ -2457,7 +2478,21 @@ function loadMoreChannelAgents(button) {
 // The channel's sections are all on the page (owner 10-31: content is never hidden behind a tab). The row above them is a
 // jump bar: a press scrolls to the section (and opens a fold); the section loads its data the first time it comes near
 // the screen, or when it is jumped to. Inline handlers keep this name (features.json stubs).
+let _channelClipMode = 'of';
+function setChannelClipMode(value, load = true) {
+    _channelClipMode = value === 'taken' ? 'taken' : 'of';
+    const of = document.getElementById('ch-clips-from'), taken = document.getElementById('ch-panel-clips-taken');
+    if (of) of.hidden = _channelClipMode === 'taken';
+    if (taken) taken.hidden = _channelClipMode !== 'taken';
+    const select = document.getElementById('ch-clip-kind');
+    if (select) select.value = _channelClipMode;
+    const all = document.getElementById('ch-clips-of-all');
+    if (all) all.hidden = _channelClipMode === 'taken';
+    if (load && _channelClipMode === 'taken') _ensureChannelSection('clips-taken');
+}
+
 function switchChannelTab(tab, btn, jump) {
+    if (tab === 'clips-taken') { setChannelClipMode('taken'); tab = 'clips'; }
     _channelTab = tab;
     _markChannelJump(tab, !!jump);
     _ensureChannelSection(tab);
@@ -2573,6 +2608,14 @@ function _initChannelTabArrows() {
         arrow.addEventListener('click', () => strip.scrollBy({ left: (dir === 'prev' ? -1 : 1) * strip.clientWidth * .7, behavior: _channelReduceMotion() ? 'auto' : 'smooth' }));
         wrap.append(arrow);
     }
+    strip.addEventListener('keydown', event => {
+        const buttons = [...strip.querySelectorAll('.ch-tab')].filter(b => b.style.display !== 'none' && !b.hidden);
+        const index = buttons.indexOf(document.activeElement);
+        if (index < 0 || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+        buttons[next]?.focus();
+    });
     strip.addEventListener('scroll', _updateChannelTabArrows, { passive: true });
     window.addEventListener('resize', _updateChannelTabArrows, { passive: true });
     _updateChannelTabArrows();
@@ -2723,7 +2766,7 @@ function _applyChannelHashTab(live = false) {
     const h = (location.hash || '').replace(/^#/, '').toLowerCase();
     if (!h || !CHANNEL_TAB_HASHES.includes(h)) return;
     if (_chHashWritten === `#${h}`) return;
-    const btn = document.querySelector(`#ch-tabs .ch-tab[data-tab="${h}"]`);
+    const btn = document.querySelector(`#ch-tabs .ch-tab[data-tab="${h === 'clips-taken' ? 'clips' : h}"]`);
     if (!btn || btn.style.display === 'none') return; // tab hidden / not present for this channel
     const path = location.pathname;
     const open = () => {
@@ -2801,6 +2844,7 @@ if (_BELOW_FOLD_WIDE.addEventListener) _BELOW_FOLD_WIDE.addEventListener('change
 // About content (bio/panels) or weather enabled.
 function _resetChannelTabs(ch) {
     _chTabLoaded = {};
+    setChannelClipMode('of', false);
     let hasAbout = false;
     if (ch) {
         const bio = (ch.bio || ch.description || '').trim();
@@ -2813,15 +2857,15 @@ function _resetChannelTabs(ch) {
     const hasAiOverview = _effAiOverviewShow(ch);
     // Anyone who can edit (the streamer, or a mod the streamer allowed) always sees
     // the About tab — even when empty + hidden for everyone else — so they can set it up.
-    const canEdit = !!(ch && ch.viewer_can_edit_about);
-    const showAbout = hasAbout || hasAiOverview || canEdit;
+    const canEdit = !!(ch && (ch.viewer_can_edit_about || (currentUser && String(currentUser.username || '').toLowerCase() === String(ch.username || '').toLowerCase())));
+    const showAbout = !!ch;
     const aboutBtn = document.getElementById('ch-tab-btn-about');
     if (aboutBtn) aboutBtn.style.display = showAbout ? '' : 'none';
     // Pencil edit button on the About tab — only for people who can edit.
     const aboutEditBtn = document.getElementById('ch-tab-about-edit');
     if (aboutEditBtn) aboutEditBtn.style.display = canEdit ? '' : 'none';
     // Default to About when it has real content (bio/panels or a shown AI overview).
-    const defTab = (hasAbout || hasAiOverview) ? 'about' : 'videos';
+    const defTab = showAbout ? 'about' : 'videos';
     switchChannelTab(defTab, document.querySelector(`#ch-tabs .ch-tab[data-tab="${defTab}"]`));
     _watchChannelSections();
     // Media tab starts hidden; revealed by _initMediaRequestTab when applicable.
@@ -3825,8 +3869,9 @@ function _applyChannelTabMeta(data) {
         }
     };
     setBadge('ch-tab-badge-videos', data.vodTotal);
-    setBadge('ch-tab-badge-clips', (Number(data.clipsOfTotal) || 0) + (Number(data.aiClipsTotal) || 0));
+    setBadge('ch-tab-badge-clips', (Number(data.clipsOfTotal) || 0) + (Number(data.aiClipsTotal) || 0) + (Number(data.clipsTakenTotal) || 0));
     setBadge('ch-tab-badge-clips-taken', data.clipsTakenTotal);
+    _secCount('ch-clips-of-n', (Number(data.clipsOfTotal) || 0) + (Number(data.aiClipsTotal) || 0) + (Number(data.clipsTakenTotal) || 0));
     setBadge('ch-tab-badge-pastes', data.pasteTotal);
     setBadge('ch-tab-badge-ai-timeline', data.aiEventTotal);
     { const n = document.getElementById('ch-fold-n-ai-timeline'), b = document.getElementById('ch-tab-badge-ai-timeline'); if (n && b) n.textContent = b.hidden ? '' : `${b.textContent} moments`; }
@@ -3840,8 +3885,16 @@ function _applyChannelTabMeta(data) {
         if (btn) btn.style.display = doHide ? 'none' : '';
         if (panel && doHide) panel.classList.remove('active');
     };
-    hideTab('videos', data.videos_tab_hidden);
-    hideTab('clips', data.clips_tab_hidden);
+    const zero = n => n != null && Number(n) === 0;
+    hideTab('videos', data.videos_tab_hidden || (zero(data.vodTotal) && !(data.streams || []).length));
+    const hasTaken = Number(data.clipsTakenTotal) > 0;
+    hideTab('clips', !hasTaken && (data.clips_tab_hidden || (zero(data.clipsOfTotal) && zero(data.aiClipsTotal) && zero(data.clipsTakenTotal))));
+    hideTab('pastes', zero(data.pasteTotal));
+    hideTab('ai-timeline', zero(data.aiEventTotal));
+    const taken = document.getElementById('ch-clip-taken-option');
+    if (taken) { taken.hidden = !isOwner && zero(data.clipsTakenTotal); taken.textContent = hasTaken ? `Clips taken (${Number(data.clipsTakenTotal).toLocaleString()})` : 'Clips taken'; }
+    if (!isOwner && hasTaken && zero(data.clipsOfTotal) && zero(data.aiClipsTotal)) setChannelClipMode('taken');
+    _syncChannelSections();
 
     // If the tab that _resetChannelTabs made active just got hidden, fall back to the first
     // still-visible tab so the panel area isn't left blank.
@@ -3860,6 +3913,7 @@ let _aboutPanels = [];        // working array of panels
 let _aboutBio = '';
 let _aboutSocials = [];      // the channel's social links as viewers see them (server/social/links.js)
 let _aboutCh = null;
+let _aboutData = null;
 let _aboutIsOwner = false;    // is the viewer the streamer?
 let _aboutCanEdit = false;    // can the viewer edit (streamer, or an allowed mod)?
 let _aboutEditMode = false;
@@ -3880,7 +3934,7 @@ function _normalizeAboutPanel(p) {
     };
 }
 
-function _renderChannelAbout(ch) {
+function _renderChannelAbout(ch, data = null) {
     const host = document.getElementById('ch-about-content');
     if (!host || !ch) return;
     _aboutIsOwner = !!(currentUser && ch.username && currentUser.username &&
@@ -3895,6 +3949,7 @@ function _renderChannelAbout(ch) {
     _aboutAiPref = ch.ai_overview_pref || (ch.hide_ai_overview ? 'hide' : 'auto');
     _aboutSocials = Array.isArray(ch.social_links) ? ch.social_links : [];
     _aboutCh = ch;
+    _aboutData = data;
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
     _renderAboutView();
@@ -4019,31 +4074,84 @@ function _renderAboutRecent() {
     if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(host);
 }
 
+function _chNode(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = String(text);
+    return el;
+}
+function _chLinkText(el, text) {
+    for (const part of String(text || '').split(/(https?:\/\/[^\s<]+)/g)) {
+        if (/^https?:\/\//.test(part)) {
+            const a = _chNode('a', '', part); a.href = part; a.target = '_blank'; a.rel = 'noopener'; el.append(a);
+        } else el.append(document.createTextNode(part));
+    }
+}
 function _renderAboutView() {
     const host = document.getElementById('ch-about-content');
-    if (!host) return;
-    const aiHtml = _aboutAiOverviewHTML();
-    const hasRecent = _aboutRecent.username === currentChannelUsername && (_aboutRecent.vods.length || _aboutRecent.clips.length);
-    const hasContent = _aboutBio || _aboutPanels.length || aiHtml || _aboutSocials.length || hasRecent;
-    let html = '';
-    if (!hasContent) {
-        html += _aboutCanEdit
-            ? `<div class="ch-about-empty"><i class="fa-solid fa-address-card" style="font-size:2rem;opacity:0.5"></i><p style="font-size:1.05rem;font-weight:600;margin-top:8px">${_aboutIsOwner ? 'Your' : 'This'} About section is empty</p><p class="muted">Click the <i class="fa-solid fa-pen"></i> pencil on the <b>About</b> tab to add a bio, info panels (links, images), and a weather panel — this is the under-stream area viewers see.</p><button class="btn btn-sm btn-primary" onclick="editAboutFromTab()"><i class="fa-solid fa-pen"></i> Set up About</button></div>`
-            : `<div class="ch-about-empty">This streamer hasn't set up an About section yet.</div>`;
-        host.innerHTML = html;
-        return;
+    if (!host || !_aboutCh) return;
+    host.replaceChildren();
+    const ch = _aboutCh, data = _aboutData || {};
+    const layout = _chNode('div', 'ch-person-layout');
+    const main = _chNode('div', 'ch-person-main');
+    const profile = _chNode('aside', 'ch-person-card');
+    profile.setAttribute('aria-label', 'About this person');
+    const avatar = _chNode('div', 'ch-person-face');
+    _fillChannelAvatar(avatar, ch);
+    const name = _chNode('h3', 'ch-person-name', ch.display_name || ch.username);
+    if (ch.subject_id) name.dataset.ovSubject = ch.subject_id; else if (ch.username) name.dataset.ovUser = ch.username;
+    const identity = _chNode('div', 'ch-person-identity');
+    identity.append(name, _chNode('span','ch-person-handle', '@' + ch.username));
+    const badge = _staffBadge(ch.role, ch.is_owner);
+    if (badge) { const mark = _chNode('span','ch-person-badge'); mark.innerHTML = badge; identity.append(mark); }
+    const top = _chNode('div','ch-person-top'); top.append(avatar,identity); profile.append(top);
+    const figures = _chNode('div','ch-person-figures');
+    if (ch.follower_count != null) { const followers = _chNode('span','', `${ovNumber(ch.follower_count)} followers`); followers.id = 'ch-person-followers'; figures.append(followers); }
+    const since = _chNode('span',''); since.id = 'ch-person-since';
+    if (/^\d{4}/.test(String(ch.created_at || ''))) since.textContent = `Channel since ${String(ch.created_at).slice(0,4)}`;
+    figures.append(since);
+    const hours = _chNode('span',''); hours.id = 'ch-person-hours';
+    if (Number.isFinite(Number(ch.total_duration_seconds)) && ch.total_duration_seconds != null) hours.textContent = `${ovNumber(Math.round(Number(ch.total_duration_seconds) / 3600))} hours streamed`;
+    figures.append(hours); profile.append(figures);
+    if (!_aboutIsOwner) {
+        const follow = _chNode('button','ovk-btn ch-action ch-action--follow', ch.is_following ? 'Following' : 'Follow');
+        follow.id = 'ch-btn-follow-about'; follow.type = 'button'; follow.classList.toggle('following', !!ch.is_following);
+        follow.addEventListener('click', () => toggleChannelFollow(ch.username, ch.subject_id)); profile.append(follow);
     }
-    // The streamer's own words lead and the AI summary follows as a note; then something to watch, before the links and
-    // panels (2026-12-06, the owner: the offline page "needs a bit of a redesign and layout/organization overhaul"; on a
-    // phone the latest videos and clips came after 616 px of link cards the header already lists, and the weather).
-    if (_aboutBio) html += `<div class="ch-about-bio">${_linkify(esc(String(_aboutBio).trim()))}</div><div class="ch-about-bio-en" id="ch-about-bio-en"></div>`;
-    html += aiHtml;
-    html += '<div id="ch-about-recent"></div>';
-    html += '<section class="ch-socials" id="ch-about-socials" hidden></section>';
-    if (_aboutPanels.length) html += '<div class="ch-about-panels">' + _aboutPanels.map((p, i) => _aboutPanelViewHTML(p, i)).join('') + '</div>';
-    host.innerHTML = html;
+    if (_aboutCanEdit) {
+        const edit = _chNode('button','ch-ib', 'Edit About'); edit.type='button'; edit.id = 'ch-tab-about-edit';
+        edit.addEventListener('click', editAboutFromTab); profile.append(edit);
+    }
+    if (_aboutBio) {
+        const bio = _chNode('div','ch-about-bio'); _chLinkText(bio, _aboutBio); main.append(bio);
+        const translation = _chNode('div','ch-about-bio-en'); translation.id='ch-about-bio-en'; main.append(translation);
+    } else {
+        const lead = _chNode('p','ch-person-empty', _aboutCanEdit ? 'Tell visitors about yourself. Add a bio, links or panels.' : `Get to know ${ch.display_name || ch.username}.`);
+        main.append(lead);
+    }
+    const facts = _chNode('div','ch-person-facts'); facts.id = 'ch-about-facts';
+    const live = (data.streams || []).find(s => s && s.is_live);
+    const last = data.last_session;
+    if (live) facts.append(_chNode('div','ch-person-fact', `On air${live.started_at ? ' since ' + formatDateTime(live.started_at) : ''}${live.title ? ' · ' + live.title : ''}`));
+    else if (last && last.ended_at) facts.append(_chNode('div','ch-person-fact', `Last live ${timeAgo(last.ended_at)}${last.duration_seconds ? ' · ' + formatDuration(last.duration_seconds) : ''}${last.title ? ' · ' + last.title : ''}`));
+    const category = _channelCategory(ch).value;
+    if (category) facts.append(_chNode('div','ch-person-fact', `Usually streams ${category}`));
+    const next = _chNode('div','ch-person-next'); next.id='ch-about-next'; next.hidden=true;
+    facts.append(next); main.append(facts);
+    const aiHtml = _aboutAiOverviewHTML();
+    if (aiHtml) { const ai = _chNode('div'); ai.innerHTML = aiHtml; main.append(...ai.children); }
+    if (_aboutPanels.length) {
+        const panels = _chNode('div','ch-about-panels');
+        panels.innerHTML = _aboutPanels.map((p,i) => _aboutPanelViewHTML(p,i)).join(''); main.append(panels);
+    }
+    layout.append(main, profile);
+    host.append(layout);
+    const socials = _chNode('section','ch-socials ch-elsewhere'); socials.id = 'ch-about-socials'; socials.hidden = true;
+    const collection = _chNode('section','ch-collection'); collection.id = 'ch-about-collection'; collection.hidden = true;
+    host.append(socials, collection);
+    const recent = _chNode('div'); recent.id='ch-about-recent'; host.append(recent);
     _renderAboutRecent();
-    if (window.ChannelSocials) ChannelSocials.cards(document.getElementById('ch-about-socials'), _aboutSocials, currentChannelUsername);
+    if (window.ChannelSocials) ChannelSocials.compact(socials, collection, _aboutSocials, currentChannelUsername, since);
     _fillWeatherPanels();
     void _fillBioTranslation();
 }
@@ -5047,8 +5155,10 @@ async function toggleChannelFollow(username, subject_id) {
     if (!currentUser) return showModal('login');
     try {
         const data = await api(`/streams/channel/${username}/follow`, { method: 'POST', body: { subject_id } });
+        if (currentChannelUsername !== username) return;
+        if (_aboutCh && _aboutCh.username === username) { _aboutCh.is_following = !!data.following; _aboutCh.follower_count = data.count; }
         // Update both live and offline follow buttons
-        ['ch-btn-follow', 'ch-btn-follow-offline'].forEach(id => {
+        ['ch-btn-follow', 'ch-btn-follow-offline', 'ch-btn-follow-about'].forEach(id => {
             const btn = document.getElementById(id);
             if (!btn) return;
             btn.classList.toggle('following', data.following);
@@ -5058,7 +5168,7 @@ async function toggleChannelFollow(username, subject_id) {
             btn.title = data.following ? 'Unfollow' : 'Follow';
             if (!data.following) btn.classList.remove('show-unfollow');
         });
-        ['ch-follower-count', 'ch-follower-count-offline'].forEach(id => {
+        ['ch-follower-count', 'ch-follower-count-offline', 'ch-person-followers'].forEach(id => {
             const el = document.getElementById(id);
             if (el) el.textContent = `${data.count || 0} followers`;
         });
