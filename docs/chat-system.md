@@ -91,8 +91,6 @@ path are deleted. Without Live's service credentials (development, tests) chat i
 - User presence tracking (join/leave/count)
 
 ### Moderation Tools
-- **Automod** (on for every channel): racist and hateful messages are held back. The streamer and their moderators see them in red in
-  their chat, with Show and Delete; the switch is in Dashboard → Moderation. Decided and enforced by OpenVibe.Chat (its `docs/automod.md`).
 - Ban, timeout, unban users
 - Message deletion (individual or bulk time-range purge): the lines leave every surface that showed
   them (the stream, the rest of the channel room and its popouts, the global feed) and cursor reads
