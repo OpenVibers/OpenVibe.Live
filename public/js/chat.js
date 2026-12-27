@@ -8231,11 +8231,8 @@ function fcwToggle() {
         if (!chatWs || chatWs.readyState !== WebSocket.OPEN) {
             initChat(null);
         }
-        // Signed in: OpenVibe.Chat itself in the window (chat-window.js). A guest keeps this list, where they can talk
-        // without an account; so does a browser the frame does not work in.
-        if (typeof getStoredAuthToken === 'function' && getStoredAuthToken()) {
-            ov.load('chatWindow').then(() => { if (_fcwOpen) window.OVLiveChatWindow?.mount(); }).catch(() => { /* the list below is there */ });
-        }
+        // OpenVibe.Chat itself in the window (chat-window.js), for a guest too. A browser the frame does not work in keeps this list.
+        ov.load('chatWindow').then(() => { if (_fcwOpen) window.OVLiveChatWindow?.mount(); }).catch(() => { /* the list below is there */ });
         // The widget is its own chat surface on pages without a pane: give it the history —
         // a delta from the newest row it holds, or a fresh page when it has nothing.
         hydrateWidgetOnly({ reason: 'open' });
