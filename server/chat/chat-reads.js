@@ -554,7 +554,7 @@ function channelMessagesKey(channelUserId, limit, scope) {
  */
 async function guestLineAuthor(id) {
     const out = await client.readMessages({ id });
-    if (!out || !Array.isArray(out.messages)) throw unavailable('guest line author');
+    if (!out || !Array.isArray(out.messages)) throw unavailable('anon line author');
     const row = out.messages[0];
     if (!row || Number(row.id) !== id) return null;
     if (row.user_id || row.source_platform || typeof row.anon_id !== 'string' || !row.anon_id) return null;
