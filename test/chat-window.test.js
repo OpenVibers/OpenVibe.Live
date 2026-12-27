@@ -13,6 +13,7 @@ const el = (cls = '') => {
     return e;
 };
 function page({ ends = false } = {}) {
+    let signedIn = 'person-token';
     const body = el('fcw-body'), widget = el(), heard = {}, went = [], mounts = [];
     widget.querySelector = (s) => (s === '.fcw-body' ? body : null);
     const frame = { contentWindow: { posted: [], postMessage(m, o) { this.posted.push([m, o]); } } };
@@ -20,8 +21,8 @@ function page({ ends = false } = {}) {
         addEventListener: (n, fn) => { heard[n] = fn; }, removeEventListener: (n) => { delete heard[n]; },
         OpenVibeChatEmbed: { mount(host, o) { const h = { frame, gone: 0, destroy() { h.gone++; } }; mounts.push({ host, o, h }); return h; } } };
     new Function('window', 'getStoredAuthToken', 'doLogin', 'fcwMinimize', 'navigate', '_chatHopWouldEndBroadcast', 'toast', 'console', read('public/js/chat-window.js'))(
-        root, () => 'person-token', () => went.push('login'), () => went.push('minimized'), (p) => went.push(p), () => ends, (t) => went.push(['toast', t]), { info() {} });
-    return { root, widget, body, heard, went, mounts, frame, chat: root.OVLiveChatWindow };
+        root, () => signedIn, () => went.push('login'), () => went.push('minimized'), (p) => went.push(p), () => ends, (t) => went.push(['toast', t]), { info() {} });
+    return { root, widget, body, heard, went, mounts, frame, chat: root.OVLiveChatWindow, signOut: () => { signedIn = null; } };
 }
 
 {
@@ -49,6 +50,11 @@ function page({ ends = false } = {}) {
 
     p.heard['openvibe-auth-changed']();
     assert.deepStrictEqual([p.mounts.length, p.mounts[0].h.gone, p.body.kids.length], [2, 1, 1], 'another account: a new frame in the place of the old one');
+
+    p.signOut();
+    p.heard['openvibe-auth-changed']();
+    assert.deepStrictEqual([p.mounts.length, p.mounts[1].h.gone, p.body.kids.length], [2, 1, 0], 'signed out: the frame goes, and no frame comes for the guest');
+    assert.ok(!p.widget.classList.contains('is-chat-app') && !p.heard.message && !p.chat.on, 'Live\'s own list is the window, as for any guest');
 }
 {
     const p = page();

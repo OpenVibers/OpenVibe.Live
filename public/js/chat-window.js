@@ -29,11 +29,11 @@
         const w = box();
         if (w) w.classList.remove('is-chat-app', 'is-chat-ready');
     }
-    // Another account, or signed out: the frame signs in again from the start.
+    // Another account: the frame signs in again from the start. Signed out: Live's own list, as for any guest (fcwToggle).
     function again() {
         if (!state) return;
         unmount();
-        if (box()?.style.display !== 'none') mount();
+        if (box()?.style.display !== 'none' && token()) mount();
     }
     /** A Live link pressed in the chat opens here, not in the frame (the same answer the /chat page gives). */
     function onMessage(e) {
