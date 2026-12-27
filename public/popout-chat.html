@@ -353,12 +353,16 @@
         const ask = new URLSearchParams();
         if (pinnedStreamId) ask.set('stream', String(pinnedStreamId));
         if (pinnedSlot) ask.set('slot', pinnedSlot);
+        // Ask for the channel's public limits until they have been applied. Ordinary
+        // status polls thereafter stay small, and never replace the active policy.
+        if (!window._channelChatLimits) ask.set('chatLimits', '1');
         const r = await fetch(`/api/streams/channel/${encodeURIComponent(channelName)}/live${ask.toString() ? `?${ask}` : ''}`);
         if (!r.ok) throw new Error('channel lookup failed');
         const data = await r.json();
         if (data.channel) {
             channelUserId = data.channel.user_id || channelUserId;
             channelName = data.channel.username || channelName;
+            if (data.channel.chat_limits) applyChatLimits(data.channel.chat_limits);
         }
         return data.streams || [];
     }

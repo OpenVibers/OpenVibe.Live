@@ -82,6 +82,10 @@ const feeds = {
                 const near = (a, b) => flat(a).every((v, i) => Math.abs(v - flat(b)[i]) <= 1);
                 assert.ok(near(first, last), `${label}: the same boxes at first paint and after 3 s\n first ${JSON.stringify(first)}\n later ${JSON.stringify(last)}`);
                 assert.ok(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'), label + ': no sideways scroll');
+                // "transition: all" on What is OpenVibe? let a style worked out before home.core.css came slide its size into
+                // place on the first paint (16 px → 12.8 px, the row 5 px taller for .2 s): only its hover's colours and lift move.
+                const moves = (await page.evaluate("getComputedStyle(document.querySelector('.hero-philosophy-btn')).transitionProperty")).split(/,\s*/);
+                assert.ok(!moves.some((p) => /^(all|font|font-size|padding|gap|line-height|min-height|height)$/.test(p)), label + ': the philosophy button\'s size does not animate: ' + moves);
                 await ctx.dispose();
             }
         }

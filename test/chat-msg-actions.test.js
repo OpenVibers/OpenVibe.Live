@@ -57,7 +57,7 @@ const block = (sel) => { const i = css.indexOf(`${sel} {`); assert.ok(i >= 0, `$
 assert.match(block('.chat-msg-actions'), /position: absolute/);
 assert.match(block('.chat-msg-actions'), /display: none/);
 assert.match(css, /\.chat-msg-hoverable:hover > \.chat-msg-actions,\s*\.chat-msg-hoverable:focus-within > \.chat-msg-actions,\s*\.chat-msg-hoverable\.is-acting > \.chat-msg-actions \{ display: inline-flex; \}/);
-assert.match(css, /@media \(hover: none\) \{[\s\S]{0,400}width: 44px; height: 40px/, 'a phone gets thumb-sized actions');
+assert.match(css, /@media \(hover: none\) \{[\s\S]{0,400}width: 44px; height: 44px/, 'a phone gets thumb-sized actions');
 assert.match(block('.chat-edited'), /white-space: nowrap/);
 assert.ok(!/\.chat-msg-hoverable \.chat-(reply|translate)-btn \{/.test(css + i18n), 'no button keeps a position of its own');
 
