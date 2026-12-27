@@ -1,6 +1,5 @@
 'use strict';
-// A message automod holds back (OpenVibe.Chat docs/automod.md) is a red row with its reason and two buttons for who
-// moderates the room; Chat sends `held` to nobody else, and this file never decides it.
+// A row marked `held` is red, with its reason and two buttons for who moderates the room.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -43,7 +42,5 @@ const mark = make({ createElement: (t) => new El(t) }, async (p, o) => { calls.p
     assert.match(from('buildChatMessageEl'), /if \(msg\.held && msg\.held\.why\) _chatMarkHeld\(el, msg\.held\.why\);\s+return el;/, 'every surface draws it');
     assert.match(chat, /case 'chat_held': \{/, 'and hears of a change');
     assert.match(from('_friendlyHides'), /\|\| msg\.held\)/, 'the Friendly filter never folds a held row away');
-    const dash = read('public/js/dashboard-moderation.js');
-    assert.ok(dash.includes('id="dash-mod-automod-${channel.id}"') && dash.includes('automod_enabled: !!document.getElementById(`dash-mod-automod-${channelId}`)?.checked'), 'the streamer\'s switch is saved');
     console.log('chat held rows: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

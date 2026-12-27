@@ -3172,9 +3172,7 @@ function _chatLinkTerms(root) {
 if (typeof document !== 'undefined') _chatLinkTerms(document);
 /* ── end term chips ── */
 
-/* ── A message automod holds back (OpenVibe.Chat docs/automod.md) ──
-   Chat sends `held` only to who moderates there: the streamer and their moderators in their room, admins in global chat.
-   The row is red, says why, and carries the two things to do with it. */
+/* ── A message for who moderates the room (`held`) ── a red row with its reason and the two things to do with it. */
 const _HELD_WHY = { word: 'racist or hateful words', name: 'the name it was said under', sender: 'they kept trying' };
 function _chatMarkHeld(el, why) {
     if (!el) return;
