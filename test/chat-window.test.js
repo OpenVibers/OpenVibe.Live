@@ -1,6 +1,6 @@
 'use strict';
-// The floating Global Chat window (public/js/chat-window.js): OpenVibe.Chat's own page in it for somebody signed in, Live's
-// own list for a guest (who may talk there without an account) and wherever the frame does not work.
+// The floating Global Chat window (public/js/chat-window.js): OpenVibe.Chat's own page in it, for an anon too, and
+// Live's own list wherever the frame does not work.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -69,7 +69,7 @@ function page({ ends = false } = {}) {
     const f = JSON.parse(read('public/features.json')).features.chatWindow;
     assert.deepStrictEqual(f.js, ['/shared/ov-chat-embed.js', '/js/chat-window.js']);
     const chat = read('public/js/chat.js'), toggle = chat.slice(chat.indexOf('function fcwToggle()'), chat.indexOf('function fcwMinimize()'));
-    assert.match(toggle, /if \(typeof getStoredAuthToken === 'function' && getStoredAuthToken\(\)\) \{\s+ov\.load\('chatWindow'\)/, 'loaded when the window opens, for somebody signed in');
+    assert.match(toggle, /\n        ov\.load\('chatWindow'\)/, 'loaded when the window opens, whoever opens it');
     assert.ok(!/chat-window|ov-chat-embed/.test(read('public/index.html')), 'no page pays for it before');
 }
 console.log('chat window: all checks passed');

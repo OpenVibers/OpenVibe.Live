@@ -90,9 +90,9 @@ function cardsOverHeadline() {
             const ctx = await browser.newContext();
             const page = await h.openPage(browser, ctx, { width, height });
             await page.send('Page.addScriptToEvaluateOnNewDocument', { source: "localStorage.setItem('ov_display', JSON.stringify({motion:'reduced'}))" });
-            await captureTimer(page, { kind: 'interval', manual: true, name: 'rotateHeroCopy', period: 6000 });
+            await captureTimer(page, { kind: 'interval', manual: true, name: 'rotateHeroCopy', period: 10400 });
             await page.send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.advanceHeadline = window.advanceFixtureTimer' });
-            await captureTimer(page, { kind: 'interval', manual: true, name: 'rotateHeroCopy', period: 10000 });
+            await captureTimer(page, { kind: 'interval', manual: true, name: 'rotateHeroCopy', period: 13600 });
             await gotoReady(page, srv.base + '/');
             await h.eventually(async () => assert.ok(await page.evaluate('advanceHeadline()'), width + 'px hero rotation started'), { timeout: 30000 });
             await page.evaluate('document.fonts.ready.then(() => true)');
