@@ -47,6 +47,11 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     assert.strictEqual(huge.refused(huge.begin(), { retryAfterMs: Infinity }), REFUSAL_MAX_MS, 'a retry-after too large for a number is the cap, not the base');
     const broken = createRefusalBackoff({ now: () => { throw new Error('clock'); }, baseMs: NaN, maxMs: -5 });
     assert.strictEqual(broken.refused(), REFUSAL_BASE_MS, 'bad options, no ticket and a throwing clock fall back safely');
+    // A clock that moves on every read (as Date.now() can between two reads): the wait refused() reports is the one it set.
+    let tick = 5_000_000;
+    const moving = createRefusalBackoff({ now: () => tick++ });
+    assert.strictEqual(moving.refused(moving.begin(), null), REFUSAL_BASE_MS, 'the wait is measured from one clock reading');
+    assert.strictEqual(moving.refused(moving.begin(), { retryAfterMs: 90_000 }), 90_000, 'and a later, longer refusal reports its own wait exactly');
 
     // ── The engine ──────────────────────────────────────────────────────────────────────────────────────
     const engine = require('../server/ai/viewers/engine');
