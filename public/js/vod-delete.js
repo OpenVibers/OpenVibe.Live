@@ -3,7 +3,7 @@
    it should check for any related clips, AI analysis, transcripts, timelines, thumbnails, pastes, feed, etc related to
    that VOD and then ask the user with a list of related stuff they can additionally delete along with it").
 
-     VodDelete.ask(vodId, { title })  → Promise<{ with: ['clips', 'moments', 'pastes'] } | null>   null: kept
+     VodDelete.ask(vodId, { title })  → Promise<{ with: ['clips', 'moments', 'pastes', 'keep:unnamed'] } | null>   null: kept
      VodDelete.said(answer)           → the toast's words for DELETE /api/vods/:id's answer
      VodDelete.checks(preview)        → [{ kind: 'fact' | 'warn' | 'block', text }]: Media's preview of the delete, in words
      VodDelete.copies(deletion)       → [{ label, said, tone }]: one line per stored copy Media reported (plan 16)
@@ -99,7 +99,12 @@
             cancel.addEventListener('click', () => finish(null));
             dlg.addEventListener('cancel', (e) => { e.preventDefault(); finish(null); });
             dlg.addEventListener('click', (e) => { if (e.target === dlg) finish(null); });   // a tap outside the card
-            form.addEventListener('submit', (e) => { e.preventDefault(); finish({ with: boxes.filter((b) => b.checked).map((b) => b.value) }); });
+            let keepUnnamed = false;   // the sheet said the stream's clips that name no video stay: the delete is told so
+            form.addEventListener('submit', (e) => {
+                e.preventDefault();
+                const chosen = boxes.filter((b) => b.checked).map((b) => b.value);
+                finish({ with: keepUnnamed ? chosen.concat('keep:unnamed') : chosen });
+            });
             try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); }
             cancel.focus();
 
@@ -138,6 +143,7 @@
                 const unnamed = r && r.clips ? Number(r.clips.unnamed) || 0 : 0;
                 const stays = [];
                 if (others) stays.push(`${plural(others, 'clip', 'clips')} other people made from it stay theirs.`);
+                if (unnamed) keepUnnamed = true;
                 if (unnamed) stays.push(`${plural(unnamed, 'clip', 'clips')} of the stream ${unnamed === 1 ? 'is' : 'are'} not tied to one video, so ${unnamed === 1 ? 'it stays' : 'they stay'}.`);
                 if (stays.length) { keep.textContent = stays.join(' '); keep.hidden = false; }
             })();

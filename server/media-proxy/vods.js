@@ -1081,9 +1081,12 @@ router.delete('/:id', requireAuth, async (req, res) => {
                 .catch((err) => console.warn('[VOD] could not note the deleted replay on its stream:', err.message));
         }
         const removed = {};
-        if (related && wanted.has('clips') && related.mine.length) {
+        // 'keep:unnamed': the sheet told them the stream's clips that name no recording stay (Media could not say then that
+        // this was the stream's only recording, or another tab has since deleted the other part), so they stay.
+        const goes = related ? related.mine.filter((c) => !(wanted.has('keep:unnamed') && c.vod_id == null)) : [];
+        if (related && wanted.has('clips') && goes.length) {
             let n = 0;
-            for (const c of related.mine.slice(0, 500)) {
+            for (const c of goes.slice(0, 500)) {
                 try { await media.deleteClip(c.id); await purge.afterDelete('clip', c.id); n++; } catch { /* one clip that will not go does not stop the rest */ }
             }
             removed.clips = n;

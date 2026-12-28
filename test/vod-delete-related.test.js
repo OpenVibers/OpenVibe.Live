@@ -185,30 +185,55 @@ async function check(name, fn) {
             assert.strictEqual(await moments(streamTwo), 1, 'another stream\'s moments untouched');
         });
 
+        await check('what the sheet said stays, stays: Media away for the sheet, back for the delete', async () => {
+            const streamThree = Number((await db.createStream({ user_id: 3, channel_id: chan.id, title: 'one part, Media slow', protocol: 'webrtc' })).lastInsertRowid);
+            VODS[504] = { id: 504, user_id: 3, stream_id: streamThree, title: 'Only part', visibility: 'public', is_public: 1, status: 'ready' };
+            Object.assign(CLIPS, {
+                920: { id: 920, vod_id: 504, stream_id: streamThree, user_id: 3, auto_generated: 0 },
+                921: { id: 921, vod_id: null, stream_id: streamThree, user_id: 3, auto_generated: 0 },   // names no recording
+            });
+            deletedClips.splice(0);
+            const { listVods } = media;
+            media.listVods = async () => { throw new media.MediaApiError('Media is away', 503, {}); };
+            const sheet = (await call('GET', '/api/vods/504/related', 3)).json;
+            media.listVods = listVods;
+            assert.deepStrictEqual(sheet.clips, { yours: 1, others: 0, unnamed: 1 }, 'the sheet is told 921 stays');
+            // The sheet sends back what it promised; Media now says 504 is the stream's only recording.
+            const r = await call('DELETE', '/api/vods/504', 3, { with: ['clips', 'keep:unnamed'] });
+            assert.deepStrictEqual([r.status, r.json.removed, deletedClips.splice(0)], [200, { clips: 1 }, [920]], r.text);
+            assert.ok(CLIPS[921], 'the clip the sheet said stays is still there');
+            delete CLIPS[921];
+        });
+
         await check('the sheet says how many of the stream\'s clips stay', async () => {
             // The real sheet in a bare page: what it shows under "Also delete" for an answer of GET /related.
             const keepText = async (clips) => {
                 const made = [];
                 const node = (tag) => {
-                    const n = { tag, children: [], hidden: false, textContent: '', className: '', checked: false, value: '', disabled: false,
+                    const n = { tag, children: [], hidden: false, textContent: '', className: '', checked: false, value: '', disabled: false, on: {},
                         append(...c) { this.children.push(...c); }, remove() { this.removed = true; }, setAttribute() {},
-                        addEventListener() {}, focus() {}, showModal() {}, close() {} };
+                        addEventListener(t, f) { this.on[t] = f; }, focus() {}, showModal() {}, close() {} };
                     made.push(n);
                     return n;
                 };
                 const win = { api: async () => ({ title: 'Part 1', clips, moments: 0, pastes: 0 }) };
                 const ctx = { window: win, document: { createElement: node, body: { append() {} } } };
                 require('vm').runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'public/js/vod-delete.js'), 'utf8'), ctx);
-                win.VodDelete.ask(501);
+                const asked = win.VodDelete.ask(501);
                 for (let i = 0; i < 5; i++) await new Promise((res) => setImmediate(res));
                 const keep = made.find((n) => n.className === 'vod-del-keep');
+                made.find((n) => n.tag === 'form').on.submit({ preventDefault() {} });
+                lastChoice = await asked;
                 return keep.hidden ? '' : keep.textContent;
             };
+            let lastChoice = null;
             assert.strictEqual(await keepText({ yours: 2, others: 1, unnamed: 3 }),
                 '1 clip other people made from it stay theirs. 3 clips of the stream are not tied to one video, so they stay.');
             assert.strictEqual(await keepText({ yours: 2, others: 0, unnamed: 1 }), '1 clip of the stream is not tied to one video, so it stays.');
+            assert.deepStrictEqual([...lastChoice.with], ['clips', 'keep:unnamed'], 'the delete is told to keep what the sheet said stays');
             assert.strictEqual(await keepText({ yours: 2, others: 2 }), '2 clips other people made from it stay theirs.', 'an answer without the count says what it did');
             assert.strictEqual(await keepText({ yours: 2, others: 0, unnamed: 0 }), '');
+            assert.deepStrictEqual([...lastChoice.with], ['clips'], 'nothing promised, nothing added');
         });
 
         await check('the pages ask with the sheet, and keep the old question if it cannot load', async () => {
