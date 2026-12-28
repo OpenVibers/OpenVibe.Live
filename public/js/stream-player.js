@@ -1599,7 +1599,11 @@ async function initWebRTC(stream, options = {}) {
         const openreSignal = stream.endpoint && /^wss:\/\/[a-z0-9.-]+(:\d+)?\/w\/ses_[0-9A-Z]{26}$/.test(String(stream.endpoint.signalingUrl || ''))
             ? stream.endpoint.signalingUrl : null;
         const offeredUrl = typeof options.signalingUrl === 'string' ? options.signalingUrl : null;
-        const wsUrl = offeredUrl || openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
+        // A named unlisted slot's stream joins by its name (broadcast-server.js asks stream-gate.js), as its other reads
+        // by number do. The page's early socket (seo/pages.js VIEWER_EARLY) starts from a bare /@name read, which never
+        // carries such a stream, so its address stays this one.
+        const slotAsk = stream.unlisted && stream.managed_stream_slug ? `&slot=${encodeURIComponent(stream.managed_stream_slug)}` : '';
+        const wsUrl = offeredUrl || openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer${slotAsk}&token=${token}`;
 
         const handed = offeredUrl && options.socket?.ws && options.socket.url === wsUrl ? options.socket : null;
         const early = handed || _takeEarlySocket(wsUrl);

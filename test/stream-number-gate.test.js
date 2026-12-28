@@ -92,6 +92,14 @@ const db = require('../server/db/database');
         const read = await call('GET', `/streams/${sid}?slot=${name}`);
         assert.strictEqual(read.status, 200);
         assert.strictEqual(await picture(read.body.stream.endpoint.flvUrl.replace(/^\/api/, '')), 'plays', 'so does the stream read\'s');
+        // The WebRTC player and the PIP add the name to their viewer socket from the stream they were given
+        // (stream-player.js initWebRTC, stream-pip.js; test/stream-number-gate-socket.test.js): the channel page's read and
+        // the stream read carry it.
+        const full = await call('GET', `/streams/channel/${A}?slot=${name}`);
+        const given = ((full.body && full.body.streams) || []).find((s) => Number(s.id) === sid);
+        for (const [what, s] of [['the channel page\'s read', given], ['the stream read', read.body.stream]]) {
+            assert.ok(s && s.unlisted === true && s.managed_stream_slug === name, `${what} names the slot: ${JSON.stringify(s && { unlisted: s.unlisted, slug: s.managed_stream_slug })}`);
+        }
         const studio = await call('GET', `/streams/${sid}/endpoint`, { as: ann });
         assert.strictEqual(studio.status, 200);
         assert.strictEqual(await picture(studio.body.endpoint.flvUrl.replace(/^\/api/, '')), 'plays', 'and the studio\'s');

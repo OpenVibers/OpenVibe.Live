@@ -474,7 +474,7 @@
     /** A WebRTC source: a viewer of its mediasoup room, like the main player. */
     async function connectWebrtc(o, videoEl, session) {
         const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-        const ws = new WebSocket(`${proto}://${window.location.host}/ws/broadcast?streamId=${o.pip.stream_id}&role=viewer`);
+        const ws = new WebSocket(`${proto}://${window.location.host}/ws/broadcast?streamId=${o.pip.stream_id}&role=viewer${o.pip.slug ? `&slot=${encodeURIComponent(o.pip.slug)}` : ''}`);
         o.ws = ws;
         await new Promise((res, rej) => {
             ws.addEventListener('open', res, { once: true });
