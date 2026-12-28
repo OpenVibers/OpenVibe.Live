@@ -189,7 +189,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(b.includes('I stream woodworking.'));
         for (let id = 100; id < 112; id++) assert.ok(b.includes(`https://openvibe.video/v/${id}"`), `VOD ${id} listed (on OpenVibe.Video)`);
         assert.ok(!b.includes('/v/112"'), 'page 1 holds 12 videos');
-        assert.ok(b.includes('Build night 100</a> — 1:00:00 · '), 'an hour-long video reads 1:00:00');
+        // The length and the day are a machine-readable <time> around the words the page shows (12-27).
+        assert.ok(/Build night 100<\/a> — <time datetime="[^"]+">1:00:00 · /.test(b), 'an hour-long video reads 1:00:00, in a time element');
         assert.ok(!b.includes('SECRET VOD'), 'no private VOD');
         assert.ok(b.includes('<a rel="next" href="https://openvibe.live/@alice?page=2">Older videos</a>'), 'next page link');
         assert.ok(b.includes('Page 1 of 3'));

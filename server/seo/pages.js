@@ -361,13 +361,14 @@ async function _channelSectionMeta(username, section, page, identity) {
     const items = rows.map((row) => ({
         url: section === 'pastes' ? pasteHref(row.slug) : videoUrl(section === 'videos' ? 'vod' : 'clip', row.id, null, row.watch_id),
         name: row.title || (section === 'pastes' ? 'Untitled paste' : 'Untitled video'),
+        at: isoDate(row.created_at),
         meta: [_day(row.created_at), section === 'pastes' ? null : _fmtDur(row.duration_seconds ?? row.duration)].filter(Boolean).join(' · '),
     }));
     const ld = [{ '@context': 'https://schema.org', '@type': 'ItemList', name: `${name}'s ${title.toLowerCase()}`, itemListElement: items.map((item, i) => ({ '@type': 'ListItem', position: offset + i + 1, url: abs(item.url), name: clean(item.name, 110) })) }];
     const href = (n) => esc(abs(n > 1 ? `${basePath}&page=${n}` : basePath));
     const hasNext = pages ? page < pages : rows.length === CHANNEL_PAGE_SIZE;
     const pager = `<nav class="pagination" aria-label="Pages">${page > 1 ? `<a rel="prev" href="${href(page - 1)}">Previous</a>` : ''}<span>Page ${page}${pages ? ` of ${pages}` : ''}</span>${hasNext ? `<a rel="next" href="${href(page + 1)}">Next</a>` : ''}</nav>`;
-    const list = items.length ? `<ol>${items.map((item) => `<li><a href="${esc(abs(item.url))}">${esc(clean(item.name, 120))}</a><time>${esc(item.meta)}</time></li>`).join('')}</ol>` : '<p>No items on this page.</p>';
+    const list = items.length ? `<ol>${items.map((item) => `<li><a href="${esc(abs(item.url))}">${esc(clean(item.name, 120))}</a><time datetime="${esc(item.at || '')}">${esc(item.meta)}</time></li>`).join('')}</ol>` : '<p>No items on this page.</p>';
     const snapshot = `<p><a href="${esc(abs(`/@${acct.username}`))}">${glyphs.svg('arrow-left', { size: 16 })} ${esc(name)}'s channel</a></p><h1>${esc(name)} · ${esc(title)}</h1>${list}${pager}`;
     return {
         title: `${name} — ${title}, page ${page} | ${SITE_NAME}`, description: `Browse ${name}'s ${title.toLowerCase()} on ${SITE_NAME}.`,
@@ -503,7 +504,8 @@ async function _channelMeta(username, page = 1, identity) {
         description: about,
         interactionStatistic: followers ? { '@type': 'InteractionCounter', interactionType: 'https://schema.org/FollowAction', userInteractionCount: followers } : undefined,
     };
-    const profile = { ...seo.jsonLd.webPage({ type: 'ProfilePage', name: `${name} (${handle})`, url: abs(canonicalPath) }), mainEntity: person,
+    const lastMade = [vods, clips, taken, pastes].flat().map((row) => isoDate(row && row.created_at)).filter(Boolean).sort().pop();
+    const profile = { ...seo.jsonLd.webPage({ type: 'ProfilePage', name: `${name} (${handle})`, url: abs(canonicalPath), dateModified: lastMade }), mainEntity: person,
         ...(bioMentions.length ? { mentions: bioMentions } : {}) };
     const ld = [profile];
     const liveStart = liveNow && isoDate(liveNow.started_at);
@@ -525,7 +527,7 @@ async function _channelMeta(username, page = 1, identity) {
         }))),
     ].filter((r) => r && r.url);
     if (mediaRows.length) {
-        ld.push({ '@context': 'https://schema.org', '@type': 'ItemList', name: `${name}'s media${page > 1 ? `, page ${page}` : ''}`,
+        ld.push({ '@context': 'https://schema.org', '@type': 'ItemList', name: clean(`${name} (${handle})`, 110),
             itemListElement: mediaRows.map((row, i) => ({ '@type': 'ListItem', position: (page - 1) * CHANNEL_PAGE_SIZE + i + 1, url: abs(row.url), name: clean(row.name, 110) })) });
     }
     ld.push(_breadcrumb([{ name: 'Home', url: '/' }, { name, url: basePath }, ...(page > 1 ? [{ name: `Videos, page ${page}`, url: canonicalPath }] : [])]));
@@ -545,12 +547,13 @@ async function _channelMeta(username, page = 1, identity) {
     }
     body += _itemSection(page > 1 ? `Videos, page ${page}` : 'Videos', vods.map((v) => ({
         url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'Stream recording',
+        at: isoDate(v.created_at),
         meta: [_fmtDur(v.duration_seconds ?? v.duration), _day(v.created_at)].filter(Boolean).join(' · '),
     })), vods.length || page > 1 ? null : (track.partial ? null : 'No videos yet.'));
     if (vods.length || page > 1) body += _pager(basePath, page, pages, vods.length === CHANNEL_PAGE_SIZE, 'videos');
     if (clips.length) body += _itemSection('Clips', (await Promise.all(clips.map(async (c) => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', meta: [await _clipperOf(c) ? `clipped by ${await _clipperOf(c)}` : null, _fmtDur(c.duration_seconds ?? c.duration)].filter(Boolean).join(' · ') })))));
-    if (taken.length) body += _itemSection('Clips taken', taken.map((c) => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', meta: [_day(c.created_at), _fmtDur(c.duration_seconds ?? c.duration)].filter(Boolean).join(' · ') })));
-    if (pastes.length) body += _itemSection('Pastes', pastes.map((p) => ({ url: pasteHref(p.slug), name: p.title || 'Paste', meta: _day(p.created_at) })));
+    if (taken.length) body += _itemSection('Clips taken', taken.map((c) => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', at: isoDate(c.created_at), meta: [_day(c.created_at), _fmtDur(c.duration_seconds ?? c.duration)].filter(Boolean).join(' · ') })));
+    if (pastes.length) body += _itemSection('Pastes', pastes.map((p) => ({ url: pasteHref(p.slug), name: p.title || 'Paste', at: isoDate(p.created_at), meta: _day(p.created_at) })));
     if (aiClips.length) {
         body += _itemSection('AI Moments', aiClips.map((c) => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'AI clip', meta: ['AI clip', _fmtDur(c.duration_seconds ?? c.duration)].filter(Boolean).join(' · ') })),
             null, `<p class="ai-disclosure">Clips OpenVibe's AI cut from ${esc(name)}'s streams when chat reacted. No one clipped these.</p>`);
@@ -616,7 +619,7 @@ function _pager(basePath, page, pages, maybeMore, noun) {
 /** A heading and a list of links with their details; `empty` when there is nothing, `intro` above. */
 function _itemSection(heading, items, empty = null, intro = '') {
     if (!items.length && !empty) return '';
-    const li = items.map((it) => `<li><a href="${esc(abs(it.url))}">${esc(clean(it.name, 120))}</a>${it.meta ? ` — ${esc(it.meta)}` : ''}</li>`).join('');
+    const li = items.map((it) => `<li><a href="${esc(abs(it.url))}">${esc(clean(it.name, 120))}</a>${it.meta ? ` — ${it.at ? `<time datetime="${esc(it.at)}">${esc(it.meta)}</time>` : esc(it.meta)}` : ''}</li>`).join('');
     return `<section><h2>${esc(heading)}</h2>${intro}${items.length ? `<ul>${li}</ul>` : `<p>${esc(empty)}</p>`}</section>`;
 }
 /** What a page says when a list behind it did not answer in time: the page is real, the list comes back soon. */
@@ -752,7 +755,8 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
         const t = d.topic;
         const desc = clean(t.summary || t.headline || `${t.streamers} streamer${t.streamers === 1 ? '' : 's'} on ${t.title}.`, 200);
         return { ...base, title: `${clean(t.title, 80)} — The Rundown | ${SITE_NAME}`, description: desc, canonicalPath: `/rundown/t/${t.slug}`, robots: 'index,follow',
-            jsonLd: [_breadcrumb([...crumbs, { name: 'Topics', url: '/rundown/topics' }, { name: t.title, url: `/rundown/t/${t.slug}` }])] };
+            jsonLd: [seo.jsonLd.webPage({ name: clean(t.title, 110), url: abs(`/rundown/t/${t.slug}`), description: desc, siteUrl: baseUrl() }), _breadcrumb([...crumbs, { name: 'Topics', url: '/rundown/topics' }, { name: t.title, url: `/rundown/t/${t.slug}` }])],
+            snapshot: `<article><h1>${esc(clean(t.title, 110))}</h1><p>${esc(desc)}</p><p><a href="${esc(abs('/rundown/topics'))}">Every topic</a> · <a href="${esc(abs('/rundown'))}">The Rundown</a></p></article>` };
     }
     if ((m = p.match(/^\/rundown\/e\/(\d{1,12})$/))) {
         const d = await _pageRead(`re:${m[1]}`, () => read.episode(m[1]));
@@ -1252,6 +1256,18 @@ const VIEWER_EARLY = "function(d){try{var L=d&&(d.streams||(d.stream?[d.stream]:
 
 const CHANNEL_EARLY = `<script>(function(){try{var m=/^\\/@([A-Za-z0-9_]{3,24})\\/?$/.exec(location.pathname);if(!m||!window.fetch)return;try{if(localStorage.getItem('token')||localStorage.getItem('ov_token'))return}catch(e){return}if(/(?:^|; )ov_token=/.test(document.cookie))return;var u=m[1],b=document.querySelector&&document.querySelector('meta[name="ov-channel-subject"]'),s=b&&b.content,E=window.__ovEarly=window.__ovEarly||{},a=Date.now();function g(p){E[p]={at:a,p:fetch('/api'+p,{headers:{'Content-Type':'application/json'}}).then(function(r){return r.ok?r.json():null}).catch(function(){return null})};return E[p].p}var c=g('/streams/channel/'+(s?'by-subject/'+encodeURIComponent(s):u)+'?vodLimit=12&vodOffset=0&clipLimit=12&clipOffset=0');g('/streams/channel/'+encodeURIComponent(u)+'/popular');c.then(${VIEWER_EARLY})}catch(e){}})();</script>`;
 
+const SITE_DESCRIPTION = 'Go live, watch streams, and watch what people made on OpenVibe.Live.';
+/** Every page says which site it belongs to and that the site is part of OpenVibe; a page that says so itself is left alone. */
+function _siteGraph(meta) {
+    const nodes = meta.jsonLd && meta.jsonLd.length ? meta.jsonLd : [];
+    const typed = (t) => nodes.some((n) => n && (n['@type'] === t || (Array.isArray(n['@type']) && n['@type'].includes(t))));
+    return [
+        ...(typed('Organization') ? [] : [seo.jsonLd.organization()]),
+        ...(typed('WebSite') ? [] : [seo.jsonLd.website({ name: SITE_NAME, url: baseUrl(), description: SITE_DESCRIPTION, searchUrl: abs('/search?q={q}') })]),
+        ...nodes,
+    ];
+}
+
 function _headBlock(meta) {
     const canonical = abs(meta.canonicalPath || '/');
     let tags = seo.headTags({
@@ -1260,7 +1276,7 @@ function _headBlock(meta) {
         // (Only when the canonical is on this site: a recording's or clip's canonical is on OpenVibe.Video.)
         alternates: canonical.startsWith(`${baseUrl()}/`) || canonical === baseUrl() ? [{ hreflang: 'en', href: canonical }, { hreflang: 'x-default', href: canonical }] : [],
         image: abs(meta.image || DEFAULT_OG_IMAGE), type: meta.ogType || 'website', siteName: SITE_NAME,
-        robots: meta.robots || 'index,follow', jsonLd: meta.jsonLd && meta.jsonLd.length ? oneGraph(meta.jsonLd) : [],
+        robots: meta.robots || 'index,follow', jsonLd: oneGraph(_siteGraph(meta)),
         ...(meta.train !== undefined ? { train: meta.train } : {}),
     });
     // og:url is the page itself: a shared AI clip previews as that clip, while its canonical names the source.
@@ -1270,7 +1286,11 @@ function _headBlock(meta) {
         parts.push(`<meta property="og:video:duration" content="${meta.video.duration}">`);
         parts.push(`<meta property="video:duration" content="${meta.video.duration}">`);
     }
-    if (meta.feeds) parts.push(seo.feedLinkTags(meta.feeds));
+    // Every indexable page names a feed: the channel's own on a channel, the site's elsewhere.
+    if (!/noindex/.test(meta.robots || '')) {
+        const who = meta.channelUsername ? `/@${encodeURIComponent(meta.channelUsername)}/feed` : '/feed';
+        parts.push(seo.feedLinkTags(meta.feeds || { rss: `${baseUrl()}${who}.xml`, atom: `${baseUrl()}${who}.atom`, title: meta.channelUsername ? `${meta.channelUsername} on ${SITE_NAME}` : `${SITE_NAME} — new content` }));
+    }
     if (meta.snapshot) parts.push(NOJS_STYLE);
     if (meta.channelSubject) parts.push(`<meta name="ov-channel-subject" content="${esc(meta.channelSubject)}" data-channel="${esc(meta.channelUsername)}">`);
     if (meta.channelEarly) parts.push(CHANNEL_EARLY);
@@ -1976,4 +1996,4 @@ function invalidateRundown() {
     _rundownGeneration++;
     for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
 }
-module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, _markStale, render, _homeHeroImage, _homeHeroFrame, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { _headBlock, _siteGraph, _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, _markStale, render, _homeHeroImage, _homeHeroFrame, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

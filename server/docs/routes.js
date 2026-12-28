@@ -273,6 +273,15 @@ function renderPage({ name, title, html, headings }) {
     const firstP = /<p>([\s\S]*?)<\/p>/.exec(html);
     const description = firstP ? summaryOf(firstP[1].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim()) : '';
     const canonical = `${publicBase()}/docs${name === 'README' ? '' : `/${name}`}`;
+    // The page says what it is, which site it belongs to and where it sits (the owner, 12-27: pages say what they belong to).
+    const seo = require('openvibe-shared/seo');
+    const graph = { '@context': 'https://schema.org', '@graph': [
+        seo.jsonLd.organization(),
+        seo.jsonLd.website({ name: 'OpenVibe.Live', url: `${publicBase()}/`, description: 'Go live, watch streams' }),
+        seo.jsonLd.webPage({ name: title || 'OpenVibe.Live Docs', url: canonical, description: description || undefined, siteUrl: publicBase() }),
+        seo.jsonLd.breadcrumbs([{ name: 'OpenVibe.Live', url: `${publicBase()}/` }, { name: 'Docs', url: `${publicBase()}/docs` }, ...(name === 'README' ? [] : [{ name: title || name, url: canonical }])]),
+    ].map(({ '@context': _context, ...node }) => node) };
+    const jsonLdTag = `<script type="application/ld+json">${JSON.stringify(graph).replace(/</g, '\\u003c')}</script>`;
     const toc = headings.length
         ? `<nav class="toc" aria-label="On this page">${headings.map(h => `<a href="#${h.id}">${escapeHtml(h.text)}</a>`).join('')}</nav>`
         : '';
@@ -285,6 +294,7 @@ function renderPage({ name, title, html, headings }) {
     <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
     <script src="/shared/theme-loader.js"></script>
     <link rel="canonical" href="${escapeHtml(canonical)}">
+    ${jsonLdTag}
     ${agentLayer.linkHeaderTags(pagePath(name)).head.replace(/\n/g, '\n    ')}${description ? `
     <meta name="description" content="${escapeHtml(description)}">
     <meta property="og:type" content="article">
