@@ -1,8 +1,8 @@
 'use strict';
 /**
- * The channel page's sections are all on the page (owner 2026-10-31: content is never hidden behind a tab to shorten
- * a page). The row above them is a jump bar; AI timeline and Analytics are counted folds; a section is hidden only when
- * its jump link is (it has nothing in it).
+ * The channel page's sections are all in the page's HTML, for search engines and readers without scripts; a person sees
+ * one at a time, chosen in the row above them (a phone since 11-11, every width since 12-27). A section with nothing in
+ * it is hidden with its tab.
  *
  *   node test/channel-sections.test.js
  */
@@ -16,7 +16,7 @@ const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'feature
 
 const below = html.slice(html.indexOf('<div class="channel-below-fold">'));
 assert.ok(!/role="tab(list|panel)?"/.test(below), 'no tab roles under the player: the row is a jump bar');
-assert.match(below, /<nav class="ch-tabs ch-jump" id="ch-tabs" aria-label="Jump to a section">/);
+assert.match(below, /<nav class="ch-tabs ch-jump" id="ch-tabs" aria-label="Channel sections">/);
 
 const SECTIONS = ['about', 'videos', 'agents', 'clips', 'pastes', 'media', 'ai-timeline', 'analytics'];
 for (const tab of SECTIONS) {
@@ -47,6 +47,12 @@ for (const tab of SECTIONS) {
     assert.ok(h && /class="fa-solid [a-z-]+ ch-sec-ic"/.test(h[1]), `${tab}'s heading has its icon tile`);
 }
 assert.match(js, /function _watchChannelSections\(\)/);
+assert.match(js, /function _chIsTabbed\(\) \{ return true; \}/, 'tabs at every width');
+// Two pages by themselves, then a button: the end of the list can be reached.
+assert.match(js, /const CHANNEL_AUTO_PAGES = 2;/);
+assert.match(js, /_railAuto \|\| 0\) >= CHANNEL_AUTO_PAGES\) \{ manual\('Show more'\); return; \}/);
+// Every tool's words are inside its label, so the button is sized for them (Manage lay over the next button, 12-27).
+assert.ok(!/<\/i> Manage<\/summary>/.test(below) && (below.match(/<span class="ch-ib-t">Manage<\/span>/g) || []).length === 3);
 assert.match(js, /new IntersectionObserver\([\s\S]{0,200}_ensureChannelSection\(e\.target\.id\.replace\('ch-panel-', ''\), true\)/, 'a section loads as it nears the screen');
 assert.match(js, /if \(passing && \(tab === 'analytics' \|\| tab === 'ai-timeline'\)\) return;/, 'the folds load when opened, not on the way past');
 // Every inline handler in the fragment parses (11-07: a stray backslash, onclick=\"...\", broke every jump link).
@@ -56,4 +62,4 @@ assert.ok(handlers.length > 9, 'the handlers were found');
 handlers.forEach((code) => assert.doesNotThrow(() => new Function('event', code), `the handler parses: ${code.slice(0, 80)}`));
 // The loading sentinel a rail adds is a status, so its name is allowed and read out (axe aria-prohibited-attr, 11-15).
 assert.match(js, /sentinel\.setAttribute\('role', 'status'\);\s*sentinel\.setAttribute\('aria-label', 'Loading more items'\);/);
-console.log('channel sections: every section on the page, a jump bar, two counted folds, every handler parses');
+console.log('channel sections: every section in the page, one shown at a time, two counted folds, every handler parses');

@@ -85,7 +85,7 @@ async function page(req, res) {
  * public/js/stream-popout.js, nothing else, filling the window, with a volume control that shows while the mouse moves.
  * Any page may frame it, and a browser source loads it on its own.
  */
-const SLOT_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,39}$/;
+const SLOT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;   // a slot's name may hold _ (database.js isValidManagedStreamSlug)
 const VOLUME_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9v6h4l5 4V5L8 9z"/><path class="pv-wave" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/><path class="pv-x" d="M16 9l5 6M21 9l-5 6"/></svg>';
 /**
  * The popout as a clean overlay (plan 176, the owner 12-18: a documented transparent mode for an OBS or browser overlay,
