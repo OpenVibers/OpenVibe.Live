@@ -10,7 +10,8 @@
  *            press on the speaker turn the sound ON (also for sound the page never told the button was held), and
  *            over a robot's controls the bar still takes its press
  *   stills   stills 70 s apart: the moment between two of them and the live end (90 s past the newest still, past the
- *            index's last range) show a picture; 2.1 spacings past the newest still shows the time alone
+ *            index's last range) show a picture; 2.1 spacings past the newest still shows the time alone; an hour
+ *            behind live (words wider than a phone's small card) still shows a picture
  *   finger   a touch drag at both ends of the bar: the preview is above the finger and inside the player
  *
  *   node test/player-bar-before-sound-chrome.test.js      (OV_SKIP_BROWSER=1 or no Chrome: skipped)
@@ -293,6 +294,11 @@ const until = async (p, expr, what, ms = 6000) => {
             // 2.1 spacings past the newest still is too far: the time alone.
             await q.evaluate(`dvrState.serverNow = ${NEWEST + 2.1 * SPACING / 1000}; dvrState._edgeTracker = null;`);
             await look(qb.right - 1, false, 'two spacings past the newest still shows the time alone');
+            // An hour back the words are longer than a phone's small card is wide, whatever the font ("−1:01:35 behind
+            // live"; CI's DejaVu wraps even "−13:43 behind live"): they stay on one line and the picture stays.
+            await q.evaluate('dvrState.serverNow = 4500; dvrState._edgeTracker = null;');
+            const far = await look(qb.left + qb.width * (805 / 4500), true, 'an hour behind live, between two stills there is a picture');
+            assert.ok(/^\u22121:\d\d:\d\d behind live$/.test(far.sub), `${L}: the moment is an hour behind live (${far.sub})`);
             await q.close();
 
             // ── finger: a touch drag at both ends ──
