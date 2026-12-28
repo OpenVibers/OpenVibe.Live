@@ -7399,6 +7399,7 @@ function _buildCrossfeedEl(msg) {
     }
     if (msg.id) _chatRowReply(el, _chatMessageReply(msg, rawText));
     const eventQuote = _chatNewQuote(msg.reply_to); if (eventQuote) el.prepend(eventQuote);
+    if (msg.held && msg.held.why) _chatMarkHeld(el, msg.held.why);   // the same marks as in its own room (buildChatMessageEl)
     _applyKnownDecor(el);
     return el;
 }

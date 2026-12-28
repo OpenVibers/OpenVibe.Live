@@ -162,6 +162,8 @@ body.ovg-lock { overflow: hidden; }
 .ovg-connect-go { width: 100%; justify-content: center; gap: 10px; }
 .ovg-connect-go i { font-size: 1.05em; }
 .ovg-connect-go[disabled] { opacity: 0.75; cursor: progress; }
+.ovg-connect-go + .ovg-connect-go { margin-top: 8px; }
+@media (pointer: coarse) { .ovg-connect-go { min-height: 44px; } }
 .ovg-connected {
     display: flex; align-items: center; gap: 8px; margin: 0 0 8px;
     padding: 8px 10px; border-radius: 10px; font-size: 0.8rem; font-weight: 700;
@@ -169,6 +171,8 @@ body.ovg-lock { overflow: hidden; }
     border: 1px solid color-mix(in srgb, #06d6a0 40%, var(--border));
 }
 .ovg-connected i { color: #06d6a0; }
+.ovg-connected.ovg-earlier { background: var(--bg-tertiary); border-color: var(--border); font-weight: 600; }
+.ovg-connected.ovg-earlier i { color: var(--text-secondary); }
 /* A labelled rule between the two methods — neither is a footnote to the other. */
 .ovg-or { display: flex; align-items: center; gap: 10px; margin: 14px 0 10px; }
 .ovg-or::before, .ovg-or::after { content: ''; height: 1px; flex: 1; background: var(--border); }
