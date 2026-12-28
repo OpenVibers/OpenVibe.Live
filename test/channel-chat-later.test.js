@@ -13,14 +13,18 @@ const path = require('path');
 
 const root = path.join(__dirname, '..');
 const reg = JSON.parse(fs.readFileSync(path.join(root, 'public/features.json'), 'utf8'));
-const routeOf = (p) => reg.routes.find((r) => r.path === p);
+// The route a page gets, as the loader picks it: the first that matches its address.
+const routeOf = (p) => reg.routes.find((r) => new RegExp(r.path).test(p));
 
-for (const p of ['^/@', '^/stream/']) {
+for (const p of ['/@alex', '/@alex?tab=chat', '/@alex/robot', '/stream/12']) {
     const r = routeOf(p);
     assert.ok(r, `the ${p} route`);
     assert.ok(!r.features.includes('chatUI'), `${p} does not run chat before the channel`);
     assert.deepStrictEqual(r.soon, ['chatUI'], `${p} fetches chat soon`);
 }
+// The pages with all of a channel's videos, clips or pastes carry no chat at all.
+assert.ok(!routeOf('/@alex?section=videos').features.concat(routeOf('/@alex?section=videos').soon || []).includes('chatUI'), 'a list page neither runs nor fetches chat');
+
 const chatUI = reg.features.chatUI;
 for (const s of ['initChat', 'setChatLimitsContext', 'applyChatLimits', 'sendChat', 'toggleMobileChat']) assert.ok(chatUI.stubs.includes(s), `${s} loads chat on first use`);
 // The shared box's look styles only the box chat's scripts mount, and they wait for it (Ask 23): it is prefetched below,
