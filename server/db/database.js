@@ -4474,20 +4474,18 @@ async function resolveRedemption(id, status) {
 
 // ── Watch Time helpers ───────────────────────────────────────
 
+// The minute watch heartbeat (POST /api/coins/heartbeat, sent every 60 s by a watching page) counts one minute of a
+// live stream, and at most one a minute: a call within 55 s of the last counted one (a second tab, a retry, a script)
+// counts nothing. One statement, so two calls at once count once (the second waits on the row and re-checks the time).
+// A stream that is not live counts nothing. → the counted row { id, minutes_watched }, or null when nothing was counted.
+const WATCH_MINUTE_GAP_SEC = 55;
 async function upsertWatchTime(userId, streamId) {
-    // Create or update watch time record
-    const existing = await get('SELECT * FROM watch_time WHERE user_id = ? AND stream_id = ?',
-        [userId, streamId]);
-    if (existing) {
-        return await run(
-            `UPDATE watch_time SET minutes_watched = minutes_watched + 1, last_heartbeat = ov_now() WHERE id = ?`,
-            [existing.id]
-        );
-    }
-    return await run(
-        'INSERT INTO watch_time (user_id, stream_id, minutes_watched) VALUES (?, ?, 1) RETURNING id',
-        [userId, streamId]
-    );
+    return await get(`INSERT INTO watch_time (user_id, stream_id, minutes_watched, last_heartbeat)
+        SELECT CAST(? AS bigint), s.id, 1, ov_now() FROM streams s WHERE s.id = CAST(? AS bigint) AND s.is_live = 1 AND s.ended_at IS NULL
+        ON CONFLICT (user_id, stream_id) DO UPDATE SET minutes_watched = COALESCE(watch_time.minutes_watched, 0) + 1, last_heartbeat = ov_now()
+        WHERE watch_time.last_heartbeat IS NULL
+           OR watch_time.last_heartbeat <= to_char((statement_timestamp() AT TIME ZONE 'UTC') - make_interval(secs => ${WATCH_MINUTE_GAP_SEC}), 'YYYY-MM-DD HH24:MI:SS')
+        RETURNING id, minutes_watched`, [userId, streamId]) || null;
 }
 
 async function getWatchTime(userId, streamId) {
@@ -4543,12 +4541,14 @@ async function upsertMediaRequestSettings(userId, fields = {}) {
     return await getMediaRequestSettingsByUserId(userId);
 }
 
+// → { changes, lastInsertRowid }. changes is 0 when the channel already has this video open (queued, playing or being
+// paid for): migration 0097's unique index, so two requests sent at once cannot both be written.
 async function createMediaRequest({ streamer_id, stream_id, user_id, username, input, canonical_url, embed_url, provider, title, thumbnail_url, duration_seconds, cost, queue_position, currency, status, charge_state }) {
     return await run(
         `INSERT INTO media_requests (
             streamer_id, stream_id, user_id, username, input, canonical_url, embed_url,
             provider, title, thumbnail_url, duration_seconds, cost, queue_position, currency, status, charge_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`,
         [
             streamer_id,
             stream_id || null,

@@ -192,4 +192,4 @@ function render(d) {
     return `<div class="digest-head"><h2 class="digest-title">${head}${badge}</h2></div>${tiles}${people ? `<section class="digest-section digest-on" id="digest-on"><h3>Who was on</h3><div class="digest-on-list">${people}</div></section>` : ''}`;
 }
 
-module.exports = { render, selectTopics };
+module.exports = { render, selectTopics, until };
