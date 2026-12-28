@@ -71,11 +71,14 @@ async function advance(row) {
             return;
         }
         if (round.status !== 'finished') return;
-        // The deadline is checked again in the same statement: the read from Bench can take long enough to cross it.
+        // The deadline and the stream being live are checked again in the same statement: the read from Bench can take
+        // long enough to cross the deadline, or for the stream to end (a vote then opened where nobody can vote, and a
+        // judgement of no votes went to Bench).
         const opened = await db.run(`UPDATE live_bench_polls SET status = 'open', entries = ?, closes_at = now() + duration_seconds * interval '1 second'
-            WHERE id = ? AND status = 'pending' AND created_at > now() - (? * interval '1 millisecond')`, [JSON.stringify(entries), row.id, PENDING_LIMIT_MS]);
+            WHERE id = ? AND status = 'pending' AND created_at > now() - (? * interval '1 millisecond')
+              AND EXISTS (SELECT 1 FROM streams st WHERE st.id = live_bench_polls.stream_id AND st.is_live = 1)`, [JSON.stringify(entries), row.id, PENDING_LIMIT_MS]);
         if (opened.changes) await line(row, `Bench vote is open for ${row.duration_seconds}s: !1, !2 or !tie. ${row.prompt}`.slice(0, 480), 'open');
-        // Not opened: either another run already moved it on (then this changes nothing) or the deadline passed.
+        // Not opened: either another run already moved it on (then this changes nothing), the deadline passed or the stream ended.
         else await fail(row);
         return;
     }

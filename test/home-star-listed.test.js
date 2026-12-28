@@ -9,7 +9,11 @@ const db = require('../server/db/database');
 
 (async () => {
 await db.initDb();
-require('../server/chat/chat-reads').windowStats = async () => ({ messages: 0 });
+// Chat as it answers: a channel's window counts every stream's chat, a stream's total counts that stream's own.
+const chatReads = require('../server/chat/chat-reads');
+const chatBy = new Map();   // stream id -> { user, messages }
+chatReads.windowStats = async (o = {}) => ({ messages: [...chatBy.values()].filter((c) => o.channelUserId && c.user === Number(o.channelUserId)).reduce((n, c) => n + c.messages, 0), chatters: 0 });
+chatReads.streamStats = async (id) => ({ messages: (chatBy.get(Number(id)) || { messages: 0 }).messages, chatters: 0, sounds: 0 });
 require('../server/ai/llm').isEnabled = () => false;
 
 const ago = (min) => new Date(Date.now() - min * 60000).toISOString().replace('T', ' ').slice(0, 19);
@@ -35,12 +39,18 @@ await stream(kept, null, { hours: 8, peak: 20, kept: true });
 // A listed streamer with an unlisted slot too: only the listed stream counts toward their numbers.
 await stream(quiet, await slot(quiet, 'quiet-unl', 'unlisted = true'), { hours: 20, peak: 90 });
 
+// listed-chat-only: 5 lines in the listed stream, 4000 in the unlisted slot's stream.
+for (const r of await db.all('SELECT s.id, ms.slug FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ?', [quiet])) {
+    chatBy.set(Number(r.id), { user: Number(quiet), messages: r.slug === 'quiet-unl' ? 4000 : 5 });
+}
+
 const job = require('../server/home/star-job');
 const names = (await job.candidates()).map((c) => c.username);
 assert.ok(names.includes('starquiet'), 'a streamer with a listed stream is a candidate');
 for (const n of ['starhidden', 'staragent', 'starkept']) assert.ok(!names.includes(n), `${n}: unlisted streams make no candidate`);
 const q = (await job.candidates()).find((c) => c.username === 'starquiet');
 assert.deepStrictEqual([Number(q.sessions), Number(q.hours), Number(q.peak_viewers)], [1, 1, 2], 'an unlisted stream adds no hours, streams or viewers');
+assert.strictEqual(Number(q.chat_lines), 5, 'the chat of an unlisted stream adds no chat lines to the score or to what the AI is told');
 
 // A star picked from unlisted streams before this rule: the next check replaces it, numbers and all.
 const old = { username: 'starhidden', headline: 'starhidden is today\'s star', reason: '12h live across 1 stream in the last two weeks, peaking at 40 viewers.',

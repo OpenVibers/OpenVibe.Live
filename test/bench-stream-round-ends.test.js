@@ -94,7 +94,23 @@ const bad = (id) => ({ id, payload: null, error: { code: 'model.failed' } });
     await begin();
     assert.strictEqual((await latest()).status, 'pending', 'the streamer can start the next round');
 
-    // 8. Two good entries still open the vote.
+    // 8. The stream ends while the read from Bench is held, then Bench answers with two good entries: the stream being
+    // live is checked again before the vote opens, so the poll fails, no vote line goes out and no judgement of no
+    // votes is cast later.
+    row = await latest();
+    const streamId = row.stream_id;
+    answer = async () => {
+        await db.run('UPDATE streams SET is_live = 0, ended_at = now() WHERE id = ?', [streamId]);
+        return { status: 'finished', entries: [good('bte_s1'), good('bte_s2')] };
+    };
+    await poll.advance(row);
+    assert.strictEqual((await db.get('SELECT status FROM live_bench_polls WHERE id = ?', [row.id])).status, 'failed', 'a stream that ended during the read opens no vote');
+    assert.ok(!lines.some((l) => /vote is open/.test(l)), 'no vote line for a stream that ended');
+    await db.run('UPDATE streams SET is_live = 1, ended_at = NULL WHERE id = ?', [streamId]);
+    await begin();
+    assert.strictEqual((await latest()).status, 'pending', 'live again, the streamer can start the next round');
+
+    // 9. Two good entries still open the vote.
     answer = { status: 'finished', entries: [good('bte_g'), good('bte_h')] };
     await poll.advance(await latest());
     assert.strictEqual((await latest()).status, 'open');

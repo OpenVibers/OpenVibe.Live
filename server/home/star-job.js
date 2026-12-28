@@ -32,7 +32,6 @@ async function pinned() { try { return String(await db.getSetting('star_streamer
 
 /** Everyone who streamed recently, with the numbers the picker looks at. Only listed streams count (listedSql), as on the home pulse. */
 async function candidates() {
-    const sinceMs = Date.now() - CANDIDATE_DAYS * 86400000;
     const rows = await db.all(`
         SELECT u.id, u.username, u.display_name, u.bio,
                COUNT(s.id) AS sessions,
@@ -40,6 +39,7 @@ async function candidates() {
                MAX(COALESCE(s.peak_viewers, 0)) AS peak_viewers,
                ROUND(AVG(COALESCE(s.peak_viewers, 0)), 1)::float8 AS avg_peak,
                MAX(s.started_at) AS last_live_at,
+               STRING_AGG(s.id::text, ',') AS stream_ids,
                (SELECT COUNT(*) FROM follows f WHERE f.streamer_id = u.id AND f.created_at >= datetime('now', ?)) AS new_followers,
                (SELECT COUNT(*) FROM follows f WHERE f.streamer_id = u.id) AS followers,
                (SELECT COUNT(*) FROM rundown_segments r WHERE r.user_id = u.id AND r.status = 'live' AND r.said_at >= datetime('now', ?)) AS takes,
@@ -49,11 +49,17 @@ async function candidates() {
         WHERE s.started_at >= datetime('now', ?) AND ${db.listedSql('s')} AND COALESCE(u.is_banned, 0) = 0
         GROUP BY u.id
         ORDER BY hours DESC LIMIT 40`, [`-${CANDIDATE_DAYS} days`, `-${CANDIDATE_DAYS} days`, `-${CANDIDATE_DAYS} days`]) || [];
-    // Chat lines per streamer over the window, from OpenVibe.Chat (Live's own tables when Live runs
-    // chat). One read per candidate; the star pick is a daily background job, so the fan-out is cheap.
+    // Chat lines in each candidate's listed streams of the window, from OpenVibe.Chat: summed stream by stream, so the
+    // chat of an unlisted stream adds nothing (a channel-wide count did). One candidate's streams are read one after
+    // another; the star pick is a daily background job, so the fan-out is cheap.
     await Promise.all(rows.map(async (r) => {
-        try { const s = await chatReads.windowStats({ channelUserId: r.id, since: sinceMs }); r.chat_lines = (s && s.messages) || 0; }
-        catch { r.chat_lines = 0; }
+        const ids = String(r.stream_ids || '').split(',').map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
+        delete r.stream_ids;
+        let lines = 0;
+        for (const id of ids) {
+            try { const s = await chatReads.streamStats(id); lines += Number(s && s.messages) || 0; } catch { /* that stream counts none */ }
+        }
+        r.chat_lines = lines;
     }));
     let i18n = null; try { i18n = require('../i18n/translate'); } catch { i18n = null; }
     for (const r of rows) {
