@@ -11,7 +11,9 @@ const box = { style: {}, innerHTML: '' };
 let answer = null;
 const sandbox = {
     console,
-    document: { getElementById: (id) => (id === 'aiv-preview' ? box : null), querySelectorAll: () => [] },
+    // A browser document and window take listeners: the script listens for the budget field's input and account changes.
+    document: { getElementById: (id) => (id === 'aiv-preview' ? box : null), querySelectorAll: () => [], addEventListener: () => {} },
+    addEventListener: () => {},
     esc: (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
     api: async (url) => { assert.equal(url, '/ai-viewers/preview'); return answer; },
 };

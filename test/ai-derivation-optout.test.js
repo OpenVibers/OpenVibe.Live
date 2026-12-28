@@ -50,7 +50,7 @@ const mkStream = async (userId, title) => {
 const sAlice = await mkStream(3, 'Alice live'), sOlive = await mkStream(4, 'Olive live');
 for (const [sid, uid] of [[sAlice, 3], [sOlive, 4]]) await db.addStreamMemory({ stream_id: sid, user_id: uid, offset_seconds: 60, description: 'a scene' });
 
-// ── Stand-ins: Media, Community, the recorder, the model ──
+// ── Stand-ins: Media, the recorder, the model ──
 const media = require('../server/media-client');
 const created = [];
 media.createClip = async (body) => { created.push(body); return { id: 900 + created.length, status: 'processing' }; };

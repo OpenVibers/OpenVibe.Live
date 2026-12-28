@@ -18,7 +18,8 @@ const dbFns = {
     getStreamById: async () => stream,
     getTimeline: async () => [],
     getLatestStreamMemory: async () => null,
-    getOpenAiViewerThreads: async () => threads.open.map((t) => ({ ...t })),
+    // A thread row always has its creation time (the table's default): only rows of the current session are continued.
+    getOpenAiViewerThreads: async () => threads.open.map((t) => ({ created_at: new Date().toISOString(), ...t })),
     createAiViewerThread: async (row) => { const t = { id: 900 + threads.created.length, ...row, participants_json: JSON.stringify(row.participants) }; threads.created.push(row); return t; },
     touchAiViewerThread: async (id, patch) => { threads.touched.push({ id, ...patch }); },
     closeAiViewerThread: async () => {},
@@ -61,6 +62,9 @@ budget.status = async () => ({ mode: 'normal', active: true });
 poster.log = async () => {};
 poster.post = async () => 5000;
 engine._aiGuard = () => async () => true;
+// The broadcast here counts as live, public and consented: the publication recheck of the tick and of _post (the
+// highlight PR, Live#1659) has its own tests (ai-viewers-highlight-live). Its first step, the admission guard, stays.
+engine._checkTick = async (w) => (await engine._aiGuard(w)() ? { ok: true, fresh: w.stream } : { ok: false, kind: 'guard' });
 
 const bots = [
     { id: 100, username: 'byte', persona_json: '{"character":{"blurb":"little compiler"}}' },
