@@ -43,7 +43,7 @@ const ctx = {
     getLiveStreamElapsedSeconds: () => 1609,
 };
 vm.createContext(ctx);
-vm.runInContext(['_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker', '_dvrMarkerTarget'].map(extract).join('\n'), ctx);
+vm.runInContext(['_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrFrameImage', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker', '_dvrMarkerTarget'].map(extract).join('\n'), ctx);
 const set = (state) => vm.runInContext(`var dvrState = ${JSON.stringify(state)};`, ctx);
 
 // Stream 2795's shape again: part 1 at 28..706 s, recording since 709 s, 900 s long so far (span start 28, total 1581).

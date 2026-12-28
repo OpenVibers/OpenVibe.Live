@@ -62,12 +62,14 @@ const KEPT = (a) => `NOT EXISTS (SELECT 1 FROM arena_opt_outs ko WHERE ko.user_i
 
 /**
  * Who may see an item on a gathered page: the reader's own items, or items that are Everyone. "Everyone" means the
- * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first). An
+ * episode's own setting is Everyone, the recording is not stricter than that (the recording decides first), and the
+ * stream is no agent stream kept off Everyone (visibility.AGENT_OPEN_SQL, as the episode page asks agentAudience). An
  * episode with no share row yet (its registration failed) has its streamer's default audience
  * (visibility.DEFAULT_SQL), never Everyone by default. Either way only an item still KEPT: nobody, its streamer
  * included, sees what an opt-out or a staff hide took down.
  */
-const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, ${visibility.DEFAULT_SQL(`${alias}.user_id`)}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public')))`;
+const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, ${visibility.DEFAULT_SQL(`${alias}.user_id`)}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
+    AND ${visibility.AGENT_OPEN_SQL(`${alias}.stream_id`)})))`;
 const AUDIENCE_JOINS = (alias) => `LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${alias}.stream_id AS text)
     LEFT JOIN rundown_visibility v ON v.stream_id = ${alias}.stream_id`;
 
@@ -87,7 +89,8 @@ const TAKE_SHOWN = (a) => `${TAKE_OWN_SHOWN(a)}
 function TAKE_OWN_SHOWN(a) {
     return `${a}.status = 'live'
     AND ${KEPT(a)}
-    AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'`;
+    AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'
+    AND ${visibility.AGENT_OPEN_SQL(`${a}.stream_id`)}`;
 }
 
 /**

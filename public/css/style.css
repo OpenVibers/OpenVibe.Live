@@ -763,6 +763,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 .stream-card-thumb img {
     position: absolute; inset: 0;
     width: 100%; height: 100%; object-fit: cover;
+    color: transparent;   /* Firefox writes the alt text over the placeholder until the picture is in (12-27); it is still read out */
     border-radius: var(--radius) var(--radius) 0 0;
 }
 .stream-card-live {
@@ -4918,7 +4919,11 @@ button.uai-tl-more { background: none; border: none; cursor: pointer; padding: 0
 html[data-ov-motion="off"] .chat-stream-badge.is-reading { max-width: none; white-space: normal; }
 html[data-ov-motion="off"] .chat-stream-badge.is-reading .csb-t { animation: none; }
 .chat-stream-badge:hover { opacity: 1; cursor: pointer; }
-/* Cross-stream origin badge (message came from another of the streamer's slots) */
+/* Cross-stream origin badge (message came from another of the streamer's slots). Written on the first message of a run
+   from that stream; the rest carry the same thin edge (chat.js _chatOriginRuns; 12-27, the owner: "make it only show
+   badge for first message in that chat"). */
+.chat-msg-otherslot { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 40%, transparent); }
+.chat-msg-otherslot.is-origin-repeat .chat-origin-badge { display: none; }
 .chat-origin-badge {
     background: color-mix(in srgb, var(--accent) 30%, transparent);
     color: var(--accent);
@@ -10068,14 +10073,23 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 .camera-paused-note ~ .camera-dark-note { top: auto; }
 @keyframes camDarkIn { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } }
 
-/* Common timeline cards, a consistent left edge and a reserved 44px row (64 with art). */
-.chat-msg.chat-event-compact.chat-ev { box-sizing:border-box; min-height:44px; height:44px; margin:2px 0; padding:3px 6px; border-radius:10px; gap:6px; }
-.chat-msg.chat-event-compact.chat-event-picture { height:64px; min-height:64px; }
+/* Common timeline cards: a consistent left edge, at least 44px (64 with art) and as tall as what is in them. A fixed 44px
+   cut the Rundown card, whose picture and time hung out of it (12-27, the owner: "wonky or bad spacing/padding"). */
+.chat-msg.chat-event-compact.chat-ev { box-sizing:border-box; min-height:44px; margin:4px 0; padding:5px 8px; border-radius:10px; gap:0 8px; }
+.chat-msg.chat-event-compact.chat-event-picture { min-height:64px; }
+/* In a wide chat (the popout on a whole screen, /chat) a card is a card, not a bar across the window (12-27). */
+.chat-msg.chat-event-compact.chat-ev, .chat-msg.chat-deploy, .chat-msg.chat-event-note { max-width:640px; }
+/* Who and when on the first line, the title under them. */
+.chat-msg.chat-event-compact:is(.chat-ev--rundown,.chat-ev--vod) .chat-ev-body { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:1px 8px; align-items:baseline; }
+.chat-msg.chat-event-compact:is(.chat-ev--rundown,.chat-ev--vod) .chat-ev-title { grid-column:1/-1; grid-row:2; }
+.chat-msg.chat-event-compact:is(.chat-ev--rundown,.chat-ev--vod) .chat-ev-sub { grid-column:2; grid-row:1; }
+/* The time stands at the right edge, so nothing is left for its dot to separate. */
+.chat-msg.chat-event-compact .chat-ev-what + .chat-ev-meta::before { content:none; }
 .chat-msg.chat-event-compact .chat-ev-pic { width:82px; max-width:30%; flex:none; }
 .chat-msg.chat-event-compact .chat-ev-line { flex-wrap:nowrap; }
 .chat-msg.chat-event-compact .chat-ev-line b { flex:0 1 auto; }
 .chat-msg.chat-event-compact .chat-ev-body { min-width:0; }
-.chat-msg.chat-event-compact .chat-ev-title { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.chat-msg.chat-event-compact .chat-ev-title { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; white-space:normal; overflow-wrap:anywhere; line-height:1.25; }
 .chat-msg.chat-event-compact .chat-ev-meta { margin-left:auto; }
 .chat-msg.chat-event-compact .chat-ev-sub { margin-left:auto; font-size:.7rem; }
 .chat-msg.chat-event-compact .chat-ev-cta,.chat-msg.chat-event-compact .chat-ev-replay { border:0; background:transparent; color:var(--text-secondary); padding:0 4px; }

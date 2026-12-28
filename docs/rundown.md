@@ -235,6 +235,7 @@ The pages that put many people's items together show Everyone items and nothing 
 
 - the front page and stream by stream, the topics index, topic pages, trending, who's been talking, the streamer list, and the "more from the streamer" on an episode page;
 - the counts ("789 takes", "4 streamers") count Everyone items only;
+- a session of an agent stream that is not public (or of an agent slot with no agent stream row) is not Everyone there, whatever its episode and recording say, as on its episode page (`visibility.AGENT_OPEN_SQL`; the day page and the topic pages ask it too); its streamer still sees it;
 - a topic whose takes are all non-public disappears from those pages, and its page answers 404;
 - a topic's page (headline and summary) is written from its Everyone takes only: a take of a non-public episode or recording, or of a streamer who keeps themself out, is never sent to AI for it (a topic with none left has no page);
 - **the after-show report follows the same setting** (`/recap/:streamId`, `server/recap/routes.js`): a list of reports shows Everyone ones plus the streamer's own, and `GET /api/recap/:streamId` answers 404 to a reader the episode is not shared with.

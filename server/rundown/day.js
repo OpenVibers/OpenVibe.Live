@@ -33,7 +33,8 @@ async function watchIds(streamIds) {
 const AUDIENCE_JOINS = `LEFT JOIN shares sh ON sh.service='live' AND sh.kind='rundown-episode' AND sh.resource_id=CAST(st.id AS text)
     LEFT JOIN rundown_visibility vis ON vis.stream_id=st.id`;
 // No share row yet (its registration failed): the streamer's default audience, as every Rundown page reads it.
-const PUBLIC_AUDIENCE = `COALESCE(sh.audience,${require('./visibility').DEFAULT_SQL('st.user_id')},'public')='public' AND COALESCE(vis.vod_audience,'public')='public'`;
+const PUBLIC_AUDIENCE = `COALESCE(sh.audience,${require('./visibility').DEFAULT_SQL('st.user_id')},'public')='public' AND COALESCE(vis.vod_audience,'public')='public'
+    AND ${require('./visibility').AGENT_OPEN_SQL('st.id')}`;
 const LIVE_ON_DATE = "s.status='live' AND DATE(s.said_at)=?";
 // Staff hiding an episode (read.hide) changes only rundown_episodes.status; its takes stay 'live'. The day timeline, its AI
 // summary and the Today card's source list leave them out, for the streamer too, as highlightCredits does: a take with no
@@ -98,7 +99,7 @@ async function sources(ids) {
     const row = await db.get(`SELECT COUNT(DISTINCT s.id) AS n,
             COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'live' AND st.id IS NOT NULL AND u.id IS NOT NULL AND ${EPISODE_SHOWN}
                 AND COALESCE(sh.audience, ${require('./visibility').DEFAULT_SQL('st.user_id')}, 'public') = 'public'
-                AND COALESCE(vis.vod_audience, 'public') = 'public') AS pub
+                AND COALESCE(vis.vod_audience, 'public') = 'public' AND ${require('./visibility').AGENT_OPEN_SQL('s.stream_id')}) AS pub
         FROM rundown_segments s LEFT JOIN streams st ON st.id = s.stream_id LEFT JOIN users u ON u.id = s.user_id
         LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(s.stream_id AS text)
         LEFT JOIN rundown_visibility vis ON vis.stream_id = s.stream_id
