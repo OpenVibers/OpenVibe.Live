@@ -6641,7 +6641,7 @@ function renderAdminToolsUser(container, data, username) {
             <h4><i class="fa-solid fa-bolt"></i> Quick Actions</h4>
             <div class="at-action-grid">
                 ${currentIp !== 'Unknown' ? `<button class="btn btn-sm at-action-btn" onclick="adminToolsIpBanAll('${esc(currentIp)}', '${esc(username)}')"><i class="fa-solid fa-ban"></i> Ban IP + All Accounts</button>` : ''}
-                <button class="btn btn-sm at-action-btn" onclick="ctxViewLogs('${esc(username)}', '${data.user.id}');closeModal()"><i class="fa-solid fa-clock-rotate-left"></i> View Chat Logs</button>
+                <button class="btn btn-sm btn-small at-action-btn" onclick="ctxViewLogs('${esc(username)}', '${data.user.id}')"><i class="fa-solid fa-clock-rotate-left"></i> View Chat Logs</button>
             </div>
         </div>
 
