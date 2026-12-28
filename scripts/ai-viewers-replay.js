@@ -249,15 +249,22 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const no = async () => null, empty = async () => [], zero = async () => 0;
     const db = {
         all: empty, getSetting: no, getChannelAiConfig: async () => config, getStreamById: async () => stream, updateAiViewerCount: no,
+        // The engine's publication proof (CURRENT_ANNOUNCE + media publication): the fixture's stream is the published broadcast.
+        getCurrentPublishedBroadcast: async (id) => String(id) === String(stream.id) ? stream : null,
         getStreamerOverview: no, getState: no, getChannelByUserId: no, getRecentClosedAiViewerThreads: empty,
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
         isAiDerivationEnabled: async () => true,
+        listedSql: () => 'TRUE',   // the Rundown read's listed-stream clause (its db.all answers no takes)
         // The director's dispatch-time snapshot: the same broadcast, still current, no Kill. Style from real
         // chat stays off, so a plan carries exactly the volatile text the engine built.
         getCurrentViewerDirectorStream: async (sid, uid) => (Number(sid) === stream.id && Number(uid) === stream.user_id
             ? { id: stream.id, started_at: stream.started_at, broadcast_id: null, style_allowed: false } : null),
         getLatestStreamMemory: async () => { memoryReads++; return memories.at(-1) || null; },
+        // The scene producer's reads (scene-moments.js): the current part and its latest live-captured memory.
+        getCurrentSceneStream: async (sid) => (sid === stream.id ? { ...stream, broadcast_id: stream.id,
+            ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false } : null),
+        getLatestLiveStreamMemory: async (sid) => (sid === stream.id ? memories.at(-1) || null : null),
         getTimeline: async (_sid, { from = 0, to = Infinity, limit = 80 } = {}) =>
             timeline.filter((e) => e.start_sec >= from && e.start_sec <= to).slice(-limit),
         addAiViewerLog: async (row) => {
@@ -313,7 +320,13 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
             if (reaction) candidates[0] = { bot: BOTS[p % 3], text: reaction[1], topic: reaction[2], target: 'ambient' };
             // A heard, annotated speech moment gets one reply built from its own anchor phrase. Only the
             // engine's heard-speech context can trigger it, and each moment is answered once per replay.
-            const heardLive = ' ' + tokens(live.split('\n\n').find((part) => part.startsWith('Heard on stream')) || '') + ' ';
+            // The director's private context (Live#1568) is JSON with the heard lines in transcript_last_minute;
+            // an older engine's free text has them in its "Heard on stream" part.
+            const heard = (() => {
+                try { return (JSON.parse(live.split('\n\nChannel style (from real chat):')[0]).transcript_last_minute || []).map((r) => r.text).join(' \n '); }
+                catch { return live.split('\n\n').find((part) => part.startsWith('Heard on stream')) || ''; }
+            })();
+            const heardLive = ' ' + tokens(heard) + ' ';
             const replies = [], replyIds = [];
             for (const m of fixture.big_moments) {
                 if (m.type !== 'transcript' || answered.has(m.id)) continue;
@@ -335,11 +348,15 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const permitted = new Set([
         'server/ai/viewers/engine.js', 'server/ai/viewers/director.js', 'server/ai/viewers/mention.js',
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
-        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
+        'server/ai/viewers/moments.js', 'server/ai/viewers/highlights.js', 'server/ai/viewers/highlights-live.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/viewers/style-guide.js', 'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
+        'server/ai/viewers/scene-moments.js',
+        // Past streams read an episode's own audience SQL from it; at load it needs only the mocked database.
+        'server/rundown/visibility.js',
         'server/streaming/category.js',
+        'server/ai/viewers/highlights.js',
     ]);
-    const sandbox = vm.createContext({ ...clock.globals, URL,
+    const sandbox = vm.createContext({ ...clock.globals, URL, AbortController,
         fetch: async () => { denied.push('fetch'); throw new Error('Replay forbids outbound fetch'); },
         console: { log() {}, warn(...args) { warnings.push(args.join(' ')); } },
     });
@@ -381,7 +398,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
                 label: SOUND_LABEL[label] || label, confidence: e.confidence ?? 1,
                 start_sec: e.at_ms / 1000, end_sec: (e.end_ms ?? e.at_ms) / 1000 });
         } else if (e.type === 'vision' || e.type === 'highlight') {
-            memories.push({ id: ++memoryId, description: e.text, offset_seconds: e.at_ms / 1000, tags: JSON.stringify(e.tags || []) });
+            memories.push({ id: ++memoryId, stream_id: stream.id, description: e.text, offset_seconds: e.at_ms / 1000, tags: JSON.stringify(e.tags || []),
+                source: 'live', captured_at: new Date(EPOCH + e.at_ms).toISOString(), scene_broadcast_id: stream.id });
         } else if (e.type === 'chat') {
             const username = e.actor || 'viewer';
             const bot = username.startsWith('historical-bot');

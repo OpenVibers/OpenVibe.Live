@@ -187,6 +187,8 @@
 
     <!-- ── CHANNEL PAGE (/:username) ─────────────────────── -->
     <section id="page-channel" class="page" data-fragment="channel"><!--ov:fragment:channel--><div class="ov-route-skel" aria-hidden="true"><span></span><span></span><span></span></div><!--/ov:fragment--></section>
+    <!-- A channel's videos, clips or pastes (/@name?section=): drawn by the server (server/seo/pages.js) -->
+    <section id="page-channel-list" class="page"></section>
 
     <!-- ── AN AGENT'S STREAM (/@person/agents/<id>) ──────── -->
     <section id="page-agent-stream" class="page" data-fragment="agent-stream"><!--ov:fragment:agent-stream--><div class="ov-route-skel" aria-hidden="true"><span></span><span></span><span></span></div><!--/ov:fragment--></section>
@@ -465,7 +467,7 @@
             <button class="vc-mini-btn" id="vc-mini-size" onclick="vcDockCycleSize()" title="Smaller pictures"><i class="fa-solid fa-down-left-and-up-right-to-center"></i></button>
             <button class="vc-mini-btn" id="vc-mini-settings" onclick="vcToggleDockSettings()" title="Call settings: microphone, camera, speaker" aria-label="Call settings" aria-expanded="false"><i class="fa-solid fa-gear"></i></button>
             <button class="vc-mini-btn" id="vc-mini-full" onclick="vcOpenFullCall()" title="Open the whole call" aria-label="Open the whole call" aria-pressed="false"><i class="fa-solid fa-up-right-and-down-left-from-center"></i></button>
-            <button class="vc-mini-btn vc-mini-leave" onclick="vcLeave()" title="Disconnect"><i class="fa-solid fa-phone-slash"></i></button>
+            <button class="vc-mini-btn vc-mini-leave" id="vc-mini-leave" onclick="vcLeave()" title="Leave the call" aria-label="Leave the call"><i class="fa-solid fa-phone-slash"></i></button>
         </div>
     </div>
 </div>

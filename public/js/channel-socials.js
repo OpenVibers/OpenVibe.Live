@@ -119,6 +119,93 @@
         } else all.forEach(load);
     }
 
+    // Compact About links use the very same public previews and original server link indices.
+    // Never use the OpenVibe profile link as an elsewhere card, never fetch a hidden/removed profile.
+    function compact(host, shelf, links, username, since) {
+        if (!host || !shelf) return;
+        host._ovIo?.disconnect();
+        host.replaceChildren(); shelf.replaceChildren(); host.hidden = shelf.hidden = true;
+        const el = (tag, cls, text) => {
+            const n = document.createElement(tag);
+            if (cls) n.className = cls;
+            if (text != null) n.textContent = String(text);
+            return n;
+        };
+        const url = value => {
+            try { const u = new URL(value); return /^(https?):$/.test(u.protocol) ? u.href : null; } catch { return null; }
+        };
+        const seen = new Set(), pending = [];
+        const row = el('div','ch-elsewhere-row');
+        let own = null;
+        for (const [i, link] of (links || []).entries()) {
+            const href = url(link.url);
+            if (!href) continue;
+            if (link.kind === 'openvibe') { if (!own) own = { i, link, href }; continue; }
+            const key = href.replace(/\/$/, '');
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const a = el('a','ch-elsewhere-link');
+            a.href = href; a.target = '_blank'; a.rel = 'noopener me'; a.title = link.name + ' · ' + label(link);
+            const icon = el('i', link.icon || 'fa-solid fa-link'); icon.setAttribute('aria-hidden','true');
+            icon.style.color = link.color || '';
+            const title = el('span','ch-elsewhere-name', `${link.name || 'Link'} · ${label(link)}`);
+            const metric = el('span','ch-elsewhere-count'); metric.hidden = true;
+            a.append(icon, title, metric); row.append(a);
+            pending.push({ i, node: a, fill: p => {
+                // Provider previews may include prose. Only an explicit positive count gets a compact metric.
+                const match = String(p.subtitle || '').split(' · ').map(x => /^(\d[\d,]*)(?:\+)?\s+(followers?|subscribers?|posts?|repositories|videos?)$/i.exec(x.trim())).find(x => x && Number(x[1].replace(/,/g,'')) > 0);
+                if (match) { metric.textContent = match[0]; metric.hidden = false; }
+            } });
+        }
+        if (row.children.length) { host.hidden = false; host.append(el('h3','ch-socials-head ch-sub-h','Where else'), row); }
+        if (own) {
+            // Reserve no blank block while the collection is unknown. The hidden trigger is the existing About area.
+            const target = host.hidden ? shelf.parentElement : host;
+            pending.push({ i: own.i, node: target, fill: p => {
+                const chips = Array.isArray(p.chips) ? p.chips : [];
+                const member = chips.find(x => /^since \d{4}$/.test(String(x)));
+                if (member && since) since.textContent = 'On OpenVibe ' + member;
+                const count = chips.find(x => /^\d[\d,]*\+? items?$/.test(String(x)) && Number(String(x).replace(/[^\d]/g,'')) > 0);
+                const rarity = { common:0, uncommon:1, rare:2, epic:3, legendary:4 };
+                const tiles = (Array.isArray(p.tiles) ? p.tiles : []).filter(t => t && t.name).slice().sort((a,b) => (rarity[b.rarity] || 0) - (rarity[a.rarity] || 0)).slice(0,12);
+                if (!count && !tiles.length) return;
+                const heading = el('h3','ch-socials-head ch-sub-h','What they collected');
+                const strip = el('div','ch-collection-strip');
+                for (const t of tiles) {
+                    const tip = [t.name, [t.rarity, t.kind].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
+                    const a = el('a','ch-social-tile'); a.href = url(t.url) || own.href; a.target='_blank'; a.rel='noopener';
+                    a.dataset.rarity = Object.hasOwn(rarity, t.rarity) ? t.rarity : 'common'; a.title=tip; a.dataset.ovTip=tip; a.setAttribute('aria-label',tip);
+                    if (url(t.image)) {
+                        const img=el('img'); img.alt=''; img.loading='lazy';
+                        img.src = /^https:\/\/openvibe\.media\/o\//.test(t.image) ? t.image + '?w=96&fmt=webp' : t.image;
+                        a.append(img);
+                    } else a.append(el('span','ch-social-tile-emoji',t.emoji || '◇'));
+                    strip.append(a);
+                }
+                const all=el('a','ch-collection-all ch-ib',count || 'Collection');
+                all.href=url(p.more && p.more.url)||own.href; all.target='_blank'; all.rel='noopener'; all.title='Their whole collection';
+                shelf.replaceChildren(heading,strip,all); shelf.hidden=false;
+            }});
+        }
+        const byNode = new Map();
+        for (const p of pending) {
+            if (!p.node) continue;
+            const entries = byNode.get(p.node) || []; entries.push(p); byNode.set(p.node,entries);
+        }
+        const load = node => {
+            for (const p of byNode.get(node) || []) {
+                // Existing preview endpoint checks that the visible link still belongs to this channel.
+                fetch(`/api/social/preview/${encodeURIComponent(username)}/${p.i}`, { headers:{Accept:'application/json'} })
+                    .then(r=>r.ok?r.json():null).then(data=>{ if (data && !data.error && !data.disabled && host.isConnected) p.fill(data); }).catch(()=>{});
+            }
+            byNode.delete(node);
+        };
+        if ('IntersectionObserver' in window) {
+            const io=host._ovIo=new IntersectionObserver(entries=>{ for (const e of entries) if(e.isIntersecting){io.unobserve(e.target);load(e.target);} },{rootMargin:'300px'});
+            for (const node of byNode.keys()) io.observe(node);
+        } else for (const node of byNode.keys()) load(node);
+    }
+
     // A live card whose cover is missing, or failed to load, asks for its preview again while it stays on the page (review,
     // 12-21): a restream Kick has not snapshotted gets OpenVibe's own live frame once the restream is up. 30 s (the
     // preview's cache for such a card), then longer, at most every 5 minutes; nothing while the tab is hidden.
@@ -268,5 +355,5 @@
     }
     function reset() { _state = null; }
 
-    window.ChannelSocials = { pills, cards, editor, payload, reset };
+    window.ChannelSocials = { pills, cards, compact, editor, payload, reset };
 })();

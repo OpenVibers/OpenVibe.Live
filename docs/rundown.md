@@ -63,7 +63,7 @@ its name alone otherwise: the text is chosen before the match, so a negated word
 words nobody may read either. A hide, an opt-out, a
 delete, an episode or recording made non-public (the Share sheet, "Apply to all my existing episodes", Media's event,
 Live's own VOD pages, a recording Media's ready event seeds private) and a deleted VOD each drop the Rundown pages
-rendered for anonymous readers, and once more when the change commits if it was made inside a transaction, so none keeps
+rendered for anons, and once more when the change commits if it was made inside a transaction, so none keeps
 the words in its description; a page read while one of those landed is read again, and never
 kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control `private, max-age=0, must-revalidate`; the first page no-store),
 since only Live can drop its copy at once. A finished row keeps no input, and goes with its topic.
@@ -141,6 +141,9 @@ the feed; until it exists (or when it is refused) the card has no picture rather
   that mentions a minor (a baby's cameo, a kid on the call) gets the stream's own frames and no AI art: nothing is drawn
   of a child (12-12; it was refused outright before, and six episodes had no picture). The prompt itself also forbids a real person's likeness, text/letters/logos,
   sexual content, minors, gore, drugs and firearms; it asks for symbolic, cartoonish objects rather than faces.
+  The words sent are the episode's words as they are when the job runs, never the copy queued with the row: a take or
+  topic staff took down, or a streamer kept out, is not in them. They are read again right before each ask; when they
+  changed meanwhile nothing is sent, and the next turn reads them again (not a try).
 - **One per episode.** `rundown_pictures` (migration `0042`) has the stream id as its key. The desk queues a row when
   it writes an episode; a second write never makes a second picture, and an episode deleted with its write-up takes
   its row with it.
@@ -213,7 +216,7 @@ Live's API, owner-only:
 |---|---|---|
 | GET | `/api/admin/rundown` | `settings`, this month's `spend` (`usd`, `cap_usd`, `remaining_usd`, `pictures`, and of `usd`: `measured_usd`, `open_usd`, `unmeasured_usd`) and the recent pictures with their status, cost and error |
 | PUT | `/api/admin/rundown/settings` | `{settings: {enabled, model, size, style, monthly_cap_usd}}`; validated before one configuration revision is written; an empty cap means no cap |
-| POST | `/api/admin/rundown/episodes/:streamId/remake` | "Remake this episode's picture": a fresh attempt (a refusal is re-judged), started at once in the background |
+| POST | `/api/admin/rundown/episodes/:streamId/remake` | "Remake this episode's picture": a fresh attempt (a refusal is re-judged), started at once in the background; 409 while the picture is being made |
 
 ## Who sees it
 
@@ -232,6 +235,7 @@ The pages that put many people's items together show Everyone items and nothing 
 
 - the front page and stream by stream, the topics index, topic pages, trending, who's been talking, the streamer list, and the "more from the streamer" on an episode page;
 - the counts ("789 takes", "4 streamers") count Everyone items only;
+- a session of an agent stream that is not public (or of an agent slot with no agent stream row) is not Everyone there, whatever its episode and recording say, as on its episode page (`visibility.AGENT_OPEN_SQL`; the day page and the topic pages ask it too); its streamer still sees it;
 - a topic whose takes are all non-public disappears from those pages, and its page answers 404;
 - a topic's page (headline and summary) is written from its Everyone takes only: a take of a non-public episode or recording, or of a streamer who keeps themself out, is never sent to AI for it (a topic with none left has no page);
 - **the after-show report follows the same setting** (`/recap/:streamId`, `server/recap/routes.js`): a list of reports shows Everyone ones plus the streamer's own, and `GET /api/recap/:streamId` answers 404 to a reader the episode is not shared with.
@@ -431,3 +435,12 @@ GIN index, English configuration). A streamer's name is matched by prefix, not b
 Only the plain front page, a single streamer's page and a single topic's page are indexable. Every filter
 combination and every search is `noindex,follow`, with a canonical to the nearest of those, so a crawler never gets
 an endless filter space.
+
+### Pictures in chat notices
+Live sends `metadata.picture_url` with its `rundown_episode` chat message. Chat and feed consumers can
+load that Live URL lazily at 72 px, falling back to the newspaper icon on error. It resolves again on
+each open, so a later illustration appears without editing the message; it never redirects to a
+non-OpenVibe address, and an episode no longer public returns no picture. Do not persist the redirect.
+An episode with a recording asks Media afresh on each open and shows the picture only on its complete Everyone answer
+(server/rundown/chat-picture.js): one made public again shows it again, although the stricter answer heard before is
+still stored until then; an unknown, stricter or overtaken answer shows none.

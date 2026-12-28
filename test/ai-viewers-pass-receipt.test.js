@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const db = require('../server/db/database');
 const budget = require('../server/ai/viewers/budget');
 const context = require('../server/ai/context');
+const viewerPlan = require('../server/ai/context/viewer-plan');
 const director = require('../server/ai/viewers/director');
 const poster = require('../server/ai/viewers/poster');
 const settingsMod = require('../server/ai/viewers/settings');
@@ -26,10 +27,22 @@ db.getStreamById = async () => live;
 db.getSetting = async (k) => site[k];
 db.closeAiViewerThread = async () => 0;
 db.closeStaleAiViewerThreads = async () => 0;
+// Every pass rechecks the stream's current publication, the channel's AI consent (no row: the default, on) and that the
+// channel's AI viewers are on (Live#1659's gates): this live, public stream passes them all.
+db.getCurrentPublishedBroadcast = async (id) => (Number(id) === live.id ? { ...live } : null);
+db.getChannelByUserId = async () => null;
+db.getChannelAiConfig = async () => ({ enabled: 1, use_shared_key: 1, settings_json: '{}' });
 budget.status = async () => ({ mode: 'normal', active: true });
 settingsMod.isQuietNow = () => false;
 context.stablePrefix = async () => ({ text: 'stable', carries: [] });
 context.volatileTail = async () => ({ text: 'tail', hash: `h${++hash}`, threads: [], delta: { newChat: 1 }, chatMaxId: 0, carries: [] });
+// The director pass builds on the scoped viewerPlanPrefix / viewerPlanTail (Live#1568); the fast reply still uses stablePrefix.
+context.viewerPlanPrefix = async () => ({ text: 'stable', hash: 's', at: Date.now(), carries: [] });
+context.viewerPlanTail = async ({ intents }) => {
+    const data = viewerPlan.payload({ chat: { human_style: null, bot_prior_lines: [] }, transcript: [], rundown: [], recentSound: null, intents, mode: 'normal', linesAllowed: 3, botShare: 0 });
+    return { data, text: JSON.stringify(data), hash: `h${++hash}`, delta: { memoryId: null, newChat: 1, newChatAll: 1, speechLines: 0, latestSound: null },
+        threads: [], chatMaxId: 0, sources: {}, senses: { hear: false, see: false }, carries: [] };
+};
 director.plan = async () => { const p = planNext; planNext = null; return p; };
 poster.log = async (w, row) => { logs.push(row); };
 engine._isCurrent = () => true;

@@ -167,7 +167,7 @@ openvibe.network /api/admin/streamer-mod/*  maps to  OpenVibe.Live /api/mod/*</c
 <li><strong>API token</strong> &mdash; a string starting with <code>hbt_</code>. Best for bots/integrations. Cannot itself create/list/revoke tokens.</li>
 <li><strong>openvibe.network JWT (RS256)</strong> &mdash; from the SSO login flow; auto-links/creates a local account. Roles come from the token.</li>
 </ul>
-<p><strong>Roles:</strong> <code>admin</code> &gt; <code>global_mod</code> &gt; <code>streamer</code> &gt; <code>user</code> (+ anonymous). Banned accounts get <code>403</code>.</p>
+<p><strong>Roles:</strong> <code>admin</code> &gt; <code>global_mod</code> &gt; <code>streamer</code> &gt; <code>user</code> (plus anons). Banned accounts get <code>403</code>.</p>
 
 <h3>REST Endpoints</h3>
 <table class="doc-table" tabindex="0">
@@ -498,7 +498,7 @@ while True:
 <tr><td>mod</td><td>Platform moderator</td></tr>
 <tr><td>streamer</td><td>Registered streamer</td></tr>
 <tr><td>user</td><td>Registered viewer</td></tr>
-<tr><td>anon</td><td>Anonymous visitor (anonXXXXX identity)</td></tr>
+<tr><td>anon</td><td>Anon (anonXXXXX identity)</td></tr>
 </tbody>
 </table>
 
@@ -617,7 +617,7 @@ while True:
 <tr><td>POST</td><td>/api/ai-viewers/preview</td><td>Generate one sample line without posting (needs active budget)</td></tr>
 </tbody>
 </table>
-<p>Budget gating (<code>budgetStatus</code>): <code>shared_ai_disabled</code>, <code>over_daily_cap</code>, or <code>no_byo_key</code> pause generation. Note: AI viewers inject chat lines server-side, so they don't appear as WS clients.</p>
+<p>Budget gating (<code>budgetStatus</code>): <code>shared_ai_disabled</code>, <code>no_budget</code> (a $0 budget on the site&rsquo;s AI), <code>over_daily_cap</code>, or <code>no_byo_key</code> pause generation. Note: AI viewers inject chat lines server-side, so they don't appear as WS clients.</p>
 </div>
 
 <!-- ═══════════════════════════════════════════════════════════ -->

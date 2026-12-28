@@ -15,6 +15,10 @@
     let _statusTimer = null;
     const _dirty = {};          // pending settings edits (key → value)
     let _saveTimer = null;
+    let _budgetShown = null;    // the daily budget the server last confirmed, as the field shows it; null until a config read or save answered
+    let _budgetTypedEl = null;  // the budget field the streamer typed into since the server last confirmed it: a draft
+    let _budgetFor = null;      // whose budget the field holds (the signed-in id when it was shown or typed)
+    let _budgetEpoch = 0;       // bumped by each save's answer and account change: a config read sent before it paints no budget
 
     const GROUPS = [
         { id: 'activity', title: 'Activity', icon: 'fa-gauge-high', keys: ['activity', 'lines_per_min', 'director_interval_sec', 'idle_interval_sec', 'lines_per_tick', 'min_gap_sec'] },
@@ -38,6 +42,20 @@
 
     // ── helpers ────────────────────────────────────────────────
     const $ = (id) => document.getElementById(id);
+    const whoAmI = () => (typeof currentUser !== 'undefined' && currentUser && currentUser.id) || null;
+    // The streamer's own typing marks the budget a draft, also before the first config read answered (the field is
+    // enabled from the start): a draft is sent by Save and kept by a late read (12-27 review).
+    document.addEventListener('input', (e) => {
+        const t = e && e.target;
+        if (t && t.id === 'aiv-budget') { _budgetTypedEl = t; _budgetFor = whoAmI(); }
+    }, true);
+    // Another account: the budget typed or shown for the last one is not this one's, and is never sent for it.
+    window.addEventListener('openvibe-auth-changed', (e) => {
+        const id = (e && e.detail && e.detail.user && e.detail.user.id) || null;
+        if (id === _budgetFor) return;
+        _budgetTypedEl = null; _budgetShown = null; _budgetFor = id; _budgetEpoch++;
+        const el = $('aiv-budget'); if (el) el.value = '';
+    });
     function ago(ms) { if (ms == null) return '—'; const s = Math.round(ms / 1000); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`; }
     function money(n) { return '$' + (Number(n || 0)).toFixed(4); }
     function tsAgo(iso) { if (!iso) return ''; const t = new Date(String(iso).replace(' ', 'T') + (String(iso).endsWith('Z') ? '' : 'Z')).getTime(); return ago(Date.now() - t); }
@@ -118,7 +136,7 @@
         if (b.use_shared_key) {
             const cap = b.cap_usd || 0, spent = b.spent_today_usd || 0;
             const pct = cap > 0 ? Math.min(100, Math.round((spent / cap) * 100)) : 0;
-            el.innerHTML = `<div class="aiv-meter-head"><span><i class="fa-solid fa-gauge"></i> Today: <b>${money(spent)}</b>${cap > 0 ? ` / $${cap.toFixed(2)}` : ' (no cap)'} · mode: <b>${ladder}</b></span><span class="aiv-status ${b.active ? 'ok' : 'off'}">${b.active ? 'Active' : (String(b.reason || 'inactive').replace(/_/g, ' '))}</span></div>
+            el.innerHTML = `<div class="aiv-meter-head"><span><i class="fa-solid fa-gauge"></i> Today: <b>${money(spent)}</b>${cap > 0 ? ` / $${cap.toFixed(2)}` : ' / no budget ($0): set one to turn them on'} · mode: <b>${ladder}</b></span><span class="aiv-status ${b.active ? 'ok' : 'off'}">${b.active ? 'Active' : (String(b.reason || 'inactive').replace(/_/g, ' '))}</span></div>
                 ${cap > 0 ? `<div class="aiv-meter-bar"><div class="aiv-meter-fill ${pct >= 100 ? 'over' : pct >= 80 ? 'warn' : ''}" style="width:${pct}%"></div></div>` : ''}
                 <p class="muted" style="font-size:0.75rem;margin-top:6px">As spend approaches the cap the viewers slow down (60%), then only reply (80%), then only answer you (95%), then go quiet.</p>`;
         } else {
@@ -220,6 +238,7 @@
     // ── load / preview ─────────────────────────────────────────
     window.loadAiViewers = async function loadAiViewers() {
         const card = $('dash-aibot-card'); if (!card) return;
+        const epoch = _budgetEpoch;
         try {
             _cfg = await api('/ai-viewers/config');
             const c = _cfg.config || {}, s = _cfg.settings || {};
@@ -230,7 +249,7 @@
             set('aiv-node-machine', s.byo && s.byo.machine && s.byo.machine !== 'any' ? s.byo.machine : '');
             const anyBox = $('aiv-node-any'); if (anyBox) anyBox.checked = !!(s.byo && s.byo.machine === 'any');
             set('aiv-node-model', onComputer ? (c.byo_model || '') : '');
-            set('aiv-budget', ((c.daily_budget_cents ?? 20) / 100).toFixed(2));
+            if (epoch === _budgetEpoch) showBudget(c);   // a save answered (or the account changed) since this read went out: it is newer
             set('aiv-byo-url', c.byo_base_url || ''); set('aiv-byo-model', c.byo_model || 'gpt-4o-mini');
             for (const role of ['chat', 'vision', 'director', 'summary']) set(`aiv-byo-model-${role}`, (s.byo && s.byo[`model_${role}`]) || '');
             set('aiv-byo-provider', (s.byo && s.byo.provider) || 'openai');
@@ -243,17 +262,48 @@
         } catch (e) { /* card may not be visible */ }
     };
 
+    // No budget stored (null) shows an empty field, not the 20¢ a new channel starts with; $0 shows 0.00.
+    function budgetText(c) {
+        const cents = c ? c.daily_budget_cents : undefined;
+        return cents === null || cents === undefined || !Number.isFinite(Number(cents)) ? '' : (Number(cents) / 100).toFixed(2);
+    }
+    // The confirmed budget becomes the baseline. A config read (no typedAtSave) never paints over a draft. A save's
+    // answer repaints the field only when it still holds what it held when the save went out (typedAtSave): that draft
+    // was sent and is now confirmed. A budget typed while the save was on its way stays a draft for the next save.
+    function showBudget(c, typedAtSave) {
+        const text = budgetText(c);
+        const el = $('aiv-budget');
+        if (el) {
+            const draft = _budgetTypedEl === el;
+            if (typedAtSave === undefined ? !draft : el.value === typedAtSave) {
+                el.value = text;
+                if (draft) _budgetTypedEl = null;
+            }
+        }
+        _budgetShown = text;
+        _budgetFor = whoAmI();
+    }
+
     window.saveAiViewers = async function saveAiViewers(btn) {
         const val = (id) => $(id);
         const mode = val('aiv-keymode')?.value || 'shared';
         const body = {
             use_shared_key: mode === 'shared' ? 1 : 0,
-            daily_budget_cents: Math.round((parseFloat(val('aiv-budget')?.value) || 0) * 100),
             byo_base_url: val('aiv-byo-url')?.value || '',
             byo_model: val('aiv-byo-model')?.value || 'gpt-4o-mini',
             settings: { byo: { provider: val('aiv-byo-provider')?.value || 'openai' } },
         };
         for (const role of ['chat', 'vision', 'director', 'summary']) body.settings.byo[`model_${role}`] = val(`aiv-byo-model-${role}`)?.value || '';
+        // The budget only when the streamer changed it: an unrelated save sent the field back, and a stored $0 or none
+        // became a budget that runs (12-27 review). Changed means typed into (a draft, also before the first config read
+        // answered: a typed $0 then must stop spend, a typed 35¢ must be kept), or different from the confirmed baseline.
+        // A field nobody typed into before any read answered is no budget the streamer chose and is not sent. A changed
+        // budget is sent as typed; $0 or blank is no budget.
+        const budgetEl = val('aiv-budget');
+        const typedAtSave = budgetEl ? budgetEl.value : undefined;
+        const savedFor = whoAmI();
+        const budgetChanged = !!budgetEl && (_budgetTypedEl === budgetEl || (_budgetShown !== null && budgetEl.value !== _budgetShown));
+        if (budgetChanged) body.daily_budget_cents = Math.round((parseFloat(budgetEl.value) || 0) * 100);
         const keyVal = val('aiv-byo-key')?.value || ''; if (keyVal) body.byo_key = keyVal;
         if (mode === 'computer') {
             // A model on their own computer: the machine (or any of theirs) and the model; no key, no address.
@@ -269,6 +319,8 @@
         try {
             const data = await api('/ai-viewers/config', { method: 'PUT', body });
             _cfg = { ..._cfg, ...data };
+            // An answer for the account this save went out for; after a switch the field is the new account's.
+            if (whoAmI() === savedFor) { _budgetEpoch++; if (data.config) showBudget(data.config, typedAtSave); }
             toast('Saved', 'success'); renderStatus(data.status, data.budget); renderLocal();
             const keyEl = val('aiv-byo-key'); if (keyEl) keyEl.value = '';
             const keyStatus = $('aiv-byo-key-status'); if (keyStatus && data.config) keyStatus.textContent = data.config.has_byo_key ? 'A key is saved. Leave blank to keep it.' : '';
@@ -292,6 +344,19 @@
         } catch (e) { if (out) out.innerHTML = `<span style="color:#f87171">${esc(e.message)}</span>`; } finally { if (btn) btn.disabled = false; }
     };
 
+    // What the director's private context held for this dry run: the counts the server reports, never its text.
+    function previewSources(src) {
+        const x = src || {};
+        const count = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0; };
+        const takes = count(x.rundown), histories = count(x.botHistories);
+        return [
+            `heard ${x.heardAgeMs != null && Number.isFinite(Number(x.heardAgeMs)) ? ago(Number(x.heardAgeMs)) : 'nothing'}`,
+            x.chatStyle ? 'chat style sampled' : 'no chat style yet',
+            `${takes} Rundown ${takes === 1 ? 'take' : 'takes'}`,
+            `${histories} ${histories === 1 ? 'bot history' : 'bot histories'}`,
+        ].join(' · ');
+    }
+
     window.previewAiViewers = async function previewAiViewers(btn) {
         const box = $('aiv-preview'); if (btn) btn.disabled = true;
         if (box) { box.style.display = ''; box.innerHTML = '<span class="muted"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Asking the director… (this is a dry run — nothing is posted)</span>'; }
@@ -301,7 +366,7 @@
             if (d.line) { box.innerHTML = `<i class="fa-solid fa-comment"></i> ${esc(d.line)}`; return; }
             const p = d.plan;
             box.innerHTML = `
-                <div class="muted" style="font-size:0.78rem">Context: ${d.context ? `${Math.round(d.context.stable_chars / 4)} tokens stable (cached) + ${Math.round(d.context.volatile_chars / 4)} tokens fresh · heard ${d.context.sources.heardAgeMs != null ? ago(d.context.sources.heardAgeMs) : 'nothing'} · seen ${d.context.sources.seenAgeMs != null ? ago(d.context.sources.seenAgeMs) : 'never'} · ${d.context.sources.chatLines} chat lines · ${d.context.sources.people} people known` : ''}${d.cost != null ? ` · this preview cost ${money(d.cost)}${d.usage && d.usage.cached ? ` (${Math.round((d.usage.cached / d.usage.input) * 100)}% cached)` : ''}` : ''}</div>
+                <div class="muted" style="font-size:0.78rem">Context: ${d.context ? `${Math.round(d.context.stable_chars / 4)} tokens stable (cached) + ${Math.round(d.context.volatile_chars / 4)} tokens fresh · ${previewSources(d.context.sources)}` : ''}${d.cost != null ? ` · this preview cost ${money(d.cost)}${d.usage && d.usage.cached ? ` (${Math.round((d.usage.cached / d.usage.input) * 100)}% cached)` : ''}` : ''}</div>
                 ${p && p.lines && p.lines.length ? p.lines.map(l => `<div class="aiv-preview-line"><b>${esc(l.bot)}</b> <span class="muted">to ${esc(l.target)}${l.reply_to ? ' @' + esc(l.reply_to) : ''} · +${Math.round((l.delay_ms || 0) / 1000)}s</span><br>${esc(l.text)}<br><span class="muted aiv-log-reason">${esc(l.reason || '')}</span></div>`).join('') : `<p class="muted">The director would stay quiet right now${p && p.notes ? ` — ${esc(p.notes)}` : ''}.</p>`}
                 <details style="margin-top:6px"><summary class="muted" style="cursor:pointer;font-size:0.78rem">What the bots were shown</summary><pre class="aiv-pre">${esc(d.stable_preview || '')}\n\n---\n\n${esc(d.volatile_preview || '')}</pre></details>`;
         } catch (e) { if (box) box.innerHTML = `<span class="muted">${esc(e.message || 'Preview failed')}</span>`; }

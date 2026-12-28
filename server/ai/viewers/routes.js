@@ -39,7 +39,9 @@ function sanitizeConfig(cfg) {
         transcribe_enabled: !!cfg.transcribe_enabled,
         vision_enabled: !!cfg.vision_enabled,
         use_shared_key: cfg.use_shared_key === undefined ? true : !!cfg.use_shared_key,
-        daily_budget_cents: cfg.daily_budget_cents ?? 20,
+        // A stored null is "no budget" (budget.js reads it as $0), so it is sent as null, never as the 20¢ a new channel
+        // starts with: the dashboard showed 0.20 and saved it back on an unrelated save, turning the viewers on.
+        daily_budget_cents: cfg.daily_budget_cents === undefined ? 20 : cfg.daily_budget_cents,
         byo_base_url: cfg.byo_base_url || '',
         byo_model: cfg.byo_model || 'gpt-4o-mini',
         has_byo_key: !!key || !!cfg.byo_in_ai,
@@ -125,8 +127,16 @@ for (const cmd of ['pause', 'resume', 'nudge']) {
         catch (e) { res.status(500).json({ error: e.message }); }
     });
 }
-router.post('/bots/:id/mute', requireAuth, async (req, res) => { const bot = await ownBotOr404(req, res); if (!bot) return; res.json({ ok: true, message: engine.onModCommand(req.user.id, null, ['mute', bot.username], { by: req.user.username }) }); });
-router.post('/bots/:id/unmute', requireAuth, async (req, res) => { const bot = await ownBotOr404(req, res); if (!bot) return; res.json({ ok: true, message: engine.onModCommand(req.user.id, null, ['unmute', bot.username], { by: req.user.username }) }); });
+// Mute and Unmute answer once the change is saved, with the engine's words; a save that fails answers 500.
+for (const cmd of ['mute', 'unmute']) {
+    router.post(`/bots/:id/${cmd}`, requireAuth, async (req, res) => {
+        try {
+            const bot = await ownBotOr404(req, res);
+            if (!bot) return;
+            res.json({ ok: true, message: await engine.onModCommand(req.user.id, null, [cmd, bot.username], { by: req.user.username }) });
+        } catch (e) { res.status(500).json({ error: e.message }); }
+    });
+}
 router.post('/byo/test', requireAuth, async (req, res) => {
     try {
         const cfg = await db.getChannelAiConfig(req.user.id);

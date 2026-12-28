@@ -176,6 +176,8 @@ console.warn = () => {};
     const live = { ...stream, is_live: 1 };
     db.getStreamById = async () => live;
     db.getLiveStreamsByUserId = async () => [live];
+    // The engine's ticks need the stream's current publication proof (no row for this fixture stream).
+    db.getCurrentPublishedBroadcast = async (id) => ({ ...live, id: Number(id) });
     roster.ensureRoster = async () => [bot];
     chatReads.channelMaxIdPeek = async () => 0;
     chatReads.channelMaxId = async () => 0;
@@ -202,7 +204,10 @@ console.warn = () => {};
         await setCfg({ enabled: 1, use_shared_key: 0, byo_in_ai: 1 }, SEE);
         runs.length = 0; await run();
         assert.strictEqual(runs.length, 1, `${name}: switch off, their computer answers`);
-        assert.ok(JSON.stringify(runs[0].input).includes('passport'), `${name}: the prompt holds the frame text`);
+        // The fast reply's situation holds the frame text; the director's scoped context (tick and Preview, Live #1568)
+        // never sends frame text, only the speech it heard.
+        const senseText = name === 'fast reply' ? 'passport' : 'my secret plans';
+        assert.ok(JSON.stringify(runs[0].input).includes(senseText), `${name}: the prompt holds the sense text`);
         duringRun = async () => { await setCfg({}, { ...SEE, local_only: true }); };
         await setCfg({}, SEE);
         runs.length = 0; await run();
@@ -284,6 +289,11 @@ console.warn = () => {};
         const realJpeg = llm.toVisionJpeg; const realHeaders = principal.serviceHeaders; const realFetch = global.fetch;
         const realLastOf = registry.lastOfKind; const realUsed = registry.usedReason; const realRecord = registry.record;
         const realCreatePaste = pastes.createPaste; const realDerive = db.isAiDerivationEnabled;
+        // The capture reads its stream part (and the slot's unlisted switch) from the database before and after the
+        // look (#1655); the stream this block grabs is not a row, so its part is given here: live, listed, consenting.
+        const realScene = db.getCurrentSceneStream;
+        db.getCurrentSceneStream = async (id) => ({ id, user_id: U, is_live: 1, ended_at: null, started_at: stream.started_at,
+            managed_stream_id: null, broadcast_id: id, ai_derivation_enabled: 1, ai_derivation_generation: 1, unlisted: false });
         // Media says the stream's recording is public now: its live frames may go (server/ai/frame-visibility.js).
         const mediaClient = require('../server/media-client'); const realListVods = mediaClient.listVods;
         mediaClient.listVods = async () => ({ vods: [{ id: 1, visibility: 'public' }] });
@@ -325,7 +335,8 @@ console.warn = () => {};
             assert.strictEqual(seenCalls.length, 1, 'unchanged: the frame goes to the site vision');
             assert.strictEqual(heardCalls.length, 1, 'unchanged: the speech is folded in');
             assert.strictEqual(stored.length, 1, 'unchanged: the memory is stored'); assert.strictEqual(rolled.length, 1, 'and rolled up');
-            assert.strictEqual(pasted.length, 1, 'unchanged: the screenshot-worthy frame is posted as a live paste');
+            // Live publishes no automatic Paste (pastes-client refuses origin 'ai'): a screenshot-worthy frame stays a memory.
+            assert.strictEqual(pasted.length, 0, 'no live paste, even for a screenshot-worthy frame');
             for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
                 await setCfg({}, {});
                 onGrab = async () => setCfg({}, change);
@@ -350,22 +361,28 @@ console.warn = () => {};
                 assert.strictEqual(stored.length, 1, 'the memory was stored before the change');
                 assert.strictEqual(pasted.length, 0, `${label} during the paste's dedupe: the screenshot is not posted`);
             }
-            // Community's own client: the screenshot's POST waits for its service token after the last check in the
-            // capture, and resends once on a 401. Changed in either wait, the screenshot does not leave (again).
+            // Community's own client: nothing of the capture reaches it (no automatic Paste). A screenshot sent with a
+            // sense check (request()'s guard) waits for its service token after the caller's last check, and resends once
+            // on a 401. Changed in either wait, the screenshot does not leave (again).
             pastes.createPaste = realCreatePaste;
             try {
                 await setCfg({}, {});
                 pastePosts.length = 0; await grab();
-                assert.strictEqual(pastePosts.length, 1, 'unchanged: the real client posts the live paste');
+                assert.strictEqual(pastePosts.length, 0, 'the real client posts no live paste');
+                assert.strictEqual(await pastes.createPaste({ title: 't', content: 'c', stream_id: stream.id }, { origin: 'ai' }), null);
+                assert.strictEqual(pastePosts.length, 0, 'an automatic Paste is refused before any Community traffic');
+                const shot = () => pastes.createPaste({ user_id: U, title: 't', content: 'c', visibility: 'public',
+                    screenshot: { buffer: Buffer.alloc(4096, 7), filename: 's.jpg', contentType: 'image/jpeg' } }, { guard: () => localOnly.senseNow(U, 'see') });
+                pastePosts.length = 0; await shot();
+                assert.strictEqual(pastePosts.length, 1, 'unchanged: the real client posts a checked screenshot');
                 for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
                     await setCfg({}, {});
                     pastePosts.length = 0; onPasteToken = async () => { onPasteToken = null; await setCfg({}, change); };
-                    await grab(); onPasteToken = null;
-                    assert.strictEqual(stored.length, 1, 'the memory was stored before the change');
+                    await shot(); onPasteToken = null;
                     assert.strictEqual(pastePosts.length, 0, `${label} while Community's token is fetched: the screenshot is not posted`);
                     await setCfg({}, {});
                     pastePosts.length = 0; pasteStatus = 401; onPasteAnswer = async () => { onPasteAnswer = null; await setCfg({}, change); };
-                    await grab(); onPasteAnswer = null; pasteStatus = 200;
+                    await shot(); onPasteAnswer = null; pasteStatus = 200;
                     assert.strictEqual(pastePosts.length, 1, `${label} as Community answers 401: the screenshot is not sent again`);
                 }
             } finally { pastes.createPaste = async (p) => { pasted.push(p); return { id: 1 }; }; onPasteToken = null; onPasteAnswer = null; pasteStatus = 200; }
@@ -394,7 +411,8 @@ console.warn = () => {};
             db.addStreamMemory = realAdd; db.getStreamMemories = realMems; db.inferStreamContentLabels = realLabels; db.updateStreamAiOverview = realOverview;
             llm.toVisionJpeg = realJpeg; principal.serviceHeaders = realHeaders; global.fetch = realFetch;
             registry.lastOfKind = realLastOf; registry.usedReason = realUsed; registry.record = realRecord;
-            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive; mediaClient.listVods = realListVods;
+            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive; db.getCurrentSceneStream = realScene;
+            mediaClient.listVods = realListVods;
         }
     }
 
@@ -575,7 +593,8 @@ console.warn = () => {};
         const win = {};
         const sandbox = {
             window: win, console, JSON, Math, Date, Object, Array, String, Number, Promise, Set, Map,
-            document: { getElementById: (id) => els.get(id) || null, querySelectorAll: () => [], querySelector: () => null },
+            document: { getElementById: (id) => els.get(id) || null, querySelectorAll: () => [], querySelector: () => null, addEventListener: () => {} },
+            addEventListener: () => {},
             setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
             api: async (url, o) => { puts.push(o && o.body); return { settings: { powerchat_forward: true }, local_ai: after, status: {}, budget: {} }; },
             toast: () => {}, confirm: () => true,

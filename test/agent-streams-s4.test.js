@@ -304,6 +304,27 @@ async function check(name, fn) {
         assert.ok(r.data.voice, 'the voice is there');
     });
 
+    await check('a page that opens late starts its caption at the newest line, then follows from there', async () => {
+        const row = await service.getByManagedStreamId(publicStream.managed_stream_id);
+        for (let n = 1; n <= 60; n++) {
+            await db.run(
+                `INSERT INTO agent_stream_lines (managed_stream_id, at, text, personality, voice, kind) VALUES (?, ?, ?, ?, ?, ?)`,
+                [row.managed_stream_id, new Date().toISOString(), `Long-running line ${n}.`, 'calm', 'gary', 'step']);
+        }
+        const all = (await db.all('SELECT id FROM agent_stream_lines WHERE managed_stream_id = ? ORDER BY id', [row.managed_stream_id]))
+            .map((r) => Number(r.id));
+        const first = await call('GET', `/api/streams/agent/${publicStream.public_id}/lines`);
+        assert.strictEqual(first.status, 200, JSON.stringify(first.data));
+        assert.deepStrictEqual(first.data.lines.map((l) => l.id), all.slice(-50), 'the newest 50 lines, oldest first');
+        assert.strictEqual(first.data.lines[first.data.lines.length - 1].text, 'Long-running line 60.', 'the caption is the line said last');
+
+        const cursor = all[all.length - 3];
+        const next = await call('GET', `/api/streams/agent/${publicStream.public_id}/lines?after=${cursor}`);
+        assert.deepStrictEqual(next.data.lines.map((l) => l.text), ['Long-running line 59.', 'Long-running line 60.'], 'later polls read on from their cursor');
+        const fromStart = await call('GET', `/api/streams/agent/${publicStream.public_id}/lines?after=0`);
+        assert.strictEqual(fromStart.data.lines[0].id, all[0], 'an explicit cursor of 0 still reads from the start');
+    });
+
     await check('the recording keeps the captions as WebVTT', async () => {
         const res = await fetch(`${base}/api/streams/agent/${publicStream.public_id}/captions.vtt`, {
             headers: { 'x-test-user': '1' },

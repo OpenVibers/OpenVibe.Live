@@ -39,6 +39,7 @@ const includes = (member, cosmetic) => Boolean(member && cosmetic && !cosmetic.e
 
 const KIND = { name_effect: 'live.name_effect', particle: 'live.particle', hat: 'live.hat', voice: 'live.voice' };
 /** An Inventory outage in a read: nothing, never an error in chat. */
+const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;   // a Network subject id, as inventory.subjectOf accepts
 const quietly = async (fn, fallback) => { try { return await fn(); } catch (err) { if (!(err instanceof inventory.InventoryUnavailable)) console.warn(`[Cosmetics] ${err.message}`); return fallback; } };
 /** An Inventory refusal or outage in a write: the error the routes already show. */
 const writeError = (err) => ({ error: err instanceof inventory.InventoryUnavailable ? 'Cosmetics are briefly unavailable; try again in a moment' : (err.message || 'Refused') });
@@ -292,13 +293,16 @@ async function getCosmeticProfile(userId, { strict = false } = {}) {
 /**
  * Many people's chat profiles at once (OpenVibe.Chat's decor lookups, up to 500 ids): { userId → profile }. One
  * Inventory read per 100 people instead of one per person, so a full chat history stays inside Live's read budget.
+ * `subjects` (Map of user id → subject, identity.subjectsOf) is the caller's one read of them; without it each id is
+ * looked up here.
  */
-async function getCosmeticProfiles(userIds) {
+async function getCosmeticProfiles(userIds, { subjects: known = null } = {}) {
     const out = {};
     for (const id of userIds) out[id] = {};
     await quietly(async () => {
         const subjects = new Map();
-        for (const id of userIds) { const s = await inventory.subjectOf(id); if (s) subjects.set(id, s); }
+        if (known) { for (const id of userIds) { const s = known.get(Number(id)); if (SUBJECT_RE.test(String(s || ''))) subjects.set(id, s); } }
+        else for (const id of userIds) { const s = await inventory.subjectOf(id); if (s) subjects.set(id, s); }
         const sets = await inventory.equippedMany([...new Set(subjects.values())]);
         const defs = await definitions();
         for (const [id, s] of subjects) out[id] = profileOf(sets.get(s) || {}, defs);

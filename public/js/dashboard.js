@@ -615,7 +615,35 @@ async function loadDashElements() {
         finally { box.disabled = false; }
     });
 }
-window._dashTabLoaders.money = () => { _call('loadDashFunds'); _call('loadDashGoals'); _call('loadDashTipsPage'); _call('loadPowerchatStatus'); };
+window._dashTabLoaders.money = () => { _call('loadDashFunds'); _call('loadDashGoals'); _call('loadDashTipsPage'); _call('loadPowerchatStatus'); _dashMoneyNotice(); };
+
+/**
+ * One plain line on the money tab while Billing says payments are closed (/api/payments/config). The cards stay: what
+ * people hold still works (sending Vibes, goals, cashing out), and PowerChat never went through Billing's switch. No
+ * answer from Billing says nothing.
+ */
+async function _dashMoneyNotice() {
+    let payments = null;
+    try { payments = (await api('/payments/config')).payments; } catch { /* no answer: no notice */ }
+    const notice = document.getElementById('dash-card-money-closed');
+    if (!payments || payments.open !== false) { if (notice) notice.remove(); return; }
+    const grid = document.getElementById('dash-grid-money');
+    if (notice || !grid) return;
+    const card = document.createElement('div');
+    card.className = 'dash-card';
+    card.id = 'dash-card-money-closed';
+    const h = document.createElement('h3');
+    const icon = document.createElement('i');
+    icon.className = 'fa-solid fa-circle-info';
+    icon.setAttribute('aria-hidden', 'true');
+    h.append(icon, document.createTextNode(' Buying Vibes is off for now'));
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.style.fontSize = '0.9rem';
+    p.textContent = 'Nobody can buy Vibes or memberships yet. What you have still works: sending Vibes, goals and cashing out.';
+    card.append(h, p);
+    grid.prepend(card);
+}
 window._dashTabLoaders.points = () => { _call('loadDashPointsConfig'); _call('loadDashRewards'); _call('loadDashRedemptions'); };
 window._dashTabLoaders.content = () => { switchDashContentTab('videos', document.querySelector('#dash-content-subtabs .ch-tab[data-cdtab="videos"]')); _call('loadDashAiMomentsCount'); };
 // moderation loader is registered by dashboard-moderation.js
@@ -909,6 +937,43 @@ function dashSceneUrl(kind) {
     const path = ['', 'obs', 'scene', kind, encodeURIComponent(currentUser.username)].join('/');   // a scene's address, not a channel link
     return `${window.location.origin}${path}${s ? `?${s}` : ''}`;
 }
+// Design checks the shared scene document once for all three URLs, not the streamer's channel.
+function dashSceneLintText(report, theme) {
+    const unavailable = 'Check unavailable';
+    if (report?.kind !== 'scene' || report.theme !== theme ||
+        !['pass', 'partial', 'fail'].includes(report.verdict) || !Array.isArray(report.contrast) ||
+        !report.contrast.length || !Array.isArray(report.motion?.findings)) return unavailable;
+    let weakest = null;
+    const byEye = [], motion = [];
+    for (const part of report.contrast) {
+        if (!part || typeof part.label !== 'string' || !part.label.trim()) return unavailable;
+        if (part.status === 'unassessed') { byEye.push(part.label); continue; }
+        if (!['pass', 'fail'].includes(part.status) || !Number.isFinite(part.ratio) || part.ratio < 1 || part.ratio > 21) return unavailable;
+        if (!weakest || part.ratio < weakest.ratio) weakest = part;
+    }
+    for (const finding of report.motion.findings) {
+        if (!finding || !['advice', 'fail', 'unassessed'].includes(finding.severity) || typeof finding.say !== 'string' || !finding.say.trim()) return unavailable;
+        (finding.severity === 'unassessed' ? byEye : motion).push(finding.say);
+    }
+    const failed = report.contrast.some(p => p.status === 'fail') || report.motion.findings.some(f => f.severity === 'fail');
+    if (report.verdict !== (failed ? 'fail' : byEye.length ? 'partial' : 'pass')) return unavailable;
+    return [failed ? 'Fails' : byEye.length ? 'Partly checked' : 'Passes',
+        weakest && `Weakest contrast: ${weakest.label} ${weakest.ratio}:1`,
+        motion.length ? 'Motion: ' + motion.join(' ') : report.motion.findings.length ? 'Motion not fully assessed' : 'No motion changes suggested',
+        byEye.length && 'Read by eye: ' + byEye.join('; ')].filter(Boolean).join(' · ');
+}
+async function updateDashSceneLint(theme, notes) {
+    let text = 'Check unavailable';
+    try {
+        const url = 'https://openvibe.design/api/v1/overlays/lint?' + new URLSearchParams({ kind: 'scene', theme });
+        const res = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' });
+        if (res.ok) text = dashSceneLintText(await res.json(), theme);
+    } catch { /* Offline and unreadable reports are not a pass. */ }
+    // Every update owns new note nodes, even A → B → A. Never write a result into another render.
+    if (notes[0]?.isConnected && document.getElementById('dash-scene-theme')?.value === theme) {
+        for (const note of notes) note.textContent = text;
+    }
+}
 function updateDashScenes() {
     const list = document.getElementById('dash-scenes');
     const pick = document.getElementById('dash-scene-theme');
@@ -919,6 +984,7 @@ function updateDashScenes() {
         Object.keys(themes).sort().forEach((id) => { const o = document.createElement('option'); o.value = id; o.textContent = id.split('-').map((w) => w[0].toUpperCase() + w.slice(1)).join(' '); pick.appendChild(o); });
         pick.value = themes[mine] ? mine : 'vibe';
     }
+    const notes = [];
     list.replaceChildren(...DASH_SCENES.map(([kind, label, icon]) => {
         const li = document.createElement('li');
         const name = document.createElement('span'); name.className = 'dash-scene-name';
@@ -930,9 +996,14 @@ function updateDashScenes() {
         copy.addEventListener('click', () => copyWords(input.value, `${label} URL copied`));
         const open = document.createElement('a'); open.className = 'btn btn-small'; open.href = input.value; open.target = '_blank'; open.rel = 'noopener'; open.title = `Preview ${label}`; open.innerHTML = '<i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> Preview';
         row.append(input, copy, open);
-        li.append(name, row);
+        const note = document.createElement('p');
+        note.dataset.sceneLint = ''; note.id = 'dash-scene-lint-' + kind; note.textContent = 'Checking…';
+        input.setAttribute('aria-describedby', note.id); open.setAttribute('aria-describedby', note.id);
+        notes.push(note);
+        li.append(name, row, note);
         return li;
     }));
+    updateDashSceneLint(pick.value, notes);
 }
 
 function updateDashObsOverlayUrl() { initDashOverlays(); }
@@ -1226,6 +1297,7 @@ async function deleteVod(vodId) {
         const r = await api(`/vods/${vodId}`, { method: 'DELETE', body: { with: choice.with } });
         toast(window.VodDelete ? window.VodDelete.said(r) : 'Video deleted', 'success');
         loadDashVods();
+        if (window.VodDelete && window.VodDelete.after) window.VodDelete.after(r);   // a stored copy still going (plan 16)
     } catch (e) { toast(e.message, 'error'); }
 }
 

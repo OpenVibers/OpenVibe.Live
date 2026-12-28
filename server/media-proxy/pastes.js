@@ -27,7 +27,7 @@ const anonWriteLimiter = require('../drill').enabled ? (req, res, next) => next(
     standardHeaders: true,
     legacyHeaders: false,
     skip: (req) => !!(req.user && req.user.id),
-    message: { error: 'Too many anonymous posts — sign in or try again later' },
+    message: { error: 'Too many posts as an anon — sign in or try again later' },
 });
 
 const pastesClient = require('../pastes-client');

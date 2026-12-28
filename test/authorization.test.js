@@ -154,7 +154,7 @@ async function check(name, fn) {
 
     await check('media playback position: only channel managers can move it', async () => {
         const reqRow = await raw.prepare(`INSERT INTO media_requests (streamer_id, user_id, username, title, cost, currency, status, provider, input, canonical_url)
-            VALUES (3, 5, 'carol', 't', 0, 'vibes', 'playing', 'video', 'https://x', 'https://x') RETURNING id`).run();
+            VALUES (3, 5, 'carol', 't', 0, 'vibes', 'playing', 'video', 'https://y', 'https://y') RETURNING id`).run();
         const id = reqRow.lastInsertRowid;
         assert.strictEqual((await call('POST', `/api/media/queue/${id}/position`, null, { position: 99 })).status, 401);
         assert.strictEqual((await call('POST', `/api/media/queue/${id}/position`, 5, { position: 99 })).status, 403);
