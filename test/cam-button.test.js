@@ -92,6 +92,15 @@ const viewerToken = () => VIEWER_TOKEN;
         assert.deepStrictEqual([sent[0].stream_id, sent[0].channel_user_id, sent[0].username, sent[0].message, sent[0].message_type, sent[0].source_platform],
             [streamId, 501, 'alice', shareText, 'chat', 'cam']);
 
+        // Chat refused the line or could not be reached (no id back): the viewer is told it was not posted.
+        const realMessage = delivery.message;
+        delivery.message = async (body) => { sent.push(body); return null; };
+        const refused = await post('/post-share', { stream_id: streamId, text: shareText });
+        assert.strictEqual(refused.status, 502, JSON.stringify(refused.json));
+        assert.strictEqual(refused.json.posted, false);
+        assert.strictEqual(refused.json.error, 'Could not post to chat');
+        delivery.message = realMessage;
+
         // The button refuses a still while the stream is offline.
         await d.prepare('UPDATE streams SET is_live = 0 WHERE id = ?').run(streamId);
         const offline = await post('/stills', { slot: 'whip', stream_id: streamId });

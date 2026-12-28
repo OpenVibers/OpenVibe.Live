@@ -1033,7 +1033,11 @@ router.get('/:id/lines', auth.viewer, async (req, res) => {
         const row = await load(req, res);
         if (!row) return;
         if (!await watchable(req, row)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
-        const lines = await voice.linesAfter(row.managed_stream_id, req.query.after, 50);
+        // A page that has just opened asks without `after`: it gets the newest lines, so its caption starts now.
+        const after = req.query.after;
+        const lines = after === undefined || after === ''
+            ? await voice.newestLines(row.managed_stream_id, 50)
+            : await voice.linesAfter(row.managed_stream_id, after, 50);
         res.set('Cache-Control', 'no-store');
         res.json({ lines, voice: voice.voiceState(row) });
     } catch (err) {
