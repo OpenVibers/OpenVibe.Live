@@ -123,7 +123,7 @@ async function check(name, fn) {
         await check('the sheet\'s counts: the streamer\'s and the AI\'s clips, other people\'s apart, the stream\'s moments', async () => {
             const r = await call('GET', '/api/vods/500/related', 3);
             assert.strictEqual(r.status, 200, r.text);
-            assert.deepStrictEqual(r.json.clips, { yours: 2, others: 1 });
+            assert.deepStrictEqual(r.json.clips, { yours: 2, others: 1, unnamed: 0 });
             assert.strictEqual(r.json.moments, 3);
             assert.strictEqual(r.json.pastes, 2, 'her pastes from that stream only, whatever Community answers');
             assert.strictEqual(r.json.title, 'The big one');
@@ -145,7 +145,8 @@ async function check(name, fn) {
                 913: { id: 913, vod_id: 502, stream_id: streamTwo, user_id: 7, auto_generated: 0 },
                 914: { id: 914, vod_id: null, stream_id: streamTwo, user_id: 3, auto_generated: 0 },  // names no recording: the stream's
             });
-            assert.deepStrictEqual((await call('GET', '/api/vods/501/related', 3)).json.clips, { yours: 1, others: 0 });
+            // 914 names no recording and the stream has another: it stays, and the sheet is told how many do.
+            assert.deepStrictEqual((await call('GET', '/api/vods/501/related', 3)).json.clips, { yours: 1, others: 0, unnamed: 1 });
             const { listVods } = media;
             media.listVods = async () => { throw new media.MediaApiError('Media is away', 503, {}); };
             const unsure = [(await call('GET', '/api/vods/501/related', 3)).json];
@@ -155,13 +156,13 @@ async function check(name, fn) {
             VODS[502].status = 'recording';   // part 2 is still being made
             unsure.push((await call('GET', '/api/vods/501/related', 3)).json);
             VODS[502].status = 'ready';
-            for (const r of unsure) assert.deepStrictEqual([r.clips, r.moments], [{ yours: 1, others: 0 }, 0], 'not surely the only part: what is the stream\'s stays');
+            for (const r of unsure) assert.deepStrictEqual([r.clips, r.moments], [{ yours: 1, others: 0, unnamed: 1 }, 0], 'not surely the only part: what is the stream\'s stays');
             const r = await call('DELETE', '/api/vods/501', 3, { with: ['clips', 'moments', 'pastes'] });
             assert.deepStrictEqual([r.json.removed, deletedClips.splice(0)], [{ clips: 1 }, [910]], r.text);
             assert.ok(CLIPS[911] && CLIPS[912] && CLIPS[913] && CLIPS[914]);
             assert.strictEqual(await moments(streamTwo), 1);
             // Part 2 is the stream's only recording now, so what names no recording is its own too.
-            assert.deepStrictEqual((await call('GET', '/api/vods/502/related', 3)).json.clips, { yours: 3, others: 1 });
+            assert.deepStrictEqual((await call('GET', '/api/vods/502/related', 3)).json.clips, { yours: 3, others: 1, unnamed: 0 });
         });
 
         await check('deleted with what came from it: its clips and moments go, other people\'s clips stay', async () => {
@@ -182,6 +183,32 @@ async function check(name, fn) {
             assert.deepStrictEqual(r.json.removed, {});
             assert.strictEqual(deletedClips.length, before);
             assert.strictEqual(await moments(streamTwo), 1, 'another stream\'s moments untouched');
+        });
+
+        await check('the sheet says how many of the stream\'s clips stay', async () => {
+            // The real sheet in a bare page: what it shows under "Also delete" for an answer of GET /related.
+            const keepText = async (clips) => {
+                const made = [];
+                const node = (tag) => {
+                    const n = { tag, children: [], hidden: false, textContent: '', className: '', checked: false, value: '', disabled: false,
+                        append(...c) { this.children.push(...c); }, remove() { this.removed = true; }, setAttribute() {},
+                        addEventListener() {}, focus() {}, showModal() {}, close() {} };
+                    made.push(n);
+                    return n;
+                };
+                const win = { api: async () => ({ title: 'Part 1', clips, moments: 0, pastes: 0 }) };
+                const ctx = { window: win, document: { createElement: node, body: { append() {} } } };
+                require('vm').runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'public/js/vod-delete.js'), 'utf8'), ctx);
+                win.VodDelete.ask(501);
+                for (let i = 0; i < 5; i++) await new Promise((res) => setImmediate(res));
+                const keep = made.find((n) => n.className === 'vod-del-keep');
+                return keep.hidden ? '' : keep.textContent;
+            };
+            assert.strictEqual(await keepText({ yours: 2, others: 1, unnamed: 3 }),
+                '1 clip other people made from it stay theirs. 3 clips of the stream are not tied to one video, so they stay.');
+            assert.strictEqual(await keepText({ yours: 2, others: 0, unnamed: 1 }), '1 clip of the stream is not tied to one video, so it stays.');
+            assert.strictEqual(await keepText({ yours: 2, others: 2 }), '2 clips other people made from it stay theirs.', 'an answer without the count says what it did');
+            assert.strictEqual(await keepText({ yours: 2, others: 0, unnamed: 0 }), '');
         });
 
         await check('the pages ask with the sheet, and keep the old question if it cannot load', async () => {

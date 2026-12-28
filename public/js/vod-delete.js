@@ -13,7 +13,8 @@
    The sheet says what always goes with the video (comments, AI notes, transcript and chapters, the Rundown's notes) and
    offers what may go too, counted by GET /api/vods/:id/related: the clips the streamer and the AI made from it, and the
    stream's AI moments, and the streamer's pastes from the stream (screenshots and notes on OpenVibe.Community). Clips
-   other people made stay theirs, and it says so. A phone gets it as a sheet from the bottom.
+   other people made stay theirs, and so do the stream's clips that name no video while it has another recording; it says
+   how many. A phone gets it as a sheet from the bottom.
 
    Plan 16: with LIVE_VOD_DELETE_PREVIEW=1 the same answer carries Media's own preview (`preview`): the sheet then names the
    owner and the exact UTC time the video was made, says it cannot be undone, and warns of a hold that blocks the delete
@@ -134,7 +135,11 @@
                 if (pastes) add('pastes', `${plural(pastes, 'paste', 'pastes')} from the stream`, 'Screenshots and notes made while it was live, on OpenVibe.Community.');
                 if (!boxes.length) also.append(el('p', 'vod-del-none', r ? 'Nothing else came from it.' : 'Could not check what came from it: only the video goes.'));
                 const others = r && r.clips ? Number(r.clips.others) || 0 : 0;
-                if (others) { keep.textContent = `${plural(others, 'clip', 'clips')} other people made from it stay theirs.`; keep.hidden = false; }
+                const unnamed = r && r.clips ? Number(r.clips.unnamed) || 0 : 0;
+                const stays = [];
+                if (others) stays.push(`${plural(others, 'clip', 'clips')} other people made from it stay theirs.`);
+                if (unnamed) stays.push(`${plural(unnamed, 'clip', 'clips')} of the stream ${unnamed === 1 ? 'is' : 'are'} not tied to one video, so ${unnamed === 1 ? 'it stays' : 'they stay'}.`);
+                if (stays.length) { keep.textContent = stays.join(' '); keep.hidden = false; }
             })();
         });
     }

@@ -965,6 +965,8 @@ async function relatedOf(vod, viewerId = null) {
     const found = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
     const alone = vod.stream_id ? await onlyRecording(vod) : true;
     const clips = found.filter((c) => (c.vod_id == null ? alone : Number(c.vod_id) === Number(vod.id)));
+    // Those that name no recording and stay with the stream, counted so the sheet can say so.
+    const unnamed = alone ? 0 : found.filter((c) => c.vod_id == null).length;
     const theirs = (c) => !(c.auto_generated === true || Number(c.auto_generated) === 1) && !(ownerId && Number(c.user_id) === ownerId);
     const mine = clips.filter((c) => !theirs(c));
     let moments = 0;
@@ -978,7 +980,7 @@ async function relatedOf(vod, viewerId = null) {
     // The stream's pastes go with the stream's last recording only, and only when its streamer deletes it.
     const pastes = vod.stream_id && ownerId && Number(viewerId) === ownerId && alone
         ? await streamPastesOf(vod.stream_id, ownerId) : [];
-    return { mine, others: clips.length - mine.length, moments, ai, pastes, ownerId };
+    return { mine, others: clips.length - mine.length, unnamed, moments, ai, pastes, ownerId };
 }
 /** Whether Media says this is the stream's one recording: later parts and one still being made are asked for too, and an
  *  answer that does not name this recording proves nothing. */
@@ -1030,7 +1032,8 @@ router.get('/:id/related', requireAuth, async (req, res) => {
     const [r, preview] = await Promise.all([relatedOf(vod, req.user.id), ownerIdOf(vod).then((ownerId) => deletionPreviewOf(vod, ownerId))]);
     res.json({
         title: vod.title || null,
-        clips: { yours: r.mine.length, others: r.others },
+        // unnamed: the stream's clips that name no recording and stay, whatever is chosen (another recording of it is left).
+        clips: { yours: r.mine.length, others: r.others, unnamed: r.unnamed },
         moments: r.moments,
         pastes: r.pastes.length,
         // Always removed with it (server/media-proxy/purge.js).
