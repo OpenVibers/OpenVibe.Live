@@ -208,6 +208,11 @@ class MediaQueue {
         const cutoff = new Date(Date.now() - olderThanMs).toISOString().replace('T', ' ').slice(0, 19);
         const rows = await db.all(`SELECT * FROM media_requests WHERE charge_state IN ('unknown', 'charging') AND currency = 'opencoins'
                              AND requested_at <= ? ORDER BY id LIMIT ?`, [cutoff, limit]);
+        // A Vibes or channel-points charge still 'charging' after ten minutes was cut off (a restart mid-charge): it is
+        // marked 'unknown', as when Billing does not answer, so it stops holding its video's place in the queue (0097).
+        const stale = new Date(Date.now() - Math.max(olderThanMs, 10 * 60_000)).toISOString().replace('T', ' ').slice(0, 19);
+        await db.run(`UPDATE media_requests SET charge_state = 'unknown', last_error = COALESCE(last_error, 'The charge could not be confirmed')
+                       WHERE charge_state = 'charging' AND currency <> 'opencoins' AND requested_at <= ?`, [stale]);
         const wallet = require('../monetization/wallet-client');
         let settled = 0;
         for (const r of rows) {
@@ -310,6 +315,8 @@ class MediaQueue {
             status: paid ? 'failed' : 'pending',
             charge_state: paid ? 'charging' : null,
         });
+        // The same video sent twice at once: both passed the check above, the database keeps one. Nothing is charged.
+        if (!result || !result.changes || !result.lastInsertRowid) throw new Error('That media is already in the queue');
         const requestId = Number(result.lastInsertRowid);
         let billingCharge = null;
         if (paid) {

@@ -42,7 +42,7 @@ function render(state) {
         (2,'network','102',?), (3,'network','103',?), (4,'twitch','104',?)`, [A, B, B]);
     const add = async (id, user, snapshot, status) => db.run(`INSERT INTO media_requests
         (id, streamer_id, user_id, username, title, provider, input, canonical_url, status, cost, queue_position)
-        OVERRIDING SYSTEM VALUE VALUES (?, 1, ?, ?, 'Music', 'audio', 'track', 'track', ?, 0, ?)`, [id, user, snapshot, status, id]);
+        OVERRIDING SYSTEM VALUE VALUES (?, 1, ?, ?, 'Music', 'audio', 'track', ?, ?, 0, ?)`, [id, user, snapshot, `track-${id}`, status, id]);
     await add(10, 2, 'river', 'playing');
     await add(11, 2, 'river', 'pending');
     await add(12, 3, 'brook', 'pending');

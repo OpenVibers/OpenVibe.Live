@@ -192,8 +192,16 @@ function samples(featuredTheme) {
                         assert.equal(swapping.stat.filter, 'none', 'there is no active filter while the stat board changes height');
                         assert.notEqual(swapping.chat.filter, 'none', 'no unrelated style changes outside the board');
                         // Calm and Off motion ask for solid surfaces too (openvibe-shared 4.504, ov-home.css), not only the window style.
+                        // All four Home surfaces, blur and see-through alike. Polled: the board's tile may still be
+                        // fading to solid from the swap above, at full motion.
                         await page.evaluate("document.documentElement.dataset.ovMotion='off'");
-                        assert.equal((await read(page)).chat.filter, 'none', 'no glass with motion off');
+                        await h.eventually(async () => {
+                            const still = await read(page);
+                            for (const key of ['stat', 'legacy', 'shared', 'chat']) {
+                                assert.equal(still[key].filter, 'none', key + ' has no blur under Off motion');
+                                assert.doesNotMatch(still[key].background, /\/\s*0\.\d|rgba/, key + ' is solid under Off motion: ' + still[key].background);
+                            }
+                        }, { timeout: 5000 });
                         await page.evaluate("delete document.documentElement.dataset.ovMotion;document.documentElement.dataset.ovWindow='solid'");
                         // With motion back on the surfaces fade to solid, so this waits for the end of the fade.
                         await h.eventually(async () => {
