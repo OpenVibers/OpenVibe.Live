@@ -1934,6 +1934,9 @@ async function middleware(req, res, next) {
             html = _homeHeroFrame(html, frame === _TIMED_OUT ? null : frame);
         }
         if (staleAt) html = _markStale(html, staleAt);
+        // The bar is printed and the CSP hashed before the deadline below is read: either may cross it.
+        html = finishHtml(html, p);
+        const csp = assets.cspReportOnly(html);
         // Rendering (or preparing a cached page) may have crossed the glossary's
         // hard deadline. Zeroing max-age alone still sends the expired body.
         const now = Date.now();
@@ -1941,8 +1944,6 @@ async function middleware(req, res, next) {
         // A copy may cross maxAgeMs while the render or the home's extras are awaited: it is not sent then.
         if (staleAt && !(staleSettings && _youngEnough(staleAt, staleSettings))) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
-        html = finishHtml(html, p);
-        const csp = assets.cspReportOnly(html);
         setRobotsHeader(res, html);
         if (train !== undefined && train !== true) require('openvibe-shared/agent-layer').noTraining(res);
         if (unavailable) res.status(503).set('Retry-After', '30');
