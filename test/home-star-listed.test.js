@@ -84,6 +84,22 @@ out = await job.rotate();
 fresh = await job.loadPick();
 assert.ok(out.refreshed && !/90|21h/.test(fresh.reason), 'a line whose streams are no longer all listed is rewritten');
 
+// known-reduced-then-refresh-error: the check confirms the listed numbers fell below the pick's, then the read that
+// would rewrite the line fails: the obsolete line is withheld all the same, and the next check rewrites it.
+await db.setState(job.STATE_KEY, JSON.stringify({ ...mixed, evidence: { sessions: 2, hours: 21, peak_viewers: 90 } }));
+let reads = 0;
+db.get = async (...a) => { if (++reads === 2) throw new Error('database busy'); return read.apply(db, a); };
+try { out = await job.rotate(); } finally { db.get = read; }
+assert.strictEqual(out.refreshed, undefined, 'the rewrite did not happen');
+fresh = await job.loadPick();
+assert.strictEqual(fresh.username, 'starquiet', 'the star keeps their day');
+assert.strictEqual(fresh.next_at, mixed.next_at);
+assert.deepStrictEqual([fresh.headline, fresh.reason], [null, null], 'the obsolete line is withheld');
+assert.deepStrictEqual(job.shownLine(fresh), { headline: null, reason: null });
+out = await job.rotate();
+assert.ok(out.refreshed, 'the next check rewrites the line');
+assert.strictEqual((await job.loadPick()).reason, '1h live across 1 stream in the last two weeks, peaking at 2 viewers.');
+
 // Nobody listed left to pick: the old star's reason line goes.
 await db.run('UPDATE streams SET kept_unlisted = true WHERE user_id = ?', [quiet]);
 await db.setState(job.STATE_KEY, JSON.stringify(old));

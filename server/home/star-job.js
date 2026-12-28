@@ -148,8 +148,10 @@ async function rotate({ force = false } = {}) {
         if (!force && cur && cur.next_at && now < Number(cur.next_at)) {
             const ev = await listedEvidence(cur.username, CANDIDATE_DAYS + 1);
             if (!ev || backed(cur, ev)) return { current: cur.username, next_at: cur.next_at };
-            // Still listed, but the line may count streams that are not: same star, a line from listed numbers.
-            if (ev.sessions) return await refresh(cur);
+            // The line counts streams that are no longer listed: it goes now, so it stays gone if the read that rewrites it fails.
+            if (cur.headline || cur.reason) await db.setState(STATE_KEY, JSON.stringify({ ...cur, headline: null, reason: null }));
+            // Still listed: same star, a line from listed numbers.
+            if (ev.sessions) return await refresh({ ...cur, headline: null, reason: null });
         }
         const cands = await candidates();
         if (!cands.length) {
