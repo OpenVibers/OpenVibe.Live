@@ -676,6 +676,86 @@ setRun();
     art.framesOf = realFramesOf;
 }
 
+// ── AI-ROUTE-02 review of b4a85300: a take or topic taken down after the desk queued the picture, and a remake that
+//    races an ask being booked ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    await settings({ model: 'auto', monthly_cap_usd: 5 });
+    const rowOf = async (id) => await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]);
+    const succeed = async () => ({ id: 'run_words', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0.01 } });
+    // The desk queued the picture with a take and a topic in its words; staff then take both down (read.hide).
+    const h = await stream('Taken-down words');
+    const eh = await writeEpisode(h, 'zebras');
+    const topic = await db.get("INSERT INTO rundown_topics (slug, title, first_seen_at, last_seen_at) VALUES ('probe-hushed-topic', 'Hushedtopic', ov_now(), ov_now()) RETURNING id");
+    await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, mentions, said_at)
+        VALUES (?, ?, ?, 100, 200, 'The address bit', 'He read out Hushedaddress.', 'Hushedaddress is where she lives', 5, '[]', '{}', ov_now())`, [h, goose, topic.id]);
+    const seg = await db.get("SELECT id FROM rundown_segments WHERE stream_id = ? AND take LIKE 'Hushedaddress%'", [h]);
+    await pictures.ensure({ id: h, user_id: goose }, { id: goose }, eh, [{ title: 'Hushedtopic' }]);
+    assert.ok(/Hushedaddress/.test((await rowOf(h)).source_text), 'the queued words held the take');
+    await read.hide('segment', seg.id);
+    await read.hide('topic', 'probe-hushed-topic');
+    setRun(succeed);
+    resetCalls();
+    let o = await pictures.tick({ force: true, streamId: h });
+    assert.strictEqual(o.status, 'done', JSON.stringify(o));
+    assert.strictEqual(runCalls.length, 1);
+    assert.ok(/zebras/.test(runCalls[0].input.prompt), 'the live words are sent');
+    assert.ok(!/Hushedaddress/.test(runCalls[0].input.prompt), 'a take staff took down is not sent: ' + runCalls[0].input.prompt);
+    assert.ok(!/Hushedtopic/.test(runCalls[0].input.prompt), 'a topic staff took down is not sent');
+    assert.ok(!/Hushedaddress/.test((await rowOf(h)).source_text), 'the row keeps the words that were sent');
+
+    // A take taken down while Media cuts the frames (after the turn read the words): nothing is sent this turn, it is not
+    // a try, and the next turn sends the words without it.
+    const w = await stream('Words taken down meanwhile');
+    await pictures.ensure({ id: w, user_id: goose }, { id: goose }, await writeEpisode(w, 'walruses'), []);
+    await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, mentions, said_at)
+        VALUES (?, ?, NULL, 100, 200, 'The phone bit', 'He read out Hushedphone.', 'Hushedphone is her number', 5, '[]', '{}', ov_now())`, [w, goose]);
+    const seg2 = await db.get("SELECT id FROM rundown_segments WHERE stream_id = ? AND take LIKE 'Hushedphone%'", [w]);
+    setFrames(async () => { await read.hide('segment', seg2.id); return { state: 'none', why: 'no recording' }; });
+    resetCalls();
+    o = await pictures.tick({ force: true, streamId: w });
+    assert.ok(!runCalls.some((c) => /Hushedphone/.test(c.input.prompt)), 'a take taken down meanwhile is not sent: ' + JSON.stringify(o));
+    assert.strictEqual(runCalls.length, 0, 'nothing is sent on words that changed under the turn');
+    assert.strictEqual((await db.all('SELECT 1 FROM rundown_picture_charges WHERE stream_id = ?', [w])).length, 0, 'and nothing booked');
+    let rw = await rowOf(w);
+    assert.deepStrictEqual([rw.status, Number(rw.attempts)], ['pending', 0], 'not a try');
+    setFrames({ state: 'none', why: 'no recording' });
+    o = await pictures.tick({ force: true, streamId: w });
+    assert.strictEqual(o.status, 'done', JSON.stringify(o));
+    assert.ok(/walruses/.test(runCalls[0].input.prompt) && !/Hushedphone/.test(runCalls[0].input.prompt), 'the next turn sends the live words');
+
+    // A remake and an ask being booked at once: the ask is booked between the remake's look at the row and its write.
+    // The remake must answer 409 and leave the booked work's key; it must not wipe it (the work would be paid, its
+    // picture thrown away, and a second paid ask made).
+    const rr = await stream('Remake races a booking');
+    await pictures.ensure({ id: rr, user_id: goose }, { id: goose }, await writeEpisode(rr, 'racing'), []);
+    const realRun = db.run;
+    let booked = null;
+    db.run = async function (sql, params) {
+        if (!booked && /INSERT INTO rundown_pictures/.test(sql) && /ON CONFLICT \(stream_id\) DO UPDATE/.test(sql)) {
+            db.run = realRun;
+            await realRun.call(db, "UPDATE rundown_pictures SET status = 'working', claim_token = 'tok-race' WHERE stream_id = ?", [rr]);
+            const claimed = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [rr]);
+            const write = async (s2, p2) => Number(((await realRun.call(db, `${s2} AND claim_token IS NOT DISTINCT FROM ?`, [...p2, 'tok-race'])) || {}).changes) > 0;
+            booked = await pictures._test.book(claimed, write, { cap: 5, promptHash: 'x', model: 'auto', size: '1536x1024' });
+        }
+        return realRun.apply(this, arguments);
+    };
+    let status = null;
+    try { await pictures.remake(rr); } catch (e) { status = e.status; } finally { db.run = realRun; }
+    assert.ok(booked && booked.key, 'the race was run: ' + JSON.stringify(booked));
+    assert.strictEqual(status, 409, 'a remake that meets an ask booked meanwhile answers 409');
+    const rrRow = await rowOf(rr);
+    assert.deepStrictEqual([rrRow.idem_key, rrRow.claim_token], [booked.key, 'tok-race'], 'the booked work keeps its key and claim');
+    assert.deepStrictEqual((await db.all('SELECT basis FROM rundown_picture_charges WHERE stream_id = ?', [rr])).map((x) => x.basis), ['open'], 'and its booking stays open');
+    // Settled here, so the rest of the file starts with no ask open.
+    await pictures._test.settle(rr, { key: booked.key, cost_usd: 0 });
+    await db.run("UPDATE rundown_pictures SET status = 'failed', idem_key = NULL, inflight_since = NULL WHERE stream_id = ?", [rr]);
+    await settings({ model: 'openai/gpt-image-1-mini' });
+    setRun();
+    art.framesOf = realFramesOf;
+}
+
 // ── Frames and art together, frames alone, and the art later ─
 {
     const meta = async (buf) => { const m = await sharp(buf).metadata(); return [m.width, m.height, m.format]; };
