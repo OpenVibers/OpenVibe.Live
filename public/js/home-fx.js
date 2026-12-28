@@ -404,10 +404,13 @@ self.onmessage = (e) => {
         const s = loopState.get(a);
         if (!s || !s.rest) return;
         s.rest = false;
+        // A slowdown still under way stops here: left running, it went on to hold the drift although someone is back.
+        clearTimeout(s.k); s.k = 0;
         const now = a.currentTime, still = a.playState === 'finished' || a.playbackRate !== s.rate;
         a.effect.updateTiming({ iterations: Infinity, fill: s.fill });
         a.currentTime = now;   // a finished animation would otherwise jump to where its clock is now
         if (still) rampLoop(a, s, [0.3, 0.65, 1]);   // one still finishing its round goes on at its pace
+        else a.updatePlaybackRate(s.rate);   // a slower rate asked for but not drawn yet (woken in the same moment) is taken back
     }
     function syncLoops() {
         restQueued = 0;

@@ -7,7 +7,11 @@
 //     card holds one pose, the ring has finished its round (faded out), and the page does almost no style or layout
 //     work; a mouse move wakes it at once, from the very pose it rested in (no jump);
 //   - scrolled, a card off the screen holds while the ones on it drift;
-//   - 390 px: the same rest, woken by a touch.
+//   - 390 px: the same rest, woken by a touch;
+//   - wake-while-rest-ramp-pending: someone comes back in the very moment the hero starts to rest, before its first
+//     slowdown is drawn: the drift goes on at its own pace (it used to finish the slowdown anyway and stop, awake);
+//     and woken once the slowdown is drawn, it speeds back up. The page's clock is frozen there (Date.now and
+//     setTimeout move only when the test moves them), so the moment is exact.
 //   node test/home-hero-rests-chrome.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -45,9 +49,31 @@ const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
 </div></section>
 <script src="/js/collage.js"></script><script src="/js/home-fx.js"></script></body></html>`;
 
+// A clock the test moves: Date.now stands still and a setTimeout runs only in __tick(ms, until), which stops after the
+// first timer that makes until() true.
+const CLOCK = `<script>(() => {
+    let now = Date.now(), seq = 0;
+    const q = new Map();
+    Date.now = () => now;
+    window.setTimeout = (f, ms, ...args) => { q.set(++seq, { at: now + (Number(ms) || 0), f, args }); return seq; };
+    window.clearTimeout = (id) => { q.delete(id); };
+    window.__tick = (ms, until) => {
+        const end = now + ms;
+        for (;;) {
+            let id = 0, t = null;
+            for (const [k, v] of q) if (v.at <= end && (!t || v.at < t.at)) { id = k; t = v; }
+            if (!t) break;
+            q.delete(id); now = Math.max(now, t.at);
+            t.f(...t.args);
+            if (until && until()) return;
+        }
+        now = end;
+    };
+})();</script>`;
 const server = http.createServer((req, res) => {
     const url = req.url.split('?')[0];
     if (url === '/') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(html); }
+    if (url === '/clock') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(html.replace('<script src="/js/collage.js">', CLOCK + '<script src="/js/collage.js">')); }
     if (url === '/js/collage.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(collage); }
     const file = { '/css/style.css': 1, '/css/features/home.css': 1, '/css/home-fx.css': 1, '/js/home-fx.js': 1 }[url] && path.join(root, 'public', url);
     if (!file) { res.writeHead(404); return res.end(); }
@@ -124,6 +150,39 @@ async function restsUntouched(p, width) {
         assert.ok(on.every((c) => c.state === 'running'), 'what is on it does, while someone is there');
         await wide.close();
 
+        // wake-while-rest-ramp-pending, then the same once the slowdown is drawn.
+        const clocked = await h.openPage(browser, context, { width: 1280, height: 860 });
+        await clocked.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+        await clocked.goto(base + 'clock', { maxMs: 8000 });
+        const DRIFTS = `[...document.querySelectorAll('#hero-collage .hero-float')].flatMap((c) => c.getAnimations().filter((a) => a.animationName === 'heroFloat3d'))`;
+        const FRAMES = 'new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))';
+        for (const drawn of [false, true]) {
+            const at = await clocked.evaluate(`(async () => {
+                const hero = document.querySelector('#page-home .hero');
+                __tick(20000, () => hero.hasAttribute('data-fx-rest'));
+                const rest = hero.hasAttribute('data-fx-rest'), asked = ${DRIFTS}.filter((a) => a.pending).length;
+                ${drawn ? `await ${FRAMES};` : ''}
+                const slowed = ${DRIFTS}.filter((a) => a.playbackRate < 1).length;
+                window.dispatchEvent(new FocusEvent('focusin'));
+                return { rest, asked, slowed, awake: !hero.hasAttribute('data-fx-rest') };
+            })()`);
+            const name = drawn ? 'woken after the slowdown is drawn' : 'wake-while-rest-ramp-pending';
+            assert.ok(at.rest && at.awake, `${name}: it rested, and the focus woke it`);
+            assert.ok(at.asked > 0, `${name}: a drift was slowing down (${at.asked})`);
+            assert.ok(drawn ? at.slowed > 0 : at.slowed === 0, `${name}: ${at.slowed} drifts drawn slower when it woke`);
+            const after = await clocked.evaluate(`(async () => {
+                __tick(1500);
+                await ${FRAMES};
+                return ${DRIFTS}.map((a) => { const r = a.effect.target.getBoundingClientRect();
+                    return { on: r.bottom > 0 && r.top < innerHeight, state: a.playState, rate: a.playbackRate, endless: a.effect.getTiming().iterations === Infinity }; });
+            })()`);
+            const on = after.filter((d) => d.on);
+            assert.ok(on.length > 0, `${name}: cards on the screen`);
+            on.forEach((d, i) => assert.deepStrictEqual({ state: d.state, rate: d.rate, endless: d.endless }, { state: 'running', rate: 1, endless: true },
+                `${name}: drift ${i} goes on at its own pace, awake`));
+        }
+        await clocked.close();
+
         const phone = await h.openPage(browser, context, { width: 390, height: 844 });
         await phone.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
         await phone.goto(base, { maxMs: 8000 });
@@ -134,7 +193,7 @@ async function restsUntouched(p, width) {
         assert.ok(!touched.rest && touched.running > 0, 'a touch wakes it: the ring pulses again');
         await phone.close();
 
-        const errors = [...wide.state.errors, ...phone.state.errors].filter((e) => e.source === 'exception');
+        const errors = [...wide.state.errors, ...clocked.state.errors, ...phone.state.errors].filter((e) => e.source === 'exception');
         assert.deepStrictEqual(errors, [], 'no script errors');
         console.log(`home-hero-rests-chrome: at rest nothing runs in the hero (1280: ${styles} style passes, ${layouts} layouts in 4 s; 390: ${small.styles}, ${small.layouts}); it wakes in place`);
     } finally {
