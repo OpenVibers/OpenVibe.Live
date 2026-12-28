@@ -69,6 +69,15 @@ const DEFAULT_SQL = (userId) => `(SELECT odp.default_audience FROM rundown_prefs
 const OWN_AUDIENCE_SQL = (streamId, userId) => `COALESCE((SELECT osh.audience FROM shares osh WHERE osh.service = 'live' AND osh.kind = 'rundown-episode'
     AND osh.resource_id = CAST(${streamId} AS text)), ${DEFAULT_SQL(userId)}, '${DEFAULT_AUDIENCE}')`;
 
+/**
+ * agentAudience in SQL, for the gathered pages: true unless the stream is a session of an agent stream that is not
+ * public (an agent slot with no agent_streams row counts as private, database.js agentHiddenSql). Everyone's pages ask
+ * it beside the episode's and the recording's audiences, as the episode page asks agentAudience.
+ */
+const AGENT_OPEN_SQL = (streamId) => `NOT EXISTS (SELECT 1 FROM streams aos JOIN managed_streams aom ON aom.id = aos.managed_stream_id
+    LEFT JOIN agent_streams aoa ON aoa.managed_stream_id = aom.id
+    WHERE aos.id = ${streamId} AND aom.kind = 'agent' AND aoa.visibility IS DISTINCT FROM 'public')`;
+
 /** The episode's own setting: the share row's audience; no row yet, its streamer's default (DEFAULT_SQL). */
 async function ownAudience(streamId) {
     try {
@@ -415,7 +424,7 @@ function narrow(eff, floor) {
 function forget(streamId) { _rechecked.delete(Number(streamId)); }
 
 module.exports = {
-    AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL,
+    AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL, AGENT_OPEN_SQL,
     stricter, mediaAudience, mediaWord, label,
     ownAudience, vodAudience, agentAudience, vodMembers, memberSubjects, effective,
     noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, sourceVodIdsFor, recheck, narrow, forget,

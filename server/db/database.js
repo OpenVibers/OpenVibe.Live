@@ -312,7 +312,8 @@ async function isStreamUnlisted(streamId) {
  */
 function unlistedSlotOpens(slot, ref, { byNumber = false } = {}) {
     const r = ref == null ? '' : String(ref).trim().toLowerCase();
-    if (!slot || r === '') return false;
+    // No slot (a session kept unlisted when its slot was deleted, migration 0079): no address opens it, not even "null".
+    if (!slot || slot.id == null || r === '') return false;
     const name = String(slot.slug || '').trim().toLowerCase();
     return (name !== '' && r === name) || ((name === '' || byNumber) && r === String(slot.id));
 }
@@ -321,14 +322,16 @@ const unlistedNamed = (slot) => String((slot && slot.slug) || '').trim() !== '';
 /**
  * A channel's live streams as its page shows them: an unlisted one only to somebody who came by its own address
  * (`slot`: its name, or its number while it has none; `stream`: the session a chat pop-out names, while its slot has
- * no name), or to the streamer's own tools (`all`). `owner`: the streamer's own read, where numbers open it too.
+ * no name), or to the streamer's own tools (`all`). `owner`: the streamer's own read, where numbers open it too. A session
+ * kept unlisted after its slot was deleted opens by its number to its streamer only, as a read by number does
+ * (streaming/stream-gate.js).
  */
 async function getChannelLiveStreams(userId, { slot = null, stream = null, all: everything = false, owner = false } = {}) {
     return (await module.exports.getLiveStreamsByUserId(userId) || []).filter((s) => {
         if (!s.unlisted || everything) return true;
         const ms = { id: s.managed_stream_id, slug: s.managed_stream_slug };
         return unlistedSlotOpens(ms, slot, { byNumber: owner })
-            || (Number(stream) > 0 && Number(s.id) === Number(stream) && (owner || !unlistedNamed(ms)));
+            || (Number(stream) > 0 && Number(s.id) === Number(stream) && (owner || (!s.kept_unlisted && !unlistedNamed(ms))));
     });
 }
 
@@ -451,6 +454,8 @@ async function getLiveStreamsByUserId(userId) {
 /**
  * Public playback discovery only: positively identify an ordinary, Live-owned session with actual media.
  * No positive cache, agent tickets here, or inheritance from the (different) VOD/clip visibility fields.
+ * The offer's viewer address names a stream by its number only (streamId and role): never for one whose number does
+ * not open it (streaming/stream-gate.js), a named unlisted slot's or a session kept unlisted after its slot went.
  */
 async function getPublicLocalPlaybackStreamIds(streamIds) {
     if (!streamIds.length) return [];
@@ -465,6 +470,8 @@ async function getPublicLocalPlaybackStreamIds(streamIds) {
           AND u.is_banned = 0 AND s.is_nsfw = 0 AND c.force_nsfw = 0
           AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'
                AND m.ingest_authority = 'live' AND m.is_nsfw = 0))
+          AND NOT COALESCE(s.kept_unlisted, false)
+          AND NOT (COALESCE(m.unlisted, false) AND btrim(COALESCE(m.slug, '')) <> '')
           AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
           AND NOT EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id)
     `, streamIds);

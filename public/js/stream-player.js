@@ -705,6 +705,9 @@ let dvrState = {
     gaps: null,          // D17 snapshot gaps on the object (elapsed ms + reason, M27)
     framesReadAt: 0,     // last frames snapshot request (same URL refreshes on the DVR poll)
     framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
+    framesImages: new Map(),    // frame URL → 'loading' | 'ok' | 'failed' (the preview paints only 'ok')
+    framesVod: null,            // the recording part the frames state above belongs to
+    previewX: null,             // the pointer x the hover preview was last painted for
     framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
@@ -1599,7 +1602,11 @@ async function initWebRTC(stream, options = {}) {
         const openreSignal = stream.endpoint && /^wss:\/\/[a-z0-9.-]+(:\d+)?\/w\/ses_[0-9A-Z]{26}$/.test(String(stream.endpoint.signalingUrl || ''))
             ? stream.endpoint.signalingUrl : null;
         const offeredUrl = typeof options.signalingUrl === 'string' ? options.signalingUrl : null;
-        const wsUrl = offeredUrl || openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
+        // A named unlisted slot's stream joins by its name (broadcast-server.js asks stream-gate.js), as its other reads
+        // by number do. The page's early socket (seo/pages.js VIEWER_EARLY) starts from a bare /@name read, which never
+        // carries such a stream, so its address stays this one.
+        const slotAsk = stream.unlisted && stream.managed_stream_slug ? `&slot=${encodeURIComponent(stream.managed_stream_slug)}` : '';
+        const wsUrl = offeredUrl || openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer${slotAsk}&token=${token}`;
 
         const handed = offeredUrl && options.socket?.ws && options.socket.url === wsUrl ? options.socket : null;
         const early = handed || _takeEarlySocket(wsUrl);
@@ -3204,13 +3211,17 @@ async function pollDVR(streamId) {
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
                 if (!alive()) return;
-                const framesUrl = typeof info.frames_url === 'string' && /^https:\/\//.test(info.frames_url) ? info.frames_url : null;
-                if (framesUrl !== dvrState.framesUrl) {
+                const framesUrl = _dvrFramesUrl(info.frames_url, vod.id);
+                // Another recording part (or another index): every picture state of the old one goes, even
+                // where the index URL reads the same, so no still of the previous part can be painted.
+                if (framesUrl !== dvrState.framesUrl || String(vod.id) !== String(dvrState.framesVod)) {
                     dvrState.framesUrl = framesUrl;
+                    dvrState.framesVod = vod.id;
                     dvrState.frames = null;
                     dvrState.ranges = null;
                     dvrState.gaps = null;
                     dvrState.framesPreloaded = new Set();
+                    dvrState.framesImages = new Map();
                     dvrState.framesRetry = null;
                     dvrState.framesReadAt = 0;
                     if (framesUrl) _loadDvrFrames();
@@ -3723,6 +3734,25 @@ function updateDVRUI() {
  * untouched (X5's seek fix swaps the bar itself; this rides along).
  */
 
+/**
+ * The hover-preview frames index URL: Live's same-origin answer for one
+ * recording part (/api/streams/<id>/dvr-frames/<vod>, kept from the stream's
+ * own thumbnails; only the part being played, vodId), or — from before — any
+ * credentialless https URL (Media's object timeline). Anything else is
+ * ignored: the bar stays time-only.
+ */
+function _dvrFramesUrl(raw, vodId) {
+    if (typeof raw !== 'string' || !raw) return null;
+    try {
+        const u = new URL(raw, window.location.origin);
+        if (u.origin === window.location.origin) {
+            const m = /^\/api\/streams\/\d+\/dvr-frames\/([A-Za-z0-9_-]{1,64})$/.exec(u.pathname);
+            return m && vodId != null && m[1] === String(vodId) && !u.search && !u.hash ? u.href : null;
+        }
+        return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash ? u.href : null;
+    } catch { return null; }
+}
+
 /** Elapsed ms on the recording object for a bar position (seconds from the span's start), or null in an earlier part. */
 function _dvrObjectElapsedMs(barTimeSec) {
     const span = _dvrSpan();
@@ -3759,7 +3789,7 @@ function _dvrPreloadFrames(elapsedMs) {
     const fr = dvrState.frames;
     if (!fr || !dvrState.framesPreloaded) return;
     const seen = dvrState.framesPreloaded;
-    const load = (u) => { if (u && !seen.has(u)) { seen.add(u); const im = new Image(); im.src = u; } };
+    const load = (u) => { if (u && !seen.has(u)) { seen.add(u); _dvrFrameImage(u); } };
     const sheets = (fr.sheets || []).filter((sh) => sh && sh.url);
     if (sheets.length) {
         let idx = sheets.findIndex((sh) => elapsedMs >= +sh.from_ms && elapsedMs <= +sh.to_ms);
@@ -3771,6 +3801,30 @@ function _dvrPreloadFrames(elapsedMs) {
     }
     const maxD = Number.isFinite(+fr.max_distance_ms) ? +fr.max_distance_ms : 10000;
     (fr.recent || []).forEach((f) => { if (f && f.url && Math.abs(+f.at_ms - elapsedMs) <= maxD) load(f.url); });
+}
+
+/**
+ * Whether a hover picture really shows: 'ok' once it loaded, 'failed' when it did not (a 404, a
+ * recent tile already pressed into a sheet, a broken file), 'loading' until then. The preview
+ * paints only 'ok', so a missing picture never leaves an empty dark box beside the time; the
+ * answer repaints the preview still open.
+ */
+function _dvrFrameImage(url) {
+    const known = dvrState.framesImages || (dvrState.framesImages = new Map());
+    const st = known.get(url);
+    if (st) return st;
+    known.set(url, 'loading');
+    const settle = (to) => () => {
+        if (dvrState.framesImages !== known || known.get(url) !== 'loading') return;   // another recording since
+        known.set(url, to);
+        const prev = document.getElementById('dvr-preview');
+        if (prev && !prev.hidden && prev.dataset.pic === url && dvrState.previewX != null) _dvrPreviewPaint(dvrState.previewX);
+    };
+    const im = new Image();
+    im.onload = settle('ok');
+    im.onerror = settle('failed');
+    im.src = url;
+    return 'loading';
 }
 
 function _dvrAbsolutizeFrames(frames, base) {
@@ -3822,7 +3876,11 @@ async function _loadDvrFrames() {
         if (!r.ok) { _scheduleDvrFramesRetry(url); return; }
         const body = await r.json();
         if (dvrState.framesUrl !== url || !body) return;
-        if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
+        if (body.frames) {
+            dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
+            // A fresh index may name a picture that failed before: let it try again.
+            if (dvrState.framesImages) for (const [u, st] of dvrState.framesImages) if (st === 'failed') dvrState.framesImages.delete(u);
+        }
         // The D17 snapshot fields ride the same answer (M27): ranges and gaps in elapsed ms on
         // the object, for the reconnecting chip and frame resolver. Markers come from the current
         // canonical marker feed below, never from this per-VOD (D15 physical) snapshot.
@@ -3902,7 +3960,12 @@ function _dvrPreviewPaint(clientX) {
     const t = span.start + barSec;
     const elapsedMs = _dvrObjectElapsedMs(barSec);
     const video = document.getElementById('video-element');
-    const cell = _dvrFramesCell(elapsedMs, !!(video && video.paused));
+    const found = _dvrFramesCell(elapsedMs, !!(video && video.paused));
+    dvrState.previewX = clientX;
+    prev.dataset.pic = found && found.url ? found.url : '';
+    // Only a picture that loaded paints: one still loading or failed is no picture (yet).
+    const cell = found && found.url && _dvrFrameImage(found.url) === 'ok' ? found : null;
+    if (found && found.kind === 'sheet' && elapsedMs != null) _dvrPreloadFrames(elapsedMs);
     const thumb = prev.querySelector('.dvr-preview-thumb');
     if (thumb && cell && cell.url) {
         thumb.classList.remove('is-empty');
@@ -3921,7 +3984,6 @@ function _dvrPreviewPaint(clientX) {
             thumb.style.backgroundPositionX = `${-cell.x * scale}px`;
             thumb.style.backgroundPositionY = `${-cell.y * scale}px`;
         }
-        if (cell.kind === 'sheet' && elapsedMs != null) _dvrPreloadFrames(elapsedMs);
     } else if (thumb) {
         thumb.classList.add('is-empty');
         thumb.style.backgroundImage = '';
@@ -3930,6 +3992,8 @@ function _dvrPreviewPaint(clientX) {
         thumb.style.backgroundPositionX = '';
         thumb.style.backgroundPositionY = '';
     }
+    // No picture near the pointer: the time shows alone, without an empty box.
+    prev.classList.toggle('no-pic', !(cell && cell.url));
     const bEl = prev.querySelector('.dvr-preview-t b');
     const sEl = prev.querySelector('.dvr-preview-t span');
     if (bEl) bEl.textContent = _dvrFmtTime(t);

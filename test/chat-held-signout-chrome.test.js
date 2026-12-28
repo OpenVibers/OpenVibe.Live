@@ -179,7 +179,7 @@ let browser;
                 return copy; })()`);
             assert.ok(!late.includes(HELD), 'no late write keeps the admin\'s held line in the guest\'s copy');
             await waitFor(p, settled, 'the Global page is the guest\'s again');
-            assert.ok(!await p.evaluate(has('body', HELD)), 'nor is it on screen');
+            await waitFor(p, `!(${has('body', HELD)})`, 'nor is it on screen');
             assert.ok(!(await p.evaluate(anonCopy)).includes(HELD), 'nor in the guest\'s copy once their own read is in');
             assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
             await p.close();
@@ -219,6 +219,32 @@ let browser;
             await p.close();
         }
 
+        // 6a. The floating window gets its copy of the Global page's history in an idle moment, after the page drew it.
+        //     Signed out before that moment came, the writer's rows (their held line among them) are not put in the
+        //     guest's floating list. (Idle moments are held here, to come when the test chooses: on a busy machine they
+        //     came after the sign-out, and step 6 saw the line come back in the floating list.)
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base + '?as=writer', { maxMs: 5000 });
+            await p.evaluate('window.__idle = []; window.requestIdleCallback = (fn) => { window.__idle.push(fn); return window.__idle.length; }; true');
+            const idleNow = "window.__idle.splice(0).forEach((fn) => fn({ didTimeout: false, timeRemaining: () => 50 }))";
+            await p.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg', OWN)), 'the writer sees their own line');
+            assert.ok(!await p.evaluate(has('#fcw-messages .chat-msg', OWN)), 'the floating list waits for an idle moment');
+            await p.evaluate(`${idleNow}; true`);
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', OWN)), 'which gives it the writer\'s rows while they are here');
+            await p.evaluate('hydrateActiveChatHistory(null, { clear: true }).then(() => true)');
+            assert.ok(await p.evaluate('window.__idle.length > 0'), 'the next read\'s copy waits for an idle moment too');
+            assert.ok(!await p.evaluate(`(() => { ${signOut}; ${idleNow}; return ${has('body', OWN)}; })()`),
+                'signed out before the idle moment: the writer\'s held line is not copied into the guest\'s floating list');
+            await waitFor(p, settled + ' && ' + has('#global-chat-messages .chat-msg', MINE), 'the Global page is the guest\'s again');
+            await p.evaluate(`${idleNow}; true`);
+            assert.ok(!await p.evaluate(has('body', OWN)), 'and the guest\'s own copy does not bring it back');
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', MINE)), 'the guest\'s floating list has their rows');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
         // 6b. The same while the socket is reconnecting at the sign-out: it is rebuilt for the guest, and a reconnect keeps
         //     the rows on screen, so nothing redraws the pane until the guest's read (slow here) answers. The writer's held
         //     line still goes at once.
@@ -236,7 +262,7 @@ let browser;
                 ${signOut};
                 return chatWs !== was && chatWs._authToken === null; })()`);
             assert.ok(rebuilt, 'the socket was rebuilt for the guest');
-            assert.ok(!await p.evaluate(has('body', OWN)), 'signed out: the writer\'s held line is gone before the guest\'s read answers');
+            await waitFor(p, `!(${has('body', OWN)})`, 'signed out: the writer\'s held line is gone before the guest\'s read answers (it never does here)');
             assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg', PLAIN)), 'everyone\'s lines stay meanwhile');
             assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
             await p.close();

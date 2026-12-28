@@ -22,6 +22,16 @@ function jsmpegWsUrl(publicUrl, port) {
     } catch { return null; }
 }
 
+/**
+ * Where a browser plays an RTMP stream: Live's FLV proxy (streaming/routes.js GET /rtmp-proxy/:id.flv), which asks the
+ * stream-gate.js question of every read of a stream by its number. A named unlisted slot's stream opens there only with
+ * the slot's name, so the link carries it: whoever was handed this link already came by the name (or is its streamer).
+ */
+function flvPath(stream) {
+    const name = stream && stream.unlisted ? String(stream.managed_stream_slug || '').trim() : '';
+    return `/api/streams/rtmp-proxy/${stream.id}.flv${name ? `?slot=${encodeURIComponent(name)}` : ''}`;
+}
+
 /** The existing viewer endpoint. The stream key is internal to the relay lookup, never part of the result. */
 async function endpointFor(stream, { key, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl }) {
     switch (stream && stream.protocol) {
@@ -31,7 +41,7 @@ async function endpointFor(stream, { key, jsmpegRelay, webrtcEndpoint, jsmpegPub
             return wsUrl ? { ...info, wsUrl } : info;
         }
         case 'webrtc': return webrtcEndpoint(stream.id);
-        case 'rtmp': return { flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv` };
+        case 'rtmp': return { flvUrl: flvPath(stream) };
         default: return undefined;
     }
 }
@@ -158,4 +168,4 @@ function createPlaybackProjection({ db, sfu, contracts }) {
     };
 }
 
-module.exports = { endpointFor, jsmpegWsUrl, createPlaybackProjection, selectPlaybackProducers };
+module.exports = { endpointFor, flvPath, jsmpegWsUrl, createPlaybackProjection, selectPlaybackProducers };
