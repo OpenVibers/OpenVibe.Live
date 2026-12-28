@@ -131,18 +131,31 @@ function kindOf(step) {
     return 'step';
 }
 
-/** The person's own allowance: their daily ceiling in cents against what the voice has spent today. */
+/**
+ * The person's own allowance: their daily ceiling in cents against what the voice has spent today. → true (spent),
+ * false (room left), or null when the ceiling or today's spend could not be read: no line then, and no pause either
+ * (an unreadable allowance is neither "no limit" nor "spent").
+ */
 async function allowanceSpent(userId) {
     if (!userId) return false;
     let cap = 0;
     try {
         const cfg = await db.getChannelAiConfig(userId);
         cap = Number(cfg && cfg.daily_budget_cents) || 0;
-    } catch { return false; }
-    if (cap <= 0) return false;
+    } catch { return null; }
+    if (cap <= 0) return true;   // an allowance of $0 (or none) spends nothing
     let spent = 0;
-    try { spent = Number(await db.getAiCostTodayForUser(userId, SOURCE)) || 0; } catch { return false; }
+    try { spent = Number(await db.getAiCostTodayForUser(userId, SOURCE)); } catch { return null; }
+    if (!Number.isFinite(spent)) return null;
     return spent * 100 >= cap;
+}
+
+/** No paid line unless the allowance has room: spent pauses the voice, unreadable only skips this line. */
+async function allowanceStops(row) {
+    const spent = await allowanceSpent(row.user_id);
+    if (spent === false) return false;
+    if (spent === true) await pause(row, PAUSED_ALLOWANCE);
+    return true;
 }
 
 /** The voice as the owner page, the desk and the overlay see it. */
@@ -190,10 +203,7 @@ class Writer {
      */
     async onStep(row, step) {
         if (!narrated(row) || muted(row)) return null;
-        if (await allowanceSpent(row.user_id)) {
-            await pause(row, PAUSED_ALLOWANCE);
-            return null;
-        }
+        if (await allowanceStops(row)) return null;
         const kind = kindOf(step);
         let text = null;
         try { text = await this.generate(row, step, kind); } catch { return null; }
@@ -214,7 +224,7 @@ class Writer {
         if (!narrated(row) || muted(row)) return null;
         const q = this.queue(row.managed_stream_id);
         if (this.now() - q.lastEmitAt < IDLE_MS) return null;
-        if (await allowanceSpent(row.user_id)) { await pause(row, PAUSED_ALLOWANCE); return null; }
+        if (await allowanceStops(row)) return null;
         let text = null;
         try { text = await this.generate(row, null, 'idle'); } catch { return null; }
         const line = clamp(text);

@@ -593,7 +593,8 @@ console.warn = () => {};
         const win = {};
         const sandbox = {
             window: win, console, JSON, Math, Date, Object, Array, String, Number, Promise, Set, Map,
-            document: { getElementById: (id) => els.get(id) || null, querySelectorAll: () => [], querySelector: () => null },
+            document: { getElementById: (id) => els.get(id) || null, querySelectorAll: () => [], querySelector: () => null, addEventListener: () => {} },
+            addEventListener: () => {},
             setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
             api: async (url, o) => { puts.push(o && o.body); return { settings: { powerchat_forward: true }, local_ai: after, status: {}, budget: {} }; },
             toast: () => {}, confirm: () => true,
