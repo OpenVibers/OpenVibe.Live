@@ -53,8 +53,16 @@ function _stillShown(clipId, streamId) {
 
 async function _sendOne(clipId) {
     let clip = null;
-    try { clip = await media.getClip(clipId); } catch { /* Media hiccup — retry next sweep */ }
-    if (!clip) return; // keep pending; a deleted clip 404s forever → mark below
+    try { clip = await media.getClip(clipId); } catch (err) {
+        // Deleted outside Live (openvibe.video, Media's own tools) during the grace: Media sends no delete event, so the
+        // clip is marked said and Live's rows about it go, as the AI backfill does on a 404. Any other failure: next sweep.
+        if (err && err.status === 404) {
+            try { await db.markClipNotifiedState(clipId); } catch { /* the drop below takes the row too */ }
+            await require('./purge').afterDelete('clip', clipId).catch(() => {});
+        }
+        return;
+    }
+    if (!clip) return; // keep pending; asked again next sweep
 
     const streamId = clip.stream_id || null;
     if (streamId) {

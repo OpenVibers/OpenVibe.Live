@@ -42,8 +42,19 @@ const DEFAULTS = {
 const DIRECT_AUDIO_EXT = /\.(mp3|wav|ogg|m4a|aac|flac)(\?.*)?$/i;
 const DIRECT_VIDEO_EXT = /\.(mp4|webm|ogv|mov|m4v)(\?.*)?$/i;
 
-// Active extraction/download jobs: requestId → { cancel, promise }
+// The extraction or download running now for a request: 'extract:<id>' / 'download:<id>' → its promise. A second call
+// for the same request (the player polls /stream-url every 1.5 s while it waits) gets the running promise instead of
+// starting another yt-dlp chain or whole-file download into the same cache file. Gone once it settles.
 const activeJobs = new Map();
+function _once(key, start) {
+    const running = activeJobs.get(key);
+    if (running) return running;
+    const job = Promise.resolve().then(start);
+    activeJobs.set(key, job);
+    const done = () => { if (activeJobs.get(key) === job) activeJobs.delete(key); };
+    job.then(done, done);
+    return job;
+}
 
 /**
  * Fetch YouTube video title via oEmbed API (no auth/cookies required).
@@ -412,9 +423,13 @@ class MediaQueue {
 
     /**
      * Extract a direct stream URL for a pending/playing request (background).
-     * Updates the DB row when done.
+     * Updates the DB row when done. One run per request at a time: a call while one runs gets that run's promise.
      */
-    async extractStreamUrlForRequest(requestId) {
+    extractStreamUrlForRequest(requestId) {
+        return _once(`extract:${Number(requestId)}`, () => this._extractStreamUrl(requestId));
+    }
+
+    async _extractStreamUrl(requestId) {
         const request = await db.getMediaRequestById(requestId);
         if (!request) return null;
         if (request.stream_url && request.download_status === 'ready') return request;
@@ -479,9 +494,13 @@ class MediaQueue {
     }
 
     /**
-     * Download media file to disk for a request (when stream mode won't work).
+     * Download media file to disk for a request (when stream mode won't work). One download per request at a time.
      */
-    async downloadFileForRequest(requestId) {
+    downloadFileForRequest(requestId) {
+        return _once(`download:${Number(requestId)}`, () => this._downloadFile(requestId));
+    }
+
+    async _downloadFile(requestId) {
         const request = await db.getMediaRequestById(requestId);
         if (!request) return null;
         if (request.file_path && request.download_status === 'ready') return request;
