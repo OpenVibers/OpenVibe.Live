@@ -519,6 +519,17 @@ function _animatePlayerLoaderStatus(shell) {
     }, 420);
 }
 
+/** The player off the screen carries .is-offscreen, and its loader holds still there (channel.css): one observer a
+ *  player, made the first time the loader shows. */
+function _watchPlayerOnScreen(container) {
+    if (!container || container._ovOnScreen || typeof IntersectionObserver !== 'function') return;
+    container._ovOnScreen = new IntersectionObserver((entries) => {
+        const off = !entries[entries.length - 1].isIntersecting;
+        if (container.classList.contains('is-offscreen') !== off) container.classList.toggle('is-offscreen', off);
+    });
+    container._ovOnScreen.observe(container);
+}
+
 function _renderPlayerPlaceholder() {
     const placeholder = document.querySelector('.video-placeholder');
     if (!placeholder) return;
@@ -541,6 +552,7 @@ function _renderPlayerPlaceholder() {
     const renderSignature = `${state.phase}|${state.title}|${showExpanded}|${showTroubleshooting}|${state.severity}`;
 
     _clearPlayerPlaceholderHideTimer();
+    _watchPlayerOnScreen(placeholder.closest('.video-container'));
     placeholder.style.display = '';
     placeholder.classList.add('player-placeholder-rich');
     placeholder.classList.remove('is-exiting');
@@ -1570,8 +1582,10 @@ async function initWebRTC(stream, options = {}) {
         loadMediasoupClient().catch(() => { /* the session's own step retries it */ });
 
         // Status phase tracking — shown in the rich placeholder so the viewer can see what is happening.
+        let _sessionEnded = false;   // the server said stream-ended: nothing still under way covers the ended card
         const _updateStatus = (text, options = {}) => {
             if (!dvrState.isLive) return; // a background live reconnect must not cover the DVR
+            if (_sessionEnded) return;
             _setPlayerStatus({
                 protocol: 'webrtc',
                 phase: options.phase || 'signal',
@@ -1891,6 +1905,16 @@ async function initWebRTC(stream, options = {}) {
                         if (_broadcasterDisconnectTimer) clearTimeout(_broadcasterDisconnectTimer);
                         _hideReconnectingIndicator();
                         _viewerIntentionalClose = true; // don't reconnect on explicit end
+                        // A set-up still under way (a moved source's watch a moment before) ends with the stream: its
+                        // transport is retired, so its late answers neither say "Almost there" nor play again.
+                        _sessionEnded = true;
+                        if (player) {
+                            player._ended = true;
+                            try { player._viewerHealth?.stop(); } catch { /* the monitor is optional */ }
+                            const current = player._sfuRecvTransport;
+                            player._sfuRecvTransport = null;
+                            try { if (current) current.close(); } catch { /* */ }
+                        }
                         showStreamEnded();
                         break;
                     case 'video-paused':
@@ -2106,7 +2130,7 @@ async function _loadSfuViewerDevice(Device, rtpCapabilities) {
 }
 
 async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatch) {
-    if (!player) return;
+    if (!player || player._ended) return;
 
     if (player._iceTimeout) { clearTimeout(player._iceTimeout); player._iceTimeout = null; }
     if (player._stallTimer) { clearTimeout(player._stallTimer); player._stallTimer = null; }
@@ -2188,6 +2212,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             iceCandidates: transportParams.iceCandidates,
             dtlsParameters: transportParams.dtlsParameters,
         }, iceServers);
+        if (!player || player._ended) { try { recvTransport.close(); } catch { /* */ } return; }   // the stream ended meanwhile
         player._sfuRecvTransport = recvTransport;
 
         // Wire transport 'connect' event — mediasoup-client fires this when DTLS needs to start
@@ -2591,6 +2616,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         console.log(`[Player] SFU viewer consuming ${consumedCount} track(s)`);
 
     } catch (err) {
+        if (!player || player._ended) { try { if (recvTransport) recvTransport.close(); } catch (_) {} return; }
         // A browser mediasoup-client has no WebRTC handler for fails the same way on every try: say so now
         // instead of re-watching 25 times first.
         if (err && err.name === 'UnsupportedError') {
@@ -3556,20 +3582,26 @@ function _dvrCopyText(text) {
 function _dvrSyncShareButton() {
     const btn = document.getElementById('dvr-share-btn');
     if (!btn) return;
+    // Its title and label are written only when they change: the bar runs once a second, and a write of the same words
+    // still wakes every observer of the page.
+    const label = (words) => {
+        if (btn.title !== words) btn.title = words;
+        if (typeof btn.getAttribute !== 'function' || btn.getAttribute('aria-label') !== words) btn.setAttribute('aria-label', words);
+    };
     if (Number(dvrState.streamStartTime) > 0 && dvrState.serverNow != null) {
         const copied = !!(btn.classList && typeof btn.classList.contains === 'function' && btn.classList.contains('is-copied'));
-        btn.disabled = false;
-        if (btn.classList && typeof btn.classList.remove === 'function') btn.classList.remove('is-unavailable');
+        if (btn.disabled !== false) btn.disabled = false;
+        if (btn.classList && typeof btn.classList.remove === 'function' && (typeof btn.classList.contains !== 'function' || btn.classList.contains('is-unavailable'))) btn.classList.remove('is-unavailable');
         dvrState.momentUnavailable = null;
-        if (!copied) { btn.title = 'Copy link to this moment'; btn.setAttribute('aria-label', 'Copy link to this moment'); }
+        if (!copied) label('Copy link to this moment');
     } else {
         const why = Number(dvrState.streamStartTime) > 0
             ? 'Moment link unavailable: the stream clock is not verified yet.'
             : 'Moment link unavailable: the stream start time is unknown.';
         dvrState.momentUnavailable = why;
-        btn.disabled = true;
-        if (btn.classList && typeof btn.classList.add === 'function') btn.classList.add('is-unavailable');
-        btn.title = why; btn.setAttribute('aria-label', why);
+        if (btn.disabled !== true) btn.disabled = true;
+        if (btn.classList && typeof btn.classList.add === 'function' && (typeof btn.classList.contains !== 'function' || !btn.classList.contains('is-unavailable'))) btn.classList.add('is-unavailable');
+        label(why);
     }
 }
 
@@ -3646,7 +3678,7 @@ function showDVRControls() {
 
     // Start UI update loop
     if (!dvrState.updateTimer) {
-        dvrState.updateTimer = setInterval(updateDVRUI, 1000);
+        dvrState.updateTimer = setInterval(() => updateDVRUI({ tick: true }), 1000);
         updateDVRUI();
     }
 
@@ -3665,9 +3697,42 @@ function _dvrFmtTime(s) {
 }
 
 /**
- * Update the DVR progress bar and time display.
+ * Whether the player's bar is in front of someone (12-28, a page at rest does nothing): the page in front and the bar's
+ * overlay drawn (a pointer over the player, a touch, a key; untouched it fades out), and `el`, when given, laid out (the
+ * uptime steps aside on a phone). Without an overlay (a page of its own) the bar counts as seen.
  */
-function updateDVRUI() {
+function ovPlayerBarSeen(el) {
+    if (typeof document === 'undefined' || document.hidden) return false;
+    const overlay = document.getElementById('video-overlay');
+    if (el && typeof el.getClientRects === 'function' && !el.getClientRects().length) return false;
+    if (!overlay || typeof getComputedStyle !== 'function') return true;
+    return overlay.getClientRects().length > 0 && Number(getComputedStyle(overlay).opacity) > 0.01;
+}
+// The bar shows the moment someone is there: what it holds back while nobody sees it (the clock's seconds, the DVR bar's
+// geometry) is written at once on a pointer, a touch or a key on the player (ov-player-bar-wake), not on the next tick.
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+    let _ovWakeAt = 0;
+    const wake = (e) => {
+        const box = e.target && e.target.closest ? e.target.closest('#video-container') : null;
+        if (!box || (e.type === 'pointerover' && e.relatedTarget && box.contains(e.relatedTarget))) return;
+        const now = Date.now();
+        if (e.type === 'pointerover' && now - _ovWakeAt < 250) return;
+        _ovWakeAt = now;
+        window.dispatchEvent(new CustomEvent('ov-player-bar-wake'));
+    };
+    for (const t of ['pointerover', 'pointerdown', 'focusin', 'keydown']) document.addEventListener(t, wake, { capture: true, passive: true });
+    window.addEventListener('ov-player-bar-wake', () => { if (dvrState.active) updateDVRUI(); });
+    // a tab in front again: in the back the bar ran at the minute, so it is brought to the second at once (12-28 review
+    // on 3b5678cc: a bar left showing came back with a clock up to a minute old)
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) window.dispatchEvent(new CustomEvent('ov-player-bar-wake')); });
+}
+
+/**
+ * Update the DVR progress bar and time display. The once-a-second tick ({ tick: true }) writes only what changed, and
+ * leaves the bar's geometry, its label and its highlights alone while nobody sees the bar (ovPlayerBarSeen); a call of
+ * any other kind (a seek, a wake, a new part) draws all of it.
+ */
+function updateDVRUI(opts) {
     if (!dvrState.active) return;
     if (dvrState.linkSeek != null && !dvrState.linkSeekDone) _dvrApplyLinkSeek();
     if (typeof _dvrSyncShareButton === 'function') _dvrSyncShareButton();
@@ -3678,12 +3743,27 @@ function updateDVRUI() {
     const container = document.getElementById('video-container');
     const m = _dvrModel();
     const landable = _dvrLandable(m);
+    const seen = !(opts && opts.tick) || dvrState.seeking || ovPlayerBarSeen();
+    // A write of what is already there is skipped (the browser reads a length back in its own words, so the last write
+    // and its reading are kept: anything else that wrote the property since is written over again).
+    const _dvrPct = (f) => (f * 100) + '%';
+    const _dvrPut = (el, prop, value) => {
+        if (!el) return;
+        const last = el._ovPut || (el._ovPut = {});
+        if (last[prop] && last[prop][0] === value && last[prop][1] === el.style[prop]) return;
+        el.style[prop] = value;
+        last[prop] = [value, el.style[prop]];
+    };
+    const _dvrHide = (el, hidden) => { if (el && el.hidden !== hidden) el.hidden = hidden; };
 
     // The part the recording does not have yet (its playlist's end → the live edge): drawn apart, never landed in.
     if (pending) {
-        pending.hidden = landable >= 0.999;
-        pending.style.left = (landable * 100) + '%';
-        pending.style.width = ((1 - landable) * 100) + '%';
+        const was = pending.hidden;
+        _dvrHide(pending, landable >= 0.999);
+        if ((seen || was) && !pending.hidden) {   // it appears where it belongs, then follows only while seen
+            _dvrPut(pending, 'left', _dvrPct(landable));
+            _dvrPut(pending, 'width', _dvrPct(1 - landable));
+        }
     }
 
     // The stretches with nothing to play (a part that cannot be played): drawn apart from the fill, never hit.
@@ -3694,37 +3774,37 @@ function updateDVRUI() {
         for (let i = 0; i < missing.children.length; i++) {
             const el = missing.children[i];
             const hole = holes[i];
-            el.hidden = !hole;
-            if (!hole) continue;
-            el.style.left = (hole.from * 100) + '%';
-            el.style.width = ((hole.to - hole.from) * 100) + '%';
+            _dvrHide(el, !hole);
+            if (!hole || !seen) continue;
+            _dvrPut(el, 'left', _dvrPct(hole.from));
+            _dvrPut(el, 'width', _dvrPct(hole.to - hole.from));
         }
-        missing.hidden = !holes.length;
+        _dvrHide(missing, !holes.length);
     }
 
     if (dvrState.isLive) {
         // At the live edge the bar shows no time of its own: the uptime beside it is the one clock. This read the DVR
         // buffer's length, which trails the stream by a segment or more ("1:30:00 [LIVE]" next to "1:30:17").
-        if (fill && !dvrState.seeking) fill.style.width = '100%';   // while a press is held the thumb is where the pointer put it
-        if (timeEl) { timeEl.hidden = true; timeEl.textContent = ''; }
-        if (container) container.classList.remove('dvr-rewound');
+        if (fill && !dvrState.seeking) _dvrPut(fill, 'width', '100%');   // while a press is held the thumb is where the pointer put it
+        if (timeEl) { _dvrHide(timeEl, true); if (timeEl.textContent) timeEl.textContent = ''; }
+        if (container && container.classList.contains?.('dvr-rewound') !== false) container.classList.remove('dvr-rewound');
     } else {
         // Rewound: how far behind live, with the position in the stream as its title
         const video = document.getElementById('video-element');
-        if (video && m.total > 0 && !dvrState.seeking) {
+        if (seen && video && m.total > 0 && !dvrState.seeking) {
             const at = m.at(dvrState.playingPart, video.currentTime);
-            const pct = m.fraction(at) * 100;
-            if (fill) fill.style.width = Math.min(pct, 100) + '%';
+            if (fill) _dvrPut(fill, 'width', Math.min(m.fraction(at) * 100, 100) + '%');
             if (timeEl) {
-                timeEl.hidden = false;
-                timeEl.textContent = `\u2212${_dvrFmtTime(m.live - at)}`;
-                timeEl.title = `${_dvrFmtTime(at)} of ${_dvrFmtTime(m.live)}; behind live`;
+                _dvrHide(timeEl, false);
+                const words = `\u2212${_dvrFmtTime(m.live - at)}`, title = `${_dvrFmtTime(at)} of ${_dvrFmtTime(m.live)}; behind live`;
+                if (timeEl.textContent !== words) timeEl.textContent = words;
+                if (timeEl.title !== title) timeEl.title = title;
             }
         }
-        if (container) container.classList.add('dvr-rewound');
+        if (container && container.classList.contains?.('dvr-rewound') !== true) container.classList.add('dvr-rewound');
     }
     _dvrGapPaint();
-    if (typeof _dvrMarkersPaint === 'function') _dvrMarkersPaint(m);
+    if (seen && typeof _dvrMarkersPaint === 'function') _dvrMarkersPaint(m);
 }
 
 /**
@@ -3932,7 +4012,7 @@ function _dvrGapPaint() {
     const video = document.getElementById('video-element');
     const elapsedMs = (dvrState.active && video && !dvrState.isLive) ? _dvrObjectElapsedMs(_dvrBarTime(video)) : null;
     const gap = _dvrGapAt(elapsedMs);
-    if (!gap) { if (chip) chip.hidden = true; return; }
+    if (!gap) { if (chip && !chip.hidden) chip.hidden = true; return; }
     if (!chip) {
         chip = document.createElement('div');
         chip.className = 'dvr-reconnecting';

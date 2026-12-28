@@ -187,6 +187,7 @@ function _cardAiHTML(text, full) {
     // The chevron is a sibling of the clamped text (not inside it) so the 2-line
     // -webkit-line-clamp overflow can't clip it away; it sits at the bottom-right.
     const showToggle = hasMore || display.length > 100;
+    if (typeof _watchAiToggles === 'function') _watchAiToggles();
     return `<div class="card-ai-overview${showToggle ? '' : ' card-ai-static'}" role="button" tabindex="0" onclick="toggleCardAi(event,this)" onkeydown="if(event.key==='Enter'||event.key===' ')toggleCardAi(event,this)"${hasMore ? ` data-full="${esc(long)}"` : ''}>
         <div class="card-ai-clamp"><i class="fa-solid fa-sparkles"></i> <span class="card-ai-text">${esc(display)}</span></div>
         ${showToggle ? '<i class="card-ai-toggle fa-solid fa-chevron-down" aria-label="Toggle overview"></i>' : ''}
@@ -225,22 +226,46 @@ function _refineAiToggle(box) {
 function _scanAiToggles() {
     document.querySelectorAll('.card-ai-overview:not([data-ai-refined])').forEach(_refineAiToggle);
 }
-// Overviews are injected across many render paths — observe the DOM and refine
-// each new one on the next frame (once it's laid out and measurable).
-if (typeof MutationObserver !== 'undefined') {
-    let _aiPending = false;
-    const _aiObserver = new MutationObserver((muts) => {
-        for (const m of muts) {
-            for (const n of m.addedNodes) {
-                if (n.nodeType === 1 && (n.matches?.('.card-ai-overview') || n.querySelector?.('.card-ai-overview'))) {
-                    if (!_aiPending) { _aiPending = true; requestAnimationFrame(() => { _aiPending = false; _scanAiToggles(); }); }
-                    return;
+// Overviews are injected across many render paths — observe the DOM and refine each new one on the next frame (once
+// it's laid out and measurable). An overview comes only from _cardAiHTML, so the page is watched only for a few seconds
+// after one was made (12-28: it looked at every change of the page, the player's clock and bar included, all the time).
+let _aiObserver = null, _aiWatchUntil = 0, _aiWatchTimer = 0;
+let _aiWaitBody = false;
+function _watchAiToggles() {
+    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+    if (!document.body) {
+        // made before the body exists (12-28 review on 3b5678cc): the watch starts once it does, and what was put in
+        // meanwhile is refined then
+        if (!_aiWaitBody) {
+            _aiWaitBody = true;
+            document.addEventListener('DOMContentLoaded', () => { _aiWaitBody = false; _watchAiToggles(); requestAnimationFrame(_scanAiToggles); }, { once: true });
+        }
+        return;
+    }
+    if (!_aiObserver) {
+        let pending = false;
+        _aiObserver = new MutationObserver((muts) => {
+            for (const m of muts) {
+                for (const n of m.addedNodes) {
+                    if (n.nodeType === 1 && (n.matches?.('.card-ai-overview') || n.querySelector?.('.card-ai-overview'))) {
+                        if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; _scanAiToggles(); }); }
+                        return;
+                    }
                 }
             }
-        }
-    });
-    if (document.body) _aiObserver.observe(document.body, { childList: true, subtree: true });
-    else document.addEventListener('DOMContentLoaded', () => _aiObserver.observe(document.body, { childList: true, subtree: true }));
+        });
+    }
+    if (!_aiWatchUntil) _aiObserver.observe(document.body, { childList: true, subtree: true });
+    _aiWatchUntil = Date.now() + 5000;
+    if (_aiWatchTimer) return;
+    const stop = () => {
+        const left = _aiWatchUntil - Date.now();
+        if (left > 0) { _aiWatchTimer = setTimeout(stop, left); return; }
+        _aiWatchTimer = 0; _aiWatchUntil = 0;
+        if (_aiObserver.takeRecords().length) requestAnimationFrame(_scanAiToggles);
+        _aiObserver.disconnect();
+    };
+    _aiWatchTimer = setTimeout(stop, 5000);
 }
 
 // How long a stream slot has been live, from its started_at (SQLite UTC datetime).
@@ -860,7 +885,7 @@ function _ovRaiseToasts() {
             if (!open) _ovDialogSeq++;   // its surfaces are closed by the sweep below, its pending claims when they arrive
             ovTopLayer(modal, open);
         }).observe(modal, { attributes: true, attributeFilter: ['class'] });
-        new MutationObserver((records) => {
+        const watch = new MutationObserver((records) => {
             const got = new Set(), stale = new Set(), staleNodes = [];
             for (const r of records) {
                 if (r.type === 'childList') {
@@ -893,6 +918,9 @@ function _ovRaiseToasts() {
                     }
                 } else if (kids.has(r.target)) consider(r.target);
             }
+            // a surface is a child of the body: only its own class, style and hidden are watched, not every change on the
+            // page (12-28: the player's clock and bar woke this once a second)
+            kids.forEach((_, n) => { if (!n._ovTopWatched) { n._ovTopWatched = true; watch.observe(n, { attributes: true, attributeFilter: ['class', 'style', 'hidden'] }); } });
             // one opener, one surface: the claim ends with the batch that brought it (the shared window adds its scrim and
             // its card together), so a second window of the same kind that turns up later is not taken for it
             got.forEach((c) => { c.open = false; });
@@ -900,7 +928,16 @@ function _ovRaiseToasts() {
             // a surface still up whose dialog closed, was replaced or was reopened goes with it (each claim closed once)
             kids.forEach((v, n) => { if (!ovDialogIsCurrent(v.token)) { kids.delete(n); stale.add(v.claim); staleNodes.push(n); } });
             if (stale.size) dismiss(stale, staleNodes);
-        }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+        });
+        watch.observe(document.body, { childList: true });
+        // and the dialog itself: its class (closeModal, an opener that drops .show) and its content (showModal's next
+        // dialog) end the instance its surfaces belong to, so the sweep above runs then too (12-28 review on 3b5678cc:
+        // a Wallet still up when a Donate in flight succeeded and closed the dialog stayed in the top layer)
+        if (modal) {
+            watch.observe(modal, { attributes: true, attributeFilter: ['class'] });
+            const content = document.getElementById('modal-content');
+            if (content) watch.observe(content, { childList: true });
+        }
         document.addEventListener('focusin', (e) => {
             if (!kids.size || !_ovTopOpen()) return;
             const up = upNow();
@@ -1388,6 +1425,7 @@ function teardownRoute(nextPath) {
     if (typeof stopHomeRefresh === 'function') stopHomeRefresh();
     if (typeof stopStreamStatusPoll === 'function') stopStreamStatusPoll();
     clearInterval(uptimeInterval);
+    if (typeof startUptime === 'function') startUptime(null);   // and the clock stops listening for the player's wake
 
     if (window._liveVodPollTimer) {
         clearInterval(window._liveVodPollTimer);
