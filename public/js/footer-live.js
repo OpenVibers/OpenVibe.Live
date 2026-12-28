@@ -10,8 +10,15 @@
  * to go next, get the full one. A streamer's channel is full while offline and compact while its
  * stream plays: the channel page claims compact for as long as the stream is live (app-channel.js
  * _channelFooter, openvibe-shared 4.15 claim()); with an older footer it stays compact.
+ *
+ * The server prints the same footer into every page it sends (server/web/site-footer.js reads this file's footerConfig),
+ * so people and crawlers get every link before any script runs, and init() below draws the same markup over it.
  */
-(function () {
+(function (factory) {
+    const api = factory();
+    if (typeof module === 'object' && module.exports) module.exports = api;   // Node: the server's copy
+    else api.start();                                                         // the browser
+})(function () {
     'use strict';
     const COMPACT_PAGES = ['channel', 'broadcast', 'chat', 'rundown', 'recap'];
     const LINKS = [
@@ -51,16 +58,30 @@
         },
     ];
 
-    /** Which footer this page deserves — compact where the footer is not the point. */
-    function variantForPage() {
-        const p = location.pathname;
+    /** Which footer a page deserves — compact where the footer is not the point. F: the shared footer (claim()). */
+    function variantFor(p, F) {
         if (p === '/' || p === '') return 'full';
-        if (/^\/@/.test(p)) return window.OpenVibeFooter && typeof OpenVibeFooter.claim === 'function' ? 'full' : 'compact';   // channels: full, compact while live
+        if (/^\/@/.test(p)) return F && typeof F.claim === 'function' ? 'full' : 'compact';   // channels: full, compact while live
         const seg = p.split('/').filter(Boolean)[0] || '';
         if (COMPACT_PAGES.includes(seg)) return 'compact';
         if (seg === 'vod' || seg === 'clip' || seg === 'recap') return 'compact';
         return 'full';
     }
+
+    /** The footer for a path, the same on the server and in the browser, so the script's first render changes nothing. */
+    function footerConfig(p, F) {
+        return {
+            service: 'live',
+            brandName: 'OpenVibe.Live',
+            tagline: 'Open-source live streaming. Go live from a browser, OBS or a robot, restream everywhere, and keep your chat, emotes and clips in one place.',
+            updates: '/updates',   // the footer's "shipped X ago" line and Updates link open this site's log
+            legalBase: '/',        // Terms, Privacy and DMCA on this site (/tos, /privacy, /dmca): one address on the server and in every browser
+            variant: variantFor(p, F),
+            links: LINKS,
+        };
+    }
+
+    function variantForPage() { return variantFor(location.pathname, window.OpenVibeFooter); }
 
     function apply() {
         if (!window.OpenVibeFooter) return;
@@ -69,20 +90,16 @@
 
     function boot() {
         if (!window.OpenVibeFooter) return setTimeout(boot, 120);
-        OpenVibeFooter.init({
-            service: 'live',
-            brandName: 'OpenVibe.Live',
-            tagline: 'Open-source live streaming. Go live from a browser, OBS or a robot, restream everywhere, and keep your chat, emotes and clips in one place.',
-            updates: '/updates',   // the footer's "shipped X ago" line and Updates link open this site's log
-            legalBase: location.origin,
-            variant: variantForPage(),
-            links: LINKS,
-        });
+        OpenVibeFooter.init(footerConfig(location.pathname, window.OpenVibeFooter));
         // SPA route changes swap the variant without a reload.
         const push = history.pushState;
         history.pushState = function () { const r = push.apply(this, arguments); setTimeout(apply, 40); return r; };
         window.addEventListener('popstate', () => setTimeout(apply, 40));
     }
 
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
-})();
+    function start() {
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+    }
+
+    return { footerConfig, variantFor, start };
+});

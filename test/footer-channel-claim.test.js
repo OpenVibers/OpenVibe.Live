@@ -37,6 +37,9 @@ assert.deepStrictEqual(calls.at(-1), ['release', 'channel-live'], 'released when
 // Both states draw it; the channel's own variant is full only when the footer can be claimed.
 assert.ok(/\/\/ ── LIVE STATE ──[\s\S]{0,800}_channelFooter\(true\);/.test(app), 'the live state claims');
 assert.ok(/getElementById\('ch-offline-area'\)\.style\.display = '';\n\s*_channelFooter\(false\);/.test(app), 'the offline state releases');
-assert.ok(read('public/js/footer-live.js').includes("if (/^\\/@/.test(p)) return window.OpenVibeFooter && typeof OpenVibeFooter.claim === 'function' ? 'full' : 'compact';"));
+// footer-live.js's own rule, run: the server prints a channel's footer by the same function (server/web/site-footer.js).
+const { variantFor } = require('../public/js/footer-live.js');
+assert.strictEqual(variantFor('/@goosely', { claim() {} }), 'full', 'a channel is full when the footer can be claimed');
+assert.strictEqual(variantFor('/@goosely', {}), 'compact', 'and compact with an older footer');
 
 console.log('channel footer: compact while live, full while offline');
