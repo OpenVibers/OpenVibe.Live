@@ -77,14 +77,20 @@ async function saveSettings(msId, userId, patch) {
     return { ...next, managed_stream_id: msId };
 }
 
-/** Keep a title in the slot's history (not twice in a row). */
+/** Keep a title in the slot's history (not twice in a row). A slot's title is kept only while its owner's slot is
+ * there, under the slot's lock (as db.deleteManagedStream and manual-title-write take it): a save that read the slot
+ * before it was deleted writes nothing after, else a hidden slot's title with no stream would stay on the public list. */
 async function record({ userId, msId = null, streamId = null, title, source }) {
     const t = clean(title);
     if (!t || !userId) return false;
-    const last = msId ? await db().get('SELECT title FROM stream_title_history WHERE managed_stream_id = ? ORDER BY id DESC LIMIT 1', [msId]) : null;
-    if (last && last.title === t) return false;
-    await db().run('INSERT INTO stream_title_history (user_id, managed_stream_id, stream_id, title, source) VALUES (?, ?, ?, ?, ?)', [userId, msId, streamId, t, source]);
-    return true;
+    const keep = async () => {
+        if (msId && !await db().get('SELECT id FROM managed_streams WHERE id = ? AND user_id = ? FOR UPDATE', [msId, userId])) return false;
+        const last = msId ? await db().get('SELECT title FROM stream_title_history WHERE managed_stream_id = ? ORDER BY id DESC LIMIT 1', [msId]) : null;
+        if (last && last.title === t) return false;
+        await db().run('INSERT INTO stream_title_history (user_id, managed_stream_id, stream_id, title, source) VALUES (?, ?, ?, ?, ?)', [userId, msId, streamId, t, source]);
+        return true;
+    };
+    return msId ? await db().tx(keep) : await keep();
 }
 
 async function historyOf({ userId = null, msId = null, limit = 30 }) {
