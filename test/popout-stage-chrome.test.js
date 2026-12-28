@@ -105,6 +105,15 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         clipsAnswer = { clipsOfStreams: [{ id: 9, title: 'A clip', duration_seconds: 65, thumbnail_url: '', content_labels: { labels: ['18+'] }, is_nsfw: 1 }] };
         await h.eventually(async () => { await w.p.evaluate(`OvPopoutStage.update({})`); assert.strictEqual((await w.facts()).clips.length, 1, 'asked again'); }, { timeout: 5000, every: 100 });
         assert.ok((await clipBlur()).every((f) => /blur\(24px\)/.test(f)), 'an 18+ clip is covered');
+        // With pictures: an ordinary clip under an 18+ stream is clear, and whoever cut an 18+ one sees it.
+        const PIC = 'https://openvibe.media/pic.png';
+        clipsAnswer = { clipsOfStreams: [{ id: 9, title: 'Ordinary', thumbnail_url: PIC }, { id: 10, title: 'Mine', thumbnail_url: PIC, is_nsfw: 1, clip_creator_username: 'Ann' }, { id: 11, title: 'Theirs', thumbnail_url: PIC, is_nsfw: 1, clip_creator_username: 'Bob' }] };
+        await w.p.evaluate(`currentUser = { id: 3, username: 'ann' }; OvPopoutStage.update({ stream: ${JSON.stringify({ ...STREAM, is_nsfw: 1 })} }); window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
+        const pics = () => w.p.evaluate(`JSON.stringify([...document.querySelectorAll('.ps-clip')].map((n) => { const pic = n.querySelector('.ps-clip-pic'); if (!pic.querySelector('img')) pic.prepend(document.createElement('img')); return getComputedStyle(pic.querySelector('img')).filter; }))`);
+        await h.eventually(async () => assert.strictEqual((await w.facts()).clips.length, 3), { timeout: 5000, every: 50 });
+        const [plain, own, other] = JSON.parse(await pics());
+        assert.ok(plain === 'none' && own === 'none' && /blur\(24px\)/.test(other), JSON.stringify([plain, own, other]));
+        await w.p.evaluate(`currentUser = null; OvPopoutStage.update({ stream: ${JSON.stringify(STREAM)} })`);
         clipsAnswer = null;
         await w.p.evaluate(`window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
         // An 18+ stream's still is blurred until this browser confirmed; an ordinary one is clear.
