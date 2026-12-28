@@ -1538,20 +1538,28 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
  * the red rows go from every list, and the floating window's list, which outlives pages and only asks for what came
  * after its newest row, starts again as the one here now. Signing in from a guest loses nothing a guest may not see.
  */
-let _chatReaderSeen = null;
 function _chatReaderNow() {
     return (typeof currentUser !== 'undefined' && currentUser && currentUser.id != null) ? `u${currentUser.id}` : 'anon';
 }
+let _chatReaderSeen = _chatReaderNow();   // who this page's rows are drawn for from the start
 function _chatReaderChanged() {
     const was = _chatReaderSeen, now = _chatReaderNow();
     _chatReaderSeen = now;
     if (was === now || (now !== 'anon' && (was === null || was === 'anon'))) return false;
     document.querySelectorAll('.chat-msg.chat-msg-held').forEach((el) => el.remove());
-    // The room's copy in the making belongs to who left: it is dropped, with its timer, and a history read of theirs that is
-    // still on its way is not drawn or kept for the next reader.
-    clearTimeout(_chatCacheLive.timer);
-    _chatCacheLive.room = null; _chatCacheLive.entry = null;
+    // Chat gives a writer their own held line unmarked (it looks posted to them): every row of the account that left
+    // goes too, its public ones coming back with the next reader's history (_chatReaderRehydrate).
+    const wasId = /^u(.+)$/.exec(was || '')?.[1];
+    if (wasId) {
+        document.querySelectorAll(`.chat-msg [data-user-id=${JSON.stringify(wasId)}]`).forEach((name) => name.closest('.chat-msg')?.remove());
+    }
+    clearFullscreenChatMessages();
+    _fullscreenChatRecent = [];
+    // The room's copy in the making belongs to who left: it is dropped, with its timer, and a read of theirs that is still
+    // on its way (a history, a rejoin's catch-up) is not drawn or kept for the next reader.
+    _chatCacheForget();
     _chatHydrateGen++;
+    _chatRejoinGen++;
     _chatHydrating = false;
     _fcwGen++;
     _fcwHydrating = false;
@@ -1562,6 +1570,11 @@ function _chatReaderChanged() {
     _fcwIds.clear(); _fcwLastId = 0;
     if (_fcwOpen || had) hydrateWidgetOnly({ reason: 'account' }).catch(() => {});
     return true;
+}
+/** The main pane drawn again for who is here now (no new socket was built to bring their history). */
+function _chatReaderRehydrate() {
+    const { messages } = getChatEl();
+    if (messages && (_chatActive || messages.querySelector('.chat-msg'))) hydrateActiveChatHistory(chatStreamId, { clear: true }).catch(() => {});
 }
 /**
  * A viewer who stayed through a break and re-joined the same channel's new live part keeps the
@@ -1620,6 +1633,7 @@ function _fcwCacheAppend(rows) {
         const key = _chatCacheKey('global');
         const raw = localStorage.getItem(key);
         const entry = raw ? JSON.parse(raw) : { kind: 'global', data: { messages: [] } };
+        _chatCacheOwn(entry);
         const seen = new Set((entry.data.messages || []).map((m) => String(m.id)));
         for (const m of rows) {
             const id = _chatId(m?.id);
@@ -1756,6 +1770,20 @@ function _chatCacheKey(room) {
     const who = (typeof currentUser !== 'undefined' && currentUser && currentUser.id) ? `u${currentUser.id}` : 'anon';
     return `${_CHAT_CACHE_PREFIX}${who}:${room}`;
 }
+/**
+ * Whose copy this is. A held line (`held`: Chat gives it only to who moderates the room) is kept in a copy stamped with
+ * its reader's key. One without the stamp (written before it existed, or by a late write of the account that was here
+ * before) loses its held lines before it is drawn or extended: the history read gives a moderator theirs again.
+ */
+function _chatCacheOwn(entry) {
+    const who = _chatCacheKey('');
+    if (entry.who === who) return entry;
+    const strip = (rows) => (Array.isArray(rows) ? rows.filter((m) => !(m && m.held)) : rows);
+    if (entry.data) entry.data.messages = strip(entry.data.messages);
+    if (Array.isArray(entry.globalMsgs)) entry.globalMsgs = strip(entry.globalMsgs);
+    entry.who = who;
+    return entry;
+}
 function _chatCacheRead(room) {
     try {
         const raw = localStorage.getItem(_chatCacheKey(room));
@@ -1765,7 +1793,9 @@ function _chatCacheRead(room) {
         if (Date.now() - (v.at || 0) > 3 * 86400000) return null; // older than three days: not worth showing
         // A kept line whose expiry has passed since (the sweep's delete came while this page was away) is neither
         // painted nor kept: judged by this browser's clock, as the copy is only a head start the fetch then replaces.
-        const now = Date.now(), live = (rows) => (Array.isArray(rows) ? rows.filter((m) => !_chatLineExpired(m, now)) : rows);
+        // Nor is a held line in a copy not stamped as this reader's (_chatCacheOwn).
+        const mine = v.who === _chatCacheKey('');
+        const now = Date.now(), live = (rows) => (Array.isArray(rows) ? rows.filter((m) => !_chatLineExpired(m, now) && (mine || !(m && m.held))) : rows);
         const messages = live(v.data.messages), globalMsgs = live(v.globalMsgs);
         if (messages.length !== v.data.messages.length || (Array.isArray(globalMsgs) && globalMsgs.length !== v.globalMsgs.length)) {
             v.data.messages = messages;
@@ -1781,10 +1811,11 @@ function _chatCacheWrite(room, payload) {
         const trim = (arr, source) => (Array.isArray(arr) ? arr.filter((m) => _chatKeep(m, source)).slice(-_CHAT_CACHE_ROWS) : []);
         const data = { ...payload.data, messages: trim(payload.data?.messages, scope) };
         if (Array.isArray(data.events)) data.events = data.events.filter((ev) => _chatKeepEvent(ev, scope));
-        const entry = { at: Date.now(), kind: payload.kind, scope, data, globalMsgs: trim(payload.globalMsgs, 'global') };
+        const entry = { at: Date.now(), who: _chatCacheKey(''), kind: payload.kind, scope, data, globalMsgs: trim(payload.globalMsgs, 'global') };
         if (room === _chatRoomKey(chatStreamId)) {
             _chatCacheLive.room = room;
             _chatCacheLive.entry = entry;
+            _chatCacheLive.key = _chatCacheKey(room);
         }
         localStorage.setItem(_chatCacheKey(room), JSON.stringify(entry));
         // Keep at most N rooms: drop the oldest.
@@ -1797,18 +1828,31 @@ function _chatCacheWrite(room, payload) {
     } catch { /* quota or disabled storage: the cache is only a head start */ }
 }
 // Live messages extend the cached copy (debounced), so the next reload is current too.
-const _chatCacheLive = { room: null, entry: null, timer: 0 };
+// `key` is the storage key the entry was read for: its rows are that reader's (a moderator's held lines among them), so
+// a write that fires once another reader is here (signed out, another account) is dropped, never kept under their key.
+const _chatCacheLive = { room: null, entry: null, key: null, timer: 0 };
+function _chatCacheForget() {
+    const c = _chatCacheLive;
+    clearTimeout(c.timer);
+    c.timer = 0; c.room = null; c.entry = null; c.key = null;
+}
+/** The live entry, while it is still the copy of who is here now. */
+function _chatCacheLiveEntry() {
+    const c = _chatCacheLive;
+    if (c.entry && c.key !== _chatCacheKey(c.room)) _chatCacheForget();
+    return c.entry;
+}
 function _chatCacheNoteLive(msg) {
     const c = _chatCacheLive;
-    if (!c.entry || !msg || msg.id == null || !msg.message) return;
+    if (!_chatCacheLiveEntry() || !msg || msg.id == null || !msg.message) return;
     if (c.room !== _chatRoomKey(chatStreamId)) return;
     c.entry.data.messages.push({ ...msg, message: msg.message || msg.text, user_id: msg.user_id, timestamp: msg.timestamp || new Date().toISOString() });
     if (c.entry.data.messages.length > _CHAT_CACHE_ROWS) c.entry.data.messages.splice(0, c.entry.data.messages.length - _CHAT_CACHE_ROWS);
     clearTimeout(c.timer);
-    const { entry, room } = c;
+    const { entry } = c;
     c.timer = setTimeout(() => {
-        if (c.entry !== entry) return;
-        try { entry.at = Date.now(); localStorage.setItem(_chatCacheKey(room), JSON.stringify(entry)); } catch { /* */ }
+        if (c.entry !== entry || _chatCacheLiveEntry() !== entry) return;
+        try { entry.at = Date.now(); localStorage.setItem(c.key, JSON.stringify(entry)); } catch { /* */ }
     }, 2000);
 }
 // Whose rows a cached room holds. Entries cached before scopes were stored have none: a sibling slot of the
@@ -1825,6 +1869,7 @@ function _chatCacheScope(entry, room) {
 }
 function _chatCacheDrop(match, eventMatch = null) {
     const c = _chatCacheLive;
+    _chatCacheLiveEntry();
     const drop = (entry, room) => {
         if (!entry?.data) return;
         const scope = _chatCacheScope(entry, room);
@@ -1850,16 +1895,16 @@ function _chatCacheDrop(match, eventMatch = null) {
 /** A message's link cards, kept in the chat cache so a reload draws them without waiting for Chat. */
 function _chatCacheEmbeds(id, embeds) {
     const c = _chatCacheLive;
-    if (!c.entry) return;
+    if (!_chatCacheLiveEntry()) return;
     for (const row of c.entry.data.messages) if (String(row.id) === String(id)) row.embeds = embeds.slice(0, _CHAT_EMBEDS_MAX);
-    try { localStorage.setItem(_chatCacheKey(c.room), JSON.stringify(c.entry)); } catch { /* cache is optional */ }
+    try { localStorage.setItem(c.key, JSON.stringify(c.entry)); } catch { /* cache is optional */ }
 }
 
 function _chatCacheEdit(id, message) {
     const c = _chatCacheLive;
-    if (!c.entry) return;
+    if (!_chatCacheLiveEntry()) return;
     for (const row of c.entry.data.messages) if (String(row.id) === String(id)) { row.message = message.message; row.edited_at = message.edited_at; row.card = message.card || null; }
-    try { localStorage.setItem(_chatCacheKey(c.room), JSON.stringify(c.entry)); } catch { /* cache is optional */ }
+    try { localStorage.setItem(c.key, JSON.stringify(c.entry)); } catch { /* cache is optional */ }
 }
 
 /* ── Chat rows beside the Shared scroll parts ── */
@@ -8791,7 +8836,8 @@ document.addEventListener('ov:fragment', () => {
 // message with the new token so the server upgrades the connection.
 // On logout, reconnect so the server assigns a fresh anon identity.
 window.addEventListener('openvibe-auth-changed', (e) => {
-    _chatReaderChanged();
+    const readerChanged = _chatReaderChanged();
+    let rebuilt = false;
     const token = e.detail?.token || null;
     // The socket remembers the token it authenticated with (set when it was created and on join).
     // That is the identity to compare against. The old check looked at a flag set only when someone
@@ -8811,8 +8857,12 @@ window.addEventListener('openvibe-auth-changed', (e) => {
             const sid = chatStreamId, ch = chatChannelUserId;
             destroyChat(true);
             initChat(sid || null, ch);
+            rebuilt = true;
         }
     }
+    // Another reader, and no new socket to bring their history (this one was closed, waiting to reconnect): the pane is
+    // drawn again for them now, not left with what the last account was shown until a reconnect, which may not refill it.
+    if (readerChanged && !rebuilt) _chatReaderRehydrate();
 
     // Also re-auth background broadcast WS if active
     if (token && _bgBroadcastWs && _bgBroadcastWs.readyState === WebSocket.OPEN) {
