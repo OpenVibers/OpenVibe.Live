@@ -1,0 +1,72 @@
+'use strict';
+/**
+ * The Star of OpenVibe counts listed streams only (server/home/star-job.js), as the home pulse does: a streamer whose
+ * recent streams are all unlisted (an unlisted slot, a private agent stream, a session kept unlisted) is no candidate,
+ * their hours and viewers are not added to anyone's, and a star picked before that rule is replaced at the next check.
+ */
+const assert = require('assert');
+const db = require('../server/db/database');
+
+(async () => {
+await db.initDb();
+require('../server/chat/chat-reads').windowStats = async () => ({ messages: 0 });
+require('../server/ai/llm').isEnabled = () => false;
+
+const ago = (min) => new Date(Date.now() - min * 60000).toISOString().replace('T', ' ').slice(0, 19);
+const mk = async (username) => {
+    await db.createUser({ username, email: `${username}@x`, password_hash: 'x', display_name: username, stream_key: username.padEnd(32, '0') });
+    return (await db.get('SELECT id FROM users WHERE username = ?', [username])).id;
+};
+const slot = async (uid, slug, set) => {
+    const channel = await db.ensureChannel(uid);
+    const id = Number((await db.createManagedStream({ user_id: uid, channel_id: channel.id, slug, title: slug, protocol: 'rtmp' })).lastInsertRowid);
+    if (set) await db.run(`UPDATE managed_streams SET ${set} WHERE id = ?`, [id]);
+    return id;
+};
+const stream = async (uid, msid, { hours = 1, peak = 1, kept = false } = {}) => db.run(
+    'INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at, ended_at, duration_seconds, peak_viewers, kept_unlisted) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)',
+    [uid, msid, 'Night', ago(600), ago(300), hours * 3600, peak, kept]);
+
+const quiet = await mk('starquiet'), hidden = await mk('starhidden'), agent = await mk('staragent'), kept = await mk('starkept');
+await stream(quiet, await slot(quiet, 'quiet-main'), { hours: 1, peak: 2 });
+await stream(hidden, await slot(hidden, 'hidden-unl', 'unlisted = true'), { hours: 12, peak: 40 });
+await stream(agent, await slot(agent, 'agent-desk', "kind = 'agent'"), { hours: 9, peak: 30 });
+await stream(kept, null, { hours: 8, peak: 20, kept: true });
+// A listed streamer with an unlisted slot too: only the listed stream counts toward their numbers.
+await stream(quiet, await slot(quiet, 'quiet-unl', 'unlisted = true'), { hours: 20, peak: 90 });
+
+const job = require('../server/home/star-job');
+const names = (await job.candidates()).map((c) => c.username);
+assert.ok(names.includes('starquiet'), 'a streamer with a listed stream is a candidate');
+for (const n of ['starhidden', 'staragent', 'starkept']) assert.ok(!names.includes(n), `${n}: unlisted streams make no candidate`);
+const q = (await job.candidates()).find((c) => c.username === 'starquiet');
+assert.deepStrictEqual([Number(q.sessions), Number(q.hours), Number(q.peak_viewers)], [1, 1, 2], 'an unlisted stream adds no hours, streams or viewers');
+
+// A star picked from unlisted streams before this rule: the next check replaces it, numbers and all.
+const old = { username: 'starhidden', headline: 'starhidden is today\'s star', reason: '12h live across 1 stream in the last two weeks, peaking at 40 viewers.',
+    picked_at: Date.now() - 3600000, next_at: Date.now() + 20 * 3600000, by: 'score', history: ['starhidden'] };
+await db.setState(job.STATE_KEY, JSON.stringify(old));
+await db.setSetting('star_streamer', 'starhidden');
+const read = db.get;
+db.get = async () => { throw new Error('database busy'); };
+let out;
+try { out = await job.rotate(); } finally { db.get = read; }
+assert.strictEqual(out.current, 'starhidden', 'a failed read keeps the star until the next check');
+out = await job.rotate();
+assert.strictEqual(out.picked, 'starquiet', 'the next check picks from listed streams');
+const pick = await job.loadPick();
+assert.strictEqual(pick.username, 'starquiet');
+assert.ok(!/40 viewers|12h/.test(pick.reason), 'the new reason line counts listed streams only');
+assert.strictEqual(await db.getSetting('star_streamer'), 'starquiet');
+// A listed star keeps their day.
+assert.strictEqual((await job.rotate()).current, 'starquiet');
+
+// Nobody listed left to pick: the old star's reason line goes.
+await db.run('UPDATE streams SET kept_unlisted = true WHERE user_id = ?', [quiet]);
+await db.setState(job.STATE_KEY, JSON.stringify(old));
+assert.ok((await job.rotate()).none);
+const left = await job.loadPick();
+assert.deepStrictEqual([left.headline, left.reason], [null, null], 'no numbers of unlisted streams stay on the home page');
+console.log('✅ the Star of OpenVibe counts listed streams only');
+process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });

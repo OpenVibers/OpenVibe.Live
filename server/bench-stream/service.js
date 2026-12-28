@@ -5,6 +5,9 @@ const { client } = require('./bench-client');
 const delivery = require('../chat/chat-delivery');
 const { publicBenchPoll: publicPoll } = require('../web/serializers');
 
+// A round Bench has not finished with two good entries in this time is failed, so a new one can start.
+const PENDING_LIMIT_MS = 10 * 60 * 1000;
+
 const VALID_KINDS = new Set(['design.page', 'design.component', 'games.fun', 'meme.caption', 'vision.pair', 'codes.review', 'surf.desk', 'chat.reply', 'speech.tts', 'translate.ja', 'search.answer']);
 
 async function line(row, message, suffix) {
@@ -20,8 +23,8 @@ async function start(streamerId, { kind, prompt, durationSeconds = 60 }) {
     const streams = await db.getLiveStreamsByUserId(streamerId);
     const stream = streams && streams[0];
     if (!stream) throw new Error('Go live before starting a Bench round.');
-    const active = await db.get("SELECT id FROM live_bench_polls WHERE streamer_id = ? AND status IN ('pending', 'open', 'closing') LIMIT 1", [streamerId]);
-    if (active) throw new Error('Finish the current Bench round first.');
+    const active = await db.get("SELECT id, status, created_at FROM live_bench_polls WHERE streamer_id = ? AND status IN ('pending', 'open', 'closing') LIMIT 1", [streamerId]);
+    if (active && !(pendingTooLong(active) && await fail(active))) throw new Error('Finish the current Bench round first.');
     const subject = await require('../auth/identity-sync').subjectOf(streamerId);
     if (!subject) throw new Error('Sign in again to start a Bench round.');
     const task = await client().tasks.create(kind, { prompt: prompt.trim(), public: true }, { actingSubject: subject });
@@ -43,20 +46,31 @@ async function current(streamerId) {
     return publicPoll(row);
 }
 
+function pendingTooLong(row) {
+    const created = new Date(row.created_at).getTime();
+    return row.status === 'pending' && Number.isFinite(created) && Date.now() - created >= PENDING_LIMIT_MS;
+}
+
+/** Fails a pending poll; only one still pending changes, so a late answer from Bench cannot revive it. */
+async function fail(row) {
+    return !!(await db.run("UPDATE live_bench_polls SET status = 'failed' WHERE id = ? AND status = 'pending'", [row.id])).changes;
+}
+
 async function advance(row) {
     if (row.status === 'pending') {
         const stream = await db.getStreamById(row.stream_id);
-        if (!stream || !stream.is_live) {
-            await db.run("UPDATE live_bench_polls SET status = 'failed' WHERE id = ? AND status = 'pending'", [row.id]);
+        // Checked before Bench is asked, so a Bench that keeps erroring cannot hold the round open either.
+        if (!stream || !stream.is_live || pendingTooLong(row)) {
+            await fail(row);
             return;
         }
         const { round } = await client().rounds.get(row.round_id);
-        if (round.status === 'failed') {
-            await db.run("UPDATE live_bench_polls SET status = 'failed' WHERE id = ? AND status = 'pending'", [row.id]);
+        const entries = (round.entries || []).filter((e) => !e.error).slice(0, 2);
+        if (round.status === 'failed' || (round.status === 'finished' && entries.length < 2)) {
+            await fail(row);
             return;
         }
-        const entries = (round.entries || []).filter((e) => !e.error).slice(0, 2);
-        if (round.status !== 'finished' || entries.length !== 2) return;
+        if (round.status !== 'finished') return;
         const opened = await db.run(`UPDATE live_bench_polls SET status = 'open', entries = ?, closes_at = now() + duration_seconds * interval '1 second'
             WHERE id = ? AND status = 'pending'`, [JSON.stringify(entries), row.id]);
         if (opened.changes) await line(row, `Bench vote is open for ${row.duration_seconds}s: !1, !2 or !tie. ${row.prompt}`.slice(0, 480), 'open');
@@ -119,4 +133,4 @@ function startJobs() {
     }, { initialDelayMs: 1000 });
 }
 
-module.exports = { start, current, vote, startJobs, publicPoll, advance };
+module.exports = { start, current, vote, startJobs, publicPoll, advance, PENDING_LIMIT_MS };

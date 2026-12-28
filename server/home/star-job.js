@@ -30,7 +30,7 @@ async function loadPick() {
 }
 async function pinned() { try { return String(await db.getSetting('star_streamer_pinned') || '').trim(); } catch { return ''; } }
 
-/** Everyone who streamed recently, with the numbers the picker looks at. */
+/** Everyone who streamed recently, with the numbers the picker looks at. Only listed streams count (listedSql), as on the home pulse. */
 async function candidates() {
     const sinceMs = Date.now() - CANDIDATE_DAYS * 86400000;
     const rows = await db.all(`
@@ -46,7 +46,7 @@ async function candidates() {
                (SELECT COALESCE(so.overview_short, so.overview) FROM streamer_overviews so WHERE so.user_id = u.id) AS overview,
                (SELECT ${categorySql('ch')} FROM channels ch WHERE ch.user_id = u.id) AS category
         FROM users u JOIN streams s ON s.user_id = u.id
-        WHERE s.started_at >= datetime('now', ?) AND COALESCE(u.is_banned, 0) = 0
+        WHERE s.started_at >= datetime('now', ?) AND ${db.listedSql('s')} AND COALESCE(u.is_banned, 0) = 0
         GROUP BY u.id
         ORDER BY hours DESC LIMIT 40`, [`-${CANDIDATE_DAYS} days`, `-${CANDIDATE_DAYS} days`, `-${CANDIDATE_DAYS} days`]) || [];
     // Chat lines per streamer over the window, from OpenVibe.Chat (Live's own tables when Live runs
@@ -90,17 +90,33 @@ async function aiPick(cands, exclude, previous) {
     return { cand: c, headline: String(out.headline || '').trim().slice(0, 60), reason: String(out.reason || '').trim().slice(0, 170) };
 }
 
+/**
+ * Whether the current star still has a listed stream in the window (a day longer, as it ages through the star's day). A star picked before only listed streams counted,
+ * or one whose streams have since become unlisted, is replaced at the next check. A failed read keeps the star.
+ */
+async function stillListed(username) {
+    try {
+        return !!(await db.get(`SELECT 1 FROM users u JOIN streams s ON s.user_id = u.id
+            WHERE LOWER(u.username) = LOWER(?) AND s.started_at >= datetime('now', ?) AND ${db.listedSql('s')} LIMIT 1`,
+        [String(username || ''), `-${CANDIDATE_DAYS + 1} days`]));
+    } catch { return true; }
+}
+
 /** Pick a new star now (force) or when the current one has had its day. */
 async function rotate({ force = false } = {}) {
     if (_busy) return { busy: true };
     if (await pinned()) return { pinned: await pinned() };
     const cur = await loadPick();
     const now = Date.now();
-    if (!force && cur && cur.next_at && now < Number(cur.next_at)) return { current: cur.username, next_at: cur.next_at };
+    if (!force && cur && cur.next_at && now < Number(cur.next_at) && await stillListed(cur.username)) return { current: cur.username, next_at: cur.next_at };
     _busy = true;
     try {
         const cands = await candidates();
-        if (!cands.length) return { none: true };
+        if (!cands.length) {
+            // Nobody to replace a star whose streams are no longer listed: its reason line names their numbers, so it goes.
+            if (cur && (cur.reason || cur.headline) && !await stillListed(cur.username)) await db.setState(STATE_KEY, JSON.stringify({ ...cur, headline: null, reason: null }));
+            return { none: true };
+        }
         // Recent stars (and whatever the setting / env currently holds) are ineligible.
         const history = Array.isArray(cur && cur.history) ? cur.history.slice() : [];
         let currentName = ''; try { currentName = String(await db.getSetting('star_streamer') || require('../config').starStreamer || '').trim(); } catch { /* */ }
