@@ -306,7 +306,7 @@ async function eraseUsers(d, userIds, { now = new Date().toISOString(), subjects
     const bump = (o, k, n) => { if (n) o[k] = (o[k] || 0) + n; };
     const cols = await personColumns(d);
     const usersCols = await columnNames(d, 'users');
-    await d.tx(async () => {
+    await d.tx(async (tx) => {
         for (const uid of userIds) {
             for (const [t, list] of cols) {
                 const where = list.map((c) => `${q(c.col)} = ?`).join(' OR ');
@@ -336,6 +336,8 @@ async function eraseUsers(d, userIds, { now = new Date().toISOString(), subjects
         // After the linked accounts went: a reminder set at the same moment either waited for them and is refused, or
         // was committed first and goes here (schedules.remind locks the subject's link).
         for (const [t, c] of Object.entries(await eraseBySubject(d, subjects))) bump(erased, t, c);
+        // The tombstone withdraws the person's channel and any warm public page or sitemap naming them.
+        if (userIds.length) tx.afterCommit(() => require('./usernames').invalidateChannels());
     });
     return { erased, retained };
 }
