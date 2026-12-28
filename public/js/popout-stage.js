@@ -128,7 +128,7 @@
             const rows = data && Array.isArray(data.clipsOfStreams) ? data.clipsOfStreams.slice(0, CLIPS) : [];
             clips.replaceChildren(...rows.map((c) => {
                 const a = el('a', 'ps-clip');
-                a.href = typeof videoHref === 'function' ? videoHref('clip', c.id) : `/clip/${Number(c.id)}`;
+                a.href = videoHref('clip', c.id);
                 a.target = '_blank';
                 a.rel = 'noopener';
                 const pic = el('span', 'ps-clip-pic');
