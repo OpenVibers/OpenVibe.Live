@@ -936,6 +936,7 @@ router.get('/channel/:username/live', async (req, res) => {
         res.json({
             channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
                 subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id),
+                is_nsfw: Number(channel.is_nsfw) ? 1 : 0,   // marked mature while a stream runs: the stream's own flag is from its start
                 ...(chatLimits ? { chat_limits: chatLimits } : {}) },
             streams: liveStreams,
         });

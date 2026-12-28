@@ -39,7 +39,6 @@
     stage.id = 'pc-stage';
     stage.setAttribute('aria-label', 'The stream');
     const screen = el('div', 'ps-screen');
-    screen.setAttribute('data-ov-labels-media', '');   // an 18+ still is blurred until this browser confirmed (style.css), as on the cards
     const still = el('img', 'ps-still');
     still.alt = '';
     still.decoding = 'async';
@@ -49,7 +48,12 @@
     const play = el('button', 'ps-play');
     play.type = 'button';
     play.append(icon('fa-play'), el('span', '', 'Watch here'));
-    screen.append(still, play);
+    // An 18+ still is blurred until this browser confirmed (style.css), as on the cards. Only the still: the button over it
+    // and the player, which asks for itself, stay clear.
+    const media = el('div', 'ps-media');
+    media.setAttribute('data-ov-labels-media', '');
+    media.append(still);
+    screen.append(media, play);
     const title = el('h2', 'ps-title');
     const facts = el('p', 'ps-facts');
     const open = el('a', 'ps-open');
@@ -72,6 +76,7 @@
     let now = { mode: 'global', name: null, slot: null, stream: null };
     let playing = null;          // the stream whose player is in the panel
     let clipsOf = null;          // the channel whose clips were asked for
+    let clipsAsk = 0;            // which asking: an answer that comes after a newer one was asked for changes nothing
     let clock = 0;
 
     const channelPath = () => `/@${encodeURIComponent(now.name)}${now.slot ? `/${encodeURIComponent(now.slot)}` : ''}`;
@@ -114,11 +119,12 @@
         const name = now.name;
         if (!name || clipsOf === name) return;
         clipsOf = name;
+        const ask = ++clipsAsk;
         try {
             const r = await fetch(`/api/streams/channel/${encodeURIComponent(name)}?clipsOfLimit=${CLIPS}&clipsOfOffset=0`);
             if (!r.ok) throw new Error(`clips: ${r.status}`);   // asked again with the next live check, like a lost connection
             const data = await r.json();
-            if (name !== now.name) return;
+            if (ask !== clipsAsk || name !== now.name) return;
             const rows = data && Array.isArray(data.clipsOfStreams) ? data.clipsOfStreams.slice(0, CLIPS) : [];
             clips.replaceChildren(...rows.map((c) => {
                 const a = el('a', 'ps-clip');
@@ -141,7 +147,7 @@
                 return a;
             }));
             more.hidden = !rows.length;
-        } catch { if (clipsOf === name) clipsOf = null; /* asked again with the next live check */ }
+        } catch { if (ask === clipsAsk) clipsOf = null; /* asked again with the next live check */ }
     }
 
     // ── Room for it ─────────────────────────────────────────────────────────
@@ -173,7 +179,7 @@
             if (playing != null && (!now.stream || now.stream.id !== playing)) stopPlayer();
             stage.classList.toggle('is-live', !!now.stream);
             const s = now.stream || {}, said = s.content_labels && Array.isArray(s.content_labels.labels) ? s.content_labels.labels.map(String) : [];
-            if (Number(s.is_nsfw) && !said.includes('18+')) said.push('18+');
+            if (now.stream && (Number(s.is_nsfw) || now.mature) && !said.includes('18+')) said.push('18+');
             if (said.length && !(typeof ovIsMine === 'function' && ovIsMine(s))) stage.setAttribute('data-ov-labels', said.join(' ')); else stage.removeAttribute('data-ov-labels');
             play.hidden = !now.stream;
             title.textContent = now.stream ? (now.stream.title || 'Live') : `${now.name || ''}`;

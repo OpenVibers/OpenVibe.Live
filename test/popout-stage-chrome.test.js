@@ -92,6 +92,10 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         assert.strictEqual(await blur(), 'none');
         await w.p.evaluate(`OvPopoutStage.update({ stream: ${JSON.stringify({ ...STREAM, is_nsfw: 1 })} })`);
         assert.match(await blur(), /blur\(24px\)/, 'an 18+ still is not shown before it was confirmed');
+        assert.strictEqual(await w.p.evaluate(`getComputedStyle(document.querySelector('.ps-play')).filter`), 'none', 'the button over it stays clear');
+        await w.p.evaluate(`OvPopoutStage.update({ mature: true, stream: ${JSON.stringify(STREAM)} })`);
+        assert.match(await blur(), /blur\(24px\)/, 'a channel marked mature while the stream runs');
+        await w.p.evaluate(`OvPopoutStage.update({ mature: false })`);
         await w.p.evaluate(`OvPopoutStage.update({ stream: ${JSON.stringify(STREAM)} })`);
         // A press plays it there; the stream ending takes the player away.
         f = await w.press('.ps-play');

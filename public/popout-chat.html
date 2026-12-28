@@ -242,6 +242,7 @@
     let mode = 'global';          // 'global' | 'channel' (username-scoped, live-following)
     let channelName = null;       // streamer username
     let channelUserId = null;     // resolved streamer user id
+    let channelMature = false;    // the channel's own 18+ switch, as of the last live check
     let pinnedStreamId = null;    // requested stream id (only honored while it's live)
     // The slot's name (?slot=), from a page at /@name/<slot>: a named unlisted stream is found by it only, not by its number.
     const pinnedSlot = String(params.get('slot') || '').slice(0, 80) || null;
@@ -288,7 +289,7 @@
         const stage = window.OvPopoutStage;
         if (!stage) return;
         const stream = (live || []).find((s) => Number(s.id) === Number(activeStreamId)) || null;
-        stage.update({ mode, name: channelName, slot: !stream ? null : pinnedSlot && Number(stream.id) === Number(pinnedStreamId) ? pinnedSlot : stream.managed_stream_slug || stream.managed_stream_id || null, stream });
+        stage.update({ mode, name: channelName, slot: !stream ? null : pinnedSlot && Number(stream.id) === Number(pinnedStreamId) ? pinnedSlot : stream.managed_stream_slug || stream.managed_stream_id || null, stream, mature: channelMature });
     }
 
     // ── Settings: entirely the shared chat.js settings panel (toggleChatSettings) ──
@@ -377,6 +378,7 @@
         if (data.channel) {
             channelUserId = data.channel.user_id || channelUserId;
             channelName = data.channel.username || channelName;
+            channelMature = !!Number(data.channel.is_nsfw);
             if (data.channel.chat_limits) applyChatLimits(data.channel.chat_limits);
         }
         return data.streams || [];
