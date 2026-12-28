@@ -611,6 +611,9 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview.is-small { width: 128px; margin-left: -64px; }
 .dvr-preview.is-small .dvr-preview-thumb { height: 72px; }
 .dvr-preview.is-small .dvr-preview-t { padding: 4px 8px 5px; }
+/* Its two lines stay one line each, whatever the font or the words ("−1:01:35 behind live", a marker's label): a
+   wrapped line made the card too tall for the player, and the picture went. */
+.dvr-preview.is-small .dvr-preview-t b, .dvr-preview.is-small .dvr-preview-t span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dvr-preview.is-tight .dvr-preview-thumb { display: none; }
 .dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
 .dvr-preview-thumb:not(.is-empty) svg { display: none; }
