@@ -244,7 +244,8 @@ function ensureWhipHeartbeatTimer(session) {
  * One keepalive beat of a session: touch the stream's heartbeat, or close the session once its sender is gone. A
  * quiet session ends the stream only when it was the stream's last session: a second one (a reconnect that raced the
  * first, its ICE still settling) is the encoder that is there, and ending the stream would close its room under it.
- * If that one never connects, its own ICE failure or the lost heartbeat ends the stream.
+ * If that one never connects, its own ICE failure or the lost heartbeat ends the stream. A browser studio may publish
+ * into the same stream beside the encoder: while anything else is on air in its room, the stream stays.
  */
 async function whipKeepaliveTick(session, now = Date.now()) {
     if (!sessions.has(session.resourceId) || !session.iceReady) {
@@ -258,7 +259,7 @@ async function whipKeepaliveTick(session, now = Date.now()) {
         if (!sessions.has(session.resourceId)) return; // closed while the stats were read
         console.warn(`[WHIP] No packet from stream ${session.streamId} (session ${session.resourceId}) for ${Math.round(_WHIP_GONE_MS / 1000)} s: its sender is gone`);
         await cleanupSession(session.resourceId, { endStreamIfNoActiveSessions: false, reason: 'sender_gone' });
-        if (findSessionsByStreamId(session.streamId).length === 0) await endWhipStreamForSession(session, 'sender_gone');
+        if (findSessionsByStreamId(session.streamId).length === 0 && !hasSfuProducers(session.streamId)) await endWhipStreamForSession(session, 'sender_gone');
         return;
     }
     await touchWhipHeartbeat(session.streamId, 'whip_keepalive');

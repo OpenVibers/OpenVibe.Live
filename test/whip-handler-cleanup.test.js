@@ -160,6 +160,16 @@ assert.strictEqual(transportClosed.value, true, 'transport should be closed');
     assert.ok(whipHandler.sessions.has('qc') && liveStreams.has(24), 'the sending stream stays live');
     await whipHandler.cleanupSession('qc', { endStreamIfNoActiveSessions: false });
 
+    // A browser studio on air in the same stream beside the encoder that went quiet: the encoder's session is closed, the
+    // stream and its room stay for the studio.
+    liveStreams.add(25); endedStreams.length = 0; closedRooms.length = 0;
+    const encoder = keep(25, 'qb', { quiet: true });
+    webrtcSFU.rooms.get('stream-25').producers.set('studio-cam', { producer: { close() {} }, peerId: 'studio', transportId: 't-studio' });
+    for (let at = 0; at <= 4 * minute; at += 30000) await tickAll([encoder], at);
+    assert.ok(!whipHandler.sessions.has('qb'), 'the quiet encoder is closed');
+    assert.deepStrictEqual([endedStreams, closedRooms, liveStreams.has(25)], [[], [], true], 'the studio stays on air');
+    liveStreams.clear();
+
     // replacement-during-final-lookup: the quiet session is closed and the last look at the stream's row is still
     // waiting when the encoder reconnects (its POST still finds the stream live) and registers a healthy session. That
     // one owns the stream now: the stream, its room and its transport stay. The same holds for a DELETE whose lookup
