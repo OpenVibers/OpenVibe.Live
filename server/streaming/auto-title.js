@@ -91,9 +91,17 @@ async function historyOf({ userId = null, msId = null, limit = 30 }) {
     const n = Math.max(1, Math.min(200, Number(limit) || 30));
     const rows = msId
         ? await db().all('SELECT title, source, created_at, stream_id FROM stream_title_history WHERE managed_stream_id = ? ORDER BY id DESC LIMIT ?', [msId, n])
-        // The channel's titles (public): an unlisted slot's are told to nobody (migration 0078).
+        // The channel's titles (public): a hidden slot's (unlisted, or a private agent stream) are told to nobody
+        // (migration 0078), nor are the titles of a stream on no list (one kept unlisted after its slot was deleted).
+        // A hidden slot's deletion removes its titles (db.deleteManagedStream); one deleted before that did leaves rows
+        // with its old id, and a stream of that slot kept unlisted marks them all, the ones with no stream too.
         : await db().all(`SELECT title, source, created_at, stream_id FROM stream_title_history h WHERE user_id = ?
-            AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = h.managed_stream_id AND unl.unlisted) ORDER BY id DESC LIMIT ?`, [userId, n]);
+            AND NOT EXISTS (SELECT 1 FROM managed_streams hs WHERE hs.id = h.managed_stream_id AND ${db().hiddenSlotSql('hs')})
+            AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.id = h.stream_id AND NOT ${db().listedSql('s')})
+            AND NOT (h.managed_stream_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM managed_streams g WHERE g.id = h.managed_stream_id)
+                AND EXISTS (SELECT 1 FROM stream_title_history k JOIN streams ks ON ks.id = k.stream_id
+                    WHERE k.managed_stream_id = h.managed_stream_id AND k.user_id = h.user_id AND ks.kept_unlisted))
+            ORDER BY id DESC LIMIT ?`, [userId, n]);
     return rows.map((r) => ({ title: r.title, source: r.source, at: r.created_at ? `${String(r.created_at).replace(' ', 'T')}Z` : null, stream_id: r.stream_id == null ? null : Number(r.stream_id) }));
 }
 

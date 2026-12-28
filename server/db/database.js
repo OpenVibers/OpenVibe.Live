@@ -2540,12 +2540,20 @@ async function getPipCandidateSlots(userId, excludeId = null) {
 }
 
 async function deleteManagedStream(managedStreamId, userId) {
-    // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
-    // (migration 0079), and so do a private or unlisted agent stream's: without the slot they would read as listed and
-    // come back onto the lists.
-    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ${hiddenSlotSql('ms')} FROM managed_streams ms WHERE ms.id = ?), false),
-        managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
-    return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
+    return await tx(async () => {
+        // The slot is locked first, as the title writers lock it (manual-title-write, auto title v2's finish): a title
+        // written meanwhile is either in the history removed below or finds no slot.
+        const slot = await get(`SELECT ${hiddenSlotSql('ms')} AS hidden FROM managed_streams ms WHERE ms.id = ? AND ms.user_id = ? FOR UPDATE`, [managedStreamId, userId]);
+        // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
+        // (migration 0079), and so do a private or unlisted agent stream's: without the slot they would read as listed and
+        // come back onto the lists.
+        await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ${hiddenSlotSql('ms')} FROM managed_streams ms WHERE ms.id = ?), false),
+            managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
+        // A hidden slot's titles go with it: its history rows keep the slot's id and nothing else says they were hidden,
+        // and some have no stream (a slot title changed off air), so the channel's public titles would list them.
+        if (slot && slot.hidden) await run('DELETE FROM stream_title_history WHERE managed_stream_id = ? AND user_id = ?', [managedStreamId, userId]);
+        return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
+    });
 }
 
 async function getManagedStreamBroadcastSettings(managedStreamId, userId) {
