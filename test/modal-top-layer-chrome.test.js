@@ -22,8 +22,11 @@
 //       it opens no Wallet and paints nothing.
 // 12-21 review of #1674 on cfd201fb:
 //   (7) a stale balance reply changes neither the balance nor the page's Vibes scale (what a typed amount is worth).
+// 12-28 review on 3b5678cc:
+//   (9) the dialog closes (a donation on its way goes through) or is replaced while its Wallet is up: the Wallet leaves
+//       the top layer and closes with it.
 //   node test/modal-top-layer-chrome.test.js
-const { run, BUY, LATE, walletState, h, assert } = require('./helpers/modal-top-layer-page');
+const { run, BUY, LATE, walletState, WALLETS, h, assert } = require('./helpers/modal-top-layer-page');
 
 run('modal-top-layer-chrome', 'the dialog over any layer, late layers stay below, the real Wallet over Donate gives focus back inside it, only the Wallet takes its claim, a late balance belongs to its Donate', async ({ w, base, S, load, fresh, clickOn, key, step }) => {
     let q;
@@ -246,4 +249,46 @@ run('modal-top-layer-chrome', 'the dialog over any layer, late layers stay below
     // the Wallet Donate asked for, let go now, never mounts over Sign Up: (8), in both renderers
     S.releaseWallet();
     await q.close();
+
+    // ── (9) 12-28 review on 3b5678cc: the dialog ends while its Wallet is up. A donation on its way goes through and
+    // closes Donate (vibes.js doDonate → closeModal) while the Buy Vibes Wallet, opened meanwhile, is over it; or Sign
+    // Up replaces Donate under it. The Wallet goes with its Donate: nothing stays in the top layer or keeps the keyboard.
+    for (const what of ['closed by the donation going through', 'replaced by Sign Up']) {
+        const closing = what.startsWith('closed');
+        step(`(9) Donate ${what} under its Wallet`);
+        q = await fresh();
+        await q.evaluate(`(() => {
+            currentStreamData = { user_id: 7 };
+            const a0 = api;
+            api = (url, opts) => (url === '/funds/donate' ? new Promise((ok) => { window.__donated = () => ok({}); }) : a0(url, opts));
+            ${BUY}.id = 'donate-buy';
+            document.getElementById('modal-donate-amount').value = '1';
+        })()`);
+        if (closing) {
+            await clickOn(q, '#modal-donate-send');
+            await h.eventually(async () => assert.ok(await q.evaluate(`typeof window.__donated === 'function'`), `${w}: the donation is on its way`), { timeout: 4000 });
+        }
+        await clickOn(q, '#donate-buy');
+        await h.eventually(async () => {
+            const s = await q.evaluate(walletState);
+            assert.ok(s && s.lifted && s.xHit, `${w} ${what}: the Wallet is up over Donate: ${JSON.stringify(s)}`);
+        }, { timeout: 8000 });
+        await q.evaluate(closing ? `__donated()` : `showModal('register'); document.querySelector('#modal-content a.btn').id = 'signup-go'`);
+        await h.eventually(async () => {
+            const s = await q.evaluate(`(() => {
+                const a = document.activeElement, o = document.getElementById('modal-overlay');
+                return { up: !!document.querySelector('.ovw[data-ov-window="ov-wallet"]:not(.is-out)'),
+                    lifted: document.querySelectorAll('[data-ov-top]:popover-open:not(#toast-container)').length,
+                    open: o.matches(':popover-open'), inWallet: !!(a && a.closest(${WALLETS})), inDialog: !!(a && o.contains(a)) };
+            })()`);
+            assert.deepEqual(s, { up: false, lifted: 0, open: !closing, inWallet: false, inDialog: !closing },
+                `${w} Donate ${what}: its Wallet left the top layer and closed, and the keyboard is not in it`);
+        }, { timeout: 4000 });
+        if (!closing) {
+            const hit = await q.evaluate(`(() => { const r = document.getElementById('signup-go').getBoundingClientRect();
+                return document.getElementById('signup-go').contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); })()`);
+            assert.ok(hit, `${w}: Sign Up's button is what the pointer meets, not the Wallet`);
+        }
+        await q.close();
+    }
 });

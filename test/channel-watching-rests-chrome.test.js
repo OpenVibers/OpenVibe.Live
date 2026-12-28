@@ -16,6 +16,7 @@
  *     text node is the same node, written in place;
  *   - the body's channel classes stay as they were.
  *   - someone leaves the player again: it comes back to rest.
+ *   - the bar left showing, the tab goes to the back and comes to the front: the clock is right at once (12-28 review).
  * Before the change, at 1280 px: the LIVE dot's ring running, 8 restyles, 5 layouts and 50 DOM changes in 5 s.
  *
  *   node test/channel-watching-rests-chrome.test.js           (OV_SKIP_BROWSER=1, no Chrome or no ffmpeg: skipped)
@@ -158,6 +159,26 @@ async function watch(browser, width) {
         const again = await p.evaluate(LOOK);
         assert.deepStrictEqual(again.running, [], `${width}: left alone again, nothing animates`);
         assert.ok(again.muts <= 1, `${width}: left alone again, 3 s: ${again.muts} DOM changes`);
+
+        // 12-28 review on 3b5678cc: the bar left showing (the player's "always show controls"), the tab goes to the back
+        // and comes to the front again with nothing touched: the clock says the time to the second at once, not up to a
+        // minute later (in the back it runs at the minute).
+        await p.evaluate(`document.getElementById('video-container').classList.add('always-show-controls'), 1`);
+        await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(width / 3), y: 150 });
+        await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: width - 4, y: height - 4 });
+        await pause(1300);
+        const shown = await p.evaluate(LOOK);
+        assert.ok(shown.expect.includes(shown.clock), `${width}: the bar left showing, the clock counts seconds (${shown.clock}, the time ${shown.expect[0]})`);
+        const tab = (hidden) => `(Object.defineProperty(document, 'hidden', { configurable: true, get: () => ${hidden} }), document.dispatchEvent(new Event('visibilitychange')), 1)`;
+        await p.evaluate(tab(true));
+        await pause(3200);
+        const behind = await p.evaluate(LOOK);
+        assert.ok(!behind.expect.includes(behind.clock), `${width}: in the back the clock holds still (${behind.clock}, the time ${behind.expect[0]})`);
+        await p.evaluate(tab(false));
+        const front = await p.evaluate(LOOK);
+        await p.evaluate(`(delete document.hidden, 1)`);
+        assert.ok(front.expect.includes(front.clock), `${width}: in front again, the clock says the time to the second at once (${front.clock}, the time ${front.expect[0]})`);
+        assert.ok(front.clockNode, `${width}: and keeps its text node`);
     }
     await p.close();
     return numbers;

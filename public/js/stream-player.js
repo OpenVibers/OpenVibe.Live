@@ -3708,6 +3708,9 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     };
     for (const t of ['pointerover', 'pointerdown', 'focusin', 'keydown']) document.addEventListener(t, wake, { capture: true, passive: true });
     window.addEventListener('ov-player-bar-wake', () => { if (dvrState.active) updateDVRUI(); });
+    // a tab in front again: in the back the bar ran at the minute, so it is brought to the second at once (12-28 review
+    // on 3b5678cc: a bar left showing came back with a clock up to a minute old)
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) window.dispatchEvent(new CustomEvent('ov-player-bar-wake')); });
 }
 
 /**

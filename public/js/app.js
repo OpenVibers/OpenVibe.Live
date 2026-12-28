@@ -230,8 +230,18 @@ function _scanAiToggles() {
 // it's laid out and measurable). An overview comes only from _cardAiHTML, so the page is watched only for a few seconds
 // after one was made (12-28: it looked at every change of the page, the player's clock and bar included, all the time).
 let _aiObserver = null, _aiWatchUntil = 0, _aiWatchTimer = 0;
+let _aiWaitBody = false;
 function _watchAiToggles() {
-    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined' || !document.body) return;
+    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+    if (!document.body) {
+        // made before the body exists (12-28 review on 3b5678cc): the watch starts once it does, and what was put in
+        // meanwhile is refined then
+        if (!_aiWaitBody) {
+            _aiWaitBody = true;
+            document.addEventListener('DOMContentLoaded', () => { _aiWaitBody = false; _watchAiToggles(); requestAnimationFrame(_scanAiToggles); }, { once: true });
+        }
+        return;
+    }
     if (!_aiObserver) {
         let pending = false;
         _aiObserver = new MutationObserver((muts) => {
@@ -920,6 +930,14 @@ function _ovRaiseToasts() {
             if (stale.size) dismiss(stale, staleNodes);
         });
         watch.observe(document.body, { childList: true });
+        // and the dialog itself: its class (closeModal, an opener that drops .show) and its content (showModal's next
+        // dialog) end the instance its surfaces belong to, so the sweep above runs then too (12-28 review on 3b5678cc:
+        // a Wallet still up when a Donate in flight succeeded and closed the dialog stayed in the top layer)
+        if (modal) {
+            watch.observe(modal, { attributes: true, attributeFilter: ['class'] });
+            const content = document.getElementById('modal-content');
+            if (content) watch.observe(content, { childList: true });
+        }
         document.addEventListener('focusin', (e) => {
             if (!kids.size || !_ovTopOpen()) return;
             const up = upNow();
