@@ -15,7 +15,8 @@ const engine = require('../server/ai/viewers/engine');
 const { Scheduler } = require('../server/ai/viewers/scheduler');
 const { createNovelty } = require('../server/ai/viewers/novelty');
 
-const NOTE = 'what is on screen just changed';
+// The director's private context (Live#1568) has no picture text: a scene change reaches it as the typed moment.
+const isScene = (m) => !!m && m.source === 'vision' && m.kind === 'scene_change';
 const bots = [{ id: 1, username: 'ana' }, { id: 2, username: 'bo' }, { id: 3, username: 'cy' }];
 const started = new Date(Date.now() - 10 * 60000).toISOString();
 const live = { id: 7, user_id: 70, is_live: 1, ended_at: null, started_at: started, title: 'test' };
@@ -23,7 +24,7 @@ let memory = null;      // the newest live stream memory, as getLatestLiveStream
 let seenId = null;      // the memory id the tail carries (context.seenBlock's)
 let liveReads = 0;
 let hash = 0;
-const asked = [];       // the volatile text of every director run
+const asked = [];       // the moment of every director run
 
 db.getStreamById = async () => live;
 db.getSetting = async () => undefined;
@@ -33,10 +34,11 @@ db.getCurrentSceneStream = async (id) => (Number(id) === live.id ? { ...live, br
 db.getLatestLiveStreamMemory = async () => { liveReads++; return memory; };
 budget.status = async () => ({ mode: 'normal', active: true });
 settingsMod.isQuietNow = () => false;
-context.stablePrefix = async () => ({ text: 'stable', carries: [] });
-context.volatileTail = async () => ({ text: 'tail', hash: `h${++hash}`, threads: [], delta: { newChat: 1, memoryId: seenId }, chatMaxId: 0, carries: [] });
-director.plan = async ({ volatileText }) => {
-    asked.push(volatileText);
+context.viewerPlanPrefix = async () => ({ text: 'stable', carries: [] });
+context.viewerPlanTail = async () => ({ data: { transcript_last_minute: [] }, text: '{}', hash: `h${++hash}`, threads: [],
+    delta: { newChat: 1, memoryId: seenId }, chatMaxId: 0, carries: seenId ? ['see'] : [], senses: { hear: false, see: seenId != null } });
+director.plan = async ({ moment }) => {
+    asked.push(moment);
     return { plan: { skip: true, lines: [] }, usage: { input: 10, cached: 0, output: 1 }, cost: 0, model: 'stub' };
 };
 poster.log = async () => {};
@@ -77,7 +79,7 @@ async function pass(w) {
     asked.length = 0;
     await engine._tick(w);
     assert.equal(asked.length, 1, 'the pass reached the director');
-    return asked[0].includes(NOTE);
+    return isScene(asked[0]);
 }
 
 (async () => {

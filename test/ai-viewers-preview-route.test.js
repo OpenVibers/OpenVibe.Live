@@ -41,9 +41,10 @@ const assert = require('assert');
     ai.transcriptionEnabled = async () => false;
 
     const context = require('../server/ai/context');
-    const realTail = context.volatileTail;
+    // The director's own tail (Live#1568: context.viewerPlanTail; the old text tail no longer feeds the director).
+    const realTail = context.viewerPlanTail;
     let tailCarries;
-    context.volatileTail = async (...a) => {
+    context.viewerPlanTail = async (...a) => {
         const t = await realTail(...a);
         return tailCarries === undefined ? t : { ...t, carries: tailCarries };
     };
@@ -100,7 +101,8 @@ const assert = require('assert');
         const settingsMod = require('../server/ai/viewers/settings');
         const cfg = await db.getChannelAiConfig(U);
         const w = { streamId: S, userId: U, stream: await db.getStreamById(S), cfg, settings: await settingsMod.getSettings(U, cfg),
-            bots: [], intents: [], lastChatId: 0, scheduler: { botShare: () => 0, pending: () => 0 } };
+            // Its roster (a worker with every bot muted or none has nothing to preview: Live#1568 answers that first).
+            bots: await require('../server/ai/viewers/roster').ensureRoster(U, 3), intents: [], lastChatId: 0, scheduler: { botShare: () => 0, pending: () => 0 } };
         engine.workers.set(S, w);
         try {
             tailCarries = null; plans.length = 0;
@@ -119,7 +121,7 @@ const assert = require('assert');
         assert.strictEqual(anon.status, 401);
         assert.strictEqual(plans.length, 0, 'neither reaches the director');
     } finally {
-        context.volatileTail = realTail;
+        context.viewerPlanTail = realTail;
         server.close();
     }
     console.log('ai-viewers-preview-route: ok');

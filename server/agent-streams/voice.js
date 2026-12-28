@@ -280,19 +280,38 @@ async function save(row, line) {
     return out;
 }
 
+function lineLimit(limit) {
+    return Math.min(50, Math.max(1, Number(limit) || 20));
+}
+
 /** The lines the desk has not read yet: the newest ones after an id. */
 async function linesAfter(managedStreamId, afterId, limit = 20) {
     const rows = await db.all(
         'SELECT id, at, text, kind, personality, voice FROM agent_stream_lines WHERE managed_stream_id = ? AND id > ? ORDER BY id LIMIT ?',
-        [managedStreamId, Number(afterId) || 0, Math.min(50, Math.max(1, Number(limit) || 20))]);
-    return rows.map((r) => ({
+        [managedStreamId, Number(afterId) || 0, lineLimit(limit)]);
+    return rows.map(lineOut);
+}
+
+/**
+ * The last lines said, oldest first: what a page that has just opened shows, so its caption is the line the agent
+ * is saying now and not the first one of the stream.
+ */
+async function newestLines(managedStreamId, limit = 20) {
+    const rows = await db.all(
+        'SELECT id, at, text, kind, personality, voice FROM agent_stream_lines WHERE managed_stream_id = ? ORDER BY id DESC LIMIT ?',
+        [managedStreamId, lineLimit(limit)]);
+    return rows.reverse().map(lineOut);
+}
+
+function lineOut(r) {
+    return {
         id: Number(r.id),
         at: r.at instanceof Date ? r.at.toISOString() : String(r.at),
         text: r.text,
         kind: r.kind,
         personality: r.personality,
         voice: r.voice || null,
-    }));
+    };
 }
 
 /**
@@ -367,5 +386,5 @@ module.exports = {
     MAX_CHARS, GAP_MS, QUEUE_MAX, IDLE_MS, PERSONALITIES, SOURCE, PAUSED_ALLOWANCE, PAUSED_MESSAGE,
     Writer, writer,
     allowed, clamp, doxxes, factsFor, idleFacts, kindOf, personalityOf, voiceState, allowanceSpent, pause, taskOf,
-    linesAfter, captions, captionsUrl, webvtt,
+    linesAfter, newestLines, captions, captionsUrl, webvtt,
 };

@@ -123,7 +123,8 @@ async function send({ channel, presser, user, row, element, live, action, pressI
                 text: String(action.title).slice(0, 80),
                 naturalKey: `${pressId}:alert:${action.title}`,
             });
-            return frame ? { ok: true, result: { id: frame.id } } : { ok: true, result: null };
+            // No frame: Chat refused it or could not be reached, so nothing showed and the run is refused (points back).
+            return frame ? { ok: true, result: { id: frame.id } } : { ok: false, message: 'The overlay is not available right now.' };
         }
         case 'stream.moment': {
             const at = elapsedSeconds(live);

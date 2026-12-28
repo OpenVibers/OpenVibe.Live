@@ -693,7 +693,7 @@ router.get('/star', async (req, res) => {
                 pick: await (async () => {
                     try {
                         const p = await require('./star-job').loadPick();
-                        if (p && String(p.username || '').toLowerCase() === user.username.toLowerCase()) return { headline: p.headline || null, reason: p.reason || null, picked_at: p.picked_at || null, next_at: p.next_at || null, by: p.by || null };
+                        if (p && String(p.username || '').toLowerCase() === user.username.toLowerCase()) return { ...require('./star-job').shownLine(p), picked_at: p.picked_at || null, next_at: p.next_at || null, by: p.by || null };
                     } catch { /* */ }
                     return null;
                 })(),
@@ -1072,9 +1072,10 @@ router.get('/discover', optionalAuth, async (req, res) => {
         try { recaps = await require('../recap/recap').listRecentRecaps(6, exclude); } catch { recaps = []; }
         let star = null;
         try {
-            const pick = await require('./star-job').loadPick();
+            const starJob = require('./star-job');
+            const pick = await starJob.loadPick();
             const su = pick && pick.username ? await db.getUserByUsername(pick.username) : null;
-            if (su && su.id !== exclude) star = { username: su.username, display_name: su.display_name || su.username, avatar_url: su.avatar_url || null, profile_color: su.profile_color || null, headline: pick.headline || null, reason: pick.reason || null, live: live.some(l => l.user_id === su.id) };
+            if (su && su.id !== exclude) star = { username: su.username, display_name: su.display_name || su.username, avatar_url: su.avatar_url || null, profile_color: su.profile_color || null, ...starJob.shownLine(pick), live: live.some(l => l.user_id === su.id) };
         } catch { star = null; }
         let similar = [];
         try {

@@ -89,9 +89,41 @@ const feeds = {
                 await ctx.dispose();
             }
         }
+        // The feed fails before the full home.css has come (an ad blocker or a Network that is down answers at once;
+        // home.css does not block the first paint): the place is kept by the first-paint subset alone. At 1280 px and on
+        // a touch tablet it was not (12-23: the card went to 0 and the stats rose 68 px, then fell back with home.css).
+        const late = `(() => { const c = document.getElementById('hero-latest'), s = document.getElementById('hero-stats'), t = document.querySelector('.hero-cta');
+            if (!c || !s || !t) return null; const top = t.getBoundingClientRect().top, r = c.getBoundingClientRect();
+            return { hidden: c.hidden, card: [Math.round(r.top - top), Math.round(r.height)], under: Math.round(s.getBoundingClientRect().top - top),
+                full: [...document.styleSheets].some((x) => /\\/css\\/features\\/home\\.css/.test(x.href || '') && x.media.mediaText !== 'print') }; })()`;
+        for (const [width, height, touch] of [[1280, 800, false], [820, 1180, true], [390, 844, true]]) {
+            const label = `${width}px, feed down before home.css`;
+            const ctx = await browser.newContext();
+            const page = await h.openPage(browser, ctx, { width, height });
+            if (touch) await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+            const held = [];
+            page.on('Fetch.requestPaused', ({ requestId, request }) => {
+                if (/\/css\/features\/home\.css/.test(request.url)) { held.push(requestId); return; }
+                page.send('Fetch.failRequest', { requestId, errorReason: 'ConnectionRefused' }).catch(() => {});
+            });
+            await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/css/features/home.css*' }, { urlPattern: 'https://openvibe.network/api/v1/changelog*' }] });
+            page.send('Page.navigate', { url: srv.base + '/' }).catch(() => {});
+            await h.eventually(async () => assert.ok((await page.evaluate(late))?.hidden, label + ': shipped.js gave the card up'), { timeout: 20000 });
+            await page.evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+            const before = await page.evaluate(late);
+            assert.ok(held.length > 0 && !before.full, label + ': the full home.css has not come yet');
+            for (const id of held) await page.send('Fetch.continueRequest', { requestId: id }).catch(() => {});
+            await h.eventually(async () => assert.ok((await page.evaluate(late)).full, label + ': home.css came'), { timeout: 20000 });
+            await page.evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+            const after = await page.evaluate(late);
+            assert.ok(before.card[1] >= 44, `${label}: the card's place is kept before home.css: ${JSON.stringify(before)}`);
+            assert.ok(Math.abs(before.under - after.under) <= 1 && Math.abs(before.card[1] - after.card[1]) <= 1,
+                `${label}: nothing moves when home.css comes\n before ${JSON.stringify(before)}\n after ${JSON.stringify(after)}`);
+            await ctx.dispose();
+        }
     } finally {
         await browser?.close();
         tmp.cleanup();
     }
-    console.log('home-first-paint-boxes: the Go live row\'s icons and the Shipped card keep their boxes from the first paint (390 and 1280 px; card, short card, feed down)');
+    console.log('home-first-paint-boxes: the Go live row\'s icons and the Shipped card keep their boxes from the first paint (390 and 1280 px; card, short card, feed down; feed down before home.css at 1280, 820 and 390 px)');
 })().then(() => process.exit(0)).catch((error) => { console.error(error); process.exit(1); });
