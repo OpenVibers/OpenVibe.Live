@@ -506,16 +506,11 @@ router.get('/featured', async (req, res) => {
             moment = featuredMoment(await db.getLatestStreamMemory(pick.id));
         } catch { /* */ }
         // The one-line "Now:" above the chat preview: the stream's short AI overview, else the Rundown topic
-        // its live desk is discussing now. A missing desk/topic never holds up the card.
+        // its live desk is discussing now, as the Rundown's on-air row reads it (rundown/read.js talkingNow: only a take
+        // everybody may see). A missing desk/topic never holds up the card.
         let topic = null;
         try {
-            const t = await db.get(`SELECT t.slug, t.title FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id
-                LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(g.stream_id AS text)
-                LEFT JOIN rundown_visibility v ON v.stream_id = g.stream_id
-                WHERE g.stream_id = ? AND g.status = 'live' AND t.status = 'live'
-                  AND COALESCE(sh.audience, ${require('../rundown/visibility').DEFAULT_SQL('g.user_id')}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
-                  AND ${require('../rundown/visibility').AGENT_OPEN_SQL('g.stream_id')}
-                ORDER BY g.start_sec DESC, g.id DESC LIMIT 1`, [pick.id]);
+            const t = ((await rundownRead.talkingNow([pick.id])).get(Number(pick.id)) || {}).topic;
             if (t && t.title) topic = { slug: t.slug || null, title: String(t.title).slice(0, 160) };
         } catch { /* no Rundown topic is fine */ }
         const overviewShort = String(pick.ai_overview_short || '').trim();
