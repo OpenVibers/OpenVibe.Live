@@ -693,7 +693,7 @@ router.get('/star', async (req, res) => {
                 pick: await (async () => {
                     try {
                         const p = await require('./star-job').loadPick();
-                        if (p && String(p.username || '').toLowerCase() === user.username.toLowerCase()) return { headline: p.headline || null, reason: p.reason || null, picked_at: p.picked_at || null, next_at: p.next_at || null, by: p.by || null };
+                        if (p && String(p.username || '').toLowerCase() === user.username.toLowerCase()) return { ...require('./star-job').shownLine(p), picked_at: p.picked_at || null, next_at: p.next_at || null, by: p.by || null };
                     } catch { /* */ }
                     return null;
                 })(),
@@ -969,15 +969,21 @@ router.get('/digest', optionalAuth, async (req, res) => {
             // the videos of the first three.
             const ids = streamed.map((r) => r.user_id);
             const [recaps, vods] = await Promise.all([
-                db.all(`SELECT r.user_id, r.stream_id FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
-                    WHERE r.user_id IN (${ids.map(() => '?').join(', ')}) AND s.started_at >= ? ORDER BY r.user_id, r.created_at DESC LIMIT 200`, [...ids, sinceSql]).catch(() => []),
+                // At most 12 a streamer: one channel with hundreds in the window (an agent's) must not crowd out the rest.
+                db.all(`SELECT user_id, stream_id FROM (SELECT r.user_id, r.stream_id, r.created_at,
+                    ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY r.created_at DESC, r.stream_id DESC) AS n
+                    FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+                    WHERE r.user_id IN (${ids.map(() => '?').join(', ')}) AND s.started_at >= ?) x
+                    WHERE n <= 12 ORDER BY user_id, created_at DESC, stream_id DESC`, [...ids, sinceSql]).catch(() => []),
                 require('../media-proxy/lookups').publicVodsForStreams(streamed.slice(0, 3).map((r) => r.last_stream_id), { budgetMs: 900 }),
             ]);
-            // Each streamer's newest report a stranger may read (recap.shownToEveryone), newest first.
+            // Each streamer's newest report a stranger may read (recap.shownToEveryone), newest first. That asks
+            // OpenVibe.Media (up to 5 s a page), so it gets the budget the videos have: a streamer not answered by then
+            // gets no link this time.
             const { everyoneOnly } = require('../recap/recap');
             const recapOf = new Map();
             await Promise.all(ids.map(async (id) => {
-                const [first] = await everyoneOnly((recaps || []).filter((x) => Number(x.user_id) === Number(id)).slice(0, 12), 1);
+                const [first] = await everyoneOnly((recaps || []).filter((x) => Number(x.user_id) === Number(id)).slice(0, 12), 1, { budgetMs: 900 });
                 if (first) recapOf.set(Number(id), first.stream_id);
             }));
             for (const r of streamed) {
@@ -1066,9 +1072,10 @@ router.get('/discover', optionalAuth, async (req, res) => {
         try { recaps = await require('../recap/recap').listRecentRecaps(6, exclude); } catch { recaps = []; }
         let star = null;
         try {
-            const pick = await require('./star-job').loadPick();
+            const starJob = require('./star-job');
+            const pick = await starJob.loadPick();
             const su = pick && pick.username ? await db.getUserByUsername(pick.username) : null;
-            if (su && su.id !== exclude) star = { username: su.username, display_name: su.display_name || su.username, avatar_url: su.avatar_url || null, profile_color: su.profile_color || null, headline: pick.headline || null, reason: pick.reason || null, live: live.some(l => l.user_id === su.id) };
+            if (su && su.id !== exclude) star = { username: su.username, display_name: su.display_name || su.username, avatar_url: su.avatar_url || null, profile_color: su.profile_color || null, ...starJob.shownLine(pick), live: live.some(l => l.user_id === su.id) };
         } catch { star = null; }
         let similar = [];
         try {

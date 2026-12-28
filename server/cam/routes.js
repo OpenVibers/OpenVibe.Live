@@ -124,7 +124,9 @@ router.post('/post-share', requireAuth, async (req, res) => {
             frame: { role: 'user' },
         });
 
-        return res.json({ posted: !!chatId });
+        // No id back: Chat refused the line or could not be reached, so nothing was posted.
+        if (!chatId) return res.status(502).json({ error: 'Could not post to chat', posted: false });
+        return res.json({ posted: true });
     } catch (err) {
         console.error('[Cam] post-share error:', err.message);
         res.status(500).json({ error: 'Failed to post the still to chat' });

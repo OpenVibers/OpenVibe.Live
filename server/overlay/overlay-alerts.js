@@ -118,7 +118,8 @@ function amount(value, unit) {
  *   text         the tipper's message | null
  *   naturalKey   what makes this moment unique (server-side only; it is hashed into the id)
  *
- * Returns the frame that was sent, or null when there was nothing to send.
+ * Returns the frame Chat took, or null when there was nothing to send or Chat refused it or could not be reached
+ * (then nothing shows on the overlay, so no caller may count it as sent).
  */
 async function emit({ streamerId, kind, who: person = null, amount: worth = null, text = null, naturalKey = null }) {
     const owner = Number(streamerId);
@@ -136,8 +137,8 @@ async function emit({ streamerId, kind, who: person = null, amount: worth = null
         text: cleanText(text),
     };
     // The ingress key is the moment's id: the same moment delivered twice is one message.
-    await delivery.event({ kind: 'channel', id: owner }, frame, { key: `overlay:${id}` });
-    return frame;
+    const taken = await delivery.event({ kind: 'channel', id: owner }, frame, { key: `overlay:${id}` });
+    return taken ? frame : null;
 }
 
 module.exports = { KINDS, UNITS, emit, who, amount, cleanText, momentId, _reset: () => _times.clear() };

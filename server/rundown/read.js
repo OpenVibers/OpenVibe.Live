@@ -438,8 +438,11 @@ async function voices(days = 7) {
         FROM rundown_segments s ${AUDIENCE_JOINS('s')}
         WHERE s.status = 'live' AND s.said_at >= @since AND ${VISIBLE('s')} GROUP BY s.user_id ORDER BY MAX(s.said_at) DESC LIMIT 16`, { since: daysAgo(days), viewer: null });
     const ppl = await people(rows.map((r) => r.user_id));
+    // Their top topics are counted from the same takes: an Only me or staff-hidden episode adds none.
     const tops = rows.length ? await db.all(`SELECT s.user_id, t.slug, t.title, COUNT(*) AS n FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id
-        WHERE s.status = 'live' AND t.status = 'live' AND s.said_at >= @since AND s.user_id = ANY(@users) GROUP BY s.user_id, t.slug, t.title ORDER BY COUNT(*) DESC`, { since: daysAgo(days), users: rows.map((r) => Number(r.user_id)) }) : [];
+        ${AUDIENCE_JOINS('s')}
+        WHERE s.status = 'live' AND t.status = 'live' AND s.said_at >= @since AND s.user_id = ANY(@users) AND ${VISIBLE('s')}
+        GROUP BY s.user_id, t.slug, t.title ORDER BY COUNT(*) DESC`, { since: daysAgo(days), users: rows.map((r) => Number(r.user_id)), viewer: null }) : [];
     const byUser = new Map();
     for (const t of tops) { const l = byUser.get(Number(t.user_id)) || []; if (l.length < 3) l.push({ slug: t.slug, title: t.title }); byUser.set(Number(t.user_id), l); }
     return rows.map((r) => ({ user: ppl.get(Number(r.user_id)) || null, segments: Number(r.segments), topics: Number(r.topics), last_seen: r.last_seen, top_topics: byUser.get(Number(r.user_id)) || [] })).filter((v) => v.user);
@@ -539,8 +542,11 @@ async function topic(slug, { viewer = null } = {}) {
     if (!rows.length) return null;   // every take on it is non-public: the topic is not there for this reader
     const counts = await db.get(`SELECT COUNT(*) AS takes, COUNT(DISTINCT s.user_id) AS streamers FROM rundown_segments s ${AUDIENCE_JOINS('s')}
         WHERE s.topic_id = @topic AND s.status = 'live' AND ${VISIBLE('s')}`, { topic: t.id, viewer: v.userId });
-    const related = await db.all(`SELECT DISTINCT t2.slug, t2.title, t2.last_seen_at FROM rundown_segments s JOIN rundown_segments s2 ON s2.stream_id = s.stream_id AND s2.topic_id <> s.topic_id
-        JOIN rundown_topics t2 ON t2.id = s2.topic_id AND t2.status = 'live' WHERE s.topic_id = @topic ORDER BY t2.last_seen_at DESC LIMIT 8`, { topic: t.id });
+    // Related: topics that came up beside this one in an episode everyone may see, from a take everyone may see.
+    const related = await db.all(`SELECT DISTINCT t2.slug, t2.title, t2.last_seen_at FROM rundown_segments s ${AUDIENCE_JOINS('s')}
+        JOIN rundown_segments s2 ON s2.stream_id = s.stream_id AND s2.topic_id <> s.topic_id
+        JOIN rundown_topics t2 ON t2.id = s2.topic_id AND t2.status = 'live'
+        WHERE s.topic_id = @topic AND s.status = 'live' AND ${VISIBLE('s')} AND ${TAKE_SHOWN('s2')} ORDER BY t2.last_seen_at DESC LIMIT 8`, { topic: t.id, viewer: null });
     return { topic: { slug: t.slug, title: t.title, kind: t.kind, headline: t.headline || null, summary: t.summary || null, takes: Number(counts.takes), streamers: Number(counts.streamers), first_seen_at: t.first_seen_at, last_seen_at: t.last_seen_at },
         takes: await segmentsOut(rows, v.key), related: related.map((r) => ({ slug: r.slug, title: r.title })) };
 }

@@ -170,15 +170,16 @@ async function closeAbandoned() {
  * work (open, or paid and not yet stored) is asked again under its key with the ceiling it was first sent with, never
  * booked twice and never held back by the cap; new work under a cap waits while another ask is open, waits for the
  * next month when the ledger has reached the cap, and is otherwise booked 'open' at what is left before it goes out.
- * `mayAsk` (optional) is asked under the lock, right before: the episode's words are still the Rundown's to send.
- * Answers { key, since, ceiling } | { wait, note } | { fenced: true } | { gone: true }.
+ * `mayAsk` (optional) is asked under the lock, right before: the episode's words are still the Rundown's to send
+ * (true), the episode is gone ('gone'), or its live words are no longer the ones about to be sent ('changed').
+ * Answers { key, since, ceiling } | { wait, note } | { fenced: true } | { gone: true } | { changed: true }.
  */
-async function book(row, write, { cap, promptHash, model, size, mayAsk = null }) {
+async function book(row, write, { cap, promptHash, model, size, mayAsk = null, source = null }) {
     try {
         return await db.tx(async () => {
             await db.get('SELECT pg_advisory_xact_lock(hashtext(?))', [BUDGET_LOCK]);
             await closeAbandoned();
-            if (mayAsk && !await mayAsk()) return { gone: true };
+            if (mayAsk) { const may = await mayAsk(); if (may !== true) return may === 'changed' ? { changed: true } : { gone: true }; }
             const own = row.idem_key ? String(row.idem_key) : null;
             const prior = own ? await db.get('SELECT basis, ceiling_usd FROM rundown_picture_charges WHERE idem_key = ?', [baseKey(own)]) : null;
             let key = own;
@@ -199,8 +200,8 @@ async function book(row, write, { cap, promptHash, model, size, mayAsk = null })
                 await db.run("INSERT INTO rundown_picture_charges (idem_key, stream_id, run_id, cost_usd, ceiling_usd, basis) VALUES (?, ?, NULL, ?, ?, 'open')",
                     [baseKey(key), Number(row.stream_id), ceiling == null ? 0 : ceiling, ceiling]);
             }
-            if (!await write('UPDATE rundown_pictures SET idem_key = ?, inflight_since = ?, prompt_hash = ?, model = ?, size = ?, updated_at = ov_now() WHERE stream_id = ?',
-                [key, since, promptHash, model, size, row.stream_id])) throw FENCED;
+            if (!await write(`UPDATE rundown_pictures SET idem_key = ?, inflight_since = ?, prompt_hash = ?, model = ?, size = ?${source != null ? ', source_text = ?' : ''}, updated_at = ov_now() WHERE stream_id = ?`,
+                [key, since, promptHash, model, size, ...(source != null ? [source] : []), row.stream_id])) throw FENCED;
             return { key, since, ceiling };
         });
     } catch (e) {
@@ -240,7 +241,6 @@ async function settle(streamId, result) {
 /** A new piece of work's key: never one a finished (paid, failed or refused) piece of work had. */
 const mintKey = (streamId) => `rundown-picture:v3:${streamId}:${crypto.randomBytes(6).toString('hex')}`;
 const sqlMs = (t) => Date.parse(`${String(t || '').replace(' ', 'T')}Z`);
-const inflightFresh = (since) => !!since && Number.isFinite(sqlMs(since)) && Date.now() - sqlMs(since) < INFLIGHT_MAX_MS;
 
 /** The episode's own words, one text: title, logline, recap, topics, then the best takes. Never the streamer's name. */
 function sourceOf(episode, topics, segments) {
@@ -254,6 +254,22 @@ function sourceOf(episode, topics, segments) {
         if (what) lines.push(`Take: ${clean(s.title, 140)}${s.title && what ? ' — ' : ''}${what}`);
     }
     return lines.join('\n').slice(0, MAX_SOURCE);
+}
+
+/**
+ * The episode's words as they are now: only what is still live (a take or topic staff took down, or a streamer kept
+ * out, is not in them), in a fixed order, so two reads of the same words are the same text. null: the episode is gone.
+ */
+async function liveSource(streamId) {
+    const ep = await db.get("SELECT stream_id, title, logline, recap FROM rundown_episodes WHERE stream_id = ? AND status = 'live'", [Number(streamId)]);
+    return ep ? await wordsOf(ep) : null;
+}
+
+/** An episode row's words with only its live takes and topics (liveSource and the owner's remake both read them here). */
+async function wordsOf(ep) {
+    const id = Number(ep.stream_id);
+    const topics = await db.all("SELECT t.title FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id WHERE s.stream_id = ? AND s.status = 'live' AND t.status = 'live' GROUP BY t.title ORDER BY t.title", [id]);
+    return sourceOf(ep, topics, await db.all("SELECT title, what, take FROM rundown_segments WHERE stream_id = ? AND status = 'live' ORDER BY score DESC, start_sec ASC, id ASC LIMIT 6", [id]));
 }
 
 /**
@@ -300,19 +316,20 @@ async function remake(streamId, { model = null, size = null } = {}) {
     const id = Number(streamId);
     const ep = await db.get('SELECT stream_id, user_id, title, logline, recap FROM rundown_episodes WHERE stream_id = ?', [id]);
     if (!ep) throw Object.assign(new Error('No such episode'), { status: 404 });
-    const topics = await db.all('SELECT t.title FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id WHERE s.stream_id = ? AND s.status = \'live\' AND t.status = \'live\' GROUP BY t.title', [id]);
-    const source = sourceOf(ep, topics, await db.all("SELECT title, what, take FROM rundown_segments WHERE stream_id = ? AND status = 'live' ORDER BY score DESC, start_sec ASC LIMIT 6", [id]));
+    const source = await wordsOf(ep);
     const v = verdict(source);
     const st = await settings();
     // Work still running under the row's key is the row's until it ends (AI-ROUTE-02): a remake now would leave it to
     // finish, and be paid for, unseen. The claim is cleared, so whatever an earlier worker still holds cannot land here.
-    const cur = await db.get('SELECT inflight_since FROM rundown_pictures WHERE stream_id = ?', [id]);
-    if (cur && inflightFresh(cur.inflight_since)) throw Object.assign(new Error('This picture is being made right now; remake it when that work ends'), { status: 409 });
-    await db.run(`INSERT INTO rundown_pictures (stream_id, user_id, status, source_text, model, size, attempts, idem_key, next_attempt_at, error, updated_at)
+    // The check is the write's own condition, not a read before it: an ask booked between the two is never wiped.
+    const stale = new Date(Date.now() - INFLIGHT_MAX_MS).toISOString().replace('T', ' ').slice(0, 19);
+    const put = await db.run(`INSERT INTO rundown_pictures (stream_id, user_id, status, source_text, model, size, attempts, idem_key, next_attempt_at, error, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ov_now(), ?, ov_now())
         ON CONFLICT (stream_id) DO UPDATE SET status = excluded.status, source_text = excluded.source_text, model = excluded.model, size = excluded.size,
-            attempts = 0, idem_key = NULL, inflight_since = NULL, claim_token = NULL, next_attempt_at = ov_now(), error = excluded.error, updated_at = ov_now()`,
-    [id, Number(ep.user_id), v.ok ? 'pending' : 'refused', source, model || st.model, size || st.size, v.ok ? null : `${v.category}: ${v.reason}`]);
+            attempts = 0, idem_key = NULL, inflight_since = NULL, claim_token = NULL, next_attempt_at = ov_now(), error = excluded.error, updated_at = ov_now()
+        WHERE rundown_pictures.inflight_since IS NULL OR rundown_pictures.inflight_since < ?`,
+    [id, Number(ep.user_id), v.ok ? 'pending' : 'refused', source, model || st.model, size || st.size, v.ok ? null : `${v.category}: ${v.reason}`, stale]);
+    if (!Number(put && put.changes)) throw Object.assign(new Error('This picture is being made right now; remake it when that work ends'), { status: 409 });
     return await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]);
 }
 
@@ -377,7 +394,7 @@ async function make(prompt, settingsNow, capLeft, key, mayAsk = null) {
         // Never a second paid ask in one turn: a named ask that reported a cost ends the turn here.
         if (!transient || first.cost_usd > 0 || first.ran) return first;
         // The named ask took its time: words deleted, hidden or kept out meanwhile never go to a second route.
-        if (mayAsk && !await mayAsk()) return first;
+        if (mayAsk && await mayAsk() !== true) return first;
     }
     // What is left of the month's cap goes along here too (it was only on the named ask).
     const r = await ai.run('ai.image', { prompt, ...(size ? { size } : {}), n: 1, ...(capLeft != null ? { max_cost_usd: capLeft } : {}) },
@@ -450,19 +467,24 @@ async function process(row, { upgrade = false } = {}) {
     const token = row.claim_token == null ? null : String(row.claim_token);
     const write = async (sql, params) => Number(((await db.run(`${sql} AND claim_token IS NOT DISTINCT FROM ?`, [...params, token])) || {}).changes) > 0;
     const fenced = { stream_id: row.stream_id, status: 'fenced' };
-    // Right before each send (AI-ROUTE-02 review): the episode is still live (not deleted, taken down by staff or kept
-    // out by its streamer) and the row still this claim's. The check at the start does not cover the frames job or a
-    // named ask that took minutes.
-    const mayAsk = async () => !!await db.get(`SELECT 1 FROM rundown_pictures p JOIN rundown_episodes e ON e.stream_id = p.stream_id AND e.status = 'live'
-        WHERE p.stream_id = ? AND p.claim_token IS NOT DISTINCT FROM ?`, [row.stream_id, token]);
     const st = await settings();
     if (!st.enabled) return { stream_id: row.stream_id, status: 'off' };
     const ep = await db.get('SELECT stream_id, user_id, title, logline, recap, vod_id, minutes FROM rundown_episodes WHERE stream_id = ? AND status = \'live\'', [row.stream_id]);
-    if (!ep) {
+    // The words sent are the episode's live words now, never the copy the desk queued: a take or topic staff took down
+    // (or a streamer kept out) since then is not sent.
+    const source = ep ? await liveSource(row.stream_id) : null;
+    if (!ep || source == null) {
         if (!await write("UPDATE rundown_pictures SET status = 'failed', error = 'the episode is gone', updated_at = ov_now() WHERE stream_id = ?", [row.stream_id])) return fenced;
         return { stream_id: row.stream_id, status: 'gone' };
     }
-    const source = row.source_text || sourceOf(ep, [], []);
+    // Right before each send (AI-ROUTE-02 review): the episode is still live (not deleted, taken down by staff or kept
+    // out by its streamer), the row still this claim's, and its live words still these (nothing in them taken down
+    // since). The check at the start does not cover the frames job or a named ask that took minutes.
+    const mayAsk = async () => {
+        if (!await db.get(`SELECT 1 FROM rundown_pictures p JOIN rundown_episodes e ON e.stream_id = p.stream_id AND e.status = 'live'
+            WHERE p.stream_id = ? AND p.claim_token IS NOT DISTINCT FROM ?`, [row.stream_id, token])) return 'gone';
+        return (await liveSource(row.stream_id)) === source ? true : 'changed';
+    };
     const v = verdict(source);
     if (!v.ok) {
         if (!await write("UPDATE rundown_pictures SET status = 'refused', error = ?, updated_at = ov_now() WHERE stream_id = ?", [`${v.category}: ${v.reason}`, row.stream_id])) return fenced;
@@ -501,11 +523,20 @@ async function process(row, { upgrade = false } = {}) {
         const prompt = promptFor(source, st.style);
         const promptHash = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 32);
         // Booked before it is sent (C3): the row's own work under its key and ceiling, or new work within the cap.
-        const ask = await book(row, write, { cap, promptHash, model: st.model, size: st.size, mayAsk });
+        const ask = await book(row, write, { cap, promptHash, model: st.model, size: st.size, mayAsk, source });
         if (ask.fenced) return fenced;
         if (ask.gone) {
             if (!await write("UPDATE rundown_pictures SET status = 'failed', error = 'the episode is gone', updated_at = ov_now() WHERE stream_id = ?", [row.stream_id])) return fenced;
             return { stream_id: row.stream_id, status: 'gone' };
+        }
+        // Words taken down while this turn waited: nothing was sent; the next turn reads the words again (not a try).
+        // A done picture asking for its art stays done and shown ('art: …' is the upgrade's mark).
+        if (ask.changed) {
+            const ok = upgrade
+                ? await write("UPDATE rundown_pictures SET next_attempt_at = ov_now(), error = 'art: the words changed before they were sent', updated_at = ov_now() WHERE stream_id = ?", [row.stream_id])
+                : await write("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ov_now(), error = 'the words changed before they were sent', updated_at = ov_now() WHERE stream_id = ?", [row.stream_id]);
+            if (!ok) return fenced;
+            return { stream_id: row.stream_id, status: 'changed' };
         }
         if (ask.wait) { artNote = ask.note; wait = ask.wait; }
         else {
