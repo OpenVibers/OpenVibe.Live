@@ -6,6 +6,9 @@
 //   - a fresh batch (younger than its 7 hours): moments runs that find nothing or cannot reach Media ask for none
 //   - a batch past its 7 hours: the next moments run asks once, and the run after that (the batch now fresh) does not
 //   - a batch that failed: the runs in the next hour ask for none; the first run after the hour asks again
+//   - same-due-overlap-and-unreadable-clock (12-27 review): a moments run and the slogan job's own timer that find the
+//     same batch due at once, while the AI's budget check is still answering, ask for one batch, not two; a batch
+//     whose clock cannot be read (the database read fails) is not due, and asks for none
 //   node --import ./test/helpers/pg-preload.mjs test/hero-slogans-own-clock.test.js
 const assert = require('assert');
 
@@ -78,6 +81,55 @@ const assert = require('assert');
         answer = 'good';
         await run();
         assert.strictEqual(sloganCalls, 3, 'after the hour, the next run asks again');
+
+        // ── same-due-overlap-and-unreadable-clock ──
+        // The job's own five-minute check, as start() schedules it (the timers are caught, not run).
+        const slogans = require('../server/ai/slogan-job');
+        const caught = [];
+        const realInterval = global.setInterval, realTimeout = global.setTimeout;
+        global.setInterval = (fn) => { caught.push(fn); return { unref() {} }; };
+        global.setTimeout = (fn) => { caught.push(fn); return {}; };
+        try { slogans.start(); } finally { global.setInterval = realInterval; global.setTimeout = realTimeout; }
+        assert.ok(caught.length >= 1, 'start() schedules its check');
+        const ownCheck = caught[0];
+
+        // Both find the batch due; the budget check is held until both wait on it, or until one of them has finished.
+        await batch(8 * 3600e3);
+        clock += 2 * 3600e3;
+        const aiAnalysis = require('../server/ai/ai-analysis');
+        const realWithin = aiAnalysis.withinBudget;
+        let waiting = 0, release, bothWaiting;
+        const gate = new Promise((r) => { release = r; });
+        const two = new Promise((r) => { bothWaiting = r; });
+        aiAnalysis.withinBudget = async (...args) => {
+            if (args.length) return realWithin.apply(aiAnalysis, args);   // the bulk check (moments) passes straight on
+            if (++waiting === 2) bothWaiting();
+            await gate;
+            return realWithin.apply(aiAnalysis, args);
+        };
+        const before = sloganCalls;
+        try {
+            const timerCheck = ownCheck();
+            const momentsRun = run();
+            await Promise.race([two, Promise.race([timerCheck, momentsRun])]);
+            release();
+            await Promise.all([timerCheck, momentsRun]);
+        } finally { aiAnalysis.withinBudget = realWithin; }
+        assert.strictEqual(sloganCalls - before, 1, `two due checks at once asked for ${sloganCalls - before} slogan batches, not one`);
+
+        // A clock that cannot be read is not due: neither the moments run nor the timer asks.
+        await batch(8 * 3600e3);
+        const realGet = db.getState;
+        db.getState = async (key) => { if (key === 'home_hero_slogans') throw new Error('database unreachable'); return realGet.call(db, key); };
+        const unread = sloganCalls;
+        try {
+            await run();
+            await ownCheck();
+        } finally { db.getState = realGet; }
+        assert.strictEqual(sloganCalls, unread, `an unreadable clock asked for ${sloganCalls - unread} slogan batches`);
+        // Readable again and due: the next run asks once.
+        await run();
+        assert.strictEqual(sloganCalls, unread + 1, 'a readable, due clock asks once');
     } finally {
         Date.now = realNow;
         console.log = quietLog; console.warn = quietWarn;

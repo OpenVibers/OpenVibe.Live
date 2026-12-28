@@ -59,8 +59,8 @@ const ai = http.createServer((req, res) => {
         calls.length = 0;
         await db.upsertChannelAiConfig(50, { use_shared_key: 1, daily_budget_cents: 0 });
         assert.strictEqual(await quota.sync(50), 'set', 'a $0 budget on the site\'s AI is still a cap');
-        assert.deepStrictEqual(calls[0], { method: 'PUT', attr: 'live:user:50', body: { window: 'day', max_cost_usd: 0.01, workflow_prefix: 'live.viewers.' } }, 'saved as 1¢');
-        // A row saved before budgets started at 1¢, with 0: the smallest cap, never none.
+        assert.deepStrictEqual(calls[0], { method: 'PUT', attr: 'live:user:50', body: { window: 'day', max_cost_usd: 0.01, workflow_prefix: 'live.viewers.' } }, 'AI gets the smallest cap');
+        // A row that holds 0 (no budget): the smallest cap, never none.
         await db.run('UPDATE channel_ai_config SET daily_budget_cents = 0 WHERE user_id = ?', [50]);
         assert.strictEqual(await quota.sync(50), 'set', 'a stored 0 on the site\'s AI sets the smallest cap');
         assert.deepStrictEqual(calls[1].body, { window: 'day', max_cost_usd: 0.01, workflow_prefix: 'live.viewers.' });

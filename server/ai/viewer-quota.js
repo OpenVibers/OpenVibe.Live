@@ -13,8 +13,8 @@
 const db = require('../db/database');
 
 const PREFIX = 'live.viewers.';
-const MIN_CENTS = 1;        // the daily budget a streamer can save: 1¢ to $100 (database.js upsertChannelAiConfig)
-const MAX_CENTS = 10000;
+const MIN_CENTS = 1;        // the smallest cap AI is sent; a saved $0 means no budget, which Live keeps silent itself
+const MAX_CENTS = 10000;    // the most a streamer can save: $100 (database.js upsertChannelAiConfig)
 
 function baseUrl() { return String(process.env.OV_AI_INTERNAL_URL || 'http://127.0.0.1:4700').replace(/\/+$/, ''); }
 
@@ -41,8 +41,8 @@ async function sync(userId) {
     const id = parseInt(userId, 10);
     if (!(id > 0)) return 'none';
     const cfg = await db.getChannelAiConfig(id);
-    // On the site's AI there is always a cap: a row saved before budgets started at 1¢ may still hold 0, which means
-    // nothing to spend, so it gets the smallest cap (Live's own check keeps it silent), never none.
+    // On the site's AI there is always a cap: a budget of 0 (or none) means nothing to spend, so it gets the smallest
+    // cap (Live's own check keeps it silent), never none.
     const cents = Math.min(MAX_CENTS, Math.max(MIN_CENTS, Math.round(Number(cfg.daily_budget_cents) || 0)));
     if (cfg.use_shared_key) {
         const r = await call('PUT', id, { window: 'day', max_cost_usd: cents / 100, workflow_prefix: PREFIX });

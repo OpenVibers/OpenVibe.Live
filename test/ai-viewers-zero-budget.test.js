@@ -1,6 +1,11 @@
 'use strict';
 // A $0 daily budget for AI viewers on the site's AI means they spend nothing (12-24 audit). On the real test database:
-//   - a saved budget is 1¢ to $100: 0, nonsense and more than $100 are held to those ends
+//   - a saved budget is $0 to $100: 0, nonsense and less than 0 are $0 (no budget, never raised to a 1¢ one that
+//     runs), more than $100 is $100
+//   - unrelated-save-keeps-no-budget (12-27 review): the dashboard's own code (public/js/ai-viewers.js, loaded here with
+//     a small stand-in page) saving an unrelated change through the real PUT /api/ai-viewers/config leaves a stored $0
+//     or none as it is and quiet; GET says none as null, not the 20¢ a new channel starts with; a budget the streamer
+//     types is saved and runs
 //   - a channel row saved before that with 0 (or none) on the site's AI is quiet: budgetStatus says 'no_budget', the
 //     v3 status is silent, no look is reserved, and a look's run has no room
 //   - the same 0 under their own key changes nothing (their provider's budget rules there)
@@ -27,11 +32,12 @@ const assert = require('assert');
 
     // ── What can be saved ──
     await db.upsertChannelAiConfig(U, { enabled: 1, use_shared_key: 1, daily_budget_cents: 0 });
-    assert.strictEqual(await saved(U), 1, 'a $0 budget is saved as 1¢');
+    assert.strictEqual(await saved(U), 0, 'a $0 budget is saved as $0, not raised to a 1¢ budget that runs');
+    assert.deepStrictEqual([(await budget.budgetStatus(U)).active, (await budget.budgetStatus(U)).reason], [false, 'no_budget'], 'a saved $0 is no budget');
     await db.upsertChannelAiConfig(U, { daily_budget_cents: -50 });
-    assert.strictEqual(await saved(U), 1, 'a negative budget is saved as 1¢');
+    assert.strictEqual(await saved(U), 0, 'a negative budget is saved as $0');
     await db.upsertChannelAiConfig(U, { daily_budget_cents: 'lots' });
-    assert.strictEqual(await saved(U), 1, 'a budget that is not a number is saved as 1¢');
+    assert.strictEqual(await saved(U), 0, 'a budget that is not a number is saved as $0');
     await db.upsertChannelAiConfig(U, { daily_budget_cents: 999999 });
     assert.strictEqual(await saved(U), 10000, 'more than $100 is saved as $100');
     await db.upsertChannelAiConfig(U, { daily_budget_cents: 35 });
@@ -71,6 +77,86 @@ const assert = require('assert');
     await db.upsertChannelAiConfig(U, { daily_budget_cents: 500 });
     assert.strictEqual(await voice.allowanceSpent(U), false, 'a $5 allowance with nothing spent is not');
 
-    console.log('ai-viewers-zero-budget: a $0 budget on the site\'s AI spends nothing; saved budgets are 1¢ to $100: passed');
+    // ── unrelated-save-keeps-no-budget: the dashboard's own Save, through the real route ──
+    const auth = require('../server/auth/auth');
+    auth.requireAuth = (req, res, next) => {
+        db.getUserById(Number(req.headers['x-test-user'] || 0)).then((u) => {
+            if (!u) return res.status(401).json({ error: 'Authentication required' });
+            req.user = u; req.authSource = 'network'; next();
+        }).catch(next);
+    };
+    const fs = require('fs'), path = require('path'), vm = require('vm'), http = require('http'), express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/ai-viewers', require('../server/ai/viewers/routes'));
+    const server = http.createServer(app).listen(0, '127.0.0.1');
+    if (!server.listening) await new Promise((r) => server.once('listening', r));
+    const request = (method, p, body) => new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port: server.address().port, path: p, method, headers: { 'content-type': 'application/json', 'x-test-user': String(U) } }, (res) => {
+            let text = '';
+            res.on('data', (c) => { text += c; });
+            res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* */ } resolve({ status: res.statusCode, json }); });
+        });
+        req.on('error', reject);
+        req.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+    // The page: only the fields the AI viewers card's key and budget part needs; anything else is absent.
+    const field = (value = '') => ({ value, checked: false, disabled: false, textContent: '', innerHTML: '', hidden: false, indeterminate: false, style: {}, classList: { contains: () => false, add() {}, remove() {}, toggle() {} } });
+    const page = { 'dash-aibot-card': field(), 'aiv-keymode': field('shared'), 'aiv-budget': field('0.20'), 'aiv-byo-url': field(''), 'aiv-byo-model': field('gpt-4o-mini'), 'aiv-byo-provider': field('openai') };
+    const puts = [];
+    const ctx = {
+        document: { getElementById: (id) => page[id] || null, querySelectorAll: () => [] },
+        toast: () => {}, esc: (s) => String(s), console, setTimeout, clearTimeout, setInterval, clearInterval,
+        api: async (p, opts = {}) => {
+            const method = opts.method || 'GET';
+            if (method === 'PUT') puts.push(opts.body);
+            const r = await request(method, `/api${p}`, opts.body);
+            if (r.status >= 400) throw new Error((r.json && r.json.error) || `HTTP ${r.status}`);
+            return r.json;
+        },
+    };
+    ctx.window = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public/js/ai-viewers.js'), 'utf8'), ctx);
+    const quietWarn = console.warn;
+    console.warn = () => {};   // the cap sync to OpenVibe.AI has no AI to reach here
+    try {
+        for (const legacy of [0, null]) {
+            await raw.prepare('UPDATE channel_ai_config SET daily_budget_cents = ?, use_shared_key = 1 WHERE user_id = ?').run(legacy, U);
+            const got = await request('GET', '/api/ai-viewers/config');
+            assert.strictEqual(got.json.config.daily_budget_cents, legacy, `GET says a stored ${legacy} as ${legacy}, not ${got.json.config.daily_budget_cents}`);
+            await ctx.loadAiViewers();
+            assert.strictEqual(page['aiv-budget'].value, legacy === null ? '' : '0.00', `a stored ${legacy} shows as ${JSON.stringify(page['aiv-budget'].value)}`);
+            // An unrelated change: the model.
+            page['aiv-byo-model'].value = legacy === null ? 'gpt-4.1-mini' : 'gpt-4o';
+            puts.length = 0;
+            await ctx.saveAiViewers(null);
+            assert.strictEqual(puts.length, 1, 'the dashboard saved once');
+            assert.ok(!('daily_budget_cents' in puts[0]), `an unrelated save sent the budget (${JSON.stringify(puts[0].daily_budget_cents)})`);
+            assert.strictEqual((await db.getChannelAiConfig(U)).daily_budget_cents === null ? null : await saved(U), legacy, `a stored ${legacy} is kept by an unrelated save`);
+            st = await budget.budgetStatus(U);
+            assert.deepStrictEqual([st.active, st.reason], [false, 'no_budget'], `a stored ${legacy}: still quiet after an unrelated save`);
+        }
+        // The streamer types a budget: saved, and it runs.
+        page['aiv-budget'].value = '0.35';
+        await ctx.saveAiViewers(null);
+        assert.strictEqual(puts.at(-1).daily_budget_cents, 35, 'a typed budget is sent');
+        assert.strictEqual(await saved(U), 35, 'a typed budget is saved');
+        assert.strictEqual((await budget.budgetStatus(U)).active, true, 'a typed positive budget runs');
+        assert.strictEqual(page['aiv-budget'].value, '0.35', 'the field shows what was saved');
+        // Saved again with no change: the budget is not sent again.
+        await ctx.saveAiViewers(null);
+        assert.ok(!('daily_budget_cents' in puts.at(-1)), 'an unchanged budget is not sent');
+        // The streamer types $0: no budget, quiet.
+        page['aiv-budget'].value = '0';
+        await ctx.saveAiViewers(null);
+        assert.strictEqual(await saved(U), 0, 'a typed $0 is saved as $0');
+        assert.strictEqual((await budget.budgetStatus(U)).reason, 'no_budget', 'a typed $0 is quiet');
+    } finally {
+        console.warn = quietWarn;
+        server.close();
+    }
+
+    console.log('ai-viewers-zero-budget: a $0 budget on the site\'s AI spends nothing; saved budgets are $0 to $100; an unrelated save keeps no budget: passed');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

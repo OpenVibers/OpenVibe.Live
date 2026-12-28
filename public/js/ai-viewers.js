@@ -15,6 +15,7 @@
     let _statusTimer = null;
     const _dirty = {};          // pending settings edits (key → value)
     let _saveTimer = null;
+    let _budgetShown = null;    // the daily budget field as loaded: a save sends the budget only when it was changed
 
     const GROUPS = [
         { id: 'activity', title: 'Activity', icon: 'fa-gauge-high', keys: ['activity', 'lines_per_min', 'director_interval_sec', 'idle_interval_sec', 'lines_per_tick', 'min_gap_sec'] },
@@ -118,7 +119,7 @@
         if (b.use_shared_key) {
             const cap = b.cap_usd || 0, spent = b.spent_today_usd || 0;
             const pct = cap > 0 ? Math.min(100, Math.round((spent / cap) * 100)) : 0;
-            el.innerHTML = `<div class="aiv-meter-head"><span><i class="fa-solid fa-gauge"></i> Today: <b>${money(spent)}</b>${cap > 0 ? ` / $${cap.toFixed(2)}` : ' (no cap)'} · mode: <b>${ladder}</b></span><span class="aiv-status ${b.active ? 'ok' : 'off'}">${b.active ? 'Active' : (String(b.reason || 'inactive').replace(/_/g, ' '))}</span></div>
+            el.innerHTML = `<div class="aiv-meter-head"><span><i class="fa-solid fa-gauge"></i> Today: <b>${money(spent)}</b>${cap > 0 ? ` / $${cap.toFixed(2)}` : ' / no budget ($0): set one to turn them on'} · mode: <b>${ladder}</b></span><span class="aiv-status ${b.active ? 'ok' : 'off'}">${b.active ? 'Active' : (String(b.reason || 'inactive').replace(/_/g, ' '))}</span></div>
                 ${cap > 0 ? `<div class="aiv-meter-bar"><div class="aiv-meter-fill ${pct >= 100 ? 'over' : pct >= 80 ? 'warn' : ''}" style="width:${pct}%"></div></div>` : ''}
                 <p class="muted" style="font-size:0.75rem;margin-top:6px">As spend approaches the cap the viewers slow down (60%), then only reply (80%), then only answer you (95%), then go quiet.</p>`;
         } else {
@@ -230,7 +231,7 @@
             set('aiv-node-machine', s.byo && s.byo.machine && s.byo.machine !== 'any' ? s.byo.machine : '');
             const anyBox = $('aiv-node-any'); if (anyBox) anyBox.checked = !!(s.byo && s.byo.machine === 'any');
             set('aiv-node-model', onComputer ? (c.byo_model || '') : '');
-            set('aiv-budget', ((c.daily_budget_cents ?? 20) / 100).toFixed(2));
+            showBudget(c);
             set('aiv-byo-url', c.byo_base_url || ''); set('aiv-byo-model', c.byo_model || 'gpt-4o-mini');
             for (const role of ['chat', 'vision', 'director', 'summary']) set(`aiv-byo-model-${role}`, (s.byo && s.byo[`model_${role}`]) || '');
             set('aiv-byo-provider', (s.byo && s.byo.provider) || 'openai');
@@ -243,17 +244,28 @@
         } catch (e) { /* card may not be visible */ }
     };
 
+    // No budget stored (null) shows an empty field, not the 20¢ a new channel starts with; $0 shows 0.00.
+    function showBudget(c) {
+        const cents = c ? c.daily_budget_cents : undefined;
+        const text = cents === null || cents === undefined || !Number.isFinite(Number(cents)) ? '' : (Number(cents) / 100).toFixed(2);
+        const el = $('aiv-budget'); if (el) el.value = text;
+        _budgetShown = el ? el.value : text;
+    }
+
     window.saveAiViewers = async function saveAiViewers(btn) {
         const val = (id) => $(id);
         const mode = val('aiv-keymode')?.value || 'shared';
         const body = {
             use_shared_key: mode === 'shared' ? 1 : 0,
-            daily_budget_cents: Math.round((parseFloat(val('aiv-budget')?.value) || 0) * 100),
             byo_base_url: val('aiv-byo-url')?.value || '',
             byo_model: val('aiv-byo-model')?.value || 'gpt-4o-mini',
             settings: { byo: { provider: val('aiv-byo-provider')?.value || 'openai' } },
         };
         for (const role of ['chat', 'vision', 'director', 'summary']) body.settings.byo[`model_${role}`] = val(`aiv-byo-model-${role}`)?.value || '';
+        // The budget only when the streamer changed it: an unrelated save sent the field back, and a stored $0 or none
+        // became a budget that runs (12-27 review). A changed budget is sent as typed; $0 or blank is no budget.
+        const budgetEl = val('aiv-budget');
+        if (budgetEl && budgetEl.value !== _budgetShown) body.daily_budget_cents = Math.round((parseFloat(budgetEl.value) || 0) * 100);
         const keyVal = val('aiv-byo-key')?.value || ''; if (keyVal) body.byo_key = keyVal;
         if (mode === 'computer') {
             // A model on their own computer: the machine (or any of theirs) and the model; no key, no address.
@@ -269,6 +281,7 @@
         try {
             const data = await api('/ai-viewers/config', { method: 'PUT', body });
             _cfg = { ..._cfg, ...data };
+            if (data.config) showBudget(data.config);
             toast('Saved', 'success'); renderStatus(data.status, data.budget); renderLocal();
             const keyEl = val('aiv-byo-key'); if (keyEl) keyEl.value = '';
             const keyStatus = $('aiv-byo-key-status'); if (keyStatus && data.config) keyStatus.textContent = data.config.has_byo_key ? 'A key is saved. Leave blank to keep it.' : '';

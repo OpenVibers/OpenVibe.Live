@@ -4263,8 +4263,10 @@ async function upsertChannelAiConfig(userId, fields) {
         transcribe_enabled: (v) => (v ? 1 : 0),
         vision_enabled: (v) => (v ? 1 : 0),
         use_shared_key: (v) => (v ? 1 : 0),
-        // 1¢ to $100 a day: on the site's AI a budget is always a cap (viewer-quota.js), and $0 is not "no limit".
-        daily_budget_cents: (v) => Math.min(10000, Math.max(1, parseInt(v, 10) || 0)),
+        // $0 to $100 a day. $0 (or anything that is not a number) is no budget: the viewers stay quiet on the site's AI
+        // (budget.js 'no_budget'), never "no limit", and never raised to a 1¢ budget that runs. A save that does not
+        // touch the budget leaves it as it is (the dashboard sends it only when changed; 12-27 review).
+        daily_budget_cents: (v) => Math.min(10000, Math.max(0, parseInt(v, 10) || 0)),
         byo_key: (v) => String(v || '').trim().slice(0, 400),
         byo_base_url: (v) => String(v || '').trim().slice(0, 500),
         byo_model: (v) => String(v || '').trim().slice(0, 120) || 'gpt-4o-mini',

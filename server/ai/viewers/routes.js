@@ -39,7 +39,9 @@ function sanitizeConfig(cfg) {
         transcribe_enabled: !!cfg.transcribe_enabled,
         vision_enabled: !!cfg.vision_enabled,
         use_shared_key: cfg.use_shared_key === undefined ? true : !!cfg.use_shared_key,
-        daily_budget_cents: cfg.daily_budget_cents ?? 20,
+        // A stored null is "no budget" (budget.js reads it as $0), so it is sent as null, never as the 20¢ a new channel
+        // starts with: the dashboard showed 0.20 and saved it back on an unrelated save, turning the viewers on.
+        daily_budget_cents: cfg.daily_budget_cents === undefined ? 20 : cfg.daily_budget_cents,
         byo_base_url: cfg.byo_base_url || '',
         byo_model: cfg.byo_model || 'gpt-4o-mini',
         has_byo_key: !!key || !!cfg.byo_in_ai,

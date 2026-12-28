@@ -973,10 +973,8 @@ async function tick(opts = {}) {
         // Only when a batch is due by the slogans' own clock (their interval, the hour after a failed batch): a moments
         // run that finds nothing or fails stays due and comes back every five minutes, and each pass asked for a new,
         // paid batch (12-24 audit: up to 288 a day).
-        try {
-            const slogans = require('./slogan-job');
-            if (await slogans.dueForRegen()) await slogans.tick();
-        } catch { /* */ }
+        // The due check and the batch run under the slogan job's own lock (tickIfDue), so this and its timer ask once.
+        try { await require('./slogan-job').tickIfDue(); } catch { /* */ }
     }
 }
 

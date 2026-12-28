@@ -139,7 +139,7 @@ async function allowanceSpent(userId) {
         const cfg = await db.getChannelAiConfig(userId);
         cap = Number(cfg && cfg.daily_budget_cents) || 0;
     } catch { return false; }
-    if (cap <= 0) return true;   // an allowance of $0 (a row saved before budgets started at 1¢) spends nothing
+    if (cap <= 0) return true;   // an allowance of $0 (or none) spends nothing
     let spent = 0;
     try { spent = Number(await db.getAiCostTodayForUser(userId, SOURCE)) || 0; } catch { return false; }
     return spent * 100 >= cap;

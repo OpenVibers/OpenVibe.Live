@@ -39,8 +39,7 @@ async function budgetStatus(userId) {
     let active = false;
     let reason = null;
     if (useShared) {
-        // A budget of $0 (or none) on the site's AI spends nothing: a saved budget is at least 1¢ now (database.js),
-        // and a row saved before that with 0 meant "nothing", never "no limit".
+        // A budget of $0 (or none) on the site's AI spends nothing, never "no limit"; only a positive budget runs.
         if (!await ai.sharedKeyReady()) reason = 'shared_ai_disabled';
         else if (!(capUsd > 0)) reason = 'no_budget';
         else if (spentToday >= capUsd) reason = 'over_daily_cap';
