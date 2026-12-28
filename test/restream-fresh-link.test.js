@@ -133,7 +133,11 @@ let server;
     // ── 2) The real sheet code, its api() calling the real routes as the signed-in person.
     const wsSrc = fs.readFileSync(path.join(__dirname, '../public/js/broadcast-workspace.js'), 'utf8');
     const proofSrc = fs.readFileSync(path.join(__dirname, '../public/js/restream-link-proof.js'), 'utf8');
-    const box = { innerHTML: '', style: {}, insertAdjacentHTML() {} };
+    // The sheet is open on YouTube: its platform select and its footer status line, where a failed sign-in is
+    // reported (_wsSetSlotRsStatus, since #1668) rather than in a toast.
+    const box = { innerHTML: '', style: {}, isConnected: true, insertAdjacentHTML() {} };
+    const platformSelect = { value: 'youtube' };
+    const rsStatus = { textContent: '', dataset: {} };
     const listeners = {};
     const toasts = [];
     let poll = null, popup = null, signedInAs = 951;
@@ -146,7 +150,7 @@ let server;
         },
         document: {
             addEventListener() {},
-            getElementById(id) { return id === 'ws-rs-connect' ? box : null; },
+            getElementById(id) { return { 'ws-rs-connect': box, 'ws-rs-platform': platformSelect, 'ws-rs-rs-status': rsStatus }[id] || null; },
             querySelectorAll() { return []; },
         },
         localStorage: { getItem() { return null; }, setItem() {} },
@@ -230,15 +234,16 @@ let server;
     await poll();
     await flush();
     assert.ok(toasts.some((t) => /Signed in to youtube/.test(t.msg)), 'the poll finishes a same-account sign-in: ' + JSON.stringify(toasts));
-    assert.ok(!toasts.some((t) => /closed before it finished/.test(t.msg)), 'not "the window closed before it finished"');
+    assert.ok(!toasts.some((t) => /closed before it finished/.test(t.msg)) && !/closed before it finished/.test(rsStatus.textContent), 'not "the window closed before it finished"');
     assert.ok(/Signed in as Fresh Channel at /.test(box.innerHTML), box.innerHTML);
 
     // An answer after the sheet gave up (the window closed with nothing) does not revive it.
     toasts.length = 0;
     ws._wsConnectPlatform('youtube');
     popup.closed = true;
+    rsStatus.textContent = ''; rsStatus.dataset = {};
     await poll(); await poll();
-    assert.ok(toasts.some((t) => /closed before it finished/.test(t.msg)), JSON.stringify(toasts));
+    assert.ok(/closed before it finished/.test(rsStatus.textContent) && rsStatus.dataset.tone === 'error', JSON.stringify(rsStatus));
     const late = await startAndCallback(951);
     send(late);
     await flush();
