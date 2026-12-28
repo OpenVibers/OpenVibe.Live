@@ -4830,6 +4830,9 @@ async function uploadAboutPanelImage(i, input) {
 // put an older bio or older social links over a newer one that was already acknowledged.
 let _aboutSaveChain = Promise.resolve();
 let _aboutSaveSeq = 0;        // bumps on every Save press; an answer whose save is not the newest leaves the editor to it
+// The socials editor changes its link objects in place as the owner types: a save that waits its turn keeps a copy,
+// so it sends the links as they were when its Save was pressed.
+function _aboutSnapshot(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
 function saveAboutInline() {
     // The answer acknowledges what was sent, nothing newer: take what is sent now, when Save is pressed.
     const job = {
@@ -4846,7 +4849,7 @@ function saveAboutInline() {
         bio: _aboutBio,
         panels: JSON.stringify(_aboutPanels),
         pref: _aboutAiPref,
-        socials: window.ChannelSocials ? ChannelSocials.payload() : undefined,
+        socials: window.ChannelSocials ? _aboutSnapshot(ChannelSocials.payload()) : undefined,
     };
     const run = _aboutSaveChain.then(() => _sendAboutSave(job));
     _aboutSaveChain = run.catch(() => {});
