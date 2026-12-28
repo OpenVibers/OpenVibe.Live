@@ -172,16 +172,23 @@
     // Somebody else at this browser: what the clips list held for the person before (their own private ones) goes at once, an
     // answer still on its way is dropped, and the list is asked for as the one who is here now.
     // Signed in or out in this window, or in another one of this browser (app.js _signalLiveSessionChange and its token).
-    // After the other window's change this page's own currentUser is out of date: nothing here counts as the viewer's own until it knows.
-    let unsure = false;
+    // After the other window's change this page's own currentUser may be out of date: nothing here counts as the viewer's own until the
+    // server has said it is still the same person (another tab renewing the sign-in sends the same signal).
+    let unsure = false, whoAsk = 0;
+    async function whoIsHere() {
+        const ask = ++whoAsk; let me = null;
+        try { const r = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store' }); if (r.ok) me = (await r.json()).user; } catch { /* not known: covered */ }
+        const mine = typeof currentUser !== 'undefined' && currentUser;
+        if (ask === whoAsk && me && mine && String(me.id) === String(mine.id)) { unsure = false; label(); }
+    }
     const otherPerson = () => { clipsAsk += 1; clipsOf = null; clips.replaceChildren(); more.hidden = true; label(); lay(); };
     // Marked by the page's own rule (app.js), so a sign-in, a sign-out or another person here decides again whose it is.
     function label() {
         const s = now.stream;
         if (typeof ovMarkLabels === 'function') ovMarkLabels(stage, s ? { ...s, username: unsure ? '' : s.username || now.name, is_nsfw: Number(s.is_nsfw) || now.mature ? 1 : 0 } : {});
     }
-    window.addEventListener('openvibe-auth-changed', () => { unsure = false; otherPerson(); });
-    window.addEventListener('storage', (e) => { if (e.key === null || /^(ov_live_session_epoch|token|ov_token|ov_sso_hint)$/.test(e.key)) { unsure = true; otherPerson(); } });
+    window.addEventListener('openvibe-auth-changed', () => { whoAsk += 1; unsure = false; otherPerson(); });
+    window.addEventListener('storage', (e) => { if (e.key === null || /^(ov_live_session_epoch|token|ov_token|ov_sso_hint)$/.test(e.key)) { unsure = true; otherPerson(); whoIsHere(); } });
     if (typeof ResizeObserver === 'function') new ResizeObserver(lay).observe(col);
     else window.addEventListener('resize', lay);
 

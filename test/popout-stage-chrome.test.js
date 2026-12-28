@@ -108,6 +108,11 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         assert.strictEqual(await blur(), 'none', 'the streamer\'s own');
         await w.p.evaluate(`window.dispatchEvent(new StorageEvent('storage', { key: 'ov_live_session_epoch', newValue: 'y' }))`);
         assert.match(await blur(), /blur\(24px\)/, 'signed out in another window: covered here too');
+        // Another tab only renewed the sign-in: the server names the same person, and their own still is clear again. Somebody else: covered.
+        const renewed = (id) => w.p.evaluate(`(async () => { const f = window.fetch; window.fetch = (u, o) => String(u) === '/api/auth/me' ? Promise.resolve(new Response(JSON.stringify({ user: { id: ${id} } }), { status: 200 })) : f(u, o);
+            window.dispatchEvent(new StorageEvent('storage', { key: 'token', newValue: 'z' })); await new Promise((ok) => setTimeout(ok, 60)); window.fetch = f; return getComputedStyle(document.querySelector('.ps-still')).filter; })()`);
+        assert.strictEqual(await renewed(7), 'none', 'the same person');
+        assert.match(await renewed(8), /blur\(24px\)/, 'another person');
         await w.p.evaluate(`window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
         assert.strictEqual(await blur(), 'none', 'known again');
         await w.p.evaluate(`currentUser = null; window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
