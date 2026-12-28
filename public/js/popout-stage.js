@@ -171,7 +171,10 @@
     });
     // Somebody else at this browser: what the clips list held for the person before (their own private ones) goes at once, an
     // answer still on its way is dropped, and the list is asked for as the one who is here now.
-    window.addEventListener('openvibe-auth-changed', () => { clipsAsk += 1; clipsOf = null; clips.replaceChildren(); more.hidden = true; lay(); });
+    // Signed in or out in this window, or in another one of this browser (app.js _signalLiveSessionChange and its token).
+    const otherPerson = () => { clipsAsk += 1; clipsOf = null; clips.replaceChildren(); more.hidden = true; lay(); };
+    window.addEventListener('openvibe-auth-changed', otherPerson);
+    window.addEventListener('storage', (e) => { if (e.key === null || /^(ov_live_session_epoch|token|ov_token)$/.test(e.key)) otherPerson(); });
     if (typeof ResizeObserver === 'function') new ResizeObserver(lay).observe(col);
     else window.addEventListener('resize', lay);
 

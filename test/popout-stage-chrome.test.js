@@ -92,6 +92,8 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         assert.strictEqual(await w.p.evaluate(`window.dispatchEvent(new CustomEvent('openvibe-auth-changed')); document.querySelectorAll('.ps-clip').length`), 0, 'nothing of the person before stays');
         await h.eventually(async () => assert.strictEqual((await w.facts()).clips.length, 1, 'the list of who is here now'), { timeout: 5000, every: 50 });
         assert.ok(asked.filter((x) => x.includes('clipsOfLimit')).length > before, 'asked again');
+        assert.strictEqual(await w.p.evaluate(`window.dispatchEvent(new StorageEvent('storage', { key: 'ov_live_session_epoch', newValue: 'x' })); document.querySelectorAll('.ps-clip').length`), 0, 'signed out in another window: gone here too');
+        await h.eventually(async () => assert.strictEqual((await w.facts()).clips.length, 1, 'and asked for again'), { timeout: 5000, every: 50 });
         // An 18+ stream's still is blurred until this browser confirmed; an ordinary one is clear.
         const blur = () => w.p.evaluate(`getComputedStyle(document.querySelector('.ps-still')).filter`);
         assert.strictEqual(await blur(), 'none');
