@@ -110,25 +110,32 @@ function load(key, remoteFn, localFn, { ttl = CACHE_TTL_MS, strict = false, ttlF
         return Promise.resolve(last ? last.value : null);
     }
     // Only cached reads share an in-flight request. A live (ttl 0) read must not join a read that
-    // started before the write it follows (an approve, a delete, an unhide).
-    if (ttl > 0 && inflight.has(key)) return inflight.get(key);
-    const p = (async () => {
-        let value;
-        try { value = await remoteFn(); }
-        catch (err) {
-            note(key, err);
-            if (err && err.status) throw err;
-            rememberFailure(key);
-            if (strict) throw unavailable(key);
-            const last = kept(key);
-            return last ? last.value : null;
-        }
-        lastLog = null;
-        if (ttl > 0) remember(key, value, ttlFor ? ttlFor(value) : undefined);
-        return value;
-    })().finally(() => inflight.delete(key));
-    if (ttl > 0) inflight.set(key, p);
-    return p;
+    // started before the write it follows (an approve, a delete, an unhide). What is shared is Chat's
+    // outcome only: each caller then applies its own rule to a failure (strict: an error; else the
+    // last good value), whichever of them asked first.
+    let shared = ttl > 0 ? inflight.get(key) : null;
+    if (!shared) {
+        shared = (async () => {
+            let value;
+            try { value = await remoteFn(); }
+            catch (err) {
+                note(key, err);
+                if (!(err && err.status)) rememberFailure(key);
+                return { failed: err };
+            }
+            lastLog = null;
+            if (ttl > 0) remember(key, value, ttlFor ? ttlFor(value) : undefined);
+            return { value };
+        })().finally(() => inflight.delete(key));
+        if (ttl > 0) inflight.set(key, shared);
+    }
+    return shared.then((out) => {
+        if (!out.failed) return out.value;
+        if (out.failed.status) throw out.failed;
+        if (strict) throw unavailable(key);
+        const last = kept(key);
+        return last ? last.value : null;
+    });
 }
 
 /** Sync answer for a caller that cannot await: fresh value, else the last good value + a background refresh, else null. */
@@ -212,14 +219,15 @@ function homeSeriesPeek(metric, days) {
     return peek(key, () => remoteHomeSeries(metric, d), () => null) || null;
 }
 
-/** The busiest chatters of a room (or the site, when neither stream nor channel is given), newest window first. */
-function topChatters({ since, until, streamId, channelUserId, limit = 10 } = {}) {
+/** The busiest chatters of a room (or the site, when neither stream nor channel is given), newest window first.
+ *  `strict`: Chat not answering throws `Chat unavailable` instead of answering nobody (a report that is stored). */
+function topChatters({ since, until, streamId, channelUserId, limit = 10, strict = false } = {}) {
     const key = `top:${since || 0}:${streamId || 0}:${channelUserId || 0}:${limit}${until != null ? `:${until}` : ''}`;
     return load(key, async () => {
         const out = await client.readStats({ kind: 'channel-top', since, ...(until != null ? { until } : {}), stream_id: streamId, channel_user_id: channelUserId, limit });
         if (!out || !Array.isArray(out.top_chatters)) throw unavailable('top chatters');
         return out.top_chatters;
-    }, () => []);
+    }, () => [], { strict });
 }
 
 // ── Stats over a window / one room ───────────────────────────────────────────
@@ -251,10 +259,12 @@ function bucketWindow({ since, until, streamId, channelUserId } = {}) {
     return { since: snap(since), until: snap(until), streamId, channelUserId };
 }
 const windowKey = (o) => `win:${o.since || 0}:${o.until || 0}:${o.streamId || 0}:${o.channelUserId || 0}`;
-/** Message/chatter counts over [since, until), site-wide or scoped to one stream/channel (async). */
+/** Message/chatter counts over [since, until), site-wide or scoped to one stream/channel (async). `o.strict`: Chat not
+ *  answering throws `Chat unavailable` instead of answering zeros. */
 function windowStats(o = {}) {
     const b = bucketWindow(o);
-    return load(windowKey(b), async () => await remoteWindowStats(b), () => localWindowStats(b))
+    const strict = Boolean(o && o.strict);
+    return load(windowKey(b), async () => await remoteWindowStats(b), () => localWindowStats(b), { strict })
         .then((v) => v || safeLocal(() => localWindowStats(b), { messages: 0, chatters: 0 }));
 }
 /** A count Chat answered: a non-negative whole number, zero included; null, missing or anything else is no answer. */
@@ -277,6 +287,21 @@ async function remoteKnownWindowStats(o) {
 function knownWindowStats(o = {}) {
     const b = bucketWindow(o);
     return load('known' + windowKey(b), async () => await remoteKnownWindowStats(b), () => null);
+}
+/**
+ * The same, only as Chat confirmed it within CACHE_TTL_MS: for a caller that shows the count as "now" and keeps its own
+ * copy (the home's quiet board, server/home/quiet-now.js). Chat not answering throws `Chat unavailable` even while an
+ * older answer is kept, so that caller shows no number and asks again, never re-keeping the old one as fresh; the last
+ * good value stays for every other reader. Outside chat mode there is no count: null.
+ */
+async function confirmedWindowStats(o = {}) {
+    if (!remote()) return null;
+    const b = bucketWindow(o);
+    const key = 'known' + windowKey(b);
+    await load(key, async () => await remoteKnownWindowStats(b), () => null);
+    const hit = fresh(key);
+    if (!hit) throw unavailable('window stats');
+    return hit.value;
 }
 /**
  * The same, for a caller that cannot await (the home-stats snapshot, the digest). Answers the last
@@ -350,11 +375,12 @@ async function remoteStreamStats(streamId) {
     if (!out) throw unavailable('stream stats');
     return { messages: Number(out.messages) || 0, chatters: Number(out.chatters) || 0, sounds: Number(out.sounds) || 0 };
 }
-/** One stream's chat totals: { messages, chatters, sounds } (the recap, stream analytics). */
-function streamStats(streamId) {
+/** One stream's chat totals: { messages, chatters, sounds } (the recap, stream analytics). `strict`: Chat not answering
+ *  throws `Chat unavailable` instead of answering zeros (the recap stores what it reads). */
+function streamStats(streamId, { strict = false } = {}) {
     const id = Number(streamId) || 0;
     if (!id) return Promise.resolve({ messages: 0, chatters: 0, sounds: 0 });
-    return load(`st:${id}`, async () => await remoteStreamStats(id), () => localStreamStats(id))
+    return load(`st:${id}`, async () => await remoteStreamStats(id), () => localStreamStats(id), { strict })
         .then((v) => v || safeLocal(() => localStreamStats(id), { messages: 0, chatters: 0, sounds: 0 }));
 }
 /** The same, for a caller that cannot await. */
@@ -453,6 +479,23 @@ async function moderationMessageScope(id) {
         throw unavailable('moderation message scope');
     }
     return { id: scope.id, stream_id: scope.stream_id, channel_user_id: scope.channel_user_id };
+}
+
+/**
+ * Who said one chat line, for moderation by a guest label (Chat's CHAT_GUEST_LABELS): a label is what people see of a
+ * guest, two guests can hold the same one and one guest's can be another's after it left, so Live acts on the author
+ * Chat keeps beside the clicked line (its anon id, server side only). Asked of Chat now, never cached.
+ * { id, anon_id, stream_id, channel_user_id } for a guest's visible line (channel_user_id undefined when Chat did not
+ * say it); null when the line is gone, hidden or not a guest's; throws (the route answers 503) when Chat does not answer.
+ */
+async function guestLineAuthor(id) {
+    const out = await client.readMessages({ id });
+    if (!out || !Array.isArray(out.messages)) throw unavailable('anon line author');
+    const row = out.messages[0];
+    if (!row || Number(row.id) !== id) return null;
+    if (row.user_id || row.source_platform || typeof row.anon_id !== 'string' || !row.anon_id) return null;
+    const channel = row.channel_user_id === undefined ? undefined : (Number(row.channel_user_id) || null);
+    return { id, anon_id: row.anon_id, stream_id: Number(row.stream_id) || null, channel_user_id: channel };
 }
 
 /** Newest `limit` messages of a channel, oldest→newest (the AI persona's chat delta reads the cache). */
@@ -857,8 +900,8 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 
 module.exports = {
     siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
-    windowStats, windowStatsPeek, knownWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
-    moderationMessageScope, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
+    windowStats, windowStatsPeek, knownWindowStats, confirmedWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
+    moderationMessageScope, guestLineAuthor, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,

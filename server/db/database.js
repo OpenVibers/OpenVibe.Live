@@ -312,7 +312,8 @@ async function isStreamUnlisted(streamId) {
  */
 function unlistedSlotOpens(slot, ref, { byNumber = false } = {}) {
     const r = ref == null ? '' : String(ref).trim().toLowerCase();
-    if (!slot || r === '') return false;
+    // No slot (a session kept unlisted when its slot was deleted, migration 0079): no address opens it, not even "null".
+    if (!slot || slot.id == null || r === '') return false;
     const name = String(slot.slug || '').trim().toLowerCase();
     return (name !== '' && r === name) || ((name === '' || byNumber) && r === String(slot.id));
 }
@@ -321,14 +322,16 @@ const unlistedNamed = (slot) => String((slot && slot.slug) || '').trim() !== '';
 /**
  * A channel's live streams as its page shows them: an unlisted one only to somebody who came by its own address
  * (`slot`: its name, or its number while it has none; `stream`: the session a chat pop-out names, while its slot has
- * no name), or to the streamer's own tools (`all`). `owner`: the streamer's own read, where numbers open it too.
+ * no name), or to the streamer's own tools (`all`). `owner`: the streamer's own read, where numbers open it too. A session
+ * kept unlisted after its slot was deleted opens by its number to its streamer only, as a read by number does
+ * (streaming/stream-gate.js).
  */
 async function getChannelLiveStreams(userId, { slot = null, stream = null, all: everything = false, owner = false } = {}) {
     return (await module.exports.getLiveStreamsByUserId(userId) || []).filter((s) => {
         if (!s.unlisted || everything) return true;
         const ms = { id: s.managed_stream_id, slug: s.managed_stream_slug };
         return unlistedSlotOpens(ms, slot, { byNumber: owner })
-            || (Number(stream) > 0 && Number(s.id) === Number(stream) && (owner || !unlistedNamed(ms)));
+            || (Number(stream) > 0 && Number(s.id) === Number(stream) && (owner || (!s.kept_unlisted && !unlistedNamed(ms))));
     });
 }
 
@@ -451,6 +454,8 @@ async function getLiveStreamsByUserId(userId) {
 /**
  * Public playback discovery only: positively identify an ordinary, Live-owned session with actual media.
  * No positive cache, agent tickets here, or inheritance from the (different) VOD/clip visibility fields.
+ * The offer's viewer address names a stream by its number only (streamId and role): never for one whose number does
+ * not open it (streaming/stream-gate.js), a named unlisted slot's or a session kept unlisted after its slot went.
  */
 async function getPublicLocalPlaybackStreamIds(streamIds) {
     if (!streamIds.length) return [];
@@ -465,6 +470,8 @@ async function getPublicLocalPlaybackStreamIds(streamIds) {
           AND u.is_banned = 0 AND s.is_nsfw = 0 AND c.force_nsfw = 0
           AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'
                AND m.ingest_authority = 'live' AND m.is_nsfw = 0))
+          AND NOT COALESCE(s.kept_unlisted, false)
+          AND NOT (COALESCE(m.unlisted, false) AND btrim(COALESCE(m.slug, '')) <> '')
           AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
           AND NOT EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id)
     `, streamIds);
@@ -3982,6 +3989,7 @@ async function forgiveBan(userId) {
     await run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [userId]);
     await run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
     invalidateIpBanCache();
+    require('../auth/usernames').invalidateChannels();
     return rows;
 }
 
@@ -4474,20 +4482,18 @@ async function resolveRedemption(id, status) {
 
 // ── Watch Time helpers ───────────────────────────────────────
 
+// The minute watch heartbeat (POST /api/coins/heartbeat, sent every 60 s by a watching page) counts one minute of a
+// live stream, and at most one a minute: a call within 55 s of the last counted one (a second tab, a retry, a script)
+// counts nothing. One statement, so two calls at once count once (the second waits on the row and re-checks the time).
+// A stream that is not live counts nothing. → the counted row { id, minutes_watched }, or null when nothing was counted.
+const WATCH_MINUTE_GAP_SEC = 55;
 async function upsertWatchTime(userId, streamId) {
-    // Create or update watch time record
-    const existing = await get('SELECT * FROM watch_time WHERE user_id = ? AND stream_id = ?',
-        [userId, streamId]);
-    if (existing) {
-        return await run(
-            `UPDATE watch_time SET minutes_watched = minutes_watched + 1, last_heartbeat = ov_now() WHERE id = ?`,
-            [existing.id]
-        );
-    }
-    return await run(
-        'INSERT INTO watch_time (user_id, stream_id, minutes_watched) VALUES (?, ?, 1) RETURNING id',
-        [userId, streamId]
-    );
+    return await get(`INSERT INTO watch_time (user_id, stream_id, minutes_watched, last_heartbeat)
+        SELECT CAST(? AS bigint), s.id, 1, ov_now() FROM streams s WHERE s.id = CAST(? AS bigint) AND s.is_live = 1 AND s.ended_at IS NULL
+        ON CONFLICT (user_id, stream_id) DO UPDATE SET minutes_watched = COALESCE(watch_time.minutes_watched, 0) + 1, last_heartbeat = ov_now()
+        WHERE watch_time.last_heartbeat IS NULL
+           OR watch_time.last_heartbeat <= to_char((statement_timestamp() AT TIME ZONE 'UTC') - make_interval(secs => ${WATCH_MINUTE_GAP_SEC}), 'YYYY-MM-DD HH24:MI:SS')
+        RETURNING id, minutes_watched`, [userId, streamId]) || null;
 }
 
 async function getWatchTime(userId, streamId) {
@@ -4543,12 +4549,14 @@ async function upsertMediaRequestSettings(userId, fields = {}) {
     return await getMediaRequestSettingsByUserId(userId);
 }
 
+// → { changes, lastInsertRowid }. changes is 0 when the channel already has this video open (queued, playing or being
+// paid for): migration 0097's unique index, so two requests sent at once cannot both be written.
 async function createMediaRequest({ streamer_id, stream_id, user_id, username, input, canonical_url, embed_url, provider, title, thumbnail_url, duration_seconds, cost, queue_position, currency, status, charge_state }) {
     return await run(
         `INSERT INTO media_requests (
             streamer_id, stream_id, user_id, username, input, canonical_url, embed_url,
             provider, title, thumbnail_url, duration_seconds, cost, queue_position, currency, status, charge_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`,
         [
             streamer_id,
             stream_id || null,
@@ -4631,6 +4639,14 @@ async function updateMediaRequest(id, fields = {}) {
 async function endOpenMediaRequest(streamerId, id, endedAt) {
     const r = await run(`UPDATE media_requests SET status = CASE WHEN status = 'playing' THEN 'skipped' ELSE 'removed' END,
         ended_at = ?, playback_position = 0 WHERE streamer_id = ? AND id = ? AND status IN ('pending', 'playing') RETURNING *`, [endedAt, streamerId, id]);
+    return (r && r.rows && r.rows[0]) || null;
+}
+
+// A failure report ends only a request that is still queued or playing, in the same statement: a late report for one
+// that already played, was skipped or was removed keeps its label, and is not refunded. → the failed row, or null.
+async function failOpenMediaRequest(id, lastError, endedAt) {
+    const r = await run(`UPDATE media_requests SET status = 'failed', ended_at = ?, last_error = ?
+        WHERE id = ? AND status IN ('pending', 'playing') RETURNING *`, [endedAt, lastError, id]);
     return (r && r.rows && r.rows[0]) || null;
 }
 
@@ -5446,7 +5462,7 @@ module.exports = {
     getActiveMediaRequestByStreamer, getNextPendingMediaRequest,
     getPendingMediaRequestsByStreamer, getRecentMediaRequestsByStreamer,
     countPendingMediaRequestsForUser, getMediaRequestMaxQueuePosition,
-    findActiveMediaRequestByCanonicalUrl, updateMediaRequest, endOpenMediaRequest, finishPlayingMediaRequest,
+    findActiveMediaRequestByCanonicalUrl, updateMediaRequest, endOpenMediaRequest, failOpenMediaRequest, finishPlayingMediaRequest,
     renormalizePendingMediaRequestPositions,
     claimNextMediaRequest,
     // Bans

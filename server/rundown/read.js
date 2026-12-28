@@ -62,12 +62,14 @@ const KEPT = (a) => `NOT EXISTS (SELECT 1 FROM arena_opt_outs ko WHERE ko.user_i
 
 /**
  * Who may see an item on a gathered page: the reader's own items, or items that are Everyone. "Everyone" means the
- * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first). An
+ * episode's own setting is Everyone, the recording is not stricter than that (the recording decides first), and the
+ * stream is no agent stream kept off Everyone (visibility.AGENT_OPEN_SQL, as the episode page asks agentAudience). An
  * episode with no share row yet (its registration failed) has its streamer's default audience
  * (visibility.DEFAULT_SQL), never Everyone by default. Either way only an item still KEPT: nobody, its streamer
  * included, sees what an opt-out or a staff hide took down.
  */
-const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, ${visibility.DEFAULT_SQL(`${alias}.user_id`)}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public')))`;
+const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, ${visibility.DEFAULT_SQL(`${alias}.user_id`)}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
+    AND ${visibility.AGENT_OPEN_SQL(`${alias}.stream_id`)})))`;
 const AUDIENCE_JOINS = (alias) => `LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${alias}.stream_id AS text)
     LEFT JOIN rundown_visibility v ON v.stream_id = ${alias}.stream_id`;
 
@@ -77,10 +79,19 @@ const AUDIENCE_JOINS = (alias) => `LEFT JOIN shares sh ON sh.service = 'live' AN
  * Everyone (VISIBLE above, for an anonymous reader; no share row yet, the streamer's default decides). The desk asks
  * it before it sends, applies or falls back (server/rundown/desk.js); the pages ask it through PAGE_SHOWN.
  */
-const TAKE_SHOWN = (a) => `${a}.status = 'live'
+const TAKE_SHOWN = (a) => `${TAKE_OWN_SHOWN(a)}
+    AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = ${a}.stream_id AND rv.vod_audience <> 'public')`;
+/**
+ * TAKE_SHOWN without the recording's last heard audience: only for a caller that asks Media afresh and accepts nothing
+ * but its positive Everyone (server/rundown/chat-picture.js), so a recording made public again is not kept out by the
+ * older stricter answer that is still stored.
+ */
+function TAKE_OWN_SHOWN(a) {
+    return `${a}.status = 'live'
     AND ${KEPT(a)}
     AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'
-    AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = ${a}.stream_id AND rv.vod_audience <> 'public')`;
+    AND ${visibility.AGENT_OPEN_SQL(`${a}.stream_id`)}`;
+}
 
 /**
  * A topic's page (headline, summary) is shown while every take it was written from (rundown_topic_summary_takes,
@@ -430,8 +441,11 @@ async function voices(days = 7) {
         FROM rundown_segments s ${AUDIENCE_JOINS('s')}
         WHERE s.status = 'live' AND s.said_at >= @since AND ${VISIBLE('s')} GROUP BY s.user_id ORDER BY MAX(s.said_at) DESC LIMIT 16`, { since: daysAgo(days), viewer: null });
     const ppl = await people(rows.map((r) => r.user_id));
+    // Their top topics are counted from the same takes: an Only me or staff-hidden episode adds none.
     const tops = rows.length ? await db.all(`SELECT s.user_id, t.slug, t.title, COUNT(*) AS n FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id
-        WHERE s.status = 'live' AND t.status = 'live' AND s.said_at >= @since AND s.user_id = ANY(@users) GROUP BY s.user_id, t.slug, t.title ORDER BY COUNT(*) DESC`, { since: daysAgo(days), users: rows.map((r) => Number(r.user_id)) }) : [];
+        ${AUDIENCE_JOINS('s')}
+        WHERE s.status = 'live' AND t.status = 'live' AND s.said_at >= @since AND s.user_id = ANY(@users) AND ${VISIBLE('s')}
+        GROUP BY s.user_id, t.slug, t.title ORDER BY COUNT(*) DESC`, { since: daysAgo(days), users: rows.map((r) => Number(r.user_id)), viewer: null }) : [];
     const byUser = new Map();
     for (const t of tops) { const l = byUser.get(Number(t.user_id)) || []; if (l.length < 3) l.push({ slug: t.slug, title: t.title }); byUser.set(Number(t.user_id), l); }
     return rows.map((r) => ({ user: ppl.get(Number(r.user_id)) || null, segments: Number(r.segments), topics: Number(r.topics), last_seen: r.last_seen, top_topics: byUser.get(Number(r.user_id)) || [] })).filter((v) => v.user);
@@ -531,8 +545,11 @@ async function topic(slug, { viewer = null } = {}) {
     if (!rows.length) return null;   // every take on it is non-public: the topic is not there for this reader
     const counts = await db.get(`SELECT COUNT(*) AS takes, COUNT(DISTINCT s.user_id) AS streamers FROM rundown_segments s ${AUDIENCE_JOINS('s')}
         WHERE s.topic_id = @topic AND s.status = 'live' AND ${VISIBLE('s')}`, { topic: t.id, viewer: v.userId });
-    const related = await db.all(`SELECT DISTINCT t2.slug, t2.title, t2.last_seen_at FROM rundown_segments s JOIN rundown_segments s2 ON s2.stream_id = s.stream_id AND s2.topic_id <> s.topic_id
-        JOIN rundown_topics t2 ON t2.id = s2.topic_id AND t2.status = 'live' WHERE s.topic_id = @topic ORDER BY t2.last_seen_at DESC LIMIT 8`, { topic: t.id });
+    // Related: topics that came up beside this one in an episode everyone may see, from a take everyone may see.
+    const related = await db.all(`SELECT DISTINCT t2.slug, t2.title, t2.last_seen_at FROM rundown_segments s ${AUDIENCE_JOINS('s')}
+        JOIN rundown_segments s2 ON s2.stream_id = s.stream_id AND s2.topic_id <> s.topic_id
+        JOIN rundown_topics t2 ON t2.id = s2.topic_id AND t2.status = 'live'
+        WHERE s.topic_id = @topic AND s.status = 'live' AND ${VISIBLE('s')} AND ${TAKE_SHOWN('s2')} ORDER BY t2.last_seen_at DESC LIMIT 8`, { topic: t.id, viewer: null });
     return { topic: { slug: t.slug, title: t.title, kind: t.kind, headline: t.headline || null, summary: t.summary || null, takes: Number(counts.takes), streamers: Number(counts.streamers), first_seen_at: t.first_seen_at, last_seen_at: t.last_seen_at },
         takes: await segmentsOut(rows, v.key), related: related.map((r) => ({ slug: r.slug, title: r.title })) };
 }
@@ -780,4 +797,4 @@ async function setOptOut(userId, out) {
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
 module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
-    forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };
+    forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, TAKE_OWN_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };

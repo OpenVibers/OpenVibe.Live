@@ -74,7 +74,7 @@ const css = fs.readFileSync(path.join(root, 'public/css/style.css'), 'utf8');
 
     // ── The deploy card: Reload, an icon button; a line saying what the run brings ──
     assert.ok(!/>Reload to update</.test(chat), 'no "Reload to update" button');
-    assert.ok(/class="chat-deploy-reload"[^>]*><i class="fa-solid fa-rotate-right" aria-hidden="true"><\/i><span>Reload<\/span><\/button>/.test(chat), 'Reload with its icon');
+    assert.ok(chat.includes("_chatActionBtn('chat-deploy-reload','fa-rotate-right','Reload')") && chat.includes("reload.append(make('span','','Reload'))"), 'Reload with its icon, built as DOM');
     assert.ok(/function _deploySummary\(el, commits\)/.test(chat) && /\/api\/updates\/summary\?c=/.test(chat), 'the card asks for its line');
     const index = fs.readFileSync(path.join(root, 'server/index.js'), 'utf8');
     assert.ok(/app\.use\('\/api\/updates', require\('\.\/chat\/deploy-summary'\)\.router\);/.test(index), 'the line is served');

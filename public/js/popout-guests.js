@@ -280,7 +280,7 @@
         }
         find.hidden = logged.length < FIND_FROM;
         const q = filter();
-        const more = [anonCount && `${anonCount} anonymous`, hiddenCount && `${hiddenCount} private`].filter(Boolean).join(' · ');
+        const more = [anonCount && `${anonCount} anon${anonCount === 1 ? '' : 's'}`, hiddenCount && `${hiddenCount} private`].filter(Boolean).join(' · ');
         rest.textContent = q && rest.classList.contains('none') ? 'Nobody by that name' : total ? more : 'Nobody here yet';
         rest.hidden = !rest.textContent;
     }

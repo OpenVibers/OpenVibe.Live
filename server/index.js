@@ -416,7 +416,7 @@ app.use(helmet({
             imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
             // https://cloudflareinsights.com is where Cloudflare Web Analytics' beacon (script-src static.cloudflareinsights.com) reports.
             // https://openvibe.chat: the channel chat's feed card asks Chat which feed a slot shows (public/js/chat.js).
-            connectSrc: ["'self'", "wss:", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
+            connectSrc: ["'self'", "wss:", "https://openvibe.design/api/v1/overlays/lint", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
             // VODs/clips play from openvibe.media (the /api proxies 302 there), which may
             // itself redirect to presigned B2/R2 object-store URLs or, for a B2 copy, to its
             // origin shield edge.openvibe.media — all must be allowed or the browser blocks
@@ -963,6 +963,8 @@ function shareRouterFor(req, res, next) {
     if (!_shareRouter) return next();
     // A Rundown episode's audience changed: its kept anonymous pages go once the change is committed.
     require('./rundown/sharing').watchShareWrite(req, res);
+    // An agent stream's share taken back: that person's view tickets stop once the change is committed.
+    require('./agent-streams/sharing').watchShareWrite(req, res);
     return _shareRouter(req, res, next);
 }
 app.use(shareRouterFor);
@@ -1861,6 +1863,9 @@ async function start() {
 
             // Also clean up old live-stream thumbnails (>1 hour)
             liveThumbs.cleanupOldThumbnails();
+            // And the DVR hover pictures kept from them (per-part caps and
+            // post-stream retention live in live-dvr-frames.js; off in drills).
+            require('./streaming/live-dvr-frames').sweep().catch((e) => console.warn('[DVR frames] sweep:', e.message));
 
             // Live pictures are their own 5 s timer below (server/streaming/live-thumb-cadence.js): a first
             // picture within 15 s of go-live and a fresh one about every 30 s while someone is watching. This

@@ -12,10 +12,10 @@ assert.ok(at('id="home-feed-glimpse"') > at('id="stream-grid-live"'), 'under Liv
 assert.ok(at('id="home-feed-glimpse"') > at('id="home-agents"'), 'after the agents live');
 assert.ok(at('id="home-feed-glimpse"') < at('data-part="foryou"'), 'before For you');
 assert.doesNotMatch(html, /ov-home\.js|home-feed-open/, 'no first-paint Shared script or duplicate Feed link');
-assert.deepEqual(registry.features.homeFeedGlimpse.js, ['/shared/ov-home.js']);
+assert.deepEqual(registry.features.homeFeedGlimpse.js, ['/shared/ov-home.js', '/js/home-feed-layout.js']);
 assert.ok(!JSON.stringify(registry.features.home).includes('homeFeedGlimpse'), 'no eager home dependency');
 assert.ok(!JSON.stringify(registry.routes).includes('homeFeedGlimpse'), 'never part of the initial route asset list');
-const fn = js.slice(js.indexOf('/* ── A glimpse of the same Feed'), js.indexOf('/* ── Community pulse'));
+const fn = js.slice(js.indexOf('/* ── A glimpse of the same Feed'), js.indexOf('/* ── Community pulse')) + read('js/home-feed-layout.js');
 assert.match(fn, /new IntersectionObserver\([\s\S]*rootMargin: '800px 0px'/, 'mounts only when near');
 assert.match(fn, /ov\.load\('homeFeedGlimpse'\)/, 'lazy Shared renderer');
 assert.match(fn, /feed\(el, \{\s*glimpse, moreLabel: 'Open the feed', onMore: openHomeFeed/);

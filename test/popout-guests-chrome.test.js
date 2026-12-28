@@ -56,6 +56,7 @@ const FACTS = `(() => {
         const centre = async (s) => JSON.parse(await p.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(s)}).getBoundingClientRect(); return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]); })()`));
         const click = async (s) => { const [x, y] = await centre(s); await mouse('mousePressed', x, y); await mouse('mouseReleased', x, y); await settle(); };
         const drag = async (s, tx, ty, { at = null, drop = true } = {}) => {
+            await settle();   // a handle that still moves is missed by the press (a slow machine, right after a double-click)
             const [x, y] = at || await centre(s);
             await mouse('mousePressed', x, y);
             for (let i = 1; i <= 6; i++) await mouse('mouseMoved', x + (tx - x) * i / 6, y + (ty - y) * i / 6);
@@ -75,7 +76,10 @@ const FACTS = `(() => {
         f = await w.facts();
         assert.strictEqual(f.dock, 'right');
         assert.deepStrictEqual([f.rows, f.columns, f.panel.w], [6, 1, 212], 'one column at its first size');
-        assert.strictEqual(f.rest, '3 anonymous · 1 private');
+        assert.strictEqual(f.rest, '3 anons · 1 private');
+        await w.p.evaluate(`renderChatUsersList(${JSON.stringify({ logged: people, anonCount: 1 })})`);
+        assert.strictEqual((await w.facts()).rest, '1 anon');
+        await w.p.evaluate(`renderChatUsersList(${JSON.stringify({ logged: people, anonCount: 3, hiddenCount: 1 })})`);
         await w.shot('wide-right');
 
         await w.drag('.pg-edge', f.panel.x - 220, 300, { at: [f.panel.x, 300] });

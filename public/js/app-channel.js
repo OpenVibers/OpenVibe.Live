@@ -47,6 +47,22 @@ function _mirrorChannelState() {
 }
 _mirrorChannelState();
 
+/**
+ * A section's selection checkboxes show only while its Manage menu (.ch-owner-tools) is open: the section carries
+ * .ch-manage-open for channel.css, a class and not :has(.ch-owner-tools[open]) (channel-state-classes.test.js keeps
+ * channel.css at 20 :has() rules or fewer). A <details> 'toggle' does not bubble, so it is caught on the way down; it
+ * fires for a click, a key and a script that sets .open alike.
+ */
+const _CH_MANAGE_SECTIONS = '#ch-panel-videos, #ch-panel-clips-taken, #ch-panel-pastes';
+function _chSyncManageOpen(menu) {
+    const section = menu && menu.closest ? menu.closest(_CH_MANAGE_SECTIONS) : null;
+    if (!section) return;
+    section.classList.toggle('ch-manage-open', !!section.querySelector('.ch-owner-tools[open]'));
+}
+document.addEventListener('toggle', (e) => {
+    if (e.target && e.target.matches && e.target.matches('.ch-owner-tools')) _chSyncManageOpen(e.target);
+}, true);
+
 /* The player's viewer count: the watched stream's viewers everywhere it goes out, added up, and a tap lists them
    (viewer-places.js; owner, 2026-10-26: on a phone it left out Twitch, Kick, YouTube and RobotStreamer). The server's
    places (GET /streams/channel, on load and every poll) give the platforms. OpenVibe's own count also comes live from
@@ -206,15 +222,18 @@ function _setChannelPresence(data, liveStreams) {
             schedule.className = 'ch-usual-schedule';
             schedule.textContent = `Usually live ${label}${evening ? ' evenings' : ''}`;
             offline.append(schedule);
+            const about = document.getElementById('ch-about-facts'); if (about) about.append(schedule.cloneNode(true));
         }
     }
 }
 const CHANNEL_VODS_PAGE_SIZE = 12;
+const CHANNEL_AUTO_PAGES = 2;
 const CHANNEL_CLIPS_PAGE_SIZE = 12;
 const channelVodsPageByUser = Object.create(null);
 const channelClipsPageByUser = Object.create(null);
-const channelClipsOfPageByUser = Object.create(null);
-const channelAiClipsPageByUser = Object.create(null);
+let _channelVisit = 0;
+let _clipsOfList = { username: null, page: 1, pending: false };
+let _aiClipList = { username: null, page: 1, pending: false };
 /**
  * The rails' arrows, measured together (2026-11-19): each rail read its size and then changed its arrows in a frame of
  * its own, so every rail after the first made the browser lay the page out again (a channel's first load spent 254 ms
@@ -240,8 +259,9 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
     if (old.length) grid.prepend(...old);
     grid.querySelectorAll('img').forEach((img) => { img.width = 320; img.height = 180; img.loading = 'lazy'; });
     grid._railObserver?.disconnect();
-    const panel = grid.closest('.ch-tab-panel');
-    const bar = panel?.querySelector(':scope > .ch-panel-bar');
+    if (offset === 0) grid._railAuto = 0;
+    const panel = grid.closest('.ch-clip-mode') || grid.closest('.ch-tab-panel');
+    const bar = panel?.querySelector(':scope > .ch-panel-bar') || grid.closest('.ch-tab-panel')?.querySelector(':scope > .ch-panel-bar');
     if (bar && !bar.querySelector(`[data-rail-for="${grid.id}"]`)) {
         for (const [dir, icon] of [['prev', 'fa-chevron-left'], ['next', 'fa-chevron-right']]) {
             const arrow = document.createElement('button');
@@ -260,7 +280,7 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
             const atStart = grid.scrollLeft < 2;
             const atEnd = grid.scrollLeft + grid.clientWidth >= grid.scrollWidth - 2;
             return () => bar.querySelectorAll(`[data-rail-for="${grid.id}"]`).forEach((arrow) => {
-                const hide = !overflow;
+                const hide = !overflow || !grid.getClientRects().length;
                 const off = arrow.dataset.dir === 'prev' ? atStart : atEnd;
                 if (arrow.hidden !== hide) arrow.hidden = hide;
                 if (arrow.disabled !== off) arrow.disabled = off;
@@ -268,23 +288,42 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
         };
         grid.addEventListener('scroll', () => _railFrame(update), { passive: true });
         window.addEventListener('resize', () => _railFrame(update), { passive: true });
+        if (typeof ResizeObserver === 'function') { grid._railResize?.disconnect(); grid._railResize = new ResizeObserver(() => _railFrame(update)); grid._railResize.observe(grid); }
         _railFrame(update);
     }
-    if (!loadNext || offset + count >= total || !('IntersectionObserver' in window)) return;
+    if (!loadNext || offset + count >= total) return;
     const sentinel = document.createElement('div');
     sentinel.className = 'ch-rail-skeleton';
     // A status, so its name is allowed (axe aria-prohibited-attr on a bare div, the browser check 11-15) and is read out.
     sentinel.setAttribute('role', 'status');
     sentinel.setAttribute('aria-label', 'Loading more items');
     grid.append(sentinel);
-    const observer = new IntersectionObserver((entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        observer.disconnect();
+    function manual(label) {
+        sentinel.classList.remove('is-loading');
+        sentinel.classList.add('ch-rail-manual');
+        sentinel.removeAttribute('role');
+        sentinel.removeAttribute('aria-label');
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'ovk-btn'; button.textContent = label;
+        button.addEventListener('click', load, { once: true });
+        sentinel.replaceChildren(button);
+    }
+    async function load() {
+        if (!sentinel.isConnected || sentinel.classList.contains('is-loading')) return;
+        grid._railObserver?.disconnect();
         sentinel.classList.add('is-loading');
-        loadNext();
+        try { await loadNext(); }
+        catch { if (sentinel.isConnected) manual('Try loading more again'); }
+    }
+    if (typeof window.IntersectionObserver !== 'function') { manual('Load more'); return; }
+    // Two more pages come by themselves, then the person asks (12-27, the owner: "since this is infinite scroll without a
+    // view more button … it makes it hard to scroll down past to the next section as more shit loads").
+    if ((grid._railAuto || 0) >= CHANNEL_AUTO_PAGES) { manual('Show more'); return; }
+    const observer = new IntersectionObserver((entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) { grid._railAuto = (grid._railAuto || 0) + 1; load(); }
     // 12-13 (the owner: "doom scrollable w/ lazy load"): in a phone's tab the rail is a vertical feed, so the viewport is
     // the root and the next page comes 600 px before the end; in a sideways rail the grid clips it until it is near.
-    }, { root: null, rootMargin: '600px 600px 600px 600px' });
+    }, { root: null, rootMargin: '160px' });
     grid._railObserver = observer;
     observer.observe(sentinel);
 }
@@ -357,6 +396,12 @@ let currentChannelVodFilter = null;   // numeric managed stream id or null = all
 let currentChannelVodOrder = 'newest'; // newest|oldest|views|peak_viewers
 let currentChannelManagedStreams = [];
 
+function _chCardNoteHTML(item) {
+    const note = String(item.ai_overview_short || item.ai_overview || '').trim();
+    if (!note) return '';
+    const el = document.createElement('div'); el.className = 'ch-card-note'; el.textContent = note; return el.outerHTML;
+}
+
 async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) {
     const vodsGrid = document.getElementById('ch-vods-grid');
     if (!vodsGrid) return;
@@ -395,6 +440,10 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                 </select>
             </label>
         `;
+        const menu = _chNode('details', 'ch-filter-menu');
+        const summary = _chIconButton('summary', 'fa-sliders', 'Sort'); summary.title = 'Sort and filter';
+        const controls = _chNode('div', 'ch-tool-menu'); controls.append(...filterBar.children);
+        menu.append(summary, controls); filterBar.replaceChildren(menu);
         filterBar.style.display = '';
     } else if (filterBar) {
         filterBar.style.display = 'none';
@@ -415,7 +464,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
     const page = Math.floor(offset / pageSize) + 1;
     let liveVodHtml = '';
 
-    if (liveStreams.length > 0) {
+    if (offset === 0 && liveStreams.length > 0) {
         for (const ls of liveStreams) {
             try {
                 const liveVod = await api(`/vods/stream/${ls.id}/live`);
@@ -454,12 +503,12 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                     ${_visBadge(v.visibility, v.is_public, canManage)}
                     ${audioChip(v)}
                     ${v.stream_protocol ? protocolBadge(v.stream_protocol) : ''}
-                    <span class="stream-card-viewers"><i class="fa-solid fa-clock"></i> ${formatDuration(v.duration_seconds || v.duration)}</span>
+                    ${ovViewsBadge(cardViews(v))}<span class="stream-card-duration">${formatDuration(v.duration_seconds || v.duration)}</span>
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(v.title || 'VOD')}</div>
-                    <div class="stream-card-streamer muted">${formatDateTime(v.created_at)} · ${ovNumber(cardViews(v) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', v, { channelOwner: username }) : ''}</div>
-                    ${_cardAiHTML(v.ai_overview_short, v.ai_overview)}
+                    <div class="stream-card-streamer muted">${formatDateTime(v.created_at)}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('vod', v, { channelOwner: username }) : ''}</div>
+                    ${_chCardNoteHTML(v)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!v.owner_is_owner)).join('');
@@ -539,12 +588,12 @@ function renderChannelClipsSection(username, clips, meta = {}) {
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${_visBadge(cl.visibility, cl.is_public, canManage)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
-                    <span class="stream-card-viewers"><i class="fa-solid fa-clock"></i> ${formatDuration(cl.duration_seconds)}</span>
+                    ${ovViewsBadge(cardViews(cl))}<span class="stream-card-duration">${formatDuration(cl.duration_seconds)}</span>
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Clip')}</div>
-                    <div class="stream-card-streamer muted">${formatDateTime(cl.created_at)} · ${ovNumber(cardViews(cl) || 0)} views${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}</div>
-                    ${_cardAiHTML(cl.ai_overview_short, cl.ai_overview)}
+                    <div class="stream-card-streamer muted">${formatDateTime(cl.created_at)}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}</div>
+                    ${_chCardNoteHTML(cl)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!(cl.owner_is_owner || cl.streamer_is_owner))).join('');
@@ -561,23 +610,31 @@ function renderChannelClipsSection(username, clips, meta = {}) {
 // ── "Clips Taken" tab: filterable clips this streamer created ──
 let _clipsTaken = { username: null, sort: 'newest', of: null, includeSelf: false, page: 1, facets: [], total: 0 };
 const CLIPS_TAKEN_PAGE_SIZE = 12;
+let _clipsTakenRead = 0;
 
-async function loadClipsTaken(username = currentChannelUsername, { reset = false } = {}) {
+async function loadClipsTaken(username = currentChannelUsername, { reset = false, fromRail = false } = {}) {
     if (!username) return;
     if (reset || _clipsTaken.username !== username) {
         _clipsTaken = { username, sort: 'newest', of: null, includeSelf: false, page: 1, facets: [], total: 0 };
     }
-    const st = _clipsTaken;
+    const st = _clipsTaken, visit = _channelVisit;
     const grid = document.getElementById('ch-clips-grid');
     const offset = (st.page - 1) * CLIPS_TAKEN_PAGE_SIZE;
     const params = new URLSearchParams({ sort: st.sort, limit: String(CLIPS_TAKEN_PAGE_SIZE), offset: String(offset) });
     if (st.of) params.set('of', String(st.of));
     if (st.includeSelf) params.set('includeSelf', '1');
     if (grid && st.page === 1) grid.innerHTML = '<div class="ch-rail-skeleton"></div>';
+    const read = ++_clipsTakenRead;
     let data;
     try { data = await api(`/streams/channel/${encodeURIComponent(username)}/clips-taken?${params.toString()}`); }
-    catch { if (grid) grid.innerHTML = '<p class="muted">Failed to load clips</p>'; return; }
-    if (_clipsTaken.username !== username) return; // navigated away mid-fetch
+    catch (err) {
+        if (read !== _clipsTakenRead || visit !== _channelVisit || currentChannelUsername !== username) return;
+        if (fromRail) throw err; // Keep page one; the rail owns its Retry button.
+        if (offset) return; // A background refresh must not clear existing cards.
+        if (grid) grid.innerHTML = '<p class="muted">Failed to load clips</p>';
+        return;
+    }
+    if (visit !== _channelVisit || read !== _clipsTakenRead || _clipsTaken.username !== username || currentChannelUsername !== username) return; // navigated away mid-fetch
     st.facets = data.facets || [];
     st.total = data.total || 0;
     _renderClipsTakenBar();
@@ -628,7 +685,7 @@ function _renderClipsTakenGrid(username, data) {
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Clip')}</div>
                     <div class="stream-card-streamer muted">${cl.source_streamer_username ? 'of ' + esc(cl.source_streamer_display_name || cl.source_streamer_username) + ' · ' : ''}${formatDateTime(cl.created_at)}${typeof ownWatchedHTML === 'function' ? ownWatchedHTML('clip', cl, {}) : ''}</div>
-                    ${_cardAiHTML(cl.ai_overview_short, cl.ai_overview)}
+                    ${_chCardNoteHTML(cl)}
                 </div>
             </a>
         `, _activeChannelIsOwnerRank || !!(cl.owner_is_owner || cl.streamer_is_owner))).join('');
@@ -649,7 +706,7 @@ function setClipsTakenFilter(of, isSelf) {
     _clipsTaken.page = 1;
     loadClipsTaken(_clipsTaken.username);
 }
-function setClipsTakenPage(page) { _clipsTaken.page = page; loadClipsTaken(_clipsTaken.username); }
+function setClipsTakenPage(page) { _clipsTaken.page = page; return loadClipsTaken(_clipsTaken.username, { fromRail: true }); }
 
 function renderChannelClipsOfSection(username, clips, meta = {}) {
     const grid = document.getElementById('ch-clips-of-grid');
@@ -662,6 +719,7 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
     const total = meta.total || clips.length;
     const page = Math.floor(offset / pageSize) + 1;
 
+    if (!offset) _clipsOfList = { username, page: 1, pending: false };
     if (total === 0) { grid.innerHTML = '<p class="muted">No one has clipped these streams yet</p>'; return; }
 
     if (clips.length) {
@@ -670,12 +728,12 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
                 <div class="stream-card-thumb">
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
-                    <span class="stream-card-viewers"><i class="fa-solid fa-clock"></i> ${formatDuration(cl.duration_seconds)}</span>
+                    ${ovViewsBadge(cardViews(cl))}<span class="stream-card-duration">${formatDuration(cl.duration_seconds)}</span>
                 </div>
                 <div class="stream-card-info">
                     <div class="stream-card-title">${esc(cl.title || 'Clip')}</div>
                     <div class="stream-card-streamer muted">by ${esc(cl.clip_creator_display_name || cl.clip_creator_username || 'Unknown')} &middot; ${formatDateTime(cl.created_at)}</div>
-                    ${_cardAiHTML(cl.ai_overview_short, cl.ai_overview)}
+                    ${_chCardNoteHTML(cl)}
                 </div>
             </a>
         `).join('');
@@ -686,7 +744,6 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
     _channelRail(grid, offset, clips.length, total, () => setChannelClipsOfPage(page + 1), oldCards);
     const all = document.getElementById('ch-clips-of-all');
     if (all) all.href = `/@${encodeURIComponent(username)}?section=clips`;
-    _secCount('ch-clips-of-n', total);
     document.getElementById('ch-clips-of-pagination').style.display = 'none';
 }
 
@@ -700,7 +757,9 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
     const pageSize = meta.limit || CHANNEL_CLIPS_PAGE_SIZE;
     const offset = meta.offset || 0;
     const total = meta.total || clips.length;
+    if (!offset) _aiClipList = { username, page: 1, pending: false };
     section.hidden = !(total > 0);
+    const old = offset > 0 ? [...grid.children].filter(el => !el.classList.contains('ch-rail-skeleton')) : [];
     grid.textContent = '';
     if (!total) { renderVodsPagination('ch-ai-clips-pagination', 1, 0, pageSize, 'setChannelAiClipsPage', 'AI clips'); return; }
     for (const cl of clips) {
@@ -717,9 +776,9 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
         badge.className = 'ch-ai-badge';
         badge.textContent = 'AI clip';
         const dur = document.createElement('span');
-        dur.className = 'stream-card-viewers';
-        dur.innerHTML = '<i class="fa-solid fa-clock"></i> ';
-        dur.append(formatDuration(cl.duration_seconds));
+        dur.className = 'stream-card-duration';
+        dur.textContent = formatDuration(cl.duration_seconds);
+        thumb.insertAdjacentHTML('beforeend', ovViewsBadge(cardViews(cl)));
         thumb.append(badge, dur);
         const info = document.createElement('div');
         info.className = 'stream-card-info';
@@ -730,28 +789,34 @@ function renderChannelAiClipsSection(username, clips, meta = {}) {
         by.className = 'stream-card-streamer muted';
         by.textContent = `from ${cl.source_streamer_display_name || cl.source_streamer_username || username}'s stream · ${formatDateTime(cl.created_at)}`;
         info.append(title, by);
-        if (cl.ai_overview_short) info.insertAdjacentHTML('beforeend', _cardAiHTML(cl.ai_overview_short, cl.ai_overview));
+        if (cl.ai_overview_short || cl.ai_overview) { const note = document.createElement('div'); note.className = 'ch-card-note'; note.textContent = cl.ai_overview_short || cl.ai_overview; info.append(note); }
         card.append(thumb, info);
         grid.append(card);
     }
-    renderVodsPagination('ch-ai-clips-pagination', Math.floor(offset / pageSize) + 1, total, pageSize, 'setChannelAiClipsPage', 'AI clips');
+    _channelRail(grid, offset, clips.length, total, () => setChannelAiClipsPage(Math.floor(offset / pageSize) + 2), old);
+    const pager = document.getElementById('ch-ai-clips-pagination'); if (pager) pager.style.display = 'none';
 }
 
 async function setChannelAiClipsPage(page) {
     if (!currentChannelUsername) return;
     const safePage = Math.max(1, page | 0);
-    if (safePage === (channelAiClipsPageByUser[currentChannelUsername] || 1)) return;
-    channelAiClipsPageByUser[currentChannelUsername] = safePage;
+    const list = _aiClipList, username = currentChannelUsername;
+    if (list.username !== username || list.pending || safePage !== list.page + 1) return;
+    list.pending = true;
     const offset = (safePage - 1) * CHANNEL_CLIPS_PAGE_SIZE;
-    const data = await api(`/streams/channel/${currentChannelUsername}?aiClipsLimit=${CHANNEL_CLIPS_PAGE_SIZE}&aiClipsOffset=${offset}`);
-    renderChannelAiClipsSection(currentChannelUsername, data.aiClips || [], { total: data.aiClipsTotal || 0, limit: CHANNEL_CLIPS_PAGE_SIZE, offset });
-    const top = document.getElementById('ch-ai-clips-section');
-    if (top) top.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    try {
+        const data = await api(`/streams/channel/${encodeURIComponent(username)}?aiClipsLimit=${CHANNEL_CLIPS_PAGE_SIZE}&aiClipsOffset=${offset}`);
+        if (list !== _aiClipList || username !== currentChannelUsername) return;
+        if (!Array.isArray(data?.aiClips)) throw Error('Missing AI clips page');
+        renderChannelAiClipsSection(username, data.aiClips, { total: data.aiClipsTotal || 0, limit: CHANNEL_CLIPS_PAGE_SIZE, offset });
+        list.page = safePage;
+    } finally { list.pending = false; }
 }
 
 async function refreshChannelVodsPage(username = currentChannelUsername) {
     if (!username) return;
 
+    const visit = _channelVisit;
     const page = channelVodsPageByUser[username] || 1;
     const limit = CHANNEL_VODS_PAGE_SIZE;
     const offset = (page - 1) * limit;
@@ -765,6 +830,7 @@ async function refreshChannelVodsPage(username = currentChannelUsername) {
     }
 
     const data = await api(`/streams/channel/${username}?vodLimit=${limit}&vodOffset=${offset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${clipOffset}${extraParams}`);
+    if (visit !== _channelVisit || username !== currentChannelUsername || page !== (channelVodsPageByUser[username] || 1)) return;
     const liveStreams = (data.streams || []).filter(s => s && s.is_live);
     const totalPages = Math.max(1, Math.ceil((data.vodTotal || 0) / limit));
 
@@ -805,6 +871,7 @@ async function loadChannelPastes(username = currentChannelUsername, { append = f
     const pager = document.getElementById('ch-pastes-pagination');
     const sortHost = document.getElementById('ch-pastes-sort');
     if (!grid) return;
+    const visit = _channelVisit;
     const sort = channelPastesSortByUser[username] || 'newest';
     if (sortHost) {
         const name = sort === 'oldest' ? 'Oldest first' : 'Newest first';
@@ -815,6 +882,7 @@ async function loadChannelPastes(username = currentChannelUsername, { append = f
         const oldCards = append ? [...grid.children].filter((el) => !el.classList.contains('ch-rail-skeleton')) : [];
         const offset = append ? oldCards.length : 0;
         const data = await api(`/pastes/by-user/${encodeURIComponent(username)}?limit=12&offset=${offset}&sort=${sort}`);
+        if (visit !== _channelVisit || username !== currentChannelUsername || sort !== (channelPastesSortByUser[username] || 'newest')) return;
         const pastes = data.pastes || [];
         if (!pastes.length) {
             if (append) { grid.querySelector('.ch-rail-skeleton')?.remove(); return; }
@@ -835,7 +903,7 @@ async function loadChannelPastes(username = currentChannelUsername, { append = f
         _secCount('ch-pastes-n', total);
         if (pager) { pager.style.display = 'none'; pager.innerHTML = ''; }
         _selSyncAllBtns();
-    } catch { /* silent */ }
+    } catch (err) { if (append) throw err; } // Let the rail retry its failed page, keeping the cards.
 }
 
 function setChannelPastesSort(sort) {
@@ -881,8 +949,13 @@ async function setChannelVodsPage(page) {
     const safePage = Math.max(1, page | 0);
     if (safePage === (channelVodsPageByUser[currentChannelUsername] || 1)) return;
 
-    channelVodsPageByUser[currentChannelUsername] = safePage;
-    await refreshChannelVodsPage(currentChannelUsername);
+    const username = currentChannelUsername, prior = channelVodsPageByUser[username] || 1, visit = _channelVisit;
+    channelVodsPageByUser[username] = safePage;
+    try { await refreshChannelVodsPage(username); }
+    catch (err) {
+        if (visit === _channelVisit && channelVodsPageByUser[username] === safePage) channelVodsPageByUser[username] = prior;
+        throw err;
+    }
 }
 
 async function setChannelClipsPage(page) {
@@ -890,13 +963,20 @@ async function setChannelClipsPage(page) {
     const safePage = Math.max(1, page | 0);
     if (safePage === (channelClipsPageByUser[currentChannelUsername] || 1)) return;
 
-    channelClipsPageByUser[currentChannelUsername] = safePage;
+    const username = currentChannelUsername, prior = channelClipsPageByUser[username] || 1, visit = _channelVisit;
+    channelClipsPageByUser[username] = safePage;
 
     const vodPage = channelVodsPageByUser[currentChannelUsername] || 1;
     const vodOffset = (vodPage - 1) * CHANNEL_VODS_PAGE_SIZE;
     const clipOffset = (safePage - 1) * CHANNEL_CLIPS_PAGE_SIZE;
-    const data = await api(`/streams/channel/${currentChannelUsername}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${vodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${clipOffset}`);
-    renderChannelClipsSection(currentChannelUsername, data.clips || [], {
+    let data;
+    try { data = await api(`/streams/channel/${username}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${vodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${clipOffset}`); }
+    catch (err) {
+        if (visit === _channelVisit && channelClipsPageByUser[username] === safePage) channelClipsPageByUser[username] = prior;
+        throw err;
+    }
+    if (visit !== _channelVisit || username !== currentChannelUsername || channelClipsPageByUser[username] !== safePage) return;
+    renderChannelClipsSection(username, data.clips || [], {
         total: data.clipTotal || (data.clips || []).length,
         limit: data.clipLimit || CHANNEL_CLIPS_PAGE_SIZE,
         offset: data.clipOffset || clipOffset,
@@ -907,18 +987,17 @@ async function setChannelClipsPage(page) {
 async function setChannelClipsOfPage(page) {
     if (!currentChannelUsername) return;
     const safePage = Math.max(1, page | 0);
-    if (safePage === (channelClipsOfPageByUser[currentChannelUsername] || 1)) return;
-
-    channelClipsOfPageByUser[currentChannelUsername] = safePage;
-
+    const list = _clipsOfList, username = currentChannelUsername;
+    if (username !== list.username || list.pending || safePage !== list.page + 1) return;
+    list.pending = true;
     const offset = (safePage - 1) * CHANNEL_CLIPS_PAGE_SIZE;
-    const data = await api(`/streams/channel/${currentChannelUsername}?clipsOfLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipsOfOffset=${offset}`);
-    renderChannelClipsOfSection(currentChannelUsername, data.clipsOfStreams || [], {
-        total: data.clipsOfTotal || 0,
-        limit: CHANNEL_CLIPS_PAGE_SIZE,
-        offset,
-    });
-
+    try {
+        const data = await api(`/streams/channel/${encodeURIComponent(username)}?clipsOfLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipsOfOffset=${offset}`);
+        if (list !== _clipsOfList || username !== currentChannelUsername) return;
+        if (!Array.isArray(data?.clipsOfStreams)) throw Error('Missing clips page');
+        renderChannelClipsOfSection(username, data.clipsOfStreams, {total: data.clipsOfTotal || 0, limit: CHANNEL_CLIPS_PAGE_SIZE, offset});
+        list.page = safePage;
+    } finally { list.pending = false; }
 }
 
 /** Hide or show the channel page's chat column on desktop (the stream or offline page then takes the full width). Remembered per browser. */
@@ -1027,6 +1106,8 @@ async function _loadNextStream(username) {
         box.append(more);
     }
     box.hidden = false;
+    const aboutNext = document.getElementById('ch-about-next');
+    if (aboutNext) { aboutNext.replaceChildren(...Array.from(box.childNodes, n => n.cloneNode(true))); aboutNext.hidden = false; }
 }
 
 // The channel's first answers, asked for by the page's own head before any script ran (server/seo/pages.js
@@ -1096,7 +1177,11 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         const isNewChannel = currentChannelUsername !== username;
         currentChannelUsername = username;
         _applyChatHistoryLinks(username);
+        currentChannelDisplayName = null;
         if (isNewChannel) {
+            ++_channelVisit;
+            _clipsOfList = { username, page: 1, pending: false };
+            _aiClipList = { username, page: 1, pending: false };
             _channelReady(false);
             channelVodsPageByUser[username] = 1;
             channelClipsPageByUser[username] = 1;
@@ -1146,6 +1231,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // The wallet pill shows this channel's points once they are known (Shared 4.212.0, `purse.streamer`): the
         // channel-points ledger keys a streamer by the owner's numeric user id, ch.user_id, and only now is it here.
         if (ch && currentChannelUsername === username && window.LiveNav) window.LiveNav.setStreamer(ch.user_id);
+        if (currentChannelUsername === username) currentChannelDisplayName = ch && (ch.display_name || ch.username);
         // One channel page view counts as one open (Task 14, 12-16); the ref uses the canonical channel name (lower
         // case), so /@Alice and /@alice are one channel item; OpenVibeViews arrives with the shared navbar.
         const channelViewId = String((ch && ch.username) || username).toLowerCase();
@@ -1160,6 +1246,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // The tab says whose channel this is, as the server-rendered <title> did (a live stream
         // replaces it with the stream's title in activateChannelStream).
         if (ch && ch.username) setPageTitle(`${ch.display_name || ch.username} (@${ch.username})`);
+        if (ch && ch.username) document.querySelectorAll('#page-channel .ch-chat-title').forEach(el => { el.textContent = (ch.display_name || ch.username) + ' chat'; });
         if (typeof applyChatLimits === 'function') applyChatLimits(ch && ch.chat_limits);
         if (typeof setChatLimitsContext === 'function') {
             const _canManageChat = !!(currentUser && ch && (ch.user_id === currentUser.id || currentUser.role === 'admin' || ch.viewer_can_edit_about));
@@ -1200,7 +1287,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
 
         // Reset the channel tabs + render the About tab (About is default/first when set).
         // Weather is rendered on demand inside weather panels (see _fillWeatherPanels).
-        _renderChannelAbout(ch);
+        _renderChannelAbout(ch, data);
         _applyChannelLanguage(data.language, ch, liveStreams.length > 0);
         _resetChannelTabs(ch);
         _applyChannelTabMeta(data);
@@ -1380,7 +1467,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         });
 
         // Clips section (clips BY this user)
-        renderChannelClipsSection(username, clips, {
+        if (!_chTabLoaded.clipsTaken) renderChannelClipsSection(username, clips, {
             total: data.clipTotal || clips.length,
             limit: data.clipLimit || CHANNEL_CLIPS_PAGE_SIZE,
             offset: data.clipOffset || channelClipOffset,
@@ -1418,18 +1505,37 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
 
 // ── Channel Analytics ────────────────────────────────────────
 let _chAnalyticsChart = null;
+let currentChannelDisplayName = null;
+
+// The open channel's display spelling, for that channel only. Handles compare without case: the address may say
+// /@Goosely while the channel's handle (what callers pass) is goosely. Any other channel gets null.
+function channelDisplayNameFor(username) {
+    if (!username || !currentChannelDisplayName || !currentChannelUsername) return null;
+    return String(currentChannelUsername).toLowerCase() === String(username).toLowerCase() ? currentChannelDisplayName : null;
+}
+
+// Each load takes a number; an answer that arrives after a newer load began (another channel opened, another period
+// picked) paints nothing, so a slow answer for one channel never lands on the next channel's page.
+let _chAnalyticsSeq = 0;
+const _chAnalyticsCurrent = (seq, username) => seq === _chAnalyticsSeq && !!currentChannelUsername
+    && String(currentChannelUsername).toLowerCase() === String(username).toLowerCase();
 
 async function loadChannelAnalytics(username, days = 30) {
+    const seq = ++_chAnalyticsSeq;
     try {
         const res = await fetch(`/api/analytics/channel/${encodeURIComponent(username)}?days=${days}`);
-        if (!res.ok) return; // silently skip if no data
+        if (!res.ok || !_chAnalyticsCurrent(seq, username)) return; // silently skip if no data
         const data = await res.json();
+        if (!_chAnalyticsCurrent(seq, username)) return;
+        const displayName = channelDisplayNameFor(username);
 
         const header = document.getElementById('ch-analytics-header');
         const section = document.getElementById('ch-analytics-section');
         if (!header || !section) return;
 
         const { summary, streams, all_time } = data;
+        const hours = document.getElementById('ch-person-hours');
+        if (hours && username === currentChannelUsername && all_time && all_time.total_duration_seconds != null) hours.textContent = `${ovNumber(Math.round(Number(all_time.total_duration_seconds) / 3600))} hours streamed`;
         if (!summary || (!summary.total_streams && !all_time?.total_streams)) return;
 
         header.style.display = '';
@@ -1444,7 +1550,8 @@ async function loadChannelAnalytics(username, days = 30) {
                 if (!btn) return;
                 periodBtns.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
                 btn.classList.add('active');
-                loadChannelAnalytics(username, parseInt(btn.dataset.days));
+                // Wired once for the page: the period applies to the channel open now, not the first one opened.
+                if (currentChannelUsername) loadChannelAnalytics(currentChannelUsername, parseInt(btn.dataset.days));
             });
         }
 
@@ -1466,7 +1573,7 @@ async function loadChannelAnalytics(username, days = 30) {
         if (more) {
             const u = encodeURIComponent(username);
             const last = Array.isArray(streams) && streams.length ? streams[0] : null;
-            more.innerHTML = `<a href="https://openvibe.report/u/${u}"><i class="fa-solid fa-chart-column" aria-hidden="true"></i> All of @${esc(username)} on OpenVibe.Report</a>`
+            more.innerHTML = `<a href="https://openvibe.report/u/${u}"><i class="fa-solid fa-chart-column" aria-hidden="true"></i> All of @${esc(displayName || username)} on OpenVibe.Report</a>`
                 + `<a href="https://openvibe.report/rundown/s/${u}"><i class="fa-solid fa-newspaper" aria-hidden="true"></i> Every show written up</a>`
                 + (last && last.id ? `<a href="https://openvibe.report/after-show/${encodeURIComponent(last.id)}"><i class="fa-solid fa-clapperboard" aria-hidden="true"></i> The latest show's recap</a>` : '');
         }
@@ -1502,8 +1609,9 @@ async function loadChannelAnalytics(username, days = 30) {
             // Load chart data for the most recent stream
             try {
                 const sRes = await fetch(`/api/analytics/stream/${streams[0].id}`);
-                if (sRes.ok) {
+                if (sRes.ok && _chAnalyticsCurrent(seq, username)) {
                     const sData = await sRes.json();
+                    if (!_chAnalyticsCurrent(seq, username)) return;
                     if (sData.viewer_chart && sData.viewer_chart.length > 1) {
                         await renderViewerChart(sData, streams[0]);
                         chartWrap.style.display = '';
@@ -2258,7 +2366,9 @@ async function takeCamStill() {
             postBtn.addEventListener('click', async () => {
                 postBtn.disabled = true;
                 try {
-                    await api('/cam/post-share', { method: 'POST', body: { stream_id: stream.id, text: share.text } });
+                    const res = await api('/cam/post-share', { method: 'POST', body: { stream_id: stream.id, text: share.text } });
+                    // Chat can refuse the line or be away: only a line Chat took is "Posted".
+                    if (!res || res.posted !== true) throw { message: 'Could not post to chat' };
                     postBtn.textContent = 'Posted to chat';
                 } catch (err) {
                     toast((err && err.message) || 'Could not post to chat', 'error');
@@ -2457,7 +2567,21 @@ function loadMoreChannelAgents(button) {
 // The channel's sections are all on the page (owner 10-31: content is never hidden behind a tab). The row above them is a
 // jump bar: a press scrolls to the section (and opens a fold); the section loads its data the first time it comes near
 // the screen, or when it is jumped to. Inline handlers keep this name (features.json stubs).
+let _channelClipMode = 'of';
+function setChannelClipMode(value, load = true) {
+    _channelClipMode = value === 'taken' ? 'taken' : 'of';
+    const of = document.getElementById('ch-clips-from'), taken = document.getElementById('ch-panel-clips-taken');
+    if (of) of.hidden = _channelClipMode === 'taken';
+    if (taken) taken.hidden = _channelClipMode !== 'taken';
+    const select = document.getElementById('ch-clip-kind');
+    if (select) select.value = _channelClipMode;
+    const all = document.getElementById('ch-clips-of-all');
+    if (all) all.hidden = _channelClipMode === 'taken';
+    if (load && _channelClipMode === 'taken') _ensureChannelSection('clips-taken');
+}
+
 function switchChannelTab(tab, btn, jump) {
+    if (tab === 'clips-taken') { setChannelClipMode('taken'); tab = 'clips'; }
     _channelTab = tab;
     _markChannelJump(tab, !!jump);
     _ensureChannelSection(tab);
@@ -2479,8 +2603,10 @@ function switchChannelTab(tab, btn, jump) {
  * whose tab they chose, the others wait (and load the first time they are opened). A wide screen keeps the sections
  * one after another with the jump bar.
  */
-const _chTabbedMQ = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 900px)') : null;
-function _chIsTabbed() { return !!(_chTabbedMQ && _chTabbedMQ.matches); }
+// Every width since 12-27 (the owner, at 1920 px: "this interface kinda sucks with the sections vs tabs at top … it feels
+// way too all over the place and distracting with how huge it is"): the row was tabs on a phone and a jump bar over one
+// 6,000 px page on a computer. It is tabs everywhere now.
+function _chIsTabbed() { return true; }
 function _chFirstTab() {
     const b = Array.from(document.querySelectorAll('#ch-tabs .ch-tab[data-tab]')).find((x) => x.style.display !== 'none');
     return b ? b.dataset.tab : 'videos';
@@ -2518,7 +2644,6 @@ function _chApplyTabbed() {
     if (on) _chShowPanel(_channelTab || _chFirstTab(), false);
     else document.querySelectorAll('#page-channel .ch-tab-panel.is-current').forEach((p) => p.classList.remove('is-current'));
 }
-if (_chTabbedMQ && typeof _chTabbedMQ.addEventListener === 'function') _chTabbedMQ.addEventListener('change', () => { _chApplyTabbed(); _queueChannelSectionSpy(); });
 function _channelReduceMotion() {
     return document.documentElement.dataset.ovMotion === 'off';
 }
@@ -2573,6 +2698,14 @@ function _initChannelTabArrows() {
         arrow.addEventListener('click', () => strip.scrollBy({ left: (dir === 'prev' ? -1 : 1) * strip.clientWidth * .7, behavior: _channelReduceMotion() ? 'auto' : 'smooth' }));
         wrap.append(arrow);
     }
+    strip.addEventListener('keydown', event => {
+        const buttons = [...strip.querySelectorAll('.ch-tab')].filter(b => b.style.display !== 'none' && !b.hidden);
+        const index = buttons.indexOf(document.activeElement);
+        if (index < 0 || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+        buttons[next]?.focus();
+    });
     strip.addEventListener('scroll', _updateChannelTabArrows, { passive: true });
     window.addEventListener('resize', _updateChannelTabArrows, { passive: true });
     _updateChannelTabArrows();
@@ -2723,7 +2856,7 @@ function _applyChannelHashTab(live = false) {
     const h = (location.hash || '').replace(/^#/, '').toLowerCase();
     if (!h || !CHANNEL_TAB_HASHES.includes(h)) return;
     if (_chHashWritten === `#${h}`) return;
-    const btn = document.querySelector(`#ch-tabs .ch-tab[data-tab="${h}"]`);
+    const btn = document.querySelector(`#ch-tabs .ch-tab[data-tab="${h === 'clips-taken' ? 'clips' : h}"]`);
     if (!btn || btn.style.display === 'none') return; // tab hidden / not present for this channel
     const path = location.pathname;
     const open = () => {
@@ -2801,6 +2934,7 @@ if (_BELOW_FOLD_WIDE.addEventListener) _BELOW_FOLD_WIDE.addEventListener('change
 // About content (bio/panels) or weather enabled.
 function _resetChannelTabs(ch) {
     _chTabLoaded = {};
+    setChannelClipMode('of', false);
     let hasAbout = false;
     if (ch) {
         const bio = (ch.bio || ch.description || '').trim();
@@ -2813,15 +2947,15 @@ function _resetChannelTabs(ch) {
     const hasAiOverview = _effAiOverviewShow(ch);
     // Anyone who can edit (the streamer, or a mod the streamer allowed) always sees
     // the About tab — even when empty + hidden for everyone else — so they can set it up.
-    const canEdit = !!(ch && ch.viewer_can_edit_about);
-    const showAbout = hasAbout || hasAiOverview || canEdit;
+    const canEdit = !!(ch && (ch.viewer_can_edit_about || (currentUser && String(currentUser.username || '').toLowerCase() === String(ch.username || '').toLowerCase())));
+    const showAbout = !!ch;
     const aboutBtn = document.getElementById('ch-tab-btn-about');
     if (aboutBtn) aboutBtn.style.display = showAbout ? '' : 'none';
     // Pencil edit button on the About tab — only for people who can edit.
     const aboutEditBtn = document.getElementById('ch-tab-about-edit');
     if (aboutEditBtn) aboutEditBtn.style.display = canEdit ? '' : 'none';
     // Default to About when it has real content (bio/panels or a shown AI overview).
-    const defTab = (hasAbout || hasAiOverview) ? 'about' : 'videos';
+    const defTab = showAbout ? 'about' : 'videos';
     switchChannelTab(defTab, document.querySelector(`#ch-tabs .ch-tab[data-tab="${defTab}"]`));
     _watchChannelSections();
     // Media tab starts hidden; revealed by _initMediaRequestTab when applicable.
@@ -3825,8 +3959,9 @@ function _applyChannelTabMeta(data) {
         }
     };
     setBadge('ch-tab-badge-videos', data.vodTotal);
-    setBadge('ch-tab-badge-clips', (Number(data.clipsOfTotal) || 0) + (Number(data.aiClipsTotal) || 0));
+    setBadge('ch-tab-badge-clips', (Number(data.clipsOfTotal) || 0) + (Number(data.aiClipsTotal) || 0) + (Number(data.clipsTakenTotal) || 0));
     setBadge('ch-tab-badge-clips-taken', data.clipsTakenTotal);
+    _secCount('ch-clips-of-n', (Number(data.clipsOfTotal) || 0) + (Number(data.aiClipsTotal) || 0) + (Number(data.clipsTakenTotal) || 0));
     setBadge('ch-tab-badge-pastes', data.pasteTotal);
     setBadge('ch-tab-badge-ai-timeline', data.aiEventTotal);
     { const n = document.getElementById('ch-fold-n-ai-timeline'), b = document.getElementById('ch-tab-badge-ai-timeline'); if (n && b) n.textContent = b.hidden ? '' : `${b.textContent} moments`; }
@@ -3840,8 +3975,16 @@ function _applyChannelTabMeta(data) {
         if (btn) btn.style.display = doHide ? 'none' : '';
         if (panel && doHide) panel.classList.remove('active');
     };
-    hideTab('videos', data.videos_tab_hidden);
-    hideTab('clips', data.clips_tab_hidden);
+    const zero = n => n != null && Number(n) === 0;
+    hideTab('videos', data.videos_tab_hidden || (zero(data.vodTotal) && !(data.streams || []).length));
+    const hasTaken = Number(data.clipsTakenTotal) > 0;
+    hideTab('clips', !hasTaken && (data.clips_tab_hidden || (zero(data.clipsOfTotal) && zero(data.aiClipsTotal) && zero(data.clipsTakenTotal))));
+    hideTab('pastes', zero(data.pasteTotal));
+    hideTab('ai-timeline', zero(data.aiEventTotal));
+    const taken = document.getElementById('ch-clip-taken-option');
+    if (taken) { taken.hidden = !isOwner && zero(data.clipsTakenTotal); taken.textContent = hasTaken ? `Clips taken (${Number(data.clipsTakenTotal).toLocaleString()})` : 'Clips taken'; }
+    if (!isOwner && hasTaken && zero(data.clipsOfTotal) && zero(data.aiClipsTotal)) setChannelClipMode('taken');
+    _syncChannelSections();
 
     // If the tab that _resetChannelTabs made active just got hidden, fall back to the first
     // still-visible tab so the panel area isn't left blank.
@@ -3860,10 +4003,14 @@ let _aboutPanels = [];        // working array of panels
 let _aboutBio = '';
 let _aboutSocials = [];      // the channel's social links as viewers see them (server/social/links.js)
 let _aboutCh = null;
+let _aboutData = null;
 let _aboutIsOwner = false;    // is the viewer the streamer?
 let _aboutCanEdit = false;    // can the viewer edit (streamer, or an allowed mod)?
 let _aboutEditMode = false;
 let _aboutDirty = false;      // has anything changed since entering edit mode?
+let _aboutSession = 0;        // bumps whenever the editor opens or closes: late answers from an older session change nothing
+let _aboutRevision = 0;       // bumps on every change: a save's answer only closes the editor for the revision it sent
+const _aboutPanelUploads = new WeakMap(); // panel → its latest picture request; an older one that lands later is dropped
 let _aboutModsCanEdit = false;// owner setting: may channel mods edit About?
 let _aboutChannelId = null;   // owner's channel id (for saving the mods setting)
 const ABOUT_WIDTHS = ['sm', 'md', 'lg', 'full'];
@@ -3880,7 +4027,7 @@ function _normalizeAboutPanel(p) {
     };
 }
 
-function _renderChannelAbout(ch) {
+function _renderChannelAbout(ch, data = null) {
     const host = document.getElementById('ch-about-content');
     if (!host || !ch) return;
     _aboutIsOwner = !!(currentUser && ch.username && currentUser.username &&
@@ -3895,8 +4042,11 @@ function _renderChannelAbout(ch) {
     _aboutAiPref = ch.ai_overview_pref || (ch.hide_ai_overview ? 'hide' : 'auto');
     _aboutSocials = Array.isArray(ch.social_links) ? ch.social_links : [];
     _aboutCh = ch;
+    _aboutData = data;
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
+    _aboutDirty = false;
+    _aboutSession++;
     _renderAboutView();
 }
 let _aboutAiOverview = '';
@@ -4019,31 +4169,105 @@ function _renderAboutRecent() {
     if (typeof hydrateOwnWatched === 'function') hydrateOwnWatched(host);
 }
 
+function _chNode(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = String(text);
+    return el;
+}
+/** A .ch-ib button: its glyph, and the words the wide layout shows beside it (a square on a phone, the words its name). */
+function _chIconButton(tag, icon, text) {
+    const el = _chNode(tag, 'ch-ib');
+    const glyph = _chNode('i', `fa-solid ${icon}`);
+    glyph.setAttribute('aria-hidden', 'true');
+    el.append(glyph, _chNode('span', 'ch-ib-t', text));
+    el.title = text;
+    return el;
+}
+function _chLinkText(el, text) {
+    for (const part of String(text || '').split(/(https?:\/\/[^\s<]+)/g)) {
+        if (/^https?:\/\//.test(part)) {
+            // Strip sentence punctuation and unmatched closing delimiters, not URL content.
+            let end = 0, parens = 0, brackets = 0;
+            for (let i = 0; i < part.length; i++) {
+                const ch = part[i];
+                if (ch === '(') parens++;
+                if (ch === '[') brackets++;
+                if (ch === ')') { if (!parens) continue; parens--; }
+                if (ch === ']') { if (!brackets) continue; brackets--; }
+                if (!'.,;:!?'.includes(ch)) end = i + 1;
+            }
+            const href = part.slice(0, end);
+            const a = _chNode('a', '', href); a.href = href; a.target = '_blank'; a.rel = 'noopener'; el.append(a);
+            if (href.length < part.length) el.append(document.createTextNode(part.slice(href.length)));
+        } else el.append(document.createTextNode(part));
+    }
+}
 function _renderAboutView() {
     const host = document.getElementById('ch-about-content');
-    if (!host) return;
-    const aiHtml = _aboutAiOverviewHTML();
-    const hasRecent = _aboutRecent.username === currentChannelUsername && (_aboutRecent.vods.length || _aboutRecent.clips.length);
-    const hasContent = _aboutBio || _aboutPanels.length || aiHtml || _aboutSocials.length || hasRecent;
-    let html = '';
-    if (!hasContent) {
-        html += _aboutCanEdit
-            ? `<div class="ch-about-empty"><i class="fa-solid fa-address-card" style="font-size:2rem;opacity:0.5"></i><p style="font-size:1.05rem;font-weight:600;margin-top:8px">${_aboutIsOwner ? 'Your' : 'This'} About section is empty</p><p class="muted">Click the <i class="fa-solid fa-pen"></i> pencil on the <b>About</b> tab to add a bio, info panels (links, images), and a weather panel — this is the under-stream area viewers see.</p><button class="btn btn-sm btn-primary" onclick="editAboutFromTab()"><i class="fa-solid fa-pen"></i> Set up About</button></div>`
-            : `<div class="ch-about-empty">This streamer hasn't set up an About section yet.</div>`;
-        host.innerHTML = html;
-        return;
+    if (!host || !_aboutCh) return;
+    host.replaceChildren();
+    const ch = _aboutCh, data = _aboutData || {};
+    const layout = _chNode('div', 'ch-person-layout');
+    const main = _chNode('div', 'ch-person-main');
+    const profile = _chNode('aside', 'ch-person-card');
+    profile.setAttribute('aria-label', 'About this person');
+    const avatar = _chNode('div', 'ch-person-face');
+    _fillChannelAvatar(avatar, ch);
+    const name = _chNode('h3', 'ch-person-name', ch.display_name || ch.username);
+    if (ch.subject_id) name.dataset.ovSubject = ch.subject_id; else if (ch.username) name.dataset.ovUser = ch.username;
+    const identity = _chNode('div', 'ch-person-identity');
+    identity.append(name, _chNode('span','ch-person-handle', '@' + ch.username));
+    const badge = _staffBadge(ch.role, ch.is_owner);
+    if (badge) { const mark = _chNode('span','ch-person-badge'); mark.innerHTML = badge; identity.append(mark); }
+    const top = _chNode('div','ch-person-top'); top.append(avatar,identity); profile.append(top);
+    const figures = _chNode('div','ch-person-figures');
+    if (ch.follower_count != null) { const followers = _chNode('span','', `${ovNumber(ch.follower_count)} followers`); followers.id = 'ch-person-followers'; figures.append(followers); }
+    const since = _chNode('span',''); since.id = 'ch-person-since';
+    if (/^\d{4}/.test(String(ch.created_at || ''))) since.textContent = `Channel since ${String(ch.created_at).slice(0,4)}`;
+    figures.append(since);
+    const hours = _chNode('span',''); hours.id = 'ch-person-hours';
+    if (Number.isFinite(Number(ch.total_duration_seconds)) && ch.total_duration_seconds != null) hours.textContent = `${ovNumber(Math.round(Number(ch.total_duration_seconds) / 3600))} hours streamed`;
+    figures.append(hours); profile.append(figures);
+    if (!_aboutIsOwner) {
+        const follow = _chNode('button','ovk-btn ch-action ch-action--follow', ch.is_following ? 'Following' : 'Follow');
+        follow.id = 'ch-btn-follow-about'; follow.type = 'button'; follow.classList.toggle('following', !!ch.is_following);
+        follow.addEventListener('click', () => toggleChannelFollow(ch.username, ch.subject_id)); profile.append(follow);
     }
-    // The streamer's own words lead and the AI summary follows as a note; then something to watch, before the links and
-    // panels (2026-12-06, the owner: the offline page "needs a bit of a redesign and layout/organization overhaul"; on a
-    // phone the latest videos and clips came after 616 px of link cards the header already lists, and the weather).
-    if (_aboutBio) html += `<div class="ch-about-bio">${_linkify(esc(String(_aboutBio).trim()))}</div><div class="ch-about-bio-en" id="ch-about-bio-en"></div>`;
-    html += aiHtml;
-    html += '<div id="ch-about-recent"></div>';
-    html += '<section class="ch-socials" id="ch-about-socials" hidden></section>';
-    if (_aboutPanels.length) html += '<div class="ch-about-panels">' + _aboutPanels.map((p, i) => _aboutPanelViewHTML(p, i)).join('') + '</div>';
-    host.innerHTML = html;
+    if (_aboutCanEdit) {
+        const edit = _chIconButton('button', 'fa-pen', 'Edit About'); edit.type='button'; edit.id = 'ch-tab-about-edit';
+        edit.addEventListener('click', editAboutFromTab); profile.append(edit);
+    }
+    if (_aboutBio) {
+        const bio = _chNode('div','ch-about-bio'); _chLinkText(bio, _aboutBio); main.append(bio);
+        const translation = _chNode('div','ch-about-bio-en'); translation.id='ch-about-bio-en'; main.append(translation);
+    } else {
+        const lead = _chNode('p','ch-person-empty', _aboutCanEdit ? 'Tell visitors about yourself. Add a bio, links or panels.' : `Get to know ${ch.display_name || ch.username}.`);
+        main.append(lead);
+    }
+    const facts = _chNode('div','ch-person-facts'); facts.id = 'ch-about-facts';
+    const live = (data.streams || []).find(s => s && s.is_live);
+    const last = data.last_session;
+    if (live) facts.append(_chNode('div','ch-person-fact', `On air${live.started_at ? ' since ' + formatDateTime(live.started_at) : ''}${live.title ? ' · ' + live.title : ''}`));
+    else if (last && last.ended_at) facts.append(_chNode('div','ch-person-fact', `Last live ${timeAgo(last.ended_at)}${last.duration_seconds ? ' · ' + formatDuration(last.duration_seconds) : ''}${last.title ? ' · ' + last.title : ''}`));
+    const category = _channelCategory(ch).value;
+    if (category) facts.append(_chNode('div','ch-person-fact', `Usually streams ${category}`));
+    const next = _chNode('div','ch-person-next'); next.id='ch-about-next'; next.hidden=true;
+    facts.append(next); main.append(facts);
+    const aiHtml = _aboutAiOverviewHTML();
+    if (aiHtml) { const ai = _chNode('div'); ai.innerHTML = aiHtml; main.append(...ai.children); }
+    if (_aboutPanels.length) {
+        const panels = _chNode('div','ch-about-panels');
+        panels.innerHTML = _aboutPanels.map((p,i) => _aboutPanelViewHTML(p,i)).join(''); main.append(panels);
+    }
+    layout.append(main, profile);
+    host.append(layout);
+    const socials = _chNode('section','ch-socials ch-elsewhere'); socials.id = 'ch-about-socials'; socials.hidden = true;
+    const collection = _chNode('section','ch-collection'); collection.id = 'ch-about-collection'; collection.hidden = true;
+    host.append(socials, collection);
+    const recent = _chNode('div'); recent.id='ch-about-recent'; host.append(recent);
     _renderAboutRecent();
-    if (window.ChannelSocials) ChannelSocials.cards(document.getElementById('ch-about-socials'), _aboutSocials, currentChannelUsername);
+    if (window.ChannelSocials) ChannelSocials.compact(socials, collection, _aboutSocials, currentChannelUsername, since);
     _fillWeatherPanels();
     void _fillBioTranslation();
 }
@@ -4457,12 +4681,14 @@ function editAboutFromTab() {
 function toggleAboutEdit() {
     if (!_aboutCanEdit) return;
     _aboutEditMode = !_aboutEditMode;
+    // Changes count from the moment the editor opens; a redraw while editing keeps them (and the Save button).
+    _aboutDirty = false;
+    _aboutSession++;
     if (_aboutEditMode) _renderAboutEdit(); else _renderAboutView();
 }
 function _renderAboutEdit() {
     const host = document.getElementById('ch-about-content');
     if (!host) return;
-    _aboutDirty = false;
     const modsToggle = _aboutIsOwner ? `
             <label class="ch-about-mods-toggle" title="Let your channel moderators edit your About section & panels">
                 <input type="checkbox" id="ch-about-mods-edit" ${_aboutModsCanEdit ? 'checked' : ''} onchange="_setAboutModsCanEdit(this.checked)">
@@ -4502,7 +4728,7 @@ function _renderAboutEdit() {
     _updateAboutSaveBtn();
     if (_aboutIsOwner && _aboutChannelId === null) _loadAboutModsSetting();
 }
-function _markAboutDirty() { _aboutDirty = true; _updateAboutSaveBtn(); }
+function _markAboutDirty() { _aboutDirty = true; _aboutRevision++; _updateAboutSaveBtn(); }
 function _updateAboutSaveBtn() {
     const btn = document.getElementById('ch-about-save-btn');
     if (btn) btn.classList.toggle('is-visible', !!_aboutDirty);
@@ -4560,7 +4786,7 @@ function _aboutPanelEditHTML(p, i) {
         <div class="ch-panel-img-row">
             <img class="ch-panel-img-preview" src="${p.image ? esc(p.image) : ''}" style="${p.image ? '' : 'display:none'}">
             <input type="file" accept="image/*" onchange="uploadAboutPanelImage(${i}, this)">
-            ${p.image ? `<button class="btn btn-xs btn-outline" onclick="_aboutPanels[${i}].image='';_markAboutDirty();_renderAboutEdit()">Remove image</button>` : ''}
+            ${p.image ? `<button class="btn btn-xs btn-outline" onclick="_removeAboutPanelImage(${i})">Remove image</button>` : ''}
         </div>
         <textarea rows="2" placeholder="Text (URLs become links)" oninput="_aboutPanels[${i}].body=this.value;_markAboutDirty()">${esc(p.body)}</textarea>
         <input type="text" placeholder="Link URL (optional)" value="${esc(p.link)}" oninput="_aboutPanels[${i}].link=this.value;_markAboutDirty()">
@@ -4572,37 +4798,105 @@ function addAboutPanel(type) {
     _markAboutDirty();
 }
 function removeAboutPanel(i) { _aboutPanels.splice(i, 1); _renderAboutEdit(); _markAboutDirty(); }
-function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; if (window.ChannelSocials) ChannelSocials.reset(); _renderAboutView(); }
+function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; _aboutSession++; if (window.ChannelSocials) ChannelSocials.reset(); _renderAboutView(); }
+// Remove image is the panel's newest picture choice: a picture still going up for it is dropped when it lands.
+function _removeAboutPanelImage(i) {
+    const panel = _aboutPanels[i];
+    if (!panel) return;
+    _aboutPanelUploads.set(panel, {});
+    panel.image = '';
+    _markAboutDirty();
+    _renderAboutEdit();
+}
 async function uploadAboutPanelImage(i, input) {
     const file = input.files && input.files[0];
     if (!file) return;
+    const panel = _aboutPanels[i];
+    const session = _aboutSession;
+    const request = {};
+    if (panel) _aboutPanelUploads.set(panel, request);
+    // Only the open editor this picture was chosen in, for its panel's newest request, may take it:
+    // Cancel/close (also when reopened with the same panels), a removed panel, or a later pick for the panel drop it.
+    const current = () => _aboutEditMode && session === _aboutSession && !!panel && _aboutPanels.includes(panel) && _aboutPanelUploads.get(panel) === request;
     try {
         const fd = new FormData(); fd.append('file', file);
         const token = localStorage.getItem('token');
         const res = await fetch(`${API}/api/streams/panel-image`, { method: 'POST', headers: token ? { Authorization: 'Bearer ' + token } : {}, body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Upload failed');
-        _aboutPanels[i].image = data.url;
+        if (!current()) return;
+        panel.image = data.url;
+        _markAboutDirty();
         _renderAboutEdit();
-    } catch (e) { toast(e.message || 'Image upload failed', 'error'); }
+    } catch (e) { if (current()) toast(e.message || 'Image upload failed', 'error'); }
     input.value = '';
 }
-async function saveAboutInline() {
-    try {
+// Saves go one at a time, in the order Save was pressed: each waits for the one before it to be answered, so the
+// server takes them in that order and their answers come back in that order too. An older answer can then never
+// put an older bio or older social links over a newer one that was already acknowledged.
+let _aboutSaveChain = Promise.resolve();
+let _aboutSaveSeq = 0;        // bumps on every Save press; an answer whose save is not the newest leaves the editor to it
+// The socials editor changes its link objects in place as the owner types: a save that waits its turn keeps a copy,
+// so it sends the links as they were when its Save was pressed.
+function _aboutSnapshot(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
+function saveAboutInline() {
+    // The answer acknowledges what was sent, nothing newer: take what is sent now, when Save is pressed.
+    const job = {
+        seq: ++_aboutSaveSeq,
+        session: _aboutSession,
+        revision: _aboutRevision,
+        ch: _aboutCh,
+        me: currentUser,
+        meId: currentUser ? currentUser.id : null,
+        wasOwner: _aboutIsOwner,
         // Targets the channel by username, so an allowed mod writes to the STREAMER's
         // channel (not their own). Server enforces the edit permission.
-        const socials = window.ChannelSocials ? ChannelSocials.payload() : undefined;
-        const saved = await api(`/streams/channel/${encodeURIComponent(currentChannelUsername)}/about`, {
-            method: 'PUT', body: { bio: _aboutBio, panels: JSON.stringify(_aboutPanels), ai_overview_pref: _aboutAiPref, hide_ai_overview: _aboutAiPref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
+        username: currentChannelUsername,
+        bio: _aboutBio,
+        panels: JSON.stringify(_aboutPanels),
+        pref: _aboutAiPref,
+        socials: window.ChannelSocials ? _aboutSnapshot(ChannelSocials.payload()) : undefined,
+    };
+    const run = _aboutSaveChain.then(() => _sendAboutSave(job));
+    _aboutSaveChain = run.catch(() => {});
+    return run;
+}
+async function _sendAboutSave(job) {
+    const { session, revision, ch, me, wasOwner, bio, socials } = job;
+    // A save that waited its turn goes only as the account that pressed it.
+    if ((currentUser ? currentUser.id : null) !== job.meId) {
+        toast('About not saved: you are signed in as someone else now', 'error');
+        return;
+    }
+    try {
+        const saved = await api(`/streams/channel/${encodeURIComponent(job.username)}/about`, {
+            method: 'PUT', body: { bio, panels: job.panels, ai_overview_pref: job.pref, hide_ai_overview: job.pref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
         });
-        if (saved && Array.isArray(saved.social_links)) {
+        if (wasOwner && me && currentUser === me) me.bio = bio;
+        const sameEditor = _aboutEditMode && session === _aboutSession && _aboutCh === ch;
+        // Changed after Save was pressed: those changes are not in this answer, so the editor stays open with Save.
+        const newer = sameEditor && revision !== _aboutRevision;
+        if (saved && Array.isArray(saved.social_links) && _aboutCh === ch) {
             _aboutSocials = saved.social_links;
             if (_aboutCh) { _aboutCh.social_links = saved.social_links; if (saved.social_links_editor) _aboutCh.social_links_editor = saved.social_links_editor; }
-            if (window.ChannelSocials) { ChannelSocials.reset(); ChannelSocials.pills(document.getElementById('ch-socials-offline'), _aboutSocials); }
+            if (window.ChannelSocials) {
+                // Only an editor this answer closes (or none open) starts the socials over; open edits stay.
+                if (!_aboutEditMode || (sameEditor && !newer)) ChannelSocials.reset();
+                ChannelSocials.pills(document.getElementById('ch-socials-offline'), _aboutSocials);
+            }
         }
-        if (_aboutIsOwner && currentUser) currentUser.bio = _aboutBio;
-        _aboutEditMode = false;
-        _renderAboutView();
+        if (newer) {
+            _updateAboutSaveBtn();
+            // A later Save is already waiting its turn and carries those changes: it speaks for them.
+            if (job.seq === _aboutSaveSeq) toast('About saved; your newer changes are not saved yet', 'info');
+            return;
+        }
+        if (sameEditor) {
+            _aboutEditMode = false;
+            _aboutDirty = false;
+            _aboutSession++;
+            _renderAboutView();
+        }
         toast('About saved', 'success');
     } catch (e) { toast(e.message || 'Save failed', 'error'); }
 }
@@ -4637,10 +4931,11 @@ function _setWatchAlert(a, username) {
     if (!a) return;
     const own = !!(typeof currentUser !== 'undefined' && currentUser && currentUser.username === username);
     if (own || !username) { a.hidden = true; return; }
-    const q = new URLSearchParams({ template: 'event', event: 'live.stream.started', event_filter: username, name: `@${username} goes live` });
+    const name = channelDisplayNameFor(username) || username;
+    const q = new URLSearchParams({ template: 'event', event: 'live.stream.started', event_filter: username, name: `@${name} goes live` });
     a.href = `https://openvibe.watch/watches/new?${q}`;
-    a.title = `An alert when @${username} goes live: by email, a webhook or your agent (OpenVibe.Watch)`;
-    a.setAttribute('aria-label', `Get an alert when @${username} goes live`);
+    a.title = `An alert when @${name} goes live: by email, a webhook or your agent (OpenVibe.Watch)`;
+    a.setAttribute('aria-label', `Get an alert when @${name} goes live`);
     a.hidden = false;
 }
 
@@ -5047,8 +5342,10 @@ async function toggleChannelFollow(username, subject_id) {
     if (!currentUser) return showModal('login');
     try {
         const data = await api(`/streams/channel/${username}/follow`, { method: 'POST', body: { subject_id } });
+        if (String(currentChannelUsername || '').toLowerCase() !== username.toLowerCase()) return;
+        if (_aboutCh && String(_aboutCh.username).toLowerCase() === username.toLowerCase()) { _aboutCh.is_following = !!data.following; _aboutCh.follower_count = data.count; }
         // Update both live and offline follow buttons
-        ['ch-btn-follow', 'ch-btn-follow-offline'].forEach(id => {
+        ['ch-btn-follow', 'ch-btn-follow-offline', 'ch-btn-follow-about'].forEach(id => {
             const btn = document.getElementById(id);
             if (!btn) return;
             btn.classList.toggle('following', data.following);
@@ -5058,7 +5355,7 @@ async function toggleChannelFollow(username, subject_id) {
             btn.title = data.following ? 'Unfollow' : 'Follow';
             if (!data.following) btn.classList.remove('show-unfollow');
         });
-        ['ch-follower-count', 'ch-follower-count-offline'].forEach(id => {
+        ['ch-follower-count', 'ch-follower-count-offline', 'ch-person-followers'].forEach(id => {
             const el = document.getElementById(id);
             if (el) el.textContent = `${data.count || 0} followers`;
         });

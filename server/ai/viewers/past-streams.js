@@ -12,6 +12,9 @@
  * into the provider-facing fold.
  */
 const db = require('../../db/database');
+// An episode's own setting as the Rundown pages read it: its share row, else its streamer's default audience (an
+// episode whose registration failed, or older than sharing, is never Everyone by omission), else Everyone.
+const { OWN_AUDIENCE_SQL } = require('../../rundown/visibility');
 
 const MAX_ITEMS = 3;
 const MAX_TITLE = 40;
@@ -150,10 +153,11 @@ async function freshPublicRecordings(streamIds) {
  * Returns { eligible, withdrawn, unknown } (Sets of stream ids). Never throws.
  *
  * `withdrawn` is a positive answer that the source is out: the opt-out, the deleted marker, a hidden/out episode, a
- * non-public share, a non-public recording audience Live recorded, a non-public default with no recording, a stream
- * that is gone or not this channel's, or Media answering that it lists no public recording. `unknown` is everything
- * not proven either way (Media down or slow, a partial page, a failed local read, or a recording a local-only check
- * cannot settle): it never reaches a prompt, and a memory built on it is kept, never cleared.
+ * non-public episode audience (its share row, else the streamer's default), a non-public recording audience Live
+ * recorded, a non-public default with no recording, a stream that is gone or not this channel's, or Media answering
+ * that it lists no public recording. `unknown` is everything not proven either way (Media down or slow, a partial page,
+ * a failed local read, or a recording a local-only check cannot settle): it never reaches a prompt, and a memory built
+ * on it is kept, never cleared.
  */
 async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = null, localOnly = false } = {}) {
     const out = emptyAssessment();
@@ -174,8 +178,10 @@ async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = n
                 EXISTS (SELECT 1 FROM rundown_segments g WHERE g.stream_id = s.id AND g.vod_id IS NOT NULL) AS segment_vod,
                 EXISTS (SELECT 1 FROM rundown_deleted d WHERE d.stream_id = s.id) AS deleted_marker,
                 EXISTS (SELECT 1 FROM rundown_episodes e WHERE e.stream_id = s.id AND e.status <> 'live') AS suppressed_episode,
-                EXISTS (SELECT 1 FROM shares sh WHERE sh.service = 'live' AND sh.kind = 'rundown-episode'
-                    AND sh.resource_id = CAST(s.id AS text) AND COALESCE(sh.audience, 'public') <> 'public') AS nonpublic_share
+                ((EXISTS (SELECT 1 FROM rundown_episodes e WHERE e.stream_id = s.id)
+                    OR EXISTS (SELECT 1 FROM rundown_segments g WHERE g.stream_id = s.id)
+                    OR EXISTS (SELECT 1 FROM shares sh WHERE sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(s.id AS text)))
+                    AND ${OWN_AUDIENCE_SQL('s.id', 's.user_id')} <> 'public') AS nonpublic_share
             FROM streams s
             LEFT JOIN channels c ON c.user_id = s.user_id
             LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
