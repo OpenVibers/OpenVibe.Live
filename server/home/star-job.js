@@ -91,30 +91,71 @@ async function aiPick(cands, exclude, previous) {
 }
 
 /**
- * Whether the current star still has a listed stream in the window (a day longer, as it ages through the star's day). A star picked before only listed streams counted,
- * or one whose streams have since become unlisted, is replaced at the next check. A failed read keeps the star.
+ * The current star's listed numbers over the last `days` days: { sessions, hours, peak_viewers }, sessions 0 when none
+ * is listed; null when the read fails (the caller then keeps the star until the next check).
  */
-async function stillListed(username) {
+async function listedEvidence(username, days) {
     try {
-        return !!(await db.get(`SELECT 1 FROM users u JOIN streams s ON s.user_id = u.id
-            WHERE LOWER(u.username) = LOWER(?) AND s.started_at >= datetime('now', ?) AND ${db.listedSql('s')} LIMIT 1`,
-        [String(username || ''), `-${CANDIDATE_DAYS + 1} days`]));
-    } catch { return true; }
+        const r = await db.get(`SELECT COUNT(s.id) AS sessions,
+                   ROUND(SUM(COALESCE(s.duration_seconds, CASE WHEN s.ended_at IS NOT NULL THEN (julianday(s.ended_at) - julianday(s.started_at)) * 86400 ELSE 0 END)) / 3600.0, 1)::float8 AS hours,
+                   MAX(COALESCE(s.peak_viewers, 0)) AS peak_viewers
+            FROM users u JOIN streams s ON s.user_id = u.id
+            WHERE LOWER(u.username) = LOWER(?) AND s.started_at >= datetime('now', ?) AND ${db.listedSql('s')}`,
+        [String(username || ''), `-${days} days`]);
+        return { sessions: Number((r && r.sessions) || 0), hours: Number((r && r.hours) || 0), peak_viewers: Number((r && r.peak_viewers) || 0) };
+    } catch { return null; }
+}
+
+/**
+ * Whether the stored pick's line is still backed by listed streams. A pick keeps the listed numbers it was written
+ * from (`evidence`); within the star's day the window is a day longer, so its streams stay in it, and the listed
+ * numbers can only grow, unless a counted stream has since become unlisted. A pick without them is from before only
+ * listed streams counted, and its line may name the numbers of unlisted streams.
+ */
+function backed(cur, now) {
+    const was = cur && cur.evidence;
+    if (!was || !now) return false;
+    return now.sessions >= Number(was.sessions || 0) && now.hours >= Number(was.hours || 0) && now.peak_viewers >= Number(was.peak_viewers || 0);
+}
+
+function plainLine(name, c) {
+    return {
+        headline: `${name} is today's star`,
+        reason: `${c.hours || 0}h live across ${c.sessions} stream${c.sessions === 1 ? '' : 's'} in the last two weeks${c.peak_viewers ? `, peaking at ${c.peak_viewers} viewers` : ''}.`,
+    };
+}
+
+/** Keeps the star and its day, with a line written from their listed numbers only. */
+async function refresh(cur) {
+    const ev = await listedEvidence(cur.username, CANDIDATE_DAYS);
+    if (!ev) return { current: cur.username, next_at: cur.next_at };
+    let name = cur.username;
+    try { const u = await db.getUserByUsername(cur.username); if (u && u.display_name) name = u.display_name; } catch { /* */ }
+    const line = ev.sessions ? plainLine(name, ev) : { headline: null, reason: null };
+    await db.setState(STATE_KEY, JSON.stringify({ ...cur, ...line, by: 'score', evidence: ev }));
+    return { current: cur.username, next_at: cur.next_at, refreshed: true };
 }
 
 /** Pick a new star now (force) or when the current one has had its day. */
 async function rotate({ force = false } = {}) {
     if (_busy) return { busy: true };
-    if (await pinned()) return { pinned: await pinned() };
-    const cur = await loadPick();
-    const now = Date.now();
-    if (!force && cur && cur.next_at && now < Number(cur.next_at) && await stillListed(cur.username)) return { current: cur.username, next_at: cur.next_at };
+    // Busy from the first read: a refresh of the line and a forced pick never write over each other.
     _busy = true;
     try {
+        if (await pinned()) return { pinned: await pinned() };
+        const cur = await loadPick();
+        const now = Date.now();
+        if (!force && cur && cur.next_at && now < Number(cur.next_at)) {
+            const ev = await listedEvidence(cur.username, CANDIDATE_DAYS + 1);
+            if (!ev || backed(cur, ev)) return { current: cur.username, next_at: cur.next_at };
+            // Still listed, but the line may count streams that are not: same star, a line from listed numbers.
+            if (ev.sessions) return await refresh(cur);
+        }
         const cands = await candidates();
         if (!cands.length) {
             // Nobody to replace a star whose streams are no longer listed: its reason line names their numbers, so it goes.
-            if (cur && (cur.reason || cur.headline) && !await stillListed(cur.username)) await db.setState(STATE_KEY, JSON.stringify({ ...cur, headline: null, reason: null }));
+            const ev = cur && (cur.reason || cur.headline) ? await listedEvidence(cur.username, CANDIDATE_DAYS + 1) : null;
+            if (ev && !ev.sessions) await db.setState(STATE_KEY, JSON.stringify({ ...cur, headline: null, reason: null }));
             return { none: true };
         }
         // Recent stars (and whatever the setting / env currently holds) are ineligible.
@@ -128,10 +169,11 @@ async function rotate({ force = false } = {}) {
             const c = scorePick(cands, exclude);
             if (!c) return { none: true };
             by = 'score';
-            pick = { cand: c, headline: `${c.display_name || c.username} is today's star`, reason: `${c.hours || 0}h live across ${c.sessions} stream${c.sessions === 1 ? '' : 's'} in the last two weeks${c.peak_viewers ? `, peaking at ${c.peak_viewers} viewers` : ''}.` };
+            pick = { cand: c, ...plainLine(c.display_name || c.username, c) };
         }
         const nextHistory = history.filter(h => h.toLowerCase() !== pick.cand.username.toLowerCase()).concat(pick.cand.username).slice(-12);
-        const state = { username: pick.cand.username, headline: pick.headline, reason: pick.reason, picked_at: now, next_at: now + ROTATE_MS, by, history: nextHistory };
+        const evidence = { sessions: Number(pick.cand.sessions || 0), hours: Number(pick.cand.hours || 0), peak_viewers: Number(pick.cand.peak_viewers || 0) };
+        const state = { username: pick.cand.username, headline: pick.headline, reason: pick.reason, picked_at: now, next_at: now + ROTATE_MS, by, history: nextHistory, evidence };
         await db.setState(STATE_KEY, JSON.stringify(state));
         await db.setSetting('star_streamer', pick.cand.username);
         console.log(`[Star] ${pick.cand.username} is the Star of OpenVibe for the next 24h (${by})${pick.headline ? ` — ${pick.headline}` : ''}`);
@@ -150,4 +192,10 @@ function start() {
     console.log('[Star] star-of-OpenVibe picker started (rotates daily, AI-picked)');
 }
 
-module.exports = { start, rotate, loadPick, candidates, ROTATE_MS, STATE_KEY, _aiPick: aiPick };
+/** The headline and reason the home may show: none for a pick from before only listed streams counted, until the job rewrites it. */
+function shownLine(p) {
+    if (!p || !p.evidence) return { headline: null, reason: null };
+    return { headline: p.headline || null, reason: p.reason || null };
+}
+
+module.exports = { start, rotate, loadPick, candidates, shownLine, ROTATE_MS, STATE_KEY, _aiPick: aiPick };

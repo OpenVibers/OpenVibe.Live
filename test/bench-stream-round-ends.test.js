@@ -14,7 +14,7 @@ benchClient.client = () => ({
     tasks: { create: async () => ({ task: { id: `btk_end_${++seq}` } }) },
     rounds: {
         create: async () => ({ round: { id: `brd_end_${seq}` } }),
-        get: async () => { asked++; if (answer instanceof Error) throw answer; return { round: answer }; },
+        get: async (id) => { asked++; if (answer instanceof Error) throw answer; return { round: typeof answer === 'function' ? await answer(id) : answer }; },
     },
     judgements: { cast: async () => ({ judgement: { id: 'bju_end' } }) },
 });
@@ -81,7 +81,20 @@ const bad = (id) => ({ id, payload: null, error: { code: 'model.failed' } });
     assert.strictEqual((await db.get('SELECT status FROM live_bench_polls WHERE id = ?', [row.id])).status, 'failed');
     assert.strictEqual((await latest()).status, 'pending', 'the new round replaces the one past the limit');
 
-    // 7. Two good entries still open the vote.
+    // 7. The read from Bench is held until the round is past the limit, then answers with two good entries:
+    // the deadline is checked again before the vote opens, so the poll fails and no vote line goes out.
+    row = await latest();
+    answer = async () => {
+        await db.run("UPDATE live_bench_polls SET created_at = now() - (? * interval '1 millisecond') WHERE id = ?", [poll.PENDING_LIMIT_MS + 1000, row.id]);
+        return { status: 'finished', entries: [good('bte_x'), good('bte_y')] };
+    };
+    await poll.advance(row);
+    assert.strictEqual((await db.get('SELECT status FROM live_bench_polls WHERE id = ?', [row.id])).status, 'failed', 'a read held past the limit does not open the vote');
+    assert.ok(!lines.some((l) => /vote is open/.test(l)), 'no vote line for a round past the limit');
+    await begin();
+    assert.strictEqual((await latest()).status, 'pending', 'the streamer can start the next round');
+
+    // 8. Two good entries still open the vote.
     answer = { status: 'finished', entries: [good('bte_g'), good('bte_h')] };
     await poll.advance(await latest());
     assert.strictEqual((await latest()).status, 'open');

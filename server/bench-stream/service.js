@@ -71,9 +71,12 @@ async function advance(row) {
             return;
         }
         if (round.status !== 'finished') return;
+        // The deadline is checked again in the same statement: the read from Bench can take long enough to cross it.
         const opened = await db.run(`UPDATE live_bench_polls SET status = 'open', entries = ?, closes_at = now() + duration_seconds * interval '1 second'
-            WHERE id = ? AND status = 'pending'`, [JSON.stringify(entries), row.id]);
+            WHERE id = ? AND status = 'pending' AND created_at > now() - (? * interval '1 millisecond')`, [JSON.stringify(entries), row.id, PENDING_LIMIT_MS]);
         if (opened.changes) await line(row, `Bench vote is open for ${row.duration_seconds}s: !1, !2 or !tie. ${row.prompt}`.slice(0, 480), 'open');
+        // Not opened: either another run already moved it on (then this changes nothing) or the deadline passed.
+        else await fail(row);
         return;
     }
     if (row.status !== 'open' && row.status !== 'closing') return;

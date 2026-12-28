@@ -61,6 +61,29 @@ assert.strictEqual(await db.getSetting('star_streamer'), 'starquiet');
 // A listed star keeps their day.
 assert.strictEqual((await job.rotate()).current, 'starquiet');
 
+// mixed-old-pick-reason-refreshed: the same, still eligible star was picked before the rule from listed and
+// unlisted streams together (21h across 2 streams, 90 viewers; listed alone: 1h, 1 stream, 2 viewers). The home
+// shows no line from that pick, and the next check keeps the star and rewrites the line from listed streams only.
+const mixed = { username: 'starquiet', headline: 'starquiet hits 90 viewers', reason: '21h live across 2 streams in the last two weeks, peaking at 90 viewers.',
+    picked_at: Date.now() - 3600000, next_at: Date.now() + 20 * 3600000, by: 'score', history: ['starquiet'] };
+await db.setState(job.STATE_KEY, JSON.stringify(mixed));
+assert.deepStrictEqual(job.shownLine(await job.loadPick()), { headline: null, reason: null }, 'a pick from before the rule shows no line');
+out = await job.rotate();
+assert.strictEqual(out.current, 'starquiet', 'the star keeps their day');
+let fresh = await job.loadPick();
+assert.strictEqual(fresh.username, 'starquiet');
+assert.strictEqual(fresh.next_at, mixed.next_at);
+assert.strictEqual(fresh.reason, '1h live across 1 stream in the last two weeks, peaking at 2 viewers.', 'the line counts listed streams only');
+assert.ok(!/90|21h|2 streams/.test(`${fresh.headline} ${fresh.reason}`), 'nothing of the unlisted stream stays');
+assert.deepStrictEqual(job.shownLine(fresh), { headline: fresh.headline, reason: fresh.reason });
+assert.strictEqual((await job.rotate()).current, 'starquiet');
+assert.strictEqual((await job.loadPick()).reason, fresh.reason, 'a line backed by listed streams stays as it is');
+// A pick made under the rule whose counted stream later became unlisted: its numbers are no longer all listed.
+await db.setState(job.STATE_KEY, JSON.stringify({ ...mixed, evidence: { sessions: 2, hours: 21, peak_viewers: 90 } }));
+out = await job.rotate();
+fresh = await job.loadPick();
+assert.ok(out.refreshed && !/90|21h/.test(fresh.reason), 'a line whose streams are no longer all listed is rewritten');
+
 // Nobody listed left to pick: the old star's reason line goes.
 await db.run('UPDATE streams SET kept_unlisted = true WHERE user_id = ?', [quiet]);
 await db.setState(job.STATE_KEY, JSON.stringify(old));
