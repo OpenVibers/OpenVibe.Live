@@ -531,7 +531,7 @@ router.post('/ai/viewers/:userId/:action', async (req, res) => {
         const userId = parseInt(req.params.userId, 10);
         const action = String(req.params.action || '');
         if (action === 'stop') { viewers.stopForUser(userId); await db.upsertChannelAiConfig(userId, { enabled: 0 }); return res.json({ ok: true, message: 'Stopped and disabled' }); }
-        if (['pause', 'resume', 'nudge'].includes(action)) return res.json({ ok: true, message: viewers.onModCommand(userId, null, [action], { by: `admin:${req.user.username}` }) });
+        if (['pause', 'resume', 'nudge'].includes(action)) return res.json({ ok: true, message: await viewers.onModCommand(userId, null, [action], { by: `admin:${req.user.username}` }) });
         res.status(400).json({ error: 'Unknown action' });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });

@@ -191,4 +191,4 @@ function start() {
     console.log('[Slogans] hero-slogan job started (12h batch from full AI context)');
 }
 
-module.exports = { start, tick };
+module.exports = { start, tick, dueForRegen: _dueForRegen };

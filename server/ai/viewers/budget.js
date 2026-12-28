@@ -39,8 +39,11 @@ async function budgetStatus(userId) {
     let active = false;
     let reason = null;
     if (useShared) {
+        // A budget of $0 (or none) on the site's AI spends nothing: a saved budget is at least 1¢ now (database.js),
+        // and a row saved before that with 0 meant "nothing", never "no limit".
         if (!await ai.sharedKeyReady()) reason = 'shared_ai_disabled';
-        else if (capUsd > 0 && spentToday >= capUsd) reason = 'over_daily_cap';
+        else if (!(capUsd > 0)) reason = 'no_budget';
+        else if (spentToday >= capUsd) reason = 'over_daily_cap';
         else active = true;
     } else if (byoUsable(cfg)) {
         active = true;
@@ -100,7 +103,7 @@ async function globalViewerSpendToday() {
  *   economy       60–80%   (longer cadence, one fewer line per pass)
  *   replies_only  80–95%   (only replies to real viewers / the streamer)
  *   streamer_only 95–100%  (only the streamer fast path)
- *   silent        cap reached, AI disabled, kill switch, or global viewers cap reached
+ *   silent        cap reached, no budget ($0), AI disabled, kill switch, or global viewers cap reached
  */
 async function status(userId) {
     const st = await budgetStatus(userId);
@@ -264,7 +267,7 @@ function _look(ownerId, amount, est) {
  * The room the caps leave NOW for one more run of a look on the site's AI (12-23): the streamer's daily cap less
  * everything in ai_usage today (settled costs and held ceilings, this look's own runs included) and every other look's
  * in-memory hold, and the same against the global viewers cap. `ownMem()` is this look's in-memory part, which the run
- * draws from. → USD (Infinity with no cap), or null when a spend or a cap could not be read.
+ * draws from. → USD (0 with no daily budget), or null when a spend or a cap could not be read.
  */
 async function _capRoom(ownerId, ownMem) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -273,10 +276,9 @@ async function _capRoom(ownerId, ownMem) {
         try {
             const cfg = await db.getChannelAiConfig(ownerId);
             capUsd = (Number(cfg && cfg.daily_budget_cents) || 0) / 100;
-            if (capUsd > 0) {
-                spent = Number(await db.getAiCostTodayForUser(ownerId, SOURCE));
-                if (!Number.isFinite(spent)) return null;
-            }
+            if (!(capUsd > 0)) return 0;              // no budget on the site's AI: no room, never "no limit"
+            spent = Number(await db.getAiCostTodayForUser(ownerId, SOURCE));
+            if (!Number.isFinite(spent)) return null;
             gcap = parseFloat(await db.getSetting('ai_viewers_global_cap_usd_per_day')) || 0;
             if (gcap > 0) {
                 gSpent = await globalViewerSpendToday();

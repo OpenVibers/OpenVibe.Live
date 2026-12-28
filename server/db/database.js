@@ -4263,7 +4263,8 @@ async function upsertChannelAiConfig(userId, fields) {
         transcribe_enabled: (v) => (v ? 1 : 0),
         vision_enabled: (v) => (v ? 1 : 0),
         use_shared_key: (v) => (v ? 1 : 0),
-        daily_budget_cents: (v) => Math.min(100000, Math.max(0, parseInt(v, 10) || 0)),
+        // 1¢ to $100 a day: on the site's AI a budget is always a cap (viewer-quota.js), and $0 is not "no limit".
+        daily_budget_cents: (v) => Math.min(10000, Math.max(1, parseInt(v, 10) || 0)),
         byo_key: (v) => String(v || '').trim().slice(0, 400),
         byo_base_url: (v) => String(v || '').trim().slice(0, 500),
         byo_model: (v) => String(v || '').trim().slice(0, 120) || 'gpt-4o-mini',

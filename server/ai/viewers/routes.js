@@ -125,8 +125,16 @@ for (const cmd of ['pause', 'resume', 'nudge']) {
         catch (e) { res.status(500).json({ error: e.message }); }
     });
 }
-router.post('/bots/:id/mute', requireAuth, async (req, res) => { const bot = await ownBotOr404(req, res); if (!bot) return; res.json({ ok: true, message: engine.onModCommand(req.user.id, null, ['mute', bot.username], { by: req.user.username }) }); });
-router.post('/bots/:id/unmute', requireAuth, async (req, res) => { const bot = await ownBotOr404(req, res); if (!bot) return; res.json({ ok: true, message: engine.onModCommand(req.user.id, null, ['unmute', bot.username], { by: req.user.username }) }); });
+// Mute and Unmute answer once the change is saved, with the engine's words; a save that fails answers 500.
+for (const cmd of ['mute', 'unmute']) {
+    router.post(`/bots/:id/${cmd}`, requireAuth, async (req, res) => {
+        try {
+            const bot = await ownBotOr404(req, res);
+            if (!bot) return;
+            res.json({ ok: true, message: await engine.onModCommand(req.user.id, null, [cmd, bot.username], { by: req.user.username }) });
+        } catch (e) { res.status(500).json({ error: e.message }); }
+    });
+}
 router.post('/byo/test', requireAuth, async (req, res) => {
     try {
         const cfg = await db.getChannelAiConfig(req.user.id);
