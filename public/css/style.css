@@ -9951,6 +9951,17 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
     backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
     --ovnav-h: var(--navbar-h);
 }
+/* The server bar carries Shared's sticky first-paint style. Live already reserves navbar-h
+   in the page/hero layout, so that printed bar must be fixed too. The no-JS bar is a
+   separate visible fallback and stays in the normal flow. */
+#navbar-mount > .openvibe-navbar.navbar[data-ov-hydrate] {
+    position: fixed; top: 0; left: 0; right: 0; height: var(--navbar-h);
+}
+/* A real noscript nav must occupy its own space, not the home's negative-margin overlay.
+   With scripting on, noscript's contents are text rather than a nav element. */
+body.ov-nav-overlay > #navbar-mount:has(> noscript nav) {
+    height: auto; margin-bottom: 0 !important;
+}
 /* At the very top of any page (.ovnav-top from the shared navbar) the bar has no background, as on every other site, and
    the frosted bar comes back as you scroll (the owner, 2026-10-28: the effect "doesn't work on mobile"). Over the home
    hero (body.ov-nav-overlay from app.js) the hero shows through under the navbar's own soft scrim. */

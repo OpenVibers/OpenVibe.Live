@@ -11,7 +11,8 @@ const { applyStandaloneCsp, documentProfile } = require('./standalone-csp');
  * versions), unless the route already chose a stricter policy.
  */
 function finishHtml(html, urlPath) {
-    if (typeof frame.finishDocument === 'function' && String(html).includes('id="navbar-mount"')) {
+    if (String(html).includes('id="navbar-mount"')) {
+        // The locked Shared release supplies finishDocument. Do not silently send an empty bar.
         const links = [
             { id: 'home', label: 'Home', href: '/', icon: 'fa-house', active: (urlPath || '/') === '/' },
             { id: 'content', label: 'Content', href: '/content', icon: 'fa-photo-film', active: (urlPath || '/') === '/content' },
