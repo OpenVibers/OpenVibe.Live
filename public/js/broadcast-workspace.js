@@ -3240,7 +3240,8 @@ function _wsHideOverlay(overlay) {
 
 /* ── Custom confirm modal (replaces browser confirm()) ───────── */
 
-function _wsConfirmUnsaved(message) {
+/** Save, Discard or Cancel. `canSave: false`: what is there cannot be saved yet, so Save is not offered. */
+function _wsConfirmUnsaved(message, { canSave = true } = {}) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');
         overlay.className = 'bc-ws-confirm-overlay';
@@ -3249,11 +3250,11 @@ function _wsConfirmUnsaved(message) {
                 <h3><i class="fa-solid fa-triangle-exclamation" style="color:var(--warning-text, var(--warning))"></i> Unsaved Changes</h3>
                 <p>${esc(message || 'You have unsaved changes.')}</p>
                 <div class="bc-ws-confirm-actions">
-                    <button class="btn btn-small" id="bc-ws-confirm-cancel">Cancel</button>
+                    <button class="btn btn-small" id="bc-ws-confirm-cancel">${canSave ? 'Cancel' : 'Keep editing'}</button>
                     <button class="btn btn-small btn-outline" id="bc-ws-confirm-discard">Discard</button>
-                    <button class="btn btn-small btn-primary" id="bc-ws-confirm-save">
+                    ${canSave ? `<button class="btn btn-small btn-primary" id="bc-ws-confirm-save">
                         <i class="fa-solid fa-floppy-disk"></i> Save
-                    </button>
+                    </button>` : ''}
                 </div>
             </div>
         `;
@@ -3265,7 +3266,7 @@ function _wsConfirmUnsaved(message) {
         };
         overlay.querySelector('#bc-ws-confirm-cancel').onclick = () => cleanup('cancel');
         overlay.querySelector('#bc-ws-confirm-discard').onclick = () => cleanup('discard');
-        overlay.querySelector('#bc-ws-confirm-save').onclick = () => cleanup('save');
+        if (canSave) overlay.querySelector('#bc-ws-confirm-save').onclick = () => cleanup('save');
         overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup('cancel'); });
         // The keyboard is in the question while it is asked: Tab goes round its buttons, Escape is Cancel.
         const buttons = [...overlay.querySelectorAll('button')];
@@ -3274,7 +3275,7 @@ function _wsConfirmUnsaved(message) {
             const end = e.shiftKey ? buttons[0] : buttons.at(-1);
             if (e.key === 'Tab' && document.activeElement === end) { e.preventDefault(); (e.shiftKey ? buttons.at(-1) : buttons[0]).focus(); }
         });
-        overlay.querySelector('#bc-ws-confirm-save').focus({ preventScroll: true });
+        overlay.querySelector(canSave ? '#bc-ws-confirm-save' : '#bc-ws-confirm-cancel').focus({ preventScroll: true });
     });
 }
 
@@ -5496,7 +5497,9 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         if (!changed) return close();
         if (asking) return;
         asking = true;
-        const answer = await _wsConfirmUnsaved('Your changes to this restream are not saved yet.');
+        const canSave = !save.disabled;
+        const answer = await _wsConfirmUnsaved(canSave ? 'Your changes to this restream are not saved yet.'
+            : 'Your changes to this restream cannot be saved yet: something it needs is still empty.', { canSave });
         asking = false;
         if (!overlay.isConnected) return;
         if (answer === 'discard') return close();
