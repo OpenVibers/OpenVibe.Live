@@ -325,10 +325,12 @@ function synthesizeGoogleCloud(text, voiceDef) {
         if (!sa && !apiKey) return reject(new Error('Google Cloud TTS not configured'));
 
         const cv = voiceDef.cloudVoice;
+        // A voice's own pitch and rate (voice_twofat's -8, voice_vegas's -4 at 0.9) go to Google, as Chat sends them;
+        // without them the one-of-a-kind voices sound like the plain Neural2 voice they are built on.
         const requestBody = JSON.stringify({
             input: { text },
             voice: { languageCode: cv.locale, name: cv.name, ssmlGender: cv.gender },
-            audioConfig: { audioEncoding: 'MP3', speakingRate: 1.0, pitch: 0.0 },
+            audioConfig: { audioEncoding: 'MP3', speakingRate: cv.speakingRate != null ? cv.speakingRate : 1.0, pitch: cv.pitch != null ? cv.pitch : 0.0 },
         });
 
         let headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(requestBody) };

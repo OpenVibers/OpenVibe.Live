@@ -50,6 +50,24 @@ const CHAT_ENTRIES = {
     voice_twofat: { engine: 'google-cloud', cloudVoice: { name: 'en-US-Neural2-D', pitch: -8, speakingRate: 1 } },
 };
 
+// Google's speech API, stood in for: every request body tts-engine sends is kept, and each gets a short clip back.
+const https = require('https');
+const { EventEmitter } = require('events');
+const googleBodies = [];
+https.request = (url, opts, onRes) => {
+    const req = new EventEmitter();
+    req.end = (body) => {
+        assert.ok(/^https:\/\/texttospeech\.googleapis\.com\//.test(String(url)), 'only the stood-in Google is called: ' + url);
+        googleBodies.push(JSON.parse(body));
+        const res = new EventEmitter();
+        onRes(res);
+        res.emit('data', JSON.stringify({ audioContent: Buffer.from('MP3').toString('base64') }));
+        res.emit('end');
+    };
+    return req;
+};
+
+const db = require('../server/db/database');
 const tts = require('../server/chat/tts-engine');
 
 // server/rundown/voice.js asks the cosmetics profile which voice a person equipped; that profile comes from
@@ -60,6 +78,8 @@ require.cache[cosmeticsPath] = { id: cosmeticsPath, filename: cosmeticsPath, loa
 const voice = require('../server/rundown/voice');
 
 (async () => {
+    await db.initDb();
+    await db.setSetting('tts_google_api_key', 'test-key-not-real');
     const catalog = tts.VOICE_CATALOG;
     const missing = CHAT_VOICE_IDS.filter((id) => !catalog[id]);
     assert.deepStrictEqual(missing, [], `Chat voices Live's catalog lacks: ${missing.join(', ')} — copy each entry from Chat's VOICE_CATALOG`);
@@ -78,6 +98,20 @@ const voice = require('../server/rundown/voice');
     }
     console.log('✅ tts catalog: the three voices Chat had are Chat\'s entries');
 
+    // What Google is asked for: each Google voice with its own pitch and rate (Chat's synthesizeGoogleCloud sends
+    // them too), so BassBoss is not the plain Neural2-D gc_neural_chad speaks with.
+    for (const id of ['voice_twofat', 'voice_vegas', 'gc_neural_chad']) {
+        googleBodies.length = 0;
+        const out = await tts.synthesize('a line from the rundown', id, 'someone', 240);
+        assert.ok(out && out.engine === 'google-cloud' && !out.fallback, `${id} is spoken by Google: ${JSON.stringify(out)}`);
+        assert.strictEqual(googleBodies.length, 1);
+        const cv = catalog[id].cloudVoice;
+        const { pitch, speakingRate } = googleBodies[0].audioConfig;
+        assert.strictEqual(googleBodies[0].voice.name, cv.name);
+        assert.deepStrictEqual({ pitch, speakingRate }, { pitch: cv.pitch != null ? cv.pitch : 0, speakingRate: cv.speakingRate != null ? cv.speakingRate : 1 }, `${id} reaches Google with its own pitch and rate`);
+    }
+    console.log('✅ tts google: each voice reaches Google with its own pitch and rate');
+
     // Every Chat voice a person equips is spoken as itself in the Rundown.
     for (const id of CHAT_VOICE_IDS) {
         equipped = id;
@@ -86,6 +120,22 @@ const voice = require('../server/rundown/voice');
         assert.strictEqual(v.voiceId, id);
     }
     console.log(`✅ rundown voice: all ${CHAT_VOICE_IDS.length} equipped Chat voices are spoken as themselves`);
+
+    // A clip is kept per (voice, text) for weeks: the key follows what the voice is made of, so a voice whose sound
+    // changes (here BassBoss's pitch) never serves a clip made the old way; two voices on one Google voice differ.
+    equipped = 'voice_twofat';
+    const before = (await voice.voiceFor({ id: 1, username: 'someone' })).sig;
+    equipped = 'gc_neural_chad';
+    const chad = (await voice.voiceFor({ id: 1, username: 'someone' })).sig;
+    assert.notStrictEqual(before.replace(/^equipped:[^:]+/, ''), chad.replace(/^equipped:[^:]+/, ''), 'BassBoss and NeuralChad are two sounds');
+    const savedPitch = catalog.voice_twofat.cloudVoice.pitch;
+    catalog.voice_twofat.cloudVoice.pitch = 0;
+    equipped = 'voice_twofat';
+    const after = (await voice.voiceFor({ id: 1, username: 'someone' })).sig;
+    catalog.voice_twofat.cloudVoice.pitch = savedPitch;
+    assert.notStrictEqual(after, before, 'a voice whose pitch changed is a new cache key');
+    assert.notStrictEqual(voice.cacheKey(after, 'a line'), voice.cacheKey(before, 'a line'));
+    console.log('✅ rundown voice: the clip cache follows what the voice is made of');
     console.log('\n✅ All TTS voice id tests passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
