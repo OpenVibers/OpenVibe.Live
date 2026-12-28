@@ -8149,6 +8149,8 @@ async function createBroadcastClip() {
             window.OVClipJobs.follow(made.id, jobId, {
                 onReady: () => toast(`${said(name())} is ready`, 'success'),
                 onFailed: (msg) => toast(`${said(name())} could not be cut: ${msg}`, 'error'),
+                onKept: (msg) => toast(`${said(name())} plays, but its own copy could not be made: ${msg}`, 'warning'),
+                onDeleted: () => toast(`${said(name())} was deleted`, 'info'),
             }, undefined, by, { pending });   // the cut is this account's: a reload under another does not follow it
         } else if (!card && still()) {
             toast(`${said(typed)} is saved`, 'success');

@@ -784,24 +784,53 @@ router.post('/:id/recut', requireAuth, async (req, res) => {
  * The cut of a clip the server makes (Media's clip.cut job, WS-G task 3): what the clip UI follows and
  * reattaches to after a reload (public/js/ov-clip-jobs.js). Whoever made the clip, or may manage it, sees
  * its job, and only a clip.cut job of that very clip; anything else is 404.
- *   GET /api/clips/:id/job?job=<mjob_…>  → { job: { id, status, attempts, max_attempts, error, run_after }, clip: { id, status, title, duration_seconds } }
+ *   GET /api/clips/:id/job?job=<mjob_…>  → { outcome, job: { id, status, attempts, max_attempts, error, run_after },
+ *                                            clip: { id, status, title, duration_seconds, will_retry } }
+ * `outcome` is what the page may say, from the job and then the clip as Media has it now (read after the job, past
+ * Live's 10 s shared reads, so a cut that finished is seen with the clip it made): 'ready' only when the job succeeded
+ * and the clip itself is ready; 'plays' when the cut failed but the clip still plays (an instant clip over the stream's
+ * recording, or the cut it had before a trim); 'failed' when it does not (will_retry: Media tries it again later);
+ * 'pending' otherwise, a succeeded job over a clip not ready yet included. A clip Media no longer has is 404 with code
+ * 'clip_deleted' only to the account its cut was made for (the job's owner_user_id); to anyone else, and when the job
+ * cannot be read, it is what it was before (the missing-clip 404, or Media's error).
  */
+const CUT_ENDED = new Set(['failed', 'cancelled']);
+function cutOutcome(job, clip) {
+    if (job.status === 'succeeded') return clip.status === 'ready' ? 'ready' : clip.status === 'failed' ? 'failed' : 'pending';
+    if (CUT_ENDED.has(job.status)) return clip.status === 'ready' ? 'plays' : 'failed';
+    return 'pending';
+}
+const isMedia404 = (err) => !!(err && err.name === 'MediaApiError' && err.status === 404);
 router.get('/:id/job', requireAuth, async (req, res) => {
     try {
         const jobId = String(req.query.job || '');
         if (!/^mjob_[0-9A-Za-z]{10,40}$/.test(jobId)) return res.status(400).json({ error: 'job is required' });
+        if (!/^\d+$/.test(req.params.id)) return clipNotFound(res);
+        // The job first, then the clip: the clip read is never older than the job it is judged with.
+        let out = null, jobErr = null;
+        try { out = await media.getJob(jobId); } catch (err) { jobErr = err; }
         let clip;
-        try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }
-        if (!clip) return res.status(404).json({ error: 'Clip not found' });
+        try { clip = await media.getClip(req.params.id, { headers: { 'x-ov-fresh-read': '1' } }); } catch (err) {
+            if (!isMedia404(err)) return mediaErr(res, err, 'Clip not found');
+            // A job that could not be read proves nothing: not "deleted", and the page asks again.
+            if (jobErr && !isMedia404(jobErr)) return mediaErr(res, jobErr, 'Job not found');
+            const made = out && out.job;
+            if (made && made.type === 'clip.cut' && Number(made.params && made.params.clip_id) === Number(req.params.id)
+                && made.owner_user_id != null && String(made.owner_user_id) === String(req.user.id)) {
+                return res.set('Cache-Control', cache.htmlHeaders({ private: true })).status(404).json({ error: 'This clip was deleted', code: 'clip_deleted' });
+            }
+            return clipNotFound(res);
+        }
+        if (!clip) return clipNotFound(res);
         const mine = clip.user_id != null && String(clip.user_id) === String(req.user.id);
-        if (!mine && !(await canActorDeleteClip(req.user, clip))) return res.status(404).json({ error: 'Clip not found' });
-        let out;
-        try { out = await media.getJob(jobId); } catch (err) { return mediaErr(res, err, 'Job not found'); }
+        if (!mine && !(await canActorDeleteClip(req.user, clip))) return clipNotFound(res);
+        if (jobErr) return mediaErr(res, jobErr, 'Job not found');
         const job = out && out.job;
         if (!job || job.type !== 'clip.cut' || Number(job.params && job.params.clip_id) !== Number(clip.id)) return res.status(404).json({ error: 'Job not found' });
         res.set('Cache-Control', cache.htmlHeaders({ private: true })).json({
-            job: { id: job.id, status: job.status, attempts: job.attempts, max_attempts: job.max_attempts, error: job.status === 'failed' ? job.error || null : null, run_after: job.run_after || null },
-            clip: { id: clip.id, status: clip.status, title: clip.title, duration_seconds: clip.duration_seconds },
+            outcome: cutOutcome(job, clip),
+            job: { id: job.id, status: job.status, attempts: job.attempts, max_attempts: job.max_attempts, error: CUT_ENDED.has(job.status) ? job.error || null : null, run_after: job.run_after || null },
+            clip: { id: clip.id, status: clip.status, title: clip.title, duration_seconds: clip.duration_seconds, will_retry: !!clip.will_retry },
         });
     } catch (err) {
         mediaErr(res, err, 'Failed to read the clip job');
