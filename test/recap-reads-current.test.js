@@ -4,7 +4,9 @@
  *   - when Chat's stats or top chatters cannot be read, no report is stored and the stream stays pending, so the job
  *     asks again on a later tick; the same for a resumed broadcast's window; once Chat answers, the report has its numbers;
  *   - a clip Media lists only for a link is not in the report, and a clip deleted or made private after the report was
- *     written is not served with it; when Media does not answer, the report is served with no clips.
+ *     written is not served with it; when Media does not answer, the report is served with no clips;
+ *   - an ordinary reader and the report asking the same count at once share one request to Chat, and when Chat refuses
+ *     it the ordinary reader keeps the last count while the report gets none, in either order.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/recap-reads-current.test.js
  */
@@ -152,6 +154,58 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
     } finally {
         server.close();
     }
+
+    // ── mixed-strict-and-ordinary-stats: one shared refresh, each caller's own rule ──────
+    // A stream page (ordinary) and the report (strict) ask the same thing while Chat is slow and then refuses: the
+    // page keeps the last count Chat gave, the report gets no number at all, whichever of the two asked first.
+    const realNow = Date.now;
+    const base = realNow();
+    let clock = base;
+    Date.now = () => clock;
+    let held = null;      // the refresh Chat has not answered yet
+    let answer = 42;      // what Chat answers once it does; null is a refusal
+    chatClient.readStats = (body) => new Promise((resolve) => {
+        const reply = () => resolve(answer == null ? null
+            : body.kind === 'channel-top' ? { top_chatters: [{ user_id: 7, username: 'n' + answer, count: answer }] }
+                : { messages: answer, chatters: answer, sounds: 0 });
+        if (held) held.push(reply); else reply();
+    });
+    const reads = [
+        ['stream stats', (strict) => chatReads.streamStats(sid, strict ? { strict } : undefined), (v) => v.messages],
+        ['window stats', (strict) => chatReads.windowStats({ since: base - 3600e3, until: base - 60e3, channelUserId: host, strict }), (v) => v.messages],
+        ['top chatters', (strict) => chatReads.topChatters({ streamId: sid, limit: 5, strict }), (v) => v[0].count],
+    ];
+    const outcome = (p) => p.then((v) => ({ ok: v }), (err) => ({ err }));
+    for (const [what, read, count] of reads) {
+        for (const order of ['ordinary first', 'strict first']) {
+            chatReads._reset();
+            clock = base;
+            answer = 42;
+            assert.strictEqual(count(await read(false)), 42, `${what}: Chat answered 42`);
+            clock += 16_000;                       // past the 15 s it counts as current
+            held = [];
+            answer = null;                         // the refresh will be refused
+            const [a, b] = order === 'ordinary first' ? [read(false), read(true)] : [read(true), read(false)];
+            const [ordinary, strict] = (order === 'ordinary first' ? [a, b] : [b, a]).map(outcome);
+            assert.strictEqual(held.length, 1, `${what}, ${order}: the two callers share one request to Chat`);
+            const release = held; held = null;
+            release.forEach((r) => r());
+            const o = await ordinary;
+            const s = await strict;
+            assert.ok(!o.err, `${what}, ${order}: the ordinary caller is not handed the strict caller's error (${o.err && o.err.message})`);
+            assert.strictEqual(count(o.ok), 42, `${what}, ${order}: the ordinary caller keeps Chat's last count`);
+            assert.ok(s.err && s.err.unavailable, `${what}, ${order}: the strict caller gets no stale count (got ${JSON.stringify(s.ok)})`);
+        }
+        // Strict alone: Chat refuses, an error; Chat then answers a true zero, and a zero it is.
+        chatReads._reset();
+        answer = null;
+        await assert.rejects(read(true), (err) => err.unavailable, `${what}: strict alone, Chat refusing is an error`);
+        clock += 3_000;                            // past the failure's backoff
+        answer = 0;
+        assert.strictEqual(count(await read(true)), 0, `${what}: a zero Chat answered is a zero`);
+        assert.strictEqual(count(await read(false)), 0, `${what}: and the ordinary reader sees it too`);
+    }
+    Date.now = realNow;
 
     quiet('recap reads current: a report waits for Chat\'s numbers, and shows only the clips Media lists for everyone');
     process.exit(0);

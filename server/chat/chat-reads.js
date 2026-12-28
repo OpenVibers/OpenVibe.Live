@@ -110,25 +110,32 @@ function load(key, remoteFn, localFn, { ttl = CACHE_TTL_MS, strict = false, ttlF
         return Promise.resolve(last ? last.value : null);
     }
     // Only cached reads share an in-flight request. A live (ttl 0) read must not join a read that
-    // started before the write it follows (an approve, a delete, an unhide).
-    if (ttl > 0 && inflight.has(key)) return inflight.get(key);
-    const p = (async () => {
-        let value;
-        try { value = await remoteFn(); }
-        catch (err) {
-            note(key, err);
-            if (err && err.status) throw err;
-            rememberFailure(key);
-            if (strict) throw unavailable(key);
-            const last = kept(key);
-            return last ? last.value : null;
-        }
-        lastLog = null;
-        if (ttl > 0) remember(key, value, ttlFor ? ttlFor(value) : undefined);
-        return value;
-    })().finally(() => inflight.delete(key));
-    if (ttl > 0) inflight.set(key, p);
-    return p;
+    // started before the write it follows (an approve, a delete, an unhide). What is shared is Chat's
+    // outcome only: each caller then applies its own rule to a failure (strict: an error; else the
+    // last good value), whichever of them asked first.
+    let shared = ttl > 0 ? inflight.get(key) : null;
+    if (!shared) {
+        shared = (async () => {
+            let value;
+            try { value = await remoteFn(); }
+            catch (err) {
+                note(key, err);
+                if (!(err && err.status)) rememberFailure(key);
+                return { failed: err };
+            }
+            lastLog = null;
+            if (ttl > 0) remember(key, value, ttlFor ? ttlFor(value) : undefined);
+            return { value };
+        })().finally(() => inflight.delete(key));
+        if (ttl > 0) inflight.set(key, shared);
+    }
+    return shared.then((out) => {
+        if (!out.failed) return out.value;
+        if (out.failed.status) throw out.failed;
+        if (strict) throw unavailable(key);
+        const last = kept(key);
+        return last ? last.value : null;
+    });
 }
 
 /** Sync answer for a caller that cannot await: fresh value, else the last good value + a background refresh, else null. */
@@ -220,12 +227,7 @@ function topChatters({ since, until, streamId, channelUserId, limit = 10, strict
         const out = await client.readStats({ kind: 'channel-top', since, ...(until != null ? { until } : {}), stream_id: streamId, channel_user_id: channelUserId, limit });
         if (!out || !Array.isArray(out.top_chatters)) throw unavailable('top chatters');
         return out.top_chatters;
-    }, () => [], { strict }).then((v) => strictAnswer(v, strict, 'top chatters'));
-}
-/** A strict read that joined another reader's failed request gets no answer: that is a failure, never an empty one. */
-function strictAnswer(v, strict, what) {
-    if (v == null && strict && remote()) throw unavailable(what);
-    return v;
+    }, () => [], { strict });
 }
 
 // ── Stats over a window / one room ───────────────────────────────────────────
@@ -263,7 +265,7 @@ function windowStats(o = {}) {
     const b = bucketWindow(o);
     const strict = Boolean(o && o.strict);
     return load(windowKey(b), async () => await remoteWindowStats(b), () => localWindowStats(b), { strict })
-        .then((v) => strictAnswer(v, strict, 'window stats') || safeLocal(() => localWindowStats(b), { messages: 0, chatters: 0 }));
+        .then((v) => v || safeLocal(() => localWindowStats(b), { messages: 0, chatters: 0 }));
 }
 /** A count Chat answered: a non-negative whole number, zero included; null, missing or anything else is no answer. */
 const chatCount = (v) => {
@@ -379,7 +381,7 @@ function streamStats(streamId, { strict = false } = {}) {
     const id = Number(streamId) || 0;
     if (!id) return Promise.resolve({ messages: 0, chatters: 0, sounds: 0 });
     return load(`st:${id}`, async () => await remoteStreamStats(id), () => localStreamStats(id), { strict })
-        .then((v) => strictAnswer(v, strict, 'stream stats') || safeLocal(() => localStreamStats(id), { messages: 0, chatters: 0, sounds: 0 }));
+        .then((v) => v || safeLocal(() => localStreamStats(id), { messages: 0, chatters: 0, sounds: 0 }));
 }
 /** The same, for a caller that cannot await. */
 function streamStatsPeek(streamId) {
