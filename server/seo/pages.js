@@ -20,6 +20,7 @@ const kit = require('openvibe-shared/kit');
 const glyphs = require('openvibe-shared/glyphs');
 const { esc } = seo;
 const { setRobotsHeader } = require('../web/robots-header');
+const { finishHtml } = require('../web/document-response');
 const aiTraining = require('../auth/ai-training');
 // A page about one person (a channel, its sections, a stream report) carries who they are on Network, so their AI
 // training switch is asked on every request, the kept page included (server/auth/ai-training.js).
@@ -1936,6 +1937,8 @@ async function middleware(req, res, next) {
             html = _homeHeroFrame(html, frame === _TIMED_OUT ? null : frame);
         }
         if (staleAt) html = _markStale(html, staleAt);
+        // The bar is printed and the CSP hashed before the deadline below is read: either may cross it.
+        html = finishHtml(html, p);
         const csp = assets.cspReportOnly(html);
         // Rendering (or preparing a cached page) may have crossed the glossary's
         // hard deadline. Zeroing max-age alone still sends the expired body.
@@ -2056,6 +2059,7 @@ async function sendChannelUnavailable(req, res, p) {
     try { html = await shellHtml(p, 503, /^\/(?![/\\])/.test(here) ? here : p); } catch { html = null; }
     res.status(503).set('Retry-After', '30').set('Cache-Control', 'no-store');
     if (!html) return res.type('text/plain').send('This page could not be loaded just now. Try again in a moment.');
+    html = finishHtml(html, p);
     setRobotsHeader(res, html);
     res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
     return res.type('html').send(html);
