@@ -628,6 +628,57 @@ async function serverChecks() {
                 try { await assert.rejects(send(k)); } finally { billingClient.request = request; raw.prepare = prepare; }
                 assert.equal(await statusOf(k), 'done', `the twin finished ${when}: still done`);
             }
+            // (12-27, the review of #2042.) Two requests of one key at once, the other still on its way to Billing: Billing stores
+            // a key's answer before it replies, so this one's refusal says nothing about the other, which may charge. It is not
+            // written over the pending row; else, when the other's answer cannot be written (or Live restarts), a charged action
+            // read "refused", the owner's list left it out and resolve called it "charged nothing".
+            const refusedNow = async () => { throw new billingClient.BillingCallError('refused', { status: 422, code: 'billing.insufficient_funds', detail: 'insufficient' }); };
+            const held = () => { let go, reached; const at = new Promise((r) => { reached = r; }); const gate = new Promise((r) => { go = r; }); return { at, go, wait: async () => { reached(); await gate; } }; };
+            const journalDown = () => { raw.prepare = function (sql, ...rest) { if (/^UPDATE billing_actions SET status/.test(sql)) throw new Error('connection lost'); return prepare.call(this, sql, ...rest); }; };
+            try {
+                // The other is answered and its answer cannot be written: the row stays pending, and the owner is shown it.
+                let k = 'live:subscribe:twin-inflight';
+                let first = held(), calls = 0;
+                billingClient.request = async () => { if (calls++ === 0) { await first.wait(); return paid; } return await refusedNow(); };
+                const other = send(k);
+                await first.at;
+                await assert.rejects(send(k), (e) => e.kind === 'refused');
+                assert.equal(await statusOf(k), 'pending', 'a refused twin leaves the one on its way pending');
+                journalDown();
+                first.go();
+                await assert.rejects(other, (e) => e.kind === 'unknown');
+                raw.prepare = prepare;
+                const charged = await raw.prepare('SELECT id, status FROM billing_actions WHERE idempotency_key = ?').get(k);
+                assert.equal(charged.status, 'pending', 'Billing took the other: not "refused"');
+                assert.ok((await billingActions.adminStatus()).actions.attention.some((a) => a.id === charged.id), 'the owner is shown it');
+
+                // Billing answered the other first and that answer could not be written; this one's refusal comes after.
+                k = 'live:subscribe:twin-answered';
+                first = held(); const second = held(); calls = 0;
+                billingClient.request = async () => { if (calls++ === 0) { await first.wait(); return paid; } await second.wait(); return await refusedNow(); };
+                const answered = send(k);
+                await first.at;
+                const refused = send(k);
+                await second.at;
+                journalDown();
+                first.go();
+                await assert.rejects(answered, (e) => e.kind === 'unknown');
+                raw.prepare = prepare;
+                second.go();
+                await assert.rejects(refused, (e) => e.kind === 'refused');
+                assert.equal(await statusOf(k), 'pending', 'a refusal after Billing answered the other: still pending');
+
+                // Both refused: the last one out writes it, so no action that charged nothing waits on the owner.
+                k = 'live:subscribe:twin-both';
+                first = held(); calls = 0;
+                billingClient.request = async () => { if (calls++ === 0) await first.wait(); return await refusedNow(); };
+                const one = send(k);
+                await first.at;
+                await assert.rejects(send(k), (e) => e.kind === 'refused');
+                first.go();
+                await assert.rejects(one, (e) => e.kind === 'refused');
+                assert.equal(await statusOf(k), 'refused', 'both refused: refused');
+            } finally { billingClient.request = request; raw.prepare = prepare; }
             await raw.prepare("DELETE FROM billing_actions WHERE idempotency_key LIKE 'live:subscribe:wait-%' OR idempotency_key LIKE 'live:subscribe:twin-%'").run();
         }
 

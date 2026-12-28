@@ -36,13 +36,15 @@
 // answer, arriving after it, changes nothing (12-22 review of #1674: the balance's 2, then a late boot 0, made a typed 5
 // worth 5 units instead of 500), in either order. known: some answer said the scale. A question that failed is no answer:
 // the whole-units guess stays a guess (a count shown as a price waits for a known scale), and the next ready() asks again.
+// Nor is the server's own guess (known: false, Billing not heard from since Live started) an answer; one from the
+// release before, without the field, counts as it did.
 window.ovVibes = (function () {
     let scale = 0;
     let learned = false;
     let known = false;
     let asked = null;
     const ask = () => asked || (asked = fetch('/api/payments/vibes-scale').then((r) => (r.ok ? r.json() : null))
-        .then((d) => { if (d && (d.scale === 0 || d.scale === 2)) { if (!learned) scale = d.scale; known = true; } return scale; }).catch(() => scale)
+        .then((d) => { if (d && (d.scale === 0 || d.scale === 2) && d.known !== false) { if (!learned) scale = d.scale; known = true; } return scale; }).catch(() => scale)
         .then((s) => { if (!known) asked = null; return s; }));
     return {
         ready: ask,
