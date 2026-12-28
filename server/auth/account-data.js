@@ -296,6 +296,29 @@ async function eraseSharing(d, subjects) {
 }
 
 /**
+ * Take one person out of the after-show reports that name them (server/recap/recap.js forgetPerson): the stored JSON
+ * is the streamer's row, so the scan above leaves it. Read before their user row becomes a tombstone. → reports changed.
+ */
+async function forgetInRecaps(d, uid) {
+    if (!(await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'stream_recaps'").get())) return 0;
+    const user = await d.prepare('SELECT username FROM users WHERE id = ?').get(uid);
+    const like = (x) => `%${String(x).toLowerCase().replace(/[\\%_]/g, (c) => '\\' + c)}%`;
+    const pats = [like(`"user_id":${Number(uid)}`)];
+    if (user && user.username) pats.push(like(`"username":${JSON.stringify(String(user.username))}`));
+    const rows = await d.prepare(`SELECT stream_id, json FROM stream_recaps WHERE ${pats.map(() => "lower(json) LIKE ? ESCAPE '\\'").join(' OR ')}`).all(...pats);
+    const { forgetPerson } = require('../recap/recap');
+    let n = 0;
+    for (const row of rows) {
+        let r;
+        try { r = JSON.parse(row.json); } catch { continue; }
+        if (!forgetPerson(r, { userId: uid, username: user && user.username })) continue;
+        await d.prepare('UPDATE stream_recaps SET json = ? WHERE stream_id = ?').run(JSON.stringify(r), row.stream_id);
+        n++;
+    }
+    return n;
+}
+
+/**
  * Erase Live's rows of these Live users, and the BY_SUBJECT rows of `subjects`, in one transaction → { erased, retained }.
  * One transaction because the subjects come from the linked accounts this erase removes: erased apart, a failure in
  * between would leave a redelivery that can no longer find them.
@@ -324,6 +347,9 @@ async function eraseUsers(d, userIds, { now = new Date().toISOString(), subjects
                     bump(erased, t, r.changes);
                 }
             }
+            // Other streamers' after-show reports that name them (top chatter, top tipper): by id, or in a report from
+            // before the ids were kept by the handle they have now, before the tombstone frees it.
+            bump(erased, 'stream_recap_mentions', await forgetInRecaps(d, uid));
             // The tombstone: the kept rows point at nobody; the username is free again.
             const set = { username: `deleted-${uid}`, email: null, password_hash: null, display_name: null, avatar_url: null, bio: null, stream_key: null,
                 profile_color: null, theme_id: null, avatar_paste_id: null, ban_reason: null, deleted_at: now };

@@ -325,8 +325,10 @@ Deleting). `null` means no card yet (too few takes, AI off, or the job has not r
 The older `summary` (sentences with citations) is owner-switch controlled by the owner-only site setting
 `ai_rundown_day_summary_enabled` (default off), is written from the day's public takes only (it is cached once for
 everyone), is cached per UTC day while every take it read is still public, refreshes at most hourly while that day is
-live and remains fixed after it ends. Days with fewer than three visible takes return `summary.status:
-"too_few_takes"`. Each generated sentence carries `take_ids`, each one of the (at most 30) takes the model read and `source_ids` lists; sentences without valid take citations or which fail
+live and remains fixed after it ends. An answer with no cited sentence, or a call that failed, is stored too and
+served as `summary.status: "unavailable"` for an hour, then asked again; requests at the same moment share one run.
+Only the first page (`offset` 0) carries `summary`; later pages answer `summary: null`. Days with fewer than three
+visible takes return `summary.status: "too_few_takes"`. Each generated sentence carries `take_ids`, each one of the (at most 30) takes the model read and `source_ids` lists; sentences without valid take citations or which fail
 the existing explicit-content check are omitted; each sentence also includes `channel_ids` for channel links. When
 `today` is ready the page draws that card in place of the sentences; the sentences remain as the fallback.
 
