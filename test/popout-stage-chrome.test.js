@@ -19,15 +19,17 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
 const root = path.join(__dirname, '..', 'public');
 const shared = path.dirname(require.resolve('openvibe-shared/package.json'));
 const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml' };
-const STREAM = { id: 42, title: 'Building <b>the</b> thing', thumbnail_url: '/api/thumbnails/42.gif', started_at: new Date(Date.now() - 65 * 60000).toISOString(), viewer_count: 5, username: 'Maticus' };
+const STREAM = { id: 42, title: 'Building <b>the</b> thing', thumbnail_url: '/api/thumbnails/42.gif', started_at: new Date(Date.now() - 65 * 60000).toISOString(), viewer_count: 5, username: 'Maticus', managed_stream_id: 3, managed_stream_slug: 'den' };
 const GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 const json = (res, body) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
 const asked = [];
+let clipsDown = true;   // the first ask for the clips fails: they are asked for again with the next live check
 const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     const p = decodeURIComponent(url.pathname);
     asked.push(p + url.search);
     if (p === '/api/streams/channel/Maticus/live') return json(res, { channel: { user_id: 7, username: 'Maticus' }, streams: [STREAM] });
+    if (p === '/api/streams/channel/Maticus' && clipsDown) { clipsDown = false; res.writeHead(502); return res.end(); }
     if (p === '/api/streams/channel/Maticus') return json(res, { channel: { user_id: 7, username: 'Maticus' }, clipsOfStreams: [{ id: 9, title: 'A clip <i>of</i> it', duration_seconds: 65, thumbnail_url: '' }] });
     if (p === '/api/thumbnails/42.gif') { res.writeHead(200, { 'content-type': 'image/gif' }); return res.end(GIF); }
     if (p === '/@Maticus/popout') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<!doctype html><title>player</title>'); }
@@ -64,6 +66,8 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
     try {
         // A wide channel popout while the channel is live: the live check hands the stream to OvPopoutStage.update.
         const w = await open('/popout/Maticus', 1400, 800);
+        await h.eventually(async () => assert.strictEqual(clipsDown, false, 'the clips were asked for'), { timeout: 15000, every: 50 });
+        await h.eventually(async () => { await w.p.evaluate('OvPopoutStage.update({})'); assert.strictEqual((await w.facts()).clips.length, 1, 'asked again after a failure'); }, { timeout: 5000, every: 200 });
         await h.eventually(async () => assert.strictEqual((await w.facts()).clips.length, 1, 'the clips arrived'), { timeout: 15000, every: 50 });
         let f = await w.facts();
         assert.ok(f.button, 'the button is there when the stream fits beside the chat');
@@ -74,7 +78,7 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         assert.strictEqual(f.still, STREAM.thumbnail_url);
         await h.eventually(async () => assert.ok((await w.facts()).stillShown, 'the still is drawn'), { timeout: 5000, every: 50 });
         assert.deepStrictEqual(f.clips, [{ title: 'A clip <i>of</i> it', len: '1:05', href: 'https://openvibe.video/c/9' }], 'a clip opens on OpenVibe.Video');
-        assert.strictEqual(f.open, '/@Maticus');
+        assert.strictEqual(f.open, '/@Maticus/den');
         assert.ok(asked.includes('/api/streams/channel/Maticus?clipsOfLimit=4&clipsOfOffset=0'), 'the clips are asked for once the panel shows');
         // Where things are: messages and the box under them on the left, the stream on the right of both.
         assert.ok(f.stage.x >= f.msgs.x + f.msgs.w - 1 && f.stage.x + f.stage.w <= f.col.x + f.col.w + 1, 'the stream is right of the messages');
@@ -83,9 +87,15 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         assert.strictEqual(f.wide, 1400, 'nothing sideways');
         await w.shot('wide-live');
 
+        // An 18+ stream's still is blurred until this browser confirmed; an ordinary one is clear.
+        const blur = () => w.p.evaluate(`getComputedStyle(document.querySelector('.ps-still')).filter`);
+        assert.strictEqual(await blur(), 'none');
+        await w.p.evaluate(`OvPopoutStage.update({ stream: ${JSON.stringify({ ...STREAM, is_nsfw: 1 })} })`);
+        assert.match(await blur(), /blur\(24px\)/, 'an 18+ still is not shown before it was confirmed');
+        await w.p.evaluate(`OvPopoutStage.update({ stream: ${JSON.stringify(STREAM)} })`);
         // A press plays it there; the stream ending takes the player away.
         f = await w.press('.ps-play');
-        assert.strictEqual(f.frame, '/@Maticus/popout', 'the picture-only player');
+        assert.strictEqual(f.frame, '/@Maticus/den/popout', 'the picture-only player of this stream, not of the first one that is live');
         assert.strictEqual(f.play, null, 'no play button over a playing stream');
         await w.p.evaluate(`OvPopoutStage.update({ stream: null })`);
         f = await w.facts();

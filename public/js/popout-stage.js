@@ -39,6 +39,7 @@
     stage.id = 'pc-stage';
     stage.setAttribute('aria-label', 'The stream');
     const screen = el('div', 'ps-screen');
+    screen.setAttribute('data-ov-labels-media', '');   // an 18+ still is blurred until this browser confirmed (style.css), as on the cards
     const still = el('img', 'ps-still');
     still.alt = '';
     still.decoding = 'async';
@@ -115,7 +116,8 @@
         clipsOf = name;
         try {
             const r = await fetch(`/api/streams/channel/${encodeURIComponent(name)}?clipsOfLimit=${CLIPS}&clipsOfOffset=0`);
-            const data = r.ok ? await r.json() : null;
+            if (!r.ok) throw new Error(`clips: ${r.status}`);   // asked again with the next live check, like a lost connection
+            const data = await r.json();
             if (name !== now.name) return;
             const rows = data && Array.isArray(data.clipsOfStreams) ? data.clipsOfStreams.slice(0, CLIPS) : [];
             clips.replaceChildren(...rows.map((c) => {
@@ -139,7 +141,7 @@
                 return a;
             }));
             more.hidden = !rows.length;
-        } catch { clipsOf = null; /* asked again with the next live check */ }
+        } catch { if (clipsOf === name) clipsOf = null; /* asked again with the next live check */ }
     }
 
     // ── Room for it ─────────────────────────────────────────────────────────
@@ -170,6 +172,9 @@
             now = { ...now, ...next };
             if (playing != null && (!now.stream || now.stream.id !== playing)) stopPlayer();
             stage.classList.toggle('is-live', !!now.stream);
+            const s = now.stream || {}, said = s.content_labels && Array.isArray(s.content_labels.labels) ? s.content_labels.labels.map(String) : [];
+            if (Number(s.is_nsfw) && !said.includes('18+')) said.push('18+');
+            if (said.length && !(typeof ovIsMine === 'function' && ovIsMine(s))) stage.setAttribute('data-ov-labels', said.join(' ')); else stage.removeAttribute('data-ov-labels');
             play.hidden = !now.stream;
             title.textContent = now.stream ? (now.stream.title || 'Live') : `${now.name || ''}`;
             if (now.name) open.href = channelPath();

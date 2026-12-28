@@ -288,7 +288,7 @@
         const stage = window.OvPopoutStage;
         if (!stage) return;
         const stream = (live || []).find((s) => Number(s.id) === Number(activeStreamId)) || null;
-        stage.update({ mode, name: channelName, slot: stream && pinnedSlot && Number(stream.id) === Number(pinnedStreamId) ? pinnedSlot : null, stream });
+        stage.update({ mode, name: channelName, slot: !stream ? null : pinnedSlot && Number(stream.id) === Number(pinnedStreamId) ? pinnedSlot : stream.managed_stream_slug || stream.managed_stream_id || null, stream });
     }
 
     // ── Settings: entirely the shared chat.js settings panel (toggleChatSettings) ──
