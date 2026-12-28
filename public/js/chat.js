@@ -1398,7 +1398,9 @@ function _renderHistoryOffscreen(chatEl, payload, widget = true, skipIds = null,
     // pages; mirroring 500 rows into it one by one cost as much as rendering the main chat).
     const forWidget = widget ? _fcwHistoryBuffer.slice(-200) : [];
     _fcwHistoryBuffer = null;
-    if (forWidget.length) _idle(() => { const prev = _loadingHistory; _loadingHistory = true; try { forWidget.forEach((m) => _fcwAddMessage(m)); } finally { _loadingHistory = prev; } });
+    // These rows were given to the reader of now: once somebody else is here (signed out before the browser was idle), they are not drawn.
+    const widgetGen = _fcwGen;
+    if (forWidget.length) _idle(() => { if (widgetGen !== _fcwGen) return; const prev = _loadingHistory; _loadingHistory = true; try { forWidget.forEach((m) => _fcwAddMessage(m)); } finally { _loadingHistory = prev; } });
     return staging;
 }
 const _idle = (fn) => (window.requestIdleCallback ? requestIdleCallback(fn, { timeout: 1200 }) : setTimeout(fn, 60));

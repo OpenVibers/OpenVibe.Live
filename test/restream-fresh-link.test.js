@@ -237,7 +237,7 @@ let server;
     toasts.length = 0;
     ws._wsConnectPlatform('youtube');
     popup.closed = true;
-    await poll(); await poll();
+    for (let i = 0; i < 40 && poll && !toasts.length; i++) { await poll(); await flush(); }
     assert.ok(toasts.some((t) => /closed before it finished/.test(t.msg)), JSON.stringify(toasts));
     const late = await startAndCallback(951);
     send(late);
