@@ -456,7 +456,11 @@ body.ov-nav-overlay .navbar.ovnav-top {
     background: color-mix(in srgb, var(--accent) 8%, transparent);
     color: var(--accent-light);
     font-weight: 600;
-    transition: all var(--ov-dur-2, 0.2s) var(--ov-ease-out, ease);
+    /* Only what its hover changes: with "all", a style worked out before the home's own sheet had come let its size, padding
+       and gap slide into place on the first paint, moving everything under it (test/home-first-paint-boxes-chrome.test.js). */
+    transition-property: color, background-color, border-color, transform;
+    transition-duration: var(--ov-dur-2, 0.2s);
+    transition-timing-function: var(--ov-ease-out, ease);
 }
 
 /* ── OpenVibeApp Popover ─────────────────────────────────────────── */
@@ -1683,6 +1687,7 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     border: 1px solid rgba(255,255,255,0.08);
     backdrop-filter: blur(6px);
 }
+.home-paste-snippet + .home-paste-icon { margin-right: 10px; }   /* in line with the label above it */
 .home-paste-info { min-width: 0; flex: 1; }
 .home-paste-preview {
     color: var(--text-muted); font-size: 0.8rem; margin-top: 8px;
@@ -2673,11 +2678,21 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 }
 /* Above the message, over the line before it, so its own words stay readable; the first message has none above. */
 .chat-msg:first-child > .chat-msg-actions { bottom: auto; top: calc(100% - 6px); }
+.chat-msg-hoverable { touch-action: pan-y; }
+.chat-msg-hoverable:focus-visible { outline: 2px solid var(--accent-light,var(--accent)); outline-offset: -2px; }
+.chat-stream-ev-row { position:relative; min-height:44px; }
+.chat-event-compact > .chat-msg-actions, .chat-stream-ev-row > .chat-msg-actions, .chat-deploy > .chat-msg-actions { top:0; bottom:auto; right:0; z-index:10; }
+.chat-event-compact > .chat-msg-actions, .chat-stream-ev-row > .chat-msg-actions, .chat-deploy > .chat-msg-actions { border:0; box-shadow:none; padding:0; }
+.chat-event-fold > summary { min-height:44px; padding:8px; cursor:pointer; border:1px solid var(--border); border-radius:9px; color:var(--text-primary); }
+.chat-event-fold > summary:focus-visible { outline:2px solid var(--accent); }
+.chat-event-quote { border:0; background:none; font:inherit; font-size:.75rem; max-width:100%; text-align:left; min-height:24px; }
+.chat-event-quote:focus-visible { outline:2px solid var(--accent); }
+html[data-ov-motion=off] .chat-msg-reply-flash { animation:none; outline:2px solid var(--accent); }
 .chat-msg-hoverable:hover > .chat-msg-actions,
 .chat-msg-hoverable:focus-within > .chat-msg-actions,
 .chat-msg-hoverable.is-acting > .chat-msg-actions { display: inline-flex; }
 .chat-msg-actions > button {
-    display: grid; place-items: center; width: 28px; height: 26px; padding: 0;
+    display: grid; place-items: center; width: 44px; height: 44px; padding: 0;
     border: 0; border-radius: 7px; background: transparent; color: var(--text-muted, #888);
     font-size: 0.78rem; line-height: 1; cursor: pointer;
     transition: color var(--ov-dur-2, 0.15s), background-color var(--ov-dur-2, 0.15s);
@@ -2691,7 +2706,7 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 @media (hover: none) {
     .chat-msg-hoverable:hover:not(.is-acting):not(:focus-within) > .chat-msg-actions { display: none; }
     .chat-msg-actions { right: 4px; border-radius: 12px; }
-    .chat-msg-actions > button { width: 44px; height: 40px; font-size: 0.95rem; border-radius: 9px; }
+    .chat-msg-actions > button { width: 44px; height: 44px; font-size: 0.95rem; border-radius: 9px; }
 }
 @media (hover: hover) { .chat-msg-hoverable:hover { background: color-mix(in srgb, var(--text-primary, #fff) 4%, transparent); border-radius: 6px; } }
 .chat-msg-hoverable.is-acting { background: color-mix(in srgb, var(--accent, #3b82f6) 9%, transparent); border-radius: 6px; }
@@ -2936,6 +2951,8 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 }
 .chat-new-msgs-indicator:hover { opacity: 0.85; }
 .chat-new-msgs-indicator i { font-size: 0.7rem; }
+/* While it shows, a list's Shared ov-scroll "Jump to the end" steps aside: one button back to the newest (chat.js). */
+.chat-new-below > .ovs-end { display: none; }
 
 /* ── Cross-feed messages (global/other streams in stream chat) ── */
 .chat-msg-crossfeed {
@@ -5290,6 +5307,7 @@ body.theme-light .btn-outline:hover {
 .rewards-coin-bal {
     font-size: 0.8rem; color: var(--text-muted);
 }
+.rewards-empty { grid-column: 1 / -1; margin: 0; padding: 18px 12px; text-align: center; color: var(--text-muted); }
 .rewards-grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 120px), 1fr));
     gap: 6px; padding: 8px;
@@ -10049,3 +10067,21 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
     padding: 6px 12px; gap: 7px; border-radius: 999px; font-size: 0.78rem; white-space: nowrap; animation-name: camDarkIn; }
 .camera-paused-note ~ .camera-dark-note { top: auto; }
 @keyframes camDarkIn { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } }
+
+/* Common timeline cards, a consistent left edge and a reserved 44px row (64 with art). */
+.chat-msg.chat-event-compact.chat-ev { box-sizing:border-box; min-height:44px; height:44px; margin:2px 0; padding:3px 6px; border-radius:10px; gap:6px; }
+.chat-msg.chat-event-compact.chat-event-picture { height:64px; min-height:64px; }
+.chat-msg.chat-event-compact .chat-ev-pic { width:82px; max-width:30%; flex:none; }
+.chat-msg.chat-event-compact .chat-ev-line { flex-wrap:nowrap; }
+.chat-msg.chat-event-compact .chat-ev-line b { flex:0 1 auto; }
+.chat-msg.chat-event-compact .chat-ev-body { min-width:0; }
+.chat-msg.chat-event-compact .chat-ev-title { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.chat-msg.chat-event-compact .chat-ev-meta { margin-left:auto; }
+.chat-msg.chat-event-compact .chat-ev-sub { margin-left:auto; font-size:.7rem; }
+.chat-msg.chat-event-compact .chat-ev-cta,.chat-msg.chat-event-compact .chat-ev-replay { border:0; background:transparent; color:var(--text-secondary); padding:0 4px; }
+.chat-msg.chat-event-compact .chat-ev-cta:hover,.chat-msg.chat-event-compact .chat-ev-replay:hover { background:var(--bg-card); }
+.chat-input-area .chat-reply-bar-content strong,.pc-input-area .chat-reply-bar-content strong { min-width:0; flex:0 1 auto; overflow:hidden; text-overflow:ellipsis; }
+.chat-reply-bar-close { min-width:44px; min-height:44px; }
+
+.chat-msg.chat-event-note { box-sizing:border-box; min-height:44px; padding:6px 9px; margin:2px 0; border:1px solid var(--border); border-radius:10px; align-content:center; color:var(--text-secondary); }
+.chat-msg.chat-event-note > .chat-msg-actions { top:0;bottom:auto;right:0;z-index:10;padding:0;border:0;box-shadow:none; }

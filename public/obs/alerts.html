@@ -23,7 +23,8 @@ body { --o: #4f7cff; --v: #8b5cf6; font-family: Inter, -apple-system, BlinkMacSy
 body[data-pos=bottom] .al-stage { top: auto; bottom: 3vw; }
 .al { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1.2vw; align-items: center; min-width: 26vw; max-width: 46vw;
     padding: 1.1vw 1.8vw 1.1vw 1.1vw; border-radius: 1.6vw; overflow: hidden; isolation: isolate;
-    background: color-mix(in srgb, var(--bg-card, #111827) 88%, transparent); border: 1px solid color-mix(in srgb, var(--accent, var(--o)) 40%, transparent);
+    /* Solid: at 88 % the stream showed through, and over a black frame Paper's amount (.al-what em) read 4.2:1 (Design's overlay lint). */
+    background: var(--bg-card, #111827); border: 1px solid color-mix(in srgb, var(--accent, var(--o)) 40%, transparent);
     box-shadow: 0 1.4vw 3.6vw -1vw rgba(0,0,0,.55), 0 0 0 .3vw color-mix(in srgb, var(--accent, var(--o)) 14%, transparent);
     animation: alIn var(--ov-dur-4, .7s) var(--ov-ease-spring, cubic-bezier(.34,1.56,.64,1)) both; }
 .al.is-out { animation: alOut var(--ov-dur-4, .45s) var(--ov-ease-out, cubic-bezier(.65,0,.35,1)) both; }

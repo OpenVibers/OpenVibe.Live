@@ -11,11 +11,13 @@
  *                         Media did not answer: show nothing. `audiences` is what Media says each stream's recordings are
  *                         now (the strictest of its parts), for readers Live lets in by link or by name.
  *   overviewFor(userId) → the stored AI overview of the person, or null while it may still tell of a stream that is hidden now
+ *   overviewShown(userId) → overviewFor, or null too when the streamer set their AI overview to hide (hidesOverview)
  *   isHidden(streamId)  → true when nothing of that stream may be shown to everybody (also when it cannot be known)
  *
  * Hidden: its slot is unlisted (migration 0078), live or over; the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
  * is gone. A stream that never had a recording is as public as it was, and one that is live now is being watched.
- * Answers are kept 60 s per person (a `fresh` ask, for a reader let in by link or by name, neither uses nor keeps one). When Media does not answer, the person's streams tell nothing until it does: an
+ * Answers are kept 60 s per person (a `fresh` ask, for a reader let in by link or by name, neither uses nor keeps one), and
+ * dropped at once when Live hears that one of the person's recordings changed who may see it (forgetRecording). When Media does not answer, the person's streams tell nothing until it does: an
  * older answer is not served again, since a recording may have gone private since (2026-12-23 review).
  */
 const db = require('../db/database');
@@ -65,7 +67,7 @@ async function read(userId) {
         if (row.replay_removed_at || !open.has(Number(row.vod_id))) narrow(Number(row.id), 'private');
     }
     for (const row of await db.all('SELECT id FROM streams WHERE user_id = ? AND is_live = 1', [userId])) { hidden.delete(Number(row.id)); audiences.delete(Number(row.id)); }
-    for (const row of await db.all('SELECT s.id FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ? AND (s.kept_unlisted OR COALESCE(ms.unlisted, false))', [userId])) hidden.add(Number(row.id));
+    for (const row of await db.all(`SELECT s.id FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ? AND (s.kept_unlisted OR COALESCE(${db.hiddenSlotSql('ms')}, false))`, [userId])) hidden.add(Number(row.id));
     return { hidden, audiences };
 }
 
@@ -135,14 +137,30 @@ async function overviewFor(userId) {
     return null;
 }
 
+/** The streamer's channel row says their AI overview is hidden: either switch the channel settings write. */
+const hidesOverview = (ch) => !!ch && (ch.ai_overview_pref === 'hide' || Number(ch.hide_ai_overview) > 0);
+
 /**
- * Express: a picture under /data/ai-moments/<stream>/<offset>.jpg leaves with its stream. Only that exact shape passes:
- * the static server after it decodes the path and resolves `..` inside its root, so `/71/../72/20.jpg` (or `%2e%2e`,
- * `%2f`) would be checked as stream 71 and serve stream 72's picture (2026-12-23 review). Every frame is named so
- * (ai/stream-memory-job.js), so nothing else is ever served here.
+ * The overview a public reader may show of this person: overviewFor's, and nothing when the streamer hid it. The switch
+ * is read after overviewFor's wait on Media, so one flipped meanwhile still counts; a read that fails throws (never "shown").
  */
+async function overviewShown(userId) {
+    const row = await overviewFor(userId);
+    if (!row) return null;
+    const ch = await db.get('SELECT ai_overview_pref, hide_ai_overview FROM channels WHERE user_id = ?', [userId]);
+    return hidesOverview(ch) ? null : row;
+}
+
+/**
+ * Express: a picture under /data/ai-moments/<stream>/<file> leaves with its stream. Only the two exact names a frame
+ * has pass: <offset>.jpg (older moments) and <offset>-<uuid>.jpg (ai/stream-memory-job.js names each capture so, one
+ * file per capture). The static server after it decodes the path and resolves `..` inside its root, so `/71/../72/20.jpg`
+ * (or `%2e%2e`, `%2f`) would be checked as stream 71 and serve stream 72's picture (2026-12-23 review); neither name
+ * holds a dot, a slash or a percent sign, so nothing else is ever served here.
+ */
+const PICTURE = /^\/(\d+)\/\d+(?:-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jpg$/;
 async function pictureGate(req, res, next) {
-    const m = /^\/(\d+)\/\d+\.jpg$/.exec(req.path);
+    const m = PICTURE.exec(req.path);
     if (m && !(await isHidden(m[1]).catch(() => true))) return next();
     res.set('Cache-Control', 'no-store');
     return res.status(404).end();
@@ -151,4 +169,22 @@ async function pictureGate(req, res, next) {
 /** A person's streams changed who may see them (the unlisted switch): the next reader asks again. */
 const forget = (userId) => { kept.delete(Number(userId)); };
 
-module.exports = { forUser, isHidden, overviewFor, pictureGate, forget, _reset: () => { kept.clear(); askedAgain.clear(); } };
+/**
+ * A recording changed who may see it (rundown/visibility.js noteVodChange: Media's event, Live's own pages, an agent
+ * stream made private): its owner's kept answer goes, so a moment's picture, transcript or overview of that stream is
+ * not served for up to 60 s more on the old answer (#1655 review of c4a19b70, point 6). The owner is the stream's, else
+ * the one of the stream whose part the recording is; when neither can be read, every kept answer goes (never "nobody").
+ */
+async function forgetRecording(vodId, streamId) {
+    let uid = null;
+    try {
+        const sid = idOf(streamId), vid = idOf(vodId);
+        const row = (sid && await db.get('SELECT user_id FROM streams WHERE id = ?', [sid]))
+            || (vid && await db.get(`SELECT s.user_id FROM stream_history h JOIN streams s ON s.id = h.stream_id
+                WHERE h.kind = 'part' AND h.vod_id = ? LIMIT 1`, [vid]));
+        uid = row ? idOf(row.user_id) : null;
+    } catch { uid = null; }
+    if (uid) kept.delete(uid); else kept.clear();
+}
+
+module.exports = { forUser, isHidden, overviewFor, overviewShown, hidesOverview, pictureGate, forget, forgetRecording, _reset: () => { kept.clear(); askedAgain.clear(); } };

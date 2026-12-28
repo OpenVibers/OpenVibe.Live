@@ -47,7 +47,7 @@ const css = fs.readFileSync(path.join(root, 'public/css/style.css'), 'utf8');
     // ── A new announcement carries the recording's picture (Media's own address only) ──
     const { createVodNotify } = require('../server/media-proxy/vod-notify');
     const sent = [];
-    const vn = createVodNotify({ db: { getStreamById: async () => ({ id: 5, user_id: 1, title: 'T', is_live: 0 }), getUserById: async () => ({ username: 'alex' }) },
+    const vn = createVodNotify({ db: { getStreamById: async () => ({ id: 5, user_id: 1, title: 'T', is_live: 0 }), getUserById: async () => ({ username: 'alex' }), isStreamUnlisted: async () => false },
         recordingOf: async (id) => ({ id: Number(id), status: 'ready', visibility: 'public', is_public: true, is_recording: false, duration_seconds: 600 }),
         partCountOf: async () => 1,
         deliver: async (b) => { sent.push(b); return 1; }, now: () => t, log: { warn() {} } });
@@ -74,7 +74,7 @@ const css = fs.readFileSync(path.join(root, 'public/css/style.css'), 'utf8');
 
     // ── The deploy card: Reload, an icon button; a line saying what the run brings ──
     assert.ok(!/>Reload to update</.test(chat), 'no "Reload to update" button');
-    assert.ok(/class="chat-deploy-reload"[^>]*><i class="fa-solid fa-rotate-right" aria-hidden="true"><\/i><span>Reload<\/span><\/button>/.test(chat), 'Reload with its icon');
+    assert.ok(chat.includes("_chatActionBtn('chat-deploy-reload','fa-rotate-right','Reload')") && chat.includes("reload.append(make('span','','Reload'))"), 'Reload with its icon, built as DOM');
     assert.ok(/function _deploySummary\(el, commits\)/.test(chat) && /\/api\/updates\/summary\?c=/.test(chat), 'the card asks for its line');
     const index = fs.readFileSync(path.join(root, 'server/index.js'), 'utf8');
     assert.ok(/app\.use\('\/api\/updates', require\('\.\/chat\/deploy-summary'\)\.router\);/.test(index), 'the line is served');

@@ -161,6 +161,9 @@ ws.on('message', (data) => {
 });
 ```
 
+The [Chat section of the API docs](https://openvibe.live/documentation#docs-chat) has a complete bot in Node.js and in
+Python, and every message a bot sends and gets.
+
 ## Security Notes
 
 - Treat API tokens like passwords — never commit them to source control

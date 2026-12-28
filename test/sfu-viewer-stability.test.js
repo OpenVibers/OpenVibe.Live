@@ -211,7 +211,7 @@ assert.ok(
 // page reload. test/viewer-health.test.js drives the ladder itself; here, the player wires each step.
 assert.ok(/OVViewerHealth\.createMonitor\(/.test(playerSrc), 'the player runs the viewer-health monitor');
 assert.ok(/sendPlayerSignal\(\{ type: 'sfu-viewer-restart' \}\)/.test(playerSrc), 'step 2 restarts the receive transport');
-assert.ok(/rebuild: \(\) => \{[\s\S]{0,900}initWebRTC\(stream\)/.test(playerSrc), 'step 3 rebuilds the viewer session');
+assert.ok(/rebuild: \(\) => \{[\s\S]{0,900}initWebRTC\(stream[,)]/.test(playerSrc), 'step 3 rebuilds the viewer session');
 assert.ok(!/location\.reload\(/.test(playerSrc.slice(playerSrc.indexOf('createMonitor('), playerSrc.indexOf('createMonitor(') + 4000)), 'never a page reload');
 assert.ok(
     playerSrc.includes('player._sfuFrozenInterval = null') &&

@@ -4,7 +4,7 @@
 // or media restrictions. Standalone documents only: applying this to the SPA would break in-app routes
 // and their lazy fragments. Keep the WHIP publisher a downloadable, single-file example; the one exact
 // checked-in script is pinned here and in the rendered-document test (never hash arbitrary response HTML).
-const CAPTURE_SCRIPT = "'sha256-m/7svLoEMulMJKuWy0p1XGFw7QraxyvIF9M91cHGuws='";
+const CAPTURE_SCRIPT = "'sha256-dWXzzl4nApGpwVpDa5XpwuBRZqn5xq+3L9q2ETRkkoo='";
 const ANALYTICS = 'https://static.cloudflareinsights.com';
 const EMBED_PLAYER = "'wasm-unsafe-eval' https://cdn.jsdelivr.net";
 const SCRIPTS = new Map([

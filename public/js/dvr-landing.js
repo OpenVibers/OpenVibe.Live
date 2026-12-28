@@ -2,8 +2,8 @@
    OpenVibe.Live — where a live rewind seek really lands (plan card 48, MEDIA-04). The bar moving proves nothing until
    the video shows a frame there. Off by default: public/js/stream-player.js loads this file only when the browser has
    localStorage ov_dvr_landing=1, and then arms it just before it sends the video somewhere (switchToDVR, a nudge within
-   a part). The measuring itself is Shared's OpenVibeTimeline.measureLanding; until the pinned Shared has it, nothing
-   happens.
+   a part). The measuring itself is Shared's OpenVibeTimeline.measureLanding (pinned since Shared 4.493.0), fetched as
+   soon as this file loads so the first seek is measured too; without it, nothing happens.
 
      plan(model, part, local, originMs)
          what a seek to a part's own time `local` is measured against, on the wall clock (originMs, the verified stream
@@ -80,6 +80,12 @@
     }
 
     function pending() { return !!waiting; }
+
+    // This file loads only with the switch on: fetch Shared's ov-timeline now, not at the first seek, or that seek (the
+    // one from live, with the coldest start) is never measured on a stream with no frame index.
+    if (!root.OpenVibeTimeline && typeof root._ensureOvTimeline === 'function') {
+        try { root._ensureOvTimeline(); } catch { /* the seek still plays; arm() asks again */ }
+    }
 
     return { plan, arm, cancel, pending };
 });

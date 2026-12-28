@@ -13,7 +13,8 @@
  * Seeks at 25, 50, 75 and 95% of the bar and near live: the first shown frame is measured once, on the wall clock, as
  * ok / off (outside 500 ms) / gap (in the reconnect). Near live with the recording keeping up goes live: nothing to
  * measure. A newer seek replaces one still waiting; going live cancels it. Off unless localStorage ov_dvr_landing=1 (the
- * file is not even loaded), and nothing breaks while the pinned Shared has no measureLanding yet.
+ * file is not even loaded); once loaded it fetches Shared's ov-timeline at once, so the first seek is measured too, and
+ * nothing breaks while ov-timeline is not there.
  *
  *   node test/player-dvr-landing.test.js
  */
@@ -39,30 +40,9 @@ function extract(name) {
     throw new Error('unbalanced ' + name);
 }
 
-// Shared's measureLanding (OpenVibe.Shared #996) when the pinned release has it; until then a stand-in with its
-// contract: armed before the seek, the first frame shown once the seek is done, base + mediaTime on the wall clock.
-let measureLanding = require('openvibe-shared/ov-timeline').measureLanding;
-if (typeof measureLanding !== 'function') {
-    measureLanding = (video, { target, base = 0, seg = null, toleranceMs = 500, timeoutMs = 8000, onResult } = {}) => {
-        let done = false, started = false;
-        const onSeeking = () => { started = true; };
-        const stop = () => { done = true; clearTimeout(timer); video.removeEventListener('seeking', onSeeking); };
-        const timer = setTimeout(() => { if (!done) { stop(); onResult({ target, landed: null, errorMs: null, within: false, status: 'none', how: null, gap: null }); } }, timeoutMs);
-        video.addEventListener('seeking', onSeeking);
-        const onFrame = (_t, meta) => {
-            if (done) return;
-            if (!started || video.seeking) { video.requestVideoFrameCallback(onFrame); return; }
-            stop();
-            const landed = base + meta.mediaTime * 1000;
-            const errorMs = Math.round(landed - target);
-            const inRange = !seg || seg.ranges.some((r) => landed >= r.from && landed <= r.to);
-            const gap = (seg && seg.gaps.find((g) => landed >= g.from && landed < g.to)) || null;
-            onResult({ target, landed, errorMs, within: Math.abs(errorMs) <= toleranceMs, status: !inRange ? 'gap' : Math.abs(errorMs) <= toleranceMs ? 'ok' : 'off', how: 'frame', tookMs: 0, gap });
-        };
-        video.requestVideoFrameCallback(onFrame);
-        return () => stop();
-    };
-}
+// Shared's own measureLanding (OpenVibe.Shared #996, pinned since 4.493.0): no stand-in, the real one measures here.
+const { measureLanding } = require('openvibe-shared/ov-timeline');
+assert.strictEqual(typeof measureLanding, 'function', 'the pinned Shared has measureLanding');
 
 // An inert video element: setting currentTime starts a seek; show(mediaTime) is the decoder presenting a frame.
 function makeVideo() {
@@ -233,7 +213,20 @@ for (const f of [0.25, 0.5, 0.75, 0.95]) {
 set(file);
 assert.deepStrictEqual(seekAt(0.999).step, ['live'], 'near live goes live');
 
-// ── The pinned Shared has no measureLanding yet: the seek plays as before, and ov-timeline is asked for. ──
+// ── Loaded with no ov-timeline on the page (a stream with no frame index): it is fetched at once, not at the first
+//    seek, which it would then miss. With ov-timeline already there, it is not fetched again. ──
+const fresh = (OpenVibeTimeline) => {
+    const c = { console, setTimeout, clearTimeout, fetched: 0, OpenVibeTimeline };
+    c._ensureOvTimeline = () => { c.fetched++; };
+    vm.createContext(c);
+    vm.runInContext(fs.readFileSync(path.join(root, 'public', 'js', 'dvr-landing.js'), 'utf8'), c);
+    assert.strictEqual(typeof c.OVDvrLanding, 'object');
+    return c.fetched;
+};
+assert.strictEqual(fresh(undefined), 1, 'ov-timeline is fetched as soon as the file loads');
+assert.strictEqual(fresh({ measureLanding }), 0, 'and not when it is there already');
+
+// ── ov-timeline is not there yet: the seek plays as before, and ov-timeline is asked for. ──
 ctx.OpenVibeTimeline = {};
 set(rec);
 live = 1992.4;

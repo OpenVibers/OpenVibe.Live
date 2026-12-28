@@ -209,7 +209,7 @@ console.error = () => {};
     const opens = player.match(/openClipTrimEditor\([^)]*\)/g) || [];
     assert.ok(opens.length >= 3 && opens.every((c) => /openClipTrimEditor\([\w.]+, (by|cut\.account)\)/.test(c)), `the editor is opened with its initiator: ${opens}`);
     assert.ok(/const by = [^\n]*currentUser\.id[^\n]*\n\s*try \{[^]*?_serverLiveClipAttempt\(false, by\)[^]*?_clientLiveClip\(by\)/.test(player)
-        && /_followClipCut\(clipId, clip\.job_id, by\)/.test(player) && /follow\(clipId, jobId, _clipCutHandlers, undefined, by\)/.test(player),
+        && /_followClipCut\(clipId, jobId, by, pending\)/.test(player) && /follow\(clipId, jobId, _clipCutHandlers, undefined, by, \{ pending: !!pending \}\)/.test(player),
         'the initiator is taken at the press and kept with the cut');
 
     // The studio's Clip button (createBroadcastClip): account 7 presses it and the page is 8's when the answer comes. The cut is

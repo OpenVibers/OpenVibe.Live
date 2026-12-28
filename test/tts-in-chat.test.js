@@ -15,8 +15,9 @@ const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 
 const chat = read('public/js/chat.js');
-// The main socket's tts case adds the line before it decides whether this tab speaks.
-const ttsCase = /case 'tts':\n\s*\/\/ Shown as a chat line too[^\n]*\n\s*addChatMessage\(\{ \.\.\.msg, type: 'chat', message_type: 'tts' \}\);\n\s*\/\/ Legacy browser-side TTS/.exec(chat);
+// The main socket's tts case adds the line before it decides whether this tab speaks (after it drops a line already
+// past its expiry, which is neither shown nor spoken: plan card 44, CHAT-UX-02).
+const ttsCase = /case 'tts':\n\s*if \(_chatLineExpired\(msg\)\) break;\n\s*\/\/ Shown as a chat line too[^\n]*\n\s*addChatMessage\(\{ \.\.\.msg, type: 'chat', message_type: 'tts' \}\);\n\s*\/\/ Legacy browser-side TTS/.exec(chat);
 assert.ok(ttsCase, "the main socket's tts case shows the message in chat first");
 assert.strictEqual(chat.split("addChatMessage({ ...msg, type: 'chat', message_type: 'tts' })").length - 1, 1, 'once (the broadcast page\'s background socket does not add a second line)');
 assert.ok(chat.includes(`if (msg.message_type === 'tts') text = \`<span class="chat-tts-tag" title="Read aloud (/tts)"><i class="fa-solid fa-volume-high"></i> TTS</span> \${text}\`;`), 'tagged TTS');

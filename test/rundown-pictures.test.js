@@ -138,7 +138,7 @@ assert.strictEqual(imageCalls[0].maxCostUsd, 5, 'the month cap is left as the ce
 assert.ok(/apologies/i.test(imageCalls[0].prompt), 'the episode title is in the prompt');
 assert.ok(/thick ink lines/i.test(imageCalls[0].prompt), 'the style line is in the prompt');
 assert.ok(/no real person/i.test(imageCalls[0].prompt) && /no minors/i.test(imageCalls[0].prompt), 'the hard rules are in the prompt');
-assert.ok(/^rundown-picture:v2:\d+:1$/.test(imageCalls[0].idempotencyKey), 'an idempotency key is sent, never one of the 12-10 keys AI keeps failed runs under');
+assert.ok(/^rundown-picture:v3:\d+:[0-9a-f]{12}$/.test(imageCalls[0].idempotencyKey), 'an idempotency key is sent, a new one per piece of work (AI keeps failed runs under a key for good): ' + imageCalls[0].idempotencyKey);
 assert.strictEqual(uploads.length, 1, 'the picture goes through Media');
 assert.ok(uploads[0].size > 500, 'the 1×1 answer is resized to a real JPEG');
 const row = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [s1]);
@@ -292,6 +292,388 @@ setRun();
     setRun();
     assert.ok(pictures.MODEL_RE.test('@cf/black-forest-labs/flux-1-schnell'), 'a Workers AI id is a model');
     await settings({ enabled: true, model: 'openai/gpt-image-1-mini', size: '1536x1024', style: 'thick ink lines and flat colour', monthly_cap_usd: 5 });
+}
+
+// ── AI-ROUTE-02: the network route's own outcome is the receipt, never "the network route" or the pinned model ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    const auto = async (word, runAnswer) => {
+        await settings({ model: 'auto' });
+        const id = await stream(`Route ${word}`);
+        await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, word), []);
+        setRun(async () => runAnswer);
+        const o = await pictures.tick({ force: true, streamId: id });
+        return { o, row: await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]) };
+    };
+    // A provider refusal on the route is final and says so (it was retried four times as "the network route").
+    let t = await auto('refusal', { id: 'run_ref', status: 'failed', error: { code: 'provider.http', detail: 'Your request was rejected by the safety system.' } });
+    assert.strictEqual(t.o.status, 'refused', 'a refusal on the route is final');
+    assert.ok(/safety system/.test(t.row.error) && !/the network route/.test(t.row.error), 'the refusal itself is the receipt: ' + t.row.error);
+    // The route's daily allowance waits for tomorrow and spends no try.
+    t = await auto('allowance', { id: 'run_day', status: 'failed', error: { code: 'provider.http', detail: 'you have used up your daily free allocation of 10,000 neurons' } });
+    assert.deepStrictEqual([t.o.status, Number(t.row.attempts)], ['tomorrow', 0], 'a daily allowance is waited out');
+    // The stub provider and a blank answer are not pictures, and say which they were.
+    t = await auto('stub', { id: 'run_stub', status: 'succeeded', synthetic: true, output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0 } });
+    assert.deepStrictEqual([t.o.status, /stub/.test(t.row.error)], ['retry', true], 'a test-only answer is no picture: ' + t.row.error);
+    t = await auto('blank', { id: 'run_blank', status: 'succeeded', output: { images: [] }, usage: { cost_usd: 0 } });
+    assert.deepStrictEqual([t.o.status, /no image/.test(t.row.error)], ['retry', true], 'a blank answer is no picture: ' + t.row.error);
+    t = await auto('silence', null);
+    assert.ok(/did not answer/.test(t.row.error), 'no answer at all says so: ' + t.row.error);
+    // A pinned model that is gone, and a route that does not name its model: the row never claims the pinned one.
+    await settings({ model: 'openai/gpt-image-1-mini' });
+    const id = await stream('Route pinned');
+    await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, 'pinned'), []);
+    setImage(async () => ({ ok: false, status: 404, code: 'ai.model_not_found', detail: 'model not found' }));
+    setRun(async () => ({ id: 'run_np', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0 } }));
+    t = { o: await pictures.tick({ force: true, streamId: id }), row: await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]) };
+    assert.strictEqual(t.o.status, 'done');
+    assert.ok(!/gpt-image-1-mini/.test(t.row.model), 'the pinned model did not make it: ' + t.row.model);
+    assert.ok(/^auto/.test(t.row.model), 'the network route did: ' + t.row.model);
+    setRun();
+    art.framesOf = realFramesOf;
+}
+
+// ── AI-ROUTE-02 review (1): a refusal by its code is final whatever it says and wherever it comes from; a spent
+//    allowance is waited out by its status, never counted as a try ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    const one = async (word, model) => {
+        await settings({ model });
+        const id = await stream(`Typed ${word}`);
+        await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, word), []);
+        resetCalls();
+        const o = await pictures.tick({ force: true, streamId: id });
+        return { id, o, row: await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]) };
+    };
+    // OpenVibe.AI's floor refuses the named ask with its code and a rule, no safety words: final, no second route.
+    setImage(async () => ({ ok: false, status: 503, code: 'policy.floor_refused', detail: '{"rule":"non_consensual"}' }));
+    let t = await one('floor', 'openai/gpt-image-1-mini');
+    assert.deepStrictEqual([t.o.status, runCalls.length], ['refused', 0], 'a typed refusal is final and never asked of another route');
+    assert.ok(/policy\.floor_refused 503/.test(t.row.error), 'the code and status are kept: ' + t.row.error);
+    // AI's image route answers a provider's safety refusal as 503 provider.http: not a missing route to fall back from.
+    setImage(async () => ({ ok: false, status: 503, code: 'provider.http', detail: 'Your request was rejected by the safety system.' }));
+    t = await one('safety503', 'openai/gpt-image-1-mini');
+    assert.deepStrictEqual([t.o.status, runCalls.length], ['refused', 0], 'a refusal at 503 is not dodged through the network route');
+    // The network route's run refused by the floor, no safety words.
+    setRun(async () => ({ id: 'run_floor', status: 'failed', error: { code: 'policy.floor_refused', detail: '{"rule":"minors"}' } }));
+    t = await one('routefloor', 'auto');
+    assert.strictEqual(t.o.status, 'refused', 'a typed refusal on the route is final');
+    // The route could not be asked: a 429 with Retry-After is waited out, the try not counted.
+    setRun(async () => ({ id: null, status: 'unanswered', phase: 'create', in_flight: false, error: { status: 429, code: 'rate.limited', detail: 'too many images', retry_after_seconds: 1800 } }));
+    t = await one('ratelimit', 'auto');
+    assert.deepStrictEqual([t.o.status, Number(t.row.attempts), t.row.status], ['wait', 0, 'pending'], 'a 429 is a wait, not a try: ' + t.row.error);
+    assert.ok(Date.parse(`${String(t.row.next_attempt_at).replace(' ', 'T')}Z`) >= Date.now() + 29 * 60e3, 'Retry-After is kept');
+    assert.ok(/rate\.limited 429/.test(t.row.error), t.row.error);
+    // The classification is by code and status first.
+    const kindOf = pictures._test.kindOf;
+    assert.strictEqual(kindOf({ status: 0, code: 'policy.floor_refused', detail: '' }), 'refused');
+    assert.strictEqual(kindOf({ status: 0, code: 'ai.timeout', detail: 'was rejected', in_flight: true }), 'in_flight', 'work still running is never judged by its words');
+    assert.strictEqual(kindOf({ status: 0, code: 'ai.unreachable', detail: 'connection blocked' }), 'retry', 'no answer is not a refusal');
+    setRun();
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0 }));
+}
+
+// ── AI-ROUTE-02 review (2): work still running keeps its key and spends no try; a key whose work ended is never asked
+//    again; a result that comes back after a remake or a rewrite never lands on the newer row ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    await settings({ model: 'auto' });
+    // The route's run is still running after its wait: five turns ask the same run again, none is a try.
+    const id = await stream('Still running');
+    await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, 'running'), []);
+    setRun(async () => ({ id: 'run_slow', status: 'running' }));
+    resetCalls();
+    for (let i = 0; i < 5; i++) {
+        const o = await pictures.tick({ force: true, streamId: id });
+        assert.strictEqual(o.status, 'in_flight', 'still running is a wait');
+    }
+    let row = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]);
+    assert.deepStrictEqual([row.status, Number(row.attempts)], ['pending', 0], 'work still running never uses up the tries');
+    assert.strictEqual(new Set(runCalls.map((c) => c.opts.idempotencyKey)).size, 1, 'the same work, under the same key, every time');
+    assert.ok(runCalls.every((c) => c.opts.explain === true), 'the route is asked for its own reason');
+    // A poll that failed after the run was made is the same work too.
+    setRun(async () => ({ id: 'run_slow', status: 'unanswered', phase: 'poll', in_flight: true, error: { status: 0, code: 'ai.unreachable', detail: 'socket hang up' } }));
+    assert.strictEqual((await pictures.tick({ force: true, streamId: id })).status, 'in_flight');
+    // An owner's remake waits for it: the running work is the row's until it ends.
+    await assert.rejects(pictures.remake(id), (e) => e.status === 409, 'no remake over work still running');
+    // Running for over an hour: a counted try, but its end is still not known, so the key stays and the next try asks
+    // the same work again (review C1: a new key now could buy a second picture while the first may still be paid).
+    const slowKey = row.idem_key;
+    await db.run("UPDATE rundown_pictures SET inflight_since = '2000-01-01 00:00:00' WHERE stream_id = ?", [id]);
+    setRun(async () => ({ id: 'run_slow', status: 'running' }));
+    assert.strictEqual((await pictures.tick({ force: true, streamId: id })).status, 'retry');
+    row = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]);
+    assert.deepStrictEqual([Number(row.attempts), row.idem_key, row.inflight_since], [1, slowKey, '2000-01-01 00:00:00'], 'counted, and its key kept while its end is unknown');
+    // The run ends at last, failed, and AI reports what it cost: that is what is counted, and its key is let go.
+    const beforeEnd = (await pictures.spend()).usd;
+    setRun(async () => ({ id: 'run_slow', status: 'failed', error: { code: 'provider.http', detail: 'the provider broke' }, usage: { cost_usd: 0.03 } }));
+    resetCalls();
+    assert.strictEqual((await pictures.tick({ force: true, streamId: id })).status, 'retry');
+    assert.strictEqual(runCalls[0].opts.idempotencyKey, slowKey, 'the same work was asked, never new work');
+    row = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]);
+    assert.deepStrictEqual([Number(row.attempts), row.idem_key], [2, null], 'ended: counted, its key let go');
+    const slowCharge = await db.get('SELECT * FROM rundown_picture_charges WHERE idem_key = ?', [slowKey.replace(/-default$/, '')]);
+    assert.deepStrictEqual([slowCharge.basis, Number(slowCharge.cost_usd)], ['measured', 0.03], 'what a failed run reported it cost is counted');
+    assert.ok(Math.abs((await pictures.spend()).usd - (beforeEnd - Number(slowCharge.ceiling_usd) + 0.03)) < 1e-9, 'its booking at the ceiling became what AI measured');
+
+    // A confirmed failure is never replayed: each try after it, and the art upgrade after frames alone, is new work.
+    await settings({ model: 'openai/gpt-image-1-mini' });
+    const id2 = await stream('Failed then new');
+    await pictures.ensure({ id: id2, user_id: goose }, { id: goose }, await writeEpisode(id2, 'replay'), []);
+    setImage(async () => ({ ok: false, status: 500, code: 'internal', detail: 'the provider broke' }));
+    setRun(async () => null);
+    resetCalls();
+    await pictures.tick({ force: true, streamId: id2 });
+    await pictures.tick({ force: true, streamId: id2 });
+    setFrames({ state: 'ready', frames: someFrames, times: [60, 300, 900, 1500] });
+    assert.strictEqual((await pictures.tick({ force: true, streamId: id2 })).status, 'done', 'frames alone make the picture');
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'flux', cost_usd: 0 }));
+    const up = await pictures.tick({ force: true, streamId: id2 });
+    assert.deepStrictEqual([up.upgrade, up.art], [true, true]);
+    const keys = imageCalls.map((c) => c.idempotencyKey);
+    assert.strictEqual(keys.length, 4);
+    assert.strictEqual(new Set(keys).size, 4, 'no ended key is asked again: ' + keys.join(', '));
+    setFrames({ state: 'none', why: 'no recording' });
+
+    // The desk rewrites the episode while its picture is being made: the old result never lands on the new row.
+    const id3 = await stream('Rewritten mid-picture');
+    const ep3 = await writeEpisode(id3, 'rewrite');
+    await pictures.ensure({ id: id3, user_id: goose }, { id: goose }, ep3, []);
+    const before = (await pictures.spend()).usd;
+    setImage(async () => {
+        await db.run('DELETE FROM rundown_pictures WHERE stream_id = ?', [id3]);
+        await pictures.ensure({ id: id3, user_id: goose }, { id: goose }, ep3, []);
+        return { ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0.25, run_id: 'run_stale' };
+    });
+    let o = await pictures.tick({ force: true, streamId: id3 });
+    assert.strictEqual(o.status, 'fenced', 'the stale result is fenced');
+    row = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id3]);
+    assert.deepStrictEqual([row.status, row.media_url], ['pending', null], 'the new row is untouched');
+    assert.ok(Math.abs((await pictures.spend()).usd - before - 0.25) < 1e-9, 'what the stale work cost is still counted');
+    // An owner's remake while the named ask is out: refused, and the picture that was asked for lands.
+    let remakeErr = null;
+    setImage(async () => {
+        remakeErr = await pictures.remake(id3).then(() => null, (e) => e);
+        return { ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0 };
+    });
+    o = await pictures.tick({ force: true, streamId: id3 });
+    assert.strictEqual(remakeErr && remakeErr.status, 409, 'a remake waits for the work under way');
+    assert.strictEqual(o.status, 'done');
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0.04, run_id: 'run_pic_1' }));
+    setRun();
+    art.framesOf = realFramesOf;
+}
+
+// ── AI-ROUTE-02 review (3): the network route gets what is left of the cap; paid work is counted once, stored or not;
+//    a cap wait is not one of an upgrade's tries ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    await settings({ model: 'auto', monthly_cap_usd: 5 });
+    const id = await stream('Auto under the cap');
+    await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, 'capleft'), []);
+    const spent = (await pictures.spend()).usd;
+    setRun(async () => ({ id: 'run_cap', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0.01 } }));
+    resetCalls();
+    assert.strictEqual((await pictures.tick({ force: true, streamId: id })).status, 'done');
+    assert.ok(Math.abs(runCalls[0].input.max_cost_usd - (5 - spent)) < 1e-9, 'the route is asked within what is left: ' + runCalls[0].input.max_cost_usd);
+
+    // Paid, then Media fails every time: still not stored, and it was paid for once.
+    await settings({ model: 'openai/gpt-image-1-mini' });
+    const id2 = await stream('Paid, never stored');
+    await pictures.ensure({ id: id2, user_id: goose }, { id: goose }, await writeEpisode(id2, 'paidlost'), []);
+    const before = (await pictures.spend()).usd;
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0.5, run_id: 'run_paid' }));
+    const realUpload = media.uploadFile;
+    media.uploadFile = async () => { throw new Error('Media is down'); };
+    resetCalls();
+    for (let i = 0; i < 4; i++) await pictures.tick({ force: true, streamId: id2 });
+    media.uploadFile = realUpload;
+    const r2 = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id2]);
+    assert.deepStrictEqual([r2.status, Number(r2.attempts), r2.media_url], ['pending', 4, null], 'not stored');
+    assert.strictEqual(new Set(imageCalls.map((c) => c.idempotencyKey)).size, 1, 'the paid work is asked again, never bought again');
+    assert.ok(Math.abs((await pictures.spend()).usd - before - 0.5) < 1e-9, 'counted against the cap once: ' + ((await pictures.spend()).usd - before));
+    assert.strictEqual(Number(r2.cost_usd), 0.5);
+
+    // A frames picture whose art is due while the cap is reached: the wait is not a try, whatever how many turns.
+    setFrames({ state: 'ready', frames: someFrames, times: [60, 300, 900, 1500] });
+    setImage(async () => ({ ok: false, status: 404, code: 'route.unavailable', detail: 'no route default.image' }));
+    setRun(async () => null);
+    const id3 = await stream('Frames at the cap');
+    await pictures.ensure({ id: id3, user_id: goose }, { id: goose }, await writeEpisode(id3, 'capframes'), []);
+    assert.strictEqual((await pictures.tick({ force: true, streamId: id3 })).status, 'done');
+    await settings({ monthly_cap_usd: (await pictures.spend()).usd });
+    resetCalls();
+    for (let i = 0; i < pictures._test.MAX_ART_ATTEMPTS + 1; i++) {
+        const o = await pictures.tick({ force: true, streamId: id3 });
+        assert.deepStrictEqual([o.upgrade, o.status], [true, 'cap'], 'a cap wait');
+    }
+    const r3 = await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id3]);
+    assert.strictEqual(imageCalls.length, 0, 'nothing is asked at the cap');
+    assert.deepStrictEqual([r3.status, Number(r3.attempts)], ['done', 0], 'no try spent waiting for the cap');
+    assert.ok(/^art: /.test(r3.error), 'still waiting for its art: ' + r3.error);
+    assert.ok(String(r3.next_attempt_at).slice(0, 10) === `${new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 1, 1)).toISOString().slice(0, 10)}`, 'back next month: ' + r3.next_attempt_at);
+    await settings({ model: 'openai/gpt-image-1-mini', monthly_cap_usd: 5 });
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0.04, run_id: 'run_pic_1' }));
+    setRun();
+    art.framesOf = realFramesOf;
+}
+
+// ── AI-ROUTE-02 review C1–C3 (money): Live's own ledger is the cap's only authority (AI binds max_cost_usd only to a
+//    Balance hold, and a Live service run has no payer); an ask whose end is unknown keeps its key and stays booked;
+//    what is counted is what AI measured, and a picture with no reported cost is never free ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    await settings({ model: 'auto' });
+    const fresh = async (word) => { const id = await stream(`Money ${word}`); await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, word), []); return id; };
+    const rowOf = (id) => db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]);
+    const chargesOf = (id) => db.all('SELECT * FROM rundown_picture_charges WHERE stream_id = ? ORDER BY charged_at, idem_key', [id]);
+    const near = (p, q) => Math.abs(Number(p) - Number(q)) < 1e-9;
+    const LEFT = 0.1;
+    let spent = (await pictures.spend()).usd;
+    await settings({ monthly_cap_usd: spent + LEFT });
+
+    // C3: an ask is booked 'open' at what is left of the cap before it goes out, and counts at that until it ends.
+    const a = await fresh('opena');
+    const b = await fresh('openb');
+    setRun(async () => ({ id: 'run_open', status: 'running' }));
+    resetCalls();
+    assert.strictEqual((await pictures.tick({ force: true, streamId: a })).status, 'in_flight');
+    const aKey = (await rowOf(a)).idem_key;
+    let [ca] = await chargesOf(a);
+    assert.deepStrictEqual([ca.basis, near(ca.ceiling_usd, LEFT), near(ca.cost_usd, LEFT)], ['open', true, true], 'booked open at what was left: ' + JSON.stringify(ca));
+    assert.ok(near(runCalls[0].input.max_cost_usd, LEFT), 'and sent with that ceiling');
+    assert.ok(near((await pictures.spend()).usd, spent + LEFT), 'an open ask counts at its ceiling');
+    // While it is open, no other picture is asked: the remainder is its (a wait, not a try).
+    setRun(async () => { throw new Error('no second ask while one is open'); });
+    resetCalls();
+    let o = await pictures.tick({ force: true, streamId: b });
+    assert.strictEqual(o.status, 'budget', 'b waits for a: ' + JSON.stringify(o));
+    assert.strictEqual(runCalls.length, 0, 'b was not asked');
+    let rb = await rowOf(b);
+    assert.deepStrictEqual([rb.status, Number(rb.attempts), rb.idem_key], ['pending', 0, null], 'a budget wait is not a try');
+    // Its own replay is never held back, even with the cap lowered under what is counted: the same key, the same ceiling.
+    await settings({ monthly_cap_usd: 0.000001 });
+    setRun(async () => ({ id: 'run_open', status: 'running' }));
+    resetCalls();
+    assert.strictEqual((await pictures.tick({ force: true, streamId: a })).status, 'in_flight', 'its own work is asked again at the cap');
+    assert.deepStrictEqual([runCalls[0].opts.idempotencyKey, near(runCalls[0].input.max_cost_usd, LEFT)], [aKey, true], 'same key, same ceiling');
+    // C1: an exception once the ask may have gone out is not an answer: still in flight, its key kept, no try spent.
+    setRun(async () => { throw new Error('socket hang up'); });
+    assert.strictEqual((await pictures.tick({ force: true, streamId: a })).status, 'in_flight');
+    let ra = await rowOf(a);
+    assert.deepStrictEqual([Number(ra.attempts), ra.idem_key], [0, aKey], 'kept, not counted');
+    assert.strictEqual((await chargesOf(a))[0].basis, 'open', 'still booked open');
+    // C2: it ends with a picture and AI reported no cost: never booked as free, it stays at its ceiling.
+    await settings({ monthly_cap_usd: spent + LEFT });
+    setRun(async () => ({ id: 'run_open', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, provenance: { model: 'flux' } }));
+    assert.strictEqual((await pictures.tick({ force: true, streamId: a })).status, 'done');
+    [ca] = await chargesOf(a);
+    assert.deepStrictEqual([ca.basis, near(ca.cost_usd, LEFT), ca.run_id], ['unmeasured', true, 'run_open'], 'no reported cost: counted at its ceiling: ' + JSON.stringify(ca));
+    const shown = await pictures.status();
+    assert.ok(shown.spend.unmeasured_usd >= LEFT - 1e-9 && near(shown.spend.open_usd, 0), 'the admin view says which: ' + JSON.stringify(shown.spend));
+    // A late answer that does report its cost replaces the estimate, once.
+    assert.strictEqual(await pictures._test.settle(a, { key: aKey, cost_usd: 0.02, run_id: 'run_open' }), true);
+    assert.strictEqual(await pictures._test.settle(a, { key: aKey, cost_usd: 0.02, run_id: 'run_open' }), false, 'never counted twice');
+    assert.ok(near((await pictures.spend()).usd, spent + 0.02), 'what AI measured, once');
+    // The month has room again: b is asked, within what is left.
+    setRun(async () => ({ id: 'run_b', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0.01 } }));
+    resetCalls();
+    assert.strictEqual((await pictures.tick({ force: true, streamId: b })).status, 'done');
+    assert.ok(near(runCalls[0].input.max_cost_usd, LEFT - 0.02), 'what is left after a: ' + runCalls[0].input.max_cost_usd);
+    assert.deepStrictEqual((await chargesOf(b)).map((c) => [c.basis, Number(c.cost_usd)]), [['measured', 0.01]]);
+
+    // C3: two workers booking at once never both spend the remainder (one lock, one open ask).
+    spent = (await pictures.spend()).usd;
+    const c = await fresh('lockc');
+    const d = await fresh('lockd');
+    const w = async (sql, params) => Number(((await db.run(sql, params)) || {}).changes) > 0;
+    const both = await Promise.all([c, d].map(async (id) => pictures._test.book(await rowOf(id), w, { cap: spent + LEFT, promptHash: 'h', model: 'auto', size: '1536x1024' })));
+    assert.strictEqual(both.filter((x) => x.key).length, 1, 'one is booked: ' + JSON.stringify(both));
+    assert.strictEqual(both.filter((x) => x.wait && x.wait.kind === 'budget').length, 1, 'the other waits');
+    // C1: the booked one's row is deleted (a desk rewrite) while it is out: nobody will ask it again, so it is closed at
+    // its ceiling, still counted, and no longer holds the remainder.
+    const booked = [c, d][both.findIndex((x) => x.key)];
+    await db.run('DELETE FROM rundown_pictures WHERE stream_id = ?', [booked]);
+    const after = await pictures.status();
+    assert.deepStrictEqual((await chargesOf(booked)).map((x) => [x.basis, near(x.cost_usd, LEFT)]), [['unmeasured', true]], 'given up on: counted at its ceiling');
+    assert.ok(near(after.spend.usd, spent + LEFT), 'and still counted');
+    await settings({ monthly_cap_usd: 5 });
+    const other = [c, d].find((id) => id !== booked);
+    setRun(async () => ({ id: 'run_other', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0 } }));
+    assert.strictEqual((await pictures.tick({ force: true, streamId: other })).status, 'done', 'the other is asked now');
+
+    // AI's windowed quota (429 quota.exceeded, Retry-After) is waited out by it, not until next month; its made-pictures
+    // per day (image.daily_cap) waits for the next UTC day; neither is a try.
+    const kindOf = pictures._test.kindOf;
+    assert.strictEqual(kindOf({ status: 429, code: 'quota.exceeded', detail: 'quota exceeded for service live: 10 per hour' }), 'quota');
+    assert.strictEqual(kindOf({ status: 429, code: 'image.daily_cap', detail: 'made pictures per person per UTC day' }), 'daily');
+    const q = await fresh('quota');
+    setRun(async () => ({ id: null, status: 'unanswered', phase: 'create', in_flight: false, error: { status: 429, code: 'quota.exceeded', detail: 'quota exceeded', retry_after_seconds: 3600 } }));
+    o = await pictures.tick({ force: true, streamId: q });
+    const rq = await rowOf(q);
+    assert.deepStrictEqual([o.status, Number(rq.attempts)], ['wait', 0], 'a quota wait: ' + rq.error);
+    assert.ok(Date.parse(`${String(rq.next_attempt_at).replace(' ', 'T')}Z`) < Date.now() + 2 * 3600e3, 'back after its Retry-After, not next month');
+    assert.deepStrictEqual((await chargesOf(q)).map((x) => [x.basis, Number(x.cost_usd)]), [['measured', 0]], 'a refused ask costs nothing and holds nothing');
+    setRun();
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0.04, run_id: 'run_pic_1' }));
+    await settings({ model: 'openai/gpt-image-1-mini', monthly_cap_usd: 5 });
+    art.framesOf = realFramesOf;
+}
+
+// ── AI-ROUTE-02 review of 7d88ad7f: the previous release beside this one, and words taken back while they wait ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    await settings({ model: 'auto', monthly_cap_usd: 5 });
+    const fresh = async (word) => { const id = await stream(`Late ${word}`); await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, word), []); return id; };
+    const near = (p, q) => Math.abs(Number(p) - Number(q)) < 1e-9;
+    // N-1 (docs/deploy.md: a previous-release process may still work on the migrated database): this release asked once
+    // and the run failed (a charge of 0 for the stream), then the previous release made the picture and added its cost
+    // to the row, as it always did, with no charge. That cost is the month's too.
+    const n1 = await fresh('nminusone');
+    setRun(async () => ({ id: 'run_n1', status: 'failed', error: { code: 'provider.http', detail: 'the provider broke' } }));
+    assert.strictEqual((await pictures.tick({ force: true, streamId: n1 })).status, 'retry');
+    assert.strictEqual((await db.all('SELECT 1 FROM rundown_picture_charges WHERE stream_id = ?', [n1])).length, 1, 'this release booked it');
+    const beforeOld = (await pictures.spend()).usd;
+    await db.run("UPDATE rundown_pictures SET status = 'done', cost_usd = COALESCE(cost_usd, 0) + 0.04, media_url = 'https://openvibe.media/f/old.jpg', done_at = ov_now() WHERE stream_id = ?", [n1]);
+    assert.ok(near((await pictures.spend()).usd, beforeOld + 0.04), 'the previous release\'s picture counts against the cap: ' + JSON.stringify(await pictures.spend()));
+    // and a picture this release paid and counted is not counted twice by that fallback.
+    const n2 = await fresh('ledgered');
+    setRun(async () => ({ id: 'run_n2', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0.1 } }));
+    const beforeNew = (await pictures.spend()).usd;
+    assert.strictEqual((await pictures.tick({ force: true, streamId: n2 })).status, 'done');
+    setRun(async () => ({ id: 'run_n2b', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0.2 } }));
+    await pictures.remake(n2);
+    assert.strictEqual((await pictures.tick({ force: true, streamId: n2 })).status, 'done');
+    assert.ok(near((await pictures.spend()).usd, beforeNew + 0.3), 'counted once: ' + JSON.stringify(await pictures.spend()));
+
+    // The streamer keeps themselves out of the Rundown while Media cuts the frames: the words are not sent.
+    const out1 = await fresh('optout');
+    setFrames(async () => {
+        await read.setOptOut(goose, true);
+        return { state: 'none', why: 'no recording' };
+    });
+    setRun(async () => { throw new Error('words taken back must not be sent'); });
+    resetCalls();
+    let o = await pictures.tick({ force: true, streamId: out1 });
+    assert.strictEqual(runCalls.length, 0, 'nothing asked after the opt-out: ' + JSON.stringify(o));
+    assert.strictEqual((await db.all('SELECT 1 FROM rundown_picture_charges WHERE stream_id = ?', [out1])).length, 0, 'and nothing booked');
+    await read.setOptOut(goose, false);
+    setFrames({ state: 'none', why: 'no recording' });
+    // Staff take the episode down while the pinned model is asked: the fallback route never gets its words.
+    await settings({ model: 'openai/gpt-image-1-mini' });
+    const down = await fresh('takedown');
+    setImage(async () => {
+        await read.hide('episode', down);
+        return { ok: false, status: 404, code: 'ai.model_not_found', detail: 'no such model' };
+    });
+    setRun(async () => { throw new Error('a hidden episode must not be sent to the route'); });
+    resetCalls();
+    o = await pictures.tick({ force: true, streamId: down });
+    assert.deepStrictEqual([imageCalls.length, runCalls.length], [1, 0], 'the route is not asked for a hidden episode: ' + JSON.stringify(o));
+    await db.run("UPDATE rundown_episodes SET status = 'live' WHERE stream_id = ?", [down]);
+    setRun();
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0.04, run_id: 'run_pic_1' }));
+    art.framesOf = realFramesOf;
 }
 
 // ── Frames and art together, frames alone, and the art later ─

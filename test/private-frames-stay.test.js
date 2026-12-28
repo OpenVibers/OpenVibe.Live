@@ -6,7 +6,6 @@
  * (server/ai/llm.js), and the admin gets the day's cap beside today's use.
  *
  * Real ffmpeg on a 4-second video, the real frame pipeline; Media and OpenVibe.AI are stubbed at their edges.
- * Without ffmpeg it is skipped, unless OV_REQUIRE_FFMPEG=1: CI's ffmpeg step runs it that way, so it never skips there.
  *
  *   node test/private-frames-stay.test.js
  */
@@ -18,18 +17,21 @@ const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
 const http = require('http');
 
+// It needs a real ffmpeg. npm test's runner has none, so there it is listed as skipped; ci.yml's extra step installs
+// ffmpeg and runs it again with OV_REQUIRE_FFMPEG=1, where no ffmpeg is a failure, not a skip (12-24: CI had no ffmpeg
+// and this file failed main and every pull request on spawnSync ENOENT).
+if (spawnSync('ffmpeg', ['-version']).status !== 0) {
+    if (process.env.OV_REQUIRE_FFMPEG === '1') { console.error('private-frames-stay: required ffmpeg is not installed'); process.exit(1); }
+    console.log('private-frames-stay: skipped (no ffmpeg)');
+    process.exit(0);
+}
+
 process.env.NODE_ENV = 'test';
 delete process.env.LIVE_MEDIA_ANALYSIS;   // the local pass, which takes the frames itself
 delete process.env.AI_SERVICE;
 const quiet = console.log;
 console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
 console.warn = () => {};
-
-if (spawnSync('ffmpeg', ['-version']).status !== 0 || spawnSync('ffprobe', ['-version']).status !== 0) {
-    if (process.env.OV_REQUIRE_FFMPEG === '1') { console.error('private-frames-stay: required ffmpeg/ffprobe is missing'); process.exit(1); }
-    quiet('private-frames-stay: skipped (no ffmpeg/ffprobe)');
-    process.exit(0);
-}
 
 const db = require('../server/db/database');
 const media = require('../server/media-client');

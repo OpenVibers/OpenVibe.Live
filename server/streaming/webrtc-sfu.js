@@ -861,7 +861,8 @@ class WebRTCSFU extends EventEmitter {
                 const iceState = transport ? transport.iceState : 'no-transport';
                 const createdAt = transport && transport.appData && transport.appData.createdAt;
                 const ageMs = createdAt ? Date.now() - createdAt : null;
-                return { id, peerId, kind: producer.kind, paused: producer.paused, dtlsState, iceState, ageMs, transportId };
+                return { id, peerId, kind: producer.kind, paused: producer.paused, dtlsState, iceState, ageMs, transportId,
+                    codecs: (producer.rtpParameters?.codecs || []).map((c) => c.mimeType).filter(Boolean) };
             });
     }
 

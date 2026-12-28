@@ -256,17 +256,22 @@ const server = http.createServer((req, res) => {
             const sized = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
             await sized.goto(base);
             await useFont(sized, font);
-            const cards = await sized.evaluate(`(() => {
-                const who = { username: 'alex', display_name: 'Alex', avatar_url: '/ok-avatar.png' };
-                _renderHomePulse({ liveNow: { ...who, viewer_count: 1 }, justWrapped: { ...who, seconds: 480, peak_viewers: 2 }, streamsDay: { streams: 21, hours: 23.2, channels: 9 },
-                    chatDay: { messages: 832, chatters: 32 }, topStreamer: { ...who, hours: 62, peak_viewers: 8 }, topFan: { ...who, points: 10415 } });
-                return [...document.querySelectorAll('.pulse-fact-card')].map((c) => { const box = (x) => c.querySelector(x).getBoundingClientRect();
-                    const w = c.querySelector('.pulse-fact-context'), n = box('.pulse-fact-number'), t = box('.pulse-fact-context');
-                    return { kicker: c.querySelector('.pulse-kicker').textContent, words: w.textContent, height: c.getBoundingClientRect().height, beside: t.left > n.right && t.top < n.bottom && t.bottom > n.top, cut: w.scrollHeight > w.clientHeight + 1 }; });
-            })()`);
-            assert.equal(cards.length, 6);
-            for (const c of cards) assert.ok(c.height <= 136 && c.beside && !c.cut, width + 'px' + (font ? ' ' + font : '') + ': compact, the words beside the number and whole: ' + JSON.stringify(c));
-            assert.equal(cards[0].words, 'viewer watching', 'one viewer is not "1 viewers"');
+            // A count every place confirmed (viewer_count_complete, server/home/routes.js) is the count; one without that
+            // mark is a floor (the review of #1710: unknown completeness is never shown as the exact number).
+            for (const [complete, expected] of [[true, 'viewer watching'], [undefined, 'at least this many watching']]) {
+                const cards = await sized.evaluate(`(() => {
+                    const who = { username: 'alex', display_name: 'Alex', avatar_url: '/ok-avatar.png' };
+                    _renderHomePulse({ liveNow: { ...who, viewer_count: 1, viewer_count_complete: ${complete} }, justWrapped: { ...who, seconds: 480, peak_viewers: 2 }, streamsDay: { streams: 21, hours: 23.2, channels: 9 },
+                        chatDay: { messages: 832, chatters: 32 }, topStreamer: { ...who, hours: 62, peak_viewers: 8 }, topFan: { ...who, points: 10415 } });
+                    return [...document.querySelectorAll('.pulse-fact-card')].map((c) => { const box = (x) => c.querySelector(x).getBoundingClientRect();
+                        const w = c.querySelector('.pulse-fact-context'), n = box('.pulse-fact-number'), t = box('.pulse-fact-context');
+                        return { kicker: c.querySelector('.pulse-kicker').textContent, words: w.textContent, height: c.getBoundingClientRect().height, beside: t.left > n.right && t.top < n.bottom && t.bottom > n.top, cut: w.scrollHeight > w.clientHeight + 1 }; });
+                })()`);
+                const label = width + 'px' + (font ? ' ' + font : '') + (complete ? '' : ' unconfirmed');
+                assert.equal(cards.length, 6);
+                for (const c of cards) assert.ok(c.height <= 136 && c.beside && !c.cut, label + ': compact, the words beside the number and whole: ' + JSON.stringify(c));
+                assert.equal(cards[0].words, expected, label + (complete ? ': one confirmed viewer is not "1 viewers"' : ': an unconfirmed count is a floor'));
+            }
             await sized.close();
         }
 

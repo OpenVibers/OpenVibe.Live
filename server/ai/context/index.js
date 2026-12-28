@@ -65,6 +65,59 @@ async function streamerBlock(userId) {
     } catch { /* */ }
     return parts.join('\n');
 }
+// 12-19 (the owner: the AI viewers must be much better than ailala, a chat bot that answered "wtf is this platform" and
+// "what's your kick" for newcomers): the host answers such questions from facts only: what the site is, the streamer's
+// page here, and their own channels elsewhere for THIS stream. A channel is offered only when it is verified and whole:
+//   - a destination of this stream's slot (a legacy session: the unbound ones), enabled, on Twitch, Kick or YouTube;
+//   - linked by the platform's own sign-in (connection_id → the streamer's platform_connections row), with the same
+//     address the platform gave at sign-in: a hand-typed or later-edited address is the streamer's claim, not a fact;
+//   - an https address on that platform's own host with a channel path, no credentials, port, query or fragment;
+//     never cut short (a link too long is left out, not truncated). Never a stream key or an ingest address.
+const CHANNEL_HOSTS = {
+    twitch: { hosts: ['twitch.tv', 'www.twitch.tv'], path: /^\/[A-Za-z0-9_]{1,25}$/ },
+    kick: { hosts: ['kick.com', 'www.kick.com'], path: /^\/[A-Za-z0-9_-]{1,40}$/ },
+    youtube: { hosts: ['youtube.com', 'www.youtube.com'], path: /^\/(?:@[A-Za-z0-9._%-]{1,150}|channel\/UC[A-Za-z0-9_-]{22})$/ },
+};
+const MAX_LINK = 200;
+/** The public channel address for a platform, whole, or null when it is not one. */
+function publicChannelUrl(platform, raw) {
+    const rule = CHANNEL_HOSTS[platform];
+    const text = String(raw == null ? '' : raw);
+    if (!rule || !text || text.length > MAX_LINK || /[\s?#]/.test(text)) return null;
+    let u;
+    try { u = new URL(text); } catch { return null; }
+    if (u.protocol !== 'https:' || u.username || u.password || u.port || u.search || u.hash) return null;
+    const host = u.hostname.toLowerCase();
+    const pathname = u.pathname.replace(/\/$/, '');
+    if (!rule.hosts.includes(host) || !rule.path.test(pathname)) return null;
+    return `https://${host}${pathname}`;
+}
+async function verifiedChannels(userId, stream) {
+    if (!stream || stream.id == null || Number(stream.user_id) !== Number(userId)) return [];
+    const dests = await db.getRestreamDestinationsForSlot(userId, stream.managed_stream_id || null) || [];
+    const urls = [];
+    for (const d of dests) {
+        if (!d || !Number(d.enabled) || !CHANNEL_HOSTS[d.platform] || d.connection_id == null) continue;
+        const conn = await db.getPlatformConnection(userId, d.platform);
+        if (!conn || Number(conn.id) !== Number(d.connection_id) || Number(conn.user_id) !== Number(userId)) continue;
+        if (String(d.channel_url || '') !== String(conn.channel_url || '')) continue;
+        const url = publicChannelUrl(d.platform, conn.channel_url);
+        if (url && !urls.includes(url)) urls.push(url);
+    }
+    return urls.slice(0, 6);
+}
+async function factsBlock(userId, stream) {
+    const parts = ['About this site: OpenVibe.Live, a free and open live-streaming site where anyone can go live straight from the browser, nothing to install.'];
+    try {
+        const u = await db.getUserById(userId);
+        if (u && u.username) parts.push(`The streamer's page here: https://openvibe.live/@${encodeURIComponent(u.username)}`);
+    } catch { /* */ }
+    try {
+        const urls = await verifiedChannels(userId, stream);
+        if (urls.length) parts.push(`The streamer's own channels on other sites, linked to this stream: ${urls.join(' · ')}`);
+    } catch { /* */ }
+    return `Facts the host may share when asked (never invent any other link, name or fact):\n${parts.join('\n')}`;
+}
 // senses false: "Nothing leaves this computer" rests hearing and seeing (viewers/local-only.js). The session's AI title,
 // overview and inferred category are the site's rollup of its frame descriptions and speech (stream-memory-job seeds
 // the overview with the latest frame description), so only the streamer's own title and pick stay.
@@ -209,6 +262,7 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const text = [
         await streamerBlock(userId),
         session,
+        await factsBlock(userId, stream),
         `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings, memories.allowedBots)}`,
         rulesBlock(safeSettings),
         await runningBitsBlock(userId),
@@ -363,14 +417,15 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     if (heard.text) parts.push(`Heard on stream (last ${settings.hear_window_sec || 90}s, latest speech ${ago(heard.ageMs)}):\n${heard.text}`);
     else if (settings.hear_enabled && !heard.resting) parts.push('Heard on stream: (no speech in the last window)');
     if (heard.sounds.length) parts.push(`Sounds detected: ${heard.sounds.join(', ')}`);
-    if (seen.text) parts.push(`On screen (${ago(seen.ageMs)}): ${seen.text}${seen.tags.length ? ` [${seen.tags.join(', ')}]` : ''}`);
+    // The picture's slot stays addressable ('' when nothing is shown): bindScene puts the scene cue's live frame there.
+    const seenAt = parts.push(seen.text ? seenLine(seen) : '') - 1;
     if (mood) parts.push(`Site-wide chat mood: ${mood}`);
     parts.push(chat.text ? `New chat since last look:\n${chat.text}` : 'New chat since last look: (nothing new)');
     if (people.length) parts.push(`About the people in that chat:\n${people.join('\n')}`);
     if (threads.text) parts.push(`Open conversations:\n${threads.text}`);
     if (intents.length) parts.push(`Must handle now:\n${intents.map(i => `- ${i.text}`).join('\n')}`);
     parts.push(`Plan budget: mode ${mode}; up to ${linesAllowed} line(s) this pass${botShare != null ? `; bot-to-bot share so far ${Math.round(botShare * 100)}% (target ≤ ${Math.round((settings.bot_to_bot_ratio || 0) * 100)}%)` : ''}.`);
-    const text = parts.join('\n\n');
+    const text = parts.filter(Boolean).join('\n\n');
     const changeKey = hash([heard.text, seen.memoryId, chat.maxId, intents.map(i => i.text).join('|')].join(''));
     return {
         text, hash: changeKey, chatMaxId: chat.maxId,
@@ -379,7 +434,35 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
         chatLines: chat.lines, threads: threads.rows,
         // The senses whose text is in this tail: the run's "Nothing leaves this computer" fence refuses it once on.
         carries: carriedBy(heard, seen),
+        parts, seenAt,
     };
+}
+
+/** The tail's "On screen" line for a picture ({ text, tags, ageMs }); '' when it has no words and no tags. */
+function seenLine(seen) {
+    const tags = seen && Array.isArray(seen.tags) ? seen.tags : [];
+    if (!seen || (!seen.text && !tags.length)) return '';
+    if (!seen.text) return `On screen (${ago(seen.ageMs)}): [${tags.join(', ')}]`;
+    return `On screen (${ago(seen.ageMs)}): ${seen.text}${tags.length ? ` [${tags.join(', ')}]` : ''}`;
+}
+
+/**
+ * The tail with its picture bound to a scene cue (scene-moments.js): the latest memory by offset may be a cached
+ * thumbnail or a recording while the cue is the verified live frame that changed, so a reaction invited by the cue
+ * is asked about that frame, never about whatever row happens to be newest. Returns { text, carries }; the cue's
+ * words are vision, so 'see' is carried (the local-only fence refuses the run if it was switched on meanwhile).
+ */
+function bindScene(tail, cue, nowMs = Date.now()) {
+    const at = Number(cue && cue.at);
+    const line = seenLine({ text: clip(cue && cue.text, 300), tags: Array.isArray(cue && cue.tags) ? cue.tags.slice(0, 6) : [],
+        ageMs: Number.isFinite(at) ? Math.max(0, nowMs - at) : null });
+    const carries = [...new Set([...(tail.carries || ['hear', 'see']), 'see'])];
+    if (Array.isArray(tail.parts) && Number.isInteger(tail.seenAt) && tail.seenAt >= 0 && tail.seenAt < tail.parts.length) {
+        const parts = tail.parts.slice();
+        parts[tail.seenAt] = line;
+        return { text: parts.filter(Boolean).join('\n\n'), carries };
+    }
+    return { text: line ? `${tail.text}\n\n${line}` : tail.text, carries };
 }
 
 /** The senses a heardBlock / seenBlock pair put in a prompt (ai-run.js refuses them once the switch is on). */
@@ -393,9 +476,12 @@ function carriedBy(heard, seen) {
 /**
  * Ask the stream-memory pipeline for a fresh frame analysis if the latest one is older
  * than maxAgeSec. The result is stored in stream_memories for everyone (never a private
- * throwaway vision call). Returns true if a capture was started.
+ * throwaway vision call). Returns true only when a new analysis was stored (12-19: it used to
+ * say true for any started capture, so a disabled pipeline or a frame-less stream logged
+ * "fresh frame analyzed"). `meter` names who pays for the vision run this call starts
+ * (the AI viewers: their owner's budget or own key); a capture already in flight is shared.
  */
-async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = {}) {
+async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, meter = null } = {}) {
     if (!stream) return false;
     const seen = await seenBlock(stream);
     if (seen.resting || (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000)) return false;
@@ -407,9 +493,8 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = 
         // (Named senseStill, not guard: the contracts check reads guard('<id>') as a service capability.)
         const senseStill = (key) => localOnly.senseNow(stream.user_id, key);
         if (!await senseStill('see')) return false;
-        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard: senseStill });
-        return true;
+        return (await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', meter, guard: senseStill })) === true;
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, publicChannelUrl, volatileTail, bindScene, seenLine, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };

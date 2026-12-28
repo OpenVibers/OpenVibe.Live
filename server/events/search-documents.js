@@ -3,7 +3,7 @@
  * Live's channels in OpenVibe.Search (roadmap WS-O task 10; Contracts 0.44.0 live.index_document.*):
  * one document per streamer (a user with at least one stream), published through Live's transactional
  * outbox (./stream-events.js) as live.index_document.upserted, and a tombstone (.deleted) once a channel
- * is banned or gone. Search takes them through its '*.index_document.*' subscription.
+ * is banned, its account deleted, or gone. Search takes them through its '*.index_document.*' subscription.
  *
  *   scan()     every 5 minutes: channels whose stream started or ended, who gained a follower or whose
  *              account changed since the previous scan
@@ -31,8 +31,10 @@ const iso = (v) => {
 /** The document for one account's channel, `{ deleted: true }` when it must leave Search, or null (never a channel). */
 async function documentFor(userId) {
     const d = db.getDb();
-    const u = await d.prepare('SELECT id, username, display_name, bio, is_banned FROM users WHERE id = ?').get(userId);
-    if (!u) return { deleted: true };
+    const u = await d.prepare('SELECT id, username, display_name, bio, is_banned, deleted_at FROM users WHERE id = ?').get(userId);
+    // A deleted account (server/auth/account-data.js keeps the row with deleted_at, its streams gone) leaves Search:
+    // asked before the stream count, which is zero by then.
+    if (!u || u.deleted_at) return { deleted: true };
     const streams = await d.prepare('SELECT COUNT(*) AS n, MIN(started_at) AS first FROM streams WHERE user_id = ?').get(userId);
     if (!streams.n) return null;
     if (u.is_banned) return { deleted: true };

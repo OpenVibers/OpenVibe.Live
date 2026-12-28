@@ -23,13 +23,15 @@ const raw = db.getDb();
 
 // Stub sign-in before any router captures requireAuth.
 const auth = require('../server/auth/auth');
+// A request with an hbt_ API token goes through the real requireAuth (tokens are minted locally).
+const realRequireAuth = auth.requireAuth;
 const signIn = async (req) => {
     const id = Number(req.headers['x-test-user'] || 0);
     const u = id ? await db.getUserById(id) : null;
     if (u) { req.user = u; req.authSource = 'network'; }
     return u;
 };
-auth.requireAuth = (req, res, next) => { signIn(req).then((u) => u ? next() : res.status(401).json({ error: 'Authentication required' })).catch(next); };
+auth.requireAuth = (req, res, next) => { if (/^Bearer hbt_/.test(req.headers.authorization || '')) return realRequireAuth(req, res, next); signIn(req).then((u) => u ? next() : res.status(401).json({ error: 'Authentication required' })).catch(next); };
 auth.optionalAuth = (req, res, next) => { signIn(req).then(() => next()).catch(next); };
 
 // Accounts: an owner-admin, a second admin, two streamers, a bystander.
@@ -67,12 +69,13 @@ app.use('/api/admin', require('../server/admin/routes'));
 app.use('/api/media', require('../server/media/routes'));
 app.use('/api/ai-viewers', require('../server/ai/viewers/routes'));
 app.use('/api/payments', require('../server/monetization/payments-routes'));
+app.use('/api/restream', require('../server/streaming/restream-routes'));
 const server = http.createServer(app).listen(0);
 
-function call(method, p, user, body) {
+function call(method, p, user, body, token) {
     return new Promise((resolve, reject) => {
         const data = body ? JSON.stringify(body) : null;
-        const req = http.request({ port: server.address().port, path: p, method, headers: { 'content-type': 'application/json', ...(user ? { 'x-test-user': String(user) } : {}) } }, (res) => {
+        const req = http.request({ port: server.address().port, path: p, method, headers: { 'content-type': 'application/json', ...(user ? { 'x-test-user': String(user) } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) } }, (res) => {
             let text = '';
             res.on('data', (c) => { text += c; });
             res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* */ } resolve({ status: res.statusCode, json, text }); });
@@ -151,7 +154,7 @@ async function check(name, fn) {
 
     await check('media playback position: only channel managers can move it', async () => {
         const reqRow = await raw.prepare(`INSERT INTO media_requests (streamer_id, user_id, username, title, cost, currency, status, provider, input, canonical_url)
-            VALUES (3, 5, 'carol', 't', 0, 'vibes', 'playing', 'video', 'https://x', 'https://x') RETURNING id`).run();
+            VALUES (3, 5, 'carol', 't', 0, 'vibes', 'playing', 'video', 'https://y', 'https://y') RETURNING id`).run();
         const id = reqRow.lastInsertRowid;
         assert.strictEqual((await call('POST', `/api/media/queue/${id}/position`, null, { position: 99 })).status, 401);
         assert.strictEqual((await call('POST', `/api/media/queue/${id}/position`, 5, { position: 99 })).status, 403);
@@ -185,6 +188,138 @@ async function check(name, fn) {
         assert.strictEqual(t('DELETE', '/api/vods/3', ['stream']), true);
         assert.strictEqual(t('POST', '/api/chat/send', ['chat']), true);
         assert.strictEqual(t('GET', '/api/auth/stream-key', ['read']), false);
+        // Every path spelling the router accepts must hit the same staff/credential refusal:
+        // case, percent-encoding, doubled slashes and dot segments cannot smuggle a token past.
+        for (const spelling of ['/API/ADMIN/users', '/api/Admin/users', '/%61pi/admin/users', '/api//admin/users', '//api/admin/users', '/api/./admin/users', '/api/x/../admin/users', '/api/admin/ai/explorer/1%2F..%2F..%2F..%2F..%2Fx']) {
+            assert.strictEqual(t('GET', spelling, ['read', 'stream', 'chat']), false, spelling);
+        }
+        assert.strictEqual(t('POST', '/API/FUNDS/cashout', ['stream', 'chat']), false);
+        // An encoded slash stays inside its segment (Express routes it as a parameter: parseInt('42/../../../../x') is 42),
+        // so `%2F..` cannot climb out of a refused prefix into a scope the token holds.
+        assert.strictEqual(t('POST', '/api/admin/ai/viewers/42%2F..%2F..%2F..%2F..%2Fchat/stop', ['chat']), false);
+        assert.strictEqual(t('POST', '/api/funds/x%2F..%2F..%2Fchat/send', ['chat', 'stream']), false);
+        assert.strictEqual(t('DELETE', '/api/auth/tokens/1%2F..%2F..%2F..%2Fchat', ['chat', 'stream']), false);
+        assert.strictEqual(t('GET', '/api/auth/tokens/1%2F..%2F..%2F..%2Fstreams', ['read']), false);
+        // ...nor carry a write from the area its scope covers into another one.
+        assert.strictEqual(t('POST', '/api/chat/x%2F..%2F..%2Fstreams/1', ['chat']), false);
+        assert.strictEqual(t('POST', '/api/chat/send', ['chat']), true);
+        assert.strictEqual(t('POST', '/api/%63hat/send', ['chat']), true, 'a benign encoded spelling still routes by its scope');
+        // An absolute-form target (`GET http://host/api/admin/... HTTP/1.1`) is routed by Express by its path, so the gate
+        // weighs that path, not the string `http://host/...`.
+        for (const spelling of ['http://evil/api/admin/ai/explorer/42', 'HTTP://evil/API/ADMIN/users', 'https://x:1/api/funds/cashout?y=1', 'http:/api/admin/users', 'http://e\\api\\admin\\users', 'http://evil/api/auth/tokens/1%2F..%2F..%2F..%2Fstreams']) {
+            assert.strictEqual(t('GET', spelling, ['read', 'stream', 'chat']), false, spelling);
+        }
+        assert.strictEqual(t('POST', 'http://evil/api/admin/ai/viewers/42/stop', ['chat', 'stream']), false);
+        assert.strictEqual(t('POST', 'http://evil/api/chat/x%2F..%2F..%2Fstreams/1', ['chat']), false);
+        // Restream places are bought and stopped under /api/restream, which stream tokens may write.
+        assert.strictEqual(t('POST', '/api/restream/places/buy', ['read', 'stream', 'chat']), false);
+        assert.strictEqual(t('POST', '/api/restream/places/stop', ['read', 'stream', 'chat']), false);
+        assert.strictEqual(t('POST', '/api/restream/places/buy?x=1', ['stream']), false);
+        assert.strictEqual(t('GET', '/api/restream/places', ['read']), true);
+        assert.strictEqual(t('POST', '/api/restream/destinations', ['stream']), true);
+        // ...and no other spelling of those two money paths gets a stream token past the refusal.
+        for (const spelling of ['/API/RESTREAM/places/buy', '/api/restream/%70laces/stop', '/api//restream/places/buy', '/api/restream/./places/buy', '/api/restream/x/../places/stop', 'http://evil/api/restream/places/buy']) {
+            assert.strictEqual(t('POST', spelling, ['read', 'stream', 'chat']), false, spelling);
+        }
+    });
+
+    await check('API tokens: the gate sees the path Express routes an absolute-form request by', async () => {
+        const express = require('express');
+        const net = require('net');
+        const probe = express();
+        const gated = [];
+        probe.use((req, res, next) => { gated.push(auth.apiTokenAllows(req, ['read'])); next(); });
+        probe.get('/api/admin/ai/explorer/:id', (req, res) => res.send(`explorer ${parseInt(req.params.id, 10)}`));
+        probe.use((req, res) => res.status(404).send('none'));
+        const srv = await new Promise((resolve) => { const s = probe.listen(0, '127.0.0.1', () => resolve(s)); });
+        const send = (target) => new Promise((resolve, reject) => {
+            const sock = net.connect(srv.address().port, '127.0.0.1', () => sock.write(`GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+            let data = '';
+            sock.on('data', (c) => { data += c; });
+            sock.on('end', () => resolve(data.split('\r\n\r\n').slice(1).join('\r\n\r\n')));
+            sock.on('error', reject);
+        });
+        try {
+            for (const target of ['http://evil/api/admin/ai/explorer/42', '/api/admin/ai/explorer/42%2F..%2F..%2F..%2F..%2Fx']) {
+                gated.length = 0;
+                assert.strictEqual(await send(target), 'explorer 42', `${target} reaches the staff route`);
+                assert.deepStrictEqual(gated, [false], `${target}: a read token is refused`);
+            }
+        } finally { srv.close(); }
+    });
+
+    // Every way Live reaches money, counted: none of them may run for a bot's token.
+    const billingClient = require('../server/monetization/billing-client');
+    const wallet = require('../server/monetization/wallet-client');
+    const moneyCalls = [];
+    const identitySync = require('../server/auth/identity-sync');
+    const realBilling = { request: billingClient.request, restreamPlaces: billingClient.api.restreamPlaces, subjectOf: identitySync.subjectOf };
+    const realDebit = wallet.debit;
+    billingClient.request = async (method, path) => { moneyCalls.push(`billing ${method} ${path}`); return { plan: null }; };
+    billingClient.api.restreamPlaces = async () => { moneyCalls.push('billing quote'); return { available: true, plan: null, offer: { places: 5, price_cents: 500, cost_bits: 500, per: 'month' } }; };
+    identitySync.subjectOf = async (id) => `usr_01ARZ3NDEKTSV4RRFFQ69G5FA${Number(id) % 10}`;
+    wallet.debit = async () => { moneyCalls.push('wallet debit'); return { ok: true }; };
+    const botToken = (await db.createApiToken(3, 'alice stream bot', ['read', 'stream', 'chat'])).token;
+    const offer = { places: 5, price_cents: 500, cost_bits: 500, per: 'month' };
+
+    await check('API tokens: a stream bot token cannot buy restream places or stop their renewal', async () => {
+        moneyCalls.length = 0;
+        const buy = await call('POST', '/api/restream/places/buy', null, { offer }, botToken);
+        assert.strictEqual(buy.status, 403, buy.text);
+        const stop = await call('POST', '/api/restream/places/stop', null, {}, botToken);
+        assert.strictEqual(stop.status, 403, stop.text);
+        assert.deepStrictEqual(moneyCalls, [], 'Billing was never asked');
+        assert.strictEqual(Number((await db.get("SELECT COUNT(*) AS n FROM billing_actions WHERE live_ref = 'restream_places'")).n), 0, 'nothing journaled');
+        // The same person signed in passes the token rule and reaches Billing.
+        const signedIn = await call('POST', '/api/restream/places/buy', 3, { offer });
+        assert.strictEqual(signedIn.status, 200, signedIn.text);
+        assert.ok(moneyCalls.includes('billing POST /restream-places'), moneyCalls.join(', '));
+    });
+
+    await check('API tokens: guardWrite refuses a token on any money route, whatever its path', async () => {
+        const money = require('../server/monetization/money-authority');
+        let status = null, nexted = false;
+        const res = { status(n) { status = n; return this; }, json() { return this; } };
+        await money.guardWrite({ authSource: 'api_token', user: { id: 3 } }, res, () => { nexted = true; });
+        assert.deepStrictEqual([status, nexted], [403, false]);
+        await money.guardWrite({ authSource: 'network', user: { id: 3 } }, res, () => { nexted = true; });
+        assert.strictEqual(nexted, true);
+    });
+
+    await check('API tokens: a bot token cannot pay a media request in Vibes or OpenCoins; channel points still work', async () => {
+        const mq = require('../server/media/media-queue');
+        const real = { getSettings: mq.getSettings };
+        let currency = 'vibes';
+        let n = 0;
+        mq.getSettings = async () => ({ ...(await real.getSettings.call(mq, 4)), enabled: true, currency, cost_mode: 'flat', request_cost: 10, max_per_user: 99 });
+        mq.normalizeInput = async () => { n += 1; return { canonical_url: `https://youtu.be/tok${n}`, embed_url: 'https://x.test/e', provider: 'youtube', title: 't', duration_seconds: 60 }; };
+        try {
+            for (const c of ['vibes', 'opencoins']) {
+                currency = c;
+                moneyCalls.length = 0;
+                const before = Number((await db.get('SELECT COUNT(*) AS n FROM media_requests WHERE streamer_id = 4')).n);
+                const r = await call('POST', '/api/media/request', null, { streamerId: 4, input: 'https://youtu.be/x' }, botToken);
+                assert.strictEqual(r.status, 403, `${c}: ${r.text}`);
+                assert.strictEqual(r.json.code, 'api_token_refused');
+                assert.deepStrictEqual(moneyCalls, [], `${c}: nothing charged`);
+                assert.strictEqual(Number((await db.get('SELECT COUNT(*) AS n FROM media_requests WHERE streamer_id = 4')).n), before, `${c}: nothing queued`);
+            }
+            currency = 'points';
+            const pts = await call('POST', '/api/media/request', null, { streamerId: 4, input: 'https://youtu.be/x' }, botToken);
+            assert.notStrictEqual(pts.status, 403, pts.text);
+            currency = 'vibes';
+            moneyCalls.length = 0;
+            const signedIn = await call('POST', '/api/media/request', 5, { streamerId: 4, input: 'https://youtu.be/x' });
+            assert.notStrictEqual(signedIn.status, 403, signedIn.text);
+            assert.ok(moneyCalls.includes('billing POST /transfers'), 'a signed-in person still pays in Vibes');
+        } finally {
+            delete mq.getSettings;
+            delete mq.normalizeInput;
+            billingClient.request = realBilling.request;
+            billingClient.api.restreamPlaces = realBilling.restreamPlaces;
+            identitySync.subjectOf = realBilling.subjectOf;
+            wallet.debit = realDebit;
+        }
     });
 
     server.close();

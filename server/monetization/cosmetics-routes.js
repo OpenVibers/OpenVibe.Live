@@ -11,8 +11,49 @@ const express = require('express');
 const { requireAuth } = require('../auth/auth');
 const { isAdmin } = require('../auth/permissions');
 const cosmetics = require('./cosmetics');
+const chatDelivery = require('../chat/chat-delivery');
 
 const router = express.Router();
+
+/** Rollout gate: off until Chat scopes decor updates to eligible viewers and strips non-display fields. */
+function decorAnnounceEnabled() {
+    if (String(process.env.LIVE_DECOR_ANNOUNCE || '') !== '1') return false;
+    try { return !require('../drill').enabled; } catch { return true; }
+}
+
+// One sequence per person: an equip/unequip announcement whose profile read finishes after a newer
+// operation (or after Inventory became unreadable) must not overwrite the newer verified state.
+let decorSeq = 0;
+const decorLatest = new Map();
+// The send still in progress per person (Chat's client retries a failed one for seconds): the next waits for it,
+// so an older look retried late cannot arrive at Chat after the newer one.
+const decorSending = new Map();
+
+/** Tell Chat right away when someone equips/unequips: its decor cache and every open chat redraw. */
+async function announceDecor(userId) {
+    if (!decorAnnounceEnabled()) return;
+    const id = Number(userId);
+    if (!id) return;
+    const seq = ++decorSeq;
+    decorLatest.set(id, seq);
+    if (decorLatest.size > 5000) decorLatest.delete(decorLatest.keys().next().value);
+    try {
+        const profile = await cosmetics.getCosmeticProfile(id, { strict: true });
+        if (profile == null || decorLatest.get(id) !== seq) return;
+        const before = decorSending.get(id);
+        const send = (async () => {
+            if (before) await before;
+            // A newer operation started while this one waited: its own announcement carries the latest look.
+            if (decorLatest.get(id) !== seq) return;
+            await chatDelivery.invalidate({ user: id, decor: profile });
+        })();
+        const tail = send.catch(() => {});
+        decorSending.set(id, tail);
+        try { await send; } finally { if (decorSending.get(id) === tail) decorSending.delete(id); }
+    } catch (err) {
+        console.warn(`[Cosmetics] decor announce failed: ${err.message}`);
+    }
+}
 
 // ── Get Full Catalog ─────────────────────────────────────────
 router.get('/catalog', async (req, res) => {
@@ -49,6 +90,7 @@ router.post('/equip', requireAuth, async (req, res) => {
     if (!itemId) return res.status(400).json({ error: 'itemId required' });
     const result = await cosmetics.equipCosmetic(req.user.id, itemId, { isAdmin: isAdmin(req.user) });
     if (result.error) return res.status(400).json(result);
+    announceDecor(req.user.id);
     res.json(result);
 });
 
@@ -58,6 +100,7 @@ router.post('/unequip', requireAuth, async (req, res) => {
     if (!slot) return res.status(400).json({ error: 'slot required (name_effect, particle, hat, voice)' });
     const result = await cosmetics.unequipSlot(req.user.id, slot);
     if (result.error) return res.status(400).json(result);
+    announceDecor(req.user.id);
     res.json(result);
 });
 

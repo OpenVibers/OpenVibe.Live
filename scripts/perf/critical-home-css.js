@@ -39,6 +39,16 @@ const SERVER_DRAWN = { 'features/home.css': [
     // With a ready batch the server draws the AI mark, the countdown and Pause (server/seo/pages.js _homeHero). Without
     // these, Pause painted as the browser's grey button until the full home.css came (12-22, the recheck of #1699).
     '.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-copy-pause:is(:hover, :focus-visible)',
+    // The server-drawn stat tiles' number and label box is display: contents at the measured widths, so it has no box to see.
+    // The board's own rule must come too: it outranks the strip's 1024-1279 px flex row, which without it set the number
+    // and label side by side until the full home.css stacked them (12-22, the review of #1802).
+    '.hero-stat-strip .hero-stat-meta', '#hero-stats .hsd .hero-stat-meta',
+    // "Right now" draws its quiet panel only while nobody is live, and keeps the other layer invisible (home-hero-copy.js `now`):
+    // a run while someone streams, or while nobody does, sees one of the two.
+    ...['.hsd-now-stack', '.hsd-now-stack > *', '.hsd-now-stack > [inert]', '.hsd-now[data-quiet] .hsd-pulse', '.hsd-now[data-quiet] .hsd-pulse::after',
+        '.hsd-quiet', '.hsd-q-lead', '.hsd-q-lead b', '.hsd-q-last', '.hsd-q-last:hover', '.hsd-q-last:focus-visible', '.hsd-q-next:focus-visible',
+        '.hsd-q-who', '.hsd-q-who .hsd-q-em', '.hsd-q-title', '.hsd-q-when', '.hsd-q-watch', '.hsd-q-next', '.hsd-q-next span', '.hsd-q-next .hsd-q-em', '.hsd-q-next:hover .hsd-q-em']
+        .map((s) => `#hero-stats ${s}`),
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
     '.hero-apps',

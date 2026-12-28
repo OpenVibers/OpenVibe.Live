@@ -38,5 +38,5 @@ assert.ok(!b.classList.contains('chat-ev--fresh') && timers.length === 1, 'hours
 const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'channel.css'), 'utf8');
 assert.match(css, /#page-channel \.ch-rail-skeleton\[role="status"\]:not\(\.is-loading\) \{ animation: none; \}/);
 const channel = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-channel.js'), 'utf8');
-assert.match(channel, /sentinel\.classList\.add\('is-loading'\);\s*loadNext\(\);/, 'it shimmers once it loads');
+assert.match(channel, /sentinel\.classList\.add\('is-loading'\);\s*try \{ await loadNext\(\);/, 'it shimmers once it loads');
 console.log('idle animations: fresh go-live rings only, compositor-only; rail placeholders still until they load');

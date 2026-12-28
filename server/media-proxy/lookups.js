@@ -20,6 +20,7 @@ const media = require('../media-client');
 const pastesClient = require('../pastes-client');
 
 const TIMEOUT_MS = 5000;
+const AI_SOURCE_WAIT_MS = 1500;   // topContentRanges: the most an AI clip's recording lookup may take (then: no AI clip)
 const rowsOf = (r, key) => (r && Array.isArray(r[key]) ? r[key] : (Array.isArray(r) ? r : []));
 const totalOf = (r, rows) => (r && Number.isFinite(Number(r.total)) ? Number(r.total) : rows.length);
 
@@ -368,8 +369,10 @@ async function refreshStreamClipCount(streamId) {
  * offline screen's cycler). Media lists have no date filter, so the week and month are cut from the
  * newest 100 VODs and clips (more than 100 in a month loses only that month's oldest), and all time
  * also asks Media for its most-viewed. The streamer's name rides along on each row as it used to.
+ * An AI clip is a candidate only while the recording it was cut from is public (recording-shown.js); when Media does not
+ * say, no AI clip is (`track.partial` is set, so the caller keeps the answer briefly).
  */
-async function topContentRanges(user) {
+async function topContentRanges(user, { track = null } = {}) {
     const ask = (fn, query) => fn(query, { timeoutMs: TIMEOUT_MS }).then((r) => r, () => null);
     const [vNew, vTop, cNew, cTop] = await Promise.all([
         ask(media.listVods, { user_id: user.id, order: 'newest', limit: 100 }),
@@ -383,13 +386,16 @@ async function topContentRanges(user) {
             .sort((a, b) => (Number(b.view_count) || 0) - (Number(a.view_count) || 0) || ts(b.created_at) - ts(a.created_at))[0];
         return best ? { ...best, ...who } : null;
     };
-    const vods = rowsOf(vNew, 'vods'), clips = rowsOf(cNew, 'clips');
+    const vods = rowsOf(vNew, 'vods');
+    // Lazy: recording-shown.js requires this file.
+    const shownClips = (rows) => require('./recording-shown').clipsShown(rows.filter((r) => r && isPublic(r) && finished(r)), { waitMs: AI_SOURCE_WAIT_MS, track });
+    const [clips, clipsTop] = await Promise.all([shownClips(rowsOf(cNew, 'clips')), shownClips(rowsOf(cTop, 'clips'))]);
     const week = Date.now() - 7 * 86400_000;
     const month = (() => { const d = new Date(); d.setUTCMonth(d.getUTCMonth() - 1); return d.getTime(); })();
     return {
         week: { vod: top(vods, week), clip: top(clips, week) },
         month: { vod: top(vods, month), clip: top(clips, month) },
-        all: { vod: top([...rowsOf(vTop, 'vods'), ...vods], null), clip: top([...rowsOf(cTop, 'clips'), ...clips], null) },
+        all: { vod: top([...rowsOf(vTop, 'vods'), ...vods], null), clip: top([...clipsTop, ...clips], null) },
     };
 }
 
@@ -561,7 +567,7 @@ function _resetCaches() {
 }
 
 module.exports = {
-    isPublic,
+    isPublic, finished,
     publicPartsForStreams, publicVodsForStreams, attachPublicVods, publicVodIdsByStream, vodsForManagedStream, userVods, vodCounts,
     userClips, countClipsTaken, streamClips, clipStartTimes, refreshStreamClipCount, topContentRanges,
     userPastes, countUserPastes, userPastesForAi, publicPastesForAi, sameRead, avatarPastes,

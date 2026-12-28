@@ -2,10 +2,14 @@
 const identity = require('../auth/identity-sync');
 const hits = new Map();
 const TTL = 30000;
-/** The same public 100-subject read every site uses; missing/down is omitted, never a guessed level. */
-async function batchForUsers(ids, { fetchImpl = globalThis.fetch, subjectOf = identity.subjectOf, now = Date.now } = {}) {
+/**
+ * The same public 100-subject read every site uses; missing/down is omitted, never a guessed level. `subjects` (Map of
+ * user id → subject, identity.subjectsOf) is the caller's own read of them; without it the ids are looked up here.
+ */
+async function batchForUsers(ids, { fetchImpl = globalThis.fetch, subjectOf = identity.subjectOf, subjects = null, now = Date.now } = {}) {
     const unique = [...new Set(ids.map(Number).filter(Number.isSafeInteger))];
-    const pairs = await Promise.all(unique.map(async id => [id, await subjectOf(id).catch(() => null)]));
+    const pairs = subjects ? unique.map(id => [id, subjects.get(id) || null])
+        : await Promise.all(unique.map(async id => [id, await subjectOf(id).catch(() => null)]));
     const missing = [...new Set(pairs.map(([, s]) => s).filter(s => s && (!hits.has(s) || now() - hits.get(s).at >= TTL)))];
     for (let i = 0; i < missing.length; i += 100) {
         const subjects = missing.slice(i, i + 100);

@@ -17,6 +17,7 @@
         "/js/chat-shared.js",
         "/shared/ov-composer.js",
         "/js/composer.js",
+        "/js/deploy-news.js",
         "/js/chat.js"
       ],
       "stubs": [
@@ -84,7 +85,7 @@
       ]
     },
     "homeFeedGlimpse": {
-      "js": ["/shared/ov-home.js"]
+      "js": ["/shared/ov-home.js", "/js/home-feed-layout.js"]
     },
     "feeds": {
       "css": [
@@ -126,7 +127,9 @@
         "/js/ov-mini-player.js",
         "/js/ov-playback-life.js",
         "/js/dvr-time.js",
+        "/shared/ov-stream-player.js",
         "/js/stream-player.js",
+        "/js/stream-offers.js",
         "/js/clip-editor.js",
         "/js/dvr-markers.js",
         "/shared/ov-float.js",
@@ -207,6 +210,7 @@
       "stubs": [
         "editAboutFromTab",
         "loadMoreChannelAgents",
+        "setChannelClipMode",
         "switchChannelTab",
         "toggleChannelChat",
         "toggleMobileChat"
@@ -239,6 +243,15 @@
         "vcDockCycleSize",
         "vcOpenFullCall",
         "vcToggleDockSettings"
+      ]
+    },
+    "chatWindow": {
+      "css": [
+        "/css/features/chat-window.css"
+      ],
+      "js": [
+        "/shared/ov-chat-embed.js",
+        "/js/chat-window.js"
       ]
     },
     "chatpage": {
@@ -471,6 +484,7 @@
         "/shared/kit.css"
       ],
       "js": [
+        "/shared/kit.js",
         "/js/recap.js"
       ]
     },

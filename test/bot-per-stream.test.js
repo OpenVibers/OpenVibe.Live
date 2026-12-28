@@ -82,6 +82,8 @@ console.warn = () => {};
     const slot = async (slug) => Number((await db.createManagedStream({ user_id: 1, channel_id: chan.id, slug, title: slug, protocol: 'webrtc', stream_key: `${slug}`.padEnd(40, 'k') })).lastInsertRowid);
     const A = await slot('robot'), B = await slot('game'), C = await slot('quiet');
     const setBot = (id, bot, user = 1) => call('PUT', `/api/streams/managed/${id}`, { user, body: { bot } });
+    // The owner runs every robot here: whether they may bind one is bot-embed-binding.test.js's.
+    require('../server/bot/may-bind').refusal = async () => null;
 
     try {
         await check('a slot follows the channel, shows its own robot, or none; only its owner chooses', async () => {

@@ -5,7 +5,7 @@
  * and survives a reload: pending cuts are kept in localStorage (ov_clip_jobs, 30 minutes at most) and
  * the next page that loads this reattaches to them.
  *
- *   OVClipJobs.follow(clipId, jobId, { onReady(clip, { account }), onFailed(message), onRetry(job) }, kind?, account?)
+ *   OVClipJobs.follow(clipId, jobId, { onReady(clip, { account }), onFailed(message), onRetry(job) }, kind?, account?, { pending }?)
  *   OVClipJobs.resume({ onReady, onFailed, onRetry }, byKind?)   follow what an earlier page left pending
  *   OVClipJobs.pending()                                  [{ clipId, jobId, kind, account, at }]
  *   OVClipJobs.drop(clipId)                               a clip deleted on this page: its cuts are no longer followed
@@ -14,24 +14,29 @@
  * handlers (byKind[kind]) instead of a new clip's (which open the editor again); without one, the first handlers.
  * `account` is who pressed Clip: the cut is followed, and its handlers run, only while that account is the page's (the
  * clip editor opens for it alone); under another account the page stops following it and keeps it for the initiator.
+ * `pending` is a clip Media waits to make until the recording's parts it covers are prepared (POST /api/vods/clips
+ * answered 202 { pending: true, job_id }): that can take hours, not minutes. It is kept and followed for 6 hours, polled
+ * when Media says it looks again (the job's run_after, every 5 to 60 s), and its waits are not retries to announce.
  */
 (function () {
     'use strict';
     var KEY = 'ov_clip_jobs';
     var MAX_AGE_MS = 30 * 60 * 1000;
+    var PENDING_MAX_AGE_MS = 6 * 60 * 60 * 1000;   // Media's longest wait for a recording's parts is about 3.5 hours
     var followed = {};   // jobId -> its clip's id, while this page follows it
 
     function load() {
         try {
             var list = JSON.parse(localStorage.getItem(KEY) || '[]');
-            return Array.isArray(list) ? list.filter(function (e) { return e && e.clipId && e.jobId && Date.now() - e.at < MAX_AGE_MS; }) : [];
+            return Array.isArray(list) ? list.filter(function (e) { return e && e.clipId && e.jobId && Date.now() - e.at < (e.pending ? PENDING_MAX_AGE_MS : MAX_AGE_MS); }) : [];
         } catch (e) { return []; }
     }
     function save(list) { try { localStorage.setItem(KEY, JSON.stringify(list.slice(-10))); } catch (e) { /* storage off: this page still follows */ } }
     function forget(jobId) { save(load().filter(function (e) { return e.jobId !== jobId; })); delete followed[jobId]; }
-    function remember(clipId, jobId, kind, account) {
+    function remember(clipId, jobId, kind, account, pending, at) {
         var list = load().filter(function (e) { return e.jobId !== jobId; });
-        var entry = { clipId: clipId, jobId: jobId, at: Date.now() };
+        var entry = { clipId: clipId, jobId: jobId, at: at || Date.now() };
+        if (pending) entry.pending = true;
         if (kind) entry.kind = String(kind);
         if (account) entry.account = String(account);
         list.push(entry);
@@ -46,18 +51,27 @@
         return t ? { Authorization: 'Bearer ' + t } : {};
     }
 
-    function follow(clipId, jobId, h, kind, account) {
+    // When to ask again about a pending clip: when Media says it looks again, at least 5 s and at most 60 s from now.
+    function pendingDelay(job) {
+        var at = job && job.run_after != null ? (typeof job.run_after === 'number' ? job.run_after : Date.parse(job.run_after)) : NaN;
+        var wait = isFinite(at) ? at - Date.now() : 30000;
+        return Math.max(5000, Math.min(60000, wait));
+    }
+
+    function follow(clipId, jobId, h, kind, account, opts) {
         h = h || {};
         account = account ? String(account) : '';
+        var pending = !!(opts && opts.pending);
         if (!clipId || !jobId || followed[jobId]) return;
         followed[jobId] = String(clipId);
-        remember(clipId, jobId, kind, account);
-        var started = Date.now(), tries = 0, retried = 0;
+        // A resumed one keeps the time it was first asked for: its age is counted from then, not from each reload.
+        var started = (opts && opts.at) || Date.now(), tries = 0, retried = 0;
+        remember(clipId, jobId, kind, account, pending, started);
         // Another account on the page: stop here, and leave the cut stored for the account that started it.
         var other = function () { if (account && pageAccount() !== account) { delete followed[jobId]; return true; } return false; };
         (function poll() {
             if (!followed[jobId] || other()) return;
-            if (Date.now() - started > MAX_AGE_MS) { forget(jobId); return; }
+            if (Date.now() - started > (pending ? PENDING_MAX_AGE_MS : MAX_AGE_MS)) { forget(jobId); return; }
             fetch('/api/clips/' + encodeURIComponent(clipId) + '/job?job=' + encodeURIComponent(jobId), { headers: headers(), credentials: 'same-origin' })
                 .then(function (r) { return r.status === 404 || r.status === 403 ? { gone: true } : (r.ok ? r.json() : null); })
                 .then(function (d) {
@@ -67,9 +81,9 @@
                     if (job && job.status === 'succeeded') { forget(jobId); if (h.onReady) h.onReady(d.clip || { id: clipId }, { account: account }); return; }
                     if (job && (job.status === 'failed' || job.status === 'cancelled')) { forget(jobId); if (h.onFailed) h.onFailed(job.error || 'The clip could not be cut'); return; }
                     // A failed attempt waits for its retry (the server backs off): say so once per attempt.
-                    if (job && job.status === 'queued' && job.attempts > retried) { retried = job.attempts; if (h.onRetry) h.onRetry(job); }
+                    if (!pending && job && job.status === 'queued' && job.attempts > retried) { retried = job.attempts; if (h.onRetry) h.onRetry(job); }
                     tries++;
-                    setTimeout(poll, job && job.attempts > 0 ? 5000 : Math.min(4000, 800 + tries * 200));
+                    setTimeout(poll, pending ? pendingDelay(job) : job && job.attempts > 0 ? 5000 : Math.min(4000, 800 + tries * 200));
                 })
                 .catch(function () { tries++; setTimeout(poll, Math.min(15000, 2000 * tries)); });
         })();
@@ -78,7 +92,7 @@
     function resume(h, byKind) {
         load().forEach(function (e) {
             var own = e.kind && byKind && Object.prototype.hasOwnProperty.call(byKind, e.kind) ? byKind[e.kind] : null;
-            follow(e.clipId, e.jobId, own || h, e.kind, e.account);
+            follow(e.clipId, e.jobId, own || h, e.kind, e.account, { pending: !!e.pending, at: e.at });
         });
     }
 

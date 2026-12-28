@@ -32,8 +32,9 @@ assert.ok(/\.dash-grid \{ grid-template-columns: minmax\(0, 1fr\); \}/.test(phon
 assert.ok(/\.dash-card \.key-display \{ flex-direction: row; \}/.test(phone), 'Copy and Preview share a row on a phone');
 
 assert.ok(/fa-copy" aria-hidden="true"><\/i> Copy'/.test(js) && /aria-hidden="true"><\/i> Preview'/.test(js), 'scene buttons are labelled');
-// 12-16: the Overlays tab's cards (chat, the viewer count, alerts) each label Copy link and Open, in a row under the link.
-assert.strictEqual((html.match(/data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"><\/i> Copy link/g) || []).length, 3, 'every overlay copy button is labelled');
-assert.strictEqual((html.match(/data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"><\/i> Open/g) || []).length, 3, 'and Open');
+// 12-16: the Overlays tab's cards (chat, the viewer count, alerts, and your stream as a source, plan 176) each label
+// Copy link and Open, in a row under the link.
+assert.strictEqual((html.match(/data-ovl-copy><i class="fa-solid fa-copy" aria-hidden="true"><\/i> Copy link/g) || []).length, 4, 'every overlay copy button is labelled');
+assert.strictEqual((html.match(/data-ovl-open><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"><\/i> Open/g) || []).length, 4, 'and Open');
 
 console.log('dashboard on a phone: Bench in the Chat tab, columns that shrink, labelled address buttons');

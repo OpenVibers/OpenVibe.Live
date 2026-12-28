@@ -38,9 +38,18 @@ function runFfmpeg(args, killMs) {
     });
 }
 
-async function captureRtmp(stream, seconds) {
+// A one-shot chunk may be asked for by work that can be revoked while it waits (an AI viewers' look: Pause, Stop,
+// Kill, consent; Stream Memory switched off). Its gate { beforeCapture } is asked after every await and right before
+// a decode starts or an SFU consumer or OpenRestream tap is opened (12-21, review of #1612 on e5386dfa).
+async function mayCapture(gate) {
+    if (!gate || typeof gate.beforeCapture !== 'function') return true;
+    try { return await gate.beforeCapture() === true; } catch { return false; }
+}
+
+async function captureRtmp(stream, seconds, gate = null) {
     const streamKey = await resolveStreamKey(stream);
     if (!streamKey) return null;
+    if (!await mayCapture(gate)) return null;
     const out = tmpWav(stream.id);
     const url = `http://127.0.0.1:${FLV_PORT}/live/${streamKey}.flv`;
     const ok = await runFfmpeg([
@@ -69,7 +78,7 @@ function formatFmtp(params) {
 // the SDP ffmpeg needs to decode it. Shared by the one-shot chunk grab and the continuous
 // capture, so there is exactly one copy of the SDP construction.
 // Returns { sdpPath, cleanup } or null.
-async function _prepareWebrtcSource(stream) {
+async function _prepareWebrtcSource(stream, gate = null) {
     let webrtcSFU;
     try { webrtcSFU = require('../streaming/webrtc-sfu'); } catch { return null; }
     const roomId = `stream-${stream.id}`;
@@ -87,6 +96,7 @@ async function _prepareWebrtcSource(stream) {
     try { ({ rtpPort, rtcpPort } = await allocateRtpPair(26300)); }
     catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: ${e.message}`); return null; }
 
+    if (!await mayCapture(gate)) return null;
     let consumer;
     try {
         consumer = await webrtcSFU.createPlainConsumer(roomId, audioProducer.id, '127.0.0.1', rtpPort, rtcpPort);
@@ -139,7 +149,7 @@ async function _prepareWebrtcSource(stream) {
 // AI moments and no Rundown). WebRTC: a tap (OpenRestream POST /api/v1/sessions/:id/taps) sends the audio as RTP to a
 // port here; RTMP: OpenRestream's own HTTP-FLV playback. Answers null when OpenRestream does not hold the stream, and
 // { inputArgs: null } when it does but has nothing to give yet (the caller then tries again later, not Live's paths).
-async function _prepareOpenreSource(stream) {
+async function _prepareOpenreSource(stream, gate = null) {
     let mirror;
     try { mirror = require('../openre/mirror'); } catch { return null; }
     const session = await mirror.sessionForStream(stream.id).catch(() => null);
@@ -155,6 +165,7 @@ async function _prepareOpenreSource(stream) {
     }
     let rtpPort;
     try { ({ rtpPort } = await allocateRtpPair(26300)); } catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: ${e.message}`); return none; }
+    if (!await mayCapture(gate)) return none;
     let tap;
     try {
         const r = await client.request('POST', `/api/v1/sessions/${session.session_id}/taps`, { body: { audio_port: rtpPort } });
@@ -189,15 +200,16 @@ const SDP_INPUT_ARGS = [
 // recogniser struggles with. loudnorm brought a real 60s clip from -31.1dB to -26.2dB.
 const LOUDNORM = 'loudnorm=I=-16:TP=-1.5:LRA=11';
 
-async function captureWebrtc(stream, seconds) {
-    const ext = await _prepareOpenreSource(stream).catch(() => null);
+async function captureWebrtc(stream, seconds, gate = null) {
+    const ext = await _prepareOpenreSource(stream, gate).catch(() => null);
     let src = ext;
     if (!ext) {
-        const sfu = await _prepareWebrtcSource(stream);
+        const sfu = await _prepareWebrtcSource(stream, gate);
         src = sfu ? { inputArgs: [...SDP_INPUT_ARGS, '-i', sfu.sdpPath], cleanup: sfu.cleanup } : null;
     }
     if (!src || !src.inputArgs) return null;
     const { cleanup } = src;
+    if (!await mayCapture(gate)) { cleanup(); return null; }
     const out = tmpWav(stream.id);
 
     const ok = await runFfmpeg([
@@ -236,20 +248,20 @@ async function captureWebrtc(stream, seconds) {
  * Picks the ingest path from the stream protocol, with a fallback.
  * @returns {Promise<string|null>} wav path (caller unlinks) or null.
  */
-async function captureAudioChunk(stream, seconds = 12) {
-    if (!stream) return null;
+async function captureAudioChunk(stream, seconds = 12, gate = null) {
+    if (!stream || !await mayCapture(gate)) return null;
     const proto = String(stream.protocol || '').toLowerCase();
     try {
         // An OpenRestream stream (either protocol) is heard through OpenRestream (_prepareOpenreSource).
-        if (await require('../openre/mirror').ownsStream(stream.id).catch(() => false)) return await captureWebrtc(stream, seconds);
+        if (await require('../openre/mirror').ownsStream(stream.id).catch(() => false)) return await captureWebrtc(stream, seconds, gate);
         if (proto === 'rtmp') {
-            return await captureRtmp(stream, seconds);
+            return await captureRtmp(stream, seconds, gate);
         }
         // webrtc/whip (and jsmpeg, which also flows through the SFU room) → try SFU first
-        const viaSfu = await captureWebrtc(stream, seconds);
+        const viaSfu = await captureWebrtc(stream, seconds, gate);
         if (viaSfu) return viaSfu;
         // Fallback: some setups still expose an FLV mirror
-        return await captureRtmp(stream, seconds);
+        return await captureRtmp(stream, seconds, gate);
     } catch (err) {
         console.warn(`[AI-Hear] audio capture failed for stream ${stream.id}:`, err.message);
         return null;
@@ -499,6 +511,16 @@ function spooledStreamIds() {
     } catch { return []; }
 }
 
+/**
+ * Does this stream still have audio waiting for the transcriber (a live capture, or the tail drained after it ended)?
+ * Until it is drained its timeline's speech is not complete. Reads the directory only: unlike pendingSegments it never
+ * drops a segment. A directory that cannot be read for another reason than being gone counts as waiting.
+ */
+function hasPendingAudio(streamId) {
+    try { return fs.readdirSync(spoolDir(streamId)).some((n) => /^seg-\d{6}\.wav$/.test(n)); }
+    catch (err) { return !(err && err.code === 'ENOENT'); }
+}
+
 /** Remove a stream's whole spool directory (call when the stream ends). */
 function purgeSpool(streamId) {
     _startedHere.delete(streamId);
@@ -511,6 +533,6 @@ function purgeSpool(streamId) {
 module.exports = {
     captureAudioChunk,
     startContinuousCapture, stopContinuousCapture, stopAllCaptures, isCapturing,
-    pendingSegments, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
+    pendingSegments, hasPendingAudio, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
     SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource,
 };
