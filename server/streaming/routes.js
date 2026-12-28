@@ -398,7 +398,7 @@ async function channelPage(req, res) {
         const media = require('../media-client');
         const mediaLookups = require('../media-proxy/lookups');
         const _rows = (r, k) => (r && r[k]) || (Array.isArray(r) ? r : []);
-        let vods = [], vodTotal = 0, clips = [], clipTotal = 0, clipsOfStreams = [], clipsOfTotal = 0, aiClips = [], aiClipsTotal = 0;
+        let vods = [], vodTotal = 0, clips = [], clipTotal = 0, clipsOfStreams = [], clipsOfTotal = 0, clipsOfFailed = false, aiClips = [], aiClipsTotal = 0;
         if (!pollOnly) {
             // People's clips and the AI's are separate lists (roadmap 33.6: made, then derived). The
             // auto-clip job cuts in the streamer's name, so without auto_generated=0 its clips would
@@ -438,7 +438,7 @@ async function channelPage(req, res) {
                 } catch { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
             }));
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
-            clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length;
+            clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length; clipsOfFailed = cor == null;
             aiClips = _rows(air, 'clips').filter(isAi); aiClipsTotal = air?.total ?? aiClips.length;
             // Media's include_private=0 reads the old visibility column; a row shared with named people or by link can
             // still say public there. Everyone but the owner and staff gets what everyone may see: finished public
@@ -755,6 +755,7 @@ async function channelPage(req, res) {
             clipsOfLimit,
             clipsOfOffset,
             clipsOfHasMore: clipsOfOffset + clipsOfStreams.length < clipsOfTotal,
+            ...(clipsOfFailed ? { clipsOfFailed: true } : {}),   // Media did not answer: an empty list here is not "none"
             // AI Moments of this channel: auto-clips, listed after people's clips and labelled.
             aiClips,
             aiClipsTotal,
@@ -936,6 +937,7 @@ router.get('/channel/:username/live', async (req, res) => {
         res.json({
             channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
                 subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id),
+                is_nsfw: Number(channel.is_nsfw) ? 1 : 0,   // marked mature while a stream runs: the stream's own flag is from its start
                 ...(chatLimits ? { chat_limits: chatLimits } : {}) },
             streams: liveStreams,
         });
