@@ -15,7 +15,7 @@
     let _statusTimer = null;
     const _dirty = {};          // pending settings edits (key → value)
     let _saveTimer = null;
-    let _budgetShown = null;    // the daily budget field as loaded: a save sends the budget only when it was changed
+    let _budgetShown = null;    // the daily budget the server last confirmed, as the field shows it; null until a config read or save answered
 
     const GROUPS = [
         { id: 'activity', title: 'Activity', icon: 'fa-gauge-high', keys: ['activity', 'lines_per_min', 'director_interval_sec', 'idle_interval_sec', 'lines_per_tick', 'min_gap_sec'] },
@@ -245,11 +245,17 @@
     };
 
     // No budget stored (null) shows an empty field, not the 20¢ a new channel starts with; $0 shows 0.00.
-    function showBudget(c) {
+    function budgetText(c) {
         const cents = c ? c.daily_budget_cents : undefined;
-        const text = cents === null || cents === undefined || !Number.isFinite(Number(cents)) ? '' : (Number(cents) / 100).toFixed(2);
-        const el = $('aiv-budget'); if (el) el.value = text;
-        _budgetShown = el ? el.value : text;
+        return cents === null || cents === undefined || !Number.isFinite(Number(cents)) ? '' : (Number(cents) / 100).toFixed(2);
+    }
+    // The confirmed budget becomes the baseline. The field is repainted only when it still holds what it held when
+    // the save went out (typedAtSave): a budget typed while a save was on its way stays, and is sent by the next save.
+    function showBudget(c, typedAtSave) {
+        const text = budgetText(c);
+        const el = $('aiv-budget');
+        if (el && (typedAtSave === undefined || el.value === typedAtSave)) el.value = text;
+        _budgetShown = text;
     }
 
     window.saveAiViewers = async function saveAiViewers(btn) {
@@ -264,8 +270,11 @@
         for (const role of ['chat', 'vision', 'director', 'summary']) body.settings.byo[`model_${role}`] = val(`aiv-byo-model-${role}`)?.value || '';
         // The budget only when the streamer changed it: an unrelated save sent the field back, and a stored $0 or none
         // became a budget that runs (12-27 review). A changed budget is sent as typed; $0 or blank is no budget.
+        // Before any config read answered there is no baseline: the field holds the page's own default, not a budget the
+        // streamer chose, so it is never sent then (12-27 review).
         const budgetEl = val('aiv-budget');
-        if (budgetEl && budgetEl.value !== _budgetShown) body.daily_budget_cents = Math.round((parseFloat(budgetEl.value) || 0) * 100);
+        const typedAtSave = budgetEl ? budgetEl.value : undefined;
+        if (budgetEl && _budgetShown !== null && budgetEl.value !== _budgetShown) body.daily_budget_cents = Math.round((parseFloat(budgetEl.value) || 0) * 100);
         const keyVal = val('aiv-byo-key')?.value || ''; if (keyVal) body.byo_key = keyVal;
         if (mode === 'computer') {
             // A model on their own computer: the machine (or any of theirs) and the model; no key, no address.
@@ -281,7 +290,7 @@
         try {
             const data = await api('/ai-viewers/config', { method: 'PUT', body });
             _cfg = { ..._cfg, ...data };
-            if (data.config) showBudget(data.config);
+            if (data.config) showBudget(data.config, typedAtSave);
             toast('Saved', 'success'); renderStatus(data.status, data.budget); renderLocal();
             const keyEl = val('aiv-byo-key'); if (keyEl) keyEl.value = '';
             const keyStatus = $('aiv-byo-key-status'); if (keyStatus && data.config) keyStatus.textContent = data.config.has_byo_key ? 'A key is saved. Leave blank to keep it.' : '';

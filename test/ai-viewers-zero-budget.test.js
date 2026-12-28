@@ -104,12 +104,13 @@ const assert = require('assert');
     const field = (value = '') => ({ value, checked: false, disabled: false, textContent: '', innerHTML: '', hidden: false, indeterminate: false, style: {}, classList: { contains: () => false, add() {}, remove() {}, toggle() {} } });
     const page = { 'dash-aibot-card': field(), 'aiv-keymode': field('shared'), 'aiv-budget': field('0.20'), 'aiv-byo-url': field(''), 'aiv-byo-model': field('gpt-4o-mini'), 'aiv-byo-provider': field('openai') };
     const puts = [];
+    let hold = null;   // while set, a PUT waits for it: a save on its way
     const ctx = {
         document: { getElementById: (id) => page[id] || null, querySelectorAll: () => [] },
         toast: () => {}, esc: (s) => String(s), console, setTimeout, clearTimeout, setInterval, clearInterval,
         api: async (p, opts = {}) => {
             const method = opts.method || 'GET';
-            if (method === 'PUT') puts.push(opts.body);
+            if (method === 'PUT') { puts.push(opts.body); if (hold) await hold; }
             const r = await request(method, `/api${p}`, opts.body);
             if (r.status >= 400) throw new Error((r.json && r.json.error) || `HTTP ${r.status}`);
             return r.json;
@@ -121,6 +122,16 @@ const assert = require('assert');
     const quietWarn = console.warn;
     console.warn = () => {};   // the cap sync to OpenVibe.AI has no AI to reach here
     try {
+        // ── save-before-config: Save pressed while the first config read has not answered (or failed) ──
+        // The field holds the page's own default (here the old 20¢); it is no budget the streamer chose and is not sent.
+        await raw.prepare('UPDATE channel_ai_config SET daily_budget_cents = 0, use_shared_key = 1 WHERE user_id = ?').run(U);
+        page['aiv-byo-model'].value = 'gpt-4o-mini';
+        await ctx.saveAiViewers(null);
+        assert.strictEqual(puts.length, 1, 'the dashboard saved once before its settings loaded');
+        assert.ok(!('daily_budget_cents' in puts[0]), `a save before the settings loaded sent the field's default as a budget (${JSON.stringify(puts[0].daily_budget_cents)})`);
+        assert.strictEqual(await saved(U), 0, 'a stored $0 is kept by a save before the settings loaded');
+        assert.strictEqual((await budget.budgetStatus(U)).reason, 'no_budget', 'a stored $0 stays quiet after a save before the settings loaded');
+        page['aiv-budget'].value = '0.20';
         for (const legacy of [0, null]) {
             await raw.prepare('UPDATE channel_ai_config SET daily_budget_cents = ?, use_shared_key = 1 WHERE user_id = ?').run(legacy, U);
             const got = await request('GET', '/api/ai-viewers/config');
@@ -152,6 +163,22 @@ const assert = require('assert');
         await ctx.saveAiViewers(null);
         assert.strictEqual(await saved(U), 0, 'a typed $0 is saved as $0');
         assert.strictEqual((await budget.budgetStatus(U)).reason, 'no_budget', 'a typed $0 is quiet');
+        // ── budget-edit-during-save: an unrelated save on its way, the streamer types 0.35, then the save answers $0 ──
+        assert.strictEqual(page['aiv-budget'].value, '0.00', 'the field shows the saved $0');
+        page['aiv-byo-model'].value = 'gpt-4.1';
+        let release;
+        hold = new Promise((r) => { release = r; });
+        const onItsWay = ctx.saveAiViewers(null);
+        page['aiv-budget'].value = '0.35';
+        hold = null; release();
+        await onItsWay;
+        assert.ok(!('daily_budget_cents' in puts.at(-1)), 'the unrelated save did not carry the budget');
+        assert.strictEqual(page['aiv-budget'].value, '0.35', `the save's answer wrote over a budget typed while it was on its way (${JSON.stringify(page['aiv-budget'].value)})`);
+        assert.strictEqual(await saved(U), 0, 'the unrelated save kept the stored $0');
+        await ctx.saveAiViewers(null);
+        assert.strictEqual(puts.at(-1).daily_budget_cents, 35, 'the budget typed during the earlier save is sent by the next one');
+        assert.strictEqual(await saved(U), 35, 'and saved');
+        assert.strictEqual(page['aiv-budget'].value, '0.35', 'the field shows what was saved');
     } finally {
         console.warn = quietWarn;
         server.close();
