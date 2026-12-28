@@ -80,6 +80,26 @@ const assert = require('assert');
     assert.strictEqual(await voice.allowanceSpent(U), true, 'a $0 allowance is spent');
     await db.upsertChannelAiConfig(U, { daily_budget_cents: 500 });
     assert.strictEqual(await voice.allowanceSpent(U), false, 'a $5 allowance with nothing spent is not');
+    // unreadable-allowance (12-27): a ceiling or a spend that could not be read is no "no limit": the voice writes no
+    // paid line, and is not marked as spent either.
+    {
+        let asked = 0;
+        const w = new voice.Writer({ now: () => 1e12, generate: async () => { asked++; return 'The tests are green.'; } });
+        const vrow = { managed_stream_id: 987654, user_id: U, mode: 'narrated', personality: 'calm', task: { title: 'A task' } };
+        const realCfg = db.getChannelAiConfig, realCost = db.getAiCostTodayForUser;
+        try {
+            db.getChannelAiConfig = async () => { throw new Error('database unreachable'); };
+            assert.strictEqual(await w.onStep(vrow, { title: 'Step', status: 'passed' }), null, 'an unreadable allowance writes no line');
+            assert.strictEqual(await w.maybeIdle(vrow), null, 'an unreadable allowance writes no idle line');
+            db.getChannelAiConfig = realCfg;
+            db.getAiCostTodayForUser = async () => { throw new Error('database unreachable'); };
+            assert.strictEqual(await w.onStep(vrow, { title: 'Step', status: 'passed' }), null, 'an unreadable spend writes no line');
+        } finally { db.getChannelAiConfig = realCfg; db.getAiCostTodayForUser = realCost; }
+        assert.strictEqual(asked, 0, `an allowance that could not be read asked the model for ${asked} paid lines`);
+        assert.ok(!vrow.voice_paused, 'an unreadable allowance does not mark the voice as spent');
+        assert.ok(await w.onStep(vrow, { title: 'Step', status: 'passed' }), 'readable again with room: the line is written');
+        assert.strictEqual(asked, 1, 'readable again: one line asked for');
+    }
 
     // ── unrelated-save-keeps-no-budget: the dashboard's own Save, through the real route ──
     const auth = require('../server/auth/auth');

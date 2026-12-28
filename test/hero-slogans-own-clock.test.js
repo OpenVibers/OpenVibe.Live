@@ -9,6 +9,8 @@
 //   - same-due-overlap-and-unreadable-clock (12-27 review): a moments run and the slogan job's own timer that find the
 //     same batch due at once, while the AI's budget check is still answering, ask for one batch, not two; a batch
 //     whose clock cannot be read (the database read fails) is not due, and asks for none
+//   - thin-batch-saved: a batch saved with fewer than 8 words is still due by its word count, and waits the hour a
+//     failed batch waits instead of being asked for again on every five-minute run
 //   node --import ./test/helpers/pg-preload.mjs test/hero-slogans-own-clock.test.js
 const assert = require('assert');
 
@@ -37,6 +39,7 @@ const assert = require('assert');
     aiService.structured = async (workflow) => {
         if (workflow !== 'live.hero.slogans') return null;
         sloganCalls++;
+        if (answer === 'thin') return { audiences: ['night owls', 'gamers', 'coders', 'artists', 'cooks'], quips: Array.from({ length: 10 }, (_, i) => `a quip ${i}`) };
         if (answer !== 'good') return null;
         return { audiences: Array.from({ length: 10 }, (_, i) => `night owls ${i}`), quips: Array.from({ length: 10 }, (_, i) => `a quip ${i}`) };
     };
@@ -130,6 +133,20 @@ const assert = require('assert');
         // Readable again and due: the next run asks once.
         await run();
         assert.strictEqual(sloganCalls, unread + 1, 'a readable, due clock asks once');
+
+        // ── thin-batch-saved (12-27): a batch with too few words (5 audiences, 10 quips) is saved but is still due by
+        // its word count; each moments run every five minutes asked for another paid batch. It waits its hour.
+        clock += 2 * 3600e3;
+        await db.setState('home_hero_slogans', JSON.stringify({ v: 3, audiences: [], quips: [], updated_at: 0 }));
+        answer = 'thin';
+        const thin = sloganCalls;
+        for (let i = 0; i < 12; i++) { await run(); clock += FIVE_MIN; }
+        assert.strictEqual(JSON.parse(await db.getState('home_hero_slogans')).audiences.length, 5, 'the thin batch was saved');
+        assert.strictEqual(sloganCalls - thin, 1, `a thin batch: an hour of moments runs asked for ${sloganCalls - thin} slogan batches, not one`);
+        clock += 1000;
+        answer = 'good';
+        await run();
+        assert.strictEqual(sloganCalls - thin, 2, 'after the hour, a thin batch is asked for again');
     } finally {
         Date.now = realNow;
         console.log = quietLog; console.warn = quietWarn;

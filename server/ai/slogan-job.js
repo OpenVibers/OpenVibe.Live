@@ -175,6 +175,9 @@ async function _generate() {
             v: SLOGAN_FORMAT, audiences, quips, ...(activities.length ? { activities } : {}), updated_at: Date.now(),
         }));
         console.log(`[Slogans] Fresh daily batch: ${audiences.length} words, ${quips.length} slogans (from full AI context)`);
+        // A batch saved with too few words is still due by _dueForRegen, so without this every check (the moments run's
+        // and this job's own, every five minutes) asked for a new paid batch: it waits the hour a failed batch waits.
+        if (audiences.length < MIN_AUDIENCES) { _failedAt = Date.now(); console.warn(`[Slogans] only ${audiences.length} words; trying again in an hour`); }
     } catch (e) {
         _failedAt = Date.now();
         console.warn('[Slogans] generation failed:', e.message);
@@ -186,6 +189,7 @@ async function _generate() {
 // A failed attempt waits an hour before the next one (from 11-10 to 11-13 a failing model was asked 850 times, once
 // every five minutes).
 const RETRY_AFTER_FAIL_MS = 60 * 60 * 1000;
+const MIN_AUDIENCES = 8;   // fewer stored words than this and a batch is due
 let _failedAt = 0;
 
 // A clock that cannot be read is not due: _loadPool answers a failed read with an empty pool, which looked like a
@@ -197,7 +201,7 @@ async function _dueForRegen() {
     try { stored = await db.getState('home_hero_slogans'); } catch { return false; }
     const pool = _poolFrom(stored);
     if (pool.v !== SLOGAN_FORMAT) return true;                 // new prompt/format
-    if (pool.audiences.length < 8) return true;                // empty / too small
+    if (pool.audiences.length < MIN_AUDIENCES) return true;    // empty / too small
     if (pool.audiences.some(a => _BAD_AUDIENCE.test(String(a)))) return true; // old buggy shapes ("… live streaming")
     if (!pool.updated_at || (Date.now() - pool.updated_at) >= INTERVAL_MS) return true; // 12h elapsed
     return false;
