@@ -547,54 +547,43 @@ async function eligibleTakes(userId, stream, { from = null, to, ids = null }) {
     `, [stream.id, userId, ...(chosen ? [...chosen, Math.floor(to)] : [Math.ceil(from), Math.floor(to)])]).then((r) => r || [], () => null);
 }
 
-// Every recording a take was written from. A take keeps only the FIRST recording of its lines (rundown/desk.js
-// keepSegments), so a take over a reconnect (a public part, then a private one) names the public part alone. Its own
-// speech lines (the desk's span: start - 1 to end + 1) say which parts it spans. The desk compares each line's time
-// rounded to a tenth (nextStretch), so a line up to 0.05 s outside those bounds is in its span: the read takes 0.05 s
-// more on each side (a line more is one more recording to be public, never one less). A take with no line in its span
-// (the desk then fell back to its stretch's first recording) cannot be checked: it has no answer and stays out.
-// null = the read failed: no take.
-async function takeParts(stream, ids) {
-    const parts = new Map(ids.map((id) => [Number(id), null]));
-    if (!ids.length) return parts;
+// Every recording a take may have been written from: every part of its stream. A take does not say which lines it was
+// written from. The desk gives the AI a whole stretch of the stream's speech, then keeps on the take only the first
+// recording of the lines in the take's span, or, when it discarded every line there (a game line, a repeated one, one
+// read out from chat), the first recording of the whole stretch (rundown/desk.js keepSegments, Live #1568 review 4): a
+// public "Victory!" in the span named the public part while the take was written from private reconnect speech beside
+// it. Which lines went in cannot be read back, so every part the stream has is a source: each part the recorder logged
+// (stream_history), each recording its speech lines are stamped with, and each its takes and its episode name, as the
+// Rundown's own episode is the strictest of its parts (rundown/visibility.js). More parts than MAX_PARTS cannot all be
+// asked: no answer, no take. null = the read failed: no take.
+const MAX_PARTS = 50;
+async function streamParts(stream) {
+    const sid = Number(stream.id);
     const rows = await db.all(`
-        SELECT rs.id, te.vod_id
-        FROM rundown_segments rs
-        JOIN stream_timeline_events te ON te.stream_id = rs.stream_id AND te.kind = 'speech'
-            AND te.start_sec >= rs.start_sec - 1.05 AND te.start_sec <= rs.end_sec + 1.05
-        WHERE rs.stream_id = ? AND rs.id IN (${ids.map(() => '?').join(', ')})
-    `, [stream.id, ...ids]).catch(() => null);
-    if (!Array.isArray(rows)) return null;
-    for (const row of rows) {
-        const id = Number(row.id);
-        if (!parts.has(id)) continue;
-        const set = parts.get(id) || new Set();
-        if (row.vod_id != null) set.add(String(row.vod_id));
-        parts.set(id, set);
-    }
-    return parts;
+        SELECT vod_id FROM stream_history WHERE stream_id = ? AND kind = 'part' AND vod_id IS NOT NULL
+        UNION SELECT vod_id FROM stream_timeline_events WHERE stream_id = ? AND kind = 'speech' AND vod_id IS NOT NULL
+        UNION SELECT vod_id FROM rundown_segments WHERE stream_id = ? AND vod_id IS NOT NULL
+        UNION SELECT vod_id FROM rundown_episodes WHERE stream_id = ? AND vod_id IS NOT NULL
+        LIMIT ${MAX_PARTS + 1}
+    `, [sid, sid, sid, sid]).catch(() => null);
+    if (!Array.isArray(rows) || rows.length > MAX_PARTS) return null;
+    return [...new Set(rows.map((row) => String(row.vod_id)))];
 }
 
-// The takes still eligible: the share, episode, audience and opt-out query, then each recording each take spans asked
+// The takes still eligible: the share, episode, audience and opt-out query, then every recording of the stream asked
 // of Media, fresh, and then the query again: a share revoked (or an episode hidden, an opt-out) while Media answered
 // is seen, never a stale read of before the wait.
 async function rundownRows(userId, stream, { from = null, to, ids = null }) {
     const rows = await eligibleTakes(userId, stream, { from, to, ids });
     if (!rows || !rows.length) return [];
-    const parts = await takeParts(stream, rows.map((row) => Number(row.id)));
+    const parts = await streamParts(stream);
     if (!parts) return [];
     // rundown_visibility is one row per stream, and it keeps the audience of the stream's FIRST recorded part
     // (rundown/visibility.js seedVodVisibility): a reconnect's part made private, or a recording changed a moment ago
-    // with Media's event still on its way, is not in it. So every recording of each take is asked of Media, fresh,
-    // every time (ai/frame-visibility.js, the same rule frames follow); a recording Media does not call public
-    // (private, link, people, or no answer) takes its takes out.
-    const needs = new Map();
-    for (const row of rows) {
-        const own = parts.get(Number(row.id));
-        if (!own) continue;
-        needs.set(Number(row.id), [...new Set([...(row.linked_vod != null ? [String(row.linked_vod)] : []), ...own])]);
-    }
-    const linked = [...new Set([...needs.values()].flat())];
+    // with Media's event still on its way, is not in it. So every recording of the stream, and each take's own link,
+    // is asked of Media, fresh, every time (ai/frame-visibility.js, the same rule frames follow); a recording Media
+    // does not call public (private, link, people, or no answer) takes every take out.
+    const linked = [...new Set([...parts, ...rows.filter((row) => row.linked_vod != null).map((row) => String(row.linked_vod))])];
     const states = new Map();
     if (linked.length) {
         const frames = require('../frame-visibility');
@@ -604,13 +593,15 @@ async function rundownRows(userId, stream, { from = null, to, ids = null }) {
             states.set(vodId, state);
         }));
     }
-    const passed = rows.filter((row) => needs.has(Number(row.id)) && needs.get(Number(row.id)).every((v) => states.get(v) === 'public'));
-    if (!passed.length) return [];
-    // After Media: the share and the rest read again; a take whose recording link changed meanwhile was not checked.
-    const again = await eligibleTakes(userId, stream, { to, ids: passed.map((row) => Number(row.id)) });
+    if (!linked.every((v) => states.get(v) === 'public')) return [];
+    // After Media: the parts read again (one recorded or stamped on a line while Media answered was not asked), then
+    // the share and the rest; a take whose recording link changed meanwhile was not checked.
+    const later = await streamParts(stream);
+    if (!later || later.some((v) => !states.has(v))) return [];
+    const again = await eligibleTakes(userId, stream, { to, ids: rows.map((row) => Number(row.id)) });
     if (!again) return [];
     const now = new Map(again.map((row) => [Number(row.id), row]));
-    return passed.filter((row) => {
+    return rows.filter((row) => {
         const fresh = now.get(Number(row.id));
         return fresh && String(fresh.linked_vod ?? '') === String(row.linked_vod ?? '');
     });

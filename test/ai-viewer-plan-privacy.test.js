@@ -98,6 +98,7 @@ const director = require('../server/ai/viewers/director');
             CREATE TABLE linked_accounts (user_id int, service text, subject_id text);
             CREATE TABLE arena_opt_outs (user_id int);
             CREATE TABLE stream_timeline_events (stream_id int, kind text, start_sec double precision, vod_id int);
+            CREATE TABLE stream_history (stream_id int, kind text, vod_id int);
             ALTER TABLE rundown_segments ADD COLUMN start_sec int;
             INSERT INTO streams VALUES (11,7,1,0),(12,7,1,0);
             INSERT INTO rundown_topics VALUES (2,'Compiler success','live'),(3,'WRONG_STREAM_TOPIC','live');
@@ -155,23 +156,25 @@ const director = require('../server/ai/viewers/director');
             'a fractional stream offset still reads the takes');
         timelineTo = 600;
         // A reconnect (Live #1568 review): the stream's one mirror row keeps the audience of its FIRST part
-        // (rundown/visibility.js seedVodVisibility), so a second part created private is not in it. Each take's own
-        // recording is asked of Media, fresh.
+        // (rundown/visibility.js seedVodVisibility), so a second part created private is not in it. Every recording of
+        // the stream is asked of Media, fresh. A take cannot say which lines it was written from (the desk hands the AI
+        // the whole stretch, review 4), so one part that is not public keeps every take of the stream out, as the
+        // Rundown's own episode is the strictest of its parts.
         await db.exec("INSERT INTO rundown_segments VALUES (4,11,7,2,'Second part take',3,'live',597,501,'unused',580); INSERT INTO stream_timeline_events VALUES (11,'speech',581,501)");
         vodState = { 500: 'public', 501: 'private' };
         mediaReads.length = 0;
-        assert.deepEqual(await takes(), kept, "the private reconnect part's take stays out");
-        assert.deepEqual(await takes(), kept, 'on the next pass too');
-        assert.deepEqual([...new Set(mediaReads.map((r) => r.id))].sort(), ['500', '501'], 'each linked recording is asked about');
+        assert.deepEqual(await takes(), [], "a private reconnect part keeps the stream's takes out");
+        assert.deepEqual(await takes(), [], 'on the next pass too');
+        assert.deepEqual([...new Set(mediaReads.map((r) => r.id))].sort(), ['500', '501'], 'each recording is asked about');
         assert.ok(mediaReads.every((r) => r.fresh), 'fresh, never a cached answer');
         vodState = { 500: 'public', 501: 'public' };
         assert.deepEqual(await takes(), ['The small change worked', 'Second part take'], 'both parts public: both takes');
         vodState = { 500: 'public' };
-        assert.deepEqual(await takes(), kept, 'a part Media does not answer for is not public');
+        assert.deepEqual(await takes(), [], 'a part Media does not answer for is not public');
         vodState = { 500: new Error('media down'), 501: 'public' };
-        assert.deepEqual(await takes(), ['Second part take'], 'nor one whose read failed');
+        assert.deepEqual(await takes(), [], 'nor one whose read failed');
         vodState = { 500: 'link', 501: 'public' };
-        assert.deepEqual(await takes(), ['Second part take'], 'the first part made link-only a moment ago, its event still on its way');
+        assert.deepEqual(await takes(), [], 'the first part made link-only a moment ago, its event still on its way');
         await db.exec("UPDATE rundown_segments SET vod_id = NULL WHERE id = 4");
         vodState = { 500: 'private' };
         assert.deepEqual(await takes(), [], "a take with no part of its own follows its episode's recording");
@@ -189,11 +192,42 @@ const director = require('../server/ai/viewers/director');
         assert.deepEqual(await takes(), [], 'nor when Media does not answer for the second part');
         vodState = { 500: 'public', 502: 'public' };
         assert.deepEqual(await takes(), kept, 'both parts public: the take');
-        await db.exec("DELETE FROM stream_timeline_events WHERE vod_id = 502; UPDATE stream_timeline_events SET start_sec = 300 WHERE stream_id = 11");
+        await db.exec("DELETE FROM stream_timeline_events WHERE vod_id = 502");
         vodState = { 500: 'public' };
-        assert.deepEqual(await takes(), [], 'a take with no speech line in its span cannot be checked: it stays out');
-        await db.exec("UPDATE stream_timeline_events SET start_sec = 592 WHERE stream_id = 11");
         assert.deepEqual(await takes(), kept);
+        // The desk discarded the take's only line in its span (Live #1568 review 4): a public "Victory!" at 592 (a game
+        // line, or one read out from chat), so it wrote the take from the whole stretch, private reconnect speech at
+        // 560 included, and stored the stretch's first recording, the public one. The line in the span says nothing
+        // of what the take was written from: the private part beside it keeps the take out.
+        await db.exec("UPDATE stream_timeline_events SET vod_id = 500 WHERE stream_id = 11 AND start_sec = 592; INSERT INTO stream_timeline_events VALUES (11,'speech',560,502)");
+        vodState = { 500: 'public', 502: 'private' };
+        assert.deepEqual(await takes(), [], "a private part outside the take's span, in the stretch it was written from, keeps it out");
+        vodState = { 500: 'public' };
+        assert.deepEqual(await takes(), [], 'nor when Media does not answer for that part');
+        vodState = { 500: 'public', 502: 'public' };
+        assert.deepEqual(await takes(), kept, 'every part public: the take');
+        await db.exec("DELETE FROM stream_timeline_events WHERE vod_id = 502; UPDATE stream_timeline_events SET vod_id = NULL WHERE stream_id = 11");
+        // A part the recorder logged whose lines were stamped with the first part's id (timeline-job.js reuses the id
+        // already on the stream while the new recording's is not known): the part is asked about all the same.
+        await db.exec("INSERT INTO stream_history VALUES (11,'part',503),(12,'part',509),(11,'reconnect',508)");
+        vodState = { 500: 'public', 503: 'private' };
+        assert.deepEqual(await takes(), [], 'a private part the recorder logged keeps the takes out');
+        assert.ok(!mediaReads.some((r) => r.id === '509' || r.id === '508'), "another stream's part and a non-part row are not asked about");
+        vodState = { 500: 'public', 503: 'public' };
+        assert.deepEqual(await takes(), kept);
+        // A part recorded while Media answered was not asked about: no take.
+        onMediaRead = async () => { onMediaRead = null; await db.exec("INSERT INTO stream_history VALUES (11,'part',505)"); };
+        assert.deepEqual(await takes(), [], 'a part recorded during the Media read withdraws the takes');
+        vodState = { 500: 'public', 503: 'public', 505: 'public' };
+        assert.deepEqual(await takes(), kept, 'asked about on the next pass, public: the take');
+        // More parts than can all be asked: no answer, no take.
+        await db.exec("INSERT INTO stream_history SELECT 11, 'part', 600 + g FROM generate_series(1, 48) g");
+        for (let i = 1; i <= 48; i++) vodState[600 + i] = 'public';
+        assert.deepEqual(await takes(), [], 'over fifty parts: none is sent');
+        await db.exec("DELETE FROM stream_history WHERE vod_id > 600");
+        assert.deepEqual(await takes(), kept);
+        await db.exec("DELETE FROM stream_history");
+        vodState = { 500: 'public' };
         // The desk rounds each line's time to a tenth before it takes the span (rundown/desk.js nextStretch), so a line
         // at 588.96 (read as 589.0) and one at 599.04 (599.0) are in the span of a take from 590 to 598: both are checked.
         for (const [sec, vod] of [[588.96, 503], [599.04, 504]]) {
