@@ -1398,7 +1398,9 @@ function _renderHistoryOffscreen(chatEl, payload, widget = true, skipIds = null,
     // pages; mirroring 500 rows into it one by one cost as much as rendering the main chat).
     const forWidget = widget ? _fcwHistoryBuffer.slice(-200) : [];
     _fcwHistoryBuffer = null;
-    if (forWidget.length) _idle(() => { const prev = _loadingHistory; _loadingHistory = true; try { forWidget.forEach((m) => _fcwAddMessage(m)); } finally { _loadingHistory = prev; } });
+    // These rows were given to the reader of now: once somebody else is here (signed out before the browser was idle), they are not drawn.
+    const widgetGen = _fcwGen;
+    if (forWidget.length) _idle(() => { if (widgetGen !== _fcwGen) return; const prev = _loadingHistory; _loadingHistory = true; try { forWidget.forEach((m) => _fcwAddMessage(m)); } finally { _loadingHistory = prev; } });
     return staging;
 }
 const _idle = (fn) => (window.requestIdleCallback ? requestIdleCallback(fn, { timeout: 1200 }) : setTimeout(fn, 60));
@@ -1949,6 +1951,7 @@ function _chatTrim(container, max) {
     const keep = !_chatPinned;
     const before = keep ? container.scrollHeight : 0;
     _chatDropOldest(container, extra);
+    _chatOriginRuns(container);   // the row that carried a run's badge may be among them
     if (keep) container.scrollTop = Math.max(0, container.scrollTop - (before - container.scrollHeight));
 }
 
@@ -3487,6 +3490,8 @@ function buildChatMessageEl(msg, opts = {}) {
         && _srcManagedId !== Number(_curManagedId) && (msg.source_stream_title || msg.source_slug);
     if (isOtherSlot) {
         el.classList.add('chat-msg-otherslot');
+        el.dataset.originSlot = String(_srcManagedId);
+        _chatOriginNote(el);
         const srcTitle = esc(msg.source_stream_title || msg.source_slug || 'other stream');
         const ch = esc(msg.source_channel || chatChannel || '');
         const ref = esc(String(msg.source_slug || msg.source_managed_id || ''));
@@ -3734,6 +3739,35 @@ function buildChatMessageEl(msg, opts = {}) {
     return el;
 }
 
+/**
+ * A stream's name badge once per run (12-27, the owner: "make it only show badge for first message in that chat"): a
+ * message from the same other stream as the message before it keeps the badge out. System rows between them do not
+ * break a run; a message from this stream or a third one does. Once a frame, however many rows came in.
+ * A row hands itself in when it is built and is looked up where it landed: older messages are built off screen in
+ * pieces and moved into the chat afterwards.
+ */
+const _chatOriginLanded = new Set();
+let _chatOriginFrame = 0;
+function _chatOriginNote(row) {
+    _chatOriginLanded.add(row);
+    if (!_chatOriginFrame) _chatOriginFrame = requestAnimationFrame(_chatOriginPass);
+}
+function _chatOriginPass() {
+    _chatOriginFrame = 0;
+    const chats = new Set();
+    for (const row of _chatOriginLanded) if (row.isConnected && row.parentElement) chats.add(row.parentElement);
+    _chatOriginLanded.clear();
+    chats.forEach(_chatOriginRuns);
+}
+function _chatOriginRuns(container) {
+    let before = '';
+    for (const row of container.children) {
+        if (!row.classList.contains('chat-msg') || row.classList.contains('system')) continue;
+        const from = row.dataset.originSlot || '';
+        if (from) row.classList.toggle('is-origin-repeat', from === before);
+        before = from;
+    }
+}
 function addChatMessage(msg) {
     const chatEl = getChatEl();
     const container = chatEl.messages;
@@ -4660,11 +4694,11 @@ function _deployCss() {
     const st = document.createElement('style'); st.id = 'chat-deploy-css';
     st.textContent = `.chat-msg.system.chat-deploy,.chat-msg.system.chat-deploy *{font-style:normal}
 .chat-deploy{margin:6px 0;padding:7px 10px;border-radius:12px;border:1px solid color-mix(in srgb,var(--accent,#3b82f6) 28%,transparent);background:color-mix(in srgb,var(--accent,#3b82f6) 6%,transparent);color:var(--text-secondary,#a8b3c4);font-size:.84rem;line-height:1.45;container-type:inline-size}
-.chat-deploy-h{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;width:100%;margin:0;padding:0;border:0;background:none;font:inherit;text-align:left;cursor:pointer;color:var(--text-primary,#e6edf7)}.chat-deploy.is-collapsed .chat-deploy-h{flex-wrap:nowrap;align-items:center}.chat-deploy.is-collapsed .chat-deploy-h b{flex:none;white-space:nowrap}.chat-deploy.is-collapsed .chat-deploy-t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chat-deploy-h::after{content:'▾';flex:none;margin-left:auto;align-self:center;font-size:.75rem;color:var(--text-muted,#7d8aa0);transition:transform .2s}.chat-deploy:not(.is-collapsed) .chat-deploy-h::after{transform:rotate(180deg)}.chat-deploy-h:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:3px;border-radius:6px}
+.chat-deploy-h{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:1px 8px;width:100%;margin:0;padding:0;border:0;background:none;font:inherit;text-align:left;cursor:pointer;color:var(--text-primary,#e6edf7)}.chat-deploy.is-collapsed .chat-deploy-t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-deploy-h>*{grid-column:1;min-width:0}.chat-deploy-h::after{content:'▾';grid-column:2;grid-row:1/span 2;font-size:.75rem;color:var(--text-muted,#7d8aa0);transition:transform .2s}.chat-deploy:not(.is-collapsed) .chat-deploy-h::after{transform:rotate(180deg)}.chat-deploy-h:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:3px;border-radius:6px}
 .chat-deploy.is-collapsed ul,.chat-deploy.is-collapsed .chat-deploy-more,.chat-deploy.is-collapsed .chat-deploy-f a{display:none}.chat-deploy.is-collapsed .chat-deploy-f{margin-top:6px;padding-top:0;border-top:0}.chat-deploy.is-collapsed .chat-deploy-f:not(:has(.chat-deploy-reload)){display:none}.chat-deploy-h b{font-weight:700}.chat-deploy-t{font-size:.76rem;color:var(--text-muted,#7d8aa0)}
 .chat-deploy ul{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:4px}
-.chat-deploy li{display:grid;grid-template-columns:4.6em minmax(0,1fr);gap:8px;align-items:baseline}.chat-deploy li.is-hidden{display:none}.chat-deploy.is-open li.is-hidden{display:grid}
+.chat-deploy li{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px;align-items:baseline}.chat-deploy li.is-hidden{display:none}.chat-deploy.is-open li.is-hidden{display:grid}
 .chat-deploy li a{font-family:ui-monospace,Menlo,monospace;font-size:.75rem;color:var(--accent-light,var(--accent,#60a5fa));text-decoration:none}
 .chat-deploy li span{min-width:0;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.chat-deploy.is-open li span{display:block}
 .chat-deploy li.is-fresh span{color:var(--text-primary,#e6edf7)}
@@ -4672,7 +4706,7 @@ function _deployCss() {
 .chat-deploy-a{margin-left:auto;display:flex;align-items:center;gap:12px}
 .chat-deploy-f a,.chat-deploy-more{color:var(--accent-light,var(--accent,#60a5fa));text-decoration:none;font:600 .78rem/1 inherit;cursor:pointer;background:none;border:0;padding:4px 0;min-height:24px}
 .chat-deploy-more::after{content:' ▾';font-size:.7em}.chat-deploy-more[aria-expanded=true]::after{content:' ▴'}
-.chat-deploy{flex-shrink:0}.chat-deploy-top{display:flex;align-items:center;gap:8px;min-width:0}.chat-deploy-top .chat-deploy-h{flex:1 1 auto;min-width:0}.chat-deploy.is-collapsed .chat-deploy-top .chat-deploy-h{flex-wrap:wrap;align-items:baseline;row-gap:1px}.chat-deploy.is-collapsed .chat-deploy-top .chat-deploy-t{flex-basis:100%;order:3}
+.chat-deploy{flex-shrink:0}.chat-deploy-top{display:flex;align-items:center;gap:8px;min-width:0}.chat-deploy-top .chat-deploy-h{flex:1 1 auto;min-width:0}
 .chat-deploy-reload{flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px 0 9px;border:0;border-radius:999px;background:var(--accent-strong, var(--accent, #3472d8));color:var(--on-accent-strong, var(--on-accent,#fff));font:700 .74rem/1 inherit;cursor:pointer;transition:filter .15s,transform .15s}
 .chat-deploy-reload i{font-size:.8rem;transition:transform .45s var(--ov-ease-out,ease)}.chat-deploy-reload:hover i{transform:rotate(calc(180deg * var(--ov-move,1)))}.chat-deploy-reload:active{transform:scale(.96)}
 @media (pointer:coarse){.chat-deploy-reload{height:36px}}

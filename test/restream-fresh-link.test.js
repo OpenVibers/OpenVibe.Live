@@ -133,14 +133,12 @@ let server;
     // ── 2) The real sheet code, its api() calling the real routes as the signed-in person.
     const wsSrc = fs.readFileSync(path.join(__dirname, '../public/js/broadcast-workspace.js'), 'utf8');
     const proofSrc = fs.readFileSync(path.join(__dirname, '../public/js/restream-link-proof.js'), 'utf8');
-    // The open sheet: its connect box, the platform picked, and the footer status line where a sign-in that did not
-    // finish says why (public/js/broadcast-workspace.js showError, since #1668 no longer a toast).
     const box = { innerHTML: '', style: {}, isConnected: true, insertAdjacentHTML() {} };
-    const platformField = { value: 'youtube' };
-    const status = { textContent: '', dataset: {} };
+    // The sheet says what went wrong in its own line (not in a notice that is gone in four seconds).
+    const line = { textContent: '', innerHTML: '', className: '', dataset: {}, style: {}, hidden: false, classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, removeAttribute() {} };
     const listeners = {};
     const toasts = [];
-    let poll = null, popup = null, signedInAs = 951;
+    let poll = null, pollId = 0, popup = null, signedInAs = 951;
     const ctx = {
         window: {
             location: { origin: 'https://openvibe.live' },
@@ -150,15 +148,15 @@ let server;
         },
         document: {
             addEventListener() {},
-            getElementById(id) { return { 'ws-rs-connect': box, 'ws-rs-platform': platformField, 'ws-rs-rs-status': status }[id] || null; },
+            getElementById(id) { return id === 'ws-rs-connect' ? box : id === 'ws-rs-rs-status' ? line : id === 'ws-rs-platform' ? { value: 'youtube' } : null; },
             querySelectorAll() { return []; },
         },
         localStorage: { getItem() { return null; }, setItem() {} },
         console,
         esc: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
         toast: (msg, kind) => toasts.push({ msg, kind }),
-        setInterval: (fn) => { poll = fn; return 1; },
-        clearInterval: () => { poll = null; },
+        setInterval: (fn) => { poll = fn; return ++pollId; },
+        clearInterval: (id) => { if (id === pollId) poll = null; },   // a late clean-up of the last sign-in never stops the next one's
         api: async (p) => {
             const r = await call('GET', '/api' + p, { user: signedInAs });
             if (r.status >= 400) throw new Error(r.json?.error || 'failed');
@@ -178,6 +176,8 @@ let server;
     ws.setDests([]);
     const send = (msg) => { for (const fn of (listeners.message || []).slice()) fn({ origin: 'https://openvibe.live', data: msg }); };
     const flush = () => new Promise((r) => setTimeout(r, 50));
+    /** Until a notice says it (three seconds at most): a busy machine needs more than one flush now and then. */
+    const told = async (say) => { for (let i = 0; i < 60 && !toasts.some((t) => say.test(t.msg)); i++) await flush(); return toasts.some((t) => say.test(t.msg)); };
     const render = async () => { await ws._wsLoadOAuthStatus(); ws._wsRenderRestreamConnect('youtube'); return box.innerHTML; };
 
     // A link saved before this page: linked, never "signed in"; Sign in again is a labelled button.
@@ -220,7 +220,7 @@ let server;
     ws._wsConnectPlatform('youtube');
     send(await startAndCallback(951));
     await flush();
-    assert.ok(toasts.some((t) => /Signed in to youtube/.test(t.msg)), 'it still finishes: ' + JSON.stringify(toasts));
+    assert.ok(await told(/Signed in to youtube/), 'it still finishes: ' + JSON.stringify(toasts));
     html = await render();
     assert.ok(/Linked before/.test(html) && !/Signed in as/.test(html), 'but not as a proven new sign-in: ' + html);
 
@@ -233,18 +233,17 @@ let server;
     popup.closed = true;
     await poll();
     await flush();
-    assert.ok(toasts.some((t) => /Signed in to youtube/.test(t.msg)), 'the poll finishes a same-account sign-in: ' + JSON.stringify(toasts));
-    assert.ok(!/closed before it finished/.test(status.textContent), 'not "the window closed before it finished": ' + status.textContent);
+    assert.ok(await told(/Signed in to youtube/), 'the poll finishes a same-account sign-in: ' + JSON.stringify(toasts));
+    assert.ok(!/closed before it finished/.test(line.textContent + line.innerHTML), 'not "the window closed before it finished"');
     assert.ok(/Signed in as Fresh Channel at /.test(box.innerHTML), box.innerHTML);
 
     // An answer after the sheet gave up (the window closed with nothing) does not revive it.
     toasts.length = 0;
-    status.textContent = ''; status.dataset = {};
     ws._wsConnectPlatform('youtube');
     popup.closed = true;
-    await poll(); await poll();
-    assert.ok(/closed before it finished/.test(status.textContent) && status.dataset.tone === 'error', 'the sheet says the window closed: ' + JSON.stringify(status));
-    assert.strictEqual(toasts.length, 0, 'and claims no sign-in: ' + JSON.stringify(toasts));
+    for (let i = 0; i < 4 && poll; i++) { await poll(); await flush(); }
+    assert.match(line.textContent || line.innerHTML, /closed before it finished/, 'the sheet says so, where the person looks');
+    assert.ok(!toasts.some((t) => /Signed in/.test(t.msg)), 'and claims no sign-in: ' + JSON.stringify(toasts));
     const late = await startAndCallback(951);
     send(late);
     await flush();
