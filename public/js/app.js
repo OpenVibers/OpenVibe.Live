@@ -34,18 +34,22 @@
 // until it answers, whole units. text() for reading, units() for what a person typed, input() for a field's value.
 // A scale learn()t from a balance (Billing's own answer, asked after the boot question) is the current one: the boot
 // answer, arriving after it, changes nothing (12-22 review of #1674: the balance's 2, then a late boot 0, made a typed 5
-// worth 5 units instead of 500), in either order.
+// worth 5 units instead of 500), in either order. known: some answer said the scale. A question that failed is no answer:
+// the whole-units guess stays a guess (a count shown as a price waits for a known scale), and the next ready() asks again.
 window.ovVibes = (function () {
     let scale = 0;
     let learned = false;
+    let known = false;
     let asked = null;
     const ask = () => asked || (asked = fetch('/api/payments/vibes-scale').then((r) => (r.ok ? r.json() : null))
-        .then((d) => { if (!learned && d && (d.scale === 0 || d.scale === 2)) scale = d.scale; return scale; }).catch(() => scale));
+        .then((d) => { if (d && (d.scale === 0 || d.scale === 2)) { if (!learned) scale = d.scale; known = true; } return scale; }).catch(() => scale)
+        .then((s) => { if (!known) asked = null; return s; }));
     return {
         ready: ask,
         get scale() { return scale; },
+        get known() { return known; },
         get step() { return scale === 2 ? '0.01' : '1'; },
-        learn(v) { if (v === 0 || v === 2) { scale = v; learned = true; } },
+        learn(v) { if (v === 0 || v === 2) { scale = v; learned = true; known = true; } },
         text(units) {
             const n = Math.round(Number(units) || 0);
             if (scale !== 2) return n.toLocaleString();

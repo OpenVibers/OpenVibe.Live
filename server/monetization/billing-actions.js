@@ -71,7 +71,11 @@ async function perform({ action, method = 'POST', path, body, key, liveUserId = 
             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(action, key, liveUserId, liveRef, method, path, requestJson);
     }
     const id = (await d.prepare('SELECT id FROM billing_actions WHERE idempotency_key = ?').get(key)).id;
-    await d.prepare('UPDATE billing_actions SET attempts = attempts + 1, updated_at = ov_now() WHERE id = ?').run(id);
+    // On its way to Billing: pending until Billing's answer is written down. A refused or failed try of the same key charged
+    // nothing; this one may, so a restart while it waits, or a journal that cannot be written after it, leaves an action the
+    // owner can resolve, never "charged nothing". Unknown stays unknown; done (a twin request of this key finished meanwhile) stays done.
+    await d.prepare(`UPDATE billing_actions SET attempts = attempts + 1, status = CASE WHEN status IN ('unknown', 'done') THEN status ELSE 'pending' END,
+        updated_at = ov_now() WHERE id = ?`).run(id);
     let answered = false;
     try {
         const out = await billing.request(method, path, { body, idempotencyKey: key, trace, assertion });
@@ -82,12 +86,18 @@ async function perform({ action, method = 'POST', path, body, key, liveUserId = 
             .run(refOf(out), JSON.stringify(out), id);
         return { out, replayed: !!out._replayed, actionId: id };
     } catch (err) {
-        // A try that never reached Billing says nothing about an earlier one whose outcome is unknown: that stays unknown.
-        // So is one Billing took and whose receipt could not be written here: it may well have charged the person.
-        const missed = answered || (row && row.status === 'unknown') ? 'unknown' : 'failed';
+        // A try that never reached Billing says nothing about an earlier one whose outcome is unknown, or one sent and never
+        // answered (pending): that stays unknown. So is one Billing took and whose receipt could not be written here: it may
+        // well have charged the person.
+        const missed = answered || (row && ['unknown', 'pending'].includes(row.status)) ? 'unknown' : 'failed';
         const status = err instanceof BillingCallError ? ({ unknown: 'unknown', refused: 'refused' }[err.kind] || missed) : missed;
-        await d.prepare('UPDATE billing_actions SET status = ?, http_status = ?, error = ?, updated_at = ov_now() WHERE id = ?')
-            .run(status, err.status || null, `${err.code || err.kind || 'error'}: ${String(err.detail || err.message).slice(0, 300)}`, id);
+        try {
+            await d.prepare("UPDATE billing_actions SET status = ?, http_status = ?, error = ?, updated_at = ov_now() WHERE id = ? AND status <> 'done'")
+                .run(status, err.status || null, `${err.code || err.kind || 'error'}: ${String(err.detail || err.message).slice(0, 300)}`, id);
+        } catch (journalErr) {
+            // The journal cannot be written either: the row stays pending, as it was marked before the send.
+            console.warn(`[Billing] ${action} ${key}: could not write its outcome (${journalErr.message}); left pending, resolve from /api/admin/money`);
+        }
         if (status === 'unknown') console.warn(`[Billing] ${action} ${key}: outcome unknown (${err.detail || err.message}); resolve from /api/admin/money`);
         if (answered && !(err instanceof BillingCallError)) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unsaved', detail: 'the payment was taken but could not be written down here' });
         throw err;

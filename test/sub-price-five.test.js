@@ -565,7 +565,7 @@ async function serverChecks() {
                 assert.equal(billing.credit[SID.dan], 5000);
             }
             await raw.prepare("UPDATE billing_actions SET status = 'unknown' WHERE id = ?").run(poor.id);
-            const { request } = billingClient;
+            const { request } = billingClient, { prepare } = raw;
             billingClient.request = async () => { throw new billingClient.BillingCallError('unavailable', { status: 503, detail: 'away' }); };
             try { await assert.rejects(billingActions.perform({ action: 'subscribe', path: '/subscriptions', key: poor.idempotency_key, body: JSON.parse((await raw.prepare('SELECT request_json FROM billing_actions WHERE id = ?').get(poor.id)).request_json) })); }
             finally { billingClient.request = request; }
@@ -577,6 +577,58 @@ async function serverChecks() {
             const unsaved = await raw.prepare("SELECT id, status FROM billing_actions WHERE idempotency_key = 'live:subscribe:unsaved-1'").get();
             assert.equal(unsaved.status, 'unknown');
             await raw.prepare('DELETE FROM billing_actions WHERE id = ?').run(unsaved.id);
+            // (12-27.) A try is pending while it is on its way to Billing, whatever an earlier try of its key said: a restart
+            // while it waits, or a journal that cannot be written after Billing took it, leaves an action the owner resolves,
+            // never a "failed" one that charged nothing. A twin request of the key that finished meanwhile stays done.
+            const away = async () => { throw new billingClient.BillingCallError('unavailable', { status: 503, detail: 'away' }); };
+            const statusOf = async (k) => (await raw.prepare('SELECT status FROM billing_actions WHERE idempotency_key = ?').get(k)).status;
+            const send = (k) => billingActions.perform({ action: 'subscribe', path: '/subscriptions', key: k, body: { k }, liveUserId: 5 });
+            const paid = { subscription: { id: 'sub_paid' } };
+            let seen = null;
+            try {
+                billingClient.request = away;
+                await assert.rejects(send('live:subscribe:wait-1'));
+                assert.equal(await statusOf('live:subscribe:wait-1'), 'failed', 'never reached Billing: charged nothing');
+                billingClient.request = async () => { seen = await statusOf('live:subscribe:wait-1'); return paid; };
+                await send('live:subscribe:wait-1');
+                assert.deepEqual([seen, await statusOf('live:subscribe:wait-1')], ['pending', 'done'], 'pending while it waits on Billing');
+
+                // An earlier send never answered (pending); a retry that does not reach Billing leaves it unknown.
+                await raw.prepare("UPDATE billing_actions SET status = 'pending' WHERE idempotency_key = 'live:subscribe:wait-1'").run();
+                billingClient.request = away;
+                await assert.rejects(send('live:subscribe:wait-1'));
+                assert.equal(await statusOf('live:subscribe:wait-1'), 'unknown', 'a pending send may have charged');
+
+                // Billing takes it and the journal cannot be written at all: the buyer hears "may have gone through", the row
+                // stays pending, and the owner is shown it.
+                await raw.prepare("UPDATE billing_actions SET status = 'failed' WHERE idempotency_key = 'live:subscribe:wait-1'").run();
+                billingClient.request = async () => paid;
+                raw.prepare = function (sql, ...rest) { if (/^UPDATE billing_actions SET status/.test(sql)) throw new Error('connection lost'); return prepare.call(this, sql, ...rest); };
+                await assert.rejects(send('live:subscribe:wait-1'), (e) => e.kind === 'unknown');
+            } finally { billingClient.request = request; raw.prepare = prepare; }
+            const lost = await raw.prepare("SELECT id, status FROM billing_actions WHERE idempotency_key = 'live:subscribe:wait-1'").get();
+            assert.equal(lost.status, 'pending', 'not "failed": Billing took it');
+            assert.ok((await billingActions.adminStatus()).actions.attention.some((a) => a.id === lost.id), 'the owner is shown it');
+
+            // Two requests of one key: the other finishes (done) while this one is between its read and its send, or waits on
+            // Billing. This one's failure does not turn a done action into "failed".
+            for (const when of ['before the send', 'during the send']) {
+                const k = `live:subscribe:twin-${when.split(' ')[0]}`;
+                billingClient.request = away;
+                try { await assert.rejects(send(k)); } finally { billingClient.request = request; }
+                const finish = async () => await prepare.call(raw, `UPDATE billing_actions SET status = 'done', response_json = '{"subscription":{"id":"sub_twin"}}' WHERE idempotency_key = ?`).run(k);
+                if (when === 'before the send') {
+                    raw.prepare = function (sql, ...rest) {
+                        const st = prepare.call(this, sql, ...rest);
+                        if (!/^SELECT id FROM billing_actions WHERE idempotency_key/.test(sql)) return st;
+                        return { get: async (...a) => { await finish(); return await st.get(...a); } };
+                    };
+                    billingClient.request = away;
+                } else billingClient.request = async () => { await finish(); return await away(); };
+                try { await assert.rejects(send(k)); } finally { billingClient.request = request; raw.prepare = prepare; }
+                assert.equal(await statusOf(k), 'done', `the twin finished ${when}: still done`);
+            }
+            await raw.prepare("DELETE FROM billing_actions WHERE idempotency_key LIKE 'live:subscribe:wait-%' OR idempotency_key LIKE 'live:subscribe:twin-%'").run();
         }
 
         // (The ninth review, 2.) A $5 press that approved 500 Vibes, whose write never reached Billing (its outcome unknown).
