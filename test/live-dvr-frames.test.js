@@ -70,7 +70,10 @@ const note = (sid, vod, at, src) => frames.noteThumbnail(sid, src, { vodId: vod,
         assert.deepStrictEqual(idx.gaps, []);
         // The reach follows the stills' real spacing (30 s here): a little more than half of it.
         assert.strictEqual(idx.frames.spacing_ms, 30000, 'the index names the stills\' spacing');
-        assert.strictEqual(idx.frames.max_distance_ms, 18000, 'every moment between two stills is within reach of one');
+        assert.strictEqual(idx.frames.max_distance_ms, 30000, 'every moment between two stills is within reach of one');
+        // Stills every 30 s with one gap of 50 s: the middle of that gap keeps its picture; stills 80 s apart reach further.
+        assert.ok(frames.reachMs(frames.stillSpacingMs([0, 30000, 60000, 90000, 140000, 170000, 200000])) >= 25000, 'one wider gap keeps its pictures');
+        assert.strictEqual(frames.reachMs(80000), 48000, 'wide spacing: more than half of it');
         const S = frames.stillSpacingMs;
         assert.strictEqual(S([]), frames.config.spacingMs, 'no gap yet: the usual spacing');
         assert.strictEqual(S([5000]), frames.config.spacingMs, 'one still: the usual spacing');

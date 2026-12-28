@@ -269,15 +269,15 @@ function indexFor(streamId, vodId, opts = {}) {
     }));
     const recent = state.recent.slice(-config.recentAdvertised).map((t) => ({ at_ms: t.atMs, url: frameUrl(sid, state.vodId, t.file) }));
     const status = (sheets.length || recent.length) ? 'ready' : 'pending';
-    // The reach follows the stills' real spacing: a little more than half of it, so every moment between two stills has
-    // a picture (a fixed 30 s left a hole around the middle of a wider gap). spacing_ms lets the bar's live end take the
+    // The reach follows the stills' real spacing (reachMs), so every moment between two stills has a picture (a fixed
+    // 30 s left a hole around the middle of a wider gap). spacing_ms lets the bar's live end take the
     // newest still up to one and a half spacings back (stream-player.js _dvrFramesCell).
     const ats = state.sheets.flatMap((sh) => sh.tiles.map((t) => t.at_ms)).concat(state.recent.map((t) => t.atMs));
     const spacing = stillSpacingMs(ats);
     return {
         frames: {
             status,
-            max_distance_ms: ats.length > 1 ? Math.ceil(spacing * 0.6) : config.maxDistanceMs,
+            max_distance_ms: reachMs(spacing),
             spacing_ms: spacing,
             sheets: status === 'ready' ? sheets : [],
             recent: status === 'ready' ? recent : [],
@@ -286,6 +286,9 @@ function indexFor(streamId, vodId, opts = {}) {
         gaps: [],
     };
 }
+
+/** How far a still reaches: a little more than half the spacing, and never less than the fixed reach (one wider gap among close stills keeps its pictures). */
+function reachMs(spacing) { return Math.max(config.maxDistanceMs, Math.ceil(spacing * 0.6)); }
 
 /**
  * How far apart the part's stills really are: most of the last dozen gaps
@@ -521,6 +524,7 @@ function reset() { locks.clear(); capTally.bytes = null; capTally.at = 0; }
 
 module.exports = {
     stillSpacingMs,
+    reachMs,
     config,
     dir,
     noteThumbnail,
