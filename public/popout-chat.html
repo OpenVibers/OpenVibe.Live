@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="/css/cosmetics.css">
     <link rel="stylesheet" href="/css/features/money.css">
     <link rel="stylesheet" href="/css/popout-guests.css">
+    <link rel="stylesheet" href="/css/popout-stage.css">
     <style>
         html, body { height: 100%; margin: 0; overflow: hidden; }
         body { display: flex; flex-direction: column; background: var(--bg-primary, #0d0d1a); }
@@ -130,6 +131,9 @@
             <span id="pc-title">Chat</span>
         </div>
         <div class="pc-header-btns">
+            <button class="pc-hbtn" id="pc-btn-stage" type="button" title="Show the stream beside the chat" aria-label="Show the stream beside the chat" hidden>
+                <i class="fa-solid fa-tv"></i>
+            </button>
             <button class="pc-hbtn" id="pc-btn-users" title="Who is in the chat" aria-label="Who is in the chat">
                 <i class="fa-solid fa-users"></i>
             </button>
@@ -225,6 +229,7 @@
     <script src="/js/chat.js"></script>
     <script src="/js/chat-autocomplete.js"></script>
     <script src="/js/popout-guests.js"></script>
+    <script src="/js/popout-stage.js"></script>
     <script>
     'use strict';
 
@@ -275,6 +280,14 @@
         document.getElementById('pc-title').textContent = label;
     }
     syncTitle();
+
+    // The stream beside the chat on a wide window (popout-stage.js): told after every live check.
+    function syncStage(live) {
+        const stage = window.OvPopoutStage;
+        if (!stage) return;
+        const stream = (live || []).find((s) => Number(s.id) === Number(activeStreamId)) || null;
+        stage.update({ mode, name: channelName, slot: stream && pinnedSlot && Number(stream.id) === Number(pinnedStreamId) ? pinnedSlot : null, stream });
+    }
 
     // ── Settings: entirely the shared chat.js settings panel (toggleChatSettings) ──
     // chat.js already called loadChatSettings() on boot, and the panel renders with
@@ -399,6 +412,7 @@
                     localNotice(`🔴 ${channelName} just went live — switched you to the live stream chat.`);
                 }
             }
+            syncStage(live);
         } catch { /* transient — retry next tick */ }
         _watchTimer = setTimeout(watchLiveState, 20000);
     }
@@ -422,6 +436,7 @@
                     if (activeStreamId == null) pinnedStreamId = null;
                     syncUrl();   // upgrades legacy URLs to /chat/<user>[/<id>] too
                     syncTitle(live.find(s => Number(s.id) === activeStreamId)?.title);
+                    syncStage(live);
                 }
             } catch { /* boot with whatever we parsed */ }
         }

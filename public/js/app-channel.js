@@ -227,6 +227,7 @@ function _setChannelPresence(data, liveStreams) {
     }
 }
 const CHANNEL_VODS_PAGE_SIZE = 12;
+const CHANNEL_AUTO_PAGES = 2;
 const CHANNEL_CLIPS_PAGE_SIZE = 12;
 const channelVodsPageByUser = Object.create(null);
 const channelClipsPageByUser = Object.create(null);
@@ -258,6 +259,7 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
     if (old.length) grid.prepend(...old);
     grid.querySelectorAll('img').forEach((img) => { img.width = 320; img.height = 180; img.loading = 'lazy'; });
     grid._railObserver?.disconnect();
+    if (offset === 0) grid._railAuto = 0;
     const panel = grid.closest('.ch-clip-mode') || grid.closest('.ch-tab-panel');
     const bar = panel?.querySelector(':scope > .ch-panel-bar') || grid.closest('.ch-tab-panel')?.querySelector(':scope > .ch-panel-bar');
     if (bar && !bar.querySelector(`[data-rail-for="${grid.id}"]`)) {
@@ -314,8 +316,11 @@ function _channelRail(grid, offset, count, total, loadNext, old = []) {
         catch { if (sentinel.isConnected) manual('Try loading more again'); }
     }
     if (typeof window.IntersectionObserver !== 'function') { manual('Load more'); return; }
+    // Two more pages come by themselves, then the person asks (12-27, the owner: "since this is infinite scroll without a
+    // view more button … it makes it hard to scroll down past to the next section as more shit loads").
+    if ((grid._railAuto || 0) >= CHANNEL_AUTO_PAGES) { manual('Show more'); return; }
     const observer = new IntersectionObserver((entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) load();
+        if (entries.some((entry) => entry.isIntersecting)) { grid._railAuto = (grid._railAuto || 0) + 1; load(); }
     // 12-13 (the owner: "doom scrollable w/ lazy load"): in a phone's tab the rail is a vertical feed, so the viewport is
     // the root and the next page comes 600 px before the end; in a sideways rail the grid clips it until it is near.
     }, { root: null, rootMargin: '160px' });
@@ -436,7 +441,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
             </label>
         `;
         const menu = _chNode('details', 'ch-filter-menu');
-        const summary = _chIconButton('summary', 'fa-sliders', 'Sort and filter');
+        const summary = _chIconButton('summary', 'fa-sliders', 'Sort'); summary.title = 'Sort and filter';
         const controls = _chNode('div', 'ch-tool-menu'); controls.append(...filterBar.children);
         menu.append(summary, controls); filterBar.replaceChildren(menu);
         filterBar.style.display = '';
@@ -2598,8 +2603,10 @@ function switchChannelTab(tab, btn, jump) {
  * whose tab they chose, the others wait (and load the first time they are opened). A wide screen keeps the sections
  * one after another with the jump bar.
  */
-const _chTabbedMQ = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 900px)') : null;
-function _chIsTabbed() { return !!(_chTabbedMQ && _chTabbedMQ.matches); }
+// Every width since 12-27 (the owner, at 1920 px: "this interface kinda sucks with the sections vs tabs at top … it feels
+// way too all over the place and distracting with how huge it is"): the row was tabs on a phone and a jump bar over one
+// 6,000 px page on a computer. It is tabs everywhere now.
+function _chIsTabbed() { return true; }
 function _chFirstTab() {
     const b = Array.from(document.querySelectorAll('#ch-tabs .ch-tab[data-tab]')).find((x) => x.style.display !== 'none');
     return b ? b.dataset.tab : 'videos';
@@ -2637,7 +2644,6 @@ function _chApplyTabbed() {
     if (on) _chShowPanel(_channelTab || _chFirstTab(), false);
     else document.querySelectorAll('#page-channel .ch-tab-panel.is-current').forEach((p) => p.classList.remove('is-current'));
 }
-if (_chTabbedMQ && typeof _chTabbedMQ.addEventListener === 'function') _chTabbedMQ.addEventListener('change', () => { _chApplyTabbed(); _queueChannelSectionSpy(); });
 function _channelReduceMotion() {
     return document.documentElement.dataset.ovMotion === 'off';
 }

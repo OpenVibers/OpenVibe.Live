@@ -2988,3 +2988,28 @@ html[data-ov-motion=off] #page-channel :is(.ch-elsewhere-link,.ch-social-tile,.c
 }
 #page-channel .ch-person-card .ch-action--follow:not(.following) { border:1px solid var(--accent-strong,var(--accent)); border-radius:9px; background:var(--accent-strong,var(--accent)); color:var(--on-accent-strong,var(--on-accent,#fff)); font-weight:700; }
 #page-channel .ch-person-card .ch-action--follow.following { background:var(--bg-secondary); color:var(--text-primary); border:1px solid var(--border); border-radius:9px; }
+
+/* ── Big pictures, few boxes (12-27, the owner: "make shit bigger like youtube esque and minimalist and nice modern look",
+   "improve the page design, responsiveness, sizing on devices"). A card is its picture and its words: no frame, no filled
+   box, no empty second title line. A column is at least 340 px wide, so a computer shows three or four, a tablet two and a
+   phone one, full width, scrolling down like the rest of the page (it was a sideways strip there). A live recording
+   keeps its red frame. ─── */
+#page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid), #page-channel.ch-tabbed .ch-tab-panel.is-current :is(.stream-grid,.pastes-grid) { grid-auto-flow:row; grid-auto-columns:auto; grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr)); gap:24px 16px; overflow:visible; scroll-snap-type:none; }
+#page-channel .ch-tab-panel .pastes-grid, #page-channel.ch-tabbed .ch-tab-panel.is-current .pastes-grid { grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr)); gap:16px; }
+#page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid) > :is(.stream-card,.sel-card-wrap,.ch-paste-card) { max-width:none; }
+#page-channel .ch-tab-panel .stream-grid .stream-card:not(.is-live) { border-color:transparent; background:none; box-shadow:none; overflow:visible; }
+#page-channel .ch-tab-panel .stream-grid .stream-card:not(.is-live) .stream-card-thumb { border-radius:12px; }
+#page-channel .ch-tab-panel .stream-grid .stream-card-thumb img { border-radius:inherit; }
+#page-channel .ch-tab-panel .stream-grid .stream-card:not(.is-live) .stream-card-info { padding:10px 4px 4px; }
+#page-channel .ch-tab-panel .stream-grid .stream-card-title { min-height:0; margin-bottom:4px; font-size:1rem; }
+/* A section's tab is its whole list, so the link to its plain page (?section=, for search engines) is not a tool here. */
+#page-channel.ch-tabbed .ch-panel-bar > .ch-view-all { display:none; }
+#page-channel .ch-rail-manual { display:flex; justify-content:center; padding:8px 0; }
+#page-channel .ch-rail-manual button { min-width:min(100%,220px); }
+@container channel-content (max-width: 640px) {
+    #page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid), #page-channel.ch-tabbed .ch-tab-panel.is-current :is(.stream-grid,.pastes-grid) { grid-auto-flow:row; grid-auto-columns:auto; grid-template-columns:minmax(0,1fr); gap:20px; overflow:visible; scroll-snap-type:none; }
+    #page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid) > p.muted, #page-channel .ch-rail-skeleton[role="status"], #page-channel .ch-rail-manual { grid-column:1/-1; width:auto; }
+    /* The tools are icons here: beside the heading, not a row of their own under it. */
+    #page-channel :is(#ch-panel-videos,#ch-panel-clips,#ch-panel-pastes) { grid-template-columns:minmax(0,1fr) auto; }
+    #page-channel :is(#ch-panel-videos,#ch-panel-clips,#ch-panel-pastes) > .ch-panel-bar { grid-column:2; grid-row:1; justify-content:flex-end; }
+}
