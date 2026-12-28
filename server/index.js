@@ -963,6 +963,8 @@ function shareRouterFor(req, res, next) {
     if (!_shareRouter) return next();
     // A Rundown episode's audience changed: its kept anonymous pages go once the change is committed.
     require('./rundown/sharing').watchShareWrite(req, res);
+    // An agent stream's share taken back: that person's view tickets stop once the change is committed.
+    require('./agent-streams/sharing').watchShareWrite(req, res);
     return _shareRouter(req, res, next);
 }
 app.use(shareRouterFor);
