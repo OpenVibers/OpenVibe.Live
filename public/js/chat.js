@@ -9106,7 +9106,10 @@ function closeChatUsersPanel(btn) {
     let touch = null, lastGesture = null;
     const cancelTouch = () => { if (touch) clearTimeout(touch.timer); touch = null; };
     const activate = row => { const target = _chatReplyTarget(row); if (target && row.isConnected) setChatReply({ ...target }, row); };
-    const gesture = row => { lastGesture = {row,until:Date.now()+1000}; activate(row); };
+    // A swipe or a hold opens the reply, and the reply bar can move the list under the finger: the browser's click
+    // after that touch lands on whatever slid there (a card's link, a fold, a button). Swallow that one click wherever
+    // it lands; the next touch clears this, so a plain tap still presses.
+    const gesture = row => { lastGesture = {until:0}; activate(row); };
     document.addEventListener('pointerdown', e => { if(e.pointerType === 'mouse') lastGesture = null; }, {passive:true});
     document.addEventListener('touchstart', e => {
         lastGesture = null;
@@ -9127,8 +9130,11 @@ function closeChatUsersPanel(btn) {
         else if (Math.abs(dx)>12) clearTimeout(touch.timer);
     };
     document.addEventListener('touchmove', e => { if (e.touches.length !== 1) cancelTouch(); else moved(e.touches[0]); }, {passive:true});
-    document.addEventListener('touchend', e => { moved(e.changedTouches[0]); cancelTouch(); }, {passive:true});
-    document.addEventListener('touchcancel', cancelTouch, {passive:true});
+    document.addEventListener('touchend', e => {
+        moved(e.changedTouches[0]); cancelTouch();
+        if (lastGesture && !lastGesture.until) lastGesture.until = Date.now() + 1000;
+    }, {passive:true});
+    document.addEventListener('touchcancel', () => { cancelTouch(); lastGesture = null; }, {passive:true});
     document.addEventListener('keydown', e => {
         if (e.key === 'Escape' && _chatReplyTo && !e.defaultPrevented) { clearChatReply(); e.preventDefault(); return; }
         if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.chat-msg-hoverable')) {
@@ -9136,7 +9142,7 @@ function closeChatUsersPanel(btn) {
         }
     });
     document.addEventListener('click', e => {
-        if (lastGesture && Date.now() < lastGesture.until && lastGesture.row.contains(e.target)) {
+        if (lastGesture?.until && Date.now() < lastGesture.until && e.detail > 0) {
             lastGesture = null; e.preventDefault(); e.stopImmediatePropagation();
         }
     }, true);

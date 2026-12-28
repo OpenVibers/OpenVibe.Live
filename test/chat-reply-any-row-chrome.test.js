@@ -141,6 +141,36 @@ async function touchRow(p, sel, hold = false) {
     }
     assert.fail(sel+' actual touch never reached the measured row');
 }
+// A hold opens the reply, and the reply bar can move the list under the finger (CI, 12-28: the lift's click pressed a
+// recording's title, a fold's summary, the deploy card). Here the list is moved on purpose: the click after that hold
+// presses nothing wherever it lands, and the next plain tap on the same spot still presses.
+async function holdThenMoved(p) {
+    const sel='[data-stream-ev-id="62"]', expr=`document.querySelector(${JSON.stringify(sel)})`;
+    await p.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    await p.evaluate(`(() => {clearChatReply();document.activeElement.blur();${expr}.scrollIntoView({block:'center',behavior:'instant'});})()`);
+    await p.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+    const point=await p.evaluate(`(() => {const row=${expr},r=row.getBoundingClientRect();for(const dx of [20,35,60,90,110]){const x=r.left+dx,y=r.top+r.height/2,t=document.elementFromPoint(x,y);if(t&&row.contains(t)&&!t.closest('button,input,textarea,summary,.chat-user,.chat-name'))return{x,y};}return null;})()`);
+    assert.ok(point,sel+' reachable for a hold');
+    await p.evaluate(`(() => {window.__heldClicks=[];const stop=new AbortController();window.__heldStop=()=>stop.abort();
+        document.addEventListener('click',e=>{window.__heldClicks.push(String(e.target.className||e.target.tagName));e.preventDefault();e.stopImmediatePropagation();},{capture:true,signal:stop.signal});})()`);
+    await p.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+    await h.eventually(async()=>assert.equal(await p.evaluate('_chatReplyTo?.ref?.id'),'stream:62','hold opens reply'));
+    // A message arriving above it moves the row down, as the reply bar or a new line does.
+    const under=await p.evaluate(`(() => {const row=${expr},box=getChatEl().messages;let top=row;while(top.parentElement&&top.parentElement!==box)top=top.parentElement;
+        const before=row.getBoundingClientRect().top,m=buildChatMessageEl({id:95,username:'Fixture',message:'arrived while holding',message_type:'chat',timestamp:'2026-12-20T10:00:00Z'},{isGlobal:true});
+        m.style.minHeight=(row.getBoundingClientRect().height+60)+'px'; box.insertBefore(m,top); const t=document.elementFromPoint(${point.x},${point.y});
+        return {moved:row.getBoundingClientRect().top!==before,outside:!!t&&!row.contains(t),t:String(t?.className||t?.tagName)};})()`);
+    assert.ok(under.moved && under.outside,'another row is under the finger '+JSON.stringify(under));
+    await p.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    await p.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+    assert.deepStrictEqual(await p.evaluate('window.__heldClicks'),[],'the lift after a hold pressed nothing (under the finger: '+under.t+')');
+    assert.equal(await p.evaluate('_chatReplyTo?.ref?.id'),'stream:62','the hold keeps its reply');
+    await p.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+    await p.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    await h.eventually(async()=>assert.equal((await p.evaluate('window.__heldClicks')).length,1,'a plain tap after it still presses'));
+    await p.evaluate(`window.__heldStop();clearChatReply();document.querySelector('[data-msg-id="95"]').remove()`);
+    await p.send('Emulation.setTouchEmulationEnabled',{enabled:false});
+}
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -222,6 +252,7 @@ async function touchRow(p, sel, hold = false) {
             await p.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
             assert.equal(await p.evaluate('_chatReplyTo'),null,'Escape clears reply');
             await p.send('Emulation.setTouchEmulationEnabled',{enabled:false});
+            await holdThenMoved(p);
             const extra = await p.evaluate(`(() => {
                 const ref={ref:{kind:'event',id:'stream:62'},title:'<fixture> text'};
                 const msg=buildChatMessageEl({id:99,username:'Fixture',message:'answer',reply_to:ref,message_type:'chat',timestamp:'2026-12-20T10:00:00Z'},{isGlobal:true});
