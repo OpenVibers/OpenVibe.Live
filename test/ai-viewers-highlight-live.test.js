@@ -215,7 +215,7 @@ function createTickFixture(options = {}) {
         if (state.stableHook) await state.stableHook(args);
         return { text: state.stableText || 'stable', at: Date.now() };
     });
-    patch(context, 'volatileTail', async (args) => {
+    const fixtureTail = async (args) => {
         state.tailCalls.push(args);
         if (state.tailHook) await state.tailHook(args);
         if (typeof state.tailFactory === 'function') return await state.tailFactory(args);
@@ -228,6 +228,23 @@ function createTickFixture(options = {}) {
             delta: { newChat: !!state.newChat, speechLines: 0, memoryId: null, latestSound: null },
             threads: [], sources: {},
         };
+    };
+    patch(context, 'volatileTail', fixtureTail);
+    // The director plans from main's scoped context (Live#1568: viewerPlanPrefix / viewerPlanTail). The fixture's tail
+    // records what the pass was built from (builtFrom: the presented intents, mode and allowance it was asked for) so
+    // the tests can check which work a pass owned; a real tail sends only typed data. Both senses may leave unless a
+    // test says otherwise: a highlight wakes a pass only then (main's rule).
+    patch(context, 'viewerPlanPrefix', async (args) => {
+        if (state.stableHook) await state.stableHook(args);
+        return { text: state.stableText || 'stable', at: Date.now(), carries: [] };
+    });
+    patch(context, 'viewerPlanTail', async (args) => {
+        const tail = await fixtureTail(args);
+        if (!tail || typeof tail !== 'object') return tail;
+        return {
+            ...tail, data: tail.data || { fixture_text: tail.text },
+            senses: tail.senses || state.senses || { hear: true, see: true },
+        };
     });
     patch(context, 'seenBlock', async () => ({
         text: '', ageMs: state.seenAgeMs !== undefined ? state.seenAgeMs : null, memoryId: null, tags: [],
@@ -238,6 +255,7 @@ function createTickFixture(options = {}) {
         return state.wantFreshFrameResult !== undefined ? state.wantFreshFrameResult : true;
     });
     patch(director, 'plan', async (args) => {
+        args.builtFrom = String((args.contextData && args.contextData.fixture_text) || '');
         state.planCalls.push(args);
         if (state.planHook) return await state.planHook(args);
         return { plan: { skip: true, notes: 'stub', lines: [], threads_close: [] }, usage: { input: 1, cached: 0, output: 1 }, cost: 0, model: 'stub' };
@@ -281,6 +299,9 @@ function createTickFixture(options = {}) {
     return { engine, context, director, poster, settingsMod, budget, db, state, stream, settings, addWorker, restore, moment };
 }
 
+// The director is told a highlight only as main's typed moment (Live#1568), never as text.
+const isHighlight = (args) => !!(args && args.moment && args.moment.source === 'highlight' && args.moment.kind === 'salient'
+    && typeof args.moment.salience === 'number');
 const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT', 'CANARY_SCENE_OCR', 'CANARY_TITLE', 'CANARY_DESC', '@CANARY_HANDLE', 'CANARY_SOUND'];
 
 (async () => {
@@ -571,7 +592,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             for (const canary of CANARIES) assert.ok(!serializedIntent.includes(canary), `intent must not leak ${canary}`);
             assert.strictEqual(intent.kind, 'highlight');
             assert.ok(!intent.soft, 'highlight intent is hard');
-            assert.deepStrictEqual(Object.keys(intent).sort(), ['at', 'bots', 'kind', 'text']);
+            assert.deepStrictEqual(Object.keys(intent).sort(), ['at', 'bots', 'kind', 'salience', 'text']);
+            assert.strictEqual(intent.salience, 0.85);
             assert.ok(/salience 0\.850/.test(intent.text));
             assert.ok(/highlight-worthy moment was detected/i.test(intent.text));
 
@@ -589,11 +611,12 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             contextDb.getOpenAiViewerThreads = async () => [];
             let tail;
             try {
-                tail = await context.volatileTail({
+                // The director's own context (main's #1568): viewerPlanTail, then the typed moment the intent supplies.
+                tail = await context.viewerPlanTail({
                     userId: 601,
-                    stream: { id: 501, started_at: new Date().toISOString() },
+                    stream: { id: 501, user_id: 601, started_at: new Date().toISOString() },
                     settings: { hear_enabled: false, hear_window_sec: 90, max_open_threads: 3, bot_to_bot_ratio: 0.3 },
-                    sinceChatId: 0, botNames: new Set(), intents: [intent], mode: 'normal', linesAllowed: 3,
+                    sinceChatId: 0, bots: [], intents: [intent], mode: 'normal', linesAllowed: 3,
                 });
             } finally {
                 contextChat.channelMessagesPeek = origPeekChat;
@@ -601,8 +624,13 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 contextDb.getLatestStreamMemory = origMem;
                 contextDb.getOpenAiViewerThreads = origThreads;
             }
-            assert.ok(tail.text.includes(intent.text), 'generic intent reaches the volatile context');
-            for (const canary of CANARIES) assert.ok(!tail.text.includes(canary), `context must not leak ${canary}`);
+            const viewerPlan = require('../server/ai/context/viewer-plan');
+            const wake = engine._wakeMoment({ settings: {}, streamId: null }, { consumed: [intent], tail: { ...tail, senses: { hear: true, see: true } } });
+            assert.deepStrictEqual(wake.moment, { source: 'highlight', kind: 'salient', salience: 0.85 }, 'the intent is a typed highlight moment');
+            const sent = JSON.stringify(viewerPlan.directorData(tail.data, viewerPlan.plannerEvidence(wake.moment, [])));
+            assert.ok(!sent.includes(intent.text) && !tail.text.includes(intent.text), "the intent's text never reaches the director");
+            assert.ok(sent.includes('"highlight_salience":0.85'), 'only its salience does');
+            for (const canary of CANARIES) assert.ok(!sent.includes(canary), `context must not leak ${canary}`);
         } finally {
             engine.workers = origWorkers;
             engine._pausedFor = origPaused;
@@ -1037,7 +1065,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs >= 250 && s.delayMs <= 1500), `${mode} schedules early tick`);
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1, `${mode} highlight reaches director`);
-                assert.ok(fx.state.planCalls[0].volatileText.includes('highlight-worthy moment was detected'), `${mode} prompt carries generic highlight`);
+                assert.ok(isHighlight(fx.state.planCalls[0]), `${mode} prompt carries generic highlight`);
                 assert.deepStrictEqual(fx.state.maybeVision, [false], `${mode} highlight is not addressed`);
                 assert.strictEqual(fx.state.visionCalls.length, 0, `${mode} highlight triggers no fresh capture`);
                 assert.strictEqual(w.intents.length, 0, `${mode} presented highlight consumed`);
@@ -1057,7 +1085,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), false, 'quiet hours reject highlight enqueue even with quiet_allow_replies');
                 assert.strictEqual(w.intents.length, 0);
                 assert.strictEqual(fx.state.schedules.length, 0);
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 0, 'quiet highlight does not call director');
                 assert.strictEqual(fx.state.maybeVision.length, 0, 'quiet highlight does not reach vision');
@@ -1068,11 +1096,11 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.state.logs.length = 0;
                 fx.state.planCalls.length = 0;
                 fx.engine._pushIntent(w, { kind: 'streamer', text: 'streamer said hi', bots: [], at: Date.now(), msgId: 1 });
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() + 1 });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() + 1 });
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1, 'genuine streamer reply still runs in quiet hours');
-                assert.ok(fx.state.planCalls[0].volatileText.includes('streamer said hi'));
-                assert.ok(!fx.state.planCalls[0].volatileText.includes('highlight-worthy'), 'highlight never rides a quiet streamer reply');
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('streamer said hi'));
+                assert.ok(!isHighlight(fx.state.planCalls[0]), 'highlight never rides a quiet streamer reply');
                 assert.strictEqual(w.intents.length, 0);
             } finally { fx.restore(); }
         }
@@ -1089,7 +1117,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), false, `${mode} rejects highlight enqueue`);
                 assert.strictEqual(w.intents.length, 0);
                 assert.strictEqual(fx.state.schedules.length, 0);
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 0, `${mode} highlight does not call director`);
                 assert.strictEqual(fx.state.maybeVision.length, 0, `${mode} highlight does not reach vision`);
@@ -1113,11 +1141,11 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.engine._pushIntent(w, { kind: 'streamer', text: 'streamer addressed chat', bots: [], at: Date.now() + 5, msgId: 7 });
                 // streamer_only with both the streamer and a highlight: the streamer proceeds addressed, highlight is dropped.
                 fx.state.budget = { active: true, mode: 'streamer_only', reason: null };
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() + 6 });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() + 6 });
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 2, 'streamer_only lets the genuine streamer pass run');
-                assert.ok(fx.state.planCalls[1].volatileText.includes('streamer addressed chat'));
-                assert.ok(!fx.state.planCalls[1].volatileText.includes('highlight-worthy'));
+                assert.ok(fx.state.planCalls[1].builtFrom.includes('streamer addressed chat'));
+                assert.ok(!isHighlight(fx.state.planCalls[1]));
                 assert.deepStrictEqual(fx.state.maybeVision, [false, true], 'only the real streamer is addressed');
                 assert.strictEqual(fx.state.visionCalls.length, 1, 'addressed Vision capture runs for the streamer');
                 assert.strictEqual(fx.state.visionCalls[0].opts.allowFfmpeg, true);
@@ -1147,7 +1175,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                     assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), false, `${c.name} blocks enqueue`);
                     assert.strictEqual(w.intents.length, 0, `${c.name} enqueue pushes no intent`);
                     assert.strictEqual(fx.state.schedules.length, 0, `${c.name} enqueue schedules nothing`);
-                    fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
+                    fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
                     await fx.engine._tick(w);
                     assert.strictEqual(fx.state.planCalls.length, 0, `${c.name} dispatch calls no director`);
                     assert.strictEqual(fx.state.visionCalls.length, 0, `${c.name} dispatch calls no fresh capture`);
@@ -1708,7 +1736,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 gate.resolve();
                 await ticking;
                 assert.strictEqual(fx.state.planCalls.length, 1, 'current tick reaches the director');
-                assert.ok(!fx.state.planCalls[0].volatileText.includes('highlight-worthy'), 'new highlight absent from the current prompt');
+                assert.ok(!isHighlight(fx.state.planCalls[0]), 'new highlight absent from the current prompt');
                 assert.strictEqual(w.intents.length, 1, 'new highlight remains queued after current tick');
                 assert.strictEqual(w.intents[0].kind, 'highlight');
                 assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs >= 250 && s.delayMs <= 1500), 'queued highlight schedules a prompt next tick');
@@ -1716,8 +1744,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.state.planCalls.length = 0;
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1, 'next tick runs the director for the queued highlight');
-                assert.ok(fx.state.planCalls[0].volatileText.includes('highlight-worthy moment was detected'), 'next prompt includes the highlight');
-                assert.ok(/salience 0\.800/.test(fx.state.planCalls[0].volatileText));
+                assert.ok(isHighlight(fx.state.planCalls[0]), 'next prompt includes the highlight');
+                assert.strictEqual(fx.state.planCalls[0].moment.salience, 0.8, 'the director gets the salience, as a number');
                 assert.strictEqual(w.intents.length, 0, 'next tick consumes the presented highlight');
             } finally { fx.restore(); }
         }
@@ -1733,17 +1761,17 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.state.stableHook = async () => { entered.resolve(); await gate.promise; };
                 const ticking = fx.engine._tick(w);
                 await entered.promise;
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'Late highlight during stable prefix', bots: [], at: Date.now() });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'Late highlight during stable prefix', bots: [], at: Date.now() });
                 gate.resolve();
                 await ticking;
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                assert.ok(!fx.state.planCalls[0].volatileText.includes('Late highlight during stable prefix'), 'stable-wait highlight absent from current prompt');
+                assert.ok(!fx.state.planCalls[0].builtFrom.includes('Late highlight during stable prefix'), 'stable-wait highlight absent from current prompt');
                 assert.strictEqual(w.intents.length, 1, 'stable-wait highlight remains queued');
                 fx.state.stableHook = null;
                 fx.state.planCalls.length = 0;
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                assert.ok(fx.state.planCalls[0].volatileText.includes('Late highlight during stable prefix'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('Late highlight during stable prefix'));
                 assert.strictEqual(w.intents.length, 0);
             } finally { fx.restore(); }
         }
@@ -1763,13 +1791,13 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 gate.resolve();
                 await ticking;
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                assert.ok(!fx.state.planCalls[0].volatileText.includes('highlight-worthy'), 'provider-wait highlight absent from current prompt');
+                assert.ok(!isHighlight(fx.state.planCalls[0]), 'provider-wait highlight absent from current prompt');
                 assert.strictEqual(w.intents.length, 1, 'provider-wait highlight remains queued');
                 fx.state.providerHook = null;
                 fx.state.planCalls.length = 0;
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1, 'next tick runs for provider-wait highlight');
-                assert.ok(fx.state.planCalls[0].volatileText.includes('highlight-worthy moment was detected'));
+                assert.ok(isHighlight(fx.state.planCalls[0]));
                 assert.strictEqual(w.intents.length, 0);
             } finally { fx.restore(); }
         }
@@ -1785,7 +1813,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.state.tailHook = async () => { entered.resolve(); await gate.promise; };
                 const ticking = fx.engine._tick(w);
                 await entered.promise;
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'HIGHLIGHT_A', bots: [], at: Date.now() });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'HIGHLIGHT_A', bots: [], at: Date.now() });
                 fx.engine._pushIntent(w, { kind: 'streamer', text: 'STREAMER_B', bots: [], at: Date.now() + 1, msgId: 2 });
                 fx.engine._pushIntent(w, { kind: 'viewer', text: 'VIEWER_C', bots: [], at: Date.now() + 2, soft: true });
                 const expected = w.intents.map((i) => i.text);
@@ -1794,14 +1822,14 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 await ticking;
                 assert.strictEqual(fx.state.planCalls.length, 1);
                 for (const text of ['HIGHLIGHT_A', 'STREAMER_B', 'VIEWER_C']) {
-                    assert.ok(!fx.state.planCalls[0].volatileText.includes(text), `new intent absent from current prompt: ${text}`);
+                    assert.ok(!fx.state.planCalls[0].builtFrom.includes(text), `new intent absent from current prompt: ${text}`);
                 }
                 assert.deepStrictEqual(w.intents.map((i) => i.text), expected, 'all new intents preserved in order');
                 fx.state.tailHook = null;
                 fx.state.planCalls.length = 0;
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                for (const text of expected) assert.ok(fx.state.planCalls[0].volatileText.includes(text), `next prompt includes ${text}`);
+                for (const text of expected) assert.ok(fx.state.planCalls[0].builtFrom.includes(text), `next prompt includes ${text}`);
                 assert.strictEqual(w.intents.length, 0, 'next tick consumes all presented new intents');
             } finally { fx.restore(); }
         }
@@ -1817,14 +1845,14 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.strictEqual(w.intents.length, 6);
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                for (let i = 1; i <= 5; i++) assert.ok(fx.state.planCalls[0].volatileText.includes(`INTENT_${i}`), `presented INTENT_${i} in prompt`);
-                assert.ok(!fx.state.planCalls[0].volatileText.includes('INTENT_6'), 'unpresented sixth intent absent from prompt');
+                for (let i = 1; i <= 5; i++) assert.ok(fx.state.planCalls[0].builtFrom.includes(`INTENT_${i}`), `presented INTENT_${i} in prompt`);
+                assert.ok(!fx.state.planCalls[0].builtFrom.includes('INTENT_6'), 'unpresented sixth intent absent from prompt');
                 assert.deepStrictEqual(w.intents.map((i) => i.text), ['INTENT_6'], 'only presented intents consumed; sixth preserved');
                 assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs <= 1500), 'preserved sixth intent schedules promptly');
                 fx.state.planCalls.length = 0;
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                assert.ok(fx.state.planCalls[0].volatileText.includes('INTENT_6'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('INTENT_6'));
                 assert.strictEqual(w.intents.length, 0);
             } finally { fx.restore(); }
         }
@@ -1844,7 +1872,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.state.tailHook = async () => { entered.resolve(); await gate.promise; };
                 const ticking = fx.engine._tick(w);
                 await entered.promise;
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'NEW_HIGHLIGHT_DURING_ASSEMBLY', bots: [], at: Date.now() });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'NEW_HIGHLIGHT_DURING_ASSEMBLY', bots: [], at: Date.now() });
                 gate.resolve();
                 await ticking;
                 assert.strictEqual(fx.state.planCalls.length, 0, 'nothing-new skip does not call the director');
@@ -1863,7 +1891,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 };
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1, 'next tick runs for the preserved highlight');
-                assert.ok(fx.state.planCalls[0].volatileText.includes('NEW_HIGHLIGHT_DURING_ASSEMBLY'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('NEW_HIGHLIGHT_DURING_ASSEMBLY'));
                 assert.strictEqual(w.intents.length, 0);
             } finally { fx.restore(); }
         }
@@ -1881,7 +1909,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.state.planHook = async ({ onUnsent }) => { onUnsent(); return null; };
                 const ticking = fx.engine._tick(w);
                 await entered.promise;
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'NEW_HIGHLIGHT_AFTER_SNAPSHOT', bots: [], at: Date.now() + 2 });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'NEW_HIGHLIGHT_AFTER_SNAPSHOT', bots: [], at: Date.now() + 2 });
                 gate.resolve();
                 await ticking;
                 assert.strictEqual(fx.state.planCalls.length, 1);
@@ -1906,7 +1934,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.state.planHook = async () => { throw new Error('director provider down'); };
                 const ticking = fx.engine._tick(w);
                 await entered.promise;
-                fx.engine._pushIntent(w, { kind: 'highlight', text: 'NEW_HIGHLIGHT_ON_THROW', bots: [], at: Date.now() + 1 });
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'NEW_HIGHLIGHT_ON_THROW', bots: [], at: Date.now() + 1 });
                 gate.resolve();
                 await assert.doesNotReject(async () => { await ticking; }, 'director failure never escapes the tick unhandled');
                 const texts = w.intents.map((i) => i.text);
@@ -2298,10 +2326,10 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 const lastTail = fx.state.tailCalls[fx.state.tailCalls.length - 1];
                 assert.strictEqual(lastTail.mode, 'economy', 'normal→economy during context builds prompt in economy mode');
                 assert.strictEqual(lastTail.linesAllowed, 2, 'economy line allowance in volatileTail');
-                assert.strictEqual(lastTail.budget && lastTail.budget.mode, 'economy', 'final budget object passed to volatileTail');
+                // viewerPlanTail (main's #1568) takes the final mode itself: it is the director's budget.mode.
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                assert.ok(fx.state.planCalls[0].volatileText.includes('mode economy'), 'prompt text carries economy mode');
-                assert.ok(fx.state.planCalls[0].volatileText.includes('up to 2 line(s)'), 'prompt text carries 2-line allowance');
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('mode economy'), 'prompt text carries economy mode');
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('up to 2 line(s)'), 'prompt text carries 2-line allowance');
                 assert.strictEqual(fx.state.planCalls[0].maxLines, 2, 'director maxLines uses economy allowance (not 3)');
             } finally { fx.restore(); }
         }
@@ -2316,8 +2344,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 const lastTail = fx.state.tailCalls[fx.state.tailCalls.length - 1];
                 assert.strictEqual(lastTail.mode, 'normal');
                 assert.strictEqual(lastTail.linesAllowed, 3);
-                assert.ok(fx.state.planCalls[0].volatileText.includes('mode normal'));
-                assert.ok(fx.state.planCalls[0].volatileText.includes('up to 3 line(s)'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('mode normal'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('up to 3 line(s)'));
                 assert.strictEqual(fx.state.planCalls[0].maxLines, 3, 'normal keeps lines_per_tick');
             } finally { fx.restore(); }
         }
@@ -2343,8 +2371,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.strictEqual(lastTail.mode, 'economy', 'mode change during volatileTail rebuilds prompt in economy');
                 assert.strictEqual(lastTail.linesAllowed, 2);
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                assert.ok(fx.state.planCalls[0].volatileText.includes('mode economy'));
-                assert.ok(fx.state.planCalls[0].volatileText.includes('up to 2 line(s)'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('mode economy'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('up to 2 line(s)'));
                 assert.strictEqual(fx.state.planCalls[0].maxLines, 2);
             } finally { fx.restore(); }
         }
@@ -2359,8 +2387,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 w.lastVolatileHash = 'old';
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                assert.ok(fx.state.planCalls[0].volatileText.includes('mode economy'));
-                assert.ok(fx.state.planCalls[0].volatileText.includes('up to 2 line(s)'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('mode economy'));
+                assert.ok(fx.state.planCalls[0].builtFrom.includes('up to 2 line(s)'));
                 assert.strictEqual(fx.state.planCalls[0].maxLines, 2, 'provider-wait normal→economy uses 2 lines');
             } finally { fx.restore(); }
         }
@@ -2440,7 +2468,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs >= 250 && s.delayMs <= 1500), 'admitted highlight schedules early tick');
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls.length, 1);
-                assert.ok(fx.state.planCalls[0].volatileText.includes('highlight-worthy moment was detected'), 'admitted highlight reaches next prompt');
+                assert.ok(isHighlight(fx.state.planCalls[0]), 'admitted highlight reaches next prompt');
             } finally { fx.restore(); }
         }
 
@@ -2802,7 +2830,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         const planFor = (bots) => ({
             plan: {
                 skip: false, notes: 'three lines',
-                lines: bots.map((b, i) => ({ bot: b.username, text: `LINE_${i}`, target: 'viewer', reply_to: null, thread: null, delay_ms: 0, reason: 'r' })),
+                lines: bots.map((b, i) => ({ bot: b.username, text: `LINE_${i}`, target: 'ambient', reply_to: null, thread: null, delay_ms: 0, reason: 'r' })),
                 threads_close: [],
             },
             usage: { input: 10, cached: 0, output: 10 }, cost: 0.01, model: 'stub',
@@ -2869,7 +2897,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.strictEqual(w.lastChatId, 57, 'the exact dispatched chat window is retired before a subsequent tick');
                 fx.state.budget = { active: true, mode: 'economy', reason: null };
                 await fx.engine._tick(w);
-                assert.ok(fx.state.planCalls.slice(1).every(args => !args.volatileText.includes('Keep the ordinary square blue')),
+                assert.ok(fx.state.planCalls.slice(1).every(args => !args.builtFrom.includes('Keep the ordinary square blue')),
                     'a later tick cannot rebill the lost dispatched intent');
             } finally { fx.restore(); }
         }
@@ -2882,7 +2910,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             try {
                 const bots = [1, 2, 3, 4, 5].map((i) => ({ id: i, username: `bot${i}`, persona_json: '{}', avatar_color: '#fff' }));
                 const w = fx.addWorker({ bots });
-                fx.state.planHook = async () => ({ plan: { skip: false, notes: 'many', lines: bots.map((b, i) => ({ bot: b.username, text: `CUSTOM_${i}`, target: 'viewer', reply_to: null, thread: null, delay_ms: 0, reason: 'r' })), threads_close: [] }, usage: { input: 1, cached: 0, output: 1 }, cost: 0, model: 'stub' });
+                fx.state.planHook = async () => ({ plan: { skip: false, notes: 'many', lines: bots.map((b, i) => ({ bot: b.username, text: `CUSTOM_${i}`, target: 'ambient', reply_to: null, thread: null, delay_ms: 0, reason: 'r' })), threads_close: [] }, usage: { input: 1, cached: 0, output: 1 }, cost: 0, model: 'stub' });
                 w.lastVolatileHash = 'old';
                 await fx.engine._tick(w);
                 assert.strictEqual(fx.state.planCalls[0].maxLines, 2, 'economy caps maxLines at 2 even with custom lines_per_tick=5');
@@ -2921,8 +2949,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 fx.state.planHook = async ({ onDispatch, onUnsent, onRefused }) => {
                     if (checked) return null;
                     checked = true;
-                    assert.equal(fx.engine._pushIntent(w, { kind: 'highlight', text: 'WAITING_HIGHLIGHT', bots: [], at: NOW - 20_000 }), true);
-                    assert.equal(fx.engine._pushIntent(w, { kind: 'highlight', text: 'EXTRA_BACKGROUND', bots: [], at: NOW - 19_000 }), false);
+                    assert.equal(fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'WAITING_HIGHLIGHT', bots: [], at: NOW - 20_000 }), true);
+                    assert.equal(fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'EXTRA_BACKGROUND', bots: [], at: NOW - 19_000 }), false);
                     assert.equal(fx.engine._pushIntent(w, { kind: 'mention', text: 'FRESH_MENTION', bots: [], at: NOW - 18_000 }), true);
                     assert.equal(w.intents.length, 6);
                     if (outcome === 'unsent') onUnsent();
@@ -2938,8 +2966,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 for (let k = 0; k < 4; k++) assert.equal(texts.includes(`OLD_${k}`), outcome !== 'unknown');
                 await fx.engine._tick(w);
                 assert.equal(fx.state.planCalls.length, 2);
-                assert.equal(fx.state.planCalls[1].volatileText.includes('OLD_0'), outcome !== 'unknown');
-                assert.ok(fx.state.planCalls[1].volatileText.includes('FRESH_MENTION'));
+                assert.equal(fx.state.planCalls[1].builtFrom.includes('OLD_0'), outcome !== 'unknown');
+                assert.ok(fx.state.planCalls[1].builtFrom.includes('FRESH_MENTION'));
             } finally { fx.restore(); }
         }
         {
@@ -2949,7 +2977,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 w.lastVolatileHash = 'old';
                 assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 20_000)), true);
                 fx.state.providerHook = async () => {
-                    fx.engine._pushIntent(w, { kind: 'highlight', text: 'ARRIVAL_BUDGET_HIGHLIGHT', bots: [], at: NOW - 10_000 });
+                    fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'ARRIVAL_BUDGET_HIGHLIGHT', bots: [], at: NOW - 10_000 });
                     fx.state.budget = { active: false, mode: 'silent', reason: 'over_daily_cap' };
                     return null;
                 };
@@ -3037,8 +3065,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 try {
                     fx.engine._pushIntent(w, {kind:'mention', text:'OTHER_QUESTION', at:2});
                     await fx.engine._tick(w);
-                    assert.match(fx.state.planCalls[0].volatileText, /OTHER_QUESTION/);
-                    assert.doesNotMatch(fx.state.planCalls[0].volatileText, /ORIGINAL_QUESTION/, 'the director cannot repeat a fast-owned question');
+                    assert.match(fx.state.planCalls[0].builtFrom, /OTHER_QUESTION/);
+                    assert.doesNotMatch(fx.state.planCalls[0].builtFrom, /ORIGINAL_QUESTION/, 'the director cannot repeat a fast-owned question');
                     assert.ok(fx.state.tailCalls[0].excludeChatIds?.has('21'));
                     assert.ok(api.idempotencyKey, 'fast work has a stable request identity');
                 } finally {
@@ -3049,7 +3077,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 await fx.engine._tick(w);
                 const retry = outcome === 'unsent' || outcome === 'refused';
                 assert.equal(fx.state.planCalls.length, retry ? 2 : 1, outcome);
-                if (retry) assert.match(fx.state.planCalls[1].volatileText, /ORIGINAL_QUESTION/);
+                if (retry) assert.match(fx.state.planCalls[1].builtFrom, /ORIGINAL_QUESTION/);
             } finally { fx.director.quickReply = oldFast; fx.context.heardBlock = oldHeard; fx.restore(); }
         }
         // Once the director owns a question, a subsequent fast request cannot bill it.
@@ -3125,5 +3153,78 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         } finally { fx.restore(); }
     }
     console.log('✓ the tick reads the low novelty backoff switch after its stream and budget gates');
+
+    // ── Merge with main's #1568: one highlight moment, main's rules and this bridge's rules together ──
+    {
+        const highlightCalls = (fx) => fx.state.planCalls.filter(isHighlight);
+        // The bridge's intent is main's typed moment, and only while both senses may leave (main's rule).
+        for (const senses of [{ hear: false, see: true }, { hear: true, see: false }]) {
+            const fx = createTickFixture({ streamId: 9701 });
+            try {
+                const w = fx.addWorker();
+                fx.engine.highlights.forget(w.streamId);
+                fx.state.senses = senses;
+                fx.state.tailHash = 'unchanged'; w.lastVolatileHash = 'unchanged';   // nothing else is new
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, Date.now() - 5_000)), true);
+                await fx.engine._tick(w);
+                assert.strictEqual(highlightCalls(fx).length, 0, `no highlight reaches the director with ${JSON.stringify(senses)}`);
+                assert.strictEqual(fx.state.planCalls.length, 0, 'an ambient highlight alone wakes no pass then');
+                assert.strictEqual(w.intents.length, 0, 'and it is dropped, not kept to be reacted to later');
+            } finally { fx.restore(); }
+        }
+        // An intent Live learned of more than two minutes ago no longer wakes a pass (main's HIGHLIGHT_FRESH_MS).
+        {
+            const fx = createTickFixture({ streamId: 9702 });
+            try {
+                const w = fx.addWorker();
+                fx.engine.highlights.forget(w.streamId);
+                fx.state.tailHash = 'unchanged'; w.lastVolatileHash = 'unchanged';   // nothing else is new
+                fx.engine._pushIntent(w, { kind: 'highlight', salience: 0.8, text: 'stale', bots: [], at: Date.now() - 121_000 });
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 0, 'a stale highlight wakes no pass');
+                assert.strictEqual(w.intents.length, 0);
+            } finally { fx.restore(); }
+        }
+        // Main's auto-clip note (noteHighlight) follows the bridge's quiet-hours and budget rules: no highlight in
+        // quiet hours, replies-only or streamer-only spending; it still wakes a pass in normal spending.
+        for (const [label, setup] of [
+            ['quiet hours', (fx) => { fx.state.quiet = true; }],
+            ['replies only', (fx) => { fx.state.budget = { active: true, mode: 'replies_only', reason: null }; }],
+            ['economy over the daily cap', (fx) => { fx.state.budget = { active: true, mode: 'economy', reason: 'over_daily_cap' }; }],
+        ]) {
+            const fx = createTickFixture({ streamId: 9703 });
+            try {
+                const w = fx.addWorker();
+                fx.engine.highlights.forget(w.streamId);
+                setup(fx);
+                fx.engine.noteHighlight({ id: w.streamId }, { verdict: 'public', score: 0.8 });
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                assert.strictEqual(highlightCalls(fx).length, 0, `${label}: the noted highlight does not reach the director`);
+                fx.state.quiet = false;
+                fx.state.budget = { active: true, mode: 'normal', reason: null };
+                fx.state.planCalls.length = 0;
+                await fx.engine._tick(w);
+                assert.strictEqual(highlightCalls(fx).length, 1, `${label}: it waits, unused, for a pass that may take it`);
+            } finally { fx.restore(); }
+        }
+        // The same kept moment through both paths wakes the director once: main's note first, then this bridge's
+        // delivery after the cut (its detector time is older than the note).
+        {
+            const fx = createTickFixture({ streamId: 9704 });
+            try {
+                const w = fx.addWorker();
+                fx.engine.highlights.forget(w.streamId);
+                const peak = Date.now() - 30_000;
+                fx.engine.noteHighlight({ id: w.streamId }, { verdict: 'public', score: 0.8 });
+                await fx.engine._tick(w);
+                assert.strictEqual(highlightCalls(fx).length, 1, 'the noted highlight wakes one pass');
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, peak)), false, 'the bridge does not wake it again');
+                await fx.engine._tick(w);
+                assert.strictEqual(highlightCalls(fx).length, 1, 'still one highlight pass');
+            } finally { fx.restore(); }
+        }
+    }
+    console.log('✓ merged with main: the bridge intent is main\'s typed highlight moment under both rule sets, once');
     console.log('ai-viewers-highlight-live: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });
