@@ -12,7 +12,7 @@ assert.ok(m, 'startUptime exists');
 const el = { textContent: '' };
 const now = Date.parse('2026-12-01T01:00:00Z');
 const ctx = vm.createContext({
-    document: { getElementById: () => el }, setInterval: () => 0, clearInterval: () => {}, uptimeInterval: null,
+    document: { getElementById: () => el }, setTimeout: () => 0, clearTimeout: () => {}, uptimeInterval: null,
     Date: class extends Date { static now() { return now; } }, Number, String, Math,
 });
 vm.runInContext(m[0], ctx);
