@@ -51,7 +51,7 @@ function extract(name) {
     }
     throw new Error(`unbalanced ${name}`);
 }
-const DVR_FNS = ['_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrFmtTime', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker', '_probeDvrPlaylist', '_dvrPreviewHide', '_dvrPreviewPaint', 'setupDVRSeek'].map(extract).join('\n');
+const DVR_FNS = ['_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrFmtTime', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames', '_dvrFrameImage', '_dvrAbsolutizeFrames', '_dvrGapAt', '_dvrNearMarker', '_probeDvrPlaylist', '_dvrPreviewHide', '_dvrPreviewPaint', 'setupDVRSeek'].map(extract).join('\n');
 
 // Span shape (player-dvr-parts): part 1 at 28..706 s, recording since 709 s, 900 s long (total 1581).
 const FRAMES = {

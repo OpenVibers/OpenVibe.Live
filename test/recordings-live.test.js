@@ -404,10 +404,13 @@ async function check(name, fn) {
             assert.deepStrictEqual(unknown.parts.map((p) => [p.vod_id, p.stream_offset_sec]), [
                 [7025, 28], [7026, 709], [7099, null],
             ], 'a new part with an unknown stream offset is exposed as pending so the browser can judge ambiguity');
-            // The D15 frames snapshot URL is still the per-part object; it is not the marker feed.
+            // The Media object timeline no longer drives the live DVR bar: rows carry
+            // no object_id and the timeline service is off, so the bar's hover
+            // index is Live's own (/api/streams/:id/dvr-frames, kept from the
+            // stream's thumbnails) and an object_id on the row changes nothing.
             media.getVod = async (id) => ({ ...VODS[Number(id)], is_recording: 1, status: 'recording', object_id: 'med_' + 'B'.repeat(26), recording: { ...REC(), id: recId } });
             const frames = (await call('/api/vods/7026/live-info')).json;
-            assert.strictEqual(frames.frames_url, 'https://openvibe.media/v1/timelines/' + 'med_' + 'B'.repeat(26));
+            assert.strictEqual(frames.frames_url, null);
             assert.strictEqual(frames.marker_feed.url, 'https://openvibe.media/v1/timelines/' + recId);
         } finally { media.getVod = origGet; }
     });
