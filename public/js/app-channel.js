@@ -4029,6 +4029,7 @@ let _aboutIsOwner = false;    // is the viewer the streamer?
 let _aboutCanEdit = false;    // can the viewer edit (streamer, or an allowed mod)?
 let _aboutEditMode = false;
 let _aboutDirty = false;      // has anything changed since entering edit mode?
+let _aboutBeforeEdit = null;  // last acknowledged text/panels, independent of the working draft
 let _aboutSession = 0;        // bumps whenever the editor opens or closes: late answers from an older session change nothing
 let _aboutRevision = 0;       // bumps on every change: a save's answer only closes the editor for the revision it sent
 const _aboutPanelUploads = new WeakMap(); // panel → its latest picture request; an older one that lands later is dropped
@@ -4067,6 +4068,7 @@ function _renderChannelAbout(ch, data = null) {
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
     _aboutDirty = false;
+    _aboutBeforeEdit = null;
     _aboutSession++;
     _renderAboutView();
 }
@@ -4701,11 +4703,15 @@ function editAboutFromTab() {
 }
 function toggleAboutEdit() {
     if (!_aboutCanEdit) return;
-    _aboutEditMode = !_aboutEditMode;
+    if (_aboutEditMode) { cancelAboutEdit(); return; }
+    // Keep each original panel and an independent copy of its words, so Cancel can undo changes, additions,
+    // removals and reordering without changing the identity of a retained panel.
+    _aboutBeforeEdit = { bio: _aboutBio, pref: _aboutAiPref, panels: _aboutPanels.map((panel) => ({ panel, value: _aboutSnapshot(panel) })) };
+    _aboutEditMode = true;
     // Changes count from the moment the editor opens; a redraw while editing keeps them (and the Save button).
     _aboutDirty = false;
     _aboutSession++;
-    if (_aboutEditMode) _renderAboutEdit(); else _renderAboutView();
+    _renderAboutEdit();
 }
 function _renderAboutEdit() {
     const host = document.getElementById('ch-about-content');
@@ -4819,7 +4825,17 @@ function addAboutPanel(type) {
     _markAboutDirty();
 }
 function removeAboutPanel(i) { _aboutPanels.splice(i, 1); _renderAboutEdit(); _markAboutDirty(); }
-function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; _aboutSession++; if (window.ChannelSocials) ChannelSocials.reset(); _renderAboutView(); }
+function cancelAboutEdit() {
+    if (_aboutBeforeEdit) {
+        _aboutBio = _aboutBeforeEdit.bio;
+        _aboutAiPref = _aboutBeforeEdit.pref;
+        _aboutPanels = _aboutBeforeEdit.panels.map(({ panel, value }) => Object.assign(panel, value));
+    }
+    _aboutBeforeEdit = null;
+    _aboutEditMode = false; _aboutDirty = false; _aboutSession++;
+    if (window.ChannelSocials) ChannelSocials.reset();
+    _renderAboutView();
+}
 // Remove image is the panel's newest picture choice: a picture still going up for it is dropped when it lands.
 function _removeAboutPanelImage(i) {
     const panel = _aboutPanels[i];
@@ -4875,6 +4891,7 @@ function saveAboutInline() {
         username: currentChannelUsername,
         bio: _aboutBio,
         panels: JSON.stringify(_aboutPanels),
+        panelRefs: _aboutPanels.slice(), // local identities for restoring the acknowledged draft; never sent
         pref: _aboutAiPref,
         socials: window.ChannelSocials ? _aboutSnapshot(ChannelSocials.payload()) : undefined,
     };
@@ -4907,12 +4924,15 @@ async function _sendAboutSave(job) {
             }
         }
         if (newer) {
+            // Save A succeeded but B is still being edited. Cancel now means back to A, not the pre-A page.
+            _aboutBeforeEdit = { bio, pref: job.pref, panels: JSON.parse(job.panels).map((value, i) => ({ panel: job.panelRefs[i], value })) };
             _updateAboutSaveBtn();
             // A later Save is already waiting its turn and carries those changes: it speaks for them.
             if (job.seq === _aboutSaveSeq) toast('About saved; your newer changes are not saved yet', 'info');
             return;
         }
         if (sameEditor) {
+            _aboutBeforeEdit = null;
             _aboutEditMode = false;
             _aboutDirty = false;
             _aboutSession++;
