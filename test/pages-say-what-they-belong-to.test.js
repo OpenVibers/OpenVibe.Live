@@ -32,7 +32,7 @@ assert.ok(!/rss\+xml/.test(hidden), 'no feed link on a noindex page');
 const html = _renderPage({ name: 'deploy', title: 'Deploying OpenVibe.Live', headings: [{ id: 'requirements', text: 'Requirements' }],
     html: '<h1>Deploying OpenVibe.Live</h1><p>How to run OpenVibe.Live on your own server, with the requirements it needs.</p><h2 id="requirements">Requirements</h2><p>Node 22 and PostgreSQL.</p>' });
 const problems = audit.page(html, { url: 'https://openvibe.live/docs/deploy', type: 'doc' }).problems.map((p) => p.code);
-for (const code of ['no-structured-data', 'no-website', 'no-organization', 'no-breadcrumbs', 'website-not-in-org', 'schema-not-on-page']) {
+for (const code of ['no-structured-data', 'no-website', 'no-organization', 'no-breadcrumbs', 'website-not-in-org', 'schema-not-on-page', 'no-feed-link']) {
     assert.ok(!problems.includes(code), 'the docs page is not missing ' + code + ' (found: ' + problems.join(', ') + ')');
 }
 console.log('pages say what they belong to: site, organization, feed and breadcrumbs on every page');

@@ -294,6 +294,7 @@ function renderPage({ name, title, html, headings }) {
     <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
     <script src="/shared/theme-loader.js"></script>
     <link rel="canonical" href="${escapeHtml(canonical)}">
+    <link rel="alternate" type="application/rss+xml" title="OpenVibe.Live — new content" href="${escapeHtml(`${publicBase()}/feed.xml`)}">
     ${jsonLdTag}
     ${agentLayer.linkHeaderTags(pagePath(name)).head.replace(/\n/g, '\n    ')}${description ? `
     <meta name="description" content="${escapeHtml(description)}">
