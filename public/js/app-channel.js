@@ -4788,20 +4788,43 @@ async function uploadAboutPanelImage(i, input) {
     } catch (e) { if (current()) toast(e.message || 'Image upload failed', 'error'); }
     input.value = '';
 }
-async function saveAboutInline() {
-    // The answer acknowledges what was sent, nothing newer: remember the session, the revision and the bio sent.
-    const session = _aboutSession;
-    const revision = _aboutRevision;
-    const ch = _aboutCh;
-    const me = currentUser;
-    const wasOwner = _aboutIsOwner;
-    const bio = _aboutBio;
-    try {
+// Saves go one at a time, in the order Save was pressed: each waits for the one before it to be answered, so the
+// server takes them in that order and their answers come back in that order too. An older answer can then never
+// put an older bio or older social links over a newer one that was already acknowledged.
+let _aboutSaveChain = Promise.resolve();
+let _aboutSaveSeq = 0;        // bumps on every Save press; an answer whose save is not the newest leaves the editor to it
+function saveAboutInline() {
+    // The answer acknowledges what was sent, nothing newer: take what is sent now, when Save is pressed.
+    const job = {
+        seq: ++_aboutSaveSeq,
+        session: _aboutSession,
+        revision: _aboutRevision,
+        ch: _aboutCh,
+        me: currentUser,
+        meId: currentUser ? currentUser.id : null,
+        wasOwner: _aboutIsOwner,
         // Targets the channel by username, so an allowed mod writes to the STREAMER's
         // channel (not their own). Server enforces the edit permission.
-        const socials = window.ChannelSocials ? ChannelSocials.payload() : undefined;
-        const saved = await api(`/streams/channel/${encodeURIComponent(currentChannelUsername)}/about`, {
-            method: 'PUT', body: { bio, panels: JSON.stringify(_aboutPanels), ai_overview_pref: _aboutAiPref, hide_ai_overview: _aboutAiPref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
+        username: currentChannelUsername,
+        bio: _aboutBio,
+        panels: JSON.stringify(_aboutPanels),
+        pref: _aboutAiPref,
+        socials: window.ChannelSocials ? ChannelSocials.payload() : undefined,
+    };
+    const run = _aboutSaveChain.then(() => _sendAboutSave(job));
+    _aboutSaveChain = run.catch(() => {});
+    return run;
+}
+async function _sendAboutSave(job) {
+    const { session, revision, ch, me, wasOwner, bio, socials } = job;
+    // A save that waited its turn goes only as the account that pressed it.
+    if ((currentUser ? currentUser.id : null) !== job.meId) {
+        toast('About not saved: you are signed in as someone else now', 'error');
+        return;
+    }
+    try {
+        const saved = await api(`/streams/channel/${encodeURIComponent(job.username)}/about`, {
+            method: 'PUT', body: { bio, panels: job.panels, ai_overview_pref: job.pref, hide_ai_overview: job.pref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
         });
         if (wasOwner && me && currentUser === me) me.bio = bio;
         const sameEditor = _aboutEditMode && session === _aboutSession && _aboutCh === ch;
@@ -4818,7 +4841,8 @@ async function saveAboutInline() {
         }
         if (newer) {
             _updateAboutSaveBtn();
-            toast('About saved; your newer changes are not saved yet', 'info');
+            // A later Save is already waiting its turn and carries those changes: it speaks for them.
+            if (job.seq === _aboutSaveSeq) toast('About saved; your newer changes are not saved yet', 'info');
             return;
         }
         if (sameEditor) {

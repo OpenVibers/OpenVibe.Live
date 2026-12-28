@@ -4,7 +4,8 @@
 // so the bio, the panels and the picture can be saved. Opening the editor, a save that worked and Cancel start clean.
 // A picture belongs to the editor session and the panel request it was chosen in: one that lands after Cancel and a
 // reopen of the same panels, or after a newer pick for the panel, is dropped. A save's answer only closes the editor
-// for the revision it sent; a change made while it was on its way stays open and unsaved.
+// for the revision it sent; a change made while it was on its way stays open and unsaved. Saves go one at a time in
+// the order pressed, so an older answer never puts an older bio or older links over a newer acknowledged one.
 //   node test/channel-about-save-stays.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -159,6 +160,7 @@ const removeImageClick = () => {
     saveAnswer = new Promise((r) => { ack = r; });
     const sent = saves.length;
     const saving = ctx.save();
+    await new Promise((r) => setImmediate(r)); // the save goes out on its turn, after any save before it
     assert.strictEqual(saves[sent].opts.body.bio, 'A');
     ctx.setBio('B');
     ack();
@@ -171,6 +173,79 @@ const removeImageClick = () => {
     assert.strictEqual(saves[saves.length - 1].opts.body.bio, 'B');
     assert.strictEqual(ctx.editing(), false, 'the save of the newest revision closes the editor');
     assert.deepStrictEqual(toasts.filter((t) => t.kind === 'error'), []);
+
+    // two-save-reversed-acks: the owner saves A, edits to B and saves B while A is on its way. The stand-in server
+    // answers every save it holds newest first (B before A, when both are out). Whatever the order, the owner's bio,
+    // the channel's social links and the pills end on B, the save last pressed and acknowledged; the editor closes.
+    // Both bodies went out, A then B, and each answer is the receipt for its own body. (This checks the page's own
+    // state only: it says nothing of what a real server keeps.)
+    const me = { id: 7, username: 'ann', bio: 'old' };
+    ctx.currentUser = me;
+    let socialsNow = [];
+    const pillsShown = [];
+    const socials = { reset() {}, editor() {}, compact() {}, payload: () => socialsNow.map((l) => ({ ...l })), pills: (el, list) => pillsShown.push(list) };
+    ctx.window.ChannelSocials = socials;
+    ctx.ChannelSocials = socials;
+    const held = [];
+    let mostAtOnce = 0;
+    ctx.api = async (url, opts) => {
+        if (!/\/about$/.test(url) || !opts || opts.method !== 'PUT') return {}; // the owner's mods setting and the like
+        saves.push({ url, opts });
+        return new Promise((resolve) => {
+            held.push(() => resolve({ social_links: opts.body.social_links }));
+            mostAtOnce = Math.max(mostAtOnce, held.length);
+        });
+    };
+    const drain = () => new Promise((r) => setImmediate(r));
+    const answerNewestFirst = async () => {
+        for (let round = 0; round < 4; round++) {
+            await drain();
+            const out = held.splice(0).reverse();
+            if (!out.length) return;
+            for (const answerOne of out) { answerOne(); await drain(); }
+        }
+    };
+    ctx.run('_aboutIsOwner = true; _aboutCh = { username: "ann" };');
+    ctx.open([{ title: 'Schedule', body: 'Mondays', image: '' }]);
+    const before = saves.length;
+    const toastsBefore = toasts.length;
+    socialsNow = [{ platform: 'x', url: 'https://x.test/A' }];
+    ctx.setBio('A');
+    const saveA = ctx.save();
+    socialsNow = [{ platform: 'x', url: 'https://x.test/B' }];
+    ctx.setBio('B');
+    const saveB = ctx.save();
+    await answerNewestFirst();
+    await Promise.all([saveA, saveB]);
+    assert.deepStrictEqual(saves.slice(before).map((s) => s.opts.body.bio), ['A', 'B'], 'both saves went out, A then B');
+    assert.deepStrictEqual(saves.slice(before).map((s) => s.opts.body.social_links[0].url), ['https://x.test/A', 'https://x.test/B']);
+    assert.strictEqual(mostAtOnce, 1, 'B waits for A to be answered before it goes');
+    assert.strictEqual(me.bio, 'B', 'the owner keeps the bio of the newest acknowledged save');
+    assert.strictEqual(pillsShown[pillsShown.length - 1][0].url, 'https://x.test/B', 'the pills show the newest acknowledged links');
+    assert.strictEqual(ctx.run('_aboutSocials[0].url'), 'https://x.test/B');
+    assert.strictEqual(ctx.run('_aboutCh.social_links[0].url'), 'https://x.test/B');
+    assert.strictEqual(ctx.editing(), false, 'the answer to the newest save closes the editor');
+    assert.strictEqual(ctx.run('_aboutDirty'), false);
+    assert.deepStrictEqual(toasts.slice(toastsBefore).map((t) => t.msg), ['About saved'],
+        'A answers quietly (B is waiting with the newer changes), B says saved');
+
+    // switched-account-while-waiting: B waits behind A; the account changes before A answers. B is not sent with the
+    // other account, and the page says so.
+    ctx.open([{ title: 'Schedule', body: 'Mondays', image: '' }]);
+    const sentBefore = saves.length;
+    const toastsBeforeSwitch = toasts.length;
+    ctx.setBio('A2');
+    const saveA2 = ctx.save();
+    ctx.setBio('B2');
+    const saveB2 = ctx.save();
+    await drain();
+    ctx.currentUser = { id: 8, username: 'bob', bio: '' };
+    const bob = ctx.currentUser;
+    await answerNewestFirst();
+    await Promise.all([saveA2, saveB2]);
+    assert.deepStrictEqual(saves.slice(sentBefore).map((s) => s.opts.body.bio), ['A2'], 'B2 is not sent as another account');
+    assert.strictEqual(bob.bio, '', 'the other account is not given A2 either');
+    assert.ok(toasts.slice(toastsBeforeSwitch).some((t) => t.kind === 'error' && /signed in as someone else/.test(t.msg)));
 
     process.stdout.write('channel-about-save-stays: all passed\n');
 })().catch((e) => { process.stderr.write(`${e.stack}\n`); process.exit(1); });
