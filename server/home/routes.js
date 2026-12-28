@@ -563,7 +563,9 @@ router.get('/stats-live', async (req, res) => {
         const freshChat = req.query.chat === 'fresh';
         res.set('Cache-Control', freshChat ? 'no-store' : 'public, max-age=5');
         const counts = freshChat ? require('../chat/chat-reads').homeCounts() : null;
-        if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json({ ..._liveStats.data, ...await counts });
+        // The board turns between live and quiet on this poll: the quiet panel's facts ride along (quiet-now.js).
+        const quiet = require('./quiet-now').current();
+        if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json({ ..._liveStats.data, ...await counts, quiet: await quiet });
         const s = { ...await db.getHomeStats() };
         try {
             const vt = require('../streaming/viewer-totals');
@@ -594,7 +596,7 @@ router.get('/stats-live', async (req, res) => {
             },
         };
         _liveStats = { at: Date.now(), data };
-        res.json({ ...data, ...await counts });
+        res.json({ ...data, ...await counts, quiet: await quiet });
     } catch (err) {
         res.status(500).json({ error: 'stats unavailable' });
     }
@@ -637,10 +639,11 @@ router.get('/hero', async (req, res) => {
         res.set('Cache-Control', 'no-store');
         // An older client still expects numeric Chat fields during mixed-version deploys.
         const counts = req.query.chat === 'fresh' ? require('../chat/chat-reads').homeCounts() : null;
-        const [hit, slogans, chatCounts, moments] = await Promise.all([heroPayload(), heroSlogans(), counts, heroMoments()]);
+        // "Right now" with nobody live is read for each answer (quiet-now.js keeps it 15 s), not with the kept payload.
+        const [hit, slogans, chatCounts, moments, quiet] = await Promise.all([heroPayload(), heroSlogans(), counts, heroMoments(), require('./quiet-now').current()]);
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
-        const stats = { ...hit.payload.stats, ...chatCounts };
+        const stats = { ...hit.payload.stats, ...chatCounts, quiet };
         res.json({ ..._withLiveMoments(hit.payload, moments), stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
