@@ -1,6 +1,11 @@
 /**
- * A channel's section pages (/@name?section=videos|clips|clips-taken|pastes, server/seo/pages.js) show real cards, drawn
- * on the server: videos and clips with their picture, length, views and "3 days ago" (a <time datetime>), pastes with
+ * A channel's section pages (/@name?section=videos|clips|clips-taken|pastes, server/seo/pages.js) are whole pages of the
+ * site: its bar, one menu button, its footer and the phone bar, drawn in the shell's #page-channel-list with the channel's
+ * head (picture, name, live when live, Follow, the sections as tabs with their counts, this one marked), loading the
+ * channelList feature and none of the channel page's scripts. The cards use the wide content width (four to six columns
+ * at 1280 and 1920, one or two at 390), "4 months ago" carries its exact day in its title, and Previous and Next are
+ * 44 px buttons. A paste named *.sh (or with a shebang) is code whatever Community's preview guessed. They show real
+ * cards, drawn on the server: videos and clips with their picture, length, views and "3 days ago" (a <time datetime>), pastes with
  * their first readable lines (no blank lines, shebang or licence header; code in the mono face with its language),
  * views and age. A paste's card opens openvibe-shared's rich preview (ov-preview.js tip) on hover and keyboard focus,
  * on the section page and on the channel page (public/js/app-channel.js), from what the list answer already carried:
@@ -45,14 +50,15 @@ const VODS = [
     { id: 303, user_id: 7, title: 'Private rehearsal', visibility: 'private', is_public: false, status: 'ready', duration_seconds: 60, created_at: ago(DAY) },
     { id: 304, user_id: 7, title: 'Unlisted test run', visibility: 'unlisted', is_public: false, status: 'ready', duration_seconds: 60, created_at: ago(DAY) },
 ];
-for (let i = 0; i < 6; i++) VODS.push({ id: 310 + i, user_id: 7, title: `Filler night ${i}`, visibility: 'public', is_public: true, status: 'ready', duration_seconds: 600, created_at: ago((10 + i) * DAY) });
+for (let i = 0; i < 12; i++) VODS.push({ id: 310 + i, user_id: 7, title: `Filler night ${i}`, visibility: 'public', is_public: true, status: 'ready', duration_seconds: 600, created_at: ago((10 + i) * DAY) });
 const CLIPS = [
     { id: 400, user_id: 7, channel_user_id: 7, vod_id: 300, title: 'Open saw clip', visibility: 'public', is_public: true, audience: 'public', status: 'ready', auto_generated: false, duration_seconds: 20, counts: { views: 9 }, thumbnail_url: '/fixture/clip-400.jpg', created_at: ago(2 * DAY) },
     { id: 401, user_id: 7, channel_user_id: 7, vod_id: 300, title: 'Link only cut', visibility: 'public', is_public: true, audience: 'link', status: 'ready', auto_generated: false, duration_seconds: 15, created_at: ago(DAY) },
 ];
 media.listVods = async (q = {}) => {
     const rows = VODS.filter((v) => q.user_id == null || String(v.user_id) === String(q.user_id));
-    return { vods: rows.map((v) => ({ ...v })), total: rows.length };
+    const from = Number(q.offset) || 0;
+    return { vods: rows.slice(from, from + (Number(q.limit) || rows.length)).map((v) => ({ ...v })), total: rows.length };
 };
 media.listClips = async (q = {}) => {
     const rows = CLIPS.filter((c) => (q.user_id == null || String(c.user_id) === String(q.user_id))
@@ -71,6 +77,8 @@ const PASTES = [
     paste({ slug: 'saw-js', title: 'Saw helper', language: 'javascript', views: 12, content: SCRIPT }),
     paste({ slug: 'notes', title: 'Build notes', language: 'markdown', views: 1, preview: { kind: 'markdown', title: 'Build notes', lines: ['# Shopping', '', 'Oak boards and glue'], highlight: [1, 3], language: 'markdown' }, content: '# Shopping\n\nOak boards and glue' }),
     paste({ slug: 'shot', title: 'Bench photo', type: 'screenshot', screenshot_url: 'https://openvibe.community/p/shot/screenshot', content: null }),
+    // Community's preview guessed Markdown (its "# Test …" comment read as a heading); its language and name say code.
+    paste({ slug: 'microsd', title: 'test-microsd.sh', language: 'bash', preview: { kind: 'markdown', language: 'bash', lines: ['#!/usr/bin/env bash', '# Test a microSD card', 'dd if=/dev/zero of=t bs=1M count=8'] }, content: '#!/usr/bin/env bash\n# Test a microSD card\ndd if=/dev/zero of=t bs=1M count=8\n' }),
     paste({ slug: 'priv', title: 'Private diary', visibility: 'private', content: 'PRIVATE LINE' }),
     paste({ slug: 'unl', title: 'Unlisted draft', visibility: 'unlisted', content: 'UNLISTED LINE' }),
     paste({ slug: 'dana', title: 'For Dana only', audience: 'people', content: 'DANA LINE' }),
@@ -149,30 +157,68 @@ async function serverChecks() {
         assert.deepStrictEqual(PastePreview.readableLines('// A helper for saws\nrun()', 2), ['// A helper for saws', 'run()'], 'a comment without a licence stays');
     });
     await check('a preview only for a paste anyone may open', async () => {
-        for (const p of PASTES.slice(2)) assert.strictEqual(PastePreview.previewOf(p), null, p.slug);
+        for (const p of PASTES.slice(4)) assert.strictEqual(PastePreview.previewOf(p), null, p.slug);
         const js = PastePreview.previewOf(PASTES[0]);
         assert.strictEqual(js.kind, 'code'); assert.strictEqual(js.language, 'javascript');
         assert.strictEqual(js.lines[0], "'use strict';");
-        assert.strictEqual(PastePreview.previewOf(PASTES[1]).kind, 'markdown', "Community's stored preview leads");
+        assert.strictEqual(PastePreview.previewOf(PASTES[1]).kind, 'markdown', 'a Markdown paste is Markdown');
+    });
+    await check('a paste is code by its stored language, then its name, then its shebang', async () => {
+        const sh = PastePreview.previewOf(PASTES[3]);
+        assert.deepStrictEqual([sh.kind, sh.language, sh.lines], ['code', 'bash', ['# Test a microSD card', 'dd if=/dev/zero of=t bs=1M count=8']], 'test-microsd.sh is code, not Markdown');
+        const kind = (o) => { const k = PastePreview.kindOf({ title: 'x', ...o }, null, o.content); return `${k.kind}:${k.language}`; };
+        assert.strictEqual(kind({ title: 'tool.py', language: 'text', content: '# setup\nprint(1)' }), 'code:python', 'the name');
+        assert.strictEqual(kind({ language: '', content: '#!/usr/bin/env python3\nprint(1)' }), 'code:python', 'the shebang');
+        assert.strictEqual(kind({ language: 'text', content: '#!/bin/sh\necho hi' }), 'code:bash', 'the shebang of a text paste');
+        assert.strictEqual(kind({ title: 'notes.md', language: 'text', content: '# Notes' }), 'markdown:markdown');
+        assert.strictEqual(kind({ language: 'text', content: '# Notes' }), 'text:text');
     });
 
     await check('?section=videos: cards with picture, length, views and "3 days ago"', async () => {
         const r = await get('/@carol?section=videos', { accept: 'text/html' });
         assert.strictEqual(r.status, 200);
         const cards = cardsOf(r.body);
-        assert.strictEqual(cards.length, 8, 'eight public videos');
+        assert.strictEqual(cards.length, 9, 'the nine public videos of the first twelve');
         const first = cards[0];
         assert.ok(/<img src="https:\/\/openvibe\.live\/fixture\/vod-300\.jpg" alt="" loading="lazy" decoding="async" width="320" height="180">/.test(first), first);
         assert.ok(first.includes('<span class="ch-list-len">1:02:05</span>'), 'its length');
         assert.ok(first.includes('1,234 views'), 'its views');
-        assert.ok(/<time datetime="\d{4}-\d\d-\d\dT[^"]+">3 days ago<\/time>/.test(first), 'its age in a time element');
+        const day = new Date(Date.now() - 3 * DAY - 3600000).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+        assert.ok(new RegExp(`<time datetime="\\d{4}-\\d\\d-\\d\\dT[^"]+" title="${day}">3 days ago</time>`).test(first), `its age in a time element, the exact day in its title: ${first}`);
         assert.ok(cards[1].includes('1 view ·') && cards[1].includes('1 month ago'));
         assert.ok(r.body.includes('<ol class="ch-list-grid">'));
         // What crawlers and feeds read stays: the canonical, the ItemList, the feed links, no script on a video list.
         assert.ok(r.body.includes('<link rel="canonical" href="https://openvibe.live/@carol?section=videos">'));
         assert.ok(/"@type":"ItemList"/.test(r.body) && r.body.includes('Open build night'));
         assert.ok(/<link rel="alternate" type="application\/(?:rss|atom)\+xml"/.test(r.body), 'feed links');
-        assert.ok(!/<body[\s\S]*<script src=/.test(r.body), 'no script on a video list');
+        // A page of the site: the shell (its bar, footer and phone bar come with it), this page shown from the first paint,
+        // the channelList feature's look and script and none of the channel page's.
+        assert.ok(r.body.includes('<section id="page-channel-list" class="page active"><div class="content-container ch-list-content" data-for="/@carol?section=videos">'), 'drawn in the shell');
+        assert.ok(r.body.includes('<section id="page-home" class="page"') && !r.body.includes('class="page active" data-fragment'), 'only this page is shown');
+        assert.ok(r.body.includes('id="ov-footer"') && r.body.includes('id="app"'), 'the shell, with its footer');
+        assert.ok(/<script src="\/js\/channel-list\.js\?v=\w+" defer data-ov-feature-asset>/.test(r.body) && /href="\/css\/features\/channel-list\.css\?v=\w+"/.test(r.body), 'its own feature');
+        assert.ok(!/<(?:script src|link [^>]*href)="\/(?:js\/app-channel\.js|css\/features\/channel\.css)/.test(r.body) && !r.body.includes('data-ov-soon'), "none of the channel page's scripts or looks, nor its chat prefetched");
+        assert.ok(/<script type="application\/json" id="ov-route-features">\["channelList"\]<\/script>/.test(r.body), 'the route is channelList alone');
+        // The head: the picture (its letter here), the name, Follow (the channel without JavaScript), and the four tabs.
+        assert.ok(r.body.includes('<a class="ch-list-who" href="https://openvibe.live/@carol"><span class="ch-list-avatar" aria-hidden="true">C</span><h1>Carol<span class="ch-list-sr"> · Videos</span></h1></a>'));
+        assert.ok(r.body.includes('<a class="btn ch-list-follow" href="https://openvibe.live/@carol" data-follow="carol">'), 'Follow');
+        assert.ok(!r.body.includes('class="ch-list-live"'), 'not live: no Live');
+        const tabs = r.body.match(/<a class="ch-list-tab"[^>]*>[^<]*(?:<span class="ch-list-n">[^<]*<\/span>)?<\/a>/g) || [];
+        assert.deepStrictEqual(tabs.map((t) => t.replace(/<[^>]+>/g, '')), ['Videos 17', 'Clips 2', 'Clips taken 2', 'Pastes 10'], 'the tabs and their counts');
+        assert.ok(tabs[0].includes('aria-current="page"') && tabs.filter((t) => t.includes('aria-current')).length === 1, 'this one marked');
+        // Page 1 of 2, Next as a button.
+        assert.ok(/<span>Page 1 of 2<\/span><a class="btn btn-outline" rel="next" href="https:\/\/openvibe\.live\/@carol\?section=videos&amp;page=2">Next /.test(r.body), 'Page 1 of 2, Next');
+        const second = (await get('/@carol?section=videos&page=2')).body;
+        assert.ok(/<a class="btn btn-outline" rel="prev" href="https:\/\/openvibe\.live\/@carol\?section=videos">[\s\S]*Previous<\/a><span>Page 2 of 2<\/span><\/nav>/.test(second), 'Previous on page 2');
+        assert.ok(second.includes('data-for="/@carol?section=videos&amp;page=2"') && second.includes('<link rel="canonical" href="https://openvibe.live/@carol?section=videos&amp;page=2">'));
+    });
+    await check('a live channel says Live in the head', async () => {
+        const was = db.getChannelLiveStreams;
+        db.getChannelLiveStreams = async () => [{ id: 1, title: 'On air', is_live: 1 }];
+        try {
+            const body = (await get('/@carol?section=clips&page=3')).body;
+            assert.ok(body.includes('<a class="ch-list-live" href="https://openvibe.live/@carol">Live</a>'), 'Live');
+        } finally { db.getChannelLiveStreams = was; }
     });
     await check('?section=clips and clips-taken: the same cards', async () => {
         for (const s of ['clips', 'clips-taken']) {
@@ -184,7 +230,7 @@ async function serverChecks() {
     await check('?section=pastes: first lines in the mono face with their language, views and age; deferred preview scripts', async () => {
         const r = await get('/@carol?section=pastes');
         const cards = cardsOf(r.body);
-        assert.strictEqual(cards.length, 6, "the six public pastes (the burner, the locked and the adult one by title only)");
+        assert.strictEqual(cards.length, 7, "the seven public pastes (the burner, the locked and the adult one by title only)");
         const js = cards[0];
         assert.ok(js.includes('<span class="ch-list-lines is-code"><span class="ch-list-lang">javascript</span><code>&#39;use strict&#39;;\nfunction tidySaw(blade) {'), js);
         assert.ok(!js.includes('#!') && !js.includes('Copyright') && !js.includes('SPDX'), 'no shebang or licence');
@@ -192,9 +238,9 @@ async function serverChecks() {
         assert.ok(/ data-ov-preview="\{&quot;kind&quot;:&quot;code&quot;/.test(js), 'the preview rides with the card');
         assert.ok(cards[1].includes('<span class="ch-list-prose"># Shopping Oak boards and glue</span>'), cards[1]);
         assert.ok(cards[2].includes('<img src="https://openvibe.community/p/shot/screenshot"') && cards[2].includes('width="320" height="180"'));
-        // The preview's look and its two deferred scripts after the cards: the look first, so the first tip is measured
-        // dressed (at 390 px it was placed half off the screen).
-        assert.ok(/<\/main><link rel="stylesheet" id="ov-preview-style" href="\/shared\/ov-preview\.css\?v=\w+"><script src="\/shared\/ov-preview\.js\?v=\w+" defer><\/script><script src="\/js\/paste-preview\.js\?v=\w+" defer><\/script><\/body>/.test(r.body), 'the look and two deferred scripts after the cards');
+        // test-microsd.sh: code, its lines kept as lines, in the mono face (its "# Test …" comment no heading).
+        assert.ok(cards[3].includes('<span class="ch-list-lines is-code"><span class="ch-list-lang">bash</span><code># Test a microSD card\ndd if=/dev/zero'), cards[3]);
+        // The preview's scripts come with the page's own (public/js/channel-list.js loads them): nothing blocks the first paint.
         assert.ok(!/<head>[\s\S]*ov-preview[\s\S]*<\/head>/.test(r.body), 'nothing of the preview blocks the first paint');
     });
     await check('nothing private, unlisted, link-only or shared with named people on a section page or its twin', async () => {
@@ -232,26 +278,56 @@ async function browserChecks() {
                     const m = JSON.parse(await p.evaluate(`JSON.stringify((() => {
                         const lis = [...document.querySelectorAll('.ch-list-grid > li')];
                         const card = document.querySelector('.ch-list-card'), thumb = card.querySelector('.ch-list-thumb').getBoundingClientRect();
-                        const probe = document.createElement('div'); probe.style.background = ${JSON.stringify(theme.variables['--bg-card'])}; document.body.append(probe);
+                        const probe = document.createElement('div'); probe.style.background = 'var(--bg-card)'; document.body.append(probe);
                         const want = getComputedStyle(probe).backgroundColor; probe.remove();
                         return { cols: new Set(lis.map((li) => Math.round(li.getBoundingClientRect().left))).size,
                             ratio: thumb.width / thumb.height, cardH: card.getBoundingClientRect().height,
                             bg: getComputedStyle(card).backgroundColor, want,
                             wide: document.documentElement.scrollWidth - innerWidth,
-                            pager: [...document.querySelectorAll('.pagination a, .ch-list-content > p:first-child a')].map((a) => a.getBoundingClientRect().height) };
+                            pager: [...document.querySelectorAll('.ch-list-pager a, .ch-list-tab, .ch-list-follow, .ch-list-who')].map((a) => a.getBoundingClientRect().height) };
                     })())`));
-                    assert.ok(width === 390 ? m.cols >= 1 && m.cols <= 2 : m.cols >= 3 && m.cols <= 4, `${at}: ${m.cols} columns`);
+                    assert.ok(width === 390 ? m.cols >= 1 && m.cols <= 2 : m.cols >= 4 && m.cols <= 6, `${at}: ${m.cols} columns`);
                     assert.ok(Math.abs(m.ratio - 16 / 9) < 0.05, `${at}: the picture box is 16:9 before its picture (${m.ratio})`);
                     assert.ok(m.cardH >= 44, `${at}: a card is a 44 px target`);
                     assert.strictEqual(m.bg, m.want, `${at}: the card is the theme's --bg-card`);
                     assert.ok(m.wide <= 0, `${at}: no sideways scroll (${m.wide} px)`);
-                    for (const hgt of m.pager) assert.ok(hgt >= 44, `${at}: the back and page links are 44 px targets (${hgt})`);
+                    assert.strictEqual(m.pager.length, 7, `${at}: Next, four tabs, Follow and the name`);
+                    for (const hgt of m.pager) assert.ok(hgt >= 44, `${at}: the page, tab and Follow links are 44 px targets (${hgt})`);
+                });
+
+                await check(`${at}: a page of the site: its bar, one menu button, its footer, the phone bar; the channel's head`, async () => {
+                    const s = JSON.parse(await p.evaluate(`JSON.stringify((() => {
+                        const shown = (e) => { if (!e) return false; const r = e.getBoundingClientRect(), c = getComputedStyle(e); return r.width > 0 && r.height > 0 && c.visibility !== 'hidden' && c.display !== 'none'; };
+                        const list = document.querySelector('#page-channel-list');
+                        return { active: list.classList.contains('active'), others: [...document.querySelectorAll('.page.active')].map((e) => e.id),
+                            bar: shown(document.querySelector('.openvibe-navbar')), appbar: shown(document.querySelector('.ovnav-appbar')),
+                            menus: [...document.querySelectorAll('[aria-label^="Menu"], [aria-label^="OpenVibe menu"]')].filter(shown).length,
+                            footer: document.querySelectorAll('#ov-footer a[href]').length, footerShown: shown(document.getElementById('ov-footer')),
+                            head: shown(list.querySelector('.ch-list-head')), avatar: list.querySelector('.ch-list-avatar').getBoundingClientRect().width,
+                            title: document.title, channelJs: performance.getEntriesByType('resource').some((r) => /\\/js\\/app-channel\\.js/.test(r.name)),
+                            ownJs: performance.getEntriesByType('resource').some((r) => /\\/js\\/channel-list\\.js/.test(r.name)),
+                            headTop: list.querySelector('.ch-list-head').getBoundingClientRect().top, barBottom: (document.querySelector('.openvibe-navbar') || list).getBoundingClientRect().bottom };
+                    })())`));
+                    assert.ok(s.active && s.others.length === 1, `${at}: this page alone is shown (${s.others})`);
+                    assert.ok(s.bar, `${at}: the top bar`);
+                    assert.strictEqual(s.menus, 1, `${at}: one menu button`);
+                    if (width === 390) assert.ok(s.appbar, `${at}: the phone bar`);
+                    assert.ok(s.footer >= 10 && s.footerShown, `${at}: the footer (${s.footer} links)`);
+                    assert.ok(s.head && s.avatar >= 40, `${at}: the channel's head with its picture`);
+                    assert.ok(s.headTop >= s.barBottom - 1, `${at}: the head is under the bar (${s.headTop} < ${s.barBottom})`);
+                    assert.ok(/^Carol · Videos/.test(s.title), `${at}: the title (${s.title})`);
+                    assert.ok(s.ownJs && !s.channelJs, `${at}: its own script, none of the channel page's`);
                 });
 
                 await check(`${at}: pastes show code in the mono face; hover or focus opens the shared preview without asking the server`, async () => {
                     await gotoReady(p, `${base}/@carol?section=pastes`);
                     const font = await p.evaluate("getComputedStyle(document.querySelector('.ch-list-lines code')).fontFamily");
                     assert.ok(/mono|consolas|courier/i.test(font), `${at}: mono (${font})`);
+                    // test-microsd.sh: two lines of code, as two lines, in a box their size (no 16:9 box under two lines).
+                    const sh = JSON.parse(await p.evaluate(`JSON.stringify((() => { const a = document.querySelector('a.ch-list-card[href$="/p/microsd"]'), code = a.querySelector('code'), t = a.querySelector('.ch-list-thumb').getBoundingClientRect();
+                        return { lines: code ? Math.round(code.getBoundingClientRect().height / parseFloat(getComputedStyle(code).lineHeight)) : 0, font: code ? getComputedStyle(code).fontFamily : '', h: t.height, w: t.width }; })())`));
+                    assert.ok(sh.lines === 2 && /mono|consolas|courier/i.test(sh.font), `${at}: the .sh paste is code on its two lines (${JSON.stringify(sh)})`);
+                    if (width === 390) assert.ok(sh.h < sh.w * 0.4, `${at}: no large empty box under a short paste (${Math.round(sh.h)} px high, ${Math.round(sh.w)} wide)`);
                     assert.ok(await p.evaluate('document.documentElement.scrollWidth <= innerWidth'), `${at}: no sideways scroll`);
                     await wait(async () => assert.ok(await p.evaluate("!!(window.OVTip && window.PastePreview && document.querySelector('[data-ov-preview]').__ovPreview)"), `${at}: the tips are bound`));
                     const before = { api: apiCalls, community: communityCalls };
@@ -259,7 +335,7 @@ async function browserChecks() {
                         const c = JSON.parse(await p.evaluate("JSON.stringify((() => { const r = document.querySelector('[data-ov-preview]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })())"));
                         await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c.x, y: c.y });
                     } else {
-                        for (let i = 0; i < 6 && !(await p.evaluate("!!document.activeElement?.matches('[data-ov-preview]')")); i++) {
+                        for (let i = 0; i < 80 && !(await p.evaluate("!!document.activeElement?.matches('[data-ov-preview]')")); i++) {
                             await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
                             await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
                         }
@@ -280,12 +356,25 @@ async function browserChecks() {
             }
         }
 
-        await check('390 without JavaScript: the section page is whole (cards, lines, pictures)', async () => {
+        await check('1920: the cards use the wide content width, four to six columns', async () => {
+            const context = await browser.newContext();
+            const p = await h.openPage(browser, context, { width: 1920, height: 1000 });
+            await gotoReady(p, `${base}/@carol?section=videos`);
+            await wait(async () => assert.ok(await p.evaluate("getComputedStyle(document.querySelector('.ch-list-grid')).display === 'grid'")));
+            const m = JSON.parse(await p.evaluate("JSON.stringify({ cols: new Set([...document.querySelectorAll('.ch-list-grid > li')].map((li) => Math.round(li.getBoundingClientRect().left))).size, w: document.querySelector('.ch-list-grid').getBoundingClientRect().width })"));
+            assert.ok(m.cols >= 4 && m.cols <= 6 && m.w >= 1200, `1920: ${m.cols} columns over ${m.w} px`);
+            await p.close();
+        });
+
+        await check('390 without JavaScript: the section page is whole (head, tabs, cards, lines, pictures, footer)', async () => {
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width: 390, height: 844, js: false });
             await gotoReady(p, `${base}/@carol?section=pastes`);
             const n = await p.evaluate("document.querySelectorAll('.ch-list-card').length");
-            assert.strictEqual(n, 6);
+            assert.strictEqual(n, 7);
+            const whole = JSON.parse(await p.evaluate("JSON.stringify({ h1: document.querySelector('#page-channel-list .ch-list-head h1').getBoundingClientRect().height, tabs: [...document.querySelectorAll('.ch-list-tab')].filter((t) => t.getBoundingClientRect().height >= 44).length, footer: [...document.querySelectorAll('#ov-footer a[href]')].filter((a) => a.getBoundingClientRect().height > 0).length })"));
+            assert.ok(whole.h1 > 0 && whole.tabs === 4 && whole.footer >= 10, `the head, the tabs and the footer: ${JSON.stringify(whole)}`);
+            assert.ok(await p.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'no sideways scroll');
             assert.ok(await p.evaluate("document.querySelector('.ch-list-lines code').textContent.startsWith(\"'use strict';\")"));
             await p.close();
         });
@@ -305,7 +394,7 @@ async function browserChecks() {
                     assert.ok(await onPastes(), 'the Pastes tab is open');
                     assert.ok(await p.evaluate("!!document.querySelector('#ch-pastes-grid a.ch-paste-card[data-paste=\"saw-js\"][data-ov-preview]')"), 'the paste rail drew its cards with their previews');
                 }, 15000);
-                assert.strictEqual(await p.evaluate("document.querySelectorAll('#ch-pastes-grid [data-ov-preview]').length"), 2, 'the two text pastes anyone may open, not the burner, locked or adult one');
+                assert.strictEqual(await p.evaluate("document.querySelectorAll('#ch-pastes-grid [data-ov-preview]').length"), 3, 'the three text pastes anyone may open, not the burner, locked or adult one');
                 const before = pasteReads;
                 const card = '#ch-pastes-grid a[data-paste="saw-js"]';
                 await p.evaluate(`document.querySelector('${card}').scrollIntoView({ block: 'center' })`);
