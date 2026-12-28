@@ -2699,45 +2699,55 @@ router.get('/:id/health-summary', requireAuth, async (req, res) => {
 // ── DVR hover pictures ─────────────────────────────────────────
 // The seek bar's hover stills come from the stream's own thumbnails, not
 // Media's timeline (server/streaming/live-dvr-frames.js): the index at
-// GET /:id/dvr-frames names the active recording part's sheets and recent
-// tiles, and GET /:id/dvr-frames/:file serves one picture. Same-origin, so
-// the bar fetches them with its own credentials; unlisted, private and agent
-// pictures are never cached.
-router.get('/:id/dvr-frames', optionalAuth, async (req, res) => {
+// GET /:id/dvr-frames/:vod names one recording part's sheets and recent
+// tiles, and GET /:id/dvr-frames/:vod/:file serves one picture. The part's
+// VOD is in both: every part starts again at sheet-0.jpg, so a cached picture
+// of an earlier part can never answer for the next one, and a URL of a part
+// that is no longer the active one answers 404. Same-origin, so the bar
+// fetches them with its own credentials; only a public recording on a listed
+// slot is cached shared (live-dvr-frames.js checkAccess).
+function dvrFramesDenied(res, status) {
+    return res.set('Cache-Control', 'no-store').status(status).json({ error: status === 503 ? 'Try again' : 'Not found' });
+}
+
+router.get('/:id/dvr-frames/:vod', optionalAuth, async (req, res) => {
     try {
         const frames = require('./live-dvr-frames');
         const checked = await frames.checkAccess(req, req.params.id);
-        if (checked.denied) return res.status(checked.denied).json({ error: checked.denied === 503 ? 'Try again' : 'Not found' });
+        if (checked.denied) return dvrFramesDenied(res, checked.denied);
+        if (String(req.params.vod) !== String(checked.rec.vodId)) return dvrFramesDenied(res, 404);
         const body = frames.indexFor(checked.stream.id, checked.rec.vodId)
             || { frames: { status: 'pending', max_distance_ms: frames.config.maxDistanceMs, sheets: [], recent: [] }, ranges: [], gaps: [] };
-        res.set('Cache-Control', checked.cache);
+        res.set('Cache-Control', checked.indexCache);
         res.json(body);
     } catch (err) {
         console.error('[Streams] dvr-frames error:', err.message);
-        res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+        dvrFramesDenied(res, 503);
     }
 });
 
-router.get('/:id/dvr-frames/:file', optionalAuth, async (req, res) => {
+router.get('/:id/dvr-frames/:vod/:file', optionalAuth, async (req, res) => {
     try {
         const frames = require('./live-dvr-frames');
         const checked = await frames.checkAccess(req, req.params.id);
-        if (checked.denied) return res.status(checked.denied).json({ error: checked.denied === 503 ? 'Try again' : 'Not found' });
+        if (checked.denied) return dvrFramesDenied(res, checked.denied);
+        if (String(req.params.vod) !== String(checked.rec.vodId)) return dvrFramesDenied(res, 404);
         const abs = frames.framePath(checked.stream.id, checked.rec.vodId, req.params.file);
-        if (!abs) return res.set('Cache-Control', 'no-store').status(404).json({ error: 'Not found' });
+        if (!abs) return dvrFramesDenied(res, 404);
         const { pipeline } = require('stream');
         const fs = require('fs');
         res.writeHead(200, {
             'Content-Type': 'image/jpeg',
             'Content-Length': fs.statSync(abs).size,
-            // Written once, never modified: public pictures cache for good;
-            // unlisted, private and agent pictures never do.
-            'Cache-Control': checked.cache === 'private, no-store' ? checked.cache : 'public, max-age=31536000, immutable',
+            // Shared for a minute only for a public recording on a listed slot
+            // (a recording made private stops being served within it); every
+            // other read is never stored.
+            'Cache-Control': checked.cache,
         });
         return pipeline(fs.createReadStream(abs), res, () => {});
     } catch (err) {
         console.error('[Streams] dvr-frames file error:', err.message);
-        if (!res.headersSent) res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+        if (!res.headersSent) dvrFramesDenied(res, 503);
     }
 });
 

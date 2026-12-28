@@ -59,8 +59,8 @@ const snippet = ['var dvrState = { active: true, duration: 900, seekable: true, 
     'framesPreloaded: new Set(), framesImages: new Map(), framesRetry: null, framesReadAt: 0, seeking: false,',
     'epoch: "chrome", streamId: 41, serverNow: 900, serverNowAt: Date.now() };',
     gapWords, backoff, ...wanted.map(extract),
-    // As pollDVR does with live-info's frames_url (media-proxy/vods.js: absolute, no trailing slash).
-    `dvrState.framesUrl = _dvrFramesUrl(location.origin + '/api/streams/41/dvr-frames');
+    // As pollDVR does with live-info's frames_url (media-proxy/vods.js: absolute, the part's own index) for the part it plays.
+    `dvrState.framesUrl = _dvrFramesUrl(location.origin + '/api/streams/41/dvr-frames/100', 100);
      _loadDvrFrames().then(() => { window.__framesReady = !!(dvrState.frames && dvrState.frames.status === 'ready'); },
         () => { window.__framesReady = false; });`,
     `const wrap = document.getElementById('dvr-progress-wrap');
@@ -111,11 +111,11 @@ const server = http.createServer((req, res) => {
         res.writeHead(200, { 'content-type': 'application/javascript' });
         return res.end(fs.readFileSync(path.join(root, 'public/js/dvr-time.js'), 'utf8'));
     }
-    if (u.pathname === '/api/streams/41/dvr-frames') {
+    if (u.pathname === '/api/streams/41/dvr-frames/100') {
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=10' });
         return res.end(JSON.stringify(frames.indexFor(41, 100)));
     }
-    const m = /^\/api\/streams\/41\/dvr-frames\/((?:sheet-\d+|t-\d+)\.jpg)$/.exec(u.pathname);
+    const m = /^\/api\/streams\/41\/dvr-frames\/100\/((?:sheet-\d+|t-\d+)\.jpg)$/.exec(u.pathname);
     if (m) {
         const abs = frames.framePath(41, 100, m[1]);
         answered.push({ path: u.pathname, status: abs ? 200 : 404 });
@@ -141,7 +141,7 @@ const ready = `new Promise((ok, fail) => { const end = Date.now() + 8000; (funct
     if (window.__framesReady === true) return ok();
     if (window.__framesReady === false || Date.now() > end) return fail(new Error('index fetch failed'));
     setTimeout(check, 20); })(); })`;
-const SHEET = '/api/streams/41/dvr-frames/sheet-0.jpg';
+const SHEET = '/api/streams/41/dvr-frames/100/sheet-0.jpg';
 const sheetPainted = `(s) => !s.noPic && s.background.includes('${SHEET}')`;
 
 (async () => {

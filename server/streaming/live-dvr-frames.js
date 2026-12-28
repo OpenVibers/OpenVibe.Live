@@ -135,7 +135,7 @@ function readPart(streamId, vodId) {
         .filter(Boolean)
         .map((m) => ({ atMs: Number(m[1]), file: `t-${m[1]}.jpg` }))
         .sort((a, b) => a.atMs - b.atMs);
-    return { dir: pdir, partStartMs: Number(meta.partStartMs), sheets, recent };
+    return { dir: pdir, vodId: validVod(vodId), partStartMs: Number(meta.partStartMs), sheets, recent };
 }
 
 function sheetSize() {
@@ -228,12 +228,18 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
 
 /**
  * A picture's URL as the index names it: root-relative to the picture route
- * (streaming/routes.js GET /:id/dvr-frames/:file). A bare file name would
- * resolve against the index URL (/api/streams/<id>/dvr-frames) to
- * /api/streams/<id>/<file>, which no route answers.
+ * (streaming/routes.js GET /:id/dvr-frames/:vod/:file). The VOD is in it:
+ * every part names its first sheet sheet-0.jpg, and a picture URL is cached,
+ * so without the part in the URL a returning viewer could be shown the
+ * previous part's still under the new part's name.
  */
-function frameUrl(streamId, file) {
-    return `/api/streams/${streamId}/dvr-frames/${file}`;
+function frameUrl(streamId, vodId, file) {
+    return `/api/streams/${streamId}/dvr-frames/${vodId}/${file}`;
+}
+
+/** The frames index of one recording part (what live-info names as frames_url). */
+function indexUrl(streamId, vodId) {
+    return `/api/streams/${streamId}/dvr-frames/${vodId}`;
 }
 
 /**
@@ -251,14 +257,14 @@ function indexFor(streamId, vodId, opts = {}) {
     const to = Math.max(0, Math.floor(now - state.partStartMs));
     const cols = config.sheetCols, rows = config.sheetRows;
     const sheets = state.sheets.map((sh) => ({
-        url: frameUrl(sid, sh.file),
+        url: frameUrl(sid, state.vodId, sh.file),
         from_ms: sh.from_ms,
         to_ms: sh.to_ms,
         cols, rows,
         tile_w: config.tileW, tile_h: config.tileH,
         tiles: sh.tiles,
     }));
-    const recent = state.recent.slice(-config.recentAdvertised).map((t) => ({ at_ms: t.atMs, url: frameUrl(sid, t.file) }));
+    const recent = state.recent.slice(-config.recentAdvertised).map((t) => ({ at_ms: t.atMs, url: frameUrl(sid, state.vodId, t.file) }));
     const status = (sheets.length || recent.length) ? 'ready' : 'pending';
     return {
         frames: {
@@ -378,13 +384,59 @@ async function sweep(opts = {}) {
     return { removed };
 }
 
+// The VOD's effective audience, strictest first. Media's row can carry both the
+// sharing system's `audience` (share.v1) and the legacy `visibility` word, and
+// either may be the narrower one: a recording shared with named people can still
+// say visibility 'public' (test/channel-shared-only-recordings.test.js). The
+// stricter of the two decides; a word nobody knows, or a row that says neither,
+// counts as private (never widened to Everyone).
+const AUDIENCE_WORD = { public: 'public', link: 'link', unlisted: 'link', people: 'people', private: 'private' };
+const AUDIENCE_RANK = { public: 0, link: 1, people: 2, private: 3 };
+
+function vodAudience(row) {
+    if (!row || typeof row !== 'object') return 'private';
+    const words = [];
+    const word = (v) => AUDIENCE_WORD[String(v).trim().toLowerCase()] || 'private';
+    if (row.audience != null && row.audience !== '') words.push(word(row.audience));
+    if (row.visibility != null && row.visibility !== '') words.push(word(row.visibility));
+    if (!words.length) {
+        if (row.is_public == null) return 'private';
+        words.push(row.is_public === true || row.is_public === 1 || row.is_public === '1' ? 'public' : 'private');
+    }
+    return words.reduce((a, b) => (AUDIENCE_RANK[b] > AUDIENCE_RANK[a] ? b : a));
+}
+
+// Public pictures may sit in a shared cache this long (a recording made private
+// stops being served within it); the index, which grows every ~30 s, shorter.
+const CACHE = {
+    picture: 'public, max-age=60',
+    index: 'public, max-age=10',
+    closed: 'private, no-store',
+};
+
 /**
  * Who may read a stream's DVR pictures (the picture route follows the same
  * rule as the thumbnail reads): the stream gate first (unlisted/private and
  * agent slots stay closed to who may not see them), then the active
- * recording's own VOD row. Agent slots open only to their streamer or staff
- * (the agent player has no DVR bar; nobody else is owed hover pictures).
- * Resolves to { stream, rec, vod, cache } or { denied }.
+ * recording's own VOD row, as Media says it is now. Agent slots open only to
+ * their streamer or staff (the agent player has no DVR bar; nobody else is
+ * owed hover pictures).
+ *
+ *   - Media's row is the only proof: Media down, a 404, or a row that names no
+ *     audience denies the read (503 / 404). The slot's default visibility is
+ *     never put in its place — a private recording on a public slot would show
+ *     its stills to strangers.
+ *   - The effective audience (vodAudience): public and link-only recordings
+ *     open to whoever passed the gate; named people and private ones to their
+ *     owners and staff only (the member list is not checked here, so a named
+ *     person gets the time alone).
+ *   - Cache: public (shared) only for a public recording on a listed, non-agent
+ *     slot. Unlisted slots, agent slots, link-only and owner reads never cache.
+ *   - Changed while it waited: the stream gate and the active recording are
+ *     read again after Media answered; a slot hidden, or a new part started,
+ *     in the meantime denies the read.
+ *
+ * Resolves to { stream, rec, vod, audience, cache (pictures), indexCache } or { denied }.
  */
 async function checkAccess(req, streamId, deps = {}) {
     if (drill.enabled) return { denied: 404 };
@@ -392,37 +444,52 @@ async function checkAccess(req, streamId, deps = {}) {
     if (sid == null) return { denied: 404 };
     const db = deps.db || require('../db/database');
     const gate = require('./stream-gate');
-    let stream;
-    try { stream = await db.get(gate.STREAM_GATE_SQL, [sid]); } catch { return { denied: 503 }; }
-    if (!stream || gate.unlistedStreamClosed(req, stream)) return { denied: 404 };
     const recorder = deps.recorder || require('./recorder');
-    let rec = null;
-    try { rec = recorder.getActiveRecording(sid); } catch { return { denied: 503 }; }
-    if (!rec || rec.clipsOnly || !validVod(rec.vodId)) return { denied: 404 };
-    if (stream.managed_stream_kind === 'agent') {
-        const mine = !!(req.user && (Number(req.user.id) === Number(stream.user_id)
-            || require('../auth/permissions').isStaff(req.user)));
-        if (!mine) return { denied: 404 };
-    }
+    const readGate = async () => {
+        let stream;
+        try { stream = await db.get(gate.STREAM_GATE_SQL, [sid]); } catch { return { denied: 503 }; }
+        if (!stream || gate.unlistedStreamClosed(req, stream)) return { denied: 404 };
+        let rec = null;
+        try { rec = recorder.getActiveRecording(sid); } catch { return { denied: 503 }; }
+        if (!rec || rec.clipsOnly || !validVod(rec.vodId)) return { denied: 404 };
+        if (stream.managed_stream_kind === 'agent') {
+            const mine = !!(req.user && (Number(req.user.id) === Number(stream.user_id)
+                || require('../auth/permissions').isStaff(req.user)));
+            if (!mine) return { denied: 404 };
+        }
+        return { stream, rec };
+    };
+    const first = await readGate();
+    if (first.denied) return first;
+    const { rec } = first;
     const media = deps.media || require('../media-client');
     const access = deps.access || require('../media-proxy/access');
     let vod = deps.vod !== undefined ? deps.vod : null;
     if (deps.vod === undefined) {
-        try { vod = await media.getVod(rec.vodId); } catch { vod = null; }
+        try { vod = await media.getVod(rec.vodId); } catch (e) {
+            return { denied: e && e.name === 'MediaApiError' && e.status === 404 ? 404 : 503 };
+        }
     }
-    let probe = vod;
-    if (!probe) {
-        let visibility = 'private';
-        try { visibility = await db.resolveStreamVodVisibility(stream); } catch { /* stay private */ }
-        probe = { user_id: stream.user_id, stream_id: sid, visibility };
-    }
+    // No row, or another recording's row: nothing proves who may see these pictures.
+    if (!vod || typeof vod !== 'object' || String(vod.id) !== String(rec.vodId)) return { denied: 404 };
+    const audience = vodAudience(vod);
     let seen = false;
-    try { seen = await access.canView(req.user, probe); } catch { seen = false; }
+    try {
+        seen = audience === 'public' || audience === 'link' ? await access.canView(req.user, vod)
+            : await access.canSeePrivate(req.user, vod);
+    } catch { seen = false; }
     if (!seen) return { denied: 404 };
-    const visibility = probe.visibility || (probe.is_public ? 'public' : 'private');
-    const cache = visibility === 'public' && stream.managed_stream_kind !== 'agent'
-        ? 'public, max-age=10' : 'private, no-store';
-    return { stream, rec, vod, cache };
+    const now = await readGate();
+    if (now.denied) return now;
+    if (String(now.rec.vodId) !== String(rec.vodId)) return { denied: 404 };
+    const stream = now.stream;
+    const listed = !stream.unlisted && !stream.agent_hidden && !stream.kept_unlisted && stream.managed_stream_kind !== 'agent';
+    const shared = audience === 'public' && listed;
+    return {
+        stream, rec, vod, audience,
+        cache: shared ? CACHE.picture : CACHE.closed,
+        indexCache: shared ? CACHE.index : CACHE.closed,
+    };
 }
 
 /** Test seam: forget the in-flight per-stream chains and the byte tally. */
@@ -437,5 +504,8 @@ module.exports = {
     enforceTotalCap,
     sweep,
     checkAccess,
+    vodAudience,
+    indexUrl,
+    CACHE,
     reset,
 };

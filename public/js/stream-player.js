@@ -706,6 +706,7 @@ let dvrState = {
     framesReadAt: 0,     // last frames snapshot request (same URL refreshes on the DVR poll)
     framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
     framesImages: new Map(),    // frame URL → 'loading' | 'ok' | 'failed' (the preview paints only 'ok')
+    framesVod: null,            // the recording part the frames state above belongs to
     previewX: null,             // the pointer x the hover preview was last painted for
     framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
@@ -3206,9 +3207,12 @@ async function pollDVR(streamId) {
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
                 if (!alive()) return;
-                const framesUrl = _dvrFramesUrl(info.frames_url);
-                if (framesUrl !== dvrState.framesUrl) {
+                const framesUrl = _dvrFramesUrl(info.frames_url, vod.id);
+                // Another recording part (or another index): every picture state of the old one goes, even
+                // where the index URL reads the same, so no still of the previous part can be painted.
+                if (framesUrl !== dvrState.framesUrl || String(vod.id) !== String(dvrState.framesVod)) {
                     dvrState.framesUrl = framesUrl;
+                    dvrState.framesVod = vod.id;
                     dvrState.frames = null;
                     dvrState.ranges = null;
                     dvrState.gaps = null;
@@ -3727,17 +3731,19 @@ function updateDVRUI() {
  */
 
 /**
- * The hover-preview frames index URL: Live's same-origin per-stream answer
- * (/api/streams/<id>/dvr-frames, kept from the stream's own thumbnails), or —
- * from before — any credentialless https URL (Media's object timeline).
- * Anything else is ignored: the bar stays time-only.
+ * The hover-preview frames index URL: Live's same-origin answer for one
+ * recording part (/api/streams/<id>/dvr-frames/<vod>, kept from the stream's
+ * own thumbnails; only the part being played, vodId), or — from before — any
+ * credentialless https URL (Media's object timeline). Anything else is
+ * ignored: the bar stays time-only.
  */
-function _dvrFramesUrl(raw) {
+function _dvrFramesUrl(raw, vodId) {
     if (typeof raw !== 'string' || !raw) return null;
     try {
         const u = new URL(raw, window.location.origin);
         if (u.origin === window.location.origin) {
-            return /^\/api\/streams\/\d+\/dvr-frames\/?$/.test(u.pathname) && !u.search && !u.hash ? u.href : null;
+            const m = /^\/api\/streams\/\d+\/dvr-frames\/([A-Za-z0-9_-]{1,64})$/.exec(u.pathname);
+            return m && vodId != null && m[1] === String(vodId) && !u.search && !u.hash ? u.href : null;
         }
         return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash ? u.href : null;
     } catch { return null; }

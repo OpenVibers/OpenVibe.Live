@@ -355,8 +355,9 @@ async function liveDvrFramesUrl(req, vod, recording) {
         if (!Number.isSafeInteger(streamId) || streamId <= 0) return null;
         const frames = require('../streaming/live-dvr-frames');
         const checked = await frames.checkAccess(req, streamId, { vod });
-        if (checked.denied || Number(checked.rec.vodId) !== Number(vod.id)) return null;
-        return new URL(`/api/streams/${streamId}/dvr-frames`, `${req.protocol}://${req.get('host')}`).href;
+        if (checked.denied || String(checked.rec.vodId) !== String(vod.id)) return null;
+        // The part's own index: a new part is a new URL, so the bar drops the old part's pictures.
+        return new URL(frames.indexUrl(streamId, checked.rec.vodId), `${req.protocol}://${req.get('host')}`).href;
     } catch { return null; }   // optional discovery never breaks ordinary DVR playback
 }
 

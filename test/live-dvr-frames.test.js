@@ -6,12 +6,19 @@
  *           active recording part; 12 tiles press into one sprite sheet
  *   index   the frames index names the active part's sheets + recent tiles,
  *           at_ms from the part's start, with ranges over the part alone
- *   access  the picture gate follows the stream gate + the recording VOD row:
- *           unlisted, private and agent streams stay closed to who may not see
- *           them, and such answers are never cached
+ *   access  the picture gate follows the stream gate + the recording VOD row as
+ *           Media says it is now: unlisted, private and agent streams stay
+ *           closed to who may not see them; a VOD Media cannot vouch for (down,
+ *           404, no row, a row naming no audience) opens nothing, never the
+ *           slot's default; the effective audience decides (a recording shared
+ *           with named people that still says visibility 'public' is its
+ *           owners' only); only a public recording on a listed, non-agent slot
+ *           is cached shared, and then for a minute; a slot hidden or a new
+ *           part started while Media answered denies the read
  *   urls    every picture the index names resolves, against the frames URL
  *           live-info hands the bar, to the picture route
- *           (/api/streams/<id>/dvr-frames/<file>), never a path no route has
+ *           (/api/streams/<id>/dvr-frames/<vod>/<file>): the part is in every
+ *           URL, so part 2's sheet-0.jpg is never part 1's cached one
  *   cap     a hard per-part sheet cap, a hard total byte cap, and a sweep that
  *           deletes a dead stream's parts some time after it ends; a note
  *           under the cap does not stat every picture on disk
@@ -65,11 +72,12 @@ const note = (sid, vod, at, src) => frames.noteThumbnail(sid, src, { vodId: vod,
         for (const r of idx.frames.recent) assert.ok(frames.framePath(41, 100, path.basename(r.url)), 'every recent tile is served');
         // The bar resolves each picture against the frames URL live-info hands it
         // (media-proxy/vods.js: absolute, no trailing slash), as _dvrAbsolutizeFrames does.
-        const framesUrl = new URL('/api/streams/41/dvr-frames', 'https://openvibe.live').href;
-        const ROUTE = /^\/api\/streams\/41\/dvr-frames\/((?:sheet-\d+|t-\d+)\.jpg)$/;   // streaming/routes.js GET /:id/dvr-frames/:file
+        const framesUrl = new URL(frames.indexUrl(41, 100), 'https://openvibe.live').href;
+        assert.strictEqual(framesUrl, 'https://openvibe.live/api/streams/41/dvr-frames/100', 'the index is the part\'s own');
+        const ROUTE = /^\/api\/streams\/41\/dvr-frames\/100\/((?:sheet-\d+|t-\d+)\.jpg)$/;   // streaming/routes.js GET /:id/dvr-frames/:vod/:file
         assert.deepStrictEqual(idx.frames.recent.map((r) => r.url),
-            ['/api/streams/41/dvr-frames/t-1000.jpg', '/api/streams/41/dvr-frames/t-31000.jpg', '/api/streams/41/dvr-frames/t-61000.jpg'],
-            'recent tiles are named by their picture route');
+            ['/api/streams/41/dvr-frames/100/t-1000.jpg', '/api/streams/41/dvr-frames/100/t-31000.jpg', '/api/streams/41/dvr-frames/100/t-61000.jpg'],
+            'recent tiles are named by their picture route, the part in it');
         for (const r of idx.frames.recent) {
             const m = ROUTE.exec(new URL(r.url, framesUrl).pathname);
             assert.ok(m && frames.framePath(41, 100, m[1]), `a recent tile resolves to the picture route (${new URL(r.url, framesUrl).pathname})`);
@@ -85,8 +93,8 @@ const note = (sid, vod, at, src) => frames.noteThumbnail(sid, src, { vodId: vod,
         assert.deepStrictEqual([sh.cols, sh.rows, sh.tile_w, sh.tile_h], [2, 2, 160, 90]);
         assert.deepStrictEqual(sh.tiles, [1000, 31000, 61000, 91000].map((at, i) => ({ index: i, at_ms: at })));
         assert.ok(frames.framePath(41, 100, path.basename(sh.url)), 'the sheet is served');
-        assert.strictEqual(new URL(sh.url, framesUrl).href, 'https://openvibe.live/api/streams/41/dvr-frames/sheet-0.jpg',
-            'the sheet resolves to its picture route, not /api/streams/41/sheet-0.jpg');
+        assert.strictEqual(new URL(sh.url, framesUrl).href, 'https://openvibe.live/api/streams/41/dvr-frames/100/sheet-0.jpg',
+            'the sheet resolves to its picture route, the part in it');
         assert.ok(frames.framePath(41, 100, ROUTE.exec(new URL(sh.url, framesUrl).pathname)[1]), 'and that route serves it');
         assert.strictEqual(frames.framePath(41, 100, '../x.jpg'), null, 'no path escapes the part folder');
         assert.strictEqual(frames.framePath(41, 100, 'sheet-9.jpg'), null, 'no unlisted sheet resolves');
@@ -99,6 +107,8 @@ const note = (sid, vod, at, src) => frames.noteThumbnail(sid, src, { vodId: vod,
         const idx2 = frames.indexFor(41, 101, { now: T0 + 60000 });
         assert.strictEqual(idx2.frames.status, 'ready', 'the new part keeps its own tiles');
         assert.deepStrictEqual(idx2.frames.recent.map((r) => r.at_ms), [5000]);
+        assert.deepStrictEqual(idx2.frames.recent.map((r) => r.url), ['/api/streams/41/dvr-frames/101/t-5000.jpg'],
+            'the new part\'s pictures are named by the new part, never by a URL part 1 had');
 
         // ── cap: a very long stream keeps its latest sheets ──
         frames.config.maxSheetsPerPart = 1;
@@ -182,49 +192,121 @@ const note = (sid, vod, at, src) => frames.noteThumbnail(sid, src, { vodId: vod,
         assert.ok(!fs.existsSync(path.join(frames.dir(), '44')), 'past retention the ended stream goes too');
 
         // ── access: the picture gate follows the thumbnail rule ──
+        // The real access rule (media-proxy/access.js) on rows without stream_id: no database read.
         const gateRow = (over = {}) => ({
             id: 41, user_id: 7, managed_stream_id: 3, is_live: 1, protocol: 'webrtc',
             kept_unlisted: false, unlisted: false, managed_stream_slug: null,
             agent_hidden: false, managed_stream_kind: 'normal', ...over,
         });
-        const fakes = (over = {}) => ({
-            db: {
-                get: async () => gateRow(over.row),
-                resolveStreamVodVisibility: async () => over.slotVis || 'public',
-            },
-            recorder: { getActiveRecording: () => (over.rec === undefined ? { vodId: 100, mediaStartedAt: T0 } : over.rec) },
-            media: { getVod: async () => { if (over.mediaDown) throw new Error('down'); return over.vod === undefined ? { id: 100, visibility: 'public' } : over.vod; } },
-            access: { canView: async (user, row) => over.seen === undefined ? row.visibility !== 'private' : over.seen },
-        });
-        const anon = {};
-        let got = await frames.checkAccess({ ...anon, query: {} }, 41, fakes());
+        const notFound = () => Object.assign(new Error('not found'), { name: 'MediaApiError', status: 404 });
+        const fakes = (over = {}) => {
+            let gateReads = 0, recReads = 0;
+            return {
+                db: {
+                    get: async () => { gateReads++; return gateRow(typeof over.row === 'function' ? over.row(gateReads) : over.row); },
+                    resolveStreamVodVisibility: async () => over.slotVis || 'public',
+                },
+                recorder: { getActiveRecording: () => {
+                    recReads++;
+                    if (typeof over.rec === 'function') return over.rec(recReads);
+                    return over.rec === undefined ? { vodId: 100, mediaStartedAt: T0 } : over.rec;
+                } },
+                media: { getVod: async () => {
+                    if (over.mediaErr) throw over.mediaErr();
+                    return over.vod === undefined ? { id: 100, user_id: 7, visibility: 'public' } : over.vod;
+                } },
+            };
+        };
+        const anon = { query: {} };
+        const owner = { user: { id: 7, role: 'streamer' }, query: {} };
+        const stranger = { user: { id: 8, role: 'streamer' }, query: {} };
+        const staff = { user: { id: 1, role: 'admin' }, query: {} };
+        let got = await frames.checkAccess(anon, 41, fakes());
         assert.strictEqual(got.denied, undefined, 'a public recording opens to anyone');
-        assert.strictEqual(got.cache, 'public, max-age=10');
+        assert.strictEqual(got.cache, 'public, max-age=60', 'its pictures cache shared for a minute, never a year');
+        assert.strictEqual(got.indexCache, 'public, max-age=10');
 
-        got = await frames.checkAccess({ ...anon, query: {} }, 41, fakes({ seen: false }));
+        got = await frames.checkAccess(anon, 41, fakes({ vod: { id: 100, user_id: 7, visibility: 'private' } }));
         assert.strictEqual(got.denied, 404, 'a private recording shows nothing to who may not see it');
-
-        got = await frames.checkAccess({ user: { id: 7 }, query: {} }, 41, fakes({ seen: true, vod: { id: 100, visibility: 'private' } }));
+        got = await frames.checkAccess(owner, 41, fakes({ vod: { id: 100, user_id: 7, visibility: 'private' } }));
         assert.strictEqual(got.denied, undefined, 'the streamer still sees their private pictures');
         assert.strictEqual(got.cache, 'private, no-store', 'and such pictures are never cached');
+        assert.strictEqual(got.indexCache, 'private, no-store');
 
-        got = await frames.checkAccess({ ...anon, query: {} }, 41, fakes({ row: { managed_stream_kind: 'agent' } }));
+        // Point 1: Media cannot vouch for the VOD → nothing, whatever the slot's default says.
+        got = await frames.checkAccess(anon, 41, fakes({ mediaErr: () => new Error('down') }));
+        assert.strictEqual(got.denied, 503, 'Media down on a public-default slot: no pictures (a private VOD would leak)');
+        got = await frames.checkAccess(owner, 41, fakes({ mediaErr: () => new Error('down') }));
+        assert.strictEqual(got.denied, 503, 'not even the owner\'s read is guessed');
+        got = await frames.checkAccess(anon, 41, fakes({ mediaErr: notFound }));
+        assert.strictEqual(got.denied, 404, 'Media has no such VOD: 404');
+        got = await frames.checkAccess(anon, 41, fakes({ vod: null }));
+        assert.strictEqual(got.denied, 404, 'no row: no pictures');
+        got = await frames.checkAccess(anon, 41, fakes({ vod: { id: 99, user_id: 7, visibility: 'public' } }));
+        assert.strictEqual(got.denied, 404, 'another VOD\'s row proves nothing about this one');
+        got = await frames.checkAccess(anon, 41, fakes({ vod: { id: 100, user_id: 7 } }));
+        assert.strictEqual(got.denied, 404, 'a row that names no audience is not public');
+        got = await frames.checkAccess(anon, 41, fakes({ vod: { id: 100, user_id: 7, visibility: 'friends' } }));
+        assert.strictEqual(got.denied, 404, 'a visibility word nobody knows is not public');
+
+        // Point 2: the effective audience, and the stream's restrictions in the cache decision.
+        const shared = { id: 100, user_id: 7, visibility: 'public', audience: 'people' };
+        got = await frames.checkAccess(anon, 41, fakes({ vod: shared }));
+        assert.strictEqual(got.denied, 404, 'a recording shared with named people that says public shows strangers nothing');
+        got = await frames.checkAccess(stranger, 41, fakes({ vod: shared }));
+        assert.strictEqual(got.denied, 404, 'nor another account');
+        got = await frames.checkAccess(owner, 41, fakes({ vod: shared }));
+        assert.strictEqual(got.denied, undefined, 'its owner still sees it');
+        assert.strictEqual(got.cache, 'private, no-store', 'and its pictures are never cached shared');
+        got = await frames.checkAccess(staff, 41, fakes({ vod: shared }));
+        assert.strictEqual(got.denied, undefined, 'staff too');
+        got = await frames.checkAccess(anon, 41, fakes({ vod: { id: 100, user_id: 7, visibility: 'people' } }));
+        assert.strictEqual(got.denied, 404, 'visibility people alone is named people too');
+        got = await frames.checkAccess(anon, 41, fakes({ vod: { id: 100, user_id: 7, visibility: 'public', audience: 'private' } }));
+        assert.strictEqual(got.denied, 404, 'an audience private beats a visibility public');
+        got = await frames.checkAccess(anon, 41, fakes({ vod: { id: 100, user_id: 7, visibility: 'unlisted' } }));
+        assert.strictEqual(got.denied, undefined, 'a link-only recording opens to whoever reached it (as its VOD page does)');
+        assert.strictEqual(got.cache, 'private, no-store', 'but is never cached shared');
+        got = await frames.checkAccess(anon, 41, fakes({ vod: { id: 100, user_id: 7, visibility: 'public', audience: 'link' } }));
+        assert.strictEqual(got.cache, 'private, no-store', 'audience link on a public row: never cached shared');
+        got = await frames.checkAccess(owner, 41, fakes({ row: { unlisted: true, managed_stream_slug: 'secret-room' } }));
+        assert.strictEqual(got.denied, undefined, 'the owner reads their named unlisted slot');
+        assert.strictEqual(got.cache, 'private, no-store', 'a named unlisted slot with a public VOD is never cached shared');
+        got = await frames.checkAccess(anon, 41, fakes({ row: { unlisted: true, managed_stream_slug: 'secret-room' } }));
+        assert.strictEqual(got.denied, 404, 'the number alone opens no named unlisted slot');
+        got = await frames.checkAccess({ query: { slot: 'secret-room' } }, 41, fakes({ row: { unlisted: true, managed_stream_slug: 'secret-room' } }));
+        assert.strictEqual(got.denied, undefined, 'its name does');
+        assert.strictEqual(got.cache, 'private, no-store', 'and is still not cached shared');
+        got = await frames.checkAccess(anon, 41, fakes({ row: { unlisted: true, managed_stream_slug: null } }));
+        assert.strictEqual(got.cache, 'private, no-store', 'an unnamed unlisted slot is not cached shared either');
+        got = await frames.checkAccess(owner, 41, fakes({ row: { kept_unlisted: true } }));
+        assert.strictEqual(got.cache, 'private, no-store', 'a kept-unlisted stream is not cached shared');
+
+        // Changed while Media answered: checked again after it.
+        got = await frames.checkAccess(anon, 41, fakes({ row: (n) => (n > 1 ? { unlisted: true, managed_stream_slug: 'secret-room' } : {}) }));
+        assert.strictEqual(got.denied, 404, 'a slot hidden while Media answered opens nothing');
+        got = await frames.checkAccess(anon, 41, fakes({ rec: (n) => ({ vodId: n > 1 ? 101 : 100, mediaStartedAt: T0 }) }));
+        assert.strictEqual(got.denied, 404, 'a new part started while Media answered: the old part\'s answer is not used');
+        got = await frames.checkAccess(anon, 41, fakes({ rec: (n) => (n > 1 ? null : { vodId: 100, mediaStartedAt: T0 }) }));
+        assert.strictEqual(got.denied, 404, 'the recording stopped while Media answered: nothing');
+
+        got = await frames.checkAccess(anon, 41, fakes({ row: { managed_stream_kind: 'agent' } }));
         assert.strictEqual(got.denied, 404, 'an agent stream shows nothing to strangers');
-        got = await frames.checkAccess({ user: { id: 1, role: 'admin' }, query: {} }, 41,
-            { ...fakes({ row: { managed_stream_kind: 'agent' } }), access: { canView: async () => true } });
+        got = await frames.checkAccess(staff, 41, fakes({ row: { managed_stream_kind: 'agent' } }));
         assert.strictEqual(got.denied, undefined, 'staff still see the agent stream');
+        assert.strictEqual(got.cache, 'private, no-store', 'never cached shared');
 
-        got = await frames.checkAccess({ ...anon, query: {} }, 41, fakes({ rec: null }));
+        got = await frames.checkAccess(anon, 41, fakes({ rec: null }));
         assert.strictEqual(got.denied, 404, 'no active recording: no pictures');
-        got = await frames.checkAccess({ ...anon, query: {} }, 41, fakes({ rec: { vodId: 100, mediaStartedAt: T0, clipsOnly: true } }));
+        got = await frames.checkAccess(anon, 41, fakes({ rec: { vodId: 100, mediaStartedAt: T0, clipsOnly: true } }));
         assert.strictEqual(got.denied, 404, 'a clips-only capture has no hover pictures');
-
-        got = await frames.checkAccess({ ...anon, query: {} }, 41, fakes({ mediaDown: true }));
-        assert.strictEqual(got.denied, undefined, 'Media down falls back to the slot default, like the live VOD read');
-        got = await frames.checkAccess({ ...anon, query: {} }, 41, fakes({ mediaDown: true, slotVis: 'private' }));
-        assert.strictEqual(got.denied, 404, 'a private-by-default slot stays closed when Media is down');
-        got = await frames.checkAccess({ ...anon, query: {} }, 'nope', fakes());
+        got = await frames.checkAccess(anon, 'nope', fakes());
         assert.strictEqual(got.denied, 404, 'a bad id is a 404, never a throw');
+
+        assert.strictEqual(frames.vodAudience({ visibility: 'public', audience: 'people' }), 'people');
+        assert.strictEqual(frames.vodAudience({ is_public: 1 }), 'public', 'a legacy public row');
+        assert.strictEqual(frames.vodAudience({ is_public: 0 }), 'private');
+        assert.strictEqual(frames.vodAudience({}), 'private');
 
         restoreConfig();
         console.log('\n✅ live DVR frame index checks passed');
