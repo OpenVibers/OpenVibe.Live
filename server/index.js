@@ -1331,6 +1331,7 @@ app.get(['/popout', '/popout/*', '/popout-chat', '/popout-chat/*'], (req, res) =
 /**
  * The "Continue" button on the ban page: the site owner chose to let the banned person back in.
  * Lifts the account ban and every network ban attached to them, clears the sticky cookie.
+ * Only the banned person lifts it (banContinueSubjectId), and it answers ok only when nothing bans this visitor after.
  */
 function signBannedUid(id) {
     const mac = require('crypto').createHmac('sha256', String(config.jwt && config.jwt.secret || '')).update(`ban:${id}`).digest('base64url');
@@ -1347,23 +1348,27 @@ function verifyBannedUidCookie(value) {
 // (readIpBan). The middleware lets /banned through on an unverified ban, so here an unknown ban or user answers "try
 // again" (503): it never counts as "no ban", which let Continue clear the sticky cookie, and a stalled or failing
 // database no longer holds the page.
+/**
+ * Whose ban Continue lifts: only the banned person's own, or nobody. The signed-in account when it is banned or the
+ * network ban is in its name; otherwise the browser that was signed in as the banned account when it saw the ban page
+ * (the signed ov_banned_uid cookie). A network ban alone does not say who is pressing, so it names nobody: a signed-out
+ * banned person signs in first, and the page offers that.
+ */
+function banContinueSubjectId(user, ipBan, cookies) {
+    if (user && (user.is_banned || (ipBan && ipBan.user_id != null && Number(ipBan.user_id) === Number(user.id)))) return user.id;
+    return verifyBannedUidCookie(cookies && cookies.ov_banned_uid);
+}
 app.post('/banned/continue', async (req, res) => {
     const [user, ipBan] = await Promise.all([readBanPageUser(req), readIpBan(req.ip)]);
     if (user === BAN_UNKNOWN || ipBan === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
-    let subjectId = null;
-    if (user && user.is_banned) subjectId = user.id;
-    else if (ipBan && ipBan.user_id) subjectId = ipBan.user_id;
-    else {
-        // A browser that was signed in as the banned account when it saw the ban page carries a
-        // signed id. It used to be the display name in plain text, looked up as a username, so
-        // anyone could lift any account's ban by sending a made-up cookie.
-        subjectId = verifyBannedUidCookie(req.cookies && req.cookies.ov_banned_uid);
-    }
+    const subjectId = banContinueSubjectId(user, ipBan, req.cookies);
     const subject = subjectId ? await readWithinBanWait(() => db.getUserById(subjectId)) : null;
     // Whose ban it is could not be read: the cookies stay, so "Try again" lifts it (never "lifted" with nothing lifted).
     if (subject === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
     const clearBanCookies = () => { res.clearCookie('ov_banned'); res.clearCookie('ov_banned_name'); res.clearCookie('ov_banned_uid'); };
     if (!subject) {
+        // A ban on this network that is not this visitor's stays, and the page says so instead of "the ban is lifted".
+        if (ipBan && !isBanExemptAdminUser(user)) return refuseStandingBan(res, { signIn: !user && ipBan.user_id != null });
         // Nothing to lift for this visitor (stray cookie) — just let them through.
         clearBanCookies();
         return res.json({ ok: true, name: null, lifted: 0 });
@@ -1378,8 +1383,22 @@ app.post('/banned/continue', async (req, res) => {
         return res.status(500).json({ ok: false, error: 'Could not lift the ban right now' });
     }
     clearBanCookies();
-    res.json({ ok: true, name: subject.display_name || subject.username, lifted: lifted.length });
+    const name = subject.display_name || subject.username;
+    // Another ban on this network (someone else's, or the network's own) still stands: their account is free, the page
+    // says the network is not.
+    const after = await readIpBan(req.ip);
+    if (after === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
+    if (after && !isBanExemptAdminUser(user)) return refuseStandingBan(res, { name, lifted: lifted.length });
+    res.json({ ok: true, name, lifted: lifted.length });
 });
+/** Continue's answer when a network ban stays for this visitor: not ok, so the page never plays "the ban is lifted". */
+function refuseStandingBan(res, { signIn = false, name = null, lifted = 0 } = {}) {
+    const error = signIn ? 'Sign in first. Continue lifts only your own ban.'
+        : name ? 'Your ban is lifted, but this network stays blocked. Only OpenVibe.Live staff can lift that.'
+            : 'This network stays blocked. Only OpenVibe.Live staff can lift that.';
+    res.status(403).set('Cache-Control', 'no-store');
+    return res.json({ ok: false, stays: true, signIn, name, lifted, error });
+}
 
 app.get('/banned', async (req, res) => {
     const [user, ipBan] = await Promise.all([readBanPageUser(req), readIpBan(req.ip)]);

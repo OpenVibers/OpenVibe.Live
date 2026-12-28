@@ -292,7 +292,7 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
 ## Pages
 
 - `/rundown`, the front page:
-  - the masthead (date, counts) and the "On air now" strip, showing who is live and what they are talking about;
+  - the masthead (date, counts) and the "On air now" strip, showing who is live and what they are talking about (their latest take everyone may see, and its topic; nothing from an Only me episode or one staff hid);
   - **Today's rundown:** one AI-written card from today's takes: a headline, the day in a few sentences and up to three highlights, each linking to the take it came from (rewritten at most every 30 minutes while new takes arrive);
   - **Top take:** the best take of the last day (else the week), its quote set large;
   - **Stream by stream:** each stream the desk wrote about, newest first, with its episode title and logline (or, live, a Live now tag) and its 3 best takes on a timeline: the moment's timestamp (▶ to the VOD), the topic, the headline, the quote (else what they talked about), the desk's quip and reactions. "Read the episode" opens the rest. 8 streams a page (`/api/rundown/streams?before=`);

@@ -72,13 +72,20 @@ function hasWords(t) { return /[a-z0-9]{2,}/i.test(t || ''); }
 // ── Stable prefix blocks ──────────────────────────────────────
 async function streamerBlock(userId) {
     const parts = [];
-    try { const ov = await db.getStreamerOverview(userId); if (ov && (ov.overview_short || ov.overview)) parts.push(clip(ov.overview_short || ov.overview, 700)); } catch { /* */ }
-    try {
-        let w = await db.getState(`ai_whole_overview_${userId}`);
-        if (typeof w === 'string' && /^\s*\{/.test(w)) { try { w = JSON.parse(w); } catch { /* keep string */ } }
-        const t = w && typeof w === 'object' ? w.text : w;
-        if (t && typeof t === 'string') parts.push(clip(t, 400));
-    } catch { /* */ }
+    // The overview as the channel page shows it (media-proxy/hidden-streams.js overviewShown): none while it may tell of a
+    // stream that is hidden now, or when the streamer hid it. The combined blurb is written from that overview (only one
+    // with both halves is stored, ai/chat-ai-routes.js), so it goes with it; a failed read sends neither.
+    let ov = null;
+    try { ov = await require('../../media-proxy/hidden-streams').overviewShown(userId); } catch { ov = null; }
+    if (ov && (ov.overview_short || ov.overview)) parts.push(clip(ov.overview_short || ov.overview, 700));
+    if (ov) {
+        try {
+            let w = await db.getState(`ai_whole_overview_${userId}`);
+            if (typeof w === 'string' && /^\s*\{/.test(w)) { try { w = JSON.parse(w); } catch { /* keep string */ } }
+            const t = w && typeof w === 'object' ? w.text : w;
+            if (t && typeof t === 'string') parts.push(clip(t, 400));
+        } catch { /* */ }
+    }
     try {
         const ch = await db.getChannelByUserId(userId);
         if (ch) {
@@ -844,4 +851,4 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, met
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, publicChannelUrl, volatileTail, bindScene, seenLine, viewerPlanPrefix, viewerPlanTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, chatRowInStream, threadsBlock, threadRowInStream, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec, parseTs };
+module.exports = { stablePrefix, streamerBlock, publicChannelUrl, volatileTail, bindScene, seenLine, viewerPlanPrefix, viewerPlanTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, chatRowInStream, threadsBlock, threadRowInStream, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec, parseTs };
