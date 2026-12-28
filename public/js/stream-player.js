@@ -3204,7 +3204,7 @@ async function pollDVR(streamId) {
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
                 if (!alive()) return;
-                const framesUrl = typeof info.frames_url === 'string' && /^https:\/\//.test(info.frames_url) ? info.frames_url : null;
+                const framesUrl = _dvrFramesUrl(info.frames_url);
                 if (framesUrl !== dvrState.framesUrl) {
                     dvrState.framesUrl = framesUrl;
                     dvrState.frames = null;
@@ -3723,6 +3723,23 @@ function updateDVRUI() {
  * untouched (X5's seek fix swaps the bar itself; this rides along).
  */
 
+/**
+ * The hover-preview frames index URL: Live's same-origin per-stream answer
+ * (/api/streams/<id>/dvr-frames, kept from the stream's own thumbnails), or —
+ * from before — any credentialless https URL (Media's object timeline).
+ * Anything else is ignored: the bar stays time-only.
+ */
+function _dvrFramesUrl(raw) {
+    if (typeof raw !== 'string' || !raw) return null;
+    try {
+        const u = new URL(raw, window.location.origin);
+        if (u.origin === window.location.origin) {
+            return /^\/api\/streams\/\d+\/dvr-frames\/?$/.test(u.pathname) && !u.search && !u.hash ? u.href : null;
+        }
+        return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash ? u.href : null;
+    } catch { return null; }
+}
+
 /** Elapsed ms on the recording object for a bar position (seconds from the span's start), or null in an earlier part. */
 function _dvrObjectElapsedMs(barTimeSec) {
     const span = _dvrSpan();
@@ -3930,6 +3947,8 @@ function _dvrPreviewPaint(clientX) {
         thumb.style.backgroundPositionX = '';
         thumb.style.backgroundPositionY = '';
     }
+    // No picture near the pointer: the time shows alone, without an empty box.
+    prev.classList.toggle('no-pic', !(cell && cell.url));
     const bEl = prev.querySelector('.dvr-preview-t b');
     const sEl = prev.querySelector('.dvr-preview-t span');
     if (bEl) bEl.textContent = _dvrFmtTime(t);

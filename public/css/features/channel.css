@@ -596,6 +596,8 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview[hidden] { display: none; }
 .dvr-preview-thumb { height: 94px; background-color: #0a0f1c; background-repeat: no-repeat; }
 .dvr-preview-thumb.is-empty { display: grid; place-items: center; background: color-mix(in srgb, var(--text-primary, #e6edf7) 8%, transparent); color: var(--text-muted, #7386a3); }
+/* No picture near the pointer: the time shows alone, without an empty box. */
+.dvr-preview.no-pic .dvr-preview-thumb { display: none; }
 .dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
 .dvr-preview-thumb:not(.is-empty) svg { display: none; }
 .dvr-preview-t { padding: 6px 10px 8px; font-size: .78125rem; line-height: 1.35; }

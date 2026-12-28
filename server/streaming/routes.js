@@ -2694,6 +2694,51 @@ router.get('/:id/health-summary', requireAuth, async (req, res) => {
     }
 });
 
+// ── DVR hover pictures ─────────────────────────────────────────
+// The seek bar's hover stills come from the stream's own thumbnails, not
+// Media's timeline (server/streaming/live-dvr-frames.js): the index at
+// GET /:id/dvr-frames names the active recording part's sheets and recent
+// tiles, and GET /:id/dvr-frames/:file serves one picture. Same-origin, so
+// the bar fetches them with its own credentials; unlisted, private and agent
+// pictures are never cached.
+router.get('/:id/dvr-frames', optionalAuth, async (req, res) => {
+    try {
+        const frames = require('./live-dvr-frames');
+        const checked = await frames.checkAccess(req, req.params.id);
+        if (checked.denied) return res.status(checked.denied).json({ error: checked.denied === 503 ? 'Try again' : 'Not found' });
+        const body = frames.indexFor(checked.stream.id, checked.rec.vodId)
+            || { frames: { status: 'pending', max_distance_ms: frames.config.maxDistanceMs, sheets: [], recent: [] }, ranges: [], gaps: [] };
+        res.set('Cache-Control', checked.cache);
+        res.json(body);
+    } catch (err) {
+        console.error('[Streams] dvr-frames error:', err.message);
+        res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    }
+});
+
+router.get('/:id/dvr-frames/:file', optionalAuth, async (req, res) => {
+    try {
+        const frames = require('./live-dvr-frames');
+        const checked = await frames.checkAccess(req, req.params.id);
+        if (checked.denied) return res.status(checked.denied).json({ error: checked.denied === 503 ? 'Try again' : 'Not found' });
+        const abs = frames.framePath(checked.stream.id, checked.rec.vodId, req.params.file);
+        if (!abs) return res.set('Cache-Control', 'no-store').status(404).json({ error: 'Not found' });
+        const { pipeline } = require('stream');
+        const fs = require('fs');
+        res.writeHead(200, {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': fs.statSync(abs).size,
+            // Written once, never modified: public pictures cache for good;
+            // unlisted, private and agent pictures never do.
+            'Cache-Control': checked.cache === 'private, no-store' ? checked.cache : 'public, max-age=31536000, immutable',
+        });
+        return pipeline(fs.createReadStream(abs), res, () => {});
+    } catch (err) {
+        console.error('[Streams] dvr-frames file error:', err.message);
+        if (!res.headersSent) res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    }
+});
+
 router.get('/:id/history', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
