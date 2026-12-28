@@ -149,6 +149,10 @@ const vod = (id, extra = {}) => ({ id, app_id: 'live', user_id: 1, stream_id: 1,
     // 12-24: shared with named people only. Media keeps visibility 'public' and lists it; the audience decides.
     assert.deepStrictEqual(await docs.documentFor('vod', vod(920, { stream_id: s1, audience: 'people' })), { deleted: true }, 'named people only: no document');
     assert.strictEqual((await docs.documentFor('vod', vod(920, { stream_id: s1, audience: 'public' }))).deleted, false, 'audience public: still a document');
+    // "Public again" (revision 3) must have arrived before counting: a busy machine published it later than the wait above,
+    // and it was then counted as something sent about a recording shared with named people.
+    await outbox.flush();
+    assert.ok(index().some((e) => e.event_type === 'live.index_document.upserted' && e.payload.id === '912' && e.payload.revision === 3), 'public again: published before the audience changes');
     const before = index().length;
     const gone = (kind, id) => index().slice(before).filter((e) => e.event_type === 'live.index_document.deleted' && e.subject.type === kind && e.subject.id === String(id));
     items.vod.set(912, vod(912, { stream_id: s1, audience: 'people' }));
