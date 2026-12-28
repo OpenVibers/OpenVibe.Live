@@ -176,6 +176,8 @@ console.warn = () => {};
     const live = { ...stream, is_live: 1 };
     db.getStreamById = async () => live;
     db.getLiveStreamsByUserId = async () => [live];
+    // The engine's ticks need the stream's current publication proof (no row for this fixture stream).
+    db.getCurrentPublishedBroadcast = async (id) => ({ ...live, id: Number(id) });
     roster.ensureRoster = async () => [bot];
     chatReads.channelMaxIdPeek = async () => 0;
     chatReads.channelMaxId = async () => 0;
@@ -333,8 +335,8 @@ console.warn = () => {};
             assert.strictEqual(seenCalls.length, 1, 'unchanged: the frame goes to the site vision');
             assert.strictEqual(heardCalls.length, 1, 'unchanged: the speech is folded in');
             assert.strictEqual(stored.length, 1, 'unchanged: the memory is stored'); assert.strictEqual(rolled.length, 1, 'and rolled up');
-            // Automatic live pastes are off (#1655) until Community can fence the exact part and consent itself.
-            assert.strictEqual(pasted.length, 0, 'no automatic live paste, even for a screenshot-worthy frame');
+            // Live publishes no automatic Paste (pastes-client refuses origin 'ai'): a screenshot-worthy frame stays a memory.
+            assert.strictEqual(pasted.length, 0, 'no live paste, even for a screenshot-worthy frame');
             for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
                 await setCfg({}, {});
                 onGrab = async () => setCfg({}, change);
@@ -359,20 +361,20 @@ console.warn = () => {};
                 assert.strictEqual(stored.length, 1, 'the memory was stored before the change');
                 assert.strictEqual(pasted.length, 0, `${label} during the paste's dedupe: the screenshot is not posted`);
             }
-            // Community's own client: a screenshot's POST waits for its service token after the caller's last check,
-            // and resends once on a 401. Changed in either wait, the screenshot does not leave (again). The capture
-            // posts no live paste any more (#1655), so the real client is driven with the capture's own guard.
+            // Community's own client: nothing of the capture reaches it (no automatic Paste). A screenshot sent with a
+            // sense check (request()'s guard) waits for its service token after the caller's last check, and resends once
+            // on a 401. Changed in either wait, the screenshot does not leave (again).
             pastes.createPaste = realCreatePaste;
             try {
                 await setCfg({}, {});
                 pastePosts.length = 0; await grab();
-                assert.strictEqual(pastePosts.length, 0, 'the capture itself posts no live paste');
-                const shot = () => realCreatePaste({ title: 'The passport', content: 'a passport on the desk', language: 'text', visibility: 'public',
-                    screenshot: { buffer: Buffer.alloc(4096, 7), filename: 'live.jpg', contentType: 'image/jpeg' } },
-                { origin: 'ai', guard: () => localOnly.senseNow(U, 'see') });
-                await setCfg({}, {});
+                assert.strictEqual(pastePosts.length, 0, 'the real client posts no live paste');
+                assert.strictEqual(await pastes.createPaste({ title: 't', content: 'c', stream_id: stream.id }, { origin: 'ai' }), null);
+                assert.strictEqual(pastePosts.length, 0, 'an automatic Paste is refused before any Community traffic');
+                const shot = () => pastes.createPaste({ user_id: U, title: 't', content: 'c', visibility: 'public',
+                    screenshot: { buffer: Buffer.alloc(4096, 7), filename: 's.jpg', contentType: 'image/jpeg' } }, { guard: () => localOnly.senseNow(U, 'see') });
                 pastePosts.length = 0; await shot();
-                assert.strictEqual(pastePosts.length, 1, 'unchanged: the real client posts a screenshot its guard allows');
+                assert.strictEqual(pastePosts.length, 1, 'unchanged: the real client posts a checked screenshot');
                 for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
                     await setCfg({}, {});
                     pastePosts.length = 0; onPasteToken = async () => { onPasteToken = null; await setCfg({}, change); };

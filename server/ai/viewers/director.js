@@ -50,6 +50,7 @@ function readPlan(output, maxLines, evidence) {
  * null = the caller does not say, which the "Nothing leaves this computer" fence counts as carrying both
  * (local-only.js allowsRunNow).
  */
+// onDispatch / onUnsent / onRefused: the run's dispatch, unsent and refusal hooks (ai-run.js), passed through.
 // prepareVolatile(volatile, fence, data): the director's own context text, rebuilt right before the POST with the
 // channel's consented real-chat style (engine.js _prepareDirectorText); null = send nothing. It awaits fence last.
 // data is the context that text was built from (after refreshContext): what the owner's Preview reports as sent.
@@ -57,7 +58,7 @@ function readPlan(output, maxLines, evidence) {
 // null = send nothing. Called on every dispatch (the 401 retry too, ai-service.js), so the text sent is built from it,
 // never from the snapshot taken when the pass began, and once more as the very last check before the POST: a take
 // that left meanwhile withdraws the run.
-async function plan({ stableText, contextData, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, moment = null, bannedTopics = [], carries = null, onOutcome = null, prepareVolatile = null, refreshContext = null }) {
+async function plan({ stableText, contextData, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, moment = null, bannedTopics = [], carries = null, onDispatch = null, onUnsent = null, onRefused = null, onOutcome = null, prepareVolatile = null, refreshContext = null }) {
     const cap = limitOf(maxLines);
     if (!cap) return { plan: quietPlan('no lines allowed'), usage: { input: 0, output: 0, cached: 0 }, model: null, cost: 0, latencyMs: 0 };
     const evidence = plannerEvidence(moment, bannedTopics);
@@ -79,7 +80,7 @@ async function plan({ stableText, contextData, maxLines = 3, provider = null, ow
         const text = prepareVolatile ? await prepareVolatile(volatile, last, data) : (!last || await last() ? volatile : null);
         return text == null ? null : { ...input, volatile: clip(text, 60000) };
     });
-    const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onOutcome, prepareInput });
+    const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onDispatch, onUnsent, onRefused, onOutcome, prepareInput });
     if (!r) return null;
     return { plan: readPlan(r.output, cap, evidence), usage: r.usage, model: r.model, cost: r.cost, latencyMs: r.latencyMs };
 }
@@ -87,10 +88,10 @@ async function plan({ stableText, contextData, maxLines = 3, provider = null, ow
 /**
  * Fast path: ONE line from ONE bot answering the streamer right now (no full plan): live.viewers.reply.
  */
-async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null, onOutcome = null }) {
+async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null, idempotencyKey = null, onDispatch = null, onUnsent = null, onRefused = null, onOutcome = null }) {
     const r = await viewerRun('live.viewers.reply', {
         stable: stableWithWording(stableText), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
-    }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries, onOutcome });
+    }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries, idempotencyKey, onDispatch, onUnsent, onRefused, onOutcome });
     return r ? { text: r.output.text, usage: r.usage, model: r.model, cost: r.cost } : null;
 }
 

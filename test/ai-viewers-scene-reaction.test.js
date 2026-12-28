@@ -42,6 +42,12 @@ director.plan = async ({ moment }) => {
     return { plan: { skip: true, lines: [] }, usage: { input: 10, cached: 0, output: 1 }, cost: 0, model: 'stub' };
 };
 poster.log = async () => {};
+// The PR's pass gates (#1659): the channel's AI viewers are on, its AI consent is the default (no row), the stream is the
+// current publication, and the director's last check before its POST finds it current with no real-chat style.
+db.getChannelAiConfig = async () => ({ enabled: 1, use_shared_key: 1, settings_json: '{}' });
+db.getChannelByUserId = async () => null;
+db.getCurrentPublishedBroadcast = async (id) => (Number(id) === live.id ? { ...live } : null);
+db.getCurrentViewerDirectorStream = async (id) => ({ id, started_at: null, broadcast_id: null, style_allowed: false });
 engine._isCurrent = () => true;
 engine._stillOwned = async () => true;
 engine._killActive = async () => false;
