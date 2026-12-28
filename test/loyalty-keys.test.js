@@ -100,7 +100,8 @@ wallet.credit = walletOp('credit');
     const secondChat = await coins.awardChat(2, streamId);
     if (Math.floor(Date.now() / 60_000) === firstChatMinute) assert.strictEqual(secondChat, null, 'the same chat minute earns once, even after a restart');
     assert.strictEqual(await cp(), afterFollow + 5 + (secondChat ? 5 : 0));
-    await raw.prepare('INSERT INTO watch_time (user_id, stream_id, minutes_watched) VALUES (2, ?, 4)').run(streamId);
+    // Four minutes counted, the last one over a minute ago (a heartbeat within the minute counts nothing).
+    await raw.prepare("INSERT INTO watch_time (user_id, stream_id, minutes_watched, last_heartbeat) VALUES (2, ?, 4, '2026-01-01 00:00:00')").run(streamId);
     const watched = await coins.awardWatch(2, streamId);   // minute 5 of the default 5-minute interval
     assert.ok(watched && watched.coins === 10);
     const wt = await db.getWatchTime(2, streamId);

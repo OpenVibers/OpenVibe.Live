@@ -82,5 +82,51 @@ const ROOT = path.join(__dirname, '..');
     const r3 = await run(2, 2);
     assert.strictEqual(r3.status, 400, 'nobody can ban themselves');
     console.log('  ok - staff-rank and self-ban checks hold');
-    console.log('\n3 checks passed');
+
+    // Through the real routes: once a ban (single, cascade or IP-wide) has landed, the banned channels are evicted
+    // from the warm channel pages and the sitemap, after every account it banned is flagged.
+    const auth = require('../server/auth/auth');
+    auth.requireAuth = (req, res, next) => {
+        database.getUserById(Number(req.headers['x-test-user'] || 0)).then((u) => {
+            if (!u) return res.status(401).json({ error: 'Authentication required' });
+            req.user = u; req.authSource = 'network'; next();
+        }).catch(next);
+    };
+    const chatDelivery = require('../server/chat/chat-delivery');
+    chatDelivery.getConnectedUserIp = () => null;
+    chatDelivery.disconnect = async () => {};
+    chatDelivery.logModeration = async () => {};
+    const usernames = require('../server/auth/usernames');
+    const evictions = [];
+    usernames.invalidateChannels = () => { evictions.push(Promise.all([3, 4].map(flag))); };
+    const http = require('http');
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/mod', require('../server/admin/mod-routes'));
+    const server = http.createServer(app).listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const post = (p, body) => new Promise((resolve, reject) => {
+        const data = JSON.stringify(body);
+        const req = http.request({ host: '127.0.0.1', port: server.address().port, path: p, method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-test-user': '2' } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+        req.on('error', reject);
+        req.end(data);
+    });
+    try {
+        for (const [p, body] of [['/api/mod/global-ban', { user_id: 3, reason: 'test' }], ['/api/mod/users/3/ban', { reason: 'test' }],
+            ['/api/mod/ip/ban-all', { ip: '203.0.113.7', reason: 'test' }]]) {
+            await freshDb();
+            evictions.length = 0;
+            assert.strictEqual(await post(p, body), 200, `${p} answers`);
+            assert.ok(evictions.length >= 1, `${p} evicts the banned channels from the warm pages and the sitemap`);
+            assert.deepStrictEqual(await evictions[evictions.length - 1], [1, 1], `${p} evicts after the target and its alt are banned`);
+        }
+    } finally {
+        server.close();
+    }
+    console.log('  ok - every site ban route evicts the banned channels once the bans have landed');
+    console.log('\n4 checks passed');
+    // The real routes load modules that keep timers alive; the checks are done.
+    process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

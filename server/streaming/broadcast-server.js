@@ -431,6 +431,15 @@ class BroadcastServer extends EventEmitter {
                     return;
                 }
             }
+            // Any other stream's picture asks what every read of a stream by its number asks (stream-gate.js): a named
+            // unlisted slot's joins with its name (&slot=, which the player and the PIP add), and a session kept unlisted
+            // after its slot was deleted for its streamer and staff only. So does an agent stream whose row could not be
+            // read (agent_hidden comes with the stream): a failed lookup is not a public stream. Refused as not live, as
+            // the reads by number answer 404.
+            if (!agentStream && require('./stream-gate').unlistedStreamClosed({ user, query: { slot: url.searchParams.get('slot') || '' } }, stream)) {
+                ws.close(4004, 'Stream not live');
+                return;
+            }
             let fromIp = 0;
             for (const info of this.clients.values()) if (info.role === 'viewer' && info.ip === ip) fromIp++;
             if (ip && fromIp >= MAX_VIEWER_SOCKETS_PER_IP) {

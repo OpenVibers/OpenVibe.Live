@@ -1493,6 +1493,7 @@ async function bcDeleteRecording(btn) {
         const item = btn.closest('.bc-last-item');
         if (item) item.remove();
         toast(window.VodDelete ? window.VodDelete.said(r).replace(/^Video/, 'Recording') : 'Recording deleted', 'success');
+        if (window.VodDelete && window.VodDelete.after) window.VodDelete.after(r, { noun: 'Recording' });   // a stored copy still going (plan 16)
     } catch (e) { btn.disabled = false; toast(e.message || 'Could not delete the recording', 'error'); }
 }
 window.bcDeleteRecording = bcDeleteRecording;
@@ -2387,7 +2388,7 @@ function syncSettingsUI() {
     setVal('bc-ttsDuration', s.ttsDuration); setVal('bc-ttsNames', s.ttsNames); setVal('bc-ttsQueue', s.ttsQueue);
     setVal('bc-notificationVolume', s.notificationVolume); setVal('bc-manualGain', s.manualGain);
     setCheck('bc-autoGain', s.autoGain); setCheck('bc-echoCancellation', s.echoCancellation);
-    setCheck('bc-noiseSuppression', s.noiseSuppression); setCheck('bc-manualGainEnabled', s.manualGainEnabled);
+    setCheck('bc-noiseSuppression', s.noiseSuppression); setCheck('gl-noise-cut', s.noiseSuppression); setCheck('bc-manualGainEnabled', s.manualGainEnabled);
     setCheck('bc-force48kSampleRate', s.force48kSampleRate);
     // Restore the opt-in alerts from localStorage (not synced to server — local preferences). Both
     // disconnect toggles (browser and encoder settings) show the one preference.
@@ -4224,10 +4225,10 @@ async function captureMediaInto(ss, opts = {}) {
                 } catch (secondErr) {
                     tried.push(secondErr);
                     if (_cameraAnswerIsFinal(secondErr)) throw secondErr;
-                    // Fallback 2: bare minimum — just {video: true, audio: true}
+                    // Fallback 2: bare minimum — any camera, any microphone, heard as chosen
                     console.warn('[Broadcast] facingMode fallback failed, trying bare minimum:', secondErr.message);
                     try {
-                        ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: true });
+                        ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: _bcSoundWishes(s) });
                     } catch (thirdErr) {
                         tried.push(thirdErr);
                         if (_cameraAnswerIsFinal(thirdErr)) throw thirdErr;
@@ -4239,7 +4240,7 @@ async function captureMediaInto(ss, opts = {}) {
                 console.warn('[Broadcast] Combined capture failed, trying separate:', tried[tried.length - 1].message);
                 let vStream = null, aStream = null, lastErr = tried[tried.length - 1];
                 try { vStream = await _getUserMediaWithTimeout({ video: true }); } catch (e) { lastErr = e; tried.push(e); }
-                try { aStream = await _getUserMediaWithTimeout({ audio: true }); } catch (e) { lastErr = e; tried.push(e); }
+                try { aStream = await _getUserMediaWithTimeout({ audio: _bcSoundWishes(s) }); } catch (e) { lastErr = e; tried.push(e); }
                 // The browser's own reasons ride along (12-13: the report said only "Could not access any camera"),
                 // and the words people see follow the real one (blocked, busy, not found).
                 if (!vStream && !aStream) throw Object.assign(new Error('Could not access any camera or microphone'), {
@@ -4593,6 +4594,26 @@ function _goLiveMediaProblem({ error = null, verdict = null, mode = 'camera', so
     return box;
 }
 
+/**
+ * How the microphone hears, as the person set it: the room as it is, unless they turned a cleaner on. Always said, never
+ * left out: a browser that is asked for plain sound (`audio: true`) switches its own cleaning on, and an Android phone then
+ * goes into call mode (a gate, narrow sound) for the whole stream (12-26, @Maticus: the preview's microphone went live
+ * that way, and only leaving the page and coming back brought the good sound). Wishes, not demands: no phone refuses them.
+ */
+function _bcSoundWishes(s = broadcastState.settings) {
+    return { autoGainControl: !!s.autoGain, echoCancellation: !!s.echoCancellation, noiseSuppression: !!s.noiseSuppression };
+}
+
+/** One switch for a noisy place (the go-live card's "Cut background noise"): the three cleaners together. */
+function _bcSetNoiseCut(on) {
+    for (const key of ['autoGain', 'echoCancellation', 'noiseSuppression']) {
+        broadcastState.settings[key] = !!on;
+        const box = document.getElementById(`bc-${key}`);
+        if (box) box.checked = !!on;
+    }
+    saveBroadcastSettings();
+}
+
 function buildAudioConstraints(s, forceAudio, { soft = false } = {}) {
     const audio = {};
     const audioDevice = forceAudio || s.forceAudio;
@@ -4601,7 +4622,7 @@ function buildAudioConstraints(s, forceAudio, { soft = false } = {}) {
     if (audioDevice && audioDevice !== 'default') {
         audio.deviceId = soft ? audioDevice : { exact: audioDevice };
     }
-    audio.autoGainControl = !!s.autoGain; audio.echoCancellation = !!s.echoCancellation; audio.noiseSuppression = !!s.noiseSuppression;
+    Object.assign(audio, _bcSoundWishes(s));
     if (s.force48kSampleRate) audio.sampleRate = 48000;
     return audio;
 }
@@ -8037,6 +8058,7 @@ function initBroadcastSettingsListeners() {
         const el = document.getElementById(`bc-${key}`);
         if (el) el.addEventListener('change', () => {
             updateBroadcastSetting(key, el.checked);
+            if (key === 'noiseSuppression') { const cut = document.getElementById('gl-noise-cut'); if (cut) cut.checked = el.checked; }
             // Re-acquire audio track live if an audio processing setting changed while streaming
             if (['autoGain', 'echoCancellation', 'noiseSuppression', 'force48kSampleRate'].includes(key)) {
                 const ss = getActiveStreamState();

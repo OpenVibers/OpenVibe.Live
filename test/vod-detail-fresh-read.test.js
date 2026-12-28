@@ -29,6 +29,7 @@ const seenOpts = { vod: [], clip: [] };
     const media = require('../server/media-client');
     const notFound = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     let vodDown = false;
+    let emptyBacking = null;
     let slowPart = false;
     let sketchFresh = null;
     let onPartRead = null;
@@ -36,6 +37,7 @@ const seenOpts = { vod: [], clip: [] };
     media.getVod = async (id, opts) => {
         seenOpts.vod.push(opts);
         if (vodDown) throw new Error('Media is down');
+        if (Number(id) === 302 && emptyBacking) return { ...emptyBacking };
         if (Number(id) === 301) {
             if (onPartRead) await onPartRead();
             if (slowPart && opts?.signal) await new Promise((resolve, reject) => {
@@ -130,16 +132,88 @@ const seenOpts = { vod: [], clip: [] };
     assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the fresh memories read bypasses the shared Media read');
     assert.strictEqual(await views('vod', 300), 1, 'the fresh memories read records no view');
     r = await get('/api/vods/300/agent-steps?fresh=1', '203.0.113.8');
-    assert.strictEqual(r.status, 404, 'no agent steps for this recording');
-    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh agent-steps 404 is never stored');
-    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh agent-steps 404 carries the proof');
+    assert.strictEqual(r.status, 200, 'a visible recording without agent steps is not missing');
+    assert.deepStrictEqual(JSON.parse(r.body), { task: null, stream_id: null, steps: [] });
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'the fresh empty agent-steps read is never stored');
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1', 'the fresh empty agent-steps read carries the proof');
     assert.deepStrictEqual(seenOpts.vod.at(-1) && seenOpts.vod.at(-1).headers, { 'x-ov-fresh-read': '1' }, 'the fresh agent-steps read bypasses the shared Media read');
+    r = await get('/api/vods/300/agent-steps', '203.0.113.8');
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual(JSON.parse(r.body), { task: null, stream_id: null, steps: [] });
+    assert.ok(!r.headers['x-ov-fresh-read']);
+    const missingSteps = await get('/api/vods/999999/agent-steps?fresh=1', '203.0.113.8');
+    assert.strictEqual(missingSteps.status, 404);
+    vodBacking.visibility = 'private'; vodBacking.is_public = 0;
+    const privateSteps = await get('/api/vods/300/agent-steps?fresh=1', '203.0.113.8');
+    assert.strictEqual(privateSteps.status, 404);
+    assert.strictEqual(privateSteps.body, missingSteps.body, 'private and missing VODs are indistinguishable');
+    vodBacking.visibility = 'public'; vodBacking.is_public = 1;
+
     r = await get('/api/rundown/e/424242', '203.0.113.9');
     assert.strictEqual(r.status, 404, 'no such episode');
     assert.ok(!r.headers['x-ov-fresh-read'], 'the normal Rundown read carries no proof');
     r = await get('/api/rundown/e/424242?fresh=1', '203.0.113.10');
     assert.strictEqual(r.status, 404, 'no such episode, fresh');
     assert.ok(!r.headers['x-ov-fresh-read'], 'no episode, no authority answer: the fresh Rundown 404 claims no proof (06:13)');
+    const missingEpisode = r.body;
+    // A source recording with no written episode has an empty answer, but a
+    // private recording or a failed authority read must never certify absence.
+    const emptyStream = Number((await db.createStream({ user_id: 3, title: 'Unwritten stream', category: 'Science', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run('UPDATE streams SET is_live = 0 WHERE id = ?', [emptyStream]);
+    await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 60, 302)", [emptyStream]);
+    emptyBacking = { ...vodBacking, id: 302, stream_id: emptyStream };
+    r = await get(`/api/rundown/e/${emptyStream}`, '203.0.113.10');
+    assert.strictEqual(r.status, 200);
+    const emptyEpisode = JSON.parse(r.body);
+    assert.deepStrictEqual([emptyEpisode.mine, emptyEpisode.episode, emptyEpisode.segments, emptyEpisode.more], [false, null, [], []]);
+    assert.strictEqual(emptyEpisode.stream.id, emptyStream);
+    assert.strictEqual(emptyEpisode.stream.user.username, 'alice', 'the browser can still render the stream shell');
+    assert.ok(!r.headers['x-ov-fresh-read']);
+    r = await get(`/api/rundown/e/${emptyStream}?fresh=1`, '203.0.113.10');
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual(JSON.parse(r.body), emptyEpisode);
+    assert.strictEqual(r.headers['x-ov-fresh-read'], '1');
+    assert.strictEqual(r.headers['cache-control'], 'no-store');
+    emptyBacking.visibility = 'private'; emptyBacking.is_public = 0;
+    for (const suffix of ['', '?fresh=1']) {
+        r = await get(`/api/rundown/e/${emptyStream}${suffix}`, '203.0.113.10');
+        assert.strictEqual(r.status, 404);
+        assert.strictEqual(r.body, missingEpisode, 'private and missing streams have identical bodies');
+        assert.ok(!r.headers['x-ov-fresh-read']);
+    }
+    emptyBacking.visibility = 'public'; emptyBacking.is_public = 1;
+    vodDown = true;
+    r = await get(`/api/rundown/e/${emptyStream}?fresh=1`, '203.0.113.10');
+    assert.strictEqual(r.status, 404, 'unavailable cannot prove an empty episode');
+    assert.ok(!r.headers['x-ov-fresh-read']);
+    vodDown = false;
+    emptyBacking.stream_id = emptyStream + 10000;
+    r = await get(`/api/rundown/e/${emptyStream}?fresh=1`, '203.0.113.10');
+    assert.strictEqual(r.status, 404, 'another source cannot prove absence for this stream');
+    assert.ok(!r.headers['x-ov-fresh-read']);
+    emptyBacking.stream_id = emptyStream;
+    await db.run('INSERT INTO arena_opt_outs (user_id) VALUES (?)', [3]);
+    r = await get(`/api/rundown/e/${emptyStream}?fresh=1`, '203.0.113.10');
+    assert.strictEqual(r.status, 404, 'opted out is not unwritten');
+    assert.strictEqual(r.body, missingEpisode);
+    await db.run('DELETE FROM arena_opt_outs WHERE user_id = ?', [3]);
+    await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, status, aired_at) VALUES (?, 3, 'Hidden write-up', 'hidden', '2026-10-26 11:00:00')", [emptyStream]);
+    r = await get(`/api/rundown/e/${emptyStream}?fresh=1`, '203.0.113.10');
+    assert.strictEqual(r.status, 404, 'hidden is not unwritten');
+    assert.strictEqual(r.body, missingEpisode);
+    assert.ok(!r.headers['x-ov-fresh-read']);
+    // An on-air stream with no recording and no episode is the N-1 fixture
+    // (/api/rundown/e/1). Keep the previous missing response; unlike an existing
+    // source recording, this stream cannot establish an empty episode.
+    const onAir = Number((await db.createStream({ user_id: 3, title: 'On air, unwritten', category: 'Science', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [onAir]);
+    for (const suffix of ['', '?fresh=1']) {
+        r = await get(`/api/rundown/e/${onAir}${suffix}`, '203.0.113.10');
+        assert.strictEqual(r.status, 404, 'no recording, no episode: preserve the N-1 missing answer');
+        assert.strictEqual(r.body, missingEpisode);
+        assert.ok(!r.headers['x-ov-fresh-read']);
+    }
+
     // Revocation after warming the 60 s recording cache (06:13): the normal read still
     // serves the warmed answer, the fresh read bypasses the cache and sees private.
     const epStream = Number((await db.createStream({ user_id: 3, title: 'Fresh episode', category: 'Science', protocol: 'rtmp' })).lastInsertRowid);

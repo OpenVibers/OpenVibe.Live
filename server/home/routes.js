@@ -20,6 +20,7 @@ const { videoUrl } = require('../web/video-url');
 const { render: renderDigest, selectTopics } = require('./digest');
 const rundownRead = require('../rundown/read');
 const featuredChat = require('./featured-chat');
+const { currentHeroFrame, isHeroFrameUrl } = require('../ai/moment-frames');
 
 const router = express.Router();
 const SLOGAN_INTERVAL_MS = 6 * 60 * 60 * 1000; // must match slogan-job INTERVAL_MS
@@ -112,7 +113,7 @@ function _pasteThumb(p) {
 }
 
 // Assemble the floating-collage media pool from every content type.
-async function heroMedia() {
+async function heroMedia(momentBatch) {
     const items = [];
     try {
         for (const s of require('../streaming/media-seen').withMedia(await db.getListedStreams() || []).slice(0, 8)) {
@@ -135,14 +136,12 @@ async function heroMedia() {
             });
         }
     } catch { /* */ }
-    // AI "crazy moments" — daily-rotated standout frames from the AI memory data, deep-linking
-    // to the exact VOD timestamp (populated by ai-moments-job). Only the picks that may show now (heroMomentPicks); this
-    // collage is kept for a while (heroPayload), so the answer checks its moments again when it is sent (_withLiveMoments).
-    try {
-        for (const m of await heroMomentPicks()) {
-            items.push({ kind: 'moment', title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), expires_in: m.expires_in });
-        }
-    } catch { /* */ }
+    // AI "crazy moments" (populated by ai-moments-job), deep-linking to the exact VOD timestamp: only the picks that may
+    // show now (heroMomentPicks). Cache the shuffle, never the moment's eligibility: this collage is kept for a while
+    // (heroPayload), so the answer checks its moments again when it is sent (_withLiveMoments). A collage card carries no
+    // credit: a name is shown only from a fresh public proof (heroMoments).
+    const moments = await momentBatch;
+    items.push(...moments.map(m => ({ ...momentCard(m), kind: 'moment' })));
     // The front page keeps its titles clean (owner, 2026-10-31: profanity is fine everywhere but the home page); an item
     // with a sweary title is simply not in the collage. Then shuffle for variety per request.
     const { frontPageOk } = require('./front-page-text');
@@ -178,6 +177,7 @@ async function publicMomentOwner(vodId, signal) {
  * stream ended, and at most 15 minutes past its last confirmation that the VOD and its paste are still up), whose channel
  * has not turned the AI off since (read now). A moment without freshUntil has no known age and is not shown. Each
  * carries expires_in (ms from `now`). Throws when the set or the opt-out cannot be read: its callers then show nothing.
+ * Not yet checked against the selected frame's current eligibility (heroMomentFrames).
  */
 async function heroMomentPicks({ now = Date.now() } = {}) {
     const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
@@ -191,6 +191,25 @@ async function heroMomentPicks({ now = Date.now() } = {}) {
         .filter(m => m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
+async function readHeroMoments({ now = Date.now() } = {}) {
+    try { return await heroMomentPicks({ now }); } catch { return []; }
+}
+
+function momentCard(m) {
+    return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0) };
+}
+// A verified moment as the collage's card (the same fields, without the credit).
+function momentCardOf({ title, thumbnail, href }) { return { title, thumbnail, href }; }
+
+// Verify the selected local JPEG at each handoff, even with a warm shell or pulse.
+// Legacy guarded or external image URLs keep their existing handling.
+async function heroMomentFrames({ now = Date.now() } = {}) {
+    const moments = await readHeroMoments({ now });
+    const current = await Promise.all(moments.map(m => !isHeroFrameUrl(m.thumbnail)
+        || currentHeroFrame({ db, media }, m.thumbnail, m.vodId, { timeoutMs: 750 }).then(Boolean, () => false)));
+    return moments.filter((_, i) => current[i]);
+}
+
 // Media's newest answer about each recording (vod id → { at, public }), `at` being when the ask that got it began. A Media
 // outage keeps showing a moment for at most HERO_PUBLIC_GRACE_MS after its last public answer, never longer: a recording
 // made private while Media cannot be asked still leaves the Home hero within 15 minutes. A recording never confirmed
@@ -200,13 +219,16 @@ const HERO_PUBLIC_GRACE_MS = 15 * 60_000;
 const _heroAnswers = new Map();
 
 /**
- * The stored picks that may be shown now (heroMomentPicks: the job's freshUntil, the channel's opt-out), each with its
+ * The stored picks that may be shown now (heroMomentPicks: the job's freshUntil, the channel's opt-out; heroMomentFrames:
+ * the selected frame still current), each with its
  * proof: `owner` is the recording's owner when Media says it is public at this instant, or undefined when Media could
  * not say and it was public within the grace. A recording that is private, link-only, people-only or gone (owner null)
  * drops out at once. One proof per recording.
  */
 async function heroShownMoments({ now = Date.now() } = {}) {
-    const list = await heroMomentPicks({ now });
+    // The picks that may show now (heroMomentPicks), whose selected frame is still current (heroMomentFrames, read
+    // through the exports so tests can stall it); then Media must confirm each recording public.
+    const list = await module.exports.heroMomentFrames({ now });
     const ids = [...new Set(list.map((m) => Number(m.vodId)))];
     const signal = AbortSignal.timeout(3000);
     const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
@@ -246,7 +268,7 @@ async function heroMoments() {
         return list.map((m) => {
             const owner = m.owner;
             const who = people?.get(owner);
-            return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0),
+            return { ...momentCard(m),
                 username: who?.username || null, display_name: who?.display_name || null,
                 ...(owner === undefined || !people ? { credit_status: 'unavailable' } : {}),
                 expires_in: Number(m.freshUntil) - sent };
@@ -306,6 +328,10 @@ const _seriesCache = new Map(); // `${metric}:${days}` → { at, data }
 router.get('/stats/series/:metric', async (req, res) => {
     const metric = String(req.params.metric);
     const days = Math.max(1, Math.min(365, parseInt(req.query.days, 10) || 30));
+    if (['vibes', 'supporters', 'vibesBought', 'subs'].includes(metric)
+        && !await require('../monetization/payments').open().catch(() => false)) {
+        return res.status(404).json({ error: 'This chart is unavailable while payments are closed' });
+    }
     const key = `${metric}:${days}`;
     const hit = _seriesCache.get(key);
     res.set('Cache-Control', 'public, max-age=120');
@@ -356,16 +382,38 @@ async function heroStats(timing) {
     // Media stats and the network coin ledger are independent upstream calls; they used to be awaited
     // one after the other, so a cold cache paid for both in sequence.
     a = Date.now();
-    const [, c, money] = await Promise.all([
+    const [, c, money, moneyOpen] = await Promise.all([
         lookups.withArchiveStats(stats).then(v => { mark('media_stats', a); return v; }),
         require('../monetization/wallet-client').networkCoinStats().then(v => { mark('coins', a); return v; }).catch(() => null),
         require('../monetization/billing-stats').counts().then(v => { mark('billing_stats', a); return v; }).catch(() => null),
+        // Whether OpenVibe is taking money at all, in Billing's own words (server/monetization/payments.js).
+        require('../monetization/payments').open().then(v => { mark('payments', a); return v; }).catch(() => false),
     ]);
     // Vibes bought and channel subscriptions: OpenVibe.Billing's counts (cached), empty when it does not answer.
     if (money) {
         stats.vibesBought = money.vibesBought;
         stats.activeSubs = money.activeSubs;
         stats.recent = { ...(stats.recent || {}), vibesBought: money.recent.vibesBought, subs: money.recent.subs };
+    }
+    // While Billing says payments are closed the board carries no money figure at all: a number that stands at
+    // zero, or a card that asks somebody to tip, would be false while nobody can pay. The four money numbers
+    // (tips, supporters, Vibes bought, subs) come back by themselves the day Billing says payments are open;
+    // a Billing that does not answer counts as closed.
+    stats.paymentsOpen = moneyOpen === true;
+    if (!stats.paymentsOpen) {
+        stats.vibesTipped = null;
+        stats.supporters = null;
+        stats.vibesBought = null;
+        stats.activeSubs = null;
+        stats.economySince = null;
+        const recent = { ...(stats.recent || {}) };
+        // Keep the old client's recent field shape while withholding money counts.
+        for (const key of ['vibes', 'supporters']) {
+            recent[key] = { d: null, w: null, m: null, pw: null };
+        }
+        recent.vibesBought = null;
+        recent.subs = null;
+        stats.recent = recent;
     }
     // Site-wide OpenCoins sit next to channel points on the board: one is the network-wide
     // currency people earn everywhere, the other is per-channel. The ledger lives on
@@ -440,7 +488,7 @@ router.get('/featured', async (req, res) => {
             } catch { stream.counts = null; }
         }
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
-        if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
+        if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: require('../streaming/offers').flvPath(pick) };
         else if (pick.protocol === 'jsmpeg') {
             // 12-23 (#1754 review): the relay's public address, as the channel page gets it (streaming/offers.js
             // endpointFor): the page's own host with the port is dropped behind a CDN. A stream the relay holds no channel
@@ -458,15 +506,11 @@ router.get('/featured', async (req, res) => {
             moment = featuredMoment(await db.getLatestStreamMemory(pick.id));
         } catch { /* */ }
         // The one-line "Now:" above the chat preview: the stream's short AI overview, else the Rundown topic
-        // its live desk is discussing now. A missing desk/topic never holds up the card.
+        // its live desk is discussing now, as the Rundown's on-air row reads it (rundown/read.js talkingNow: only a take
+        // everybody may see). A missing desk/topic never holds up the card.
         let topic = null;
         try {
-            const t = await db.get(`SELECT t.slug, t.title FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id
-                LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(g.stream_id AS text)
-                LEFT JOIN rundown_visibility v ON v.stream_id = g.stream_id
-                WHERE g.stream_id = ? AND g.status = 'live' AND t.status = 'live'
-                  AND COALESCE(sh.audience, ${require('../rundown/visibility').DEFAULT_SQL('g.user_id')}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
-                ORDER BY g.start_sec DESC, g.id DESC LIMIT 1`, [pick.id]);
+            const t = ((await rundownRead.talkingNow([pick.id])).get(Number(pick.id)) || {}).topic;
             if (t && t.title) topic = { slug: t.slug || null, title: String(t.title).slice(0, 160) };
         } catch { /* no Rundown topic is fine */ }
         const overviewShort = String(pick.ai_overview_short || '').trim();
@@ -537,7 +581,9 @@ router.get('/stats-live', async (req, res) => {
         const freshChat = req.query.chat === 'fresh';
         res.set('Cache-Control', freshChat ? 'no-store' : 'public, max-age=5');
         const counts = freshChat ? require('../chat/chat-reads').homeCounts() : null;
-        if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json({ ..._liveStats.data, ...await counts });
+        // The board turns between live and quiet on this poll: the quiet panel's facts ride along (quiet-now.js).
+        const quiet = require('./quiet-now').current();
+        if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json({ ..._liveStats.data, ...await counts, quiet: await quiet });
         const s = { ...await db.getHomeStats() };
         try {
             const vt = require('../streaming/viewer-totals');
@@ -568,7 +614,7 @@ router.get('/stats-live', async (req, res) => {
             },
         };
         _liveStats = { at: Date.now(), data };
-        res.json({ ...data, ...await counts });
+        res.json({ ...data, ...await counts, quiet: await quiet });
     } catch (err) {
         res.status(500).json({ error: 'stats unavailable' });
     }
@@ -577,14 +623,18 @@ router.get('/stats-live', async (req, res) => {
 async function buildHero(timing) {
     const t0 = Date.now();
     // The stats and the media pool do not depend on each other either.
-    const [stats, mediaItems] = await Promise.all([
+    const momentBatch = readHeroMoments();
+    const [stats, mediaItems, moments] = await Promise.all([
         heroStats(timing),
-        (async () => { const a = Date.now(); const v = await heroMedia(); if (timing) timing.media_pool = Date.now() - a; return v; })(),
+        (async () => { const a = Date.now(); const v = await heroMedia(momentBatch); if (timing) timing.media_pool = Date.now() - a; return v; })(),
+        momentBatch.then(rows => rows.map(momentCard)),
     ]);
     let a = Date.now();
     // 24h viewer trend for the hero sparkline (sampled every 5 min by the sampler).
     try { stats.viewerTrend = await db.getViewerTrend(24, 48); } catch { stats.viewerTrend = []; }
-    const payload = { stats, media: mediaItems };   // the moments are read when the answer is sent (_withLiveMoments)
+    // The moments are read when the answer is sent (_withLiveMoments); `moments` is only the batch this collage was
+    // built from (its cards, no credit), so a new batch can take the old cards' places (GET /hero).
+    const payload = { stats, media: mediaItems, moments };
     if (timing) { timing.local = Date.now() - a; timing.total = Date.now() - t0; }
     return payload;
 }
@@ -611,11 +661,26 @@ router.get('/hero', async (req, res) => {
         res.set('Cache-Control', 'no-store');
         // An older client still expects numeric Chat fields during mixed-version deploys.
         const counts = req.query.chat === 'fresh' ? require('../chat/chat-reads').homeCounts() : null;
-        const [hit, slogans, chatCounts, moments] = await Promise.all([heroPayload(), heroSlogans(), counts, heroMoments()]);
+        // "Right now" with nobody live is read for each answer (quiet-now.js keeps it 15 s), not with the kept payload.
+        const [hit, slogans, chatCounts, moments, quiet] = await Promise.all([heroPayload(), heroSlogans(), counts, heroMoments(), require('./quiet-now').current()]);
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
-        const stats = { ...hit.payload.stats, ...chatCounts };
-        res.json({ ..._withLiveMoments(hit.payload, moments), stats, slogans });
+        const stats = { ...hit.payload.stats, ...chatCounts, quiet };
+        const old = hit.payload;
+        let media = old.media;
+        // A cached collage may contain a pointer retired by a new moment batch. Keep the
+        // other cached cards and do not reshuffle on an unchanged batch.
+        const cards = moments.map(momentCardOf);
+        if (JSON.stringify(cards) !== JSON.stringify(old.moments)) {
+            const first = media.findIndex(item => item.kind === 'moment');
+            media = media.filter(item => item.kind !== 'moment');
+            media.splice(first < 0 ? Math.max(0, media.length - cards.length) : first,
+                0, ...cards.map(item => ({ ...item, kind: 'moment' })));
+            media = media.slice(0, 28);
+        }
+        // Then only the moments shown now, each with its expires_in from this answer (_withLiveMoments): one dropped
+        // since the collage was built leaves it too.
+        res.json({ ..._withLiveMoments({ ...old, media }, moments), stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });
@@ -664,7 +729,7 @@ router.get('/star', async (req, res) => {
                 pick: await (async () => {
                     try {
                         const p = await require('./star-job').loadPick();
-                        if (p && String(p.username || '').toLowerCase() === user.username.toLowerCase()) return { headline: p.headline || null, reason: p.reason || null, picked_at: p.picked_at || null, next_at: p.next_at || null, by: p.by || null };
+                        if (p && String(p.username || '').toLowerCase() === user.username.toLowerCase()) return { ...require('./star-job').shownLine(p), picked_at: p.picked_at || null, next_at: p.next_at || null, by: p.by || null };
                     } catch { /* */ }
                     return null;
                 })(),
@@ -940,15 +1005,21 @@ router.get('/digest', optionalAuth, async (req, res) => {
             // the videos of the first three.
             const ids = streamed.map((r) => r.user_id);
             const [recaps, vods] = await Promise.all([
-                db.all(`SELECT r.user_id, r.stream_id FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
-                    WHERE r.user_id IN (${ids.map(() => '?').join(', ')}) AND s.started_at >= ? ORDER BY r.user_id, r.created_at DESC LIMIT 200`, [...ids, sinceSql]).catch(() => []),
+                // At most 12 a streamer: one channel with hundreds in the window (an agent's) must not crowd out the rest.
+                db.all(`SELECT user_id, stream_id FROM (SELECT r.user_id, r.stream_id, r.created_at,
+                    ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY r.created_at DESC, r.stream_id DESC) AS n
+                    FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+                    WHERE r.user_id IN (${ids.map(() => '?').join(', ')}) AND s.started_at >= ?) x
+                    WHERE n <= 12 ORDER BY user_id, created_at DESC, stream_id DESC`, [...ids, sinceSql]).catch(() => []),
                 require('../media-proxy/lookups').publicVodsForStreams(streamed.slice(0, 3).map((r) => r.last_stream_id), { budgetMs: 900 }),
             ]);
-            // Each streamer's newest report a stranger may read (recap.shownToEveryone), newest first.
+            // Each streamer's newest report a stranger may read (recap.shownToEveryone), newest first. That asks
+            // OpenVibe.Media (up to 5 s a page), so it gets the budget the videos have: a streamer not answered by then
+            // gets no link this time.
             const { everyoneOnly } = require('../recap/recap');
             const recapOf = new Map();
             await Promise.all(ids.map(async (id) => {
-                const [first] = await everyoneOnly((recaps || []).filter((x) => Number(x.user_id) === Number(id)).slice(0, 12), 1);
+                const [first] = await everyoneOnly((recaps || []).filter((x) => Number(x.user_id) === Number(id)).slice(0, 12), 1, { budgetMs: 900 });
                 if (first) recapOf.set(Number(id), first.stream_id);
             }));
             for (const r of streamed) {
@@ -1037,9 +1108,10 @@ router.get('/discover', optionalAuth, async (req, res) => {
         try { recaps = await require('../recap/recap').listRecentRecaps(6, exclude); } catch { recaps = []; }
         let star = null;
         try {
-            const pick = await require('./star-job').loadPick();
+            const starJob = require('./star-job');
+            const pick = await starJob.loadPick();
             const su = pick && pick.username ? await db.getUserByUsername(pick.username) : null;
-            if (su && su.id !== exclude) star = { username: su.username, display_name: su.display_name || su.username, avatar_url: su.avatar_url || null, profile_color: su.profile_color || null, headline: pick.headline || null, reason: pick.reason || null, live: live.some(l => l.user_id === su.id) };
+            if (su && su.id !== exclude) star = { username: su.username, display_name: su.display_name || su.username, avatar_url: su.avatar_url || null, profile_color: su.profile_color || null, ...starJob.shownLine(pick), live: live.some(l => l.user_id === su.id) };
         } catch { star = null; }
         let similar = [];
         try {
@@ -1112,6 +1184,7 @@ module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
+module.exports.heroMomentFrames = heroMomentFrames;
 module.exports.heroFrames = heroFrames;
 module.exports.heroShownMoments = heroShownMoments;
 module.exports._heroAnswers = _heroAnswers;

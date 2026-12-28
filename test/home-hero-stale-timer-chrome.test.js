@@ -45,7 +45,7 @@ const SEED = `(async () => {
         // Capture the actual scheduled quip callback. The production timer and
         // its guard still run; drive exactly one active tick instead of wall time.
         await p.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
-        await captureTimer(p, { kind: 'interval', name: 'rotateHeroCopy', period: 5000 });
+        await captureTimer(p, { kind: 'interval', name: 'rotateHeroCopy', period: 6800 });
         await gotoReady(p, srv.base + '/');
         await h.eventually(async () => {
             const state = await p.evaluate(`(() => {

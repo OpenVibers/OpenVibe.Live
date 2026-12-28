@@ -176,7 +176,16 @@ async function remind(id, subject) {
     // invitation; the answer is the same 404 as a missing one).
     if (row.visibility !== 'public' || Date.parse(service.iso(row.starts_at)) > Date.now() + AHEAD_MS) throw new ScheduleError(404, 'schedule_not_found', 'No such schedule');
     if (row.state !== 'scheduled' || Date.parse(service.iso(row.starts_at)) < Date.now()) throw new ScheduleError(409, 'schedule_over', 'This schedule has already started or ended');
-    await db.run('INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES (?, ?) ON CONFLICT (schedule_id, subject_id) DO NOTHING', [id, subject]);
+    // Only while the subject is still linked here: the route read it before these awaits, and an account deletion may
+    // have erased the person since. The lock orders this write against that deletion (server/auth/account-data.js):
+    // it waits for the deletion and finds no link, or the deletion waits for it and then erases this row.
+    await db.run(
+        `INSERT INTO agent_schedule_reminders (schedule_id, subject_id)
+         SELECT ?, ? WHERE EXISTS (SELECT 1 FROM linked_accounts WHERE service = 'network' AND subject_id = ? FOR KEY SHARE)
+         ON CONFLICT (schedule_id, subject_id) DO NOTHING`, [id, subject, subject]);
+    if (!(await db.get('SELECT 1 AS ok FROM agent_schedule_reminders WHERE schedule_id = ? AND subject_id = ?', [id, subject]))) {
+        throw new ScheduleError(409, 'no_subject', 'This account has no OpenVibe subject yet; sign in again');
+    }
     const n = Number((await db.get('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE schedule_id = ?', [id]))?.n || 0);
     return { reminders: n, reminded: true };
 }

@@ -46,6 +46,7 @@ function phone({ staleIds = false } = {}) {
         setTimeout, clearTimeout, console, localStorage: { getItem: () => null, setItem() {} }, document: { addEventListener() {} } });
     ctx.window = ctx;
     vm.runInContext(core, ctx);
+    ctx._bcSoundWishes = () => ({ autoGainControl: false, echoCancellation: false, noiseSuppression: false });   // broadcast.js
     vm.runInContext(setup, ctx);
     ctx._glCaptureSetup();
     return { ctx, calls };

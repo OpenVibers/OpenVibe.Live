@@ -734,7 +734,7 @@ button{font:inherit}
       </div>
       <div class="info">
         <div class="title">${esc(s.title||"Untitled stream")}</div>
-        <div class="meta">${esc("@" + (s.username||s.display_name||"OpenVibe.Live"))}</div>
+        <div class="meta">${esc("@" + (s.display_name||s.username||"OpenVibe.Live"))}</div>
       </div>
     </a>`;
   }
@@ -897,7 +897,7 @@ button{font:inherit}
       el.className="msg";
       const plat=String(m.source_platform||"").toLowerCase();
       const isRelay=!!m.source_platform;
-      const isAnon=!!m.anon_id && !m.user_id;
+      const isAnon=OpenVibeChat.isGuestLine(m);
       const kind=isRelay?"relay":(isAnon?"anon":"user");
       const uname=String(m.core_username||m.username||"").replace(/^@/,"");
       // Strip any "[Platform]" prefix from relay display names — the FA badge shows the platform.

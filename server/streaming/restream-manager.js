@@ -23,6 +23,12 @@ const path = require('path');
 const os = require('os');
 const config = require('../config');
 const restreamIssues = require('./restream-issues');
+const { timestamp, viewerCount, isCurrent, latestMeasurement } = require('./viewer-measurement');
+
+const VIEWER_CACHE_MS = 180000;
+const YOUTUBE_POLL_MS = 300000;
+const YOUTUBE_SEARCH_MIN_MS = 600000;
+const YOUTUBE_SEARCH_MAX_MS = 3600000;
 
 const RESTART_BASE_DELAY = 5000;
 const RESTART_MAX_DELAY = 120000;          // 2 min cap (was 60s — too aggressive for persistent outages)
@@ -157,6 +163,10 @@ class RestreamManager extends EventEmitter {
         this._sfuListenerBound = false;
         /** @type {Map<number, { count: number|null, fetchedAt: number }>} destId → cached viewer count */
         this._viewerCountCache = new Map();
+        this._viewerSessions = new WeakMap();
+        this._stoppedViewerOutputs = new Map(); // stream:destination → explicit stop; no keys or tokens
+        this._nextViewerGeneration = 0;  // generation labels, not restream sessions or credentials
+        this._ytLastPoll = new Map();
         this._viewerPollTimer = null;
         /** Twitch Helix App Access Token cache */
         this._twitchToken = null;
@@ -601,6 +611,15 @@ class RestreamManager extends EventEmitter {
         // refresh the ingest URL + stream key from the platform right now so we
         // never push with a stale key — and, for YouTube, spin up the broadcast
         // that makes it actually go live.
+        const stoppedOutput = this._stoppedViewerOutputs.get(key);
+        // An explicit Stop/Start requires a new upstream broadcast, unlike an automatic FFmpeg
+        // retry, which keeps this same session. Capture the floor before YouTube's OAuth setup.
+        const viewerReplacement = stoppedOutput && { at: Date.now(), previous: stoppedOutput.previous };
+        // Helix timestamps have whole-second precision. With a known prior broadcast ID
+        // the replacement can start in this same clock second without reusing that ID.
+        if (viewerReplacement?.previous?.id && destination.platform === 'twitch') {
+            viewerReplacement.at = Math.floor(viewerReplacement.at / 1000) * 1000;
+        }
         destination = await this._refreshDestFromConnection(destination, streamId, token);
         // Stop or End while the ingest was being prepared: nothing may start for it now.
         if (token.cancelled) {
@@ -625,11 +644,13 @@ class RestreamManager extends EventEmitter {
             startedAt: null,
             restartAttempts: 0,
             restartDelay: RESTART_BASE_DELAY,
+            viewerReplacement,
             restartTimer: null,
             stableTimer: null,
             lastError: null,
             dataTapCleanup: null,
         };
+        this.clearDestinationViewerCount(destination.id, null, { keepSubtotal: !(viewerReplacement && destination.platform === 'twitch') });
         this._newAttempt(session);
         this.sessions.set(key, session);
         this.emit('status-change', { streamId, destId: destination.id, status: 'starting', attempt: session.attempt });
@@ -1549,6 +1570,12 @@ class RestreamManager extends EventEmitter {
             return;
         }
 
+        if (['kick', 'youtube', 'twitch'].includes(session.destination?.platform)) {
+            const last = this._viewerCountCache.get(destId)?.provider;
+            const previous = last && Number(last.streamId) === Number(streamId)
+                ? { id: last.id, start: last.start } : session.viewerReplacement?.previous;
+            this._stoppedViewerOutputs.set(key, { streamId, previous });
+        }
         session.status = 'stopped';
         this._killProcess(session);
         this._cleanup(key);
@@ -1559,6 +1586,9 @@ class RestreamManager extends EventEmitter {
      * Stop all restreams for a stream.
      */
     stopAllForStream(streamId) {
+        for (const [key, stop] of this._stoppedViewerOutputs) {
+            if (Number(stop.streamId) === Number(streamId)) this._stoppedViewerOutputs.delete(key);
+        }
         // The stream ended: starts still preparing for it, and any auto-start or resume still walking its
         // destinations, start nothing more; nor does a Start request still on its way to startRestream.
         if (this._openTickets > 0) this._streamEnds.set(Number(streamId), ++this._actionSeq);
@@ -1576,7 +1606,11 @@ class RestreamManager extends EventEmitter {
                 stopped.push(key);
             }
         }
-        for (const key of stopped) this.sessions.delete(key);
+        for (const key of stopped) {
+            const session = this.sessions.get(key);
+            if (session) this.clearDestinationViewerCount(session.destId, session.streamId, { keepSubtotal: true });
+            this.sessions.delete(key);
+        }
         if (stopped.length > 0 || cancelled > 0) {
             console.log(`[Restream] Stopped ${stopped.length} restream(s) for stream ${streamId}${cancelled ? `, cancelled ${cancelled} starting` : ''}`);
             this.emit('status-change', { streamId, destId: null, status: 'idle' });
@@ -1638,6 +1672,7 @@ class RestreamManager extends EventEmitter {
         const session = this.sessions.get(key);
         if (session) {
             this._killProcess(session);
+            this.clearDestinationViewerCount(session.destId, session.streamId, { keepSubtotal: true });
         }
         this.sessions.delete(key);
     }
@@ -1650,7 +1685,7 @@ class RestreamManager extends EventEmitter {
      */
     getCachedViewerCount(destId) {
         const cached = this._viewerCountCache.get(destId);
-        if (!cached || Date.now() - cached.fetchedAt > 180000) return null;
+        if (!cached || Date.now() - cached.fetchedAt > VIEWER_CACHE_MS) return null;
         return cached.count;
     }
 
@@ -1660,7 +1695,7 @@ class RestreamManager extends EventEmitter {
      */
     isPlatformLive(destId, { since = null } = {}) {
         const cached = this._viewerCountCache.get(destId);
-        if (!cached || Date.now() - cached.fetchedAt > 180000) return null;
+        if (!cached || Date.now() - cached.fetchedAt > VIEWER_CACHE_MS) return null;
         // A platform answer read before `since` (the current attempt's confirmation) is about an earlier run: it says
         // nothing about this one (nor does one read in the same millisecond). A throttled poll keeps `fetchedAt` fresh,
         // never `liveSampledAt`.
@@ -1669,19 +1704,99 @@ class RestreamManager extends EventEmitter {
         return null;
     }
 
+    _viewerGeneration(session) {
+        if (!session) return null;
+        if (!this._viewerSessions.has(session)) this._viewerSessions.set(session, ++this._nextViewerGeneration);
+        return this._viewerSessions.get(session);
+    }
+
+    clearDestinationViewerCount(destId, streamId = null, { keepSubtotal = false } = {}) {
+        for (const session of this.sessions.values()) {
+            if (Number(session.destId) === Number(destId)
+                && (streamId == null || Number(session.streamId) === Number(streamId))) this._viewerSessions.delete(session);
+        }
+        const entry = this._viewerCountCache.get(destId);
+        if (streamId == null || Number(entry?.measurement?.streamId) === Number(streamId)) {
+            if (keepSubtotal && entry) {
+                const { count, fetchedAt, platformLive } = entry;
+                this._viewerCountCache.set(destId, { count, fetchedAt, platformLive });
+            } else this._viewerCountCache.delete(destId);
+        }
+        const poll = this._ytLastPoll.get(destId);
+        if (streamId == null || Number(poll?.streamId) === Number(streamId)) this._ytLastPoll.delete(destId);
+    }
+
     /**
-     * Set viewer count from an external source (e.g. broadcaster client-side polling).
+     * Set the number and its proof together; a late provider response cannot replace the
+     * number independently of its evidence. Browser/legacy values are never proof on their own.
      */
-    setViewerCount(destId, count, platformLive) {
+    setViewerCount(destId, count, platformLive, sample, { keepLegacy = false, liveSampledAt = null } = {}) {
         const existing = this._viewerCountCache.get(destId);
+        if (sample && latestMeasurement(existing?.measurement, sample) !== sample) return false;
+        const key = sample && this._key(sample.streamId, destId);
+        const session = key && this.sessions.get(key);
+        if (sample?.providerRequired) {
+            if (!session && (this._stoppedViewerOutputs.has(key)
+                || [...this.sessions.values()].some((s) => Number(s.destId) === Number(destId) && s.status !== 'stopped'))) return false;
+            // The relay chat connection can outlive a manual output stop. Bind its evidence to
+            // the output that owns this stream/destination, not to that long-lived socket alone.
+            if (session) sample = { ...sample, sessionKey: key, generation: this._viewerGeneration(session) };
+        }
+        let provider = existing?.provider;
+        let providerStart = timestamp(sample?.providerStart);
+        if (sample && provider && (Number(provider.streamId) !== Number(sample.streamId) || provider.destination !== sample.destination)) provider = null;
+        if (sample?.providerRequired) {
+            // Only a relay event already bound to this provider broadcast may omit its start.
+            // A stop can never create or replace that binding.
+            const sameProvider = !!sample.providerId && provider && String(sample.providerId) === provider.id;
+            if (!Number.isFinite(providerStart) && sameProvider) {
+                providerStart = provider.start;
+                sample = { ...sample, providerStart };
+            }
+            const broadcastStart = timestamp(sample.broadcastStartedAt);
+            if (!sample.providerId || !Number.isFinite(providerStart)
+                || providerStart > (sample.observedAt ?? sample.sampledAt)
+                || (Number.isFinite(broadcastStart) ? providerStart < broadcastStart : !sameProvider)
+                || (sample.platformLive === false && (!sameProvider || providerStart !== provider.start))) return false;
+        }
+        if (sample && session?.destination?.platform === 'kick' && session.viewerReplacement
+            && (!this._belongsToReplacement(session.viewerReplacement, sample, providerStart)
+                || providerStart > (sample.observedAt ?? sample.sampledAt)
+                || (sample.platformLive === false && providerStart !== provider?.start))) return false;
+        if (sample?.providerId && Number.isFinite(providerStart) && providerStart <= (sample.observedAt ?? sample.sampledAt)
+            && typeof sample.platformLive === 'boolean') {
+            // A Kick bridge can see a new upstream broadcast while its OpenVibe stream is unchanged.
+            // Keep the most recent identifiable broadcast even through incomplete samples.
+            // Kick's official response can identify a broadcast only by its start. Once the
+            // relay names that same dated broadcast, retain the explicit ID for later sparse events.
+            const sameStart = provider?.start === providerStart;
+            const datedAlias = sameStart && (provider.idFromStart || sample.providerIdFromStart);
+            if (provider && (providerStart < provider.start || (sameStart
+                && ((!datedAlias && String(sample.providerId) !== provider.id) || (provider.ended && sample.platformLive))))) return false;
+            const keepExplicit = datedAlias && !provider.idFromStart;
+            provider = { id: keepExplicit ? provider.id : String(sample.providerId), start: providerStart,
+                idFromStart: !keepExplicit && !!sample.providerIdFromStart, ended: !sample.platformLive,
+                streamId: sample.streamId, destination: sample.destination };
+        }
         const now = Date.now();
         this._viewerCountCache.set(destId, {
-            count,
-            fetchedAt: now,
+            count: keepLegacy ? existing?.count ?? null : viewerCount(count) ?? count,
+            fetchedAt: keepLegacy ? existing?.fetchedAt ?? now : now,
+            measurement: sample || existing?.measurement,
             // Preserve existing platformLive (and when it was read) if not explicitly provided
-            platformLive: platformLive != null ? platformLive : (existing?.platformLive ?? null),
-            liveSampledAt: platformLive != null ? now : (existing?.liveSampledAt ?? null),
+            platformLive: platformLive ?? existing?.platformLive ?? null,
+            liveSampledAt: platformLive != null ? liveSampledAt ?? now : (existing?.liveSampledAt ?? null),
+            provider,
         });
+        return true;
+    }
+
+    _belongsToReplacement(replacement, reading, start) {
+        if (!replacement) return true;
+        if (!reading?.providerId || !Number.isFinite(start) || start < replacement.at) return false;
+        const previous = replacement.previous;
+        if (previous && (String(reading.providerId) === previous.id || start === previous.start)) return false;
+        return true;
     }
 
     /**
@@ -1691,7 +1806,7 @@ class RestreamManager extends EventEmitter {
      * counts only its own destinations and no slot (a legacy session) counts only the
      * unbound ones, so one slot's platform viewers never show on another.
      */
-    async getExternalViewerCountsForUser(userId, managedStreamId = null) {
+    async getExternalViewerCountsForUser(userId, managedStreamId = null, stream = null) {
         const db = require('../db/database');
         const { placeUrl } = require('./viewer-places');
         const dests = await db.getRestreamDestinationsForSlot(userId, managedStreamId || null) || [];
@@ -1700,25 +1815,49 @@ class RestreamManager extends EventEmitter {
         let complete = true;
         for (const d of dests) {
             if (!d.enabled) continue;
-            const count = this.getCachedViewerCount(d.id);
+            const rawCount = this.getCachedViewerCount(d.id);
+            const count = viewerCount(rawCount) ?? (Number.isFinite(rawCount) ? rawCount : null);
             const platformLive = this.isPlatformLive(d.id);
             const place = { platform: d.platform, name: d.name || d.platform, destId: d.id, url: placeUrl(d.platform, d.channel_url) };
-            if (count != null && platformLive !== false) {
+            const countIncluded = count != null && platformLive !== false;
+            const liveWithoutCount = platformLive === true || (platformLive == null && this._restreamLiveTo(d.id));
+            if (stream) {
+                const expected = this._restreamLiveTo(d.id, stream.id);
+                if (expected || countIncluded || liveWithoutCount) {
+                    const sample = this._viewerCountCache.get(d.id)?.measurement;
+                    const maxAge = d.platform === 'youtube' ? YOUTUBE_POLL_MS + 60000 : VIEWER_CACHE_MS;
+                    const currentSession = !sample?.sessionKey || this._viewerGeneration(this.sessions.get(sample.sessionKey)) === sample.generation;
+                    const currentDestination = !!d.channel_url && d.channel_url === sample?.destination;
+                    const providerStart = timestamp(sample?.providerStart);
+                    const belongs = !!sample?.providerId && providerStart >= timestamp(stream.started_at)
+                        && providerStart <= (sample.observedAt ?? sample.sampledAt);
+                    const measured = currentSession && currentDestination && isCurrent(sample, stream, maxAge) && (sample.platformLive === false
+                        ? !countIncluded && (!sample.providerRequired || belongs)
+                        : sample.platformLive === true && belongs && countIncluded
+                            && viewerCount(sample.count) != null && viewerCount(sample.count) === count);
+                    if (!measured) complete = false;
+                }
+            }
+            if (countIncluded) {
                 // A restream nobody watches yet is 0 there, not "no count".
                 breakdown.push({ ...place, count });
                 total += count;
-            } else if (platformLive === true || (platformLive == null && this._restreamLiveTo(d.id))) {
+            } else if (liveWithoutCount) {
                 // Live on the platform, which gives no viewer count (YouTube without an API key, Kick without OAuth).
                 breakdown.push({ ...place, count: null });
-                complete = false;
+                if (!stream) complete = false;
             }
         }
         return { total, breakdown, complete };
     }
 
     /** Whether a restream session to this destination is sending now. */
-    _restreamLiveTo(destId) {
-        for (const [, s] of this.sessions) if (s.destId === destId && s.status === 'live') return true;
+    _restreamLiveTo(destId, streamId) {
+        for (const s of this.sessions.values()) {
+            if (s.destId !== destId) continue;
+            if (streamId == null && s.status === 'live') return true;
+            if (Number(s.streamId) === Number(streamId) && (s.status === 'live' || s.status === 'starting')) return true;
+        }
         return false;
     }
 
@@ -1760,11 +1899,11 @@ class RestreamManager extends EventEmitter {
     async _pollViewerCounts() {
         const db = require('../db/database');
         const chatRelayService = require('../integrations/chat-relay-service');
-        const activeDests = new Set();
+        const activeDests = new Map();
 
         for (const [, session] of this.sessions) {
             if (session.status === 'live' || session.status === 'starting') {
-                activeDests.add(session.destId);
+                activeDests.set(session.destId, session);
                 // Self-heal: a destination with a currently-live restream must never show a failure
                 // cooldown. Clears any stale "paused" state left by an earlier transient blip.
                 if (session.status === 'live') {
@@ -1778,20 +1917,24 @@ class RestreamManager extends EventEmitter {
         const pollCfg = await this.getViewerPollingConfig();
 
         // Get destination details from DB
-        for (const destId of activeDests) {
-            // When this destination's platform was asked: the answer describes the platform at that moment, so it
-            // cannot speak for an attempt confirmed while the request was out (see isPlatformLive's `since`).
-            const sampledAt = Date.now();
+        for (const [destId, session] of activeDests) {
             try {
+                const generation = this._viewerGeneration(session);
+                const ownsReading = () => this.sessions.get(session.key) === session
+                    && ['live', 'starting'].includes(session.status) && this._viewerGeneration(session) === generation;
                 const dest = await db.getRestreamDestinationById(destId);
-                if (!dest?.channel_url) continue;
-
+                if (!dest?.channel_url || dest.enabled === 0 || dest.enabled === false || !ownsReading()) continue;
+                const { channel_url: channelUrl, platform, managed_stream_id: slotId, user_id: userId } = dest;
+                // When this destination's platform was asked: the answer describes the platform at that moment, so it
+                // cannot speak for an attempt confirmed while the request was out (see isPlatformLive's `since`).
+                const sampledAt = Date.now();
+                let result;
                 let count = null;
                 let platformLive = null;
                 if (dest.platform === 'kick') {
                     // Primary: Kick official API (requires client_id + client_secret)
                     if (pollCfg.kick.serverFetchEnabled) {
-                        const result = await this._fetchKickViewerCount(dest.channel_url);
+                        result = await this._fetchKickViewerCount(dest.channel_url);
                         if (result != null) {
                             count = result.count;
                             platformLive = result.platformLive;
@@ -1799,13 +1942,25 @@ class RestreamManager extends EventEmitter {
                     }
                     // Fallback: chat relay Pusher viewer count
                     if (count == null) {
-                        count = chatRelayService.getViewerCount(destId);
-                        platformLive = chatRelayService.getPlatformLive(destId);
+                        count = chatRelayService.getViewerCount(destId, session.streamId, channelUrl);
+                        platformLive = chatRelayService.getPlatformLive(destId, session.streamId, channelUrl);
                         if (count != null && platformLive == null) platformLive = true;
                     }
                 } else if (dest.platform === 'twitch') {
                     // Twitch Helix API — returns { count, platformLive }
-                    const result = await this._fetchTwitchViewerCount(dest.channel_url);
+                    result = await this._fetchTwitchViewerCount(dest.channel_url);
+                    if (session.viewerReplacement) {
+                        const start = timestamp(result?.providerStart);
+                        const existing = this._viewerCountCache.get(destId)?.provider;
+                        // Only the replacement's first identified broadcast may establish proof.
+                        // Helix's ordinary empty response can confirm the channel going offline
+                        // once that broadcast is known, but not offer a zero while it is unbound.
+                        const confirmedOffline = !result?.providerId && result?.measuredLive === false
+                            && existing?.streamId === session.streamId && existing.destination === channelUrl
+                            && this._belongsToReplacement(session.viewerReplacement, { providerId: existing.id }, existing.start);
+                        if (!confirmedOffline && (!this._belongsToReplacement(session.viewerReplacement, result, start)
+                            || start > Date.now() || result?.platformLive !== true || viewerCount(result?.count) == null)) continue;
+                    }
                     if (result != null) {
                         count = result.count;
                         platformLive = result.platformLive;
@@ -1814,11 +1969,12 @@ class RestreamManager extends EventEmitter {
                     // YouTube API quota is precious (10k units/day). Poll at most every
                     // 5 min per destination; between polls the cached count persists.
                     if (pollCfg.youtube.serverFetchEnabled) {
-                        this._ytLastPoll = this._ytLastPoll || new Map();
-                        const YT_POLL_MS = 5 * 60 * 1000;
-                        if (Date.now() - (this._ytLastPoll.get(destId) || 0) >= YT_POLL_MS) {
-                            this._ytLastPoll.set(destId, Date.now());
-                            const result = await this._fetchYouTubeViewerCount(dest.channel_url);
+                        const lastPoll = this._ytLastPoll.get(destId);
+                        if (lastPoll?.generation !== generation || lastPoll.destination !== dest.channel_url || sampledAt - lastPoll.at >= YOUTUBE_POLL_MS) {
+                            this._ytLastPoll.set(destId, { generation, streamId: session.streamId, destination: dest.channel_url, at: sampledAt });
+                            const stream = await db.getStreamById(session.streamId);
+                            if (!ownsReading()) continue;
+                            result = await this._fetchYouTubeViewerCount(channelUrl, session.streamId, stream?.started_at, generation, session.viewerReplacement);
                             if (result != null) {
                                 count = result.count;
                                 platformLive = result.platformLive;
@@ -1832,32 +1988,52 @@ class RestreamManager extends EventEmitter {
                     }
                 }
 
-                // Update cache with count AND platform live status
-                const now = Date.now();
+                // A settings edit can leave a session running. Check both its generation
+                // (including a move away and back) and the current saved configuration.
+                if (!ownsReading()) continue;
+                const current = await db.getRestreamDestinationById(destId);
+                if (!ownsReading() || !current || current.enabled === 0 || current.enabled === false
+                    || current.channel_url !== channelUrl || current.platform !== platform
+                    || current.managed_stream_id !== slotId || current.user_id !== userId) continue;
+                const existing = this._viewerCountCache.get(destId);
+                const saved = existing?.measurement;
+                // An old relay subtotal cannot replace a more recent official or Pusher reading.
+                // Once its evidence expires the fallback number can still be shown, unverified.
+                if (platform === 'kick' && result == null && saved?.streamId === session.streamId
+                    && saved.destination === channelUrl && Date.now() - saved.sampledAt <= VIEWER_CACHE_MS
+                    && (saved.platformLive === false || (saved.platformLive === true && viewerCount(saved.count) != null
+                        && viewerCount(saved.count) === viewerCount(existing.count)))) continue;
+                // Kick's relay records measurements on arrival. Reading its retained value adds no evidence.
+                const sample = result !== undefined && !result?.retained && (dest.platform !== 'kick' || result != null) ? {
+                    streamId: session.streamId,
+                    sampledAt,
+                    observedAt: Date.now(),
+                    sessionKey: session.key,
+                    generation,
+                    destination: dest.channel_url,
+                    providerId: result?.providerId,
+                    providerIdFromStart: result?.providerIdFromStart,
+                    providerStart: result?.providerStart,
+                    count: result && (Object.hasOwn(result, 'measuredCount') ? result.measuredCount : result.count),
+                    platformLive: result && (Object.hasOwn(result, 'measuredLive') ? result.measuredLive : result.platformLive),
+                } : null;
                 if (count != null || platformLive != null) {
-                    const existing = this._viewerCountCache.get(destId);
-                    this._viewerCountCache.set(destId, {
-                        count: count ?? existing?.count ?? null,
-                        fetchedAt: now,
-                        platformLive,
-                        liveSampledAt: sampledAt,
-                    });
-                } else {
-                    // If there's no existing cache entry at all, set null so getCachedViewerCount returns null
-                    if (!this._viewerCountCache.has(destId)) {
-                        this._viewerCountCache.set(destId, { count: null, fetchedAt: now, platformLive: null, liveSampledAt: null });
-                    }
+                    this.setViewerCount(destId, count ?? existing?.count ?? null, platformLive, sample, { liveSampledAt: sampledAt });
+                } else if (sample || !existing) {
+                    this.setViewerCount(destId, null, null, sample, { keepLegacy: true });
                 }
             } catch (e) {
                 // Silent — don't spam logs for polling failures
             }
         }
 
-        // Clean stale entries for no-longer-active destinations
-        for (const [destId] of this._viewerCountCache) {
-            if (!activeDests.has(destId)) {
-                this._viewerCountCache.delete(destId);
-            }
+        // Don't discard an output that started while a different provider was responding.
+        const stillActive = new Set([...this.sessions.values()].filter(s => ['live', 'starting'].includes(s.status)).map(s => s.destId));
+        for (const destId of this._viewerCountCache.keys()) {
+            if (!stillActive.has(destId)) this._viewerCountCache.delete(destId);
+        }
+        for (const destId of this._ytLastPoll.keys()) {
+            if (!stillActive.has(destId)) this._ytLastPoll.delete(destId);
         }
     }
 
@@ -1953,10 +2129,13 @@ class RestreamManager extends EventEmitter {
                             if (channel?.stream) {
                                 const isLive = channel.stream.is_live === true;
                                 const viewers = typeof channel.stream.viewer_count === 'number' ? channel.stream.viewer_count : 0;
-                                resolve({ count: isLive ? viewers : 0, platformLive: isLive });
+                                resolve({ count: isLive ? viewers : 0, platformLive: isLive,
+                                    measuredCount: channel.stream.viewer_count, measuredLive: channel.stream.is_live,
+                                    providerId: channel.stream.id || channel.stream.start_time,
+                                    providerIdFromStart: !channel.stream.id, providerStart: channel.stream.start_time });
                             } else {
-                                // No stream data = not live
-                                resolve({ count: 0, platformLive: false });
+                                // Preserve the display fallback. Missing channel data cannot confirm it.
+                                resolve({ count: 0, platformLive: false, measuredCount: null, measuredLive: null });
                             }
                         } catch { resolve(null); }
                     });
@@ -2057,10 +2236,11 @@ class RestreamManager extends EventEmitter {
                             const parsed = JSON.parse(data);
                             const stream = parsed?.data?.[0];
                             if (stream && typeof stream.viewer_count === 'number') {
-                                resolve({ count: stream.viewer_count, platformLive: true });
+                                resolve({ count: stream.viewer_count, platformLive: true, providerId: stream.id, providerStart: stream.started_at });
                             } else {
-                                // No stream data = not live on Twitch
-                                resolve({ count: 0, platformLive: false });
+                                resolve({ count: 0, platformLive: false, measuredCount: stream?.viewer_count,
+                                    providerId: stream?.id, providerStart: stream?.started_at,
+                                    measuredLive: stream ? true : (Array.isArray(parsed?.data) && parsed.data.length === 0 ? false : null) });
                             }
                         } catch { resolve(null); }
                     });
@@ -2079,7 +2259,7 @@ class RestreamManager extends EventEmitter {
      * Extracts channel handle or ID from channel URL, searches for live broadcasts,
      * and reads concurrentViewers from liveStreamingDetails.
      */
-    async _fetchYouTubeViewerCount(channelUrl) {
+    async _fetchYouTubeViewerCount(channelUrl, streamId, streamStartedAt, generation = null, replacement = null) {
         const db = require('../db/database');
         try {
             const apiKey = await db.getSetting('youtube_api_key');
@@ -2104,42 +2284,68 @@ class RestreamManager extends EventEmitter {
             // The YouTube search endpoint costs 100 quota units per call — polling it
             // every minute exhausts the entire 10k/day project quota within an hour,
             // which then 403s the go-live broadcast bind and breaks auto-start. So we
-            // find the live videoId with ONE search, cache it for the whole broadcast,
+            // find the live videoId with ONE search, cache it for this destination session,
             // and poll cheap videos.list (1 unit) for the concurrent-viewer count.
             this._ytLiveVideo = this._ytLiveVideo || new Map();
-            const SEARCH_TTL = 10 * 60 * 1000; // don't re-search a not-live channel more than this often
             const now = Date.now();
-            let entry = this._ytLiveVideo.get(channelId);
-
-            if (entry && entry.videoId) {
-                const r = await this._fetchYouTubeVideoViewers(apiKey, entry.videoId);
-                if (!r || r.platformLive === false) this._ytLiveVideo.delete(channelId); // ended → re-search next time
-                return r || { count: 0, platformLive: false };
+            const key = JSON.stringify([channelId, streamId, generation]);
+            const entry = this._ytLiveVideo.get(key);
+            const current = (reading) => {
+                const start = timestamp(reading?.providerStart);
+                return reading?.platformLive && start >= timestamp(streamStartedAt) && start <= Date.now()
+                    && this._belongsToReplacement(replacement, reading, start);
+            };
+            const unknown = { count: 0, platformLive: false, measuredLive: null, measuredCount: null };
+            if (entry?.videoId) {
+                const reading = await this._fetchYouTubeVideoViewers(apiKey, entry.videoId);
+                if (current(reading)) return reading;
+                // The pinned video ended or ceased to match. Re-enter discovery without
+                // spending another 100 units inside this broadcast's existing cooldown.
+                delete entry.videoId;
+                // An old video's end does not prove there isn't a replacement on this channel.
+                entry.fallback = { ...(reading || unknown), measuredLive: null };
+                return entry.fallback;
             }
-            // No known live video: only spend a search if we haven't recently.
-            if (entry && (now - entry.searchedAt) < SEARCH_TTL) return { count: 0, platformLive: false };
-            const videoId = await this._searchYouTubeLiveVideoId(apiKey, channelId);
-            this._ytLiveVideo.set(channelId, { videoId: videoId || null, searchedAt: now });
-            if (!videoId) return { count: 0, platformLive: false };
-            const r = await this._fetchYouTubeVideoViewers(apiKey, videoId);
-            if (!r || r.platformLive === false) this._ytLiveVideo.delete(channelId);
-            return r || { count: 0, platformLive: false };
+            if (entry && now < entry.retryAt) return { ...(entry.fallback || unknown), retained: true };
+            for (const [cachedKey, cached] of this._ytLiveVideo) {
+                if (cachedKey !== key && now - cached.searchedAt >= YOUTUBE_SEARCH_MAX_MS) this._ytLiveVideo.delete(cachedKey);
+            }
+
+            const ids = await this._searchYouTubeLiveVideoIds(apiKey, channelId);
+            const reads = ids?.length ? await this._fetchYouTubeVideoViewers(apiKey, ids) : null;
+            const readings = Array.isArray(reads) ? reads : [];
+            const fresh = readings.filter(current).sort((a, b) => timestamp(b.providerStart) - timestamp(a.providerStart))[0];
+            const wait = fresh ? YOUTUBE_SEARCH_MIN_MS : Math.min(YOUTUBE_SEARCH_MAX_MS, (entry?.wait || YOUTUBE_SEARCH_MIN_MS / 2) * 2);
+            // A still-listed previous output can remain an explicitly unverified subtotal,
+            // but must never become the pinned video or supply this generation's evidence.
+            const old = readings.find((one) => one.platformLive);
+            const fallback = fresh || (old ? { ...old, measuredLive: null, measuredCount: null } : {
+                ...unknown, measuredLive: Array.isArray(ids) && ids.length === 0 ? false : null,
+            });
+            this._ytLiveVideo.set(key, { videoId: fresh?.providerId, searchedAt: now, retryAt: now + wait, wait, fallback });
+            return fallback;
         } catch {
             return null;
         }
     }
 
-    /** Find the current live videoId for a channel (search = 100 quota units). */
-    async _searchYouTubeLiveVideoId(apiKey, channelId) {
+    /** Find a bounded set of live candidates in one 100-unit search. */
+    async _searchYouTubeLiveVideoIds(apiKey, channelId) {
         const https = require('https');
         return new Promise((resolve) => {
-            const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=id&channelId=${encodeURIComponent(channelId)}&type=video&eventType=live&key=${encodeURIComponent(apiKey)}`;
+            const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=id&channelId=${encodeURIComponent(channelId)}&type=video&eventType=live&order=date&maxResults=5&key=${encodeURIComponent(apiKey)}`;
             const req = https.get(searchUrl, { timeout: 8000 }, (res) => {
                 let data = '';
                 res.on('data', (chunk) => data += chunk);
                 res.on('end', () => {
                     if (res.statusCode >= 400) return resolve(null);
-                    try { resolve(JSON.parse(data)?.items?.[0]?.id?.videoId || null); }
+                    try {
+                        const items = JSON.parse(data)?.items;
+                        if (!Array.isArray(items)) return resolve(null);
+                        const ids = [...new Set(items.slice(0, 5).map((item) => item?.id?.videoId)
+                            .filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id)))];
+                        return resolve(items.length && !ids.length ? null : ids);
+                    }
                     catch { resolve(null); }
                 });
             });
@@ -2186,25 +2392,27 @@ class RestreamManager extends EventEmitter {
     /** Fetch concurrent viewers for a live YouTube video */
     async _fetchYouTubeVideoViewers(apiKey, videoId) {
         const https = require('https');
+        const batch = Array.isArray(videoId);
+        const ids = batch ? videoId : [videoId];
         return new Promise((resolve) => {
-            const url = `https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=${encodeURIComponent(videoId)}&key=${encodeURIComponent(apiKey)}`;
+            const url = `https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=${encodeURIComponent(ids.join(','))}&key=${encodeURIComponent(apiKey)}`;
             const req = https.get(url, { timeout: 8000 }, (res) => {
                 let data = '';
                 res.on('data', (chunk) => data += chunk);
                 res.on('end', () => {
                     if (res.statusCode >= 400) return resolve(null);
                     try {
-                        const parsed = JSON.parse(data);
-                        const item = parsed?.items?.[0];
-                        const details = item?.liveStreamingDetails;
-                        // No item, or the broadcast has ended → not live (clears the cache).
-                        if (!item || (details && details.actualEndTime)) {
-                            resolve({ count: 0, platformLive: false });
-                        } else if (details?.concurrentViewers != null) {
-                            resolve({ count: parseInt(details.concurrentViewers) || 0, platformLive: true });
-                        } else {
-                            resolve({ count: 0, platformLive: true });
-                        }
+                        const list = JSON.parse(data)?.items;
+                        if (!Array.isArray(list)) return resolve(null);
+                        const readings = ids.map((id) => {
+                            const item = list.find((entry) => entry?.id === id);
+                            const details = item?.liveStreamingDetails;
+                            if (!item || details?.actualEndTime) return { count: 0, platformLive: false,
+                                measuredCount: null, measuredLive: !item && list.length ? null : false };
+                            return { count: parseInt(details?.concurrentViewers, 10) || 0, platformLive: true,
+                                measuredCount: details?.concurrentViewers, providerId: id, providerStart: details?.actualStartTime };
+                        });
+                        resolve(batch ? readings : readings[0]);
                     } catch { resolve(null); }
                 });
             });
@@ -2458,6 +2666,7 @@ class RestreamManager extends EventEmitter {
             this._killProcess(session);
         }
         this.sessions.clear();
+        this._stoppedViewerOutputs.clear();
     }
 
     /**

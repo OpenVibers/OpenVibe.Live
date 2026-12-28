@@ -132,6 +132,7 @@ function makeContainer() {
         const ctx = {
             window: { ovVibes: { text: (n) => String(n) } },
             document: { getElementById: (id) => (id === 'tts-checkbox' ? { checked: true } : null), createElement: () => ({ dataset: {}, innerHTML: '', className: '', querySelector: () => null }) },
+            _chatRowReply: (el, reply) => { el._ovReply = reply; }, _chatEventReply: (_, id, title) => ({id,title}),
             esc: (v) => String(v), parseEmotes: (v) => String(v), chatNameAttrs: () => '',
             _chatUserScrolledUp: false, _onNewChatMessageWhileScrolledUp: () => {}, scrollChat: () => {},
             queueFullscreenChatEntry: () => {}, speakTTS: (t) => spoken.push(t), spawnChatParticles: () => {},

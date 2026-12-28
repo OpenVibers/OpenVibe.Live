@@ -200,7 +200,7 @@ async function run() {
         assert.match(ready, /id="hero-quip"[^>]*>[^<]+&amp;[^<]+</);
         assert.match(ready, /id="hero-slogan-timer" data-next-at="[0-9]+"/);
         assert.match(ready, /<b data-clock>[0-9:]+<\/b>/);
-        assert.match(ready, /class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now">/);
+        assert.match(ready, /class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"(?: data-quiet)?>/);
         assert.doesNotMatch(ready, /ovsk-bar/);
         const clock = html => html.match(/<b data-clock>([0-9:]+)<\/b>/)?.[1];
         await new Promise(resolve => setTimeout(resolve, 1100));
@@ -238,8 +238,9 @@ async function run() {
             assert.deepEqual(stat(recovered, 'chatMessages'), ['', '0']);
             assert.deepEqual(stat(recovered, 'weeklyActive'), ['', '123']);
             // app-home.js keeps these as the last confirmed counts when the first hero answer reports a Chat outage.
+            // The icon is drawn in the first paint (document-response.js finishHtml), so the <i> holds its svg.
             for (const [key, n] of [['chatMessages', 0], ['weeklyActive', 123]]) {
-                assert.match(recovered, new RegExp(`data-stat="${key}"><i [^>]*></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${n}" style="line-height:1.25em">`),
+                assert.match(recovered, new RegExp(`data-stat="${key}"><i [^>]*>(?:<svg [^>]*>[^]*?</svg>)?</i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${n}" style="line-height:1.25em">`),
                     `the server-drawn board carries the confirmed ${key} count`);
             }
         }

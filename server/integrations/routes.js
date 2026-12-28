@@ -247,27 +247,40 @@ router.get('/integration', requireAuth, async (req, res) => {
 });
 
 router.post('/integration/validate', requireAuth, async (req, res) => {
+    let read;
     try {
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
         const userId = req.user.id;
+        read = robotStreamerService.beginViewerRead(userId, slotId);
         await withSlotRequest(userId, slotId, 'validate', async (op) => {
             const existing = await op.run(() => db.getRobotStreamerIntegrationBySlot(userId, slotId));
             const token = typeof req.body.token === 'string' && req.body.token.trim()
                 ? req.body.token.trim()
                 : existing?.token;
             const robotInput = robotStreamerService.submittedRobotId(req.body) || existing?.robot_id;
+            const robotId = robotStreamerService.normalizeRobotInput(robotInput);
+            // Bind the observation to the broadcast and saved robot before the network request (main's #1669).
+            const stream = existing?.enabled && token === existing.token && String(robotId) === String(existing.robot_id)
+                ? (await liveStreamsForConfig(userId, slotId))[0]
+                : null;
+            if (stream) read.setStream(stream.id);
+            const sampledAt = Date.now();
             const validated = await robotStreamerService.validateConfiguration({ token, robotInput, existing }, { beforeUpstream: authGate(userId) });
             rememberRobots(userId, validated.fields, validated.availableRobots, validated.robotListAvailable);
             await op.run(async () => {
                 const current = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
                 op.check();
                 expectSameBinding(existing, current);
-                // Cache the RS viewer count only for the slot's saved robot.
-                const robotId = validated.fields.robot_id;
+                // Cache the RS viewer count only for the slot's saved robot, measured inside the same broadcast.
+                const stillLive = stream && read.current() && (await liveStreamsForConfig(userId, slotId))[0]?.id === stream.id;
+                const sameConfig = current?.enabled && current.token === token && String(current.robot_id) === String(robotId)
+                    && String(validated.fields.robot_id) === String(robotId);
                 const active = validated.availableRobots.find(r => String(r.robot_id) === String(robotId));
-                if (current && current.token === token && String(current.robot_id) === robotId && Number.isSafeInteger(active?.viewers)) {
-                    robotStreamerService.setRsViewerCount(userId, active.viewers, slotId);
+                if (stillLive && read.current() && sameConfig && Number.isSafeInteger(active?.viewers)) {
+                    robotStreamerService.setRsViewerCount(userId, active.viewers, slotId, {
+                        streamId: stream.id, sampledAt, count: validated.measuredViewers, token, robotId,
+                    });
                 }
                 res.json({
                     integration: robotStreamerService.sanitizeIntegration({
@@ -283,7 +296,7 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
         });
     } catch (err) {
         if (!sendStaleSettings(res, err) && !sendRsRetry(res, err)) res.status(err.status === 429 ? 429 : 400).json({ error: err.message || 'Failed to validate RobotStreamer settings' });
-    }
+    } finally { read?.close(); }
 });
 
 // Log in with RobotStreamer username + password to auto-fetch the token + robots,
@@ -351,10 +364,9 @@ router.post('/integration/login', requireAuth, async (req, res) => {
                     || (!sameAccount && !!current?.robot_id);
                 rememberRobots(userId, row, login.robots, login.robot_list_available);
                 const saved = { row, changed, bindingChanged };
-                if (bindingChanged) {
-                    robotStreamerService.setRsViewerCount(userId, null, slotId);
-                    await syncActiveStreams(userId, slotId, saved);
-                }
+                // Main's #1669: a saved sign-in (a new token) drops the old reading; one that changed nothing keeps it.
+                if (changed || bindingChanged) robotStreamerService.clearRsViewerCount(userId, slotId);
+                if (bindingChanged) await syncActiveStreams(userId, slotId, saved);
                 return saved;
             });
             if (!result || !isCurrent()) return replaced();
@@ -460,6 +472,7 @@ router.post('/restream/stop', requireAuth, async (req, res) => {
         if (!stream) return;
         robotStreamerService.cancelStartForStream(stream.id);
         require('./rs-passthrough-relay').stop(stream.id);
+        robotStreamerService.clearStreamViewerCount(stream.id);
         res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message || 'Failed to stop RobotStreamer restream' });
@@ -478,7 +491,7 @@ router.delete('/integration', requireAuth, async (req, res) => {
                 for (const stream of await liveStreamsForConfig(userId, slotId)) {
                     robotStreamerService.stopForStream(stream.id);
                 }
-                robotStreamerService.setRsViewerCount(userId, null, slotId);
+                robotStreamerService.clearRsViewerCount(userId, slotId);
             });
             op.check();
             res.json({ ok: true });

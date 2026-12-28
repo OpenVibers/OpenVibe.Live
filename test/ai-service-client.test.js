@@ -334,6 +334,24 @@ const run = (over = {}) => ({ id: 'run_01JAB2C3D4E5F6G7H8J9K0MNPA', status: 'suc
         assert.deepStrictEqual(retried.problem, { status: 429, code: 'quota.exceeded', retry_after_seconds: 20 });
         assert.deepStrictEqual([retried.cancelled, retried.run.error.code, retried.run.error.retry_after_seconds], [false, 'quota.exceeded', 20]);
     }
+    // prepareInput next to the AI viewers' dispatch hooks (the highlight PR): a withdrawn input never left, so the caller
+    // hears onUnsent (its intents stay for a later pass, nothing can bill twice), never onDispatch; one that throws
+    // says the same and its error still reaches the caller. After a 401, a withdrawn retry is the 401's refusal.
+    {
+        const before = calls.length;
+        const seen = [];
+        const hooks = { onDispatch: () => seen.push('dispatch'), onUnsent: () => seen.push('unsent'), onAdmissionRefused: (st) => seen.push(`refused ${st}`) };
+        const withdrawn = await svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-hooks-1', ...hooks, prepareInput: async () => null });
+        assert.deepStrictEqual([withdrawn.cancelled, seen, calls.length - before], [true, ['unsent'], 0], 'a withdrawn input is unsent, never dispatched');
+        seen.length = 0;
+        await assert.rejects(svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-hooks-2', ...hooks, prepareInput: async () => { throw new Error('prep broke'); } }), /prep broke/);
+        assert.deepStrictEqual([seen, calls.length - before], [['unsent'], 0], 'a throwing prepareInput sends nothing and says so');
+        seen.length = 0;
+        let built = 0;
+        script.next.push({ status: 401, body: { code: 'auth.invalid' } });
+        const retryWithdrawn = await svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-hooks-3', ...hooks, prepareInput: async () => (++built === 1 ? { prompt: 'first' } : null) });
+        assert.deepStrictEqual([retryWithdrawn.cancelled, seen, calls.length - before], [true, ['dispatch', 'refused 401'], 1], 'the first POST left; the withdrawn retry is the 401 refusal');
+    }
     // Which failed requests may have reached AI: only a connection never made sent nothing.
     const cause = (code) => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(code), { code }) });
     assert.strictEqual(svc.mayHaveSent(cause('ECONNREFUSED')), false);

@@ -393,6 +393,14 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         const updated = await db.updateRestreamDestination(dest.id, updates);
+        const changed = (key) => updates[key] !== undefined && updates[key] !== dest[key];
+        const relayRetargeted = changed('channel_url') || changed('managed_stream_id');
+        const relayDisabled = changed('chat_relay') && updates.chat_relay === 0;
+        if (updates.enabled === 0 || relayDisabled || relayRetargeted) chatRelayService.stopForDestination(dest.id);
+        if (updates.enabled === 0 || relayRetargeted || changed('server_url') || changed('stream_key')
+            || (dest.platform === 'kick' && relayDisabled)) {
+            restreamManager.clearDestinationViewerCount(dest.id);
+        }
 
         // Fixing a broken destination (new stream key, or re-enabling it) is the streamer's signal
         // that it should work now — lift any failure cooldown so it retries on the next go-live.
@@ -414,10 +422,10 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         // If chat_relay or channel_url changed, sync relay bridges for live streams
-        if (updates.chat_relay !== undefined || updates.channel_url !== undefined || updates.enabled !== undefined) {
-            try { chatRelayService.syncForUser(req.user.id); } catch (err) {
+        if (updates.chat_relay !== undefined || relayRetargeted || updates.enabled !== undefined) {
+            chatRelayService.syncForUser(req.user.id).catch((err) => {
                 console.warn('[ChatRelay] Sync after update failed:', err.message);
-            }
+            });
         }
 
         res.json({ destination: sanitizeDest(updated) });
@@ -444,6 +452,7 @@ router.delete('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         await db.deleteRestreamDestination(dest.id);
+        restreamManager.clearDestinationViewerCount(dest.id);
         res.json({ ok: true });
     } catch (err) {
         console.error('[Restream] Delete destination error:', err.message);
@@ -698,10 +707,17 @@ router.get('/oauth/status', requireAuth, async (req, res) => {
                 username: conn ? conn.platform_username : null,
                 channel_url: conn ? conn.channel_url : null,
                 live_status: conn ? (conn.live_status || null) : null,
+                // Raised by each successful sign-in only: the sheet shows "signed in at …" when it goes up, never for a
+                // link that was already saved (public/js/restream-link-proof.js).
+                generation: conn && conn.generation != null ? Number(conn.generation) : null,
+                // A link removed and made again is a new row whose generation starts again at 1: the row tells them apart.
+                connection_id: conn ? Number(conn.id) : null,
                 live_message: conn && conn.live_status === 'not_enabled' ? platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE : null,
             };
         })));
-        res.json({ platforms });
+        // Whom this answer is for (the caller): a page whose account changed while it was on its way never takes it
+        // as the new account's starting point.
+        res.json({ user_id: req.user.id, platforms });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load OAuth status' });
     }
@@ -843,6 +859,10 @@ router.get('/oauth/:platform/callback', async (req, res) => {
             linked: true,
             platform,
             username: info.platform_username,
+            // Proof that this sign-in came back: the generation it wrote, and when.
+            generation: conn && conn.generation != null ? Number(conn.generation) : null,
+            connection_id: conn ? Number(conn.id) : null,
+            linked_at: new Date().toISOString(),
             needsManualKey: info.needsManualKey,
             live_status: liveStatus,
             ...(liveStatus === 'not_enabled' ? { notice: platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE } : {}),

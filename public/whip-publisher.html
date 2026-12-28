@@ -171,7 +171,8 @@
         }
         return navigator.mediaDevices.getUserMedia({
             video: { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: 30 } },
-            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            // The room as it is: with these on, an Android phone goes into call mode (a gate, narrow sound).
+            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
         });
     }
 

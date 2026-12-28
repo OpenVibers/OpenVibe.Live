@@ -348,6 +348,9 @@ const unavailable = (r, after) => {
     const intentSlot = await slot('settings-intent'), adjacent = await slot('settings-adjacent');
     await put(intentSlot, { token: 'read-initial', robot_id: '131', enabled: 1, mirror_chat: 0 });
     await put(adjacent, { token: 'adjacent-slot', robot_id: '81', enabled: 1, mirror_chat: 0 });
+    // Main's #1669: Validate records a count only as a measurement of the slot's live broadcast. An RTMP
+    // source with chat mirroring off starts no relay or bridge, so the slot's provider calls stay the ones below.
+    fakeStreams.set(97, { id: 97, managed_stream_id: intentSlot, user_id: 1, protocol: 'rtmp', is_live: true, started_at: new Date(now - 1000).toISOString() });
     const loginBody = { user_name: 'fixture', password: 'fixture-only' };
     const confirmCurrentCount = async (changed) => {
         const reply = await changed;
@@ -477,12 +480,18 @@ const unavailable = (r, after) => {
     for (let i = 100; i <= 131; ++i) rs.chatBridges.set(i, {
         userId: i, robotId: String(i), token: 'poll-fixture-' + i, managedStreamId: i, stopped: false,
     });
+    // Main's #1669 polls a bridge only while its slot still saves that token and robot; each fixture bridge's slot does.
+    const savedForStream = rs.getIntegrationForStream;
+    rs.getIntegrationForStream = async (stream) => {
+        const bridge = rs.chatBridges.get(stream.id);
+        return bridge && { enabled: 1, mirror_chat: 1, token: bridge.token, robot_id: bridge.robotId, managed_stream_id: bridge.managedStreamId };
+    };
     rejectPage = '101';
     await rs._pollRsViewers();
     assert.equal(reads.length, 30, 'one real batch cannot exceed the global outbound ceiling');
     assert.equal(rs.getRsViewerCount(100, 100), 0);
     assert.equal(rs.getRsViewerCount(101, 101), null);
-    const stream31 = { id: 131, user_id: 131, managed_stream_id: 131, viewer_count: 1 };
+    const stream31 = { id: 131, user_id: 131, managed_stream_id: 131, viewer_count: 1, started_at: new Date(now - 1000).toISOString() };
     assert.equal(rs.getRsViewerCount(131, 131), null);
     const partial = await totals.forStream(stream31);
     assert.deepStrictEqual(partial, { native: 2, external: 4, ai: 0, total: 6, complete: false });
@@ -523,6 +532,16 @@ const unavailable = (r, after) => {
     mode = 'normal';
     await rs._pollRsViewers();
     assert.equal(rs.getRsViewerCount(100, 100), 0, 'a fresh verified zero can replace the unknown reading');
+    // merge-1669-poll: a bridge whose slot now saves another robot is not read, so it spends none of the shared budget.
+    newWindow();
+    rs.clearRsViewerCount(100, 100);
+    rs.getIntegrationForStream = async () => ({ enabled: 1, mirror_chat: 1, token: rs.chatBridges.get(100).token, robot_id: '999' });
+    const hitsBefore = rs._rsOutbound.hits.length;
+    await rs._pollRsViewers();
+    assert.equal(reads.length, 0, 'merge-1669-poll: a replaced binding makes no RobotStreamer call');
+    assert.equal(rs._rsOutbound.hits.length, hitsBefore, 'merge-1669-poll: and uses no outbound capacity');
+    assert.equal(rs.getRsViewerCount(100, 100), null, 'merge-1669-poll: and records no count for the old robot');
+    rs.getIntegrationForStream = savedForStream;
     console.log('RobotStreamer polling: fair rotation, failed/removed bridges, real zero, stale/unknown counts and known subtotal passed');
 })().catch(err => { console.error(err); process.exitCode = 1; }).finally(async () => {
     Date.now = originalNow;
