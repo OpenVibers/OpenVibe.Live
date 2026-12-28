@@ -6,6 +6,10 @@
 //     a small stand-in page) saving an unrelated change through the real PUT /api/ai-viewers/config leaves a stored $0
 //     or none as it is and quiet; GET says none as null, not the 20¢ a new channel starts with; a budget the streamer
 //     types is saved and runs
+//   - typed-budget-before-config-read (12-27 review): on a page just opened, a $0 or 35¢ typed before the first config
+//     read answered is sent and saved; untouched it is not; a late read never paints over it, also after the save's
+//     answer; a failed save keeps it for the retry with no "Saved"; another account never gets it, nor sees the last
+//     one's budget from a save that answered after the switch
 //   - a channel row saved before that with 0 (or none) on the site's AI is quiet: budgetStatus says 'no_budget', the
 //     v3 status is silent, no look is reserved, and a look's run has no room
 //   - the same 0 under their own key changes nothing (their provider's budget rules there)
@@ -101,12 +105,13 @@ const assert = require('assert');
         req.end(body === undefined ? undefined : JSON.stringify(body));
     });
     // The page: only the fields the AI viewers card's key and budget part needs; anything else is absent.
-    const field = (value = '') => ({ value, checked: false, disabled: false, textContent: '', innerHTML: '', hidden: false, indeterminate: false, style: {}, classList: { contains: () => false, add() {}, remove() {}, toggle() {} } });
+    const field = (value = '') => ({ dataset: {}, value, checked: false, disabled: false, textContent: '', innerHTML: '', hidden: false, indeterminate: false, style: {}, classList: { contains: () => false, add() {}, remove() {}, toggle() {} } });
     const page = { 'dash-aibot-card': field(), 'aiv-keymode': field('shared'), 'aiv-budget': field('0.20'), 'aiv-byo-url': field(''), 'aiv-byo-model': field('gpt-4o-mini'), 'aiv-byo-provider': field('openai') };
     const puts = [];
     let hold = null;   // while set, a PUT waits for it: a save on its way
     const ctx = {
-        document: { getElementById: (id) => page[id] || null, querySelectorAll: () => [] },
+        document: { getElementById: (id) => page[id] || null, querySelectorAll: () => [], addEventListener() {} },
+        addEventListener() {},
         toast: () => {}, esc: (s) => String(s), console, setTimeout, clearTimeout, setInterval, clearInterval,
         api: async (p, opts = {}) => {
             const method = opts.method || 'GET';
@@ -179,6 +184,137 @@ const assert = require('assert');
         assert.strictEqual(puts.at(-1).daily_budget_cents, 35, 'the budget typed during the earlier save is sent by the next one');
         assert.strictEqual(await saved(U), 35, 'and saved');
         assert.strictEqual(page['aiv-budget'].value, '0.35', 'the field shows what was saved');
+
+        // ── typed-budget-before-config-read (12-27 review): the field is enabled before the first config read answers ──
+        // Each case is a fresh dashboard (a page just opened). What the streamer types there is a budget they chose: Save
+        // sends it, a late read keeps it, a failed save keeps it for the retry, and nothing says "Saved" over a budget
+        // that was not sent. A budget typed for one account is never sent for the next.
+        const fresh = () => {
+            const pg = { 'dash-aibot-card': field(), 'aiv-keymode': field('shared'), 'aiv-budget': field(''), 'aiv-byo-url': field(''), 'aiv-byo-model': field('gpt-4o-mini'), 'aiv-byo-provider': field('openai') };
+            for (const [id, el] of Object.entries(pg)) el.id = id;
+            const d = { page: pg, puts: [], toasts: [], docListeners: [], winListeners: [], getHold: null, putFails: 0 };
+            const c = {
+                document: { getElementById: (id) => pg[id] || null, querySelectorAll: () => [], addEventListener: (type, fn) => d.docListeners.push([type, fn]) },
+                addEventListener: (type, fn) => d.winListeners.push([type, fn]),
+                currentUser: { id: U },
+                toast: (msg, kind) => d.toasts.push(`${kind}:${msg}`), esc: (x) => String(x), console, setTimeout, clearTimeout, setInterval, clearInterval,
+                api: async (p, opts = {}) => {
+                    const method = opts.method || 'GET';
+                    if (method === 'PUT') { d.puts.push(opts.body); if (d.putFails > 0) { d.putFails--; throw new Error('Network down'); } if (d.putHold) await d.putHold; }
+                    const hold = method === 'GET' ? d.getHold : null;
+                    const r = await request(method, `/api${p}`, opts.body);
+                    if (hold) await hold;   // the read answered on the server; its reply reaches the page late
+                    if (r.status >= 400) throw new Error((r.json && r.json.error) || `HTTP ${r.status}`);
+                    return r.json;
+                },
+            };
+            c.window = c;
+            vm.createContext(c);
+            vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public/js/ai-viewers.js'), 'utf8'), c);
+            d.ctx = c;
+            // The streamer types into the field: the value changes and the page's input listeners hear it.
+            d.type = (value) => { pg['aiv-budget'].value = value; for (const [t, fn] of d.docListeners) if (t === 'input') fn({ target: pg['aiv-budget'] }); };
+            d.switchAccount = (id) => { c.currentUser = { id }; for (const [t, fn] of d.winListeners) if (t === 'openvibe-auth-changed') fn({ detail: { user: { id } } }); };
+            d.holdReads = () => { let release; d.getHold = new Promise((r) => { release = r; }); return () => { d.getHold = null; release(); }; };
+            return d;
+        };
+        const store = (cents) => raw.prepare('UPDATE channel_ai_config SET daily_budget_cents = ?, use_shared_key = 1 WHERE user_id = ?').run(cents, U);
+        const lastBudget = (d) => d.puts.at(-1).daily_budget_cents;
+
+        // A fresh $0 typed over a stored 35¢: sent, saved, quiet; the field shows the saved $0.
+        await store(35);
+        let d = fresh();
+        d.type('0');
+        await d.ctx.saveAiViewers(null);
+        assert.strictEqual(lastBudget(d), 0, `a $0 typed before the settings loaded was not sent (${JSON.stringify(lastBudget(d))})`);
+        assert.strictEqual(await saved(U), 0, 'a $0 typed before the settings loaded is saved');
+        assert.strictEqual((await budget.budgetStatus(U)).reason, 'no_budget', 'a $0 typed before the settings loaded stops spend');
+        assert.strictEqual(d.page['aiv-budget'].value, '0.00', `the field shows the saved $0, not ${JSON.stringify(d.page['aiv-budget'].value)}`);
+        assert.deepStrictEqual(d.toasts, ['success:Saved'], 'one Saved, for a save that carried the budget');
+
+        // A fresh 35¢ typed over a stored $0: sent, saved, runs.
+        await store(0);
+        d = fresh();
+        d.type('0.35');
+        await d.ctx.saveAiViewers(null);
+        assert.strictEqual(lastBudget(d), 35, 'a 35¢ budget typed before the settings loaded is sent');
+        assert.strictEqual(await saved(U), 35, 'and saved, not erased by the stored $0');
+        assert.strictEqual((await budget.budgetStatus(U)).active, true, 'and it runs');
+        assert.strictEqual(d.page['aiv-budget'].value, '0.35', 'the field shows the saved 35¢');
+
+        // Untouched before the read: no budget sent, the stored $0 kept, the field then shows it.
+        await store(0);
+        d = fresh();
+        await d.ctx.saveAiViewers(null);
+        assert.ok(!('daily_budget_cents' in d.puts.at(-1)), 'an untouched field before the settings loaded is not sent');
+        assert.strictEqual(await saved(U), 0, 'the stored $0 is kept');
+        assert.strictEqual(d.page['aiv-budget'].value, '0.00', 'the save\'s answer shows the stored $0');
+
+        // A late read: typed $0 while the first read was on its way; the read (35¢) does not paint over it, Save sends $0.
+        await store(35);
+        d = fresh();
+        release = d.holdReads();
+        let loading = d.ctx.loadAiViewers();
+        d.type('0');
+        release(); await loading;
+        assert.strictEqual(d.page['aiv-budget'].value, '0', `the late read painted ${JSON.stringify(d.page['aiv-budget'].value)} over the typed $0`);
+        await d.ctx.saveAiViewers(null);
+        assert.strictEqual(lastBudget(d), 0, 'the $0 typed during the read is sent');
+        assert.strictEqual(await saved(U), 0, 'and saved');
+
+        // A late read after the save's answer: the read went out with 35¢ stored, the typed $0 was saved meanwhile; the
+        // read's old 35¢ is not shown, and the next Save (nothing changed) keeps $0.
+        await store(35);
+        d = fresh();
+        release = d.holdReads();
+        loading = d.ctx.loadAiViewers();
+        d.type('0');
+        await d.ctx.saveAiViewers(null);
+        assert.strictEqual(await saved(U), 0, 'the typed $0 is saved while the read is on its way');
+        release(); await loading;
+        assert.strictEqual(d.page['aiv-budget'].value, '0.00', `a read sent before the save painted ${JSON.stringify(d.page['aiv-budget'].value)} over the saved $0`);
+        d.page['aiv-byo-model'].value = 'gpt-4o';
+        await d.ctx.saveAiViewers(null);
+        assert.ok(!('daily_budget_cents' in d.puts.at(-1)), 'the next unrelated Save does not send the budget');
+        assert.strictEqual(await saved(U), 0, 'the saved $0 stays $0');
+        d.page['aiv-byo-model'].value = 'gpt-4o-mini';
+
+        // A failed save keeps the draft and says so; the retry sends it.
+        await store(35);
+        d = fresh();
+        d.type('0');
+        d.putFails = 1;
+        await d.ctx.saveAiViewers(null);
+        assert.deepStrictEqual(d.toasts, ['error:Network down'], 'a failed save says it failed, not Saved');
+        assert.strictEqual(d.page['aiv-budget'].value, '0', 'the typed $0 stays in the field');
+        assert.strictEqual(await saved(U), 35, 'nothing was saved');
+        await d.ctx.saveAiViewers(null);
+        assert.strictEqual(lastBudget(d), 0, `the retry sent ${JSON.stringify(lastBudget(d))}, not the typed $0`);
+        assert.strictEqual(await saved(U), 0, 'the retry saved $0');
+
+        // Another account: a budget typed for the last one is not sent for this one.
+        await store(35);
+        d = fresh();
+        d.type('0');
+        d.switchAccount(U + 100);
+        await d.ctx.saveAiViewers(null);
+        assert.ok(!('daily_budget_cents' in d.puts.at(-1)), `a budget typed for another account was sent (${JSON.stringify(lastBudget(d))})`);
+        assert.strictEqual(await saved(U), 35, 'the stored budget is kept');
+
+        // Another account while a save was on its way: its answer (the last account's budget) is not shown for this one.
+        await store(35);
+        d = fresh();
+        d.type('0');
+        let releasePut;
+        d.putHold = new Promise((r) => { releasePut = r; });
+        const putting = d.ctx.saveAiViewers(null);
+        d.switchAccount(U + 100);
+        d.putHold = null; releasePut();
+        await putting;
+        assert.strictEqual(await saved(U), 0, 'the save that went out for the first account is saved there');
+        assert.strictEqual(d.page['aiv-budget'].value, '', `the first account's budget was shown for the next (${JSON.stringify(d.page['aiv-budget'].value)})`);
+        await d.ctx.saveAiViewers(null);
+        assert.ok(!('daily_budget_cents' in d.puts.at(-1)), `the next account's unrelated save sent a budget (${JSON.stringify(lastBudget(d))}) measured against the last one's`);
     } finally {
         console.warn = quietWarn;
         server.close();

@@ -16,6 +16,9 @@
     const _dirty = {};          // pending settings edits (key → value)
     let _saveTimer = null;
     let _budgetShown = null;    // the daily budget the server last confirmed, as the field shows it; null until a config read or save answered
+    let _budgetTypedEl = null;  // the budget field the streamer typed into since the server last confirmed it: a draft
+    let _budgetFor = null;      // whose budget the field holds (the signed-in id when it was shown or typed)
+    let _budgetEpoch = 0;       // bumped by each save's answer and account change: a config read sent before it paints no budget
 
     const GROUPS = [
         { id: 'activity', title: 'Activity', icon: 'fa-gauge-high', keys: ['activity', 'lines_per_min', 'director_interval_sec', 'idle_interval_sec', 'lines_per_tick', 'min_gap_sec'] },
@@ -39,6 +42,20 @@
 
     // ── helpers ────────────────────────────────────────────────
     const $ = (id) => document.getElementById(id);
+    const whoAmI = () => (typeof currentUser !== 'undefined' && currentUser && currentUser.id) || null;
+    // The streamer's own typing marks the budget a draft, also before the first config read answered (the field is
+    // enabled from the start): a draft is sent by Save and kept by a late read (12-27 review).
+    document.addEventListener('input', (e) => {
+        const t = e && e.target;
+        if (t && t.id === 'aiv-budget') { _budgetTypedEl = t; _budgetFor = whoAmI(); }
+    }, true);
+    // Another account: the budget typed or shown for the last one is not this one's, and is never sent for it.
+    window.addEventListener('openvibe-auth-changed', (e) => {
+        const id = (e && e.detail && e.detail.user && e.detail.user.id) || null;
+        if (id === _budgetFor) return;
+        _budgetTypedEl = null; _budgetShown = null; _budgetFor = id; _budgetEpoch++;
+        const el = $('aiv-budget'); if (el) el.value = '';
+    });
     function ago(ms) { if (ms == null) return '—'; const s = Math.round(ms / 1000); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`; }
     function money(n) { return '$' + (Number(n || 0)).toFixed(4); }
     function tsAgo(iso) { if (!iso) return ''; const t = new Date(String(iso).replace(' ', 'T') + (String(iso).endsWith('Z') ? '' : 'Z')).getTime(); return ago(Date.now() - t); }
@@ -221,6 +238,7 @@
     // ── load / preview ─────────────────────────────────────────
     window.loadAiViewers = async function loadAiViewers() {
         const card = $('dash-aibot-card'); if (!card) return;
+        const epoch = _budgetEpoch;
         try {
             _cfg = await api('/ai-viewers/config');
             const c = _cfg.config || {}, s = _cfg.settings || {};
@@ -231,7 +249,7 @@
             set('aiv-node-machine', s.byo && s.byo.machine && s.byo.machine !== 'any' ? s.byo.machine : '');
             const anyBox = $('aiv-node-any'); if (anyBox) anyBox.checked = !!(s.byo && s.byo.machine === 'any');
             set('aiv-node-model', onComputer ? (c.byo_model || '') : '');
-            showBudget(c);
+            if (epoch === _budgetEpoch) showBudget(c);   // a save answered (or the account changed) since this read went out: it is newer
             set('aiv-byo-url', c.byo_base_url || ''); set('aiv-byo-model', c.byo_model || 'gpt-4o-mini');
             for (const role of ['chat', 'vision', 'director', 'summary']) set(`aiv-byo-model-${role}`, (s.byo && s.byo[`model_${role}`]) || '');
             set('aiv-byo-provider', (s.byo && s.byo.provider) || 'openai');
@@ -249,13 +267,21 @@
         const cents = c ? c.daily_budget_cents : undefined;
         return cents === null || cents === undefined || !Number.isFinite(Number(cents)) ? '' : (Number(cents) / 100).toFixed(2);
     }
-    // The confirmed budget becomes the baseline. The field is repainted only when it still holds what it held when
-    // the save went out (typedAtSave): a budget typed while a save was on its way stays, and is sent by the next save.
+    // The confirmed budget becomes the baseline. A config read (no typedAtSave) never paints over a draft. A save's
+    // answer repaints the field only when it still holds what it held when the save went out (typedAtSave): that draft
+    // was sent and is now confirmed. A budget typed while the save was on its way stays a draft for the next save.
     function showBudget(c, typedAtSave) {
         const text = budgetText(c);
         const el = $('aiv-budget');
-        if (el && (typedAtSave === undefined || el.value === typedAtSave)) el.value = text;
+        if (el) {
+            const draft = _budgetTypedEl === el;
+            if (typedAtSave === undefined ? !draft : el.value === typedAtSave) {
+                el.value = text;
+                if (draft) _budgetTypedEl = null;
+            }
+        }
         _budgetShown = text;
+        _budgetFor = whoAmI();
     }
 
     window.saveAiViewers = async function saveAiViewers(btn) {
@@ -269,12 +295,15 @@
         };
         for (const role of ['chat', 'vision', 'director', 'summary']) body.settings.byo[`model_${role}`] = val(`aiv-byo-model-${role}`)?.value || '';
         // The budget only when the streamer changed it: an unrelated save sent the field back, and a stored $0 or none
-        // became a budget that runs (12-27 review). A changed budget is sent as typed; $0 or blank is no budget.
-        // Before any config read answered there is no baseline: the field holds the page's own default, not a budget the
-        // streamer chose, so it is never sent then (12-27 review).
+        // became a budget that runs (12-27 review). Changed means typed into (a draft, also before the first config read
+        // answered: a typed $0 then must stop spend, a typed 35¢ must be kept), or different from the confirmed baseline.
+        // A field nobody typed into before any read answered is no budget the streamer chose and is not sent. A changed
+        // budget is sent as typed; $0 or blank is no budget.
         const budgetEl = val('aiv-budget');
         const typedAtSave = budgetEl ? budgetEl.value : undefined;
-        if (budgetEl && _budgetShown !== null && budgetEl.value !== _budgetShown) body.daily_budget_cents = Math.round((parseFloat(budgetEl.value) || 0) * 100);
+        const savedFor = whoAmI();
+        const budgetChanged = !!budgetEl && (_budgetTypedEl === budgetEl || (_budgetShown !== null && budgetEl.value !== _budgetShown));
+        if (budgetChanged) body.daily_budget_cents = Math.round((parseFloat(budgetEl.value) || 0) * 100);
         const keyVal = val('aiv-byo-key')?.value || ''; if (keyVal) body.byo_key = keyVal;
         if (mode === 'computer') {
             // A model on their own computer: the machine (or any of theirs) and the model; no key, no address.
@@ -290,7 +319,8 @@
         try {
             const data = await api('/ai-viewers/config', { method: 'PUT', body });
             _cfg = { ..._cfg, ...data };
-            if (data.config) showBudget(data.config, typedAtSave);
+            // An answer for the account this save went out for; after a switch the field is the new account's.
+            if (whoAmI() === savedFor) { _budgetEpoch++; if (data.config) showBudget(data.config, typedAtSave); }
             toast('Saved', 'success'); renderStatus(data.status, data.budget); renderLocal();
             const keyEl = val('aiv-byo-key'); if (keyEl) keyEl.value = '';
             const keyStatus = $('aiv-byo-key-status'); if (keyStatus && data.config) keyStatus.textContent = data.config.has_byo_key ? 'A key is saved. Leave blank to keep it.' : '';
