@@ -370,15 +370,57 @@ async function _channelSectionMeta(username, section, page, identity) {
     const href = (n) => esc(abs(n > 1 ? `${basePath}&page=${n}` : basePath));
     const hasNext = pages ? page < pages : rows.length === CHANNEL_PAGE_SIZE;
     const pager = `<nav class="pagination" aria-label="Pages">${page > 1 ? `<a rel="prev" href="${href(page - 1)}">Previous</a>` : ''}<span>Page ${page}${pages ? ` of ${pages}` : ''}</span>${hasNext ? `<a rel="next" href="${href(page + 1)}">Next</a>` : ''}</nav>`;
-    const list = items.length ? `<ol>${items.map((item) => `<li><a href="${esc(abs(item.url))}">${esc(clean(item.name, 120))}</a><time datetime="${esc(item.at || '')}">${esc(item.meta)}</time></li>`).join('')}</ol>` : '<p>No items on this page.</p>';
+    const list = items.length ? `<ol class="ch-list-grid">${rows.map((row, i) => `<li>${_sectionCard(row, section, items[i])}</li>`).join('')}</ol>` : '<p>No items on this page.</p>';
     const snapshot = `<p><a href="${esc(abs(`/@${acct.username}`))}">${glyphs.svg('arrow-left', { size: 16 })} ${esc(name)}'s channel</a></p><h1>${esc(name)} · ${esc(title)}</h1>${list}${pager}`;
     return {
         title: `${name} — ${title}, page ${page} | ${SITE_NAME}`, description: `Browse ${name}'s ${title.toLowerCase()} on ${SITE_NAME}.`,
         canonicalPath, robots: page > 1 && !rows.length ? 'noindex,follow' : 'index,follow',
         jsonLd: ld, snapshot, standalone: true, cacheTtlMs: CHANNEL_CACHE_MS, ..._owner(acct.subject),
         feeds: channelFeedLinks(acct.username, section, name),
+        // A paste's first lines open the shared rich preview on hover and keyboard focus: both deferred, after the cards.
+        scripts: section === 'pastes' && list.includes('data-ov-preview=') ? ['/shared/ov-preview.css', '/shared/ov-preview.js', '/js/paste-preview.js'] : null,
     };
 }
+/** "3 days ago": how long ago, in words (the page is kept a minute, CHANNEL_CACHE_MS). */
+function _ago(dt, now = Date.now()) {
+    const at = Date.parse(isoDate(dt) || '');
+    if (!Number.isFinite(at)) return '';
+    const min = Math.floor(Math.max(0, now - at) / 60000);
+    const say = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'} ago`;
+    if (min < 1) return 'just now';
+    if (min < 60) return say(min, 'minute');
+    if (min < 1440) return say(Math.floor(min / 60), 'hour');
+    if (min < 43200) return say(Math.floor(min / 1440), 'day');
+    if (min < 525600) return say(Math.floor(min / 43200), 'month');
+    return say(Math.floor(min / 525600), 'year');
+}
+/** One card of a channel's section page: the picture (or a paste's first lines), its length, views and age. */
+function _sectionCard(row, section, item) {
+    const n = Number(row.counts?.views ?? row.view_count ?? row.views);
+    const meta = [Number.isFinite(n) && n >= 0 ? `${n.toLocaleString('en-US')} view${n === 1 ? '' : 's'}` : null,
+        item.at ? `<time datetime="${esc(item.at)}">${esc(_ago(row.created_at))}</time>` : null].filter(Boolean).join(' · ');
+    let thumb, attrs = '';
+    if (section !== 'pastes') {
+        const len = _fmtDur(row.duration_seconds ?? row.duration);
+        thumb = (row.thumbnail_url ? `<img src="${esc(abs(row.thumbnail_url))}" alt="" loading="lazy" decoding="async" width="320" height="180">` : glyphs.svg(section === 'videos' ? 'video' : 'scissors', { size: 32 }))
+            + (len ? `<span class="ch-list-len">${esc(len)}</span>` : '');
+    } else {
+        const preview = require('../../public/js/paste-preview').previewOf(row);
+        if (preview) {
+            attrs = ` data-ov-preview="${esc(JSON.stringify(preview))}"`;
+            const code = preview.kind !== 'text' && preview.kind !== 'markdown';
+            thumb = code ? `<span class="ch-list-lang">${esc(preview.language)}</span><code>${esc(preview.lines.slice(0, 5).join('\n'))}</code>`
+                : `<span class="ch-list-prose">${esc(clean(preview.lines.join(' '), 220))}</span>`;
+            thumb = `<span class="ch-list-lines${code ? ' is-code' : ''}">${thumb}</span>`;
+        } else if (row.type === 'screenshot' && row.screenshot_url && _pastePublic(row)) {
+            thumb = `<img src="${esc(abs(row.screenshot_url))}" alt="" loading="lazy" decoding="async" width="320" height="180">`;
+        } else thumb = glyphs.svg(row.type === 'screenshot' ? 'image' : 'code', { size: 32 });
+    }
+    return `<a class="ch-list-card" href="${esc(abs(item.url))}"${attrs}><span class="ch-list-thumb">${thumb}</span>`
+        + `<span class="ch-list-title">${esc(clean(item.name, 120))}</span>${meta ? `<span class="ch-list-meta">${meta}</span>` : ''}</a>`;
+}
+/** A paste anyone may open: what its picture may be shown for (an adult or one-read screenshot is not drawn). */
+const _pastePublic = (row) => row.visibility === 'public' && !row.locked && !row.burn_after_read && !row.is_nsfw && (row.audience == null || row.audience === 'public');
 const CHANNEL_MAX_PAGE = 500;
 const CHANNEL_CACHE_MS = 60_000;   // the page says who is live, so it is kept a minute, not five
 
@@ -1585,7 +1627,12 @@ function render(meta, urlPath) {
         ? head.replace(/<\/head>/i, _headBlock(meta) + '</head>')
         : head + _headBlock(meta) + rest;
     if (meta.standalone) {
-        const page = `<body class="ch-list-page"><main class="ch-list-content">${meta.snapshot}</main></body></html>`;
+        // A section page's preview look (ov-preview.css, under the id ov-preview.js looks for) and its scripts come after the
+        // cards: the page paints without them.
+        const scripts = (meta.scripts || []).map((src) => (src.endsWith('.css')
+            ? `<link rel="stylesheet" id="ov-preview-style" href="${esc(assets.versioned(src))}">`
+            : `<script src="${esc(assets.versioned(src))}" defer></script>`)).join('');
+        const page = `<body class="ch-list-page"><main class="ch-list-content">${meta.snapshot}</main>${scripts}</body></html>`;
         return html.replace(/<body[^>]*>[\s\S]*$/i, page);
     }
     // Server-rendered crawlable content, right after <body>. It's REAL content (so AI text
