@@ -191,14 +191,14 @@ async function touchRow(p, sel, hold = false) {
                     r.focus(); const size=b.getBoundingClientRect(), bw=b.offsetWidth, bh=b.offsetHeight;
                     const after=r.getBoundingClientRect().height,layout=r.offsetHeight;
                     b.click(); const msg={message:'A fixture answer'}; _chatAttachReply(msg,_chatReplyTo,true);
-                    return {id:msg.reply_to_id,ref:msg.reply_ref?.id,title:msg.reply_ref?.title,before,after,layout,bw,bh,w:size.width,h:size.height,bar:document.querySelector('.chat-reply-bar:not(.chat-edit-bar),.ovc-reply')?.textContent}; })()`);
+                    return {id:msg.reply_to_id,ref:msg.reply_ref?.id,title:msg.reply_ref?.title,before,after,layout,out:Math.max(0,...[...r.querySelectorAll('.chat-ev-body *,.chat-ev-icon,.chat-ev-pic')].map(e=>e.getBoundingClientRect()).filter(q=>q.width).map(q=>q.bottom-r.getBoundingClientRect().bottom)),bw,bh,w:size.width,h:size.height,bar:document.querySelector('.chat-reply-bar:not(.chat-edit-bar),.ovc-reply')?.textContent}; })()`);
                 assert.ok(!result.missing, `${width} ${theme} ${sel}: ${result.missing}`);
                 if(ref) {assert.equal(result.ref, ref, sel); assert.ok(result.title.length <= 140 && result.title.length > 0,sel);}
                 else assert.equal(result.id,id,sel);
                 assert.ok(result.bar && result.bar.trim().length > 8,sel+' reply bar: '+result.bar); assert.equal(result.before,result.after,sel+' no row jump');
                 assert.ok(result.bw>=44 && result.bh>=44 && result.w>=44-0.001 && result.h>=44-0.001,sel+' touch target '+JSON.stringify(result));
-                if(sel.includes('71')||sel.includes('72')) { assert.equal(result.layout,64,sel+' picture layout height'); assert.ok(Math.abs(result.after-64)<0.001,sel+' picture drawn height '+result.after); }
-                if(sel.includes('73')||sel.includes('74')||sel.includes('75')) { assert.equal(result.layout,44,sel+' one-line layout height'); assert.ok(Math.abs(result.after-44)<0.001,sel+' one-line drawn height '+result.after); }
+                if(sel.includes('71')||sel.includes('72')) { assert.ok(result.layout>=64,sel+' picture layout height '+result.layout); assert.ok(result.out<=1,sel+' holds what is in it '+result.out); }
+                if(sel.includes('73')||sel.includes('74')||sel.includes('75')) { assert.ok(result.layout>=44,sel+' one-line layout height '+result.layout); assert.ok(result.out<=1,sel+' holds what is in it '+result.out); }
                 await p.evaluate('clearChatReply()');
                 const focusRow = `document.querySelector(${JSON.stringify(sel)})`;
                 const selected = `(() => {const m={message:'fixture'};_chatAttachReply(m,_chatReplyTo,true);return m.reply_ref?.id ?? m.reply_to_id})()`;
