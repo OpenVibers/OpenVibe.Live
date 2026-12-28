@@ -10,6 +10,10 @@
 .pc-chat-col.has-stage > .pc-messages { grid-area: 1 / 1; min-height: 0; padding-inline: 16px; }
 .pc-chat-col.has-stage > .pc-input-area { grid-area: 2 / 1; padding-inline: 16px; }
 .pc-chat-col.has-stage > .ps { grid-area: 1 / 2 / 3 / 3; }
+/* The chat's settings open over the messages, not in a row of their own under the box. */
+.pc-chat-col.has-stage > .chat-settings-panel { grid-area: 1 / 1; align-self: start; z-index: 5; max-height: 100%; }
+/* The button is gone where the panel cannot be (.pc-hbtn sets a display, which would win over the attribute). */
+.pc-hbtn[hidden] { display: none; }
 
 .ps { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; padding: 14px; box-sizing: border-box; overflow: hidden auto; scrollbar-width: thin; overscroll-behavior: contain; border-left: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-secondary); }
 .ps[hidden] { display: none; }
