@@ -3781,7 +3781,20 @@ function _dvrFramesCell(elapsedMs, paused) {
         const u = OT.frameUrlFor(fr, elapsedMs, ranges);
         if (u) return { url: u, cover: true };
     }
-    return OT.frameFor ? OT.frameFor(fr, elapsedMs, ranges) : null;
+    if (!OT.frameFor) return null;
+    const near = OT.frameFor(fr, elapsedMs, ranges);
+    if (near) return near;
+    // The bar's live end, past the newest still: stills come every ~40 s, so the newest one is often further back than
+    // the reach between two stills (and later than the index's last range, read up to 20 s ago). It counts there up to
+    // one and a half of the stills' spacing (the index's spacing_ms) back, unless a newer part started in between.
+    const spacing = +fr.spacing_ms;
+    if (!(spacing > 0)) return null;
+    let newest = -Infinity;
+    for (const sh of fr.sheets || []) for (const t of (sh && sh.url && sh.tiles) || []) if (+t.at_ms > newest) newest = +t.at_ms;
+    for (const f of fr.recent || []) if (f && f.url && +f.at_ms > newest) newest = +f.at_ms;
+    if (!(elapsedMs >= newest) || elapsedMs - newest > spacing * 1.5) return null;
+    if ((ranges || []).some((r) => r.from > newest && r.from <= elapsedMs)) return null;
+    return OT.frameFor(fr, newest, ranges);
 }
 
 /** Preload the sheets around a moment (and recent frames in reach) once each: hovering never waits or storms. */
@@ -3818,7 +3831,7 @@ function _dvrFrameImage(url) {
         if (dvrState.framesImages !== known || known.get(url) !== 'loading') return;   // another recording since
         known.set(url, to);
         const prev = document.getElementById('dvr-preview');
-        if (prev && !prev.hidden && prev.dataset.pic === url && dvrState.previewX != null) _dvrPreviewPaint(dvrState.previewX);
+        if (prev && !prev.hidden && prev.dataset.pic === url && dvrState.previewX != null) _dvrPreviewPaint(dvrState.previewX, dvrState.previewFingerY);
     };
     const im = new Image();
     im.onload = settle('ok');
@@ -3944,8 +3957,8 @@ function _dvrPreviewHide() {
     if (prev) prev.hidden = true;
 }
 
-/** Paint the hover/scrub preview for a pointer x over the bar. */
-function _dvrPreviewPaint(clientX) {
+/** Paint the hover/scrub preview for a pointer x over the bar (fingerY: where a finger touches, for a touch drag). */
+function _dvrPreviewPaint(clientX, fingerY) {
     const wrap = document.getElementById('dvr-progress-wrap');
     const prev = document.getElementById('dvr-preview');
     if (!wrap || !prev || !dvrState.active) return;
@@ -3962,10 +3975,50 @@ function _dvrPreviewPaint(clientX) {
     const video = document.getElementById('video-element');
     const found = _dvrFramesCell(elapsedMs, !!(video && video.paused));
     dvrState.previewX = clientX;
+    dvrState.previewFingerY = Number.isFinite(fingerY) ? fingerY : null;
     prev.dataset.pic = found && found.url ? found.url : '';
     // Only a picture that loaded paints: one still loading or failed is no picture (yet).
     const cell = found && found.url && _dvrFrameImage(found.url) === 'ok' ? found : null;
     if (found && found.kind === 'sheet' && elapsedMs != null) _dvrPreloadFrames(elapsedMs);
+    // No picture near the pointer: the time shows alone, without an empty box.
+    prev.classList.toggle('no-pic', !(cell && cell.url));
+    const bEl = prev.querySelector('.dvr-preview-t b');
+    const sEl = prev.querySelector('.dvr-preview-t span');
+    if (bEl) bEl.textContent = _dvrFmtTime(t);
+    const behind = span.total - barSec;
+    if (sEl) {
+        const gap = _dvrGapAt(elapsedMs);
+        const marker = !gap && typeof _dvrNearMarker === 'function' ? _dvrNearMarker(t) : null;
+        if (gap) {
+            sEl.textContent = `Gap · ${_DVR_GAP_WORDS[gap.reason] || 'in the stream'} · ${_dvrFmtTime((gap.to - gap.from) / 1000)}`;
+        } else if (marker) {
+            const OT = window.OpenVibeTimeline;
+            const badge = OT && OT.markerBadge ? OT.markerBadge(marker.kind) : (marker.kind ? marker.kind[0].toUpperCase() + marker.kind.slice(1) : '');
+            sEl.textContent = marker.label ? `${badge}: ${marker.label}` : badge;
+        } else {
+            sEl.textContent = behind > 1 ? `\u2212${_dvrFmtTime(behind)} behind live` : 'Live edge';
+        }
+    }
+    // Inside the player and the bar's row at both ends: the card's middle stays half its width (and 8 px) from their sides.
+    const box = (document.getElementById('video-container') || wrap).getBoundingClientRect();
+    const place = () => {
+        prev.style.bottom = '';
+        const half = (prev.offsetWidth || 168) / 2 + 8;
+        const lo = Math.max(box.left, wrapRect.left) - wrapRect.left + half;
+        const hi = Math.min(box.right, wrapRect.right) - wrapRect.left - half;
+        prev.style.left = `${Math.max(lo, Math.min(clientX - wrapRect.left, Math.max(lo, hi)))}px`;
+        if (dvrState.previewFingerY == null) return true;
+        // A finger covers the bar under it, and a fingertip is about 44 px across: the card ends 24 px above where it
+        // touches, and fits in the player above that.
+        const r = prev.getBoundingClientRect();
+        const raise = Math.max(0, r.bottom - (dvrState.previewFingerY - 24));
+        if (raise) prev.style.bottom = `calc(100% + ${8 + Math.ceil(raise)}px)`;
+        return r.top - raise >= box.top + 2;
+    };
+    prev.classList.remove('is-small', 'is-tight');
+    prev.hidden = false;
+    // A phone's player is short: a smaller picture, else the time alone, rather than a card cut off by the player's top.
+    if (!place()) { prev.classList.add('is-small'); if (!place()) { prev.classList.replace('is-small', 'is-tight'); place(); } }
     const thumb = prev.querySelector('.dvr-preview-thumb');
     if (thumb && cell && cell.url) {
         thumb.classList.remove('is-empty');
@@ -3992,28 +4045,6 @@ function _dvrPreviewPaint(clientX) {
         thumb.style.backgroundPositionX = '';
         thumb.style.backgroundPositionY = '';
     }
-    // No picture near the pointer: the time shows alone, without an empty box.
-    prev.classList.toggle('no-pic', !(cell && cell.url));
-    const bEl = prev.querySelector('.dvr-preview-t b');
-    const sEl = prev.querySelector('.dvr-preview-t span');
-    if (bEl) bEl.textContent = _dvrFmtTime(t);
-    const behind = span.total - barSec;
-    if (sEl) {
-        const gap = _dvrGapAt(elapsedMs);
-        const marker = !gap && typeof _dvrNearMarker === 'function' ? _dvrNearMarker(t) : null;
-        if (gap) {
-            sEl.textContent = `Gap · ${_DVR_GAP_WORDS[gap.reason] || 'in the stream'} · ${_dvrFmtTime((gap.to - gap.from) / 1000)}`;
-        } else if (marker) {
-            const OT = window.OpenVibeTimeline;
-            const badge = OT && OT.markerBadge ? OT.markerBadge(marker.kind) : (marker.kind ? marker.kind[0].toUpperCase() + marker.kind.slice(1) : '');
-            sEl.textContent = marker.label ? `${badge}: ${marker.label}` : badge;
-        } else {
-            sEl.textContent = behind > 1 ? `\u2212${_dvrFmtTime(behind)} behind live` : 'Live edge';
-        }
-    }
-    const x = Math.max(92, Math.min(clientX - wrapRect.left, Math.max(92, wrapRect.width - 92)));
-    prev.style.left = `${x}px`;
-    prev.hidden = false;
 }
 
 /**
@@ -4108,14 +4139,14 @@ function setupDVRSeek() {
         dvrState.seeking = true;
         const pct = pctAt(e.touches[0].clientX);
         preview(pct);
-        _dvrPreviewPaint(e.touches[0].clientX);
+        _dvrPreviewPaint(e.touches[0].clientX, e.touches[0].clientY);
         e.preventDefault();
     }, { passive: false });
     wrap.addEventListener('touchmove', (e) => {
         if (!dvrState.seeking || !e.touches[0]) return;
         const pct = pctAt(e.touches[0].clientX);
         preview(pct);
-        _dvrPreviewPaint(e.touches[0].clientX);
+        _dvrPreviewPaint(e.touches[0].clientX, e.touches[0].clientY);
         e.preventDefault();
     }, { passive: false });
     wrap.addEventListener('touchend', (e) => {
@@ -4532,6 +4563,9 @@ function setupVideoControls() {
 
     btnVol.onclick = () => {
         popVolume();
+        // Sound the browser held back: the first press turns it on, never on and off again (the page-wide first touch
+        // leaves this button to decide, and JSMPEG's held-back Web Audio never told `muted`).
+        if (unlockSound()) { muted = false; return; }
         muted = !muted;
         btnVol.innerHTML = muted
             ? '<i class="fa-solid fa-volume-xmark"></i>'

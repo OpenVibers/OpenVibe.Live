@@ -598,6 +598,12 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview-thumb.is-empty { display: grid; place-items: center; background: color-mix(in srgb, var(--text-primary, #e6edf7) 8%, transparent); color: var(--text-muted, #7386a3); }
 /* No picture near the pointer: the time shows alone, without an empty box. */
 .dvr-preview.no-pic .dvr-preview-thumb { display: none; }
+/* A finger drag on a short player (a phone's 16:9 player is ~220 px): the card above the finger is smaller, and where
+   even that does not fit the time shows alone (stream-player.js _dvrPreviewPaint). */
+.dvr-preview.is-small { width: 128px; margin-left: -64px; }
+.dvr-preview.is-small .dvr-preview-thumb { height: 72px; }
+.dvr-preview.is-small .dvr-preview-t { padding: 4px 8px 5px; }
+.dvr-preview.is-tight .dvr-preview-thumb { display: none; }
 .dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
 .dvr-preview-thumb:not(.is-empty) svg { display: none; }
 .dvr-preview-t { padding: 6px 10px 8px; font-size: .78125rem; line-height: 1.35; }
@@ -2274,10 +2280,10 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
    room above the bar. */
 .ch-bot-overlay-slot.is-stage-game { bottom: 0; }
 .ch-bot-overlay-slot iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: auto; }
-/* The browser's "Tap for sound" layer (z-index 20) covers the picture, and so the robot's controls: the first press on
-   the horn, the lights or a stick only turned the sound on, and every time the stream restarted (the robot
-   reconnecting) the layer came back (the owner, 2026-12-03: "the honking doesnt work and led lights dont change …
-   sometimes it does sometimes it doesnt"). Over a robot the layer takes no press of its own, so a press on a control
+/* The browser's "Tap for sound" layer (z-index 4, after the slot: over it, under the bar) covers the picture, and so the
+   robot's controls: the first press on the horn, the lights or a stick only turned the sound on, and every time the
+   stream restarted (the robot reconnecting) the layer came back (the owner, 2026-12-03: "the honking doesnt work and
+   led lights dont change … sometimes it does sometimes it doesnt"). Over a robot the layer takes no press of its own, so a press on a control
    reaches the frame; a press anywhere on the picture still turns the sound on (stream-player.js listens on the whole
    page) and the pill stays a button. */
 #page-channel.ch-bot-overlay .unmute-overlay { pointer-events: none; }

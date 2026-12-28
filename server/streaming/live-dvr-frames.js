@@ -37,7 +37,10 @@ const config = {
     sheetCols: 4,
     sheetRows: 3,          // 12 tiles per sheet ≈ 6 min at the 30 s cadence
     maxSheetsPerPart: 48,  // ≈ 5 h of stream; older sheets fall off the front
-    maxDistanceMs: 30000,  // thumbnail cadence is ~30 s: nothing nearer exists
+    maxDistanceMs: 30000,  // the reach before a part has two stills (pending, or one still)
+    spacingMs: 40000,      // the stills' spacing until a part has two (seen ~40 s on openvibe.live, 12-28)
+    minSpacingMs: 5000,
+    maxSpacingMs: 120000,
     retentionMs: 60 * 60 * 1000,   // part files die some time after the stream ends
     maxTotalBytes: 256 * 1024 * 1024,
     recentAdvertised: 8,   // un-sheeted tiles named individually near the live edge
@@ -266,16 +269,40 @@ function indexFor(streamId, vodId, opts = {}) {
     }));
     const recent = state.recent.slice(-config.recentAdvertised).map((t) => ({ at_ms: t.atMs, url: frameUrl(sid, state.vodId, t.file) }));
     const status = (sheets.length || recent.length) ? 'ready' : 'pending';
+    // The reach follows the stills' real spacing (reachMs), so every moment between two stills has a picture (a fixed
+    // 30 s left a hole around the middle of a wider gap). spacing_ms lets the bar's live end take the
+    // newest still up to one and a half spacings back (stream-player.js _dvrFramesCell).
+    const ats = state.sheets.flatMap((sh) => sh.tiles.map((t) => t.at_ms)).concat(state.recent.map((t) => t.atMs));
+    const spacing = stillSpacingMs(ats);
     return {
         frames: {
             status,
-            max_distance_ms: config.maxDistanceMs,
+            max_distance_ms: reachMs(spacing),
+            spacing_ms: spacing,
             sheets: status === 'ready' ? sheets : [],
             recent: status === 'ready' ? recent : [],
         },
         ranges: status === 'ready' ? [{ from_ms: 0, to_ms: to }] : [],
         gaps: [],
     };
+}
+
+/** How far a still reaches: a little more than half the spacing, and never less than the fixed reach (one wider gap among close stills keeps its pictures). */
+function reachMs(spacing) { return Math.max(config.maxDistanceMs, Math.ceil(spacing * 0.6)); }
+
+/**
+ * How far apart the part's stills really are: most of the last dozen gaps
+ * (their 75th percentile, so a little jitter in the thumbnail's ~30-45 s
+ * cadence is covered), within 5 s..2 min. The default until there are two.
+ */
+function stillSpacingMs(atList) {
+    const ats = [...new Set(atList.filter(Number.isFinite))].sort((a, b) => a - b);
+    const gaps = [];
+    for (let i = 1; i < ats.length; i++) gaps.push(ats[i] - ats[i - 1]);
+    if (!gaps.length) return config.spacingMs;
+    const last = gaps.slice(-12).sort((a, b) => a - b);
+    const p75 = last[Math.min(last.length - 1, Math.floor(last.length * 0.75))];
+    return Math.max(config.minSpacingMs, Math.min(config.maxSpacingMs, p75));
 }
 
 /** The absolute path of a picture file of the active part, or null. */
@@ -496,6 +523,8 @@ async function checkAccess(req, streamId, deps = {}) {
 function reset() { locks.clear(); capTally.bytes = null; capTally.at = 0; }
 
 module.exports = {
+    stillSpacingMs,
+    reachMs,
     config,
     dir,
     noteThumbnail,

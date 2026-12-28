@@ -2112,8 +2112,11 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 /* Viewers and uptime: plain stats on the bar, not coloured pills (owner, 2026-10-20: "this gui should be improved"). */
 .viewer-badge i, .uptime-badge i { color: rgba(255,255,255,0.65); }
 /* Muted by the browser's autoplay rule: the stream stays in view, a pill says so, and a tap anywhere on it brings the sound
-   in (stream-player.js showUnmuteOverlay; the same look as the shared player's "Tap for sound"). */
-.unmute-overlay { position: absolute; inset: 0; z-index: 20; cursor: pointer; background: transparent; -webkit-tap-highlight-color: transparent; }
+   in (stream-player.js showUnmuteOverlay; the same look as the shared player's "Tap for sound"). It lies under the player's
+   bar (.video-overlay, z-index 10) and its panels: over them, the first press on the seek bar, pause, quality or full
+   screen only turned the sound on, and nobody could hover the bar for a picture (12-28). A press on the bar still turns
+   the sound on too (stream-player.js listens on the whole page). */
+.unmute-overlay { position: absolute; inset: 0; z-index: 4; cursor: pointer; background: transparent; -webkit-tap-highlight-color: transparent; }
 .unmute-pill { position: absolute; left: 12px; top: 12px; display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px 8px 11px; border-radius: 999px; background: rgba(0,0,0,0.66); color: #fff; font: 650 13px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); box-shadow: 0 4px 18px rgba(0,0,0,0.35); animation: unmute-pop var(--ov-dur-3, .3s) var(--ov-ease-out, ease-out) both; }
 .unmute-overlay:hover .unmute-pill, .unmute-overlay:focus-visible .unmute-pill { background: var(--accent-strong, var(--accent, #3b82f6)); color: var(--on-accent-strong, #fff); }
 /* Muted by the person's own choice (stream-player.js showMutedHint): the same pill as a button, for six seconds. */
