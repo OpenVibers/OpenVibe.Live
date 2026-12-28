@@ -105,6 +105,8 @@ assert.deepEqual(errors, [], 'Visible Live copy uses anon/anons for people who a
     const module = { exports: {} };
     const src = fs.readFileSync(path.join(ROOT, 'server/ai/viewers/director.js'), 'utf8');
     vm.runInNewContext(src, { module, require(name) {
+        // The director's typed context comes from its own allow-list module; only the AI call is stubbed.
+        if (name === '../context/viewer-plan') return require(path.join(ROOT, 'server/ai/context/viewer-plan.js'));
         assert.equal(name, './ai-run');
         return { viewerRun: async (workflow, input) => { calls.push([workflow, input.stable]); return null; } };
     } });

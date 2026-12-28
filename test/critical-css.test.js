@@ -117,6 +117,14 @@ ok('a feature\'s deferCss arrives without blocking, in its cascade place');
     walk(critical.parse(fs.readFileSync(critical.HOME, 'utf8')));
     const stale = listed.filter((x) => !inFile.has(x));
     assert.ok(stale.length <= listed.length * 0.15, `critical-home.json is stale (${stale.length} of ${listed.length} no longer in home.css): run node scripts/perf/critical-home-css.js`);
+    // 12-23 (Ask 23): the Shipped card keeps its place from the first paint while it is empty and when shipped.js hides
+    // it (the feed failed or had nothing). A feed that failed before the full home.css came, at 1280 px or on a touch
+    // tablet, took the place away (the stats rose 68 px, then fell back): every rule that keeps it is in the subset.
+    const keeps = [];
+    const keepWalk = (list) => { for (const n of list) { if (n.type === 'rule' && critical.splitSelectors(n.selector).some((x) => /\.hero-latest(?::empty|\[hidden\])$/.test(x))) keeps.push(n.text.trim()); else if (n.type === 'block') keepWalk(n.children); } };
+    keepWalk(critical.parse(fs.readFileSync(critical.HOME, 'utf8')));
+    assert.ok(keeps.length >= 4, `home.css keeps the Shipped card's place, empty and hidden (${keeps.length})`);
+    keeps.forEach((rule) => assert.ok(home.css.includes(rule), `the first paint keeps the Shipped card's place: ${rule}`));
     const page = assets.renderRoute(doc, '/');
     const head = page.slice(0, page.indexOf('</head>'));
     assert.ok(head.includes(`<link rel="stylesheet" href="/css/features/home.core.css?v=${home.hash}" data-ov-first-paint>`), 'the subset blocks on the home');

@@ -3,7 +3,9 @@
 // newest stream memory of any source (context.seenBlock: getLatestStreamMemory, by offset), the scene producer reads
 // only verified live frames (getLatestLiveStreamMemory). A live cat followed by a cached empty-desk thumbnail before
 // the next tick used to invite a reaction to the empty desk, and the cat never got a cue of its own.
-// The real engine _tick, the real context.volatileTail (seenBlock included), the real scene producer and a real
+// The director's context (Live#1568, context.viewerPlanTail) carries no picture text at all, so the invitation is the
+// typed scene_change moment, woken only by the producer's live cue.
+// The real engine _tick, the real context.viewerPlanTail, the real scene producer and a real
 // Scheduler run; the stream rows, chat reads, budget, director and log are stubs, the scheduler's timer never fires:
 // nothing is posted to chat and no AI provider is called.
 const assert = require('node:assert/strict');
@@ -19,7 +21,6 @@ const engine = require('../server/ai/viewers/engine');
 const { Scheduler } = require('../server/ai/viewers/scheduler');
 const { createNovelty } = require('../server/ai/viewers/novelty');
 
-const NOTE = 'what is on screen just changed';
 const bots = [{ id: 1, username: 'ana' }, { id: 2, username: 'bo' }, { id: 3, username: 'cy' }];
 const started = new Date(Date.now() - 10 * 60000).toISOString();
 const live = { id: 7, user_id: 70, is_live: 1, ended_at: null, started_at: started, title: 'test', viewer_count: 3 };
@@ -41,8 +42,8 @@ insightClient.peekGlobal = () => null;
 localOnly.allowsNow = async () => true;
 budget.status = async () => ({ mode: 'normal', active: true });
 settingsMod.isQuietNow = () => false;
-director.plan = async ({ volatileText, carries }) => {
-    asked.push({ text: volatileText, carries });
+director.plan = async ({ stableText, contextData, moment, carries }) => {
+    asked.push({ text: `${stableText}\n${JSON.stringify(contextData)}\n${JSON.stringify(moment)}`, moment, carries });
     return { plan: { skip: true, lines: [] }, usage: { input: 10, cached: 0, output: 1 }, cost: 0, model: 'stub' };
 };
 poster.log = async () => {};
@@ -79,14 +80,16 @@ function write(source, description, tags) {
         tags: JSON.stringify(tags), scene_tags: source === 'live' ? JSON.stringify(tags) : null,
         scene_broadcast_id: source === 'live' ? live.id : null, offset_seconds: id });
 }
+// Every picture description ever written: none of them may reach the director (Live#1568: its private context has no
+// frame text; a scene change is the typed moment { source: 'vision', kind: 'scene_change' } and carries 'see').
+const PICTURES = /desk|laptop|lamp|cat|keyboard|fireworks|city|beach|sunset|dog|chair/i;
 async function pass(w) {
     asked.length = 0;
     await engine._tick(w);
     assert.equal(asked.length, 1, 'the pass reached the director');
-    const { text, carries } = asked[0];
-    const screen = (text.match(/^On screen \([^)]*\): .*$/gm) || []);
-    assert.ok(screen.length <= 1, `one picture at most in the tail: ${screen.join(' | ')}`);
-    return { invited: text.includes(NOTE), screen: screen[0] || '', carries };
+    const { text, moment, carries } = asked[0];
+    assert.doesNotMatch(text, PICTURES, `no picture text is sent to the director: ${text}`);
+    return { invited: !!moment && moment.source === 'vision' && moment.kind === 'scene_change', carries };
 }
 
 (async () => {
@@ -95,22 +98,18 @@ async function pass(w) {
     write('live', 'A desk with a laptop and a lamp', ['desk', 'lamp', 'laptop']);
     let r = await pass(w);
     assert.equal(r.invited, false, 'the first live picture is a baseline');
-    assert.match(r.screen, /A desk with a laptop and a lamp/);
 
     // A live cat, then a cached empty-desk thumbnail, both before the next tick.
     write('live', 'A cat walks across the keyboard', ['cat', 'desk', 'keyboard']);
     write('cached', 'An empty desk', ['desk']);
     r = await pass(w);
     assert.equal(r.invited, true, 'the live change invites a reaction');
-    assert.match(r.screen, /A cat walks across the keyboard \[cat, desk, keyboard\]/, 'about the live frame that changed');
-    assert.doesNotMatch(r.screen, /empty desk/i, 'never about the cached thumbnail shown last');
     assert.ok(r.carries.includes('see'), 'the frame is vision: the local-only fence sees it');
 
     // The live cat again (a new row of the same picture): no second invitation, and the tail shows it as usual.
     write('live', 'A cat walks across the keyboard', ['keyboard', 'cat', 'desk']);
     r = await pass(w);
     assert.equal(r.invited, false, 'the cat was invited once already');
-    assert.match(r.screen, /A cat walks across the keyboard/);
 
     // A cached or recording row that differs from the live picture is no scene change on its own.
     write('cached', 'Fireworks over a city', ['city', 'fireworks']);
@@ -125,9 +124,7 @@ async function pass(w) {
     write('recording', 'A beach at sunset', ['beach']);
     r = await pass(w);
     assert.equal(r.invited, true, 'the next live change invites a reaction');
-    assert.match(r.screen, /A dog sits on the chair \[chair, dog\]/);
-    assert.doesNotMatch(r.screen, /beach/i);
 
-    console.log('ai-viewers-scene-bound: a scene invitation shows the live frame that changed, never an interleaved cached frame');
+    console.log('ai-viewers-scene-bound: a scene invitation follows the live frame that changed, never an interleaved cached frame, and sends no picture text');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
