@@ -223,6 +223,21 @@ console.warn = () => {};
         assert.strictEqual(alerts()[0].frame.kind, kind);
     }
 
+    // Chat refused the moment or could not be reached: nothing shows on the overlay, so nothing counts it as sent.
+    {
+        overlayRoutes._reset();
+        const takes = delivery.event;
+        delivery.event = async (target, frame, opts) => { sent.push({ target, frame, key: opts && opts.key }); return null; };
+        sent.length = 0;
+        const lost = await overlay.emit({ streamerId: 3, kind: 'tip', who: { name: 'Ann' }, amount: { value: 5, unit: 'vibes' }, text: null, naturalKey: 'chat-said-no' });
+        assert.strictEqual(sent.length, 1, 'Chat was asked');
+        assert.strictEqual(lost, null, 'a moment Chat did not take is no frame sent');
+        const unsent = await call('/api/overlay/test-alert', { kind: 'follow' }, 3);
+        assert.strictEqual(unsent.status, 503, `the test button says it could not be sent: ${JSON.stringify(unsent.json)}`);
+        assert.ok(!(unsent.json && unsent.json.ok), 'and never ok');
+        delivery.event = takes;
+    }
+
     // And it is rate-limited: a test button, not a firehose.
     overlayRoutes._reset();
     let refused = 0;
