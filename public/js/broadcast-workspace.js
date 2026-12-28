@@ -5508,6 +5508,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         const previous = platformField.value;
         const next = tile.dataset.restreamPlatform;
         if (previous === next || saving || login.disabled) return;
+        if (isEdit || isRsEdit) changed = true;   // in a new destination, looking through the platforms changes nothing yet
         const previousPlatform = _wsRestreamPlatforms[previous];
         if (!isEdit && field('ws-rs-name').value === previousPlatform?.name) field('ws-rs-name').value = '';
         if (!isEdit && field('ws-rs-server-url').value === previousPlatform?.defaultUrl) field('ws-rs-server-url').value = '';
