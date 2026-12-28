@@ -358,17 +358,42 @@ const SEGMENT_COLS = 's.id, s.stream_id, s.user_id, s.topic_id, s.start_sec, s.t
 const EPISODE_COLS = 'r.stream_id, r.user_id, r.title, r.logline, r.recap, r.chapters_json, r.vod_id, r.minutes, r.aired_at, (SELECT p.media_url FROM rundown_pictures p WHERE p.stream_id = r.stream_id AND p.media_url IS NOT NULL AND p.status <> \'refused\''
     + ' AND NOT EXISTS (SELECT 1 FROM streams st LEFT JOIN channels ch ON ch.user_id = st.user_id WHERE st.id = r.stream_id AND (COALESCE(st.is_nsfw, 0) <> 0 OR COALESCE(ch.force_nsfw, 0) <> 0))) AS picture_url';
 
+/**
+ * stream id → what it is talking about now, for a card everybody reads (the Rundown's on-air row, the home card's "Now:"):
+ * the title of its latest take everyone may see (TAKE_SHOWN) and the topic of its latest such take whose topic is live.
+ * An Only me episode, one staff hid, a hidden take or a hidden topic gives nothing here; a stream with none is left out.
+ */
+async function talkingNow(streamIds) {
+    const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!ids.length) return new Map();
+    const rows = await db.all(`SELECT s.id AS stream_id,
+            (SELECT g.title FROM rundown_segments g WHERE g.stream_id = s.id AND ${TAKE_SHOWN('g')} ORDER BY g.start_sec DESC, g.id DESC LIMIT 1) AS talking_about,
+            tp.slug AS topic_slug, tp.title AS topic_title
+        FROM streams s LEFT JOIN LATERAL (SELECT t.slug, t.title FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id AND t.status = 'live'
+            WHERE g.stream_id = s.id AND ${TAKE_SHOWN('g')} ORDER BY g.start_sec DESC, g.id DESC LIMIT 1) tp ON true
+        WHERE s.id = ANY(?)`, [ids]);
+    const out = new Map();
+    for (const r of rows) {
+        if (!r.talking_about && !r.topic_title) continue;
+        out.set(Number(r.stream_id), { talking_about: r.talking_about || null, topic: r.topic_title ? { slug: r.topic_slug || null, title: r.topic_title } : null });
+    }
+    return out;
+}
+
 async function onAir() {
     const rows = await db.all(`SELECT s.id AS stream_id, s.user_id, s.title AS stream_title, s.is_nsfw, s.thumbnail_url,
-            COALESCE(c.force_nsfw, 0) AS channel_force_nsfw,
-            (SELECT g.title FROM rundown_segments g WHERE g.stream_id = s.id AND g.status = 'live' ORDER BY g.start_sec DESC LIMIT 1) AS talking_about,
-            (SELECT t.slug FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id WHERE g.stream_id = s.id AND g.status = 'live' ORDER BY g.start_sec DESC LIMIT 1) AS topic_slug,
-            (SELECT t.title FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id WHERE g.stream_id = s.id AND g.status = 'live' ORDER BY g.start_sec DESC LIMIT 1) AS topic_title
+            COALESCE(c.force_nsfw, 0) AS channel_force_nsfw
         FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id
         WHERE s.is_live = 1 AND ${db.listedSql('s')} AND s.user_id NOT IN (SELECT user_id FROM arena_opt_outs) ORDER BY s.viewer_count DESC NULLS LAST LIMIT 12`);
-    const ppl = await people(rows.map((r) => r.user_id));
-    const thumbs = await thumbnailsFor(rows.map((r) => ({ stream_id: r.stream_id, is_live: 1, is_nsfw: r.is_nsfw, channel_force_nsfw: r.channel_force_nsfw, thumbnail_url: r.thumbnail_url })));
-    return rows.map((r) => ({ stream_id: Number(r.stream_id), user: ppl.get(Number(r.user_id)) || null, stream_title: r.stream_title || null, thumbnail_url: thumbs.get(Number(r.stream_id)) || null, talking_about: r.talking_about || null, topic: r.topic_slug ? { slug: r.topic_slug, title: r.topic_title } : null })).filter((r) => r.user);
+    const [ppl, thumbs, now] = await Promise.all([
+        people(rows.map((r) => r.user_id)),
+        thumbnailsFor(rows.map((r) => ({ stream_id: r.stream_id, is_live: 1, is_nsfw: r.is_nsfw, channel_force_nsfw: r.channel_force_nsfw, thumbnail_url: r.thumbnail_url }))),
+        talkingNow(rows.map((r) => r.stream_id)),
+    ]);
+    return rows.map((r) => {
+        const n = now.get(Number(r.stream_id));
+        return { stream_id: Number(r.stream_id), user: ppl.get(Number(r.user_id)) || null, stream_title: r.stream_title || null, thumbnail_url: thumbs.get(Number(r.stream_id)) || null, talking_about: n ? n.talking_about : null, topic: n ? n.topic : null };
+    }).filter((r) => r.user);
 }
 
 /** Trending topics: only what everyone may see is counted. */
@@ -796,5 +821,5 @@ async function setOptOut(userId, out) {
 
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
-module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
+module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, talkingNow, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
     forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, TAKE_OWN_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };

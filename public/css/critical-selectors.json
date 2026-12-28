@@ -16,6 +16,7 @@
   ],
   "selectors": [
     "#app",
+    "#navbar-mount > .openvibe-navbar.navbar[data-ov-hydrate]",
     "#page-home",
     "#page-home .container > .section-header:first-child",
     "#page-home .hero",
@@ -389,6 +390,7 @@
     "body :is(.user-ai-modal-overlay)",
     "body :is(.vc-modal-overlay)",
     "body.ov-nav-overlay .navbar.ovnav-top",
+    "body.ov-nav-overlay > #navbar-mount:has(> noscript nav)",
     "body::after",
     "body::before",
     "button",

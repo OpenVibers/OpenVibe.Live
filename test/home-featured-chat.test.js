@@ -221,6 +221,11 @@ const chatStub = http.createServer((req, res) => {
 
         // 18+ streams stay in the featured pick; the card carries the label and Shared's gate.
         await db.run("UPDATE rundown_topics SET status = 'live' WHERE id = ?", [topicId]);
+        // An episode staff hid keeps its takes from before that rule 'live': the Now line asks what the Rundown keeps.
+        await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Pulled', ov_now(), 'hidden')", [sid, streamerId]);
+        assert.strictEqual((await get('/api/home/featured')).body.now, null, 'an episode staff hid is not public');
+        await db.run('DELETE FROM rundown_episodes WHERE stream_id = ?', [sid]);
+        assert.deepStrictEqual((await get('/api/home/featured')).body.now, { kind: 'topic', text: 'Robot arms' }, 'shown again once it is not hidden');
         await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ?', [sid]);
         const f3 = await get('/api/home/featured');
         assert.strictEqual(f3.body.stream.id, sid, 'an 18+ stream is still featured');

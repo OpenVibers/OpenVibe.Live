@@ -888,7 +888,11 @@ class StreamRecorder {
             this._closePlainConsumers(rec.webrtcState);
             if (!rec.vodId) return;
             if (rec.type === 'external') return;   // its owner finalizes it; verified history is imported separately
-            if (rec.mediaStartedAt && !rec.clipsOnly) require('./stream-history').partEnded(streamId, rec.vodId, stoppedAt).catch(() => {});
+            if (rec.mediaStartedAt && !rec.clipsOnly) {
+                require('./stream-history').partEnded(streamId, rec.vodId, stoppedAt).catch(() => {});
+                // The part's stills become the recording's hover pictures in Media (off unless LIVE_STILLS_TO_MEDIA=1; never waited on).
+                try { require('./stills-to-media').partEnded(streamId, rec.vodId, { endedAt: stoppedAt }); } catch { /* never breaks the stop */ }
+            }
             if (rec.type === 'rtp') {
                 await media.ingestRtpStop(rec.vodId).catch((e) => console.warn(`[VOD] rtp stop failed (vod ${rec.vodId}):`, e.message));
             } else if (rec.type === 'chunks') {
@@ -1027,6 +1031,9 @@ class StreamRecorder {
             console.warn(`[VOD] Media is no longer recording stream ${sid} (vod ${rec.vodId}${status.row_recording ? ', left recording by a restart' : ''}): finishing that part and resuming in a new one`);
             this._closePlainConsumers(rec.webrtcState);
             this.activeRecordings.delete(sid);
+            if (rec.mediaStartedAt && !rec.clipsOnly) {
+                try { require('./stills-to-media').partEnded(sid, rec.vodId); } catch { /* never breaks the heal */ }
+            }
             if (status.row_recording) media.finalizeVod(rec.vodId).catch(() => { /* Media's own sweep finalizes it */ });
             this._healAttempts.delete(sid);
             resumed.push(sid);
@@ -1035,12 +1042,19 @@ class StreamRecorder {
         return resumed;
     }
 
-    /** Called by the Media webhook when a vod finishes/fails so state can't go stale. */
-    onVodSettled(vodId) {
+    /**
+     * Called by the Media webhook when a vod finishes/fails so state can't go stale. A part Media finished while it was
+     * still active here ends here (the twin of checkActiveRecordings, whichever notices first): a ready one hands its
+     * stills over the same way, before the next part's first still deletes them.
+     */
+    onVodSettled(vodId, { ready = false } = {}) {
         for (const [sid, rec] of this.activeRecordings) {
             if (rec.vodId === vodId) {
                 this._closePlainConsumers(rec.webrtcState);
                 this.activeRecordings.delete(sid);
+                if (ready && rec.type !== 'external' && rec.mediaStartedAt && !rec.clipsOnly) {
+                    try { require('./stills-to-media').partEnded(sid, rec.vodId); } catch { /* never breaks the event */ }
+                }
                 break;
             }
         }
