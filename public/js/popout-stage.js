@@ -125,6 +125,7 @@
             if (!r.ok) throw new Error(`clips: ${r.status}`);   // asked again with the next live check, like a lost connection
             const data = await r.json();
             if (ask !== clipsAsk || name !== now.name) return;
+            if (data && data.clipsOfFailed) throw new Error('clips: the recordings service did not answer');
             const rows = data && Array.isArray(data.clipsOfStreams) ? data.clipsOfStreams.slice(0, CLIPS) : [];
             clips.replaceChildren(...rows.map((c) => {
                 const a = el('a', 'ps-clip');
@@ -132,6 +133,7 @@
                 a.target = '_blank';
                 a.rel = 'noopener';
                 const pic = el('span', 'ps-clip-pic');
+                pic.setAttribute('data-ov-labels-media', '');   // an 18+ clip's picture is covered like everywhere else
                 if (/^https:\/\//.test(String(c.thumbnail_url || ''))) {
                     const img = el('img');
                     img.alt = '';
@@ -144,6 +146,7 @@
                 const secs = Number(c.duration_seconds || c.duration) || 0;
                 if (secs) pic.append(el('span', 'ps-clip-len', long(secs * 1000)));
                 a.append(pic, el('span', 'ps-clip-title', c.title || 'Clip'));
+                if (typeof ovMarkLabels === 'function') ovMarkLabels(a, c);
                 return a;
             }));
             more.hidden = !rows.length;

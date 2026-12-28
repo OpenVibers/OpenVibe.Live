@@ -19,6 +19,7 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
 const root = path.join(__dirname, '..', 'public');
 const shared = path.dirname(require.resolve('openvibe-shared/package.json'));
 const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml' };
+let clipsAnswer = null;   // what the clips' address says instead
 const STREAM = { id: 42, title: 'Building <b>the</b> thing', thumbnail_url: '/api/thumbnails/42.gif', started_at: new Date(Date.now() - 65 * 60000).toISOString(), viewer_count: 5, username: 'Maticus', managed_stream_id: 3, managed_stream_slug: 'den' };
 const GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 const json = (res, body) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -30,6 +31,7 @@ const server = http.createServer((req, res) => {
     asked.push(p + url.search);
     if (p === '/api/streams/channel/Maticus/live') return json(res, { channel: { user_id: 7, username: 'Maticus' }, streams: [STREAM] });
     if (p === '/api/streams/channel/Maticus' && clipsDown) { clipsDown = false; res.writeHead(502); return res.end(); }
+    if (p === '/api/streams/channel/Maticus' && clipsAnswer) return json(res, { channel: { user_id: 7, username: 'Maticus' }, ...clipsAnswer });
     if (p === '/api/streams/channel/Maticus') return json(res, { channel: { user_id: 7, username: 'Maticus' }, clipsOfStreams: [{ id: 9, title: 'A clip <i>of</i> it', duration_seconds: 65, thumbnail_url: '' }] });
     if (p === '/api/thumbnails/42.gif') { res.writeHead(200, { 'content-type': 'image/gif' }); return res.end(GIF); }
     if (p === '/@Maticus/popout') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<!doctype html><title>player</title>'); }
@@ -94,6 +96,17 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         assert.ok(asked.filter((x) => x.includes('clipsOfLimit')).length > before, 'asked again');
         assert.strictEqual(await w.p.evaluate(`window.dispatchEvent(new StorageEvent('storage', { key: 'ov_live_session_epoch', newValue: 'x' })); document.querySelectorAll('.ps-clip').length`), 0, 'signed out in another window: gone here too');
         await h.eventually(async () => assert.strictEqual((await w.facts()).clips.length, 1, 'and asked for again'), { timeout: 5000, every: 50 });
+        // An 18+ clip's picture is covered, whatever the stream is; an ordinary one's is clear. An answer without the recordings service is asked again.
+        const clipBlur = () => w.p.evaluate(`[...document.querySelectorAll('.ps-clip-pic > *')].map((n) => getComputedStyle(n).filter)`);
+        assert.ok((await clipBlur()).every((f) => f === 'none'));
+        clipsAnswer = { clipsOfStreams: [], clipsOfFailed: true };
+        await w.p.evaluate(`window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
+        await h.eventually(async () => assert.strictEqual((await w.facts()).clips.length, 0), { timeout: 5000, every: 50 });
+        clipsAnswer = { clipsOfStreams: [{ id: 9, title: 'A clip', duration_seconds: 65, thumbnail_url: '', content_labels: { labels: ['18+'] }, is_nsfw: 1 }] };
+        await h.eventually(async () => { await w.p.evaluate(`OvPopoutStage.update({})`); assert.strictEqual((await w.facts()).clips.length, 1, 'asked again'); }, { timeout: 5000, every: 100 });
+        assert.ok((await clipBlur()).every((f) => /blur\(24px\)/.test(f)), 'an 18+ clip is covered');
+        clipsAnswer = null;
+        await w.p.evaluate(`window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
         // An 18+ stream's still is blurred until this browser confirmed; an ordinary one is clear.
         const blur = () => w.p.evaluate(`getComputedStyle(document.querySelector('.ps-still')).filter`);
         assert.strictEqual(await blur(), 'none');
