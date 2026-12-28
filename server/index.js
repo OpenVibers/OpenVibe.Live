@@ -1863,6 +1863,9 @@ async function start() {
 
             // Also clean up old live-stream thumbnails (>1 hour)
             liveThumbs.cleanupOldThumbnails();
+            // And the DVR hover pictures kept from them (per-part caps and
+            // post-stream retention live in live-dvr-frames.js; off in drills).
+            require('./streaming/live-dvr-frames').sweep().catch((e) => console.warn('[DVR frames] sweep:', e.message));
 
             // Live pictures are their own 5 s timer below (server/streaming/live-thumb-cadence.js): a first
             // picture within 15 s of go-live and a fresh one about every 30 s while someone is watching. This
