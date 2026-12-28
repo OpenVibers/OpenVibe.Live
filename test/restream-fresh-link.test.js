@@ -133,7 +133,12 @@ let server;
     // ── 2) The real sheet code, its api() calling the real routes as the signed-in person.
     const wsSrc = fs.readFileSync(path.join(__dirname, '../public/js/broadcast-workspace.js'), 'utf8');
     const proofSrc = fs.readFileSync(path.join(__dirname, '../public/js/restream-link-proof.js'), 'utf8');
-    const box = { innerHTML: '', style: {}, insertAdjacentHTML() {} };
+    // The open restream sheet (broadcast-workspace.js _wsShowRestreamForm): its connect box, the platform picked, and the
+    // footer's status line, where a sign-in that did not finish is told (only while this platform's sheet is open).
+    const box = { innerHTML: '', style: {}, insertAdjacentHTML() {}, isConnected: true };
+    const platformField = { value: 'youtube' };
+    const statusLine = { dataset: {}, textContent: '' };
+    const sheet = { 'ws-rs-connect': box, 'ws-rs-platform': platformField, 'ws-rs-rs-status': statusLine };
     const listeners = {};
     const toasts = [];
     let poll = null, popup = null, signedInAs = 951;
@@ -146,7 +151,7 @@ let server;
         },
         document: {
             addEventListener() {},
-            getElementById(id) { return id === 'ws-rs-connect' ? box : null; },
+            getElementById(id) { return sheet[id] || null; },
             querySelectorAll() { return []; },
         },
         localStorage: { getItem() { return null; }, setItem() {} },
@@ -230,15 +235,16 @@ let server;
     await poll();
     await flush();
     assert.ok(toasts.some((t) => /Signed in to youtube/.test(t.msg)), 'the poll finishes a same-account sign-in: ' + JSON.stringify(toasts));
-    assert.ok(!toasts.some((t) => /closed before it finished/.test(t.msg)), 'not "the window closed before it finished"');
+    assert.ok(!toasts.some((t) => /closed before it finished/.test(t.msg)) && !/closed before it finished/.test(statusLine.textContent), 'not "the window closed before it finished": ' + statusLine.textContent);
     assert.ok(/Signed in as Fresh Channel at /.test(box.innerHTML), box.innerHTML);
 
     // An answer after the sheet gave up (the window closed with nothing) does not revive it.
     toasts.length = 0;
+    statusLine.textContent = ''; statusLine.dataset = {};
     ws._wsConnectPlatform('youtube');
     popup.closed = true;
     await poll(); await poll();
-    assert.ok(toasts.some((t) => /closed before it finished/.test(t.msg)), JSON.stringify(toasts));
+    assert.ok(/closed before it finished/.test(statusLine.textContent) && statusLine.dataset.tone === 'error', 'the sheet says the window closed before it finished: ' + JSON.stringify(statusLine));
     const late = await startAndCallback(951);
     send(late);
     await flush();

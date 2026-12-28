@@ -1395,10 +1395,13 @@ function _renderHistoryOffscreen(chatEl, payload, widget = true, skipIds = null,
         }
     }
     // The floating widget gets the same history, once, in the background (it is hidden on most
-    // pages; mirroring 500 rows into it one by one cost as much as rendering the main chat).
+    // pages; mirroring 500 rows into it one by one cost as much as rendering the main chat). These rows are the reader's
+    // of this moment (a moderator's held lines, a writer's own held line): signed out or another account before the idle
+    // moment came (_chatReaderChanged moves _fcwGen), they are not put in the next reader's list.
     const forWidget = widget ? _fcwHistoryBuffer.slice(-200) : [];
     _fcwHistoryBuffer = null;
-    if (forWidget.length) _idle(() => { const prev = _loadingHistory; _loadingHistory = true; try { forWidget.forEach((m) => _fcwAddMessage(m)); } finally { _loadingHistory = prev; } });
+    const fcwGen = _fcwGen;
+    if (forWidget.length) _idle(() => { if (fcwGen !== _fcwGen) return; const prev = _loadingHistory; _loadingHistory = true; try { forWidget.forEach((m) => _fcwAddMessage(m)); } finally { _loadingHistory = prev; } });
     return staging;
 }
 const _idle = (fn) => (window.requestIdleCallback ? requestIdleCallback(fn, { timeout: 1200 }) : setTimeout(fn, 60));
