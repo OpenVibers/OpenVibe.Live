@@ -411,16 +411,16 @@ class MediaQueue {
         return true;
     }
 
-    /** Turn a yt-dlp wall of text into one line a viewer can act on. */
+    /** Turn a yt-dlp wall of text into one line a viewer can act on. failRequest adds "Refunded." once the money is back. */
     _viewerFacingError(message) {
         const m = String(message || '').toLowerCase();
-        if (m.includes('yt-dlp is not available')) return 'The server cannot play media right now. Refunded.';
-        if (m.includes('bot')) return 'YouTube blocked this video on the server (sign-in check). Refunded.';
-        if (m.includes('private')) return 'That video is private. Refunded.';
-        if (m.includes('members-only')) return 'That video is members-only. Refunded.';
-        if (m.includes('age')) return 'That video is age-restricted. Refunded.';
-        if (m.includes('unavailable') || m.includes('not available')) return 'That video is unavailable. Refunded.';
-        return 'That media could not be played. Refunded.';
+        if (m.includes('yt-dlp is not available')) return 'The server cannot play media right now.';
+        if (m.includes('bot')) return 'YouTube blocked this video on the server (sign-in check).';
+        if (m.includes('private')) return 'That video is private.';
+        if (m.includes('members-only')) return 'That video is members-only.';
+        if (m.includes('age')) return 'That video is age-restricted.';
+        if (m.includes('unavailable') || m.includes('not available')) return 'That video is unavailable.';
+        return 'That media could not be played.';
     }
 
     /**
@@ -644,19 +644,29 @@ class MediaQueue {
     }
 
     /**
-     * Mark a request as failed and auto-refund the user.
+     * Mark a request as failed and auto-refund the user. Its error text says "Refunded." only when the money is back:
+     * this refund gave something back, or an earlier one already had. A refund that did not happen (wallet down,
+     * money writes frozen, nothing was paid) leaves the text without it, and the streamer's Refund still open.
      */
     async failRequest(requestId, errorMessage) {
         const request = await db.getMediaRequestById(requestId);
         if (!request) return null;
 
+        // The caller's text never decides it: a "Refunded." it carries is dropped and added back only after a refund.
+        const text = String(errorMessage || 'Playback failed').replace(/\s*Refunded\.\s*$/i, '') || 'Playback failed';
         // Only while it is still queued or playing, decided in the write: a late report for a request that already
         // played, was skipped or was removed keeps its status, and is not refunded.
-        const failed = await db.failOpenMediaRequest(requestId, errorMessage || 'Playback failed', new Date().toISOString());
+        const failed = await db.failOpenMediaRequest(requestId, text, new Date().toISOString());
         if (!failed) return await db.getMediaRequestById(requestId);
 
-        // Auto-refund on failure (a Promise when OpenVibe.Billing refunds it)
-        Promise.resolve(this.refund(requestId)).catch((e) => console.warn('[MediaQueue] refund failed:', e.message));
+        // Auto-refund on failure, waited for (OpenVibe.Billing or the wallet answers first).
+        const refunded = await Promise.resolve(this.refund(requestId)).catch((e) => {
+            console.warn('[MediaQueue] refund failed:', e.message);
+            return 0;
+        });
+        if (Number(refunded) > 0 || Number(failed.refunded) === 1) {
+            await db.updateMediaRequest(requestId, { last_error: `${text} Refunded.` });
+        }
 
         await db.renormalizePendingMediaRequestPositions(request.streamer_id);
         this.broadcastQueueUpdate(request.streamer_id);

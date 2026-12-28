@@ -7,6 +7,8 @@
  *  - Once the wallet answers, Refund credits the coins once and marks the row; a later Refund is 0.
  *  - Two Refunds at once credit once and only one reports the amount.
  *  - The reconciler does not mark a request refunded when the refund found no linked wallet.
+ *  - A failed request's text says "Refunded." only once the coins are back, and failRequest waits for the refund:
+ *    wallet down, nothing paid → no "Refunded."; the owner's /fail with the wallet up → "Refunded." in its answer.
  *
  *   npm test -- media-refund-wallet   (its own migrated test database)
  */
@@ -82,15 +84,15 @@ globalThis.fetch = async (url, opts = {}) => {
     app.use('/api/media', require('../server/media/routes'));
     const server = http.createServer(app).listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    const refund = (id) => new Promise((resolve, reject) => {
-        const req = http.request({ host: '127.0.0.1', port: server.address().port, path: `/api/media/queue/${id}/refund`, method: 'POST',
+    const refund = (id, action = 'refund', body = {}) => new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port: server.address().port, path: `/api/media/queue/${id}/${action}`, method: 'POST',
             headers: { 'content-type': 'application/json', 'x-test-user': '3' } }, (res) => {
             let text = '';
             res.on('data', (c) => { text += c; });
             res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* not json */ } resolve({ status: res.statusCode, json }); });
         });
         req.on('error', reject);
-        req.end('{}');
+        req.end(JSON.stringify(body));
     });
 
     try {
@@ -133,9 +135,10 @@ globalThis.fetch = async (url, opts = {}) => {
         // ── The auto-refund on a failed request, with the wallet down ─────────────────
         const c = await paidRequest(5);
         net.mode = 'down';
-        await mq.failRequest(c, 'yt-dlp failed');
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        assert.strictEqual((await row(c)).status, 'failed');
+        const failedC = await mq.failRequest(c, 'That video is private. Refunded.');
+        assert.strictEqual(failedC.status, 'failed');
+        assert.ok(net.calls.some((x) => x.key === `live:media_refund:${c}`), 'failRequest waited for the refund it tried');
+        assert.strictEqual(failedC.last_error, 'That video is private.', 'no coins came back, so the text does not say Refunded');
         assert.strictEqual(Number((await row(c)).refunded), 0, 'a failed auto-refund leaves Refund open');
         net.mode = 'ok';
         r = await refund(c);
@@ -166,6 +169,42 @@ globalThis.fetch = async (url, opts = {}) => {
         assert.strictEqual(await mq.reconcileCharges({ olderThanMs: -60_000 }), 1);
         assert.strictEqual(Number((await row(e)).refunded), 1);
         assert.strictEqual(net.balance, 50, 'the coins came back once');
+
+        // ── "Refunded." is said when the money is back ────────────────────────────────
+        // The channel owner reports a playing request failed, the wallet answers: the answer already has the refund.
+        const f = await paidRequest(4);
+        await db.updateMediaRequest(f, { status: 'playing' });
+        assert.strictEqual((await row(f)).status, 'playing');
+        r = await refund(f, 'fail', { error: 'The media could not be loaded' });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+        assert.strictEqual(r.json.request.status, 'failed');
+        assert.strictEqual(Number(r.json.request.refunded), 1, 'the refund is done before the answer');
+        assert.strictEqual(r.json.request.last_error, 'The media could not be loaded Refunded.');
+        assert.strictEqual(net.balance, 54);
+        // A late second report changes nothing and refunds nothing more.
+        r = await refund(f, 'fail', { error: 'again' });
+        assert.strictEqual(r.json.request.last_error, 'The media could not be loaded Refunded.');
+        assert.strictEqual(net.balance, 54);
+
+        // A server-side failure that cannot play (the extraction path) with the wallet up.
+        const g = await paidRequest(6);
+        assert.strictEqual(await mq._failIfTerminal(g, 'ERROR: Private video'), true);
+        assert.strictEqual((await row(g)).last_error, 'That video is private. Refunded.');
+        assert.strictEqual(net.balance, 60);
+
+        // A free request has nothing to give back: no "Refunded.".
+        const h = await paidRequest(0);
+        await mq._failIfTerminal(h, 'ERROR: Private video');
+        assert.strictEqual((await row(h)).status, 'failed');
+        assert.strictEqual((await row(h)).last_error, 'That video is private.');
+
+        // Refunded by the streamer while still queued, then failed: the money is back, so it says so (and credits once).
+        const k = await paidRequest(2);
+        r = await refund(k);
+        assert.strictEqual(r.json.refunded, 2);
+        await mq.failRequest(k, 'Playback failed');
+        assert.strictEqual((await row(k)).last_error, 'Playback failed Refunded.');
+        assert.strictEqual(net.balance, 62);
     } finally {
         server.close();
     }
