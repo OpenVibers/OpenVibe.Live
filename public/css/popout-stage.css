@@ -5,15 +5,13 @@
 .pc-messages { font-size: clamp(0.83rem, 0.7rem + 0.28vw, 1.15rem); }
 .pc-messages > .chat-msg:not(.system) { max-width: 110ch; }
 
-/* The chat column: messages and the box under them, the stream on the right of both. */
-.pc-chat-col.has-stage { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) clamp(380px, 44%, 1120px); }
-.pc-chat-col.has-stage > .pc-messages { grid-area: 1 / 1; min-height: 0; padding-inline: 16px; }
-.pc-chat-col.has-stage > .pc-input-area { grid-area: 2 / 1; padding-inline: 16px; }
-.pc-chat-col.has-stage > .ps { grid-area: 1 / 2 / 3 / 3; }
-/* The chat's settings open over the messages, not in a row of their own under the box. */
-.pc-chat-col.has-stage > .chat-settings-panel { grid-area: 1 / 1; align-self: start; z-index: 5; max-height: 100%; }
-/* The button is gone where the panel cannot be (.pc-hbtn sets a display, which would win over the attribute). */
-.pc-hbtn[hidden] { display: none; }
+/* The chat column: the settings panel when it is open (chat.js puts it first in the column), the messages and the box
+   under them, the stream on the right of all three. Without the panel its row is empty, as in the narrow column. */
+.pc-chat-col.has-stage { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) clamp(380px, 44%, 1120px); }
+.pc-chat-col.has-stage > .chat-settings-panel { grid-area: 1 / 1; min-height: 0; }
+.pc-chat-col.has-stage > .pc-messages { grid-area: 2 / 1; min-height: 0; padding-inline: 16px; }
+.pc-chat-col.has-stage > .pc-input-area { grid-area: 3 / 1; padding-inline: 16px; }
+.pc-chat-col.has-stage > .ps { grid-area: 1 / 2 / 4 / 3; }
 
 .ps { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; padding: 14px; box-sizing: border-box; overflow: hidden auto; scrollbar-width: thin; overscroll-behavior: contain; border-left: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-secondary); }
 .ps[hidden] { display: none; }

@@ -107,6 +107,8 @@
         .pc-header-left > i { color: var(--accent, #3b82f6); }
         #pc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .pc-hbtn { width: 38px; height: 38px; display: inline-grid; place-items: center; border-radius: 10px; font-size: 0.95rem; }
+        /* Its display beats the browser's own [hidden] rule: a button put away (the stream's, with no room for it) stays away. */
+        .pc-hbtn[hidden] { display: none; }
         .pc-conn-dot { box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 0%, transparent); }
         .pc-conn-dot.connected { box-shadow: 0 0 0 3px color-mix(in srgb, var(--success, #22c55e) 25%, transparent); }
         .pc-body { position: relative; }
