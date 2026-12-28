@@ -172,9 +172,16 @@
     // Somebody else at this browser: what the clips list held for the person before (their own private ones) goes at once, an
     // answer still on its way is dropped, and the list is asked for as the one who is here now.
     // Signed in or out in this window, or in another one of this browser (app.js _signalLiveSessionChange and its token).
-    const otherPerson = () => { clipsAsk += 1; clipsOf = null; clips.replaceChildren(); more.hidden = true; lay(); };
-    window.addEventListener('openvibe-auth-changed', otherPerson);
-    window.addEventListener('storage', (e) => { if (e.key === null || /^(ov_live_session_epoch|token|ov_token|ov_sso_hint)$/.test(e.key)) otherPerson(); });
+    // After the other window's change this page's own currentUser is out of date: nothing here counts as the viewer's own until it knows.
+    let unsure = false;
+    const otherPerson = () => { clipsAsk += 1; clipsOf = null; clips.replaceChildren(); more.hidden = true; label(); lay(); };
+    // Marked by the page's own rule (app.js), so a sign-in, a sign-out or another person here decides again whose it is.
+    function label() {
+        const s = now.stream;
+        if (typeof ovMarkLabels === 'function') ovMarkLabels(stage, s ? { ...s, username: unsure ? '' : s.username || now.name, is_nsfw: Number(s.is_nsfw) || now.mature ? 1 : 0 } : {});
+    }
+    window.addEventListener('openvibe-auth-changed', () => { unsure = false; otherPerson(); });
+    window.addEventListener('storage', (e) => { if (e.key === null || /^(ov_live_session_epoch|token|ov_token|ov_sso_hint)$/.test(e.key)) { unsure = true; otherPerson(); } });
     if (typeof ResizeObserver === 'function') new ResizeObserver(lay).observe(col);
     else window.addEventListener('resize', lay);
 
@@ -184,9 +191,7 @@
             now = { ...now, ...next };
             if (playing != null && (!now.stream || now.stream.id !== playing)) stopPlayer();
             stage.classList.toggle('is-live', !!now.stream);
-            // Marked by the page's own rule (app.js), so a sign-in, a sign-out or another person here decides again whose it is.
-            const s = now.stream;
-            if (typeof ovMarkLabels === 'function') ovMarkLabels(stage, s ? { ...s, username: s.username || now.name, is_nsfw: Number(s.is_nsfw) || now.mature ? 1 : 0 } : {});
+            label();
             play.hidden = !now.stream;
             title.textContent = now.stream ? (now.stream.title || 'Live') : `${now.name || ''}`;
             if (now.name) open.href = channelPath();
