@@ -47,6 +47,22 @@ function _mirrorChannelState() {
 }
 _mirrorChannelState();
 
+/**
+ * A section's selection checkboxes show only while its Manage menu (.ch-owner-tools) is open: the section carries
+ * .ch-manage-open for channel.css, a class and not :has(.ch-owner-tools[open]) (channel-state-classes.test.js keeps
+ * channel.css at 20 :has() rules or fewer). A <details> 'toggle' does not bubble, so it is caught on the way down; it
+ * fires for a click, a key and a script that sets .open alike.
+ */
+const _CH_MANAGE_SECTIONS = '#ch-panel-videos, #ch-panel-clips-taken, #ch-panel-pastes';
+function _chSyncManageOpen(menu) {
+    const section = menu && menu.closest ? menu.closest(_CH_MANAGE_SECTIONS) : null;
+    if (!section) return;
+    section.classList.toggle('ch-manage-open', !!section.querySelector('.ch-owner-tools[open]'));
+}
+document.addEventListener('toggle', (e) => {
+    if (e.target && e.target.matches && e.target.matches('.ch-owner-tools')) _chSyncManageOpen(e.target);
+}, true);
+
 /* The player's viewer count: the watched stream's viewers everywhere it goes out, added up, and a tap lists them
    (viewer-places.js; owner, 2026-10-26: on a phone it left out Twitch, Kick, YouTube and RobotStreamer). The server's
    places (GET /streams/channel, on load and every poll) give the platforms. OpenVibe's own count also comes live from
