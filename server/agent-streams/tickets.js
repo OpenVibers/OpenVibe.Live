@@ -69,7 +69,9 @@ async function currentExpiry(managedStreamId) {
  * stream made private while the request was on its way gets no ticket (null). The owner's tickets need no row.
  *
  * A ticket the sharing system let in (`via` share) on a stream that is not public is minted, first or renewed, only
- * while the sharing system still lets its person in (shareOpen): a share taken back or run out stops the renewals too.
+ * while the sharing system still lets its person in (shareOpen), asked before the insert and again after it: a share
+ * taken back or run out stops the renewals too, also one on its way while the share was changed. A renewal names the
+ * chain's person (routes.js viewSubject), not whoever presents it.
  */
 async function issueView(managedStreamId, { subject = null, via = 'owner', renewsUntil = null, stream = null } = {}) {
     const raw = token('wvt_');
@@ -88,6 +90,12 @@ async function issueView(managedStreamId, { subject = null, via = 'owner', renew
                     AND unlisted_secret_hash IS NOT DISTINCT FROM ?::text FOR SHARE) AS unchanged`,
         [...values, managedStreamId, stream.visibility, stream.unlisted_secret_hash || null]);
         if (!made || !made.changes) return null;
+        // Asked again once the ticket is written: a share taken back while this was on its way was followed
+        // (expireEndedShares) before the ticket existed, so this ticket would outlive it by ten minutes.
+        if (via === 'share' && !await shareOpen(stream, subject)) {
+            await db.run('UPDATE agent_view_tickets SET expires_at = now() WHERE token_hash = ?', [sha256(raw)]);
+            return null;
+        }
     }
     return { ticket: raw, expires_at: expires.toISOString() };
 }

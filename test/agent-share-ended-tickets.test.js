@@ -178,6 +178,49 @@ async function check(name, fn) {
             assert.strictEqual(again.status, 403, `the renewal is refused (${JSON.stringify(again.data)})`);
             assert.strictEqual((await renew(await guestTicket(CAT), CAT)).status, 200, 'the person still on the share renews');
         });
+        await check('a guest\'s embed (its ticket minted for them, read and renewed with no cookies) works while they are on the share', async () => {
+            await shareWith([SID.bob, SID.cat]);
+            // Codes or the Dock mints it with the guest's own token; the embed page then reads and renews it signed out.
+            const minted = await call('POST', `/api/streams/agent/${id}/view-ticket`, { as: BOB, body: {} });
+            assert.strictEqual(minted.status, 200, JSON.stringify(minted.data));
+            const read = await call('GET', `/api/streams/agent/${id}?vt=${encodeURIComponent(minted.data.ticket)}`, { as: 0 });
+            assert.strictEqual(read.status, 200, `the embed loads (${JSON.stringify(read.data)})`);
+            assert.match(read.data.view_ticket, /^wvt_/, 'and continues the chain');
+            const next = await renew(read.data.view_ticket, 0);
+            assert.strictEqual(next.status, 200, `the embed renews (${JSON.stringify(next.data)})`);
+            await shareWith([SID.cat]);
+            for (const t of [minted.data.ticket, read.data.view_ticket, next.data.ticket]) {
+                assert.strictEqual(await tickets.findViewById(t, agent.managed_stream_id), null, 'taken off: every ticket of the embed is over');
+            }
+            assert.strictEqual((await renew(next.data.ticket, 0)).status, 403, 'and it no longer renews');
+        });
+        await check('a renewal on its way while the share is taken back gets no ticket', async () => {
+            await shareWith([SID.bob, SID.cat]);
+            const ticket = await guestTicket(BOB);
+            const realCanView = sharing.canView;
+            let release; const gate = new Promise((ok) => { release = ok; });
+            let arrived; const atGate = new Promise((ok) => { arrived = ok; });
+            let armed = true;
+            // The renewal is let in, then waits (a slow read) before its ticket is written.
+            sharing.canView = async (...args) => {
+                const answer = await realCanView(...args);
+                if (armed) { armed = false; arrived(); await gate; }
+                return answer;
+            };
+            try {
+                const pending = renew(ticket, BOB);
+                await atGate;
+                await shareWith([SID.cat]);
+                release();
+                const late = await pending;
+                assert.strictEqual(late.status, 403, `the late renewal is refused (${JSON.stringify(late.data)})`);
+                const live = await db.get(`SELECT COUNT(*) AS n FROM agent_view_tickets WHERE managed_stream_id = ? AND via = 'share'
+                    AND subject = ? AND expires_at > now()`, [agent.managed_stream_id, SID.bob]);
+                assert.strictEqual(Number(live.n), 0, 'and no ticket of the person taken off is left');
+            } finally {
+                sharing.canView = realCanView;
+            }
+        });
         await check('a share ticket is minted only for a person the sharing system lets in now', async () => {
             const row = await service.getByManagedStreamId(agent.managed_stream_id);
             assert.strictEqual(await tickets.issueView(agent.managed_stream_id, { via: 'share', subject: SID.bob, stream: row }), null, 'not for one taken off');
