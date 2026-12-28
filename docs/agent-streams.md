@@ -79,6 +79,11 @@ Rotating the link or changing the visibility stops every invited viewer's ticket
 answers `403`, reading with it `404`, a WHEP offer `401`, the socket `4003`). The owner's tickets, their page's and the
 embed's they minted, keep renewing.
 
+Taking a person off the share on the Share sheet stops that person's tickets once the change is answered
+(`tickets.expireEndedShares`, from `shareRouterFor` in `server/index.js`); the others on the share keep theirs. A share
+ticket is minted, first or renewed, only while the sharing system still lets its person in, so a share that ran out by
+its own date stops at the next renewal (ten minutes at most).
+
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.
 
