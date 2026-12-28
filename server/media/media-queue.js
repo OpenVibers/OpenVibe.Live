@@ -39,6 +39,9 @@ const DEFAULTS = {
     download_mode: 'stream',  // 'stream' = extract URL, 'download' = download file to disk
 };
 
+// The error an OpenCoins charge with no answer leaves on its request (addRequest, reconcileCharges); refund() reads it.
+const OPENCOINS_UNCONFIRMED = 'The OpenCoins charge could not be confirmed';
+
 const DIRECT_AUDIO_EXT = /\.(mp3|wav|ogg|m4a|aac|flac)(\?.*)?$/i;
 const DIRECT_VIDEO_EXT = /\.(mp4|webm|ogv|mov|m4v)(\?.*)?$/i;
 
@@ -201,8 +204,9 @@ class MediaQueue {
      * 'charging' row left by a crash). The viewer was told it failed, so the request stays failed
      * and the coins must end where they started: charge again with the same key (a replay if the
      * first one landed, a new debit if it did not), then refund it (`live:media_refund:<id>`, also
-     * keyed). A 409 on the re-charge means nothing was ever taken. Anything still unanswered waits
-     * for the next run.
+     * keyed). A 409 on the re-charge means nothing was ever taken: the row keeps charge_state
+     * 'never_charged', so a later Refund gives nothing back. Anything still unanswered, or an account with no
+     * linked wallet to ask, waits for the next run.
      */
     async reconcileCharges({ olderThanMs = 60_000, limit = 50 } = {}) {
         const cutoff = new Date(Date.now() - olderThanMs).toISOString().replace('T', ' ').slice(0, 19);
@@ -221,7 +225,9 @@ class MediaQueue {
                 let charged = true;
                 try {
                     const out = await wallet.debit(r.user_id, r.cost, label, `live:media_req:${r.id}`);
-                    if (!out) charged = false;   // unlinked: nothing can have been taken
+                    // No wallet to ask (the account was unlinked since the first debit, or the link could not be
+                    // read) does not show that nothing was taken: like a refund with no wallet, it waits for the next run.
+                    if (!out) throw new Error('the re-charge found no linked OpenCoins wallet');
                 } catch (e) {
                     if (e && e.status === 409) charged = false;
                     else throw e;
@@ -231,7 +237,7 @@ class MediaQueue {
                     const credited = await wallet.credit(r.user_id, r.cost, `Refund: ${r.title || 'media request'}`, `live:media_refund:${r.id}`);
                     if (!credited) throw new Error('the refund found no linked OpenCoins wallet');
                 }
-                await db.updateMediaRequest(r.id, { charge_state: null, refunded: charged ? 1 : 0, status: 'failed', last_error: r.last_error || 'The OpenCoins charge could not be confirmed' });
+                await db.updateMediaRequest(r.id, { charge_state: charged ? null : 'never_charged', refunded: charged ? 1 : 0, status: 'failed', last_error: r.last_error || OPENCOINS_UNCONFIRMED });
                 settled++;
             } catch (e) {
                 console.warn(`[MediaQueue] charge of request ${r.id} still unsettled: ${e.message}`);
@@ -573,7 +579,7 @@ class MediaQueue {
 
     /**
      * Refund coins for a failed or skipped request.
-     * Returns the refunded amount, or 0 if already refunded.
+     * Returns the refunded amount, or 0 if already refunded or nothing was taken for it.
      */
     async refund(requestId) {
         const request = await db.getMediaRequestById(requestId);
@@ -583,6 +589,20 @@ class MediaQueue {
         const amount = request.cost || 0;
         const currency = this.currencyOf({ currency: request.currency });
         if (amount <= 0 || request.currency === 'free') return 0;
+        // Only a charge that is known to have landed is given back. Vibes: Billing's charge on record decides
+        // (billing-actions.refundMedia). Channel points: the keyed spend in the points log. OpenCoins: a charge
+        // still running or unanswered ('charging', 'unknown') is reconcileCharges()'s to settle, and one it found
+        // never taken ('never_charged') has nothing to give back.
+        if (currency === 'points') {
+            // A request with no charge_state was paid: since the keyed log (09-23) only a spend on record clears it,
+            // and before it the row was written after the spend, with no log row. A charge_state needs the log row.
+            if (request.charge_state && !await db.get('SELECT 1 AS taken FROM channel_points_log WHERE idempotency_key = ?', [`live:media_req:${request.id}`])) return 0;
+        } else if (currency === 'opencoins') {
+            if (request.charge_state) return 0;
+            // A release before 'never_charged' settled such a charge as charge_state NULL, refunded 0, with the error
+            // addRequest and the reconciler write: that request never joined the queue, and nothing was taken for it.
+            if (request.status === 'failed' && request.last_error === OPENCOINS_UNCONFIRMED) return 0;
+        }
 
         // Give back what was actually taken. `currency` is the one recorded on the request
         // at charge time, not the channel's current setting.
@@ -630,11 +650,10 @@ class MediaQueue {
         const request = await db.getMediaRequestById(requestId);
         if (!request) return null;
 
-        await db.updateMediaRequest(requestId, {
-            status: 'failed',
-            ended_at: new Date().toISOString(),
-            last_error: errorMessage || 'Playback failed',
-        });
+        // Only while it is still queued or playing, decided in the write: a late report for a request that already
+        // played, was skipped or was removed keeps its status, and is not refunded.
+        const failed = await db.failOpenMediaRequest(requestId, errorMessage || 'Playback failed', new Date().toISOString());
+        if (!failed) return await db.getMediaRequestById(requestId);
 
         // Auto-refund on failure (a Promise when OpenVibe.Billing refunds it)
         Promise.resolve(this.refund(requestId)).catch((e) => console.warn('[MediaQueue] refund failed:', e.message));

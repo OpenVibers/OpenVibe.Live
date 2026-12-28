@@ -4642,6 +4642,14 @@ async function endOpenMediaRequest(streamerId, id, endedAt) {
     return (r && r.rows && r.rows[0]) || null;
 }
 
+// A failure report ends only a request that is still queued or playing, in the same statement: a late report for one
+// that already played, was skipped or was removed keeps its label, and is not refunded. → the failed row, or null.
+async function failOpenMediaRequest(id, lastError, endedAt) {
+    const r = await run(`UPDATE media_requests SET status = 'failed', ended_at = ?, last_error = ?
+        WHERE id = ? AND status IN ('pending', 'playing') RETURNING *`, [endedAt, lastError, id]);
+    return (r && r.rows && r.rows[0]) || null;
+}
+
 async function finishPlayingMediaRequest(id, status, endedAt) {
     const r = await run(`UPDATE media_requests SET status = ?, ended_at = ?, playback_position = 0 WHERE id = ? AND status = 'playing' RETURNING *`,
         [status, endedAt, id]);
@@ -5454,7 +5462,7 @@ module.exports = {
     getActiveMediaRequestByStreamer, getNextPendingMediaRequest,
     getPendingMediaRequestsByStreamer, getRecentMediaRequestsByStreamer,
     countPendingMediaRequestsForUser, getMediaRequestMaxQueuePosition,
-    findActiveMediaRequestByCanonicalUrl, updateMediaRequest, endOpenMediaRequest, finishPlayingMediaRequest,
+    findActiveMediaRequestByCanonicalUrl, updateMediaRequest, endOpenMediaRequest, failOpenMediaRequest, finishPlayingMediaRequest,
     renormalizePendingMediaRequestPositions,
     claimNextMediaRequest,
     // Bans
