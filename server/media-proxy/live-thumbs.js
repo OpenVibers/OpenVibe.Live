@@ -77,6 +77,10 @@ async function _replaceThumb(streamId, filename) {
     const thumbUrl = `/api/thumbnails/${filename}`;
     await db.run('UPDATE streams SET thumbnail_url = ? WHERE id = ?', [thumbUrl, streamId]);
     keepFirstThumb(streamId, filename);
+    // A fresh still for the DVR hover pictures too (live-dvr-frames.js keeps a
+    // small copy for the length of the stream). Fire and forget: a frame the
+    // hook drops only means one fewer hover tile, never a broken thumbnail.
+    try { require('../streaming/live-dvr-frames').noteThumbnail(streamId, path.join(THUMB_DIR, filename)).catch(() => {}); } catch { /* never break thumbnails */ }
     return thumbUrl;
 }
 
