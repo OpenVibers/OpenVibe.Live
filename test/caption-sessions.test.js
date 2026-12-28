@@ -165,6 +165,33 @@ const settle = async () => { for (let i = 0; i < 20; i++) await turn(); };
         assert.deepEqual([undefined, '', 'x', 0, 100, 640, '640', 1999, 2000, 640.5].map((v) => partialMsFrom(v, 2000)),
             [0, 0, 0, 0, 0, 640, 640, 1999, 0, 0], 'the switch: off unless a whole number from 320 up to below the window');
 
+        // invalid-config-is-off: the documented contract is strict. A value that is not a whole
+        // number in full is off, both where config.js reads the env and where the sessions read
+        // config -- never cut down to its leading digits (parseInt made '640.5' and '640junk' 640).
+        assert.deepEqual(['640.5', '640junk', ' 640', '640 ', '0x280', '6.4e2', '+640', '-640', [640], true].map((v) => partialMsFrom(v, 2000)),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 'invalid-config-is-off: only plain digits are a threshold');
+        {
+            const CONFIG_PATH = require.resolve('../server/config');
+            const had = Object.prototype.hasOwnProperty.call(process.env, 'LIVE_CAPTION_PARTIAL_MS');
+            const before = process.env.LIVE_CAPTION_PARTIAL_MS;
+            const configWith = (v) => {
+                delete require.cache[CONFIG_PATH];
+                if (v === undefined) delete process.env.LIVE_CAPTION_PARTIAL_MS; else process.env.LIVE_CAPTION_PARTIAL_MS = v;
+                return require('../server/config').captions.partialMs;
+            };
+            try {
+                const got = ['640.5', '640junk', ' 640', '0x280', '6.4e2', '', 'x', undefined, '320', '640', '2000'].map(configWith);
+                assert.deepEqual(got, [0, 0, 0, 0, 0, 0, 0, 0, 320, 640, 2000],
+                    `invalid-config-is-off: config.js keeps only a whole number, never a truncated one (${got})`);
+                // End to end: what config produces is what the sessions use, so a bad value is off.
+                assert.deepEqual(['640.5', '640junk', '640', '2000'].map((v) => partialMsFrom(configWith(v), 2000)), [0, 0, 640, 0],
+                    'invalid-config-is-off: a bad env value turns partial lines off');
+            } finally {
+                if (had) process.env.LIVE_CAPTION_PARTIAL_MS = before; else delete process.env.LIVE_CAPTION_PARTIAL_MS;
+                delete require.cache[CONFIG_PATH];
+            }
+        }
+
         const runs = [];   // [kind, release(result), wav size, language asked] in the order the runner was asked
         const sessionsWith = (partialMs, extra) => createCaptionSessions({
             dir, log: { warn() {} }, partialMs, ...(extra || {}),

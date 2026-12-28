@@ -247,8 +247,9 @@ function buildConfig(registryValues) {
         captions: {
             enabled: process.env.LIVE_CAPTIONS === '1',
             // Server captions send a partial line (final: false) to the studio after this much of a
-            // window is heard (plan 67). Unset or 0: off. caption-sessions.js clamps it.
-            partialMs: parseInt(process.env.LIVE_CAPTION_PARTIAL_MS || '0', 10) || 0,
+            // window is heard (plan 67). Unset, 0 or anything but plain digits ('640.5', '640junk',
+            // ' 640'): off, never a truncated number. caption-sessions.js clamps it to the window.
+            partialMs: /^[0-9]+$/.test(process.env.LIVE_CAPTION_PARTIAL_MS || '') ? Number(process.env.LIVE_CAPTION_PARTIAL_MS) : 0,
         },
         robotstreamer: {
             // Raw passthrough relay: forward the source's already-encoded RTP to RobotStreamer

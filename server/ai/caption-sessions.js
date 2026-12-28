@@ -57,10 +57,12 @@ const LOOKUP_TIMEOUT_MS = 3000;         // a channel-language lookup that takes 
 function verifiedLang(l) { return typeof l === 'string' && LANG_TAG.test(l) ? l.toLowerCase() : null; }
 
 /** LIVE_CAPTION_PARTIAL_MS as a partial threshold: a whole number of ms from 320 up to
- *  below the window, anything else (unset, junk, too big) is 0 = off. */
+ *  below the window, anything else (unset, junk, too big) is 0 = off. A string must be plain
+ *  digits in full: '640.5', '640junk', ' 640', '0x280', '6.4e2' are off, never read as 640. */
 function partialMsFrom(raw, windowMs) {
     const w = windowMs > 0 ? windowMs : DEFAULT_WINDOW_MS;
-    const v = Number(raw);
+    if (typeof raw === 'string' && !/^[0-9]+$/.test(raw)) return 0;
+    const v = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
     return Number.isInteger(v) && v >= 320 && v < w ? v : 0;
 }
 
