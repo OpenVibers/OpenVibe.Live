@@ -21,8 +21,9 @@
  *     a picture of another part can never resolve.
  *   - Under server/paths.js' data folder (`dvr-frames/`), a hard per-part
  *     sheet cap and a total byte cap, swept some time after the stream ends.
- *     In-memory state is only a mutex: everything rebuilds from disk, so a
- *     restart mid-stream loses nothing.
+ *     In-memory state is only a mutex and a byte tally for the total cap
+ *     (recounted from disk when unknown, old or near the cap): everything
+ *     rebuilds from disk, so a restart mid-stream loses nothing.
  *   - Off under LIVE_DRILL. No database table.
  */
 const fs = require('fs');
@@ -40,7 +41,14 @@ const config = {
     retentionMs: 60 * 60 * 1000,   // part files die some time after the stream ends
     maxTotalBytes: 256 * 1024 * 1024,
     recentAdvertised: 8,   // un-sheeted tiles named individually near the live edge
+    capRecountMs: 10 * 60 * 1000,  // a full count of the folder at least this often
 };
+
+// The total byte cap without a stat of every picture on each note: the last
+// full count plus every byte written here since. Deletes are not taken off,
+// so the tally only ever over-counts and a full count runs no later than the
+// cap needs one. Null until the first count.
+const capTally = { bytes: null, at: 0 };
 
 const locks = new Map();   // streamId → tail promise (serializes notes per stream)
 
@@ -173,6 +181,7 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
             if (!buf || !buf.length) return null;
             const tmp = path.join(pdir, `.${tile}.tmp`);
             try { fs.writeFileSync(tmp, buf); fs.renameSync(tmp, tilePath); } catch { try { fs.unlinkSync(tmp); } catch { /* */ } return null; }
+            noteWritten(buf.length);
         }
         const state = readPart(sid, part.vodId);
         if (!state) return { atMs };
@@ -201,6 +210,7 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
                 fs.writeFileSync(path.join(pdir, `sheet-${n}.json`),
                     JSON.stringify({ n, tiles: batch.map((t, i) => ({ index: i, at_ms: t.atMs })) }));
             } catch { try { fs.unlinkSync(tmp); } catch { /* */ } break; }
+            noteWritten(sheet.length);
             for (const t of batch) { try { fs.unlinkSync(path.join(pdir, t.file)); } catch { /* */ } }
             state.recent.splice(0, batch.length);
             state.sheets.push({ n, file: name, from_ms: batch[0].atMs, to_ms: batch[batch.length - 1].atMs + 1, tiles: batch.map((t, i) => ({ index: i, at_ms: t.atMs })) });
@@ -211,9 +221,19 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
             try { fs.unlinkSync(path.join(pdir, oldest.file)); } catch { /* */ }
             try { fs.unlinkSync(path.join(pdir, oldest.file.replace(/\.jpg$/, '.json'))); } catch { /* */ }
         }
-        enforceTotalCap();
+        capAfterWrite();
         return { atMs };
     });
+}
+
+/**
+ * A picture's URL as the index names it: root-relative to the picture route
+ * (streaming/routes.js GET /:id/dvr-frames/:file). A bare file name would
+ * resolve against the index URL (/api/streams/<id>/dvr-frames) to
+ * /api/streams/<id>/<file>, which no route answers.
+ */
+function frameUrl(streamId, file) {
+    return `/api/streams/${streamId}/dvr-frames/${file}`;
 }
 
 /**
@@ -231,14 +251,14 @@ function indexFor(streamId, vodId, opts = {}) {
     const to = Math.max(0, Math.floor(now - state.partStartMs));
     const cols = config.sheetCols, rows = config.sheetRows;
     const sheets = state.sheets.map((sh) => ({
-        url: sh.file,
+        url: frameUrl(sid, sh.file),
         from_ms: sh.from_ms,
         to_ms: sh.to_ms,
         cols, rows,
         tile_w: config.tileW, tile_h: config.tileH,
         tiles: sh.tiles,
     }));
-    const recent = state.recent.slice(-config.recentAdvertised).map((t) => ({ at_ms: t.atMs, url: t.file }));
+    const recent = state.recent.slice(-config.recentAdvertised).map((t) => ({ at_ms: t.atMs, url: frameUrl(sid, t.file) }));
     const status = (sheets.length || recent.length) ? 'ready' : 'pending';
     return {
         frames: {
@@ -260,18 +280,22 @@ function framePath(streamId, vodId, file) {
     try { return fs.existsSync(abs) && fs.statSync(abs).isFile() ? abs : null; } catch { return null; }
 }
 
-/** Every image file under the frames folder, oldest first. */
+/**
+ * Every image file under the frames folder, oldest first. `unsure` is set when
+ * a folder could not be read (other than gone): that count is not a total.
+ */
 function allImages() {
     const root = dir();
     const out = [];
+    const missed = (e) => { if (!e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) out.unsure = true; };
     let streams;
-    try { streams = fs.readdirSync(root); } catch { return out; }
+    try { streams = fs.readdirSync(root); } catch (e) { missed(e); return out; }
     for (const sid of streams) {
         let parts;
-        try { parts = fs.readdirSync(path.join(root, sid)); } catch { continue; }
+        try { parts = fs.readdirSync(path.join(root, sid)); } catch (e) { missed(e); continue; }
         for (const vod of parts) {
             let names;
-            try { names = fs.readdirSync(path.join(root, sid, vod)); } catch { continue; }
+            try { names = fs.readdirSync(path.join(root, sid, vod)); } catch (e) { missed(e); continue; }
             for (const n of names) {
                 if (!FILE_RE.test(n)) continue;
                 const abs = path.join(root, sid, vod, n);
@@ -286,7 +310,7 @@ function allImages() {
     return out;
 }
 
-/** Hard total cap: oldest pictures fall off first. */
+/** Hard total cap: oldest pictures fall off first. A full count (stats every picture). */
 function enforceTotalCap() {
     const files = allImages();
     let total = files.reduce((s, f) => s + f.size, 0);
@@ -294,6 +318,21 @@ function enforceTotalCap() {
         if (total <= config.maxTotalBytes) break;
         try { fs.unlinkSync(f.abs); total -= f.size; } catch { /* */ }
     }
+    // A folder that could not be read is not "nothing there": no tally, so the
+    // next note counts again.
+    capTally.bytes = files.unsure ? null : total;
+    capTally.at = Date.now();
+}
+
+function noteWritten(bytes) {
+    if (capTally.bytes != null) capTally.bytes += Number(bytes) || 0;
+}
+
+/** After a note: a full count only when the tally may be over the cap, or it is old or unknown. */
+function capAfterWrite() {
+    const age = Date.now() - capTally.at;   // a clock set back counts as old, never as fresh for longer
+    if (capTally.bytes == null || capTally.bytes > config.maxTotalBytes
+        || !(age >= 0 && age < config.capRecountMs)) enforceTotalCap();
 }
 
 function newestMtime(pdir) {
@@ -386,8 +425,8 @@ async function checkAccess(req, streamId, deps = {}) {
     return { stream, rec, vod, cache };
 }
 
-/** Test seam: forget the in-flight per-stream chains. */
-function reset() { locks.clear(); }
+/** Test seam: forget the in-flight per-stream chains and the byte tally. */
+function reset() { locks.clear(); capTally.bytes = null; capTally.at = 0; }
 
 module.exports = {
     config,

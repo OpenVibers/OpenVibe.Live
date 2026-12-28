@@ -3,13 +3,17 @@
  * DVR hover pictures in a real browser (live-dvr-frames.js + stream-player.js):
  *
  *   mouse   at 1280 px a pointer over the bar paints the sheet tile near that
- *           moment; where no picture is near, the time shows alone, with no
+ *           moment, fetched from the picture route and answered 200; where no
+ *           picture is near, the time shows alone, with no empty box
+ *   missing a picture the index names but that fails to load (a recent tile
+ *           already pressed into a sheet) shows the time alone, never an
  *           empty box
  *   finger  at 390 px a touch-drag over the bar paints the picture too
  *
- * The page runs the real resolver (openvibe-shared/ov-timeline.js) and the
- * real paint path from public/js/stream-player.js against a real frames index
- * the module pressed from real thumbnails. No Media, no DB.
+ * The page runs the real resolver (openvibe-shared/ov-timeline.js), the real
+ * index load (_loadDvrFrames, from the absolute frames URL live-info hands
+ * the bar) and the real paint path from public/js/stream-player.js against a
+ * real frames index the module pressed from real thumbnails. No Media, no DB.
  *
  *   node test/live-dvr-frames-chrome.test.js
  */
@@ -46,20 +50,19 @@ function extract(name) {
     }
 }
 const gapWords = /const _DVR_GAP_WORDS = \{[^}]*\};/.exec(playerSrc)[0];
+const backoff = /const _DVR_FRAMES_BACKOFF = [^;]*;/.exec(playerSrc)[0];
 const wanted = ['_dvrLiveEdge', '_dvrRecorded', '_dvrModel', '_dvrSpan', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreloadFrames',
-    '_dvrAbsolutizeFrames', '_dvrPreviewPaint', '_dvrPreviewHide', '_dvrGapAt', '_dvrFmtTime', '_dvrFramesUrl'];
+    '_dvrFrameImage', '_dvrAbsolutizeFrames', '_dvrPreviewPaint', '_dvrPreviewHide', '_dvrGapAt', '_dvrFmtTime', '_dvrFramesUrl',
+    '_ensureOvTimeline', '_scheduleDvrFramesRetry', '_loadDvrFrames'];
 const snippet = ['var dvrState = { active: true, duration: 900, seekable: true, hlsUrl: null, vodFile: null,',
     'earlier: [], activeAt: 0, playingPart: null, frames: null, ranges: null, gaps: [],',
-    'framesPreloaded: new Set(), framesRetry: null, framesReadAt: 0, seeking: false,',
+    'framesPreloaded: new Set(), framesImages: new Map(), framesRetry: null, framesReadAt: 0, seeking: false,',
     'epoch: "chrome", streamId: 41, serverNow: 900, serverNowAt: Date.now() };',
-    gapWords, ...wanted.map(extract),
-    `fetch('/api/streams/41/dvr-frames').then((r) => r.json()).then((body) => {
-        if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, '/api/streams/41/dvr-frames');
-        if (Array.isArray(body.ranges)) dvrState.ranges = body.ranges.map((r) => ({ from: +r.from_ms, to: +r.to_ms }))
-            .filter((r) => Number.isFinite(r.from) && Number.isFinite(r.to) && r.to > r.from);
-        if (Array.isArray(body.gaps)) dvrState.gaps = [];
-        window.__framesReady = true;
-    }).catch(() => { window.__framesReady = false; });`,
+    gapWords, backoff, ...wanted.map(extract),
+    // As pollDVR does with live-info's frames_url (media-proxy/vods.js: absolute, no trailing slash).
+    `dvrState.framesUrl = _dvrFramesUrl(location.origin + '/api/streams/41/dvr-frames');
+     _loadDvrFrames().then(() => { window.__framesReady = !!(dvrState.frames && dvrState.frames.status === 'ready'); },
+        () => { window.__framesReady = false; });`,
     `const wrap = document.getElementById('dvr-progress-wrap');
      wrap.addEventListener('pointermove', (e) => {
         if (e.pointerType !== 'mouse' || dvrState.seeking) return;
@@ -94,6 +97,7 @@ body{margin:0;background:#0a0f1c}
 </body></html>`;
 
 const requested = [];
+const answered = [];   // { path, status } of every picture request
 const server = http.createServer((req, res) => {
     requested.push(req.url);
     const u = new URL(req.url, 'http://127.0.0.1');
@@ -114,10 +118,12 @@ const server = http.createServer((req, res) => {
     const m = /^\/api\/streams\/41\/dvr-frames\/((?:sheet-\d+|t-\d+)\.jpg)$/.exec(u.pathname);
     if (m) {
         const abs = frames.framePath(41, 100, m[1]);
+        answered.push({ path: u.pathname, status: abs ? 200 : 404 });
         if (!abs) { res.writeHead(404); return res.end('nope'); }
         res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': fs.statSync(abs).size });
         return fs.createReadStream(abs).pipe(res);
     }
+    if (/\.jpg$/.test(u.pathname)) answered.push({ path: u.pathname, status: 404 });
     res.writeHead(404); res.end('nope');
 });
 
@@ -127,6 +133,16 @@ const stateOf = () => `(() => { const prev = document.getElementById('dvr-previe
         background: thumb.style.backgroundImage,
         thumbDisplay: getComputedStyle(thumb).display,
         time: prev.querySelector('.dvr-preview-t b').textContent }; })()`;
+
+// Wait in the page until a condition holds (or 5 s pass), then hand back the state.
+const settled = (cond) => `new Promise((ok) => { const end = Date.now() + 5000;
+    (function check() { const s = ${stateOf()}; if ((${cond})(s) || Date.now() > end) return ok(s); setTimeout(check, 20); })(); })`;
+const ready = `new Promise((ok, fail) => { const end = Date.now() + 8000; (function check() {
+    if (window.__framesReady === true) return ok();
+    if (window.__framesReady === false || Date.now() > end) return fail(new Error('index fetch failed'));
+    setTimeout(check, 20); })(); })`;
+const SHEET = '/api/streams/41/dvr-frames/sheet-0.jpg';
+const sheetPainted = `(s) => !s.noPic && s.background.includes('${SHEET}')`;
 
 (async () => {
     // Thirteen real stills, 30 s apart: one 12-tile sheet plus one recent tile.
@@ -150,52 +166,61 @@ const stateOf = () => `(() => { const prev = document.getElementById('dvr-previe
         const context = await browser.newContext();
         const p = await h.openPage(browser, context, { width: 1280, height: 800 });
         await p.goto(`${base}/`, { maxMs: 8000 });
-        await p.evaluate(`new Promise((ok, fail) => { const t = setInterval(() => {
-            if (window.__framesReady === true) { clearInterval(t); ok(); }
-            else if (window.__framesReady === false) { clearInterval(t); fail(new Error('index fetch failed')); } }, 50); })`);
+        await p.evaluate(ready);
         const rect = await p.evaluate(`(() => { const b = document.getElementById('dvr-progress-bar').getBoundingClientRect();
             return { left: b.left, top: b.top, width: b.width, height: b.height }; })()`);
         // Bar moment 100 s in: the sheet tile at 90 s is near.
         await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(rect.left + rect.width * (100 / 900)), y: Math.round(rect.top + 6) });
-        await p.evaluate('new Promise((r) => setTimeout(r, 300))');
-        let s = await p.evaluate(stateOf());
+        let s = await p.evaluate(settled(sheetPainted));
         assert.strictEqual(s.hidden, false, 'a hover near a tile shows the preview');
-        assert.strictEqual(s.noPic, false, 'a hover near a tile is not picture-less');
-        assert.match(s.background, /sheet-0\.jpg/, 'the preview paints the real sheet');
-        assert.ok(requested.some((u) => /sheet-0\.jpg$/.test(u)), 'the browser fetched the sheet image');
+        assert.strictEqual(s.noPic, false, `a hover near a tile is not picture-less (${JSON.stringify(s)}; pictures: ${JSON.stringify(answered)})`);
+        assert.ok(s.background.includes(SHEET), `the preview paints the sheet from its picture route (${s.background})`);
+        assert.ok(answered.some((a) => a.path === SHEET && a.status === 200),
+            `the browser fetched ${SHEET} and it answered 200 (${JSON.stringify(answered)})`);
+        assert.ok(!answered.some((a) => a.status !== 200), `no picture request missed (${JSON.stringify(answered)})`);
         // Bar moment 855 s in: the latest tile is 8 min behind, nothing is near.
         await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(rect.left + rect.width * 0.95), y: Math.round(rect.top + 6) });
-        await p.evaluate('new Promise((r) => setTimeout(r, 200))');
-        s = await p.evaluate(stateOf());
+        s = await p.evaluate(settled(`(s) => s.noPic`));
         assert.strictEqual(s.hidden, false, 'with no picture near, the time still shows');
         assert.ok(s.time && s.time !== '0:00', 'the lonely time names the moment');
         assert.strictEqual(s.noPic, true, 'with no picture near, the box is not empty');
         assert.strictEqual(s.thumbDisplay, 'none', 'no empty thumb box beside the time');
+        // Bar moment 365 s in: the index names the recent tile at 360 s, but it was
+        // pressed into a sheet since (gone on disk): it fails to load, so the time
+        // shows alone rather than an empty dark box.
+        const recentTile = frames.indexFor(41, 100).frames.recent[0].url;
+        fs.unlinkSync(frames.framePath(41, 100, path.basename(recentTile)));
+        await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(rect.left + rect.width * (365 / 900)), y: Math.round(rect.top + 6) });
+        await p.evaluate(`new Promise((ok) => { const end = Date.now() + 5000; (function check() {
+            if (dvrState.framesImages.get(location.origin + '${recentTile}') === 'failed' || Date.now() > end) return ok();
+            setTimeout(check, 20); })(); })`);
+        s = await p.evaluate(stateOf());
+        assert.ok(answered.some((a) => a.path === recentTile && a.status === 404), `the gone tile was asked for and missed (${JSON.stringify(answered)})`);
+        assert.strictEqual(s.hidden, false, 'with the picture missing, the time still shows');
+        assert.strictEqual(s.noPic, true, `a picture that fails to load is no picture (${JSON.stringify(s)})`);
+        assert.strictEqual(s.thumbDisplay, 'none', 'no empty thumb box for a picture that failed');
         await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 20, y: 20 });
-        await p.evaluate('new Promise((r) => setTimeout(r, 200))');
-        assert.strictEqual(await p.evaluate(`document.getElementById('dvr-preview').hidden`), true, 'leaving the bar hides the preview');
+        s = await p.evaluate(settled(`(s) => s.hidden`));
+        assert.strictEqual(s.hidden, true, 'leaving the bar hides the preview');
         await p.close();
 
         // ── finger drag at 390 px ──
         const mctx = await browser.newContext();
         const m = await h.openPage(browser, mctx, { width: 390, height: 844 });
         await m.goto(`${base}/`, { maxMs: 8000 });
-        await m.evaluate(`new Promise((ok, fail) => { const t = setInterval(() => {
-            if (window.__framesReady === true) { clearInterval(t); ok(); }
-            else if (window.__framesReady === false) { clearInterval(t); fail(new Error('index fetch failed')); } }, 50); })`);
+        await m.evaluate(ready);
         const mr = await m.evaluate(`(() => { const b = document.getElementById('dvr-progress-bar').getBoundingClientRect();
             return { left: b.left, top: b.top, width: b.width, height: b.height }; })()`);
         const tx = Math.round(mr.left + mr.width * (100 / 900)), ty = Math.round(mr.top + 6);
         await m.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: tx, y: ty, id: 1 }] });
         await m.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: tx + 30, y: ty, id: 1 }] });
-        await m.evaluate('new Promise((r) => setTimeout(r, 300))');
-        s = await m.evaluate(stateOf());
+        s = await m.evaluate(settled(sheetPainted));
         assert.strictEqual(s.hidden, false, 'a finger drag shows the preview');
-        assert.match(s.background, /sheet-0\.jpg/, 'the drag paints the real sheet tile');
+        assert.ok(s.background.includes(SHEET), `the drag paints the sheet tile from its picture route (${s.background})`);
         await m.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-        await m.evaluate('new Promise((r) => setTimeout(r, 200))');
-        assert.strictEqual(await m.evaluate(`document.getElementById('dvr-preview').hidden`), true, 'lifting the finger hides the preview');
+        s = await m.evaluate(settled(`(s) => s.hidden`));
+        assert.strictEqual(s.hidden, true, 'lifting the finger hides the preview');
         await m.close();
-        console.log('live-dvr-frames-chrome: mouse hover and finger drag paint the stills ok');
+        console.log('live-dvr-frames-chrome: mouse hover and finger drag paint the stills from their route, a missing one shows the time alone ok');
     } finally { await browser.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });

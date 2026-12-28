@@ -705,6 +705,8 @@ let dvrState = {
     gaps: null,          // D17 snapshot gaps on the object (elapsed ms + reason, M27)
     framesReadAt: 0,     // last frames snapshot request (same URL refreshes on the DVR poll)
     framesPreloaded: new Set(), // frame URLs already preloaded near the pointer
+    framesImages: new Map(),    // frame URL → 'loading' | 'ok' | 'failed' (the preview paints only 'ok')
+    previewX: null,             // the pointer x the hover preview was last painted for
     framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
@@ -3211,6 +3213,7 @@ async function pollDVR(streamId) {
                     dvrState.ranges = null;
                     dvrState.gaps = null;
                     dvrState.framesPreloaded = new Set();
+                    dvrState.framesImages = new Map();
                     dvrState.framesRetry = null;
                     dvrState.framesReadAt = 0;
                     if (framesUrl) _loadDvrFrames();
@@ -3776,7 +3779,7 @@ function _dvrPreloadFrames(elapsedMs) {
     const fr = dvrState.frames;
     if (!fr || !dvrState.framesPreloaded) return;
     const seen = dvrState.framesPreloaded;
-    const load = (u) => { if (u && !seen.has(u)) { seen.add(u); const im = new Image(); im.src = u; } };
+    const load = (u) => { if (u && !seen.has(u)) { seen.add(u); _dvrFrameImage(u); } };
     const sheets = (fr.sheets || []).filter((sh) => sh && sh.url);
     if (sheets.length) {
         let idx = sheets.findIndex((sh) => elapsedMs >= +sh.from_ms && elapsedMs <= +sh.to_ms);
@@ -3788,6 +3791,30 @@ function _dvrPreloadFrames(elapsedMs) {
     }
     const maxD = Number.isFinite(+fr.max_distance_ms) ? +fr.max_distance_ms : 10000;
     (fr.recent || []).forEach((f) => { if (f && f.url && Math.abs(+f.at_ms - elapsedMs) <= maxD) load(f.url); });
+}
+
+/**
+ * Whether a hover picture really shows: 'ok' once it loaded, 'failed' when it did not (a 404, a
+ * recent tile already pressed into a sheet, a broken file), 'loading' until then. The preview
+ * paints only 'ok', so a missing picture never leaves an empty dark box beside the time; the
+ * answer repaints the preview still open.
+ */
+function _dvrFrameImage(url) {
+    const known = dvrState.framesImages || (dvrState.framesImages = new Map());
+    const st = known.get(url);
+    if (st) return st;
+    known.set(url, 'loading');
+    const settle = (to) => () => {
+        if (dvrState.framesImages !== known || known.get(url) !== 'loading') return;   // another recording since
+        known.set(url, to);
+        const prev = document.getElementById('dvr-preview');
+        if (prev && !prev.hidden && prev.dataset.pic === url && dvrState.previewX != null) _dvrPreviewPaint(dvrState.previewX);
+    };
+    const im = new Image();
+    im.onload = settle('ok');
+    im.onerror = settle('failed');
+    im.src = url;
+    return 'loading';
 }
 
 function _dvrAbsolutizeFrames(frames, base) {
@@ -3839,7 +3866,11 @@ async function _loadDvrFrames() {
         if (!r.ok) { _scheduleDvrFramesRetry(url); return; }
         const body = await r.json();
         if (dvrState.framesUrl !== url || !body) return;
-        if (body.frames) dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
+        if (body.frames) {
+            dvrState.frames = _dvrAbsolutizeFrames(body.frames, url);
+            // A fresh index may name a picture that failed before: let it try again.
+            if (dvrState.framesImages) for (const [u, st] of dvrState.framesImages) if (st === 'failed') dvrState.framesImages.delete(u);
+        }
         // The D17 snapshot fields ride the same answer (M27): ranges and gaps in elapsed ms on
         // the object, for the reconnecting chip and frame resolver. Markers come from the current
         // canonical marker feed below, never from this per-VOD (D15 physical) snapshot.
@@ -3919,7 +3950,12 @@ function _dvrPreviewPaint(clientX) {
     const t = span.start + barSec;
     const elapsedMs = _dvrObjectElapsedMs(barSec);
     const video = document.getElementById('video-element');
-    const cell = _dvrFramesCell(elapsedMs, !!(video && video.paused));
+    const found = _dvrFramesCell(elapsedMs, !!(video && video.paused));
+    dvrState.previewX = clientX;
+    prev.dataset.pic = found && found.url ? found.url : '';
+    // Only a picture that loaded paints: one still loading or failed is no picture (yet).
+    const cell = found && found.url && _dvrFrameImage(found.url) === 'ok' ? found : null;
+    if (found && found.kind === 'sheet' && elapsedMs != null) _dvrPreloadFrames(elapsedMs);
     const thumb = prev.querySelector('.dvr-preview-thumb');
     if (thumb && cell && cell.url) {
         thumb.classList.remove('is-empty');
@@ -3938,7 +3974,6 @@ function _dvrPreviewPaint(clientX) {
             thumb.style.backgroundPositionX = `${-cell.x * scale}px`;
             thumb.style.backgroundPositionY = `${-cell.y * scale}px`;
         }
-        if (cell.kind === 'sheet' && elapsedMs != null) _dvrPreloadFrames(elapsedMs);
     } else if (thumb) {
         thumb.classList.add('is-empty');
         thumb.style.backgroundImage = '';
