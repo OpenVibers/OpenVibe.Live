@@ -285,7 +285,7 @@ function _syncHeroCopy(view) {
         }
         if (stopped || track.values.length < 2) continue;
         const timer = track.timer = setInterval(function rotateHeroCopy() {
-            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden) return;
+            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden || _heroResting()) return;
             track.index = (track.index + 1) % track.values.length;
             const change = () => track.show(track.values[track.index]);
             track.animation?.cancel();
@@ -971,6 +971,9 @@ function _heroBindInteractions(wrap) {
     window.addEventListener('scroll', _heroTipHide, { passive: true });
 }
 // ── Hero floating thumbnail collage ─────────────────────────────
+// While nobody is there the hero rests (home-rest.js attachHeroRest): no headline turns, no card swaps, no new background
+// frame. The turn or fade under way finishes; the next one waits for someone to come back.
+const _heroResting = () => !!document.querySelector('#page-home .hero[data-fx-rest]');
 const _HERO_BADGE = { live: 'LIVE', vod: 'VOD', clip: 'CLIP', paste: 'PASTE', moment: 'AI MOMENT' };
 let _heroCollageTimer = null;
 function _heroFloatContent(item) {
@@ -1035,7 +1038,7 @@ function renderHeroBackground(media, moments) {
     if (frames.length < 2 || (window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off') && frames.length < 2)) return;
     let idx = 0;
     _heroBgTimer = setInterval(() => {
-        if (document.hidden) return;
+        if (document.hidden || _heroResting()) return;
         idx = (idx + 1) % frames.length;
         const next = (_heroBgActive + 1) % 2;
         const el = layers[next];
@@ -1089,7 +1092,7 @@ function renderHeroCollage(media) {
         // away or the tab is in the background, so it waits.
         if (document.hidden) return;
         const heroEl = document.querySelector('#page-home .hero');
-        if (heroEl && heroEl.hasAttribute('data-fx-viewport') && !heroEl.classList.contains('fx-live')) return;
+        if (heroEl && ((heroEl.hasAttribute('data-fx-viewport') && !heroEl.classList.contains('fx-live')) || heroEl.hasAttribute('data-fx-rest'))) return;
         if (!document.getElementById('page-home')?.classList.contains('active')) return;
         const card = cards[Math.floor(Math.random() * cards.length)];
         const item = media[ptr % media.length]; ptr++;

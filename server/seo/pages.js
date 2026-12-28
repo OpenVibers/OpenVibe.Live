@@ -342,20 +342,35 @@ function _channelRailHtml(rows, kind) {
         return `<a class="stream-card" href="${esc(url)}"><div class="stream-card-thumb">${thumb}</div><div class="stream-card-info"><div class="stream-card-title">${esc(title)}</div><time class="stream-card-streamer muted" datetime="${esc(when || '')}">${esc(_day(row.created_at) || '')}</time></div></a>`;
     }).join('');
 }
+const SECTIONS = { videos: 'Videos', clips: 'Clips', 'clips-taken': 'Clips taken', pastes: 'Pastes' };
+/** A section's first page as the channel page reads it (and keeps it, _cached): the same answer, and its total for a tab. */
+function _railRead(acct, section, track, offset = 0) {
+    const id = acct.userId;
+    if (section === 'videos') return _listWithin(`chv:${id}:${offset}`, async () => await media.listVods({ user_id: id, order: 'newest', limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000, whole: true }), track);
+    if (section === 'clips') return _listWithin(`chc:${id}`, async () => await media.listClips({ channel_user_id: id, auto_generated: 0, limit: CHANNEL_PAGE_SIZE }, { timeoutMs: 5000 }), track);
+    if (section === 'clips-taken') return _listWithin(`cht:${id}`, async () => await media.listClips({ user_id: id, auto_generated: 0, limit: CHANNEL_PAGE_SIZE }, { timeoutMs: 5000 }), track);
+    return _listWithin(`chp:${id}`, async () => await require('../media-proxy/lookups').userPastes({ id, username: acct.username }, { limit: CHANNEL_PAGE_SIZE, strict: true }), track);
+}
+const _count = (n) => (n > 999 ? `${Math.floor(n / 100) / 10}k` : String(n));
 async function _channelSectionMeta(username, section, page, identity) {
     const acct = await _channelAccount(username, identity);
     if (!acct || acct.banned) return null;
     page = Math.min(CHANNEL_MAX_PAGE, Math.max(1, Math.floor(Number(page) || 1)));
     const offset = (page - 1) * CHANNEL_PAGE_SIZE;
     const name = acct.displayName;
-    const title = { videos: 'Videos', clips: 'Clips', 'clips-taken': 'Clips taken', pastes: 'Pastes' }[section];
-    let result = null;
-    try {
-        if (section === 'videos') result = await media.listVods({ user_id: acct.userId, order: 'newest', limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000, whole: true });
-        else if (section === 'clips') result = await media.listClips({ channel_user_id: acct.userId, auto_generated: 0, limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000 });
-        else if (section === 'clips-taken') result = await media.listClips({ user_id: acct.userId, auto_generated: 0, limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000 });
-        else result = await require('../media-proxy/lookups').userPastes({ id: acct.userId, username: acct.username }, { limit: CHANNEL_PAGE_SIZE, offset });
-    } catch { result = null; }
+    const title = SECTIONS[section];
+    const read = async () => {
+        try {
+            if (section === 'videos') return await media.listVods({ user_id: acct.userId, order: 'newest', limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000, whole: true });
+            if (section === 'clips') return await media.listClips({ channel_user_id: acct.userId, auto_generated: 0, limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000 });
+            if (section === 'clips-taken') return await media.listClips({ user_id: acct.userId, auto_generated: 0, limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000 });
+            return await require('../media-proxy/lookups').userPastes({ id: acct.userId, username: acct.username }, { limit: CHANNEL_PAGE_SIZE, offset, strict: true });
+        } catch { return null; }
+    };
+    // The page, whether the channel is live (the listed streams only, as on the channel page) and each tab's count, at once.
+    const track = { partial: false };
+    const [result, liveRows, ...firsts] = await Promise.all([read(), _settle(() => db.getChannelLiveStreams(acct.userId), LIST_WAIT_MS),
+        ...Object.keys(SECTIONS).map((s) => (s === section && page === 1 ? null : _railRead(acct, s, track)))]);
     const rows = ((result && (result.vods || result.clips || result.pastes)) || []).filter(_pub);
     const total = result && Number.isFinite(Number(result.total)) ? Number(result.total) : null;
     const pages = total == null ? null : Math.max(1, Math.ceil(total / CHANNEL_PAGE_SIZE));
@@ -365,21 +380,79 @@ async function _channelSectionMeta(username, section, page, identity) {
         url: section === 'pastes' ? pasteHref(row.slug) : videoUrl(section === 'videos' ? 'vod' : 'clip', row.id, null, row.watch_id),
         name: row.title || (section === 'pastes' ? 'Untitled paste' : 'Untitled video'),
         at: isoDate(row.created_at),
-        meta: [_day(row.created_at), section === 'pastes' ? null : _fmtDur(row.duration_seconds ?? row.duration)].filter(Boolean).join(' · '),
     }));
     const ld = [{ '@context': 'https://schema.org', '@type': 'ItemList', name: `${name}'s ${title.toLowerCase()}`, itemListElement: items.map((item, i) => ({ '@type': 'ListItem', position: offset + i + 1, url: abs(item.url), name: clean(item.name, 110) })) }];
     const href = (n) => esc(abs(n > 1 ? `${basePath}&page=${n}` : basePath));
     const hasNext = pages ? page < pages : rows.length === CHANNEL_PAGE_SIZE;
-    const pager = `<nav class="pagination" aria-label="Pages">${page > 1 ? `<a rel="prev" href="${href(page - 1)}">Previous</a>` : ''}<span>Page ${page}${pages ? ` of ${pages}` : ''}</span>${hasNext ? `<a rel="next" href="${href(page + 1)}">Next</a>` : ''}</nav>`;
-    const list = items.length ? `<ol>${items.map((item) => `<li><a href="${esc(abs(item.url))}">${esc(clean(item.name, 120))}</a><time datetime="${esc(item.at || '')}">${esc(item.meta)}</time></li>`).join('')}</ol>` : '<p>No items on this page.</p>';
-    const snapshot = `<p><a href="${esc(abs(`/@${acct.username}`))}">${glyphs.svg('arrow-left', { size: 16 })} ${esc(name)}'s channel</a></p><h1>${esc(name)} · ${esc(title)}</h1>${list}${pager}`;
+    const pager = `<nav class="pagination ch-list-pager" aria-label="Pages">${page > 1 ? `<a class="btn btn-outline" rel="prev" href="${href(page - 1)}">${glyphs.svg('arrow-left', { size: 16 })} Previous</a>` : ''}<span>Page ${page}${pages ? ` of ${pages}` : ''}</span>${hasNext ? `<a class="btn btn-outline" rel="next" href="${href(page + 1)}">Next ${glyphs.svg('arrow-right', { size: 16 })}</a>` : ''}</nav>`;
+    const list = items.length ? `<ol class="ch-list-grid">${rows.map((row, i) => `<li>${_sectionCard(row, section, items[i])}</li>`).join('')}</ol>` : '<p>No items on this page.</p>';
+    // The head: the channel's picture and name (its link), live when it is, Follow (the channel page without JavaScript;
+    // public/js/channel-list.js follows in place), and the sections as tabs with their counts, this one marked.
+    const live = Array.isArray(liveRows) && liveRows.length > 0;
+    const channel = esc(abs(`/@${acct.username}`));
+    const pic = acct.avatarUrl ? `<img class="ch-list-avatar" src="${esc(abs(acct.avatarUrl))}" alt="" width="56" height="56">`
+        : `<span class="ch-list-avatar" aria-hidden="true">${esc(name.slice(0, 1).toUpperCase())}</span>`;
+    const counts = Object.keys(SECTIONS).map((s, i) => (s === section && page === 1 ? total : (firsts[i] && Number.isFinite(Number(firsts[i].total)) ? Number(firsts[i].total) : null)));
+    const tabs = Object.entries(SECTIONS).map(([s, label], i) => `<a class="ch-list-tab" href="${esc(abs(`/@${acct.username}?section=${s}`))}"${s === section ? ' aria-current="page"' : ''}>${label}${counts[i] != null ? ` <span class="ch-list-n">${_count(counts[i])}</span>` : ''}</a>`).join('');
+    const head = `<header class="ch-list-head"><a class="ch-list-who" href="${channel}">${pic}<h1>${esc(name)}<span class="ch-list-sr"> · ${esc(title)}</span></h1></a>`
+        + (live ? `<a class="ch-list-live" href="${channel}">Live</a>` : '')
+        + `<a class="btn ch-list-follow" href="${channel}" data-follow="${esc(acct.username)}">${glyphs.svg('heart', { size: 16 })} <span>Follow</span></a></header>`
+        + `<nav class="ch-list-tabs" aria-label="${esc(name)}'s sections">${tabs}</nav>`;
+    const url = page > 1 ? `/@${acct.username}?section=${section}&page=${page}` : basePath;
     return {
         title: `${name} — ${title}, page ${page} | ${SITE_NAME}`, description: `Browse ${name}'s ${title.toLowerCase()} on ${SITE_NAME}.`,
         canonicalPath, robots: page > 1 && !rows.length ? 'noindex,follow' : 'index,follow',
-        jsonLd: ld, snapshot, standalone: true, cacheTtlMs: CHANNEL_CACHE_MS, ..._owner(acct.subject),
+        jsonLd: ld, cacheTtlMs: track.partial ? SHORT_CACHE_MS : CHANNEL_CACHE_MS, ..._owner(acct.subject),
         feeds: channelFeedLinks(acct.username, section, name),
+        // Drawn in the site's own page (render: #page-channel-list), with its bar, menu, footer and phone bar; the route
+        // loads the channelList feature (public/features.json), not the channel page's.
+        channelList: { url, body: `<div class="content-container ch-list-content" data-for="${esc(url)}">${head}${list}${pager}</div>` },
+        routePath: `/@${acct.username}?section=${section}`,
+        saysLive: live,
     };
 }
+/** "3 days ago": how long ago, in words (the page is kept a minute, CHANNEL_CACHE_MS). */
+function _ago(dt, now = Date.now()) {
+    const at = Date.parse(isoDate(dt) || '');
+    if (!Number.isFinite(at)) return '';
+    const min = Math.floor(Math.max(0, now - at) / 60000);
+    const say = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'} ago`;
+    if (min < 1) return 'just now';
+    if (min < 60) return say(min, 'minute');
+    if (min < 1440) return say(Math.floor(min / 60), 'hour');
+    if (min < 43200) return say(Math.floor(min / 1440), 'day');
+    if (min < 525600) return say(Math.floor(min / 43200), 'month');
+    return say(Math.floor(min / 525600), 'year');
+}
+/** "28 August 2026": the exact day a card's "4 months ago" means (its title). */
+const _exactDay = (iso) => new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+/** One card of a channel's section page: the picture (or a paste's first lines), its length, views and age. */
+function _sectionCard(row, section, item) {
+    const n = Number(row.counts?.views ?? row.view_count ?? row.views);
+    const meta = [Number.isFinite(n) && n >= 0 ? `${n.toLocaleString('en-US')} view${n === 1 ? '' : 's'}` : null,
+        item.at ? `<time datetime="${esc(item.at)}" title="${esc(_exactDay(item.at))}">${esc(_ago(row.created_at))}</time>` : null].filter(Boolean).join(' · ');
+    let thumb, attrs = '';
+    if (section !== 'pastes') {
+        const len = _fmtDur(row.duration_seconds ?? row.duration);
+        thumb = (row.thumbnail_url ? `<img src="${esc(abs(row.thumbnail_url))}" alt="" loading="lazy" decoding="async" width="320" height="180">` : glyphs.svg(section === 'videos' ? 'video' : 'scissors', { size: 32 }))
+            + (len ? `<span class="ch-list-len">${esc(len)}</span>` : '');
+    } else {
+        const preview = require('../../public/js/paste-preview').previewOf(row);
+        if (preview) {
+            attrs = ` data-ov-preview="${esc(JSON.stringify(preview))}"`;
+            const code = preview.kind !== 'text' && preview.kind !== 'markdown';
+            thumb = code ? `<span class="ch-list-lang">${esc(preview.language)}</span><code>${esc(preview.lines.slice(0, 5).join('\n'))}</code>`
+                : `<span class="ch-list-prose">${esc(clean(preview.lines.join(' '), 220))}</span>`;
+            thumb = `<span class="ch-list-lines${code ? ' is-code' : ''}">${thumb}</span>`;
+        } else if (row.type === 'screenshot' && row.screenshot_url && _pastePublic(row)) {
+            thumb = `<img src="${esc(abs(row.screenshot_url))}" alt="" loading="lazy" decoding="async" width="320" height="180">`;
+        } else thumb = glyphs.svg(row.type === 'screenshot' ? 'image' : 'code', { size: 32 });
+    }
+    return `<a class="ch-list-card" href="${esc(abs(item.url))}"${attrs}><span class="ch-list-thumb">${thumb}</span>`
+        + `<span class="ch-list-title">${esc(clean(item.name, 120))}</span>${meta ? `<span class="ch-list-meta">${meta}</span>` : ''}</a>`;
+}
+/** A paste anyone may open: what its picture may be shown for (an adult or one-read screenshot is not drawn). */
+const _pastePublic = (row) => row.visibility === 'public' && !row.locked && !row.burn_after_read && !row.is_nsfw && (row.audience == null || row.audience === 'public');
 const CHANNEL_MAX_PAGE = 500;
 const CHANNEL_CACHE_MS = 60_000;   // the page says who is live, so it is kept a minute, not five
 
@@ -460,11 +533,11 @@ async function _channelMeta(username, page = 1, identity) {
         // the links the streamer saved): the same list the channel page renders as pills, for the Markdown twin.
         acct.channel ? extra(() => require('../social/links').channelSocialLinks(acct.channel, db)) : null,
     ]), acct.banned ? [null, null, null, null, null] : Promise.all([
-        _listWithin(`chv:${acct.userId}:${offset}`, async () => await media.listVods({ user_id: acct.userId, order: 'newest', limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000, whole: true }), track),
-        page === 1 ? _listWithin(`chc:${acct.userId}`, async () => await media.listClips({ channel_user_id: acct.userId, auto_generated: 0, limit: CHANNEL_PAGE_SIZE }, { timeoutMs: 5000 }), track) : null,
+        _railRead(acct, 'videos', track, offset),
+        page === 1 ? _railRead(acct, 'clips', track) : null,
         page === 1 ? _listWithin(`cha:${acct.userId}`, async () => await media.listClips({ channel_user_id: acct.userId, auto_generated: 1, limit: 6 }, { timeoutMs: 5000 }), track) : null,
-        page === 1 ? _listWithin(`cht:${acct.userId}`, async () => await media.listClips({ user_id: acct.userId, auto_generated: 0, limit: CHANNEL_PAGE_SIZE }, { timeoutMs: 5000 }), track) : null,
-        page === 1 ? _listWithin(`chp:${acct.userId}`, async () => await require('../media-proxy/lookups').userPastes({ id: acct.userId, username: acct.username }, { limit: CHANNEL_PAGE_SIZE }), track) : null,
+        page === 1 ? _railRead(acct, 'clips-taken', track) : null,
+        page === 1 ? _railRead(acct, 'pastes', track) : null,
     ])]);
     const followers = Number(followerCount) || 0;
     const live = Array.isArray(liveRows) ? liveRows : [];
@@ -1521,7 +1594,12 @@ function _homeHero(html, batch, stats) {
 function render(meta, urlPath) {
     let html = _base();
     if (!html) return null;
-    html = assets.renderRoute(html, urlPath || meta.canonicalPath || '/');
+    html = assets.renderRoute(html, meta.routePath || urlPath || meta.canonicalPath || '/');
+    // A channel's section page (?section=): its page of the shell, shown from the first paint, with or without JavaScript.
+    if (meta.channelList) {
+        html = html.replace('<section id="page-home" class="page active"', '<section id="page-home" class="page"')
+            .replace('<section id="page-channel-list" class="page"></section>', () => `<section id="page-channel-list" class="page active">${meta.channelList.body}</section>`);
+    }
     if (typeof meta.liveNow === 'number') html = _homeHero(_liveGrid(html, meta.liveNow), null, meta.homeStats);
     if (meta.rundownBody) {
         // The fragment's loading state is the shared spinner (an ov-mark since the 2026-11 loading look); replace the
@@ -1585,10 +1663,6 @@ function render(meta, urlPath) {
     html = headEnd === -1
         ? head.replace(/<\/head>/i, _headBlock(meta) + '</head>')
         : head + _headBlock(meta) + rest;
-    if (meta.standalone) {
-        const page = `<body class="ch-list-page"><main class="ch-list-content">${meta.snapshot}</main></body></html>`;
-        return html.replace(/<body[^>]*>[\s\S]*$/i, page);
-    }
     // Server-rendered crawlable content, right after <body>. It's REAL content (so AI text
     // extractors read it — unlike <noscript>, which many strip), but visually-hidden so users
     // never see a flash, and the SPA removes #seo-prerender on boot (see app.js). Not cloaking:
@@ -1724,7 +1798,7 @@ function _staleCopy(key, s) {
 }
 /**
  * Marks a copy stale: a <meta name="ov-stale"> in the head, and a note at the top of the page's first <main> (the
- * no-JS snapshot's, the standalone channel list's, or any other), or right after <body> when it has none, so a reader
+ * no-JS snapshot's, the shell's own, or any other), or right after <body> when it has none, so a reader
  * without JavaScript sees it whatever the page's markup.
  */
 function _markStale(html, at) {

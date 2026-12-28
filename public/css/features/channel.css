@@ -1998,16 +1998,6 @@ html:is(.ovnav-hidden, .openvibe-navbar.ovnav-hide) #page-channel .ch-tabs-wrap 
 /* The end-of-rail "loading more" placeholder (role=status) shimmers only once it loads: before that it sat off screen in
    every rail repainting each frame (2026-11-20, an idle channel page). */
 #page-channel .ch-rail-skeleton[role="status"]:not(.is-loading) { animation: none; }
-.ch-list-page { background: var(--bg-primary); color: var(--text-primary); }
-.ch-list-content { max-width: 960px; margin: 0 auto; padding: clamp(20px, 4vw, 48px); }
-.ch-list-content > p:first-child a { color: var(--accent); text-decoration: none; }
-.ch-list-content h1 { margin: 12px 0 24px; }
-.ch-list-content ol { display: grid; gap: 10px; padding: 0; list-style: none; }
-.ch-list-content li { padding: 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card); }
-.ch-list-content li a { display: block; color: var(--text-primary); font-weight: 700; }
-.ch-list-content li time { display: block; margin-top: 5px; color: var(--text-muted); font-size: .82rem; }
-.ch-list-content .pagination { display: flex; align-items: center; gap: 14px; margin-top: 24px; }
-.ch-list-content .pagination a { color: var(--accent); }
 #page-channel .ch-tab-panel > .ch-panel-hint:first-of-type { margin-top: -4px; }
 #page-channel .ch-fold > summary { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 14px; cursor: pointer; list-style: none;
     border: 1px solid var(--border); border-radius: 12px; background: color-mix(in srgb, var(--text-primary) 3%, transparent); }
