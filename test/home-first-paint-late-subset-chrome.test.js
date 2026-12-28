@@ -45,11 +45,13 @@ function recordFirstFrame() {
             let release;
             const held = new Promise((resolve) => { release = resolve; });
             let paused = 0;
-            page.on('Fetch.requestPaused', ({ requestId }) => {
-                paused++;
+            page.on('Fetch.requestPaused', ({ requestId, request }) => {
+                if (/\/css\/features\/home\.core\.css/.test(request.url)) paused++;
                 held.then(() => page.send('Fetch.continueRequest', { requestId }).catch(() => {}));
             });
-            await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/css/features/home.core.css*' }] });
+            // The full home.css is held with it: it does not block, and on a slow runner it came and was switched to
+            // media=all before the check below, so the link was already home.css's small link (12.8px, 0px; CI, 12-27).
+            await page.send('Fetch.enable', { patterns: [{ urlPattern: '*/css/features/home.core.css*' }, { urlPattern: '*/css/features/home.css*' }] });
             const navigated = page.send('Page.navigate', { url: srv.base + '/' });
             try {
                 await h.eventually(async () => assert.ok(paused > 0, label + ': the home asked for its first-paint subset'), { timeout: 15000, every: 20 });

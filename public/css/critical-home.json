@@ -62,6 +62,7 @@
   "#page-home .hero .hero-brand",
   "#page-home .hero .hero-latest",
   "#page-home .hero .hero-latest:empty",
+  "#page-home .hero .hero-latest[hidden]",
   "#page-home .hero .hero-philosophy-links",
   "#page-home .hero .hero-stat-legend",
   "#page-home .hero .hero-stats",
