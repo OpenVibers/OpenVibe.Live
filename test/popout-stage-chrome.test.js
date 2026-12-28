@@ -113,6 +113,13 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         await h.eventually(async () => assert.strictEqual((await w.facts()).clips.length, 3), { timeout: 5000, every: 50 });
         const [plain, own, other] = JSON.parse(await pics());
         assert.ok(plain === 'none' && own === 'none' && /blur\(24px\)/.test(other), JSON.stringify([plain, own, other]));
+        // Another tab renewed the sign-in and the clips came before the server had said who is here: once it has, their own is clear again.
+        const late = await w.p.evaluate(`(async () => { const f = window.fetch; let say; window.fetch = (u, o) => String(u) === '/api/auth/me' ? new Promise((ok) => { say = () => ok(new Response(JSON.stringify({ user: { id: 3 } }), { status: 200 })); }) : f(u, o);
+            window.dispatchEvent(new StorageEvent('storage', { key: 'token', newValue: 'n' }));
+            for (let i = 0; i < 100 && document.querySelectorAll('.ps-clip').length < 3; i++) await new Promise((ok) => setTimeout(ok, 50));
+            const mine = () => document.querySelectorAll('.ps-clip')[1].hasAttribute('data-ov-labels'), before = mine();
+            say(); await new Promise((ok) => setTimeout(ok, 80)); window.fetch = f; return JSON.stringify([before, mine()]); })()`);
+        assert.deepStrictEqual(JSON.parse(late), [true, false], 'covered while nobody knows, clear once it is known');
         await w.p.evaluate(`currentUser = null; OvPopoutStage.update({ stream: ${JSON.stringify(STREAM)} })`);
         clipsAnswer = null;
         await w.p.evaluate(`window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);

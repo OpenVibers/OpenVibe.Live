@@ -146,7 +146,8 @@
                 const secs = Number(c.duration_seconds || c.duration) || 0;
                 if (secs) pic.append(el('span', 'ps-clip-len', long(secs * 1000)));
                 a.append(pic, el('span', 'ps-clip-title', c.title || 'Clip'));
-                if (typeof ovMarkLabels === 'function') ovMarkLabels(a, { ...c, username: unsure ? '' : c.clip_creator_username || c.username });
+                a.psClip = c;
+                labelClip(a);
                 return a;
             }));
             more.hidden = !rows.length;
@@ -187,8 +188,13 @@
     const otherPerson = () => { clipsAsk += 1; clipsOf = null; clips.replaceChildren(); more.hidden = true; label(); lay(); };
     // Marked by the page's own rule (app.js), so a sign-in, a sign-out or another person here decides again whose it is. The stream's
     // labels are its screen's alone: each clip below has its own.
+    function labelClip(a) {
+        const c = a.psClip;
+        if (typeof ovMarkLabels === 'function') ovMarkLabels(a, { ...c, username: unsure ? '' : c.clip_creator_username || c.username });
+    }
     function label() {
         const s = now.stream;
+        for (const a of clips.children) labelClip(a);
         if (typeof ovMarkLabels === 'function') ovMarkLabels(screen, s ? { ...s, username: unsure ? '' : s.username || now.name, is_nsfw: Number(s.is_nsfw) || now.mature ? 1 : 0 } : {});
     }
     window.addEventListener('openvibe-auth-changed', () => { whoAsk += 1; unsure = false; otherPerson(); });
