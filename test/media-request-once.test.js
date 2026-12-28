@@ -210,6 +210,40 @@ globalThis.fetch = async (url, opts = {}) => {
         assert.strictEqual(r.json.refunded, 10, 'a channel mod refunds it');
         assert.strictEqual(net.balance, owed4 + 10);
         assert.strictEqual((await post(`/api/media/queue/${forMod}/fail`, 2)).status, 403, 'the viewer cannot report failures on the channel');
+
+        // ── A debit that landed but got no answer, and the viewer unlinked before the reconciler ran ──
+        // No wallet to ask is not "never charged": the row waits, and is refunded once the account is linked again.
+        const lost = Number((await db.createMediaRequest({ streamer_id: 3, user_id: 2, username: 'viewer', input: 'lost', canonical_url: 'https://media.example/lost.mp4',
+            provider: 'video', title: 'lost', cost: 10, queue_position: 0, currency: 'opencoins', status: 'failed', charge_state: 'unknown' })).lastInsertRowid);
+        net.keys.add(`live:media_req:${lost}`);
+        net.balance -= 10;
+        const taken = net.balance;
+        await raw.prepare("DELETE FROM linked_accounts WHERE user_id = 2 AND service = 'network'").run();
+        await mq.reconcileCharges({ olderThanMs: -60_000 });
+        assert.strictEqual((await row(lost)).charge_state, 'unknown', 'an unlinked wallet leaves the charge unsettled');
+        assert.strictEqual(Number((await row(lost)).refunded), 0);
+        await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id) VALUES (2, 'network', '202')").run();
+        await mq.reconcileCharges({ olderThanMs: -60_000 });
+        assert.deepStrictEqual([(await row(lost)).charge_state, Number((await row(lost)).refunded)], [null, 1], 'settled once the wallet answers');
+        assert.strictEqual(net.balance, taken + 10, 'the coins taken come back (the other unanswered charge, charged and refunded, nets to nothing)');
+
+        // ── Rows a release before 'never_charged' settled: charge_state NULL, refunded 0 ──
+        // An OpenCoins charge that release found never taken carries its "could not be confirmed" error: Refund gives nothing.
+        const oldNever = Number((await db.createMediaRequest({ streamer_id: 3, user_id: 2, username: 'viewer', input: 'old never', canonical_url: 'https://media.example/old-never.mp4',
+            provider: 'video', title: 'old never', cost: 10, queue_position: 0, currency: 'opencoins', status: 'failed', charge_state: null })).lastInsertRowid);
+        await db.updateMediaRequest(oldNever, { last_error: 'The OpenCoins charge could not be confirmed' });
+        const flat = net.balance;
+        r = await post(`/api/media/queue/${oldNever}/refund`, 3);
+        assert.strictEqual(r.json.refunded, 0, 'a charge the old reconciler found never taken is not refunded');
+        assert.strictEqual(net.balance, flat);
+        assert.ok(!net.calls.some((c) => c.key === `live:media_refund:${oldNever}`));
+        // A channel-points request paid before the keyed points log (09-23) has no log row, and was paid: it refunds.
+        const oldPoints = Number((await db.createMediaRequest({ streamer_id: 3, user_id: 2, username: 'viewer', input: 'old pts', canonical_url: 'https://media.example/old-pts.mp4',
+            provider: 'video', title: 'old pts', cost: 25, queue_position: 0, currency: 'points', status: 'skipped', charge_state: null })).lastInsertRowid);
+        const pts2 = await db.getChannelPoints(2, 3);
+        assert.strictEqual(await mq.refund(oldPoints), 25, 'an old paid points request still refunds');
+        assert.strictEqual(await db.getChannelPoints(2, 3), pts2 + 25);
+        assert.strictEqual(await mq.refund(oldPoints), 0, 'once');
     } finally {
         server.close();
     }
