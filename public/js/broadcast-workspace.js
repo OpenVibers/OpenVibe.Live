@@ -3267,6 +3267,14 @@ function _wsConfirmUnsaved(message) {
         overlay.querySelector('#bc-ws-confirm-discard').onclick = () => cleanup('discard');
         overlay.querySelector('#bc-ws-confirm-save').onclick = () => cleanup('save');
         overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup('cancel'); });
+        // The keyboard is in the question while it is asked: Tab goes round its buttons, Escape is Cancel.
+        const buttons = [...overlay.querySelectorAll('button')];
+        overlay.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') { e.stopPropagation(); cleanup('cancel'); }
+            const end = e.shiftKey ? buttons[0] : buttons.at(-1);
+            if (e.key === 'Tab' && document.activeElement === end) { e.preventDefault(); (e.shiftKey ? buttons.at(-1) : buttons[0]).focus(); }
+        });
+        overlay.querySelector('#bc-ws-confirm-save').focus({ preventScroll: true });
     });
 }
 
@@ -5491,8 +5499,9 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         const answer = await _wsConfirmUnsaved('Your changes to this restream are not saved yet.');
         asking = false;
         if (!overlay.isConnected) return;
+        if (answer === 'discard') return close();
+        dialog.focus({ preventScroll: true });
         if (answer === 'save') save.click();
-        else if (answer === 'discard') close();
     };
     const tiles = overlay.querySelectorAll('[data-restream-platform]');
     tiles.forEach(tile => tile.addEventListener('click', () => {
