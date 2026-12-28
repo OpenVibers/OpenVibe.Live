@@ -3223,6 +3223,21 @@ function _wsDiscardChanges() {
     if (_wsState.selectedId) _wsSelectStream(_wsState.selectedId);
 }
 
+/**
+ * Show a studio window in the browser's top layer (app.js `ovTopLayer`). On a phone the site's bar and the app bar lie over every
+ * z-index a page can give: the restream window's title was under one and its Save button under the other (the owner, 12-27: "I don't
+ * see a save button on this interface").
+ */
+function _wsShowOverlay(overlay) {
+    overlay.setAttribute('data-ov-top', '');
+    document.body.appendChild(overlay);
+    if (typeof ovTopLayer === 'function') ovTopLayer(overlay, true);
+}
+function _wsHideOverlay(overlay) {
+    if (typeof ovTopLayer === 'function') ovTopLayer(overlay, false);
+    overlay.remove();
+}
+
 /* ── Custom confirm modal (replaces browser confirm()) ───────── */
 
 function _wsConfirmUnsaved(message) {
@@ -3242,10 +3257,10 @@ function _wsConfirmUnsaved(message) {
                 </div>
             </div>
         `;
-        document.body.appendChild(overlay);
+        _wsShowOverlay(overlay);
 
         const cleanup = (result) => {
-            overlay.remove();
+            _wsHideOverlay(overlay);
             resolve(result);
         };
         overlay.querySelector('#bc-ws-confirm-cancel').onclick = () => cleanup('cancel');
@@ -3270,10 +3285,10 @@ function _wsConfirmAction(message, { title = 'Are you sure?', okLabel = 'Confirm
                 </div>
             </div>
         `;
-        document.body.appendChild(overlay);
+        _wsShowOverlay(overlay);
 
         const cleanup = (result) => {
-            overlay.remove();
+            _wsHideOverlay(overlay);
             resolve(result);
         };
         overlay.querySelector('#bc-ws-confirm-cancel').onclick = () => cleanup(false);
@@ -5269,6 +5284,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     <div class="bc-ws-confirm-dialog bc-restream-sheet" role="dialog" aria-modal="true" aria-labelledby="ws-rs-title" tabindex="-1">
         <header class="bc-restream-sheet-header">
             <h3 id="ws-rs-title">${isEdit || isRsEdit ? 'Edit' : 'Add'} Restream Destination</h3>
+            <button type="button" class="bc-restream-close" id="ws-rs-close" aria-label="Close"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
         </header>
         <div class="bc-restream-sheet-body">
             <input type="hidden" id="ws-rs-platform" value="${esc(selPlatform)}">
@@ -5416,7 +5432,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         </footer>
     </div>`;
 
-    document.body.appendChild(overlay);
+    _wsShowOverlay(overlay);
     const field = (id) => document.getElementById(id);
     const platformField = field('ws-rs-platform');
     const login = field('ws-rs-rs-login');
@@ -5463,8 +5479,20 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     };
     const close = () => {
         loginController.abort();
-        overlay.remove();
+        _wsHideOverlay(overlay);
         restoreTrigger();
+    };
+    // Closing it any other way than Cancel asks first when something was changed: a tap beside the window used to drop it without a word.
+    let changed = false, asking = false;
+    const leave = async () => {
+        if (!changed) return close();
+        if (asking) return;
+        asking = true;
+        const answer = await _wsConfirmUnsaved('Your changes to this restream are not saved yet.');
+        asking = false;
+        if (!overlay.isConnected) return;
+        if (answer === 'save') save.click();
+        else if (answer === 'discard') close();
     };
     const tiles = overlay.querySelectorAll('[data-restream-platform]');
     tiles.forEach(tile => tile.addEventListener('click', () => {
@@ -5499,17 +5527,19 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             }
         }
     });
-    overlay.addEventListener('input', syncSave);
+    overlay.addEventListener('input', () => { changed = true; syncSave(); });
     overlay.addEventListener('change', (event) => {
+        changed = true;
         if (event.target.name === 'ws-rs-rs-robot') field('ws-rs-rs-robot-input').value = '';
         syncSave();
     });
     cancel.onclick = close;
-    overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
+    field('ws-rs-close').onclick = leave;
+    overlay.addEventListener('click', event => { if (event.target === overlay) leave(); });
     overlay.addEventListener('keydown', event => {
         if (event.key === 'Escape') {
             event.stopPropagation();
-            close();
+            leave();
         }
         if (event.key !== 'Tab') return;
         const focusable = Array.from(overlay.querySelectorAll('button, input, select, summary'))
@@ -5554,7 +5584,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                 _wsRenderRestreamList();
             }
             if (overlay.isConnected) close();
-            toast('RobotStreamer configured for this stream slot', 'success');
+            toast(body.enabled ? 'Saved: this slot goes to RobotStreamer when you are live' : 'Saved: auto-restream to RobotStreamer is off for this slot', 'success');
             return;
         }
 
