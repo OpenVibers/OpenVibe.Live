@@ -380,11 +380,19 @@ async function notStricterAtMedia(streamId, audience) {
 
 /** The first `limit` of `rows` (each a stored report, with its stream_id) a stranger may see; hidden and superseded ones
  *  do not use up the limit. Asked all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one
- *  wait, not one per row. */
-async function everyoneOnly(rows, limit) {
+ *  wait, not one per row. `budgetMs`: a row not answered by then is not shown, and an answer that comes later is not
+ *  used here (hidden-streams.js still keeps it for the next reader). */
+async function everyoneOnly(rows, limit, { budgetMs = 0 } = {}) {
     const list = Array.isArray(rows) ? rows : [];
-    const shown = await Promise.all(list.map((r) => shownToEveryone(r.stream_id, { exact: true })));
-    return list.filter((r, i) => shown[i]).slice(0, limit);
+    let timer = null;
+    const late = budgetMs > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, false); }) : null;
+    try {
+        const shown = await Promise.all(list.map((r) => {
+            const ask = shownToEveryone(r.stream_id, { exact: true });
+            return late ? Promise.race([ask, late]) : ask;
+        }));
+        return list.filter((r, i) => shown[i] === true).slice(0, limit);
+    } finally { clearTimeout(timer); }
 }
 /** How many rows to read to find `limit` a stranger may see. */
 const lookAt = (limit) => Math.min(60, limit * 4 + 12);

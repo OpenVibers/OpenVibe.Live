@@ -668,7 +668,10 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 }
 /* One quiet line under the actions: "What is OpenVibe?" reads as a link like Terms, not a fourth kind of button. */
 #page-home .hero-philosophy-links { margin: 22px auto 14px; gap: 6px 12px; flex-wrap: wrap; justify-content: center; font-size: 0.8rem; }
-#page-home .hero-philosophy-btn { gap: 6px; padding: 0; border: 0; background: none; font-size: 0.8rem; color: var(--accent-light); }
+/* Only its colour eases: style.css's pill has `transition: all`, so when this file's first-paint subset lands after the
+   link was first styled without it, its size and padding eased in over the first frames and moved the Shipped card
+   (test/home-first-paint-late-subset-chrome.test.js). */
+#page-home .hero-philosophy-btn { gap: 6px; padding: 0; border: 0; background: none; font-size: 0.8rem; color: var(--accent-light); transition: color var(--ov-dur-2, 0.2s) var(--ov-ease-out, ease); }
 #page-home .hero-philosophy-btn:hover { background: none; color: var(--text-primary); transform: none; }
 #page-home .hero-legal { display: inline-flex; align-items: center; gap: 12px; }
 #page-home .hero-philosophy-link { font-size: 0.8rem; }
