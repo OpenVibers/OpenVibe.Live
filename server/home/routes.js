@@ -466,7 +466,7 @@ router.get('/featured', async (req, res) => {
             } catch { stream.counts = null; }
         }
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
-        if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
+        if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: require('../streaming/offers').flvPath(pick) };
         else if (pick.protocol === 'jsmpeg') {
             // 12-23 (#1754 review): the relay's public address, as the channel page gets it (streaming/offers.js
             // endpointFor): the page's own host with the port is dropped behind a CDN. A stream the relay holds no channel
