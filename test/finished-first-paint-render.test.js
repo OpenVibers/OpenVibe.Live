@@ -40,3 +40,17 @@ test('ordinary document without a navbar is not changed; absent file falls throu
     assert.equal(finishHtml(plain, '/search'), plain);
     assert.equal(publicPage('/search', 'does-not-exist-fixture.html').sent, false);
 });
+test('a trailing slash marks the same link, in the fallback shell and the document', async () => {
+    const { sent, res } = await fallbackPage('/content/');
+    assert.equal(sent, true);
+    check('/content/', '/content', res);
+    check('/moments/', '/moments', publicPage('/moments/').res);
+});
+test('a mount Shared refuses leaves the page as it was instead of an error', () => {
+    for (const mount of ['<div id="navbar-mount"><p>edited</p></div>', '<div id="navbar-mount"><span>x</span><nav></nav></div>']) {
+        const page = '<html><head></head><body>' + mount + '<main>Public fixture</main></body></html>';
+        assert.equal(finishHtml(page, '/content'), page);
+    }
+    const once = publicPage('/content').res.html;
+    assert.equal(finishHtml(once, '/content'), once, 'an already finished page is not finished twice');
+});
