@@ -507,7 +507,7 @@ async function _channelMeta(username, page = 1, identity) {
         interactionStatistic: followers ? { '@type': 'InteractionCounter', interactionType: 'https://schema.org/FollowAction', userInteractionCount: followers } : undefined,
     };
     const lastMade = [vods, clips, taken, pastes].flat().map((row) => isoDate(row && row.created_at)).filter(Boolean).sort().pop();
-    const profile = { ...seo.jsonLd.webPage({ type: 'ProfilePage', name: `${name} (${handle})`, url: abs(canonicalPath), dateModified: lastMade }), mainEntity: person,
+    const profile = { ...seo.jsonLd.webPage({ type: 'ProfilePage', name: `${name} (${handle})`, url: abs(canonicalPath), dateModified: lastMade, siteUrl: siteRoot() }), mainEntity: person,
         ...(bioMentions.length ? { mentions: bioMentions } : {}) };
     const ld = [profile];
     const liveStart = liveNow && isoDate(liveNow.started_at);
@@ -735,7 +735,7 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
             : `${mast}<main class="rd-ssr-feed">${_slowNote(page > 1 ? `/rundown?page=${page}` : '/rundown', 'the latest takes and episodes', `, or read <a href="${esc(abs('/docs/rundown'))}">how The Rundown works</a>`)}</main>`;
         return { ...base, title: `${title} | ${SITE_NAME}`, description: desc, canonicalPath: page > 1 ? `/rundown?page=${page}` : '/rundown', robots: 'index,follow', rundownBody: body,
             ...(partial ? { cacheTtlMs: SHORT_CACHE_MS, partial: true } : {}),
-            jsonLd: [seo.jsonLd.webPage({ type: 'CollectionPage', name: title, url: abs('/rundown'), description: desc }),
+            jsonLd: [seo.jsonLd.webPage({ type: 'CollectionPage', name: title, url: abs('/rundown'), description: desc, siteUrl: siteRoot() }),
                 ...(takes.length ? [seo.jsonLd.itemList('Latest takes', takes.map((s) => ({ name: clean(s.title, 110), url: abs(`/rundown/e/${s.stream_id}#rd-take-${s.id}`) })))] : []),
                 ...(episodes.length ? [seo.jsonLd.itemList('Latest episodes', episodes.map((e) => ({ name: clean(e.title, 110), url: abs(`/rundown/e/${e.stream_id}`) })))] : []),
                 _breadcrumb(crumbs)],
@@ -748,7 +748,7 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
         try { list = (await read.topics({})).topics; } catch { list = []; }
         const desc = clean(`Every topic streamers on OpenVibe.Live talked about, with each streamer's take.${list.length ? ` Lately: ${list.slice(0, 5).map((t) => t.title).join(', ')}.` : ''}`, 200);
         return { ...base, title: `Topics — The Rundown | ${SITE_NAME}`, description: desc, canonicalPath: '/rundown/topics', robots: 'index,follow',
-            jsonLd: [seo.jsonLd.webPage({ type: 'CollectionPage', name: 'Topics', url: abs('/rundown/topics'), description: desc }), _breadcrumb([...crumbs, { name: 'Topics', url: '/rundown/topics' }])] };
+            jsonLd: [seo.jsonLd.webPage({ type: 'CollectionPage', name: 'Topics', url: abs('/rundown/topics'), description: desc, siteUrl: siteRoot() }), _breadcrumb([...crumbs, { name: 'Topics', url: '/rundown/topics' }])] };
     }
     if ((m = p.match(/^\/rundown\/t\/([a-z0-9-]{1,80})$/))) {
         const d = await _pageRead(`rt:${m[1]}`, () => read.topic(m[1]));
@@ -1014,7 +1014,7 @@ async function _listMeta(slug, label, description, itemsFn, { page = 1 } = {}) {
     const selfPath = page > 1 ? `${basePath}?page=${page}` : basePath;
     const pageLabel = page > 1 ? `, page ${page}` : '';
     const list = {
-        ...seo.jsonLd.webPage({ type: 'CollectionPage', name: `${label}${pageLabel} — ${SITE_NAME}`, url: abs(selfPath), description }),
+        ...seo.jsonLd.webPage({ type: 'CollectionPage', name: `${label}${pageLabel} — ${SITE_NAME}`, url: abs(selfPath), description, siteUrl: siteRoot() }),
         mainEntity: {
             '@type': 'ItemList',
             itemListElement: items.map((it, i) => ({ '@type': 'ListItem', position: (page - 1) * 24 + i + 1, url: abs(it.url), name: clean(it.name, 110) })),

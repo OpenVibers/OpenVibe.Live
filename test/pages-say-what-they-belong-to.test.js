@@ -42,8 +42,10 @@ function belongs(html, label) {
     assert.strictEqual(sites.length, 1, `${label}: one WebSite`);
     assert.strictEqual(sites[0]['@id'], SITE, `${label}: the site's id`);
     assert.strictEqual(sites[0].publisher && sites[0].publisher['@id'], ORG, `${label}: the site belongs to OpenVibe`);
-    for (const page of list.filter((n) => n.isPartOf)) {
-        assert.strictEqual(page.isPartOf['@id'], sites[0]['@id'], `${label}: ${page['@type']} ${page.url} is part of the WebSite on the page`);
+    // Every page node says it is part of the site, not only those that already carry a link (12-28 review: the
+    // channel's ProfilePage had none and the check above it never looked).
+    for (const page of list.filter((n) => n.isPartOf || [].concat(n['@type']).some((t) => /Page$/.test(t)))) {
+        assert.strictEqual(page.isPartOf && page.isPartOf['@id'], sites[0]['@id'], `${label}: ${page['@type']} ${page.url} is part of the WebSite on the page`);
     }
     return list;
 }
@@ -70,6 +72,33 @@ function belongs(html, label) {
     rundown.topic = async (slug) => ({ topic: { slug, title: 'Fridges', summary: 'Streamers on fridges.', streamers: 2 } });
     const topic = await pages._pageMeta('/rundown/t/fridges');
     assert.ok(belongs(_headBlock(topic), 'a Rundown topic').some((n) => n.isPartOf), 'a Rundown topic says it is part of the site');
+    // The Rundown's front page and a list page are CollectionPages of the same site.
+    rundown.home = async () => ({ trending: [], streams: [] });
+    require('../server/rundown/browse').browse = async () => ({ takes: [], episodes: [] });
+    require('../server/rundown/today').get = async () => null;
+    const front = await pages._pageMeta('/rundown');
+    assert.ok(ofType(belongs(_headBlock(front), 'The Rundown'), 'CollectionPage').length, 'The Rundown is a CollectionPage');
+    media.listVods = async () => ({ vods: [{ id: 7, title: 'Build night', is_public: 1, visibility: 'public', status: 'ready', created_at: '2026-12-20T10:00:00Z' }] });
+    pages._clearCache();
+    const vods = await pages._pageMeta('/vods');
+    assert.ok(ofType(belongs(_headBlock(vods), '/vods'), 'CollectionPage').length, '/vods is a CollectionPage');
+
+    // channel-profile-site-reference: an ordinary channel's ProfilePage, dated by what it made, is part of the site.
+    db.getChannelByUsername = async (u) => (u.toLowerCase() === 'ada' ? { id: 5, user_id: 5, username: 'ada', display_name: 'Ada', bio: 'I stream fridges.' } : null);
+    db.getUserById = async (id) => (id === 5 ? { id: 5, username: 'ada', display_name: 'Ada', is_banned: 0 } : null);
+    db.getChannelLiveStreams = async () => [];
+    require('../server/media-proxy/hidden-streams').overviewShown = async () => null;
+    require('../server/social/network-follows').followerCount = async () => 0;
+    require('../server/social/links').channelSocialLinks = async () => ({ links: [] });
+    lookups.userPastes = async () => ({ pastes: [] });
+    media.listVods = async () => ({ vods: [{ id: 9, user_id: 5, title: 'Fridge night', is_public: 1, visibility: 'public', status: 'ready', created_at: '2026-12-21T10:00:00Z' }], total: 1 });
+    media.listClips = async () => ({ clips: [], total: 0 });
+    pages._clearCache();
+    const ada = await pages._pageMeta('/@ada');
+    const [profile] = ofType(belongs(_headBlock(ada), 'a channel'), 'ProfilePage');
+    assert.ok(profile, 'the channel says it is a profile page');
+    assert.strictEqual(profile.dateModified, '2026-12-21T10:00:00.000Z', 'dated by what it made');
+    assert.strictEqual(profile.isPartOf && profile.isPartOf['@id'], SITE, 'the channel is part of the site');
 
     // The home says it is the site itself: its WebSite is the one every page names, and no second one is added.
     media.listVods = async () => ({ vods: [] });
