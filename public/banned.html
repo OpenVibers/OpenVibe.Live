@@ -129,7 +129,7 @@
             <h3 class="sorry-head">Sorry I'm being a bitch about this whole thing.</h3>
             <p class="sorry-body">I don't actually want to lock you out. Press continue and the ban is gone — on every network and every device. Just be decent to me.</p>
             <button class="go" id="go" type="button">♥ Continue<span class="arrow"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.2 12h16.7M13.7 5.7l6.3 6.3l-6.3 6.3"/></svg></span></button>
-            <span class="go-hint">One press. That's it.</span>
+            <span class="go-hint" role="status">One press. That's it.</span>
         </div>
         <p class="fine rv" style="--d:8.6s"><span class="logo">OpenVibe.Live</span> · you will see this page every time you open the site, on every device and every network you use — until you press continue.</p>
     </div>
@@ -140,17 +140,27 @@
             var btn = document.getElementById('go');
             var ARROW = '<span class="arrow"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.2 12h16.7M13.7 5.7l6.3 6.3l-6.3 6.3"/></svg></span>';
             if (!btn) return;
+            var hint = document.querySelector('.go-hint');
+            var signInUrl = null;
             btn.addEventListener('click', async function (ev) {
                 if (btn.disabled) return;
+                if (signInUrl) { location.assign(signInUrl); return; }
                 btn.disabled = true;
                 try { var r = document.createElement('span'); r.className = 'rip'; var b = btn.getBoundingClientRect(); r.style.left = (ev.clientX - b.left - 10) + 'px'; r.style.top = (ev.clientY - b.top - 10) + 'px'; r.style.width = r.style.height = '20px'; btn.appendChild(r); } catch (e) {}
                 btn.innerHTML = 'Lifting the ban…';
-                var ok = false, name = null;
+                var ok = false, name = null, j = null;
                 try {
                     var res = await fetch('/banned/continue', { method: 'POST', credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
-                    var j = await res.json();
+                    j = await res.json();
                     ok = !!(res.ok && j.ok); name = j.name || null;
                 } catch (e) { ok = false; }
+                // A ban that stays: say why, and offer sign-in when only the banned account can lift it.
+                if (!ok && j && j.stays) {
+                    if (hint && j.error) hint.textContent = j.error;
+                    if (j.signIn) { signInUrl = '/api/auth/sso/login?next=' + encodeURIComponent('/banned'); btn.disabled = false; btn.innerHTML = 'Sign in' + ARROW; }
+                    else btn.hidden = true;
+                    return;
+                }
                 if (!ok) { btn.disabled = false; btn.innerHTML = 'Try again' + ARROW; return; }
                 var reduced = (document.documentElement.getAttribute('data-ov-motion') === 'off');
                 if (name) document.getElementById('welcome-line').textContent = name + ', the ban is lifted. Taking you to the site…';
