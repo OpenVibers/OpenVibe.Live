@@ -2,7 +2,8 @@
  * The home's Economy row (public/js/app-home.js): the money four (Vibes tipped, Supporters, Vibes bought, Subs) count
  * from the Vibes relaunch. While all four are zero they are one chip, "None yet · Tips and subs · since 17 Oct", not
  * four bare zeros that read as a dead site; any one of them above zero brings all four back. Nothing is hidden: the
- * chip's tip names each of the four.
+ * chip's tip names each of the four. The money four are on the board only while Billing says payments are open; while
+ * they are closed the board carries no money figure at all (test/home-money-closed.test.js).
  *
  *   node test/home-economy-fresh.test.js
  */
@@ -34,7 +35,7 @@ function board(stats) {
 }
 
 const FOUR = ['Vibes tipped', 'Supporters', 'Vibes bought', 'Subs'];
-const base = { recent: {}, concurrency: {}, liveNow: 0, viewersNow: 0, coinsEarned: null, pointsEarned: 5, pointsSpent: 1, goalsActive: 0, economySince: '2026-10-17' };
+const base = { recent: {}, concurrency: {}, liveNow: 0, viewersNow: 0, coinsEarned: null, pointsEarned: 5, pointsSpent: 1, goalsActive: 0, economySince: '2026-10-17', paymentsOpen: true };
 
 const zero = board({ ...base, vibesTipped: 0, supporters: 0, vibesBought: 0, activeSubs: 0 });
 assert.ok(zero.includes('hero-stat--fresh'), 'all four at zero: one chip');

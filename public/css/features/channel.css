@@ -2898,3 +2898,90 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 @media (max-width: 768px) and (orientation: portrait) {
     #page-channel.ch-is-live.ch-bot-presence-row .stream-layout:not(.has-vertical-video) #ch-bot-section.ch-bot-offline-folded:not([hidden]) { display: block !important; flex: none; margin: 0; }
 }
+
+/* Under the stream: use the actual content column, not the viewport (chat may take 400 px of it). */
+#page-channel .channel-below-fold > .container { container: channel-content / inline-size; }
+#page-channel .ch-tab-panel[hidden], #page-channel .ch-clip-mode[hidden], #page-channel .ch-ai-clips[hidden],
+#page-channel .ch-elsewhere[hidden], #page-channel .ch-collection[hidden], #page-channel .ch-panel-bar [hidden] { display: none !important; }
+#page-channel .ch-person-layout { display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 1fr); gap:clamp(16px,2.4cqi,32px); align-items:start; }
+#page-channel .ch-person-main, #page-channel .ch-person-card { min-width:0; }
+#page-channel .ch-person-main { display:grid; gap:14px; }
+#page-channel .ch-person-main .ch-about-bio { font-size:clamp(1.02rem, 1.6cqi, 1.2rem); line-height:1.65; max-width:74ch; }
+#page-channel .ch-person-card { display:grid; gap:14px; padding:18px; background:var(--bg-card); border:1px solid var(--border); border-radius:14px; }
+#page-channel .ch-person-top { display:flex; align-items:center; gap:12px; min-width:0; }
+#page-channel .ch-person-face { flex:0 0 72px; width:72px; height:72px; border-radius:50%; display:grid; place-items:center; background:var(--bg-secondary); color:var(--text-primary); font-size:1.6rem; overflow:hidden; font-weight:750; }
+#page-channel .ch-person-face img { width:100%; height:100%; object-fit:cover; }
+#page-channel .ch-person-identity { display:flex; flex-wrap:wrap; align-items:center; gap:2px 8px; min-width:0; }
+#page-channel .ch-person-identity .ch-person-handle { order:1; flex-basis:100%; }
+#page-channel .ch-person-name { font-size:1.15rem; margin:0; overflow-wrap:anywhere; }
+#page-channel .ch-person-handle, #page-channel .ch-person-figures { color:var(--text-secondary); font-size:.88rem; overflow-wrap:anywhere; }
+#page-channel .ch-person-figures { display:flex; flex-wrap:wrap; gap:8px 16px; }
+#page-channel .ch-person-figures span:empty { display:none; }
+#page-channel .ch-person-card > .ch-action, #page-channel .ch-person-card > .ch-ib { justify-content:center; min-height:44px; }
+#page-channel .ch-person-facts { display:grid; gap:8px; }
+#page-channel .ch-person-facts .ch-usual-schedule { margin:0; color:var(--text-secondary); font-size:.92rem; line-height:1.5; }
+#page-channel .ch-person-fact, #page-channel .ch-person-next { color:var(--text-secondary); font-size:.92rem; line-height:1.5; overflow-wrap:anywhere; }
+#page-channel .ch-person-next:not([hidden]) { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+#page-channel .ch-person-empty { font-size:1.08rem; color:var(--text-secondary); margin:0; }
+#page-channel .ch-elsewhere, #page-channel .ch-collection { margin:22px 0 8px; min-width:0; }
+#page-channel .ch-elsewhere-row { display:flex; flex-wrap:wrap; gap:8px; }
+#page-channel .ch-elsewhere-link { display:flex; align-items:center; gap:9px; min-height:44px; padding:0 12px; border-radius:9px; border:1px solid var(--border); color:var(--text-primary); text-decoration:none; min-width:0; max-width:100%; background:var(--bg-card); }
+#page-channel .ch-elsewhere-name { font-size:.88rem; font-weight:650; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+#page-channel .ch-elsewhere-count { color:var(--text-secondary); font-size:.8rem; white-space:nowrap; }
+#page-channel .ch-collection { display:grid; grid-template-columns:minmax(0,max-content) max-content; justify-content:start; gap:8px; align-items:center; }
+#page-channel .ch-collection > h3 { grid-column:1 / -1; }
+#page-channel .ch-collection-strip { display:flex; overflow-x:auto; gap:5px; min-width:0; scrollbar-width:thin; padding:3px; align-items:center; }
+#page-channel .ch-collection-strip .ch-social-tile { flex:0 0 44px; width:44px; height:44px; aspect-ratio:1; border-radius:8px; }
+#page-channel .ch-collection-all { min-height:44px; width:auto; padding:0 12px; white-space:nowrap; }
+#page-channel .ch-ib, #page-channel .ch-tab, #page-channel .ch-tabs-arrow, #page-channel .ch-view-all, #page-channel .ch-rail-arrow { min-height:44px; min-width:44px; box-sizing:border-box; }
+#page-channel .ch-owner-tools:not(.has-tools) { display:none; }
+#page-channel :is(.ch-owner-tools,.ch-filter-menu) { position:relative; min-width:0; }
+#page-channel :is(.ch-owner-tools,.ch-filter-menu) > summary { display:flex; cursor:pointer; list-style:none; }
+#page-channel :is(.ch-owner-tools,.ch-filter-menu) > summary::-webkit-details-marker { display:none; }
+#page-channel .ch-tool-menu { display:flex; flex-wrap:wrap; gap:6px; padding:8px; min-width:0; }
+#page-channel .ch-clip-choice { display:flex; align-items:center; width:auto; max-width:100%; min-width:0; padding:0 8px; gap:6px; overflow:visible; }
+#page-channel .ch-clip-choice select { width:auto; min-width:16ch; max-width:100%; min-height:44px; padding:0 4px; color:var(--text-primary); background:var(--bg-card); border:0; font:inherit; }
+#page-channel .ch-clip-mode { min-width:0; }
+#page-channel .ch-clip-mode > .ch-panel-bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:8px; }
+#page-channel .ch-ai-clips { margin-top:22px; min-width:0; }
+#page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid), #page-channel.ch-tabbed .ch-tab-panel.is-current :is(.stream-grid,.pastes-grid) { grid-auto-flow:row; grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr)); grid-auto-columns:auto; overflow:visible; scroll-snap-type:none; gap:12px; }
+#page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid) > :is(.stream-card,.sel-card-wrap,.ch-paste-card) { width:100%; max-width:300px; justify-self:start; min-width:0; }
+#page-channel .ch-tab-panel .stream-grid > p.muted, #page-channel .ch-tab-panel .pastes-grid > p.muted { grid-column:1/-1; }
+#page-channel .ch-tab-panel .stream-grid .stream-card { width:100%; min-width:0; height:100%; display:flex; flex-direction:column; }
+#page-channel .ch-tab-panel .stream-grid .stream-card-thumb { aspect-ratio:16/9; width:100%; height:auto; }
+#page-channel .ch-tab-panel .stream-grid .stream-card-info { min-width:0; flex:1; }
+#page-channel .ch-tab-panel .stream-grid .stream-card-title { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; min-height:2.6em; line-height:1.3; overflow-wrap:anywhere; }
+#page-channel .ch-card-note { color:var(--text-secondary); font-size:.78rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#page-channel .ch-rail-skeleton[role="status"] { min-height:1px; grid-column:1/-1; background:none; }
+#page-channel .ch-rail-skeleton[role="status"].is-loading { min-height:28px; }
+#page-channel .ch-rail-manual { min-height:44px; width:auto; background:none; animation:none; }
+#page-channel .ch-rail-manual button { min-height:44px; }
+#page-channel .ch-tabs :focus-visible, #page-channel .ch-person-card :focus-visible, #page-channel .ch-panel-bar :focus-visible,
+#page-channel .ch-elsewhere-link:focus-visible, #page-channel .ch-collection a:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@container channel-content (max-width: 640px) {
+    #page-channel .ch-person-layout { grid-template-columns:minmax(0,1fr); gap:16px; }
+    #page-channel .ch-person-card { grid-row:1; }
+    #page-channel :is(#ch-panel-videos,#ch-panel-clips,#ch-panel-pastes) { grid-template-columns:minmax(0,1fr); }
+    #page-channel :is(#ch-panel-videos,#ch-panel-clips,#ch-panel-pastes) > .ch-panel-bar { grid-column:1; grid-row:2; justify-content:flex-start; }
+    #page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid), #page-channel.ch-tabbed .ch-tab-panel.is-current :is(.stream-grid,.pastes-grid) { grid-auto-flow:column; grid-template-columns:none; grid-auto-columns:minmax(min(100%,220px),78%); overflow-x:auto; overflow-y:hidden; scroll-snap-type:x mandatory; }
+    #page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid) > * { scroll-snap-align:start; }
+    #page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid) > :is(.stream-card,.sel-card-wrap,.ch-paste-card) { max-width:none; }
+    #page-channel .ch-tab-panel :is(.stream-grid,.pastes-grid) > p.muted, #page-channel .ch-rail-skeleton[role="status"] { grid-column:auto; }
+    #page-channel .ch-rail-skeleton[role="status"] { width:2px; min-height:1px; }
+    #page-channel .ch-elsewhere-link { flex:1 1 100%; }
+}
+html[data-ov-motion=off] #page-channel :is(.ch-elsewhere-link,.ch-social-tile,.ch-tabs-wrap,.ch-tab-panel,.ch-rail-skeleton) { animation:none; transition:none; transform:none; }
+/* Selection checkboxes only while the section's Manage menu is open (app-channel.js _chSyncManageOpen writes .ch-manage-open). */
+#page-channel :is(#ch-panel-videos,#ch-panel-clips-taken,#ch-panel-pastes):not(.ch-manage-open) .sel-card-check { display:none; }
+#page-channel .ch-person-main .ch-about-panels { grid-template-columns:repeat(12,minmax(0,1fr)); }
+/* Beside the person's card this grid is two thirds of the page: a quarter of it is too narrow for a panel, and one panel alone takes the row. */
+@container channel-content (min-width: 640.02px) {
+    #page-channel .ch-person-main .ch-about-panels > .ch-panel-w-sm { grid-column:span 6; }
+    #page-channel .ch-person-main .ch-about-panels > :only-child { grid-column:1/-1; }
+}
+@container channel-content (max-width: 640px) {
+    #page-channel .ch-person-main .ch-about-panels { grid-template-columns:minmax(0,1fr); }
+    #page-channel .ch-person-main .ch-about-panels > * { grid-column:1/-1; }
+}
+#page-channel .ch-person-card .ch-action--follow:not(.following) { border:1px solid var(--accent-strong,var(--accent)); border-radius:9px; background:var(--accent-strong,var(--accent)); color:var(--on-accent-strong,var(--on-accent,#fff)); font-weight:700; }
+#page-channel .ch-person-card .ch-action--follow.following { background:var(--bg-secondary); color:var(--text-primary); border:1px solid var(--border); border-radius:9px; }

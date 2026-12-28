@@ -200,7 +200,7 @@ async function run() {
         assert.match(ready, /id="hero-quip"[^>]*>[^<]+&amp;[^<]+</);
         assert.match(ready, /id="hero-slogan-timer" data-next-at="[0-9]+"/);
         assert.match(ready, /<b data-clock>[0-9:]+<\/b>/);
-        assert.match(ready, /class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now">/);
+        assert.match(ready, /class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"(?: data-quiet)?>/);
         assert.doesNotMatch(ready, /ovsk-bar/);
         const clock = html => html.match(/<b data-clock>([0-9:]+)<\/b>/)?.[1];
         await new Promise(resolve => setTimeout(resolve, 1100));

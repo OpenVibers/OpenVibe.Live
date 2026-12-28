@@ -51,6 +51,11 @@ const fnSource = (name) => {
     assert.ok(start >= 0, `${name} exists`);
     return vibesSrc.slice(start, vibesSrc.indexOf('\n}\n', start) + 2);
 };
+const lineFnSource = (name) => {   // a one-line function of the file (escHb: the dialog escapes the names it shows)
+    const line = vibesSrc.split('\n').find((l) => l.startsWith(`function ${name}(`));
+    assert.ok(line, `${name} exists`);
+    return line;
+};
 const constSource = (name) => {   // a one-line constant of the file
     const line = vibesSrc.split('\n').find((l) => l.startsWith(`const ${name} = `));
     assert.ok(line, `${name} exists`);
@@ -75,7 +80,7 @@ function page() {
     };
     const keys = Object.keys(env);
     // eslint-disable-next-line no-new-func
-    const fns = new Function(...keys, `let _subscribeInFlight = false; let _subscribeAttempt = null;\n${['PAYMENTS_UNKNOWN', '_paymentsClosed', '_usd'].map(constSource).join('\n')}\n${[...DIALOG, '_newRequestKey', '_paymentsClosedNote'].map(fnSource).join('\n')}\nreturn { ${DIALOG.join(', ')} };`)(...keys.map((k) => env[k]));
+    const fns = new Function(...keys, `let _subscribeInFlight = false; let _subscribeAttempt = null;\n${['PAYMENTS_UNKNOWN', '_paymentsClosed', '_usd'].map(constSource).join('\n')}\n${[...DIALOG, '_newRequestKey', '_paymentsClosedNote'].map(fnSource).join('\n')}\n${lineFnSource('escHb')}\nreturn { ${DIALOG.join(', ')} };`)(...keys.map((k) => env[k]));
     const flush = () => new Promise((r) => setImmediate(r));
     const cfg = { enabled: true, paymentsMaster: true, providers: { stripe: true }, subPriceUsd: 5, payments: { open: true } };   // closed: payments-closed-chrome.test.js
     /** Answer the two reads one dialog made: [config, channel] from asks[i], asks[i + 1]. */
@@ -97,6 +102,8 @@ async function dialogChecks() {
     {
         const p = page();
         p.showSubscribeModal('dear');
+        assert.equal(p.box().getAttribute('data-streamer'), 'dear', 'the dialog pays the channel it was opened for');
+        assert.match(p.document.querySelector('h3').textContent, /Subscribe to dear$/, 'and names that channel');
         await p.answer(0, FALLBACK);
         assert.match(p.heading(), /^\$5\/month \(not confirmed\)/, 'the fallback stays visible, marked');
         assert.ok(!/doSubscribe\(/.test(p.box().innerHTML), 'no Subscribe button under an unconfirmed price');

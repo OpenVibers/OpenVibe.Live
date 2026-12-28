@@ -47,6 +47,7 @@ const homeAppRow = require('./home-app-row');
 const critical = require('./critical-css');
 const drill = require('../drill');
 const glyphHtml = require('./glyphs-html');
+const siteFooter = require('./site-footer');
 const CORE_CSS = '/css/style.core.css';
 const REF_RE = /(["'])(\/(?:js|css|shared|fragments)\/[A-Za-z0-9_./-]+?\.(?:js|css|html))(?:\?v=[A-Za-z0-9_.-]*)?\1/g;
 const MANIFEST_MARK = '<!--ov:asset-manifest-->';
@@ -435,7 +436,8 @@ function renderRoute(html, urlPath) {
         out = out.slice(0, start) + body + out.slice(end + '<!--/ov:fragment-->'.length);
         out = out.replace(`data-fragment="${frag}">`, `data-fragment="${frag}" data-fragment-loaded="1">`);
     }
-    return activePage(out, names, reg);
+    // The network's footer, printed for this path (server/web/site-footer.js): every page carries every site's link.
+    return siteFooter.fill(activePage(out, names, reg), urlPath);
 }
 
 /**

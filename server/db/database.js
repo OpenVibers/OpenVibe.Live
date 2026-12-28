@@ -4705,12 +4705,14 @@ async function upsertMediaRequestSettings(userId, fields = {}) {
     return await getMediaRequestSettingsByUserId(userId);
 }
 
+// → { changes, lastInsertRowid }. changes is 0 when the channel already has this video open (queued, playing or being
+// paid for): migration 0097's unique index, so two requests sent at once cannot both be written.
 async function createMediaRequest({ streamer_id, stream_id, user_id, username, input, canonical_url, embed_url, provider, title, thumbnail_url, duration_seconds, cost, queue_position, currency, status, charge_state }) {
     return await run(
         `INSERT INTO media_requests (
             streamer_id, stream_id, user_id, username, input, canonical_url, embed_url,
             provider, title, thumbnail_url, duration_seconds, cost, queue_position, currency, status, charge_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`,
         [
             streamer_id,
             stream_id || null,

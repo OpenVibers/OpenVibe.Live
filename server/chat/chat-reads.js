@@ -279,6 +279,21 @@ function knownWindowStats(o = {}) {
     return load('known' + windowKey(b), async () => await remoteKnownWindowStats(b), () => null);
 }
 /**
+ * The same, only as Chat confirmed it within CACHE_TTL_MS: for a caller that shows the count as "now" and keeps its own
+ * copy (the home's quiet board, server/home/quiet-now.js). Chat not answering throws `Chat unavailable` even while an
+ * older answer is kept, so that caller shows no number and asks again, never re-keeping the old one as fresh; the last
+ * good value stays for every other reader. Outside chat mode there is no count: null.
+ */
+async function confirmedWindowStats(o = {}) {
+    if (!remote()) return null;
+    const b = bucketWindow(o);
+    const key = 'known' + windowKey(b);
+    await load(key, async () => await remoteKnownWindowStats(b), () => null);
+    const hit = fresh(key);
+    if (!hit) throw unavailable('window stats');
+    return hit.value;
+}
+/**
  * The same, for a caller that cannot await (the home-stats snapshot, the digest). Answers the last
  * good value, else null — never a synchronous local scan, so the hero never presents a local
  * count as Chat's; the caller decides what an unknown window means.
@@ -955,7 +970,7 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 
 module.exports = {
     siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
-    windowStats, windowStatsPeek, knownWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
+    windowStats, windowStatsPeek, knownWindowStats, confirmedWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
     moderationMessageScope, guestLineAuthor, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,

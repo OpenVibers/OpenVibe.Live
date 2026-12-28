@@ -873,8 +873,12 @@ async function _homeMeta() {
     // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
     // The viewer count is its own bounded read: when it stalls the stored sum stays and the stats still render.
     const statsRead = settle((async () => ({ ...await db.getHomeStats() }))());
+    // Whether OpenVibe is taking money at all: Billing's answer, the same gate the browser board uses. No answer
+    // counts as closed, so the board carries no money figure while payments are off.
+    const paymentsRead = settle((async () => await require('../monetization/payments').open())());
     const viewersRead = settle((async () => await require('../streaming/viewer-totals').liveTotal())());
-    let [live, homeStats, viewersNow, vods, clips, pastes] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12))]);
+    let [live, homeStats, viewersNow, vods, clips, pastes, paymentsOpen] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12)), paymentsRead]);
+    if (homeStats) homeStats.paymentsOpen = paymentsOpen === true;
     const liveKnown = Array.isArray(live);
     live = live || []; vods = (vods || []).filter(_pub); clips = (clips || []).filter(_pub); pastes = pastes || [];
     if (homeStats && viewersNow != null) homeStats.viewersNow = viewersNow;
@@ -1433,8 +1437,10 @@ function _homeStatBoard(stats) {
         const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
         spark = `<div class="hero-stat hero-stat--spark"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="M0,${H} L${xy.map((p) => p.join(',')).join(' L')} L${W},${H} Z" class="hero-spark-area"/><polyline points="${xy.map((p) => p.join(',')).join(' ')}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`;
     }
-    // The economy cell: tips once there are any, else the coins the wallet reported, else channel points.
-    const economy = Number(stats.vibesTipped) > 0 ? total('', 'fa-hand-holding-dollar', 'Vibes tipped', stats.vibesTipped, R.vibes)
+    // The economy cell: tips once there are any, else the coins the wallet reported, else channel points. While
+    // Billing says payments are closed the board carries no money figure, so the tips never stand there either.
+    const moneyOpen = stats.paymentsOpen === true;
+    const economy = (moneyOpen && Number(stats.vibesTipped) > 0) ? total('', 'fa-hand-holding-dollar', 'Vibes tipped', stats.vibesTipped, R.vibes)
         : stats.coinsEarned != null ? total('', 'fa-circle-dollar-to-slot', 'Coins earned', stats.coinsEarned, R.coinsEarned)
             : stats.pointsEarned != null ? total('', 'fa-coins', 'Points earned', stats.pointsEarned, R.points) : '';
     const grid = [
@@ -1445,7 +1451,9 @@ function _homeStatBoard(stats) {
         total('', 'fa-scissors', 'Clips', stats.clips, R.clips), total('', 'fa-brain', 'AI moments', stats.aiMemories, R.aiMoments),
         total('', 'fa-clock', 'Hours archived', stats.streamHours, R.hours, 'h'), economy,
     ];
-    return `<div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${now.join('')}</div>${spark}</section><section class="hsd-grid" aria-label="People and all time">${grid.join('')}</section></div>`;
+    // With nobody live the section tells what there is instead (home-hero-copy.js `now`, the browser's renderer too).
+    const nowSection = require('../../public/js/home-hero-copy').now.section(now.join(''), spark, stats.quiet || null);
+    return `<div class="hero-stat-strip hsd">${nowSection}<section class="hsd-grid" aria-label="People and all time">${grid.join('')}</section></div>`;
 }
 
 function _homeHero(html, batch, stats) {
@@ -1807,6 +1815,8 @@ async function middleware(req, res, next) {
     const gen = () => (rundownPage ? _rundownGeneration : channelPage ? _channelGeneration : 0);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
+    // "Right now" with nobody live: read for each page sent (never kept with a stored copy), bounded like the counts.
+    const homeQuiet = homeCopy ? _within(require('../home/quiet-now').current(), LIST_WAIT_MS) : null;
     const homeFrame = homeCopy ? _within(_homeHeroImage(), LIST_WAIT_MS) : null;
     // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
     // build (just after a restart) is not waited for: the page's own stats draw the board until it is ready. The wait
@@ -1823,7 +1833,8 @@ async function middleware(req, res, next) {
             const [batch, waited] = await Promise.all([homeCopy, homeBoard]);
             const board = homeBuilt || waited;
             const built = board?.payload?.stats || homeStats;
-            const stats = built ? { ...built, ...await homeCounts } : null;
+            const quiet = await homeQuiet;
+            const stats = built ? { ...built, ...await homeCounts, quiet: quiet === _TIMED_OUT ? null : quiet } : null;
             html = _homeHero(html, batch, stats);
             const frame = await homeFrame;
             html = _homeHeroFrame(html, frame === _TIMED_OUT ? null : frame);

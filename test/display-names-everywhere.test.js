@@ -147,7 +147,7 @@ const { parseHTML } = require('linkedom');
     const { document } = parseHTML('<div class="chat-input-area"><div class="chat-input-row"></div></div>');
     const make = new Function('document', 'esc', 'RELAY_BADGE', '_spoilFree', 'getChatEl', 'clearChatEdit',
         'let _chatEditing = false, _chatReplyTo = null;\n'
-        + ['chatRawUsername', 'chatPersonLabel', 'isRelayPlatform', 'parseRelayUsername', 'setChatReply'].map(pick).join('\n')
+        + ['chatRawUsername', 'chatPersonLabel', 'isRelayPlatform', 'parseRelayUsername', '_chatActionBtn', 'clearChatReply', 'setChatReply'].map(pick).join('\n')
         + '\nreturn { setChatReply };');
     const { setChatReply } = make(document, (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;'), { twitch: {}, yt: {}, robotstreamer: {} },
         (s) => s, () => ({}), () => {});

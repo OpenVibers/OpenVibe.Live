@@ -449,6 +449,12 @@ function _heroCountUp(el, target) {
     };
     requestAnimationFrame(step);
 }
+/* "Right now": the live numbers, and with nobody live what there is instead (home-hero-copy.js `now`, which the server's
+   first paint draws with too). Without that script, or an answer from before it, the live numbers alone as before. */
+function _heroNowSection(row, spark, quiet) {
+    if (window.OVHomeHeroCopy && OVHomeHeroCopy.now) return OVHomeHeroCopy.now.section(row, spark, quiet || null);
+    return `<section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${row}</div>${spark}</section>`;
+}
 function renderHeroStats(stats) {
     try { _renderHeroStats(stats); }
     catch (err) {
@@ -468,6 +474,8 @@ function _renderHeroStats(stats) {
     // board is built first. A const declared between them is a temporal dead zone, which is how
     // this function came to render an empty board twice today.
     const CC = stats.concurrency || {};
+    // Whether OpenVibe is taking money at all (the server's answer, from Billing). No answer counts as closed.
+    const moneyOpen = stats.paymentsOpen === true;
     const groups = [];
 
     // ── Right now ────────────────────────────────────────────────
@@ -516,9 +524,11 @@ function _renderHeroStats(stats) {
     });
 
     // ── Economy ──────────────────────────────────────────────────
-    // The money four (tips, supporters, Vibes bought, subs) count from the Vibes relaunch. While all four are still
-    // zero they are one chip that says so ("none yet since 17 Oct"), not four bare zeros that read as a dead site; the
-    // first tip brings the four back. Every one of them is still said: nothing is hidden.
+    // While Billing says payments are closed the board carries no money figure: a number that stands at zero, or a
+    // card that asks somebody to tip, would be false while nobody can pay. OpenCoins and channel points stay under
+    // a plain name; the four money numbers come back the day Billing says payments open.
+    // With payments open the money four count from the Vibes relaunch: while all four are zero they are one chip
+    // ("none yet since 17 Oct"), not four bare zeros that read as a dead site. Nothing is hidden.
     const money = [
         { icon: 'fa-hand-holding-dollar', num: stats.vibesTipped, label: 'Vibes tipped', metric: 'vibes', title: 'Vibes tipped to streamers (100 Vibes = $1), on Live, PowerChat and OpenVibe.Tips', recent: R.vibes },
         { recent: R.supporters, icon: 'fa-hand-holding-heart', num: stats.supporters, label: 'Supporters', metric: 'supporters', title: 'People who have tipped a streamer' },
@@ -533,8 +543,8 @@ function _renderHeroStats(stats) {
         html: `<div class="hero-stat hero-stat--fresh" data-tip="${esc(JSON.stringify(freshTip))}"><i class="fa-solid fa-hand-holding-heart"></i><div class="hero-stat-meta"><span class="hero-stat-word">None yet</span><span class="hero-stat-label">Tips and subs${since ? ` · since ${esc(since)}` : ''}</span></div></div>`,
     };
     groups.push({
-        kicker: 'Economy', icon: 'fa-coins', rows: [
-            ...(moneyFresh ? [fresh] : money),
+        kicker: moneyOpen ? 'Economy' : 'Coins and points', icon: 'fa-coins', rows: [
+            ...(moneyOpen ? (moneyFresh ? [fresh] : money) : []),
             // OpenCoins are network-wide; channel points below are per channel. Shown only when the wallet service
             // answered: zeroed chips would read as "nobody has any". (Coins held was coins earned less 50 spent: gone.)
             ...(stats.coinsEarned != null ? [
@@ -544,7 +554,9 @@ function _renderHeroStats(stats) {
             ] : []),
             { icon: 'fa-coins', num: stats.pointsEarned, label: 'Points earned', metric: 'points', title: 'Channel points earned by viewers (watching, chatting, following) — per channel, unlike OpenCoins', recent: R.points },
             { icon: 'fa-gift', num: stats.pointsSpent, label: 'Points spent', metric: 'pointsSpent', title: `Channel points spent on rewards · ${_fmtCount(stats.redemptions || 0)} rewards redeemed`, recent: R.pointsSpent, sub: stats.redemptions ? `${_fmtCount(stats.redemptions)} rewards` : '' },
-            { recent: R.goals, icon: 'fa-bullseye', num: stats.goalsActive, label: 'Goals', title: `Donation goals running now · ${stats.goalsReached || 0} reached so far`, sub: stats.goalsReached ? `${_fmtCount(stats.goalsReached)} reached` : '' },
+            ...(moneyOpen ? [{ recent: R.goals, icon: 'fa-bullseye', num: stats.goalsActive, label: 'Goals', title: `Donation goals running now · ${stats.goalsReached || 0} reached so far`, sub: stats.goalsReached ? `${_fmtCount(stats.goalsReached)} reached` : '' }] : [
+                { icon: 'fa-gift', num: stats.redemptions, label: 'Point rewards redeemed', title: 'Rewards people reached with channel points' },
+            ]),
         ],
     });
 
@@ -636,7 +648,7 @@ function _renderHeroStats(stats) {
         byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
         // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
         // that number exists; never a zero for a number nobody answered (12-20 review).
-        (Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
+        (moneyOpen && Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
             || (stats.coinsEarned != null && byLabel('Coins earned'))
             || (stats.pointsEarned != null && byLabel('Points earned'))
             || null].filter(Boolean);
@@ -645,7 +657,7 @@ function _renderHeroStats(stats) {
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join('')}</div>${spark ? spark.html : ''}</section><section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
+        <div class="hero-stat-strip hsd">${_heroNowSection(['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join(''), spark ? spark.html : '', stats.quiet)}<section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
             <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
             <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
@@ -875,6 +887,10 @@ function _startHeroStatsLive() {
                 });
             }
             _markHeroChatStatsStale(wrap, outages);
+            // Somebody went live, or the last one ended: the panel turns in place, the same height either way. Every answer
+            // is applied: the first with facts builds the quiet layer under a board drawn without it, and one without them
+            // (null, the read unavailable) shows the live numbers rather than keeping an older "Nobody is live".
+            if (window.OVHomeHeroCopy && OVHomeHeroCopy.now) OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet || null);
             // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
             // disclosure follow the same poll, not just the first render.
             const aiNow = Number(d.aiViewersNow) || 0;
