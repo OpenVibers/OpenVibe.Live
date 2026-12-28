@@ -267,7 +267,10 @@ contextRouter.get('/bans', async (req, res) => {
 // (OpenVibe.Chat reads a missing tag as none).
 contextRouter.post('/decor', async (req, res) => {
     const ids = [...new Set((Array.isArray(req.body?.user_ids) ? req.body.user_ids : []).map(Number).filter(Number.isInteger))].slice(0, 500);
-    const [profiles, levels] = await Promise.all([require('../monetization/cosmetics').getCosmeticProfiles(ids), require('../levels/client').batchForUsers(ids)]);
+    // Everyone's subject in one read, shared by both lookups. A failed read is an error, not "nobody has decor".
+    let subjects;
+    try { subjects = await require('../auth/identity-sync').subjectsOf(ids); } catch { return fail(res, 503, 'decor unavailable'); }
+    const [profiles, levels] = await Promise.all([require('../monetization/cosmetics').getCosmeticProfiles(ids, { subjects }), require('../levels/client').batchForUsers(ids, { subjects })]);
     const decor = {};
     for (const id of ids) decor[id] = { cosmetic: profiles[id] || {}, ...(levels[id] ? { level: levels[id] } : {}) };
     res.json({ decor });
