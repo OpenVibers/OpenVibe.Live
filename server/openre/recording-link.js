@@ -54,6 +54,14 @@ async function noteEndedPart(streamId, found, session) {
     return await history.partRecorded(streamId, { vodId: found.vodId, startMs, endMs, why: 'recorded by OpenRe.Stream' });
 }
 
+// Whether the stream's history already has this VOD as a closed part. A failed read is "not known": the link goes on.
+async function closedPart(streamId, vodId) {
+    try {
+        return Boolean(await db.get(`SELECT 1 FROM stream_history WHERE stream_id = ? AND kind = 'part' AND vod_id = CAST(? AS bigint)
+            AND end_sec IS NOT NULL LIMIT 1`, [streamId, vodId]));
+    } catch { return false; }
+}
+
 /**
  * Link one mirrored session ({ session_id, stream_id }) to its recording. The same session can be seen
  * by the end webhook, the reconcile and boot backfill together. Share work within this process, and
@@ -87,6 +95,14 @@ async function linkOne(sessionId, streamId, session) {
     if (!found || !['vod', 'clips'].includes(found.mode) || !['recording', 'finalized'].includes(found.state)) return null;
     const liveSession = s.state === 'live' || s.state === 'starting';
     if (liveSession ? found.state !== 'recording' : !['ended', 'failed'].includes(s.state) || found.state !== 'finalized') return null;
+    // An ended session whose part is already closed (by this process before a restart, or by another) is done: Media is
+    // not asked to file it again (each PUT empties Media's shared read cache) nor read again. A part is closed only once
+    // Media answered the VOD filed under this stream (noteEndedPart), so it is filed too.
+    if (!liveSession && !state.complete && await closedPart(streamId, found.vodId)) {
+        state.filed = true;
+        state.complete = true;
+        return found.vodId;
+    }
     if (!state.filed) {
         try {
             await media.updateVod(found.vodId, { stream_id: streamId });
@@ -123,8 +139,12 @@ async function backfill({ days = BACKFILL_DAYS } = {}) {
     if (!client.enabled()) return 0;
     let rows = [];
     try {
-        rows = await db.all(`SELECT session_id, stream_id FROM openre_sessions WHERE stream_id IS NOT NULL
-            AND updated_at > datetime('now', '-${Math.max(1, Math.floor(days))} days') ORDER BY updated_at DESC LIMIT 2000`);
+        // A stream with a closed part is linked already: Live never records a stream OpenRestream owns, so that part is
+        // the session's recording (one session per mirrored stream). A restart asks only about the rest.
+        rows = await db.all(`SELECT o.session_id, o.stream_id FROM openre_sessions o WHERE o.stream_id IS NOT NULL
+            AND o.updated_at > datetime('now', '-${Math.max(1, Math.floor(days))} days')
+            AND NOT EXISTS (SELECT 1 FROM stream_history h WHERE h.stream_id = o.stream_id AND h.kind = 'part' AND h.end_sec IS NOT NULL)
+            ORDER BY o.updated_at DESC LIMIT 2000`);
     } catch { return 0; }
     let n = 0;
     for (const r of rows) {

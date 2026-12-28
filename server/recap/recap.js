@@ -17,6 +17,7 @@ const { viewTotal } = require('../media-proxy/views-shape');
 
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
+const { isPublic } = require('../media-proxy/lookups');
 
 const MIN_DURATION_SEC = 8 * 60;          // shorter streams don't get a report
 const LOOKBACK_HOURS = 12;                // job only looks at streams that ended this recently
@@ -114,35 +115,37 @@ async function gather(streamId) {
     const viewersAvg = curve.length ? Math.round(curve.reduce((n, p) => n + Number(p.v || 0), 0) / curve.length * 10) / 10 : null;
     const peakAt = curve.length ? curve.reduce((best, p) => (Number(p.v) > Number(best.v) ? p : best), curve[0]) : null;
 
-    // Chat: totals and top chatters from OpenVibe.Chat (Live's own tables when Live runs chat). A resumed broadcast
-    // reports one window of the channel's conversation so repeat chatters count once and sounds sum across parts.
-    let chat = { messages: 0, chatters: 0, sounds: 0 };
-    let topChatters = [];
-    if (!multi) {
-        chat = (await chatReads.streamStats(stream.id)) || chat;
-        topChatters = ((await chatReads.topChatters({ streamId: stream.id, limit: 5 })) || []);
-    } else {
-        const per = await Promise.all(ids.map(async (id) => {
-            try { return (await chatReads.streamStats(id)) || null; } catch { return null; }
-        }));
-        const sum = per.reduce((o, s) => ({
-            messages: o.messages + Number(s?.messages || 0),
-            chatters: o.chatters + Number(s?.chatters || 0),
-            sounds: o.sounds + Number(s?.sounds || 0),
-        }), { messages: 0, chatters: 0, sounds: 0 });
-        chat = sum;
-        if (typeof chatReads.windowStats === 'function') {
-            try {
-                const w = await chatReads.windowStats({ since: startMs, until: endMs, channelUserId: stream.user_id });
-                if (w) chat = { messages: Number(w.messages) || sum.messages, chatters: Number(w.chatters) || 0, sounds: sum.sounds };
-            } catch { /* keep the summed per-part stats */ }
+    // Chat: totals and top chatters from OpenVibe.Chat. A resumed broadcast reports one window of the channel's
+    // conversation so repeat chatters count once and sounds sum across parts. Read strictly: when Chat cannot answer
+    // there is no report yet (one stored with zero messages would stay, since pending() skips a stream that has one),
+    // and the job asks again on a later tick within the lookback.
+    let chat, topChatters;
+    try {
+        if (!multi) {
+            [chat, topChatters] = await Promise.all([
+                chatReads.streamStats(stream.id, { strict: true }),
+                chatReads.topChatters({ streamId: stream.id, limit: 5, strict: true }),
+            ]);
+        } else {
+            const [per, w, top] = await Promise.all([
+                Promise.all(ids.map((id) => chatReads.streamStats(id, { strict: true }))),
+                chatReads.windowStats({ since: startMs, until: endMs, channelUserId: stream.user_id, strict: true }),
+                chatReads.topChatters({ since: startMs, until: endMs, channelUserId: stream.user_id, limit: 5, strict: true }),
+            ]);
+            const sum = per.reduce((o, s) => ({
+                messages: o.messages + Number(s?.messages || 0),
+                chatters: o.chatters + Number(s?.chatters || 0),
+                sounds: o.sounds + Number(s?.sounds || 0),
+            }), { messages: 0, chatters: 0, sounds: 0 });
+            chat = w ? { messages: Number(w.messages) || sum.messages, chatters: Number(w.chatters) || 0, sounds: sum.sounds } : sum;
+            topChatters = top;
         }
-        if (typeof chatReads.topChatters === 'function') {
-            try { topChatters = (await chatReads.topChatters({ since: startMs, until: endMs, channelUserId: stream.user_id, limit: 5 })) || []; }
-            catch { topChatters = []; }
-        }
+    } catch (e) {
+        console.warn(`[Recap] stream ${stream.id}: Chat's numbers could not be read (${e.message}); the report waits`);
+        return null;
     }
-    topChatters = topChatters
+    chat = chat || { messages: 0, chatters: 0, sounds: 0 };
+    topChatters = (Array.isArray(topChatters) ? topChatters : [])
         .filter(r => r.username && (r.user_id == null || Number(r.user_id) !== Number(stream.user_id)))
         .slice(0, 5);
     const busiest = curve.length ? curve.reduce((best, p) => (Number(p.c) > Number(best.c) ? p : best), curve[0]) : null;
@@ -227,7 +230,8 @@ async function gather(streamId) {
         const seenC = new Set();
         const clipRows = [];
         for (const co of cOuts) for (const c of (co?.clips || (Array.isArray(co) ? co : []))) {
-            if (!c || seenC.has(c.id) || !(c.is_public == null || Number(c.is_public) === 1)) continue;
+            // Listed for everyone now (its share audience too): a link-only or people-only clip is not in the report.
+            if (!c || seenC.has(c.id) || !isPublic(c)) continue;
             seenC.add(c.id); clipRows.push(c);
         }
         clips = clipRows.sort((a, b) => viewTotal(b) - viewTotal(a)).slice(0, 6)
@@ -373,6 +377,30 @@ async function getRecap(streamId) {
     return await withoutErased(r);
 }
 
+/**
+ * The stored report's clips Media lists as public now, for the report as it is served: a clip deleted, made private,
+ * link-only or people-only after the report was written is left out. One public clip list per part of the broadcast,
+ * matched by id; a part Media does not answer for leaves no clip it cannot vouch for.
+ */
+async function publicClipsNow(r) {
+    const stored = Array.isArray(r && r.clips) ? r.clips : [];
+    if (!stored.length || !r.stream || r.stream.id == null) return [];
+    try {
+        const { chain, complete } = await broadcastChain(r.stream.id);
+        if (!complete || !chain.length) return [];
+        const media = require('../media-client');
+        const outs = await Promise.all(chain.map((s) => media.listClips({ stream_id: Number(s.id), limit: 500 }, { timeoutMs: CLIP_CHECK_MS })));
+        const listed = new Set();
+        for (const out of outs) {
+            const rows = Array.isArray(out) ? out : (out && Array.isArray(out.clips) ? out.clips : null);
+            if (!rows) return [];
+            for (const c of rows) if (c && c.id != null && isPublic(c)) listed.add(String(c.id));
+        }
+        return stored.filter((c) => c && c.id != null && listed.has(String(c.id)));
+    } catch { return []; }
+}
+const CLIP_CHECK_MS = 5000;
+
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
 /**
@@ -417,11 +445,19 @@ async function notStricterAtMedia(streamId, audience) {
 
 /** The first `limit` of `rows` (each a stored report, with its stream_id) a stranger may see; hidden and superseded ones
  *  do not use up the limit. Asked all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one
- *  wait, not one per row. */
-async function everyoneOnly(rows, limit) {
+ *  wait, not one per row. `budgetMs`: a row not answered by then is not shown, and an answer that comes later is not
+ *  used here (hidden-streams.js still keeps it for the next reader). */
+async function everyoneOnly(rows, limit, { budgetMs = 0 } = {}) {
     const list = Array.isArray(rows) ? rows : [];
-    const shown = await Promise.all(list.map((r) => shownToEveryone(r.stream_id, { exact: true })));
-    return list.filter((r, i) => shown[i]).slice(0, limit);
+    let timer = null;
+    const late = budgetMs > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, false); }) : null;
+    try {
+        const shown = await Promise.all(list.map((r) => {
+            const ask = shownToEveryone(r.stream_id, { exact: true });
+            return late ? Promise.race([ask, late]) : ask;
+        }));
+        return list.filter((r, i) => shown[i] === true).slice(0, limit);
+    } finally { clearTimeout(timer); }
 }
 /** How many rows to read to find `limit` a stranger may see. */
 const lookAt = (limit) => Math.min(60, limit * 4 + 12);
@@ -531,5 +567,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, withoutErased, forgetPerson, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, withoutErased, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

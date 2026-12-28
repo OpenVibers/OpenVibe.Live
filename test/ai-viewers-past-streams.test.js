@@ -3,10 +3,11 @@
  * AI viewers V4 — real past streams in the memory fold (server/ai/viewers/past-streams.js + fold.js).
  * Only the channel's own public Rundown episodes / takes and ended streams' AI overviews reach each bot's
  * persisted memory: private share audiences, non-public or unverified recording audiences (including the
- * normal private-at-creation path), deleted write-ups, non-live parent episodes, hidden/out rows and another
- * channel's streams never do; an opted-out streamer gets no past-stream memory; stored history stops
- * contributing once its source becomes ineligible; the bounded line and old memory stay inside OpenVibe.AI's
- * 700-char fold window (and the digest never exceeds its cap), and the fold saves the updated memory.
+ * normal private-at-creation path), an unregistered episode under an "Only me" default, deleted write-ups,
+ * non-live parent episodes, hidden/out rows and another channel's streams never do; an opted-out streamer gets no
+ * past-stream memory; stored history stops contributing once its source becomes ineligible; the bounded line and
+ * old memory stay inside OpenVibe.AI's 700-char fold window (and the digest never exceeds its cap), and the fold
+ * saves the updated memory.
  */
 const assert = require('assert');
 
@@ -183,6 +184,39 @@ const assert = require('assert');
         await del.deleteEpisode(20050, { id: 9805 });
         assert.deepStrictEqual(await ps.loadPastStreams(9805), [],
             'deleted episode marker and hidden/out parent episodes suppress overview and take fallbacks');
+
+        // An episode with no share row (its registration failed, or it is older than sharing) is read with its
+        // streamer's default audience, as the Rundown pages read it: with "Only me" its episode and takes stay out of
+        // the fold even though Media calls the recording public. A stream with no Rundown write-up is not affected.
+        await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE
+            VALUES (9806, 'onlymedefault', 'Only Me Default', ?)`).run('f'.repeat(32));
+        await db.ensureChannel(9806);
+        const ch6 = await db.getChannelByUserId(9806);
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, ai_overview, started_at, ended_at, created_at)
+            OVERRIDING SYSTEM VALUE VALUES
+            (20060, 9806, ?, 'Unregistered episode stream', 'irl', 'rtmp', 0, 'Unregistered overview.', '2026-12-18 10:00:00', '2026-12-18 11:00:00', '2026-12-18 10:00:00'),
+            (20061, 9806, ?, 'Plain stream', 'irl', 'rtmp', 0, 'A plain stream overview.', '2026-12-17 10:00:00', '2026-12-17 11:00:00', '2026-12-17 10:00:00')`)
+            .run(ch6.id, ch6.id);
+        await raw.prepare(`INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, aired_at, status) VALUES
+            (20060, 9806, 'Unregistered episode', 'Only the streamer may read this.', NULL, '2026-12-18 11:00:00', 'live')`).run();
+        await raw.prepare(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, said_at, status)
+            VALUES (20060, 9806, 30001, 0, 60, 'Unregistered take', 'An unregistered take', 'only me', '2026-12-18 10:30:00', 'live')`).run();
+        await raw.prepare("INSERT INTO rundown_prefs (user_id, default_audience) VALUES (9806, 'private')").run();
+        verifiedPublic.add(20060);
+        verifiedPublic.add(20061);
+        assert.deepStrictEqual((await ps.loadPastStreams(9806)).map((i) => i.id), [20061],
+            'no share row and an Only me default: the episode, its take and its overview stay out; the plain stream stays in');
+        const unregistered = await ps.sourceStatus(9806, [20060, 20061]);
+        assert.ok(unregistered.withdrawn.has(20060) && unregistered.eligible.has(20061),
+            'a stored memory built on the unregistered episode is withdrawn');
+        await raw.prepare(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES
+            ('live', 'rundown-episode', '20060', '{}'::jsonb, 'public')`).run();
+        assert.deepStrictEqual((await ps.loadPastStreams(9806)).map((i) => i.id), [20060, 20061],
+            'once registered, the episode\'s own setting (Everyone here) decides, not the default');
+        await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = '20060'");
+        await db.run("UPDATE rundown_prefs SET default_audience = 'public' WHERE user_id = 9806");
+        assert.deepStrictEqual((await ps.loadPastStreams(9806)).map((i) => i.id), [20060, 20061],
+            'an Everyone default reads the unregistered episode as Everyone, as before');
 
         const digest = ps.formatDigest(items);
         assert.ok(digest.startsWith('Real past streams on this channel: "Robot arm build" (2026-12-18): We built a robot arm.'), digest);
