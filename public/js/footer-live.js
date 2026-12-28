@@ -12,7 +12,8 @@
  * _channelFooter, openvibe-shared 4.15 claim()); with an older footer it stays compact.
  *
  * The server prints the same footer into every page it sends (server/web/site-footer.js reads this file's footerConfig),
- * so people and crawlers get every link before any script runs, and init() below draws the same markup over it.
+ * so people and crawlers get every link before any script runs, and init() below draws the same markup over it: in the
+ * server's order too (SERVER_FRAME), and the network's Frame ranks the sites from the next page on.
  */
 (function (factory) {
     const api = factory();
@@ -83,14 +84,37 @@
 
     function variantForPage() { return variantFor(location.pathname, window.OpenVibeFooter); }
 
+    /**
+     * The Frame the server's footer was drawn from: none, so openvibe-shared's own directory, in its own order, with no
+     * "More from here" and this site's legal links. A browser that has the network's Frame cached ranks the sites by
+     * use, and drawing that over the server's footer swapped links under the reader (the review of #2032: Chat and
+     * Community traded places, x 335 and 458 at 1280 px). The first takeover adopts what the server printed; the
+     * Frame's ranking comes in at the first route change to another page, when the page above is new anyway.
+     */
+    const SERVER_FRAME = { nav: [], groups: [], footer: { discover: [], legal: null } };
+    let heldAt = null;   // the path whose server footer is kept in the server's order, until the route leaves it
+
+    /** The server printed this page's footer (an empty element means it did not, and the Frame may rank at once). */
+    function serverDrew() {
+        try { return typeof document.querySelector === 'function' && !!document.querySelector('#ov-footer [data-ovf-site]'); } catch (e) { return false; }
+    }
+
     function apply() {
         if (!window.OpenVibeFooter) return;
+        if (heldAt !== null && location.pathname !== heldAt) {
+            heldAt = null;
+            // Another page: the Frame's ranking, through init (it keeps the mount, the links and any claim).
+            OpenVibeFooter.init({ _frame: undefined, variant: variantForPage() });
+            return;
+        }
         OpenVibeFooter.setVariant(variantForPage());
     }
 
     function boot() {
         if (!window.OpenVibeFooter) return setTimeout(boot, 120);
-        OpenVibeFooter.init(footerConfig(location.pathname, window.OpenVibeFooter));
+        const cfg = footerConfig(location.pathname, window.OpenVibeFooter);
+        if (serverDrew()) { cfg._frame = SERVER_FRAME; heldAt = location.pathname; }
+        OpenVibeFooter.init(cfg);
         // SPA route changes swap the variant without a reload.
         const push = history.pushState;
         history.pushState = function () { const r = push.apply(this, arguments); setTimeout(apply, 40); return r; };
@@ -101,5 +125,5 @@
         if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
     }
 
-    return { footerConfig, variantFor, start };
+    return { footerConfig, variantFor, start, SERVER_FRAME };
 });
