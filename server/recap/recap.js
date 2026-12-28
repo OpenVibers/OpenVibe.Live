@@ -328,7 +328,7 @@ async function withoutErasedAll(reports, { lock = false } = {}) {
         let holders;
         try {
             const handles = [...new Set(byHandle.map(([, e]) => handleOf(e)).filter(Boolean))];
-            // Since when each standing holder has had the handle: its account's start, or its latest rename to it.
+            // Since when each standing holder has had the handle: its account's start, or the latest time it took the handle by a change of name.
             holders = new Map((handles.length ? await db.all(`SELECT lower(u.username) AS handle, u.created_at,
                     (SELECT MAX(h.changed_at) FROM username_history h WHERE h.user_id = u.id AND lower(h.new_username) = lower(u.username)) AS got_at
                 FROM users u WHERE lower(u.username) = ANY(?) AND u.deleted_at IS NULL`, [handles]) || [] : [])
