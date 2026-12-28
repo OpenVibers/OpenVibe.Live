@@ -59,8 +59,9 @@
     }
 
     /**
-     * What a paste is: its stored language when it names one, else its name's ending, else its first line's shebang, else
-     * what Community's preview says (its own guess drew "test-microsd.sh", language bash, as Markdown), else text.
+     * What a paste is: its stored language when it names one, else its name's ending, else the shebang on its content's
+     * first line (or the preview's, when no content came), else what Community's preview says (its own guess drew
+     * "test-microsd.sh", language bash, as Markdown), else text.
      */
     function kindOf(p, stored, text) {
         const said = [p.language, stored && stored.language].map((l) => String(l || '').toLowerCase().slice(0, 32)).find((l) => !UNSAID.test(l)) || '';
@@ -69,8 +70,9 @@
         const end = /\.([a-z0-9]{1,10})$/i.exec(String(p.title || '').trim());
         const named = end && EXT[end[1].toLowerCase()];
         if (named) return { kind: md(named) ? 'markdown' : 'code', language: named };
-        const first = String(text == null ? '' : text).replace(/^\s+/, '').split('\n')[0];
-        const bang = /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?([A-Za-z]+)/.exec(first);
+        // The original's first line before the preview's: Community's stored lines may start after the shebang.
+        const firstOf = (t) => String(t == null ? '' : t).replace(/^\s+/, '').split('\n')[0];
+        const bang = [p.content, text].map((t) => /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?([A-Za-z]+)/.exec(firstOf(t))).find(Boolean);
         if (bang) return { kind: 'code', language: SHEBANG[bang[1].toLowerCase()] || bang[1].toLowerCase().slice(0, 32) };
         const kind = stored && /^[a-z][a-z0-9-]{0,31}$/.test(String(stored.kind)) ? stored.kind : 'text';
         return { kind, language: said || 'text' };

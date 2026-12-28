@@ -418,11 +418,12 @@ async function _listUserPastes(user, { limit = 30, offset = 0, type, hidden = fa
 /**
  * One person's pastes, newest first (pinned first, as the upstream lists them). `hidden`: false
  * (public only), 'owner' or 'staff'. Pass 'owner'/'staff' only once the caller has been checked to
- * be that. `type`: 'paste' | 'screenshot'. → { pastes, total }, empty when the upstream is down.
+ * be that. `type`: 'paste' | 'screenshot'. → { pastes, total }, empty when the upstream is down, unless `strict`: then
+ * an outage throws, for a caller that must not show it as "no pastes" (a channel's Pastes tab and its count).
  */
 async function userPastes(user, opts = {}) {
     if (!user || !user.id || !user.username) return { pastes: [], total: 0 };
-    try { return await _listUserPastes(user, opts); } catch { return { pastes: [], total: 0 }; }
+    try { return await _listUserPastes(user, opts); } catch (err) { if (opts.strict) throw err; return { pastes: [], total: 0 }; }
 }
 
 const _pasteCounts = ttlCache(60_000);

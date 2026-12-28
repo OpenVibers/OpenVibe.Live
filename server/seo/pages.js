@@ -348,7 +348,7 @@ function _railRead(acct, section, track, offset = 0) {
     if (section === 'videos') return _listWithin(`chv:${id}:${offset}`, async () => await media.listVods({ user_id: id, order: 'newest', limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000, whole: true }), track);
     if (section === 'clips') return _listWithin(`chc:${id}`, async () => await media.listClips({ channel_user_id: id, auto_generated: 0, limit: CHANNEL_PAGE_SIZE }, { timeoutMs: 5000 }), track);
     if (section === 'clips-taken') return _listWithin(`cht:${id}`, async () => await media.listClips({ user_id: id, auto_generated: 0, limit: CHANNEL_PAGE_SIZE }, { timeoutMs: 5000 }), track);
-    return _listWithin(`chp:${id}`, async () => await require('../media-proxy/lookups').userPastes({ id, username: acct.username }, { limit: CHANNEL_PAGE_SIZE }), track);
+    return _listWithin(`chp:${id}`, async () => await require('../media-proxy/lookups').userPastes({ id, username: acct.username }, { limit: CHANNEL_PAGE_SIZE, strict: true }), track);
 }
 const _count = (n) => (n > 999 ? `${Math.floor(n / 100) / 10}k` : String(n));
 async function _channelSectionMeta(username, section, page, identity) {
@@ -363,7 +363,7 @@ async function _channelSectionMeta(username, section, page, identity) {
             if (section === 'videos') return await media.listVods({ user_id: acct.userId, order: 'newest', limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000, whole: true });
             if (section === 'clips') return await media.listClips({ channel_user_id: acct.userId, auto_generated: 0, limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000 });
             if (section === 'clips-taken') return await media.listClips({ user_id: acct.userId, auto_generated: 0, limit: CHANNEL_PAGE_SIZE, offset }, { timeoutMs: 5000 });
-            return await require('../media-proxy/lookups').userPastes({ id: acct.userId, username: acct.username }, { limit: CHANNEL_PAGE_SIZE, offset });
+            return await require('../media-proxy/lookups').userPastes({ id: acct.userId, username: acct.username }, { limit: CHANNEL_PAGE_SIZE, offset, strict: true });
         } catch { return null; }
     };
     // The page, whether the channel is live (the listed streams only, as on the channel page) and each tab's count, at once.

@@ -94,6 +94,8 @@ pastesClient.request = async (method, sub, opts = {}) => {
     communityCalls++;
     const q = opts.query || {};
     if (method === 'GET' && sub === '' && q.username === 'carol') return { pastes: PASTES.map((p) => ({ ...p })), total: PASTES.length };
+    // dave's list does not answer (Community down for him): his Pastes tab has no count, not "0". erin has none at all.
+    if (method === 'GET' && sub === '' && q.username === 'dave') throw new Error('Community unavailable');
     return { pastes: [], total: 0 };
 };
 pastesClient.listPastes = async () => ({ pastes: [] });
@@ -173,6 +175,19 @@ async function serverChecks() {
         assert.strictEqual(kind({ title: 'notes.md', language: 'text', content: '# Notes' }), 'markdown:markdown');
         assert.strictEqual(kind({ language: 'text', content: '# Notes' }), 'text:text');
     });
+    await check('stored-preview-shebang: a stored plain-text preview that starts after the shebang is code by the content\'s shebang', async () => {
+        // Community's stored preview (its own guess: Markdown, language text) starts after the shebang; the paste's first
+        // 300 characters, which the list answer carries too, start with it. The lines shown stay the stored ones.
+        const stored = { kind: 'markdown', language: 'text', lines: ['# Probe the card', 'dd if=/dev/zero of=t bs=1M count=8'] };
+        const probe = paste({ slug: 'probe', title: 'probe', language: 'text', preview: stored, content: '#!/bin/bash\n# Probe the card\ndd if=/dev/zero of=t bs=1M count=8\n' });
+        const p = PastePreview.previewOf(probe);
+        assert.deepStrictEqual([p.kind, p.language, p.lines], ['code', 'bash', stored.lines], 'code:bash, its stored lines');
+        // Controls: the same preview without content stays what Community said; a .sh name is code whatever the lines.
+        const bare = PastePreview.previewOf({ ...probe, content: undefined });
+        assert.deepStrictEqual([bare.kind, bare.language], ['markdown', 'text'], 'no content and no shebang in the lines: as stored');
+        const named = PastePreview.previewOf({ ...probe, title: 'probe.sh', content: undefined });
+        assert.deepStrictEqual([named.kind, named.language], ['code', 'bash'], 'the name');
+    });
 
     await check('?section=videos: cards with picture, length, views and "3 days ago"', async () => {
         const r = await get('/@carol?section=videos', { accept: 'text/html' });
@@ -211,6 +226,16 @@ async function serverChecks() {
         const second = (await get('/@carol?section=videos&page=2')).body;
         assert.ok(/<a class="btn btn-outline" rel="prev" href="https:\/\/openvibe\.live\/@carol\?section=videos">[\s\S]*Previous<\/a><span>Page 2 of 2<\/span><\/nav>/.test(second), 'Previous on page 2');
         assert.ok(second.includes('data-for="/@carol?section=videos&amp;page=2"') && second.includes('<link rel="canonical" href="https://openvibe.live/@carol?section=videos&amp;page=2">'));
+    });
+    await check('unknown-tab-count: a tab whose list did not answer has no count; a real 0 says 0', async () => {
+        const tabsOf = (body) => (body.match(/<a class="ch-list-tab"[^>]*>[^<]*(?:<span class="ch-list-n">[^<]*<\/span>)?<\/a>/g) || []).map((t) => t.replace(/<[^>]+>/g, ''));
+        for (const s of ['videos', 'pastes']) {
+            const down = await get(`/@dave?section=${s}`);
+            assert.strictEqual(down.status, 200, s);
+            assert.deepStrictEqual(tabsOf(down.body), ['Videos 0', 'Clips 0', 'Clips taken 0', 'Pastes'], `dave ?section=${s}: Community did not answer, so no count`);
+            const none = await get(`/@erin?section=${s}`);
+            assert.deepStrictEqual(tabsOf(none.body), ['Videos 0', 'Clips 0', 'Clips taken 0', 'Pastes 0'], `erin ?section=${s}: a genuine 0`);
+        }
     });
     await check('a live channel says Live in the head', async () => {
         const was = db.getChannelLiveStreams;
@@ -356,6 +381,26 @@ async function browserChecks() {
             }
         }
 
+        await check('same-document-list-back-feature: Back to /@carol/?section=videos loads channelList, not the channel page', async () => {
+            const context = await browser.newContext();
+            const p = await h.openPage(browser, context, { width: 1280, height: 844 });
+            // The server answers the address with a trailing slash as the section page; the router then moves in the app
+            // and comes Back to it in the same document.
+            await gotoReady(p, `${base}/@carol/?section=videos`);
+            await wait(async () => assert.ok(await p.evaluate("!!(window.ov && ov.featuresFor && typeof navigate === 'function' && document.querySelector('#page-channel-list.active'))")));
+            await p.evaluate("window.__routes = []; { const r = ov.route; ov.route = (path) => { window.__routes.push({ path, features: ov.featuresFor(path || location.pathname) }); return r(path); }; }");
+            await p.evaluate("navigate('/glossary')");
+            await wait(async () => assert.ok(await p.evaluate("location.pathname === '/glossary' && !document.querySelector('#page-channel-list.active')")));
+            await p.evaluate('history.back()');
+            await wait(async () => assert.ok(await p.evaluate("location.search === '?section=videos' && !!document.querySelector('#page-channel-list.active')"), 'back on the section page'));
+            const routes = JSON.parse(await p.evaluate('JSON.stringify(window.__routes)'));
+            const back = routes[routes.length - 1];
+            assert.ok(back, `a route was entered on Back (${JSON.stringify(routes)})`);
+            assert.deepStrictEqual(back.features, ['channelList'], `the section page's feature on Back (${JSON.stringify(back)})`);
+            assert.ok(!(await p.evaluate("performance.getEntriesByType('resource').some((r) => /\\/js\\/app-channel\\.js/.test(r.name))")), "none of the channel page's scripts");
+            await p.close();
+        });
+
         await check('1920: the cards use the wide content width, four to six columns', async () => {
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width: 1920, height: 1000 });
@@ -442,6 +487,12 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
             `INSERT INTO users (id, username, display_name, email, password_hash, role, bio, created_at) OVERRIDING SYSTEM VALUE
              VALUES (7, 'carol', 'Carol', 'carol@x', 'x', 'streamer', 'I build things.', '2025-01-01 00:00:00')`).run();
         await db.ensureChannel(7);
+        for (const [id, name] of [[8, 'dave'], [9, 'erin']]) {
+            await db.getDb().prepare(
+                `INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
+                 VALUES (?, ?, ?, ?, 'x', 'streamer', '2025-01-01 00:00:00')`).run(id, name, name[0].toUpperCase() + name.slice(1), `${name}@x`);
+            await db.ensureChannel(id);
+        }
         base = `http://127.0.0.1:${server.address().port}`;
         quiet('Section pages: rich cards, the shared paste preview, nothing hidden');
         await serverChecks();
