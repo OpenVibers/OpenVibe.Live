@@ -103,8 +103,9 @@
         if (!window.OpenVibeFooter) return;
         if (heldAt !== null && location.pathname !== heldAt) {
             heldAt = null;
-            // Another page: the Frame's ranking, through init (it keeps the mount, the links and any claim).
-            OpenVibeFooter.init({ _frame: undefined, variant: variantForPage() });
+            // Another page: the Frame's ranking, through init (it keeps the mount, the links and any claim). null, not
+            // undefined: openvibe-shared 4.556.0 keeps the option it had for a key passed as undefined (withDefaults).
+            OpenVibeFooter.init({ _frame: null, variant: variantForPage() });
             return;
         }
         OpenVibeFooter.setVariant(variantForPage());
