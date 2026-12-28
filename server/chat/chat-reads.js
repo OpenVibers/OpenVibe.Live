@@ -212,14 +212,20 @@ function homeSeriesPeek(metric, days) {
     return peek(key, () => remoteHomeSeries(metric, d), () => null) || null;
 }
 
-/** The busiest chatters of a room (or the site, when neither stream nor channel is given), newest window first. */
-function topChatters({ since, until, streamId, channelUserId, limit = 10 } = {}) {
+/** The busiest chatters of a room (or the site, when neither stream nor channel is given), newest window first.
+ *  `strict`: Chat not answering throws `Chat unavailable` instead of answering nobody (a report that is stored). */
+function topChatters({ since, until, streamId, channelUserId, limit = 10, strict = false } = {}) {
     const key = `top:${since || 0}:${streamId || 0}:${channelUserId || 0}:${limit}${until != null ? `:${until}` : ''}`;
     return load(key, async () => {
         const out = await client.readStats({ kind: 'channel-top', since, ...(until != null ? { until } : {}), stream_id: streamId, channel_user_id: channelUserId, limit });
         if (!out || !Array.isArray(out.top_chatters)) throw unavailable('top chatters');
         return out.top_chatters;
-    }, () => []);
+    }, () => [], { strict }).then((v) => strictAnswer(v, strict, 'top chatters'));
+}
+/** A strict read that joined another reader's failed request gets no answer: that is a failure, never an empty one. */
+function strictAnswer(v, strict, what) {
+    if (v == null && strict && remote()) throw unavailable(what);
+    return v;
 }
 
 // ── Stats over a window / one room ───────────────────────────────────────────
@@ -251,11 +257,13 @@ function bucketWindow({ since, until, streamId, channelUserId } = {}) {
     return { since: snap(since), until: snap(until), streamId, channelUserId };
 }
 const windowKey = (o) => `win:${o.since || 0}:${o.until || 0}:${o.streamId || 0}:${o.channelUserId || 0}`;
-/** Message/chatter counts over [since, until), site-wide or scoped to one stream/channel (async). */
+/** Message/chatter counts over [since, until), site-wide or scoped to one stream/channel (async). `o.strict`: Chat not
+ *  answering throws `Chat unavailable` instead of answering zeros. */
 function windowStats(o = {}) {
     const b = bucketWindow(o);
-    return load(windowKey(b), async () => await remoteWindowStats(b), () => localWindowStats(b))
-        .then((v) => v || safeLocal(() => localWindowStats(b), { messages: 0, chatters: 0 }));
+    const strict = Boolean(o && o.strict);
+    return load(windowKey(b), async () => await remoteWindowStats(b), () => localWindowStats(b), { strict })
+        .then((v) => strictAnswer(v, strict, 'window stats') || safeLocal(() => localWindowStats(b), { messages: 0, chatters: 0 }));
 }
 /** A count Chat answered: a non-negative whole number, zero included; null, missing or anything else is no answer. */
 const chatCount = (v) => {
@@ -365,12 +373,13 @@ async function remoteStreamStats(streamId) {
     if (!out) throw unavailable('stream stats');
     return { messages: Number(out.messages) || 0, chatters: Number(out.chatters) || 0, sounds: Number(out.sounds) || 0 };
 }
-/** One stream's chat totals: { messages, chatters, sounds } (the recap, stream analytics). */
-function streamStats(streamId) {
+/** One stream's chat totals: { messages, chatters, sounds } (the recap, stream analytics). `strict`: Chat not answering
+ *  throws `Chat unavailable` instead of answering zeros (the recap stores what it reads). */
+function streamStats(streamId, { strict = false } = {}) {
     const id = Number(streamId) || 0;
     if (!id) return Promise.resolve({ messages: 0, chatters: 0, sounds: 0 });
-    return load(`st:${id}`, async () => await remoteStreamStats(id), () => localStreamStats(id))
-        .then((v) => v || safeLocal(() => localStreamStats(id), { messages: 0, chatters: 0, sounds: 0 }));
+    return load(`st:${id}`, async () => await remoteStreamStats(id), () => localStreamStats(id), { strict })
+        .then((v) => strictAnswer(v, strict, 'stream stats') || safeLocal(() => localStreamStats(id), { messages: 0, chatters: 0, sounds: 0 }));
 }
 /** The same, for a caller that cannot await. */
 function streamStatsPeek(streamId) {
