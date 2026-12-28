@@ -4,11 +4,11 @@
    ═══════════════════════════════════════════════════════════════ */
 
 /* ── Channel subscriptions ─────────────────────────────────── */
-function openvibeSubscribeModal(username) {
+function openvibeSubscribeModal(username, displayName) {
     return `
-        <h3><i class="fa-solid fa-star"></i> Subscribe to ${username ? username : 'this channel'}</h3>
+        <h3><i class="fa-solid fa-star"></i> Subscribe to ${escHb(displayName || username || 'this channel')}</h3>
         <p class="muted" id="sub-price-line" style="margin-bottom:16px">Monthly channel subscription.</p>
-        <div id="subscribe-options" data-streamer="${username || ''}">
+        <div id="subscribe-options" data-streamer="${escHb(username || '')}">
             <p class="muted" style="font-size:0.85rem;text-align:center"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Loading…</p>
         </div>`;
 }
@@ -168,21 +168,28 @@ async function doSubscribe(username, provider) {
 let _subscribeInFlight = false;
 let _subscribeAttempt = null;
 
-function showSubscribeModal(username) {
+function showSubscribeModal(username, displayName) {
     const content = document.getElementById('modal-content');
-    content.innerHTML = openvibeSubscribeModal(username);
+    content.innerHTML = openvibeSubscribeModal(username, displayName);
     document.getElementById('modal-overlay').classList.add('show');
     _initSubscribe();
 }
 
 function openSubscribeForCurrentStream() {
     const d = (typeof currentStreamData !== 'undefined' && currentStreamData) || {};
-    const username = d.username || d.user_username || d.streamer_username || d.channel_username || d.owner_username
+    // Blank or whitespace-only values are missing: they never name or pick the channel.
+    const clean = (v) => (v != null && String(v).trim()) || null;
+    const owner = clean(d.username) || clean(d.user_username) || clean(d.streamer_username) || clean(d.channel_username) || clean(d.owner_username);
+    const username = owner
         // Offline channel page / popout chat — the channel identity lives here instead.
-        || (typeof currentChannelUsername !== 'undefined' && currentChannelUsername)
-        || (typeof chatChannel !== 'undefined' && chatChannel) || null;
+        || (typeof currentChannelUsername !== 'undefined' && clean(currentChannelUsername))
+        || (typeof chatChannel !== 'undefined' && clean(chatChannel)) || null;
     if (!username) return toast('No channel selected', 'error');
-    showSubscribeModal(username);
+    // The heading names the channel the box pays (data-streamer): the stream's display name only when the handle came
+    // from that stream, else the open channel's for that same handle (app-channel.js; not loaded in the pop-out chat).
+    const displayName = (owner && clean(d.display_name))
+        || (typeof channelDisplayNameFor === 'function' ? clean(channelDisplayNameFor(username)) : null);
+    showSubscribeModal(username, displayName);
 }
 
 /**

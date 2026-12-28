@@ -146,6 +146,21 @@ function balancedBioDestination() {
  _chLinkText(host,raw);
  return {urls:[...host.querySelectorAll('a')].map(a=>a.href), unchanged:host.textContent===raw};
 }
+// The Manage menu gates the selection checkboxes in each section (a class the menu's toggle writes, no :has()).
+async function manageMenuGatesChecks(owner) {
+ await loadClipsTaken('fixture',{reset:true});setChannelClipMode('taken',false);clearInterval(_channelPastesTimer);
+ const facts={};
+ for(const id of ['ch-panel-videos','ch-panel-clips-taken','ch-panel-pastes']){
+  const s=document.getElementById(id), menu=s.querySelector('.ch-owner-tools');
+  const shown=()=>[...s.querySelectorAll('.sel-card-check')].filter(e=>e.getClientRects().length).length;
+  const toggled=()=>new Promise(ok=>menu.addEventListener('toggle',ok,{once:true}));
+  const boxes=s.querySelectorAll('.sel-card-check').length, closed=shown();
+  let t=toggled();if(owner)menu.querySelector('summary').click();else menu.open=true;await t;const open=shown();
+  t=toggled();if(owner)menu.querySelector('summary').click();else menu.open=false;await t;const shut=shown();
+  facts[id]={boxes:boxes>0,menu:getComputedStyle(menu).display!=='none',closed,open:open===boxes,shut};
+ }
+ return facts;
+}
 (async()=>{
  await new Promise(ok=>server.listen(0,'127.0.0.1',ok));
  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ov-under-stream-')); const browser=await h.launch({tmpDir:tmp,args:localChromeArgs});
@@ -234,6 +249,15 @@ function balancedBioDestination() {
   }
   if(!captureOnly)for(const theme of ['light','black','custom']){
    const p=await h.openPage(browser,await browser.newContext(),{width:1280,height:950});try{await p.goto(base+'/?kind=rich&owner&theme='+theme,{maxMs:6000});await wait(p,'window.fixtureReady===true');await afterPaint(p);await shot(p,'1280-owner-'+theme);assert.ok(await p.evaluate("!!document.querySelector('#ch-tab-about-edit') && !document.querySelector('#ch-btn-follow-about') && [...document.querySelectorAll('.ch-owner-tools')].some(b=>getComputedStyle(b).display!=='none')"),'owner edit/manage, never follow self');}finally{await p.close();}
+  }
+  if(!captureOnly)for(const owner of [true,false]){
+   const p=await h.openPage(browser,await browser.newContext(),{width:1280,height:950});
+   try{
+    await p.goto(base+'/?kind=rich'+(owner?'&owner':''),{maxMs:6000});await wait(p,'window.fixtureReady===true');await afterPaint(p);
+    const facts=await p.evaluate('('+manageMenuGatesChecks.toString()+')('+owner+')');
+    const want={boxes:owner,menu:owner,closed:0,open:true,shut:0};
+    assert.deepEqual(facts,{'ch-panel-videos':want,'ch-panel-clips-taken':want,'ch-panel-pastes':want},'manage-menu-gates-checks: '+(owner?'owner':'visitor'));
+   }finally{await p.close();}
   }
   if(!captureOnly)for(const zoom of [.8,1.25]){
    const p=await h.openPage(browser,await browser.newContext(),{width:1716,height:1000});try{await p.goto(base+'/?kind=rich&narrow',{maxMs:6000});await wait(p,'window.fixtureReady===true');await p.evaluate(`document.documentElement.style.zoom='${zoom}'; switchChannelTab('clips',document.querySelector('[data-tab=clips]'),true)`);await afterPaint(p);await shot(p,'1716-chat-zoom-'+zoom);const info=await p.evaluate(`(()=>{const g=document.querySelector('#ch-clips-of-grid'),r=g.getBoundingClientRect(),cards=[...g.querySelectorAll('.stream-card')].map(e=>e.getBoundingClientRect());return {flow:getComputedStyle(g).gridAutoFlow,fit:cards.every(x=>x.left>=r.left-1&&x.right<=r.right+1),w:cards.map(x=>x.width/${zoom}),overflow:document.documentElement.scrollWidth-innerWidth};})()`);assert.ok(info.flow==='row'&&info.fit&&info.w.every(n=>n>=219&&n<=301),'chat width at '+zoom+' '+JSON.stringify(info));}finally{await p.close();}

@@ -1,0 +1,117 @@
+[
+    {
+        "file": "public/js/agent-stream.js",
+        "expression": "`${entry.control} by @${entry.by.handle} (${entry.by.role}) \u00b7 ${when.toLocaleString()}`",
+        "reason": "Control-history audit identifies the actor by the recorded handle."
+    },
+    {
+        "file": "public/js/ai-viewers.js",
+        "expression": "esc(r.bot_username)",
+        "reason": "Operator diagnostic identifies the bot account by its login."
+    },
+    {
+        "file": "public/js/app-channel.js",
+        "expression": "'@' + ch.username",
+        "reason": "Secondary @handle sits beside the display name; the site-ban result identifies an admin target."
+    },
+    {
+        "file": "public/js/app-channel.js",
+        "expression": "esc(username)",
+        "reason": "Secondary @handle sits beside the display name; the site-ban result identifies an admin target."
+    },
+    {
+        "file": "public/js/app-home.js",
+        "expression": "esc(s.username)",
+        "reason": "Secondary @handle is shown only when it differs from the display name."
+    },
+    {
+        "file": "public/js/app.js",
+        "expression": "currentUser?.username || 'username'",
+        "reason": "Example channel URL must retain its lowercase address."
+    },
+    {
+        "file": "public/js/broadcast-workspace.js",
+        "expression": "esc(currentUser?.username || '')",
+        "reason": "Channel URL prefix or external restream account identifier, not an OpenVibe display name."
+    },
+    {
+        "file": "public/js/broadcast-workspace.js",
+        "expression": "st.username ? ' as ' + esc(st.username) : ''",
+        "reason": "Channel URL prefix or external restream account identifier, not an OpenVibe display name."
+    },
+    {
+        "file": "public/js/broadcast.js",
+        "expression": "currentUser.username",
+        "reason": "Broadcast setup confirms the account handle used in the channel address."
+    },
+    {
+        "file": "public/js/chat-shared.js",
+        "expression": "esc(externalUsername)",
+        "reason": "External relay identity, anonymous identifier, or secondary @handle below the display name."
+    },
+    {
+        "file": "public/js/chat-shared.js",
+        "expression": "esc(username)",
+        "reason": "External relay identity, anonymous identifier, or secondary @handle below the display name."
+    },
+    {
+        "file": "public/js/chat.js",
+        "expression": "esc(user.username)",
+        "reason": "Moderation tools show account/alternate identifiers and the username being filtered in chat logs."
+    },
+    {
+        "file": "public/js/chat.js",
+        "expression": "esc(alt.username)",
+        "reason": "Moderation tools show account/alternate identifiers and the username being filtered in chat logs."
+    },
+    {
+        "file": "public/js/chat.js",
+        "expression": "alt.username ? '@' + esc(alt.username) : 'Anonymous'",
+        "reason": "Moderation tools show account/alternate identifiers and the username being filtered in chat logs."
+    },
+    {
+        "file": "public/js/chat.js",
+        "expression": "username ? ` \u2014 ${esc(username)}` : ''",
+        "reason": "Moderation tools show account/alternate identifiers and the username being filtered in chat logs."
+    },
+    {
+        "file": "public/js/dashboard-moderation.js",
+        "expression": "esc(moderator.username)",
+        "reason": "Secondary moderator handle or moderation-history account identifier."
+    },
+    {
+        "file": "public/js/dashboard-moderation.js",
+        "expression": "esc(m.username || 'Anonymous')",
+        "reason": "Secondary moderator handle or moderation-history account identifier."
+    },
+    {
+        "file": "public/js/guides-live.js",
+        "expression": "esc(oauth.username || name)",
+        "reason": "External OAuth identity or full channel URL to copy."
+    },
+    {
+        "file": "public/js/guides-live.js",
+        "expression": "esc(u.username || '')",
+        "reason": "External OAuth identity or full channel URL to copy."
+    },
+    {
+        "file": "public/js/messenger.js",
+        "expression": "esc(u.username)",
+        "reason": "Secondary @handle beside the display name in the person result."
+    },
+    {
+        "file": "public/js/powerchat.js",
+        "expression": "esc(st.username || 'your account')",
+        "reason": "External Powerchat account identifier."
+    },
+    {
+        "file": "public/js/powerchat.js",
+        "expression": "esc(username)",
+        "reason": "External Powerchat account identifier."
+    },
+    {
+        "file": "server/seo/pages.js",
+        "expression": "esc(`${name} (${handle})`)",
+        "reason": "Search description intentionally includes display name followed by the channel handle."
+    }
+]
