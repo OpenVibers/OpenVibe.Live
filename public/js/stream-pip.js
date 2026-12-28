@@ -521,10 +521,11 @@
         videoEl.srcObject = media;
     }
 
-    /** An RTMP source: its FLV through Live's proxy (flv.js, loaded by the main player when it needed it). */
+    /** An RTMP source: its FLV through Live's proxy (flv.js, loaded by the main player when it needed it), by its slot's name
+     *  when it has one: the proxy opens a named unlisted slot's picture by that name only. */
     async function connectFlv(o, videoEl, session) {
         if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw new Error('pip: flv.js unavailable');
-        const player = flvjs.createPlayer({ type: 'flv', isLive: true, url: `/api/streams/rtmp-proxy/${o.pip.stream_id}.flv` },
+        const player = flvjs.createPlayer({ type: 'flv', isLive: true, url: `/api/streams/rtmp-proxy/${o.pip.stream_id}.flv${o.pip.slug ? `?slot=${encodeURIComponent(o.pip.slug)}` : ''}` },
             { enableStashBuffer: false, liveBufferLatencyChasing: true });
         o.flv = player;
         player.attachMediaElement(videoEl);

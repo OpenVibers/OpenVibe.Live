@@ -1,7 +1,8 @@
 'use strict';
 /**
- * Who may read a stream by its number (streaming/routes.js GET /api/streams/:id, /pips, /health, /history; the Vibes
- * leaderboard of a stream, monetization/routes.js GET /api/funds/leaderboard/:id).
+ * Who may read a stream by its number (streaming/routes.js GET /api/streams/:id, /pips, /health, /history, and its RTMP
+ * picture GET /api/streams/rtmp-proxy/:id.flv; the Vibes leaderboard of a stream, monetization/routes.js
+ * GET /api/funds/leaderboard/:id).
  */
 const db = require('../db/database');
 

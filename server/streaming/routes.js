@@ -3127,7 +3127,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
                 streamKey: null,
                 streamKeyHint: ingest.stream_key_hint || 'Press Regenerate to get your OpenRe.Stream stream key',
                 keyManagedBy: 'openre',
-                ...(stream.protocol === 'rtmp' ? { flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv` } : {}),
+                ...(stream.protocol === 'rtmp' ? { flvUrl: streamOffers.flvPath(stream) } : {}),
             };
             return res.json({ endpoint, stream_key: null });
         }
@@ -3170,7 +3170,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
             endpoint = {
                 rtmpUrl: `rtmp://${rtmpHost}${rtmpPortSuffix}/live`,
                 streamKey: msKey,
-                flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv`,
+                flvUrl: streamOffers.flvPath(stream),
             };
         }
 
@@ -3456,11 +3456,14 @@ router.post('/channel/:username/follow', requireAuth, async (req, res) => {
 // ── RTMP FLV Proxy ───────────────────────────────────────────
 // Proxies HTTP-FLV from the internal NMS server so the browser fetches
 // from the same HTTPS origin, avoiding CSP / mixed-content issues.
-router.get('/rtmp-proxy/:streamId.flv', async (req, res) => {
+// The picture of a stream read by its number asks what every such read asks (stream-gate.js unlistedStreamClosed): a
+// named unlisted slot's opens with its name (?slot=, which offers.flvPath puts in the link), and a private agent stream's
+// or a deleted hidden slot's to its streamer and staff only.
+router.get('/rtmp-proxy/:streamId.flv', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.streamId);
-        if (!stream || !stream.is_live || stream.protocol !== 'rtmp') {
-            return res.status(404).end();
+        if (!stream || !stream.is_live || stream.protocol !== 'rtmp' || unlistedStreamClosed(req, stream)) {
+            return res.set('Cache-Control', 'no-store').status(404).end();
         }
         let url;
         const mirrored = await openreMirror.sessionForStream(stream.id);
