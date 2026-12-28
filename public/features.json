@@ -297,6 +297,9 @@
         "/js/home-tour.js"
       ]
     },
+    "homeRest": {
+      "js": ["/js/home-rest.js"]
+    },
     "tv": {
       "css": [
         "/css/tv.css"

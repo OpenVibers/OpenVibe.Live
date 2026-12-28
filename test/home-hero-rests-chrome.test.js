@@ -34,6 +34,15 @@ const collage = `const esc = (s) => String(s).replace(/[&<>"']/g, (c) => '&#' + 
 ${home.slice(from, to)}
 renderHeroCollage(Array.from({ length: 12 }, (_, i) => ({ kind: 'paste', title: 'Paste ' + i, text: 'console.log(' + i + ')', href: '/p/' + i })));`;
 
+// The page's ov.load, as the web runtime does it for a feature of one script: home-fx.js asks for 'homeRest' (home-rest.js) once the
+// home shows, so the rest is not on the first load (perf-budget); the test sees what it asked for.
+const features = JSON.parse(fs.readFileSync(path.join(root, 'public/features.json'), 'utf8')).features;
+assert.deepStrictEqual(features.homeRest && features.homeRest.js, ['/js/home-rest.js'], 'the homeRest feature is home-rest.js');
+assert.ok(!features.home.js.includes('/js/home-rest.js'), 'and the home does not load it first');
+const LOADER = `<script>window.ovAsked = []; window.ov = { load(name) {
+    window.ovAsked.push(name);
+    return new Promise((ok, no) => { const s = document.createElement('script'); s.src = '/js/' + { homeRest: 'home-rest.js' }[name]; s.onload = ok; s.onerror = no; document.head.append(s); });
+} };</script>`;
 const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>:root{color-scheme:dark;--bg-primary:#0d1017;--bg-secondary:#121621;--bg-tertiary:#1b2030;--bg-card:#151923;--border:#343947;--text-primary:#f0f2f6;--text-secondary:#c3c8d4;--text-muted:#8b93a6;--accent:#2dd4bf}body{margin:0;background:var(--bg-primary);color:var(--text-primary);font:15px "DejaVu Sans",system-ui}</style>
 <link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/home.css"><link rel="stylesheet" href="/css/home-fx.css">
@@ -47,7 +56,7 @@ const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
 </div>
 <div style="height:2400px"></div>
 </div></section>
-<script src="/js/collage.js"></script><script src="/js/home-fx.js"></script></body></html>`;
+<script src="/js/collage.js"></script>${LOADER}<script src="/js/home-fx.js"></script></body></html>`;
 
 // A clock the test moves: Date.now stands still and a setTimeout runs only in __tick(ms, until), which stops after the
 // first timer that makes until() true.
@@ -75,7 +84,7 @@ const server = http.createServer((req, res) => {
     if (url === '/') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(html); }
     if (url === '/clock') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(html.replace('<script src="/js/collage.js">', CLOCK + '<script src="/js/collage.js">')); }
     if (url === '/js/collage.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(collage); }
-    const file = { '/css/style.css': 1, '/css/features/home.css': 1, '/css/home-fx.css': 1, '/js/home-fx.js': 1 }[url] && path.join(root, 'public', url);
+    const file = { '/css/style.css': 1, '/css/features/home.css': 1, '/css/home-fx.css': 1, '/js/home-fx.js': 1, '/js/home-rest.js': 1 }[url] && path.join(root, 'public', url);
     if (!file) { res.writeHead(404); return res.end(); }
     res.writeHead(200, { 'content-type': url.endsWith('.css') ? 'text/css' : 'application/javascript' });
     res.end(fs.readFileSync(file));
@@ -126,6 +135,7 @@ async function restsUntouched(p, width) {
         const awake = await wide.evaluate(LOOK);
         assert.strictEqual(awake.cards.length, 12, 'twelve cards');
         assert.ok(!awake.rest && awake.cards.filter((c) => c.on).every((c) => c.state === 'running'), 'just opened, the cards drift');
+        await h.eventually(async () => assert.deepStrictEqual(await wide.evaluate('[window.ovAsked, typeof window.ovHeroRest]'), [['homeRest'], 'function']), { timeout: 4000 });
         const { rest, styles, layouts } = await restsUntouched(wide, 1280);
 
         // A mouse move wakes it at once, from the pose it rested in.
@@ -154,6 +164,7 @@ async function restsUntouched(p, width) {
         const clocked = await h.openPage(browser, context, { width: 1280, height: 860 });
         await clocked.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
         await clocked.goto(base + 'clock', { maxMs: 8000 });
+        await h.eventually(async () => assert.strictEqual(await clocked.evaluate('typeof window.ovHeroRest'), 'function'), { timeout: 4000 });
         const DRIFTS = `[...document.querySelectorAll('#hero-collage .hero-float')].flatMap((c) => c.getAnimations().filter((a) => a.animationName === 'heroFloat3d'))`;
         const FRAMES = 'new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))';
         for (const drawn of [false, true]) {

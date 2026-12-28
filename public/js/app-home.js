@@ -971,7 +971,7 @@ function _heroBindInteractions(wrap) {
     window.addEventListener('scroll', _heroTipHide, { passive: true });
 }
 // ── Hero floating thumbnail collage ─────────────────────────────
-// While nobody is there the hero rests (home-fx.js attachHeroRest): no headline turns, no card swaps, no new background
+// While nobody is there the hero rests (home-rest.js attachHeroRest): no headline turns, no card swaps, no new background
 // frame. The turn or fade under way finishes; the next one waits for someone to come back.
 const _heroResting = () => !!document.querySelector('#page-home .hero[data-fx-rest]');
 const _HERO_BADGE = { live: 'LIVE', vod: 'VOD', clip: 'CLIP', paste: 'PASTE', moment: 'AI MOMENT' };
