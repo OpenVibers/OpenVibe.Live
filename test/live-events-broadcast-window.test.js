@@ -30,7 +30,9 @@ const path = require('path');
     const fakeReq = { headers: { 'user-agent': 'continuity-test' }, on: (ev, fn) => { if (ev === 'close') closeHandlers.push(fn); } };
     const fakeRes = { writeHead() {}, write(s) { writes.push(String(s)); }, end() {} };
     liveEvents.subscribe(fakeReq, fakeRes);
-    const broadcasts = () => writes.join('').split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5).trim()));
+    // Go-live announces only (`repeat` rides stream-live): the same feed now also carries stream-ended and
+    // pips-changed (M7-PIP) — endStream below emits those, and they are not what this suite counts.
+    const broadcasts = () => writes.join('').split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5).trim())).filter((d) => d && typeof d === 'object' && 'repeat' in d);
     const alex = { id: 7, username: 'alex', display_name: 'Alex', subject_id: 'usr_' + 'A'.repeat(26) };
 
     await db.run(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (7, 'alex', 'Alex', ?)`, ['a'.repeat(32)]);

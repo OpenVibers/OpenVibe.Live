@@ -342,6 +342,13 @@ function clearFlowCookies(res) {
  */
 const { safeNext } = require('./safe-next');
 const HINT_COOKIE = { httpOnly: false, path: '/', maxAge: 365 * 24 * 60 * 60 * 1000, sameSite: 'Lax' };
+// The sign-in and sign-out pages write `next` (a path the visitor's link chose) into an inline <script> and a link.
+// JSON.stringify leaves "</script>" and "<!--" as they are, and the CSP allows inline script, so
+// ?next=/x</script><script>… ran the link's own script on this site (after the sign-in page had put the token in
+// localStorage). The account's own name goes in the same script. In the script every "<" is \u003c and U+2028/U+2029
+// are escaped; in the link, HTML is escaped.
+const inScript = (v) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+const inAttr = (v) => String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 // ── Initiate OAuth Login (redirect to openvibe.network) ───────────
 router.get('/sso/login', async (req, res) => {
@@ -504,7 +511,7 @@ router.get('/callback', async (req, res) => {
 
         const { localUser, openvibeToolsToken, openvibeRefreshToken } = await establishNetworkSession(req, res, tokenData);
 
-        const userJson = JSON.stringify({ id: localUser.id, username: localUser.username, display_name: localUser.display_name || localUser.username, avatar_url: localUser.avatar_url || null });
+        const userJson = inScript({ id: localUser.id, username: localUser.username, display_name: localUser.display_name || localUser.username, avatar_url: localUser.avatar_url || null });
         res.send(`<!DOCTYPE html>
 <html><head><title>Logging in...</title></head>
 <body>
@@ -519,9 +526,9 @@ router.get('/callback', async (req, res) => {
         localStorage.setItem('openvibe_active_account', String(u.id));
         localStorage.setItem('ov_sso_hint', 'account');
     } catch(e) {}
-    window.location.replace(${JSON.stringify(next)});
+    window.location.replace(${inScript(String(next))});
 </script>
-<noscript><a href="${next.replace(/"/g, '&quot;')}">Click here to continue</a></noscript>
+<noscript><a href="${inAttr(next)}">Click here to continue</a></noscript>
 </body></html>`);
     } catch (err) {
         console.error('[Auth/SSO] Callback error:', err);
@@ -590,15 +597,19 @@ router.post('/logout', (req, res) => {
 });
 
 // Sign-out-everywhere chain from openvibe.network: clear this site's cookies and hand the
-// browser back. The page-side localStorage copy is cleared by the tiny page below.
+// browser back. The page-side localStorage copy is cleared by the tiny page below. The page also forgets the small
+// player's video in this tab (sessionStorage 'ov-mini', Shared's mini.js; plan 216): a video carried here from another
+// OpenVibe site, or kept here for Back, never outlasts the sign-out, even when no page of this site loads before the
+// next sign-in. Its own try: a refused localStorage does not keep it.
 router.get('/logout', (req, res) => {
     clearSessionCookies(res);
     const next = safeNext(req.query.next);
     res.set('Cache-Control', 'no-store');
     res.type('html').send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Signing out…</title></head><body><script>
 try { ['token','ov_token','openvibe_accounts','openvibe_active_account','openvibe_anon_token'].forEach(function(k){ localStorage.removeItem(k); }); localStorage.setItem('ov_sso_hint','guest'); } catch (e) {}
-location.replace(${JSON.stringify(next)});
-</script><noscript><a href="${next.replace(/"/g, '&quot;')}">Continue</a></noscript></body></html>`);
+try { sessionStorage.removeItem('ov-mini'); } catch (e) {}
+location.replace(${inScript(String(next))});
+</script><noscript><a href="${inAttr(next)}">Continue</a></noscript></body></html>`);
 });
 
 // ── SSO Status (for client-side detection) ───────────────────
@@ -710,7 +721,28 @@ const TOKEN_PRESET_DEFINITIONS = Object.freeze([
     },
 ]);
 
+// Scopes that are no longer offered for new tokens. An older token that holds one keeps working: no route checks these,
+// so (by apiTokenAllows) they let it read (GET/HEAD) like any scope and write nothing.
+const BOT_API_DOCS_URL = 'https://openvibe.bot/docs';
+const RETIRED_TOKEN_SCOPE_DEFINITIONS = Object.freeze([
+    {
+        id: 'control',
+        label: 'control',
+        title: 'Retired: robots are on OpenVibe.Bot',
+        description: 'Retired on 2026-10-13, when robots moved to OpenVibe.Bot. It lets a token read, nothing more. To drive a robot, use OpenVibe.Bot\'s own API.',
+        docs_url: BOT_API_DOCS_URL,
+    },
+    {
+        id: 'vibe_coding_publish',
+        label: 'vibe_coding_publish',
+        title: 'Retired: feeds are on OpenVibe.Chat',
+        description: 'Retired on 2026-10-24, when vibe coding feeds moved to OpenVibe.Chat. It lets a token read, nothing more.',
+        docs_url: 'https://openvibe.chat/feeds',
+    },
+]);
+
 const VALID_TOKEN_SCOPES = TOKEN_SCOPE_DEFINITIONS.map((scope) => scope.id);
+const RETIRED_TOKEN_SCOPES = RETIRED_TOKEN_SCOPE_DEFINITIONS.map((scope) => scope.id);
 const MAX_ACTIVE_API_TOKENS = 10;
 
 function parseApiTokenScopes(rawScopes) {
@@ -721,10 +753,15 @@ function parseApiTokenScopes(rawScopes) {
         ? rawScopes
         : ['chat', 'read'];
     const scopes = [...new Set(requestedScopes.filter(scope => VALID_TOKEN_SCOPES.includes(scope)))];
+    const retired = [...new Set(requestedScopes.filter(scope => RETIRED_TOKEN_SCOPES.includes(scope)))];
     if (!scopes.length) {
+        if (retired.includes('control')) {
+            return { error: `The control scope is retired: robots have their own API on OpenVibe.Bot (${BOT_API_DOCS_URL})` };
+        }
+        if (retired.length) return { error: `The ${retired[0]} scope is retired` };
         return { error: 'At least one valid scope is required' };
     }
-    return { scopes };
+    return { scopes, ignoredScopes: retired };
 }
 
 function parseApiTokenExpiry(rawExpiresAt) {
@@ -795,6 +832,8 @@ router.post('/tokens', requireAuth, async (req, res) => {
             created_at: result.created_at,
             expires_at: expiryResult.expiresAt,
             scopes: scopeResult.scopes,
+            // Retired scopes asked for are left off the token, and named here so the caller can tell.
+            ...(scopeResult.ignoredScopes.length ? { ignored_scopes: scopeResult.ignoredScopes } : {}),
             max_active_tokens: MAX_ACTIVE_API_TOKENS,
         });
     } catch (e) {
@@ -814,6 +853,7 @@ router.get('/tokens', requireAuth, async (req, res) => {
             valid_scopes: VALID_TOKEN_SCOPES,
             scope_definitions: TOKEN_SCOPE_DEFINITIONS,
             token_presets: TOKEN_PRESET_DEFINITIONS,
+            retired_scopes: RETIRED_TOKEN_SCOPE_DEFINITIONS,
             max_active_tokens: MAX_ACTIVE_API_TOKENS,
             active_token_count: tokens.filter(token => token.is_active).length,
         });

@@ -54,7 +54,7 @@ async function buildSitemapDetailed(liveStreams = []) {
     // 12-15 (the owner: "anything not offered to search engines is offered"): the Rundown's topic list, Go live and the
     // site's own policy and update pages were indexable but in no sitemap.
     const statics = [['/', 'daily', 1.0], ['/content', 'hourly', 0.9], ['/moments', 'hourly', 0.7], ['/vods', 'hourly', 0.8], ['/clips', 'hourly', 0.8], ['/pastes', 'hourly', 0.7], ['/chat', 'daily', 0.5], ['/rundown', 'hourly', 0.7],
-        ['/rundown/topics', 'daily', 0.6], ['/glossary', 'weekly', 0.5], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/tos', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
+        ['/rundown/topics', 'daily', 0.6], ['/glossary', 'weekly', 0.5], ['/broadcast', 'weekly', 0.7], ['/updates', 'daily', 0.4], ['/terms', 'monthly', 0.2], ['/privacy', 'monthly', 0.2], ['/dmca', 'monthly', 0.2]];
     // Rendered docs (server/docs/routes.js): /docs is the index (README.md), the rest by file name.
     try {
         for (const f of fs.readdirSync(DOCS_DIR)) {
@@ -269,7 +269,7 @@ async function llmsTxt() {
         markdown: true,
         base: b,
         summary: LLMS_SUMMARY,
-        details: 'Playback also works where H.264 cannot: the JSMPEG path decodes MPEG-1 in JavaScript on a canvas, so a stream plays in browsers without the proprietary codecs (including CEF in-game browsers), older browsers and headless devices. People\'s work and AI-made material are kept apart everywhere on this site. The Content pages list what people made; AI Moments list what the platform\'s AI derived from streams. Every AI item is labelled AI-generated, credited to no person, marked noindex,follow and made canonical to the source recording at the moment it came from, on OpenVibe.Video (https://openvibe.video/watch?v=<watch_id>&t=<seconds>). In the JSON feeds, AI items carry "ai": true and an "ai_label".',
+        details: 'Anons can watch public streams. Sign in to go live. Playback also works where H.264 cannot: the JSMPEG path decodes MPEG-1 in JavaScript on a canvas, so a stream plays in browsers without the proprietary codecs (including CEF in-game browsers), older browsers and headless devices. People\'s work and AI-made material are kept apart everywhere on this site. The Content pages list what people made; AI Moments list what the platform\'s AI derived from streams. Every AI item is labelled AI-generated, credited to no person, marked noindex,follow and made canonical to the source recording at the moment it came from, on OpenVibe.Video (https://openvibe.video/watch?v=<watch_id>&t=<seconds>). In the JSON feeds, AI items carry "ai": true and an "ai_label".',
         sections: [
             { title: 'Going live from a browser (no OBS)', links: [
                 { title: 'How to go live in your browser', url: `${b}/docs/go-live-in-your-browser`, note: `open ${b}, sign in, press Go Live, allow camera and microphone, start. No software, no follower minimum.` },

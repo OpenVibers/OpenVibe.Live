@@ -11,8 +11,12 @@
  *   - then every `every_minutes` (10 by default): from what is happening now (the last ten minutes of speech, what the
  *     camera shows, the sounds, recent chat), in their style and with their instructions. The title changes only when the
  *     stream moved on (not a reword of the title it has), and never within two intervals of the streamer's own edit.
+ * Past titles are style examples only: the start prompt says not to reuse one, and a title that is one of them as it is
+ * (bar the current title) is refused. A streamer's edit made while the AI writes wins: nothing is written over it; and
+ * nothing is written once Auto title was turned off or the stream ended while the AI wrote.
  * Every title a slot's stream gets (the streamer's own, the start, the auto ones) is kept in stream_title_history; the
- * channel's timeline reads it. One AI call a run, on the streamer's own AI budget (role chat). Off until turned on.
+ * channel's timeline reads it.
+ * One AI call a run, on the streamer's own AI budget (role chat). Off until turned on.
  *
  *   GET /api/streams/managed/:id/auto-title                   → { enabled, instructions, every_minutes, history }
  *   PUT /api/streams/managed/:id/auto-title { enabled?, instructions?, every_minutes? }
@@ -36,6 +40,7 @@ const START = [
     "Write one title in the streamer's own style, from their past titles and the slot: their words, length, language and",
     'casing; emoji only if they use them. Under 70 characters, no hashtags, no quotation marks, no "LIVE", nothing made up',
     "(no guests, numbers or events their titles do not show). Follow the streamer's own instructions when they give some.",
+    'Their past titles are examples of their style, not titles to reuse: never give one of them back as it is.',
 ].join(' ');
 
 const clean = (t) => require('./title-ideas').clean(t);
@@ -86,7 +91,9 @@ async function historyOf({ userId = null, msId = null, limit = 30 }) {
     const n = Math.max(1, Math.min(200, Number(limit) || 30));
     const rows = msId
         ? await db().all('SELECT title, source, created_at, stream_id FROM stream_title_history WHERE managed_stream_id = ? ORDER BY id DESC LIMIT ?', [msId, n])
-        : await db().all('SELECT title, source, created_at, stream_id FROM stream_title_history WHERE user_id = ? ORDER BY id DESC LIMIT ?', [userId, n]);
+        // The channel's titles (public): an unlisted slot's are told to nobody (migration 0078).
+        : await db().all(`SELECT title, source, created_at, stream_id FROM stream_title_history h WHERE user_id = ?
+            AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = h.managed_stream_id AND unl.unlisted) ORDER BY id DESC LIMIT ?`, [userId, n]);
     return rows.map((r) => ({ title: r.title, source: r.source, at: r.created_at ? `${String(r.created_at).replace(' ', 'T')}Z` : null, stream_id: r.stream_id == null ? null : Number(r.stream_id) }));
 }
 
@@ -162,23 +169,48 @@ async function titleFor({ slot, stream, userId, instructions, start }, deps = {}
     if (!raw) { try { raw = JSON.parse(r.text).title; } catch { raw = String(r.text || '').split('\n')[0]; } }
     const t = clean(raw);
     if (t.length < 3) return null;
+    // Past titles are style examples, never titles to give back: a copy of one is no title (the current title given
+    // back on a check is "no change", which runFor decides).
+    const cur = start ? '' : norm(stream.title || '');
+    if (styles.some((p) => { const n = norm(p); return n && n === norm(t) && n !== cur; })) return null;
     let filter = deps.wordFilter;
     if (filter === undefined) { try { filter = require('../chat/word-filter'); } catch { filter = null; } }
     if (filter && filter.check && !filter.check(t).safe) return null;
     return t;
 }
 
-/** Put a title on the slot and its live stream, mirror it where the slot mirrors titles, and keep it. */
+const STALE = Symbol('title changed meanwhile');
+const GONE = Symbol('turned off or ended meanwhile');
+
+/** Put a title on the slot and its live stream, mirror it where the slot mirrors titles, and keep it. Only over the
+ * titles the run started from, the stream's and the slot's, in one transaction: a title changed meanwhile (the
+ * streamer's edit on the stream, or on the slot from the Go Live page) stays, and nothing is written. Nor is anything
+ * written once Auto title was turned off or the stream ended while the AI wrote (v2's finish checks the same): the
+ * settings row is locked, so a turn-off waits for this write or this write sees it.
+ * → 'written' | 'edited' | 'off' | 'ended' */
 async function apply({ stream, slot, title, source }) {
     const d = db();
-    await d.updateManagedStream(slot.id, slot.user_id, { title });
-    await d.run('UPDATE streams SET title = ? WHERE id = ?', [title, stream.id]);
+    let why = 'edited';
+    try {
+        await d.tx(async () => {
+            const on = await d.get('SELECT enabled FROM stream_auto_title WHERE managed_stream_id = ? FOR UPDATE', [slot.id]);
+            if (!on || !on.enabled) { why = 'off'; throw GONE; }
+            const live = await d.get('SELECT is_live FROM streams WHERE id = ? FOR UPDATE', [stream.id]);
+            if (!live || Number(live.is_live) !== 1) { why = 'ended'; throw GONE; }
+            const put = await d.run("UPDATE streams SET title = ? WHERE id = ? AND is_live = 1 AND COALESCE(title, '') = ?", [title, stream.id, stream.title || '']);
+            if (!put || !put.changes) throw STALE;
+            const own = await d.run("UPDATE managed_streams SET title = ?, updated_at = ov_now() WHERE id = ? AND user_id = ? AND COALESCE(title, '') = ?",
+                [title, slot.id, slot.user_id, slot.title || '']);
+            if (!own || !own.changes) throw STALE;
+        });
+    } catch (err) { if (err === STALE || err === GONE) return why; throw err; }
     try {
         const rs = await d.getRobotStreamerIntegrationForStream(slot.user_id, slot.id);
         if (rs && rs.token && rs.robot_id) require('../integrations/robotstreamer-service').syncRobotName(rs, title).catch(() => {});
     } catch { /* non-critical */ }
     await record({ userId: slot.user_id, msId: slot.id, streamId: stream.id, title, source });
     console.log(`[AutoTitle] stream ${stream.id}: ${source} title "${title}"`);
+    return 'written';
 }
 
 /** One run for one live stream of a slot with auto title on. Returns what it did. */
@@ -187,23 +219,50 @@ async function runFor(stream, deps = {}) {
     const slot = await d.getManagedStreamById(stream.managed_stream_id);
     if (!slot) return 'no-slot';
     if (require('./auto-title-v2-rollout').allows(slot.user_id)) return 'v2-owner';
+    // An unlisted slot (migration 0078): no AI looks at it, and no AI writes its title either.
+    if (slot.unlisted) return 'unlisted';
     const s = await settingsOf(slot.id);
     if (!s.enabled) return 'off';
     const nowMs = Date.now();
     const every = s.every_minutes * 60 * 1000;
     const startDone = await d.get("SELECT 1 AS x FROM stream_title_history WHERE stream_id = ? AND source IN ('start', 'auto') LIMIT 1", [stream.id]);
     const last = toMs(s.last_run_at);
-    if (startDone && Number.isFinite(last) && nowMs - last < every) return 'not-due';
+    // One check an interval, the start too once it was tried on this stream (a start that gave no title, or a copy of
+    // a past title, waits for the next check instead of asking the AI again every minute).
+    const began = toMs(stream.started_at);
+    const triedHere = Number.isFinite(last) && (startDone || !Number.isFinite(began) || last >= began);
+    if (triedHere && nowMs - last < every) return 'not-due';
     // The streamer's own edit wins for two intervals.
-    const mine = await d.get("SELECT created_at FROM stream_title_history WHERE managed_stream_id = ? AND source = 'streamer' ORDER BY id DESC LIMIT 1", [slot.id]);
+    const editSql = "SELECT id, created_at FROM stream_title_history WHERE managed_stream_id = ? AND source = 'streamer' ORDER BY id DESC LIMIT 1";
+    const mine = await d.get(editSql, [slot.id]);
     if (mine && nowMs - toMs(mine.created_at) < 2 * every) return 'streamer-edited';
+    // The title as it is now (the tick's row can be a run old): the prompt, "no change" and the write all start from it.
+    // The tick's row can also be a stream that has ended since (the tick runs its streams one after another, each with
+    // an AI call): no AI call on the streamer's budget for a stream that is over.
+    const fresh = await d.get('SELECT title, is_live FROM streams WHERE id = ?', [stream.id]);
+    if (!fresh || Number(fresh.is_live) !== 1) return 'ended';
+    const base = { ...stream, title: fresh.title };
     await d.run('UPDATE stream_auto_title SET last_run_at = ov_now() WHERE managed_stream_id = ?', [slot.id]);
-    const start = !startDone;
-    const title = await titleFor({ slot, stream, userId: slot.user_id, instructions: s.instructions, start }, deps);
+    let start = !startDone;
+    let ask = deps;
+    // A start already tried on this stream that gave no title (a copy of a past title, or no answer): the next run
+    // checks what is happening, like every check, when anything is; it never asks the start prompt again for the rest
+    // of the broadcast. With nothing happening yet there is nothing to check, so it tries the start again.
+    if (start && triedHere) {
+        const now = deps.now || await nowOn(base);
+        if (now.any) { start = false; ask = { ...deps, now }; }
+    }
+    const title = await titleFor({ slot, stream: base, userId: slot.user_id, instructions: s.instructions, start }, ask);
     if (require('./auto-title-v2-rollout').allows(slot.user_id)) return 'v2-owner';
     if (!title) return 'no-title';
-    if (!start && similar(title, stream.title)) return 'same';
-    await apply({ stream, slot, title, source: start ? 'start' : 'auto' });
+    // Made unlisted while the AI wrote: the title it wrote is not put on (a failed read puts nothing on either).
+    if ((await d.getManagedStreamById(slot.id) || { unlisted: true }).unlisted) return 'unlisted';
+    if (!start && similar(title, base.title)) return 'same';
+    // The streamer edited while the AI was writing: their title stays (and holds for two intervals from now on).
+    const mineNow = await d.get(editSql, [slot.id]);
+    if (mineNow && (!mine || Number(mineNow.id) !== Number(mine.id))) return 'streamer-edited';
+    const put = await apply({ stream: base, slot, title, source: start ? 'start' : 'auto' });
+    if (put !== 'written') return put === 'edited' ? 'streamer-edited' : put;
     return start ? 'start' : 'auto';
 }
 
@@ -214,7 +273,7 @@ async function tick(deps = {}) {
     try {
         const rows = await db().all(`SELECT s.id, s.user_id, s.managed_stream_id, s.title, s.category, s.started_at
             FROM streams s JOIN stream_auto_title a ON a.managed_stream_id = s.managed_stream_id
-            WHERE s.is_live = 1 AND a.enabled = true`);
+            WHERE s.is_live = 1 AND a.enabled = true AND ${db().listedSql('s')}`);
         let n = 0;
         for (const stream of rows || []) {
             try { const r = await runFor(stream, deps); if (r === 'start' || r === 'auto') n++; } catch (err) { console.warn(`[AutoTitle] stream ${stream.id}: ${err.message}`); }

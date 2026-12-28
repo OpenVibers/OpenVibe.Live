@@ -14,9 +14,10 @@
  */
 const { EventEmitter } = require('events');
 const WebSocket = require('ws');
-const { extractWsToken, authenticateWs } = require('../auth/auth');
+const { extractWsToken, authenticateWs, wsTokenAllows } = require('../auth/auth');
 const db = require('../db/database');
 const webrtcSFU = require('./webrtc-sfu');
+const { selectPlaybackProducers } = require('./offers');
 // Per-address cap on viewer sockets (a household or office behind one NAT watching several tabs fits).
 const MAX_VIEWER_SOCKETS_PER_IP = 16;
 const config = require('../config');
@@ -364,6 +365,12 @@ class BroadcastServer extends EventEmitter {
                 ws.close(4002, 'Authentication required for broadcasting');
                 return;
             }
+            // Publishing is a stream write: an API token needs its `stream` scope, as on REST (docs/api-tokens.md).
+            if (!wsTokenAllows(user, 'stream')) {
+                console.warn(`[Broadcast] Broadcaster refused for stream ${streamId}: API token of ${user.username} has no stream scope`);
+                ws.close(4003, 'This API token needs the stream scope to broadcast');
+                return;
+            }
             const stream = await db.getStreamById(streamId);
             if (closingForRestart()) return;
             if (!stream || stream.user_id !== user.id) {
@@ -659,7 +666,8 @@ class BroadcastServer extends EventEmitter {
                     let pcm = null;
                     try { pcm = Buffer.from(msg.pcm16, 'base64'); } catch { pcm = null; }
                     if (pcm && pcm.length) {
-                        captionSessions.feed(String(client.streamId), { seq: msg.seq, t0_ms: msg.t0_ms, pcm16: pcm },
+                        // owner: the authenticated broadcaster, whose channel language the words are decoded in.
+                        captionSessions.feed(String(client.streamId), { seq: msg.seq, t0_ms: msg.t0_ms, pcm16: pcm, owner: client.user && client.user.id },
                             // Ownership re-checked at forward time (04:36): a cue produced
                             // by the previous broadcaster's buffered work must not reach
                             // viewers (or the old socket) after replacement.
@@ -894,8 +902,11 @@ class BroadcastServer extends EventEmitter {
                 require('./stream-history').broadcasterLeft(client.streamId);
                 // Only the CURRENT broadcaster's close retires the caption session: a
                 // replaced socket's late close must not end the new feed's session.
+                // A discard: a cue from this socket's feed reaches nobody once it is gone
+                // (the forward below re-checks room.broadcaster === ws), so its queued and
+                // partial windows are dropped instead of decoded on the live lane for no one.
                 if (wasCurrentBroadcaster) {
-                    captionSessions.end(String(client.streamId));
+                    captionSessions.end(String(client.streamId), { discard: true });
                     captionCueRate.forget(String(client.streamId));
                 }
 
@@ -1589,10 +1600,7 @@ class BroadcastServer extends EventEmitter {
 
         // One producer per kind: the current one (findProducerByKind), never also the one a reconnect left behind. A
         // viewer given both played the first video track it got, which could be the dead one.
-        const chosen = ['video', 'audio'].map((kind) => {
-            const cur = webrtcSFU.findProducerByKind(roomId, kind);
-            return (cur && liveProducers.find((p) => p.id === cur.id)) || liveProducers.find((p) => p.kind === kind);
-        }).filter(Boolean);
+        const chosen = selectPlaybackProducers(webrtcSFU, roomId, liveProducers);
         // Send capabilities + producer list — viewer will use mediasoup-client Device
         this.safeSend(ws, {
             type: 'sfu-viewer-ready',
@@ -2021,6 +2029,12 @@ class BroadcastServer extends EventEmitter {
             clearTimeout(room._disconnectTimer);
             room._disconnectTimer = null;
         }
+
+        // The stream's caption work dies with it: the broadcaster's client is removed before its close below, so
+        // handleDisconnect never ends the caption session, which would otherwise stay mapped (its buffered audio
+        // kept) and decode its queued windows for a stream that has ended.
+        captionSessions.end(String(streamId), { discard: true });
+        captionCueRate.forget(String(streamId));
 
         // Close broadcaster WS
         if (room.broadcaster) {

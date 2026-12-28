@@ -9,5 +9,6 @@
   "home-star-open.test.js",
   "home-stat-board.test.js",
   "home-stat-quiet.test.js",
+  "legal-pages.test.js",
   "restream-issues.test.js"
 ]

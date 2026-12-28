@@ -204,6 +204,22 @@ function cookieHeader(jar) {
         assert.strictEqual(fanoutCallback.status, 200);
         assert.match(fanoutCallback.text, /window\.location\.replace\("https:\/\/openvibe\.network\/sso\/fanout\?x=1"\)/);
 
+        // ── A next that closes the sign-in page's script stays a string (it ran after the token was in localStorage) ─
+        const evilPath = '/x</script><script>steal(localStorage.token)</script><!--\u2028';
+        const evilLogin = await request(`/api/auth/sso/login?next=${encodeURIComponent(evilPath)}`);
+        const evilJar = jarOf(evilLogin);
+        const evilState = new URL(evilLogin.location).searchParams.get('state');
+        const evilCallback = await request(`/api/auth/callback?code=good&state=${encodeURIComponent(evilState)}`,
+            { cookie: cookieHeader(evilJar) });
+        assert.strictEqual(evilCallback.status, 200);
+        const scriptBody = evilCallback.text.slice(evilCallback.text.indexOf('<script>') + 8, evilCallback.text.indexOf('</script>'));
+        assert.ok(scriptBody.includes('window.location.replace('), 'the page script runs to its end: ' + scriptBody.slice(-200));
+        assert.ok(!/<\/script|<!--|\u2028/i.test(scriptBody), 'nothing in the script can close it');
+        const arg = /window\.location\.replace\((".*")\);/.exec(scriptBody);
+        assert.ok(arg, 'the whole path is one string inside the page script, which the path did not close');
+        assert.strictEqual(JSON.parse(arg[1]), evilPath, 'it still goes on to that very path');
+        assert.ok(!/<a href="[^"]*<script/i.test(evilCallback.text), 'the link holds no markup');
+
         // ── GET /api/auth/health: 200 when the Network accepts the client, 503 when it refuses it ─
         const healthy = await request('/api/auth/health');
         assert.strictEqual(healthy.status, 200);

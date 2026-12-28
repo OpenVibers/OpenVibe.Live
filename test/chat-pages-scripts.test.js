@@ -31,3 +31,12 @@ const shared = chatUi.js.indexOf('/js/chat-shared.js');
 const chat = chatUi.js.indexOf('/js/chat.js');
 assert.ok(shared >= 0 && chat >= 0 && shared < chat, 'the chatUI feature loads chat-shared.js before chat.js');
 console.log('chat pages scripts: the chatUI feature loads chat-shared.js before chat.js');
+
+// A page that takes a feature's script takes its styles too (12-26: the pop-out drew "We're not taking your money yet" as a
+// bare list, because only the main page's loader brought money.css).
+const drawn = Object.entries(reg.features).filter(([, f]) => (f.js || []).includes('/js/vibes.js') && (f.css || []).length);
+assert.ok(drawn.length, 'a feature carries vibes.js with its styles');
+const [file, popout] = pages.find(([f]) => f === 'popout-chat.html');
+assert.ok(popout.includes('src="/js/vibes.js"'), 'the pop-out opens Subscribe and Send Vibes');
+drawn.flatMap(([, f]) => f.css).filter((css) => /money/.test(css)).forEach((css) => assert.ok(popout.includes(`href="${css}"`), `${file} loads ${css}`));
+console.log('chat pages scripts: the pop-out has the styles of the dialogs it opens');

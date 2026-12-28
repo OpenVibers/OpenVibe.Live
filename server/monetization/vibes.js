@@ -53,6 +53,14 @@ function normalizeText(value, maxLen = 300) {
     return text;
 }
 
+// A goal's picture is empty or one of the streamer's own goal uploads (POST /api/streams/goal-media names them
+// goal-<user id>-<stamp>.webp|.webm in the shared offline folder, beside offline screens and panel images).
+const NOT_YOUR_MEDIA = 'Pick a picture or video you uploaded for this goal';
+function isOwnGoalMedia(userId, url) {
+    const m = /^\/data\/offline\/goal-(\d+)-[0-9a-z]+\.(?:webp|webm)$/.exec(typeof url === 'string' ? url : '');
+    return !!m && userId != null && m[1] === String(userId);
+}
+
 class Vibes {
     /**
      * Route a donation toward a single goal: the donor's chosen goal if valid+active,
@@ -114,6 +122,7 @@ class Vibes {
         const safeTitle = normalizeText(title, 120);
         const safeAmount = Math.round(normalizeBucks(target_amount));
         if (!safeTitle) throw new Error('Title is required');
+        if (image_url && !isOwnGoalMedia(userId, image_url)) throw new Error(NOT_YOUR_MEDIA);
         const mt = ['image', 'video'].includes(media_type) ? media_type : null;
         return await db.createDonationGoal(userId, { title: safeTitle, target_amount: safeAmount, image_url: image_url || null, media_type: mt });
     }
@@ -125,7 +134,12 @@ class Vibes {
         const fields = {};
         if (patch.title !== undefined) { const t = normalizeText(patch.title, 120); if (!t) throw new Error('Title is required'); fields.title = t; }
         if (patch.target_amount !== undefined) fields.target_amount = Math.round(normalizeBucks(patch.target_amount));
-        if (patch.image_url !== undefined) fields.image_url = patch.image_url || null;
+        if (patch.image_url !== undefined) {
+            // The goal's own picture may stay as it is (goals saved before this rule keep theirs); a new one must be
+            // one of this streamer's goal uploads.
+            if (patch.image_url && patch.image_url !== g.image_url && !isOwnGoalMedia(userId, patch.image_url)) throw new Error(NOT_YOUR_MEDIA);
+            fields.image_url = patch.image_url || null;
+        }
         if (patch.media_type !== undefined) fields.media_type = ['image', 'video'].includes(patch.media_type) ? patch.media_type : null;
         if (patch.is_active !== undefined) {
             fields.is_active = patch.is_active ? 1 : 0;
@@ -163,9 +177,26 @@ class Vibes {
         await db.deleteDonationGoal(id, userId);
         return g;
     }
+
+    /**
+     * After a goal is deleted: remove its uploaded file, but only when it is the streamer's own goal upload and no
+     * goal still shows it. A failed lookup keeps the file (a leftover file is harmless; a missing one is not).
+     * Returns true when the file was removed.
+     */
+    async removeGoalMedia(g) {
+        if (!g || !isOwnGoalMedia(g.user_id, g.image_url)) return false;
+        try {
+            if (await db.countDonationGoalsUsingImage(g.image_url) > 0) return false;
+            const fs = require('fs'); const path = require('path');
+            const file = path.join(require('../paths').dir('OFFLINE_SCREEN_PATH', 'offline'), path.basename(g.image_url));
+            fs.unlinkSync(file);
+            return true;
+        } catch { return false; }
+    }
 }
 
 const _openvibeBucks = new Vibes();
+_openvibeBucks.isOwnGoalMedia = isOwnGoalMedia;
 // Expose the pricing/cashout helpers + packages on the singleton for routes.
 _openvibeBucks.priceUsdForBucks = priceUsdForBucks;
 _openvibeBucks.cashoutUsd = cashoutUsd;

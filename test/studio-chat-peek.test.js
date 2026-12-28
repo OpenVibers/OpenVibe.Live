@@ -65,13 +65,15 @@ const tap = () => c.peek({ clientX: 112, clientY: 100 });
         _chatRoomKey: () => 's1', _chatCacheRead: () => cache,
         window: { requestIdleCallback: true }, requestIdleCallback: fn => pages.push(fn),
         _fetchHistoryPayload: () => new Promise(resolve => { fetched = resolve; }),
-        _chatHydrateGen: 0, _loadingHistory: false, _chatPinned: true,
+        chatChannelUserId: 7, _chatHydrateGen: 0, _chatHydrateRoom: null, _chatHydrating: false,
+        _loadingHistory: false, _chatPinned: true,
         _watchChatPin() {}, renderChatStreamHops() {}, _chatCacheWrite() {},
         applyChatSettings() {}, scrollChatToBottom() {}, _fcwScrollToBottom() {},
     });
     list.querySelector = () => null;
+    list.querySelectorAll = selector => selector.startsWith('.chat-msg') ? list.children : [];
     list.replaceChildren = (...rows) => { list.children = rows; observer(); };
-    const history = chat.slice(chat.indexOf('function _renderHistoryOffscreen('), chat.indexOf('function _chatRoomKey('));
+    const history = chat.slice(chat.indexOf('const _chatDelivery = new Map();'), chat.indexOf('function _chatRoomKey('));
     const hydrate = chat.slice(chat.indexOf('async function hydrateActiveChatHistory('), chat.indexOf('// ── Local history cache'));
     vm.runInNewContext(history + hydrate + '\nthis.hydrate = hydrateActiveChatHistory;', c);
     const pending = c.hydrate(1, { clear: true });

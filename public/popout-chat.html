@@ -12,6 +12,7 @@
     <link rel="stylesheet" href="/shared/chat-ai-mark.css">
     <link rel="stylesheet" href="/css/i18n-star.css">
     <link rel="stylesheet" href="/css/cosmetics.css">
+    <link rel="stylesheet" href="/css/features/money.css">
     <link rel="stylesheet" href="/css/popout-guests.css">
     <style>
         html, body { height: 100%; margin: 0; overflow: hidden; }
@@ -182,7 +183,7 @@
                         <span class="rewards-coin-bal"><i class="fa-solid fa-coins"></i> <span class="rewards-coin-balance">0</span></span>
                     </div>
                     <div class="rewards-grid ch-rewards-grid">
-                        <p class="muted">No rewards configured for this channel</p>
+                        <p class="rewards-empty">No rewards on this channel yet</p>
                     </div>
                 </div>
             </div>
@@ -220,6 +221,7 @@
     <!-- chat-core.js (the settings, toast, the floating button) comes before chat.js, as on the main page. -->
     <script src="/js/chat-core.js"></script>
     <script src="/shared/chat-ai-mark-client.js"></script>
+    <script src="/js/deploy-news.js"></script>
     <script src="/js/chat.js"></script>
     <script src="/js/chat-autocomplete.js"></script>
     <script src="/js/popout-guests.js"></script>
@@ -234,6 +236,8 @@
     let channelName = null;       // streamer username
     let channelUserId = null;     // resolved streamer user id
     let pinnedStreamId = null;    // requested stream id (only honored while it's live)
+    // The slot's name (?slot=), from a page at /@name/<slot>: a named unlisted stream is found by it only, not by its number.
+    const pinnedSlot = String(params.get('slot') || '').slice(0, 80) || null;
     let activeStreamId = null;    // stream id the chat is currently joined to (null = channel chat)
 
     (function parseUrl() {
@@ -256,7 +260,7 @@
 
     function prettyPath() {
         if (mode !== 'channel' || !channelName) return '/popout/global';
-        return '/popout/' + encodeURIComponent(channelName) + (activeStreamId ? '/' + activeStreamId : '');
+        return '/popout/' + encodeURIComponent(channelName) + (activeStreamId ? '/' + activeStreamId : '') + (pinnedSlot ? '?slot=' + encodeURIComponent(pinnedSlot) : '');
     }
     // Keep the address bar honest without polluting history — swaps replace, they
     // don't stack, so Back still leaves the popout instead of replaying old streams.
@@ -346,12 +350,19 @@
     }
 
     async function fetchLiveState() {
-        const r = await fetch(`/api/streams/channel/${encodeURIComponent(channelName)}/live${pinnedStreamId ? `?stream=${pinnedStreamId}` : ''}`);
+        const ask = new URLSearchParams();
+        if (pinnedStreamId) ask.set('stream', String(pinnedStreamId));
+        if (pinnedSlot) ask.set('slot', pinnedSlot);
+        // Ask for the channel's public limits until they have been applied. Ordinary
+        // status polls thereafter stay small, and never replace the active policy.
+        if (!window._channelChatLimits) ask.set('chatLimits', '1');
+        const r = await fetch(`/api/streams/channel/${encodeURIComponent(channelName)}/live${ask.toString() ? `?${ask}` : ''}`);
         if (!r.ok) throw new Error('channel lookup failed');
         const data = await r.json();
         if (data.channel) {
             channelUserId = data.channel.user_id || channelUserId;
             channelName = data.channel.username || channelName;
+            if (data.channel.chat_limits) applyChatLimits(data.channel.chat_limits);
         }
         return data.streams || [];
     }
@@ -397,7 +408,7 @@
             try {
                 // Legacy ?stream=<id> URLs carry no username — resolve it from the stream.
                 if (!channelName && pinnedStreamId) {
-                    const r = await fetch(`/api/streams/${pinnedStreamId}`);
+                    const r = await fetch(`/api/streams/${pinnedStreamId}${pinnedSlot ? `?slot=${encodeURIComponent(pinnedSlot)}` : ''}`);
                     if (r.ok) {
                         const s = await r.json();
                         channelName = s.username || (s.stream && s.stream.username) || null;

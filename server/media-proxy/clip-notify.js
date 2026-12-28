@@ -7,10 +7,18 @@
  * clip); this sweeper fires the chat message once per clip. Titling a clip
  * within the grace window bumps clip_notify_at so it fires on the next tick.
  * Per-slot opt-out: managed_streams.slot_clip_notify_enabled.
+ *
+ * Not said: a clip of an unlisted slot (unlisted.js: no line in chat), or one that is not public for everyone
+ * (lookups.isPublic, the rule of every public list: its share audience as well as its visibility, so one shared with
+ * named people only or made unlisted is not said). Both are asked here, not only when the line is scheduled
+ * (outcomes.js clip.ready): the slot can be made unlisted or the clip private during the grace and the title wait, and
+ * both are asked again right before each attempt Chat's delivery makes (its retries run for minutes). A read of the
+ * slot that fails counts as unlisted, a clip that cannot be read now as not public: that attempt sends nothing.
  */
 'use strict';
 const db = require('../db/database');
 const media = require('../media-client');
+const { isPublic } = require('./lookups');
 
 const GRACE_SECONDS = 60;
 const SWEEP_INTERVAL_MS = 15000;
@@ -27,12 +35,33 @@ async function bumpClipNotifyNow(clipId) {
     try { await db.bumpClipNotifyNowState(clipId); } catch { /* best-effort */ }
 }
 
+/** true / false, or null when the read failed (then nothing is said this time). */
+async function _unlisted(streamId) {
+    try { return Boolean(await db.isStreamUnlisted(streamId)); } catch { return null; }
+}
+
+/** Right before each attempt Chat's delivery makes: the slot still listed, the clip still public. Throws to withdraw. */
+function _stillShown(clipId, streamId) {
+    return async (body) => {
+        if (await _unlisted(streamId) !== false) throw new Error('the slot is unlisted now, or its read failed');
+        let fresh = null;
+        try { fresh = await media.getClip(clipId); } catch { /* counts as not public */ }
+        if (!isPublic(fresh)) throw new Error('the clip is not public now, or its read failed');
+        return body;
+    };
+}
+
 async function _sendOne(clipId) {
     let clip = null;
     try { clip = await media.getClip(clipId); } catch { /* Media hiccup — retry next sweep */ }
     if (!clip) return; // keep pending; a deleted clip 404s forever → mark below
 
     const streamId = clip.stream_id || null;
+    if (streamId) {
+        const unlisted = await _unlisted(streamId);
+        if (unlisted === null) return;   // the read failed: nothing said now, asked again next sweep
+        if (unlisted) { await db.markClipNotifiedState(clipId); return; }
+    }
     const srcStream = streamId ? await db.getStreamById(streamId) : null;
     // Only announce clips of a CURRENTLY-LIVE stream — that's when there's an audience. Decided before waiting for the
     // cut, so a clip that never becomes ready (a trim whose cut failed for good) stops being asked about once its
@@ -41,7 +70,7 @@ async function _sendOne(clipId) {
     // Still being cut (a trim from the clip editor makes the clip processing until its new cut is in): wait for it, so
     // the line carries the trimmed clip's length and thumbnail.
     if (clip.status && !['ready', 'done', 'ok'].includes(String(clip.status))) return;
-    if (clip.visibility === 'private') { await db.markClipNotifiedState(clipId); return; }
+    if (!isPublic(clip)) { await db.markClipNotifiedState(clipId); return; }
     if (srcStream.managed_stream_id) {
         try {
             const ms = await db.get('SELECT slot_clip_notify_enabled FROM managed_streams WHERE id = ?', [srcStream.managed_stream_id]);
@@ -75,8 +104,10 @@ async function _sendOne(clipId) {
     };
     try {
         const delivery = require('../chat/chat-delivery');
-        // Chat persists and shows the line (one key per clip, so a re-announce cannot post twice).
-        await delivery.message({ ...line, key: `clip:${clipId}` });
+        // Chat persists and shows the line (one key per clip, so a re-announce cannot post twice). The title wait and
+        // the reads above take time, and Chat's retries minutes: each attempt, the first too, asks the slot and the clip
+        // again right before it leaves (_stillShown); a withdrawn one is marked below and never said.
+        await delivery.message({ ...line, key: `clip:${clipId}` }, { prepare: _stillShown(clipId, streamId) });
     } catch (e) {
         console.warn('[ClipNotify] send failed:', e.message);
     }

@@ -20,6 +20,7 @@ const media = require('../media-client');
 const pastesClient = require('../pastes-client');
 
 const TIMEOUT_MS = 5000;
+const AI_SOURCE_WAIT_MS = 1500;   // topContentRanges: the most an AI clip's recording lookup may take (then: no AI clip)
 const rowsOf = (r, key) => (r && Array.isArray(r[key]) ? r[key] : (Array.isArray(r) ? r : []));
 const totalOf = (r, rows) => (r && Number.isFinite(Number(r.total)) ? Number(r.total) : rows.length);
 
@@ -288,10 +289,13 @@ async function vodsForManagedStream(managedStreamId) {
  * A streamer's finished VODs, newest first, with Live's AI text (ai_overview, ai_transcript) laid
  * over Media's row. includePrivate is for staff tools only.
  */
-async function userVods(userId, { includePrivate = false, limit = 20 } = {}) {
-    let rows;
-    try { rows = rowsOf(await media.listVods({ user_id: userId, include_private: includePrivate ? 1 : undefined, limit }, { timeoutMs: TIMEOUT_MS, whole: true }), 'vods'); }
-    catch { return []; }
+async function userVods(userId, { includePrivate = false, limit = 20, orNull = false } = {}) {
+    let out;
+    try { out = await media.listVods({ user_id: userId, include_private: includePrivate ? 1 : undefined, limit }, { timeoutMs: TIMEOUT_MS, whole: true }); }
+    catch { return orNull ? null : []; }   // orNull: for a caller that must tell a failed read from an empty list
+    // A 200 whose body never came (or was not a list) is a failed read too, not "no recordings" (2026-12-24 review).
+    const rows = out && Array.isArray(out.vods) ? out.vods : (Array.isArray(out) ? out : null);
+    if (!rows) return orNull ? null : [];
     const keep = rows.filter((v) => finished(v) && (includePrivate || isPublic(v)));
     return Promise.all(keep.map(async (v) => withAiState(v, await aiState(db.getVodAiState, v.id))));
 }
@@ -365,8 +369,10 @@ async function refreshStreamClipCount(streamId) {
  * offline screen's cycler). Media lists have no date filter, so the week and month are cut from the
  * newest 100 VODs and clips (more than 100 in a month loses only that month's oldest), and all time
  * also asks Media for its most-viewed. The streamer's name rides along on each row as it used to.
+ * An AI clip is a candidate only while the recording it was cut from is public (recording-shown.js); when Media does not
+ * say, no AI clip is (`track.partial` is set, so the caller keeps the answer briefly).
  */
-async function topContentRanges(user) {
+async function topContentRanges(user, { track = null } = {}) {
     const ask = (fn, query) => fn(query, { timeoutMs: TIMEOUT_MS }).then((r) => r, () => null);
     const [vNew, vTop, cNew, cTop] = await Promise.all([
         ask(media.listVods, { user_id: user.id, order: 'newest', limit: 100 }),
@@ -380,13 +386,16 @@ async function topContentRanges(user) {
             .sort((a, b) => (Number(b.view_count) || 0) - (Number(a.view_count) || 0) || ts(b.created_at) - ts(a.created_at))[0];
         return best ? { ...best, ...who } : null;
     };
-    const vods = rowsOf(vNew, 'vods'), clips = rowsOf(cNew, 'clips');
+    const vods = rowsOf(vNew, 'vods');
+    // Lazy: recording-shown.js requires this file.
+    const shownClips = (rows) => require('./recording-shown').clipsShown(rows.filter((r) => r && isPublic(r) && finished(r)), { waitMs: AI_SOURCE_WAIT_MS, track });
+    const [clips, clipsTop] = await Promise.all([shownClips(rowsOf(cNew, 'clips')), shownClips(rowsOf(cTop, 'clips'))]);
     const week = Date.now() - 7 * 86400_000;
     const month = (() => { const d = new Date(); d.setUTCMonth(d.getUTCMonth() - 1); return d.getTime(); })();
     return {
         week: { vod: top(vods, week), clip: top(clips, week) },
         month: { vod: top(vods, month), clip: top(clips, month) },
-        all: { vod: top([...rowsOf(vTop, 'vods'), ...vods], null), clip: top([...rowsOf(cTop, 'clips'), ...clips], null) },
+        all: { vod: top([...rowsOf(vTop, 'vods'), ...vods], null), clip: top([...clipsTop, ...clips], null) },
     };
 }
 
@@ -398,6 +407,9 @@ async function _listUserPastes(user, { limit = 30, offset = 0, type, hidden = fa
     // or staff (X-OV-Staff): Live says which, after its own check of the caller.
     const act = hidden === 'owner' ? { liveUserId: user.id } : (hidden === 'staff' ? { staff: true } : {});
     const out = await pastesClient.request('GET', '', { query: { username: user.username, include_unlisted: hidden ? 1 : undefined, type, limit, offset }, act, timeoutMs: TIMEOUT_MS });
+    // The client answers null when the body read failed after a 200 (a timeout mid-body): that is a failure, not an empty
+    // list (2026-12-24 review: it emptied the overview of a streamer whose only public source was a paste).
+    if (!(out && Array.isArray(out.pastes)) && !Array.isArray(out)) throw new Error('Community answered without a list');
     let pastes = rowsOf(out, 'pastes');
     if (!hidden) pastes = pastes.filter((p) => p && p.visibility === 'public');
     return { pastes, total: totalOf(out, pastes) };
@@ -430,6 +442,58 @@ async function userPastesForAi(user, limit = 30) {
         ai_summary: p.ai_summary || null, ai_tags: p.ai_tags || null, ai_analyzed_at: p.ai_analyzed_at || null,
         created_at: p.created_at,
     }));
+}
+
+/**
+ * A streamer's public pastes with their AI fields and the stream or recording each came from (an AI note names its
+ * stream, or its recording in metadata.vod_id): what the overview everybody reads may be written from. null when
+ * Community did not answer (a timeout is not "no pastes": the overview job must not clear a saved overview on it).
+ */
+async function publicPastesForAi(user, limit = 30, { unchecked, pages = 8 } = {}) {
+    if (!user || !user.id || !user.username) return [];
+    // Community answers one page and its total: the rest are asked for too (2026-12-24 review: the only summarized paste was
+    // the 26th, the job saw 25, and a page it had not read counted as "nothing public"). Any page left unread, whatever
+    // the cap or an empty page says, sets unchecked.partial so the caller keeps what it saved.
+    // A total that changes between pages means the list moved under the reads: a paste deleted on page one slides the next
+    // one onto it, the offset skips it, and the paste read before the delete still counts (review of 2bf40656, point 2).
+    // That read is not complete either, whatever the counts say.
+    // A delete and another paste made public between two pages leave the total as it was and still skip one (review of
+    // a8f6c8c1, point 3): no single read of several pages can tell. `unchecked.pages` and `unchecked.read` (each paste as
+    // read, in order, with whether it has a summary) let a caller about to clear read again and compare (sameRead).
+    const seen = new Map();
+    let total = 0, firstTotal = null, moved = false, asked = 0;
+    try {
+        for (let page = 0, offset = 0; page < Math.max(1, pages); page++) {
+            asked++;
+            const got = await _listUserPastes(user, { limit, offset });
+            total = got.total;
+            if (firstTotal === null) firstTotal = total;
+            else if (total !== firstTotal) moved = true;
+            for (const p of got.pastes) if (p && !seen.has(p.id)) seen.set(p.id, p);
+            offset += got.pastes.length;
+            if (!got.pastes.length || seen.size >= total) break;
+        }
+    } catch { return null; }
+    if ((moved || seen.size < total) && unchecked) unchecked.partial = true;
+    const pastes = [...seen.values()];
+    if (unchecked) { unchecked.pages = asked; unchecked.read = pastes.map((p) => `${p.id}:${p.visibility}:${p.ai_summary ? 1 : 0}`); }
+    return pastes.filter((p) => p && p.visibility === 'public').map((p) => {
+        let m = p.metadata;
+        if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }
+        if (!m || typeof m !== 'object') m = {};
+        const vodLink = /(?:^|\/)vod\/(\d+)/.exec(String(m.vod_link || ''));
+        return {
+            id: p.id, slug: p.slug, type: p.type, title: p.title,
+            ai_summary: p.ai_summary || null, ai_tags: p.ai_tags || null, created_at: p.created_at,
+            stream_id: Number(p.stream_id || m.stream_id) || null, vod_id: Number(m.vod_id || (vodLink && vodLink[1])) || null,
+        };
+    });
+}
+
+/** Two reads of publicPastesForAi (their `unchecked` states) found the same pastes in the same order, each as summarized. */
+function sameRead(a, b) {
+    const x = a && a.read, y = b && b.read;
+    return Array.isArray(x) && Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i]);
 }
 
 /** The person's avatar uploads: their screenshot pastes tagged metadata.kind = 'avatar'. */
@@ -503,10 +567,10 @@ function _resetCaches() {
 }
 
 module.exports = {
-    isPublic,
+    isPublic, finished,
     publicPartsForStreams, publicVodsForStreams, attachPublicVods, publicVodIdsByStream, vodsForManagedStream, userVods, vodCounts,
     userClips, countClipsTaken, streamClips, clipStartTimes, refreshStreamClipCount, topContentRanges,
-    userPastes, countUserPastes, userPastesForAi, avatarPastes,
+    userPastes, countUserPastes, userPastesForAi, publicPastesForAi, sameRead, avatarPastes,
     siteMediaStats, sitePasteStats, withArchiveStats,
     _resetCaches,
 };

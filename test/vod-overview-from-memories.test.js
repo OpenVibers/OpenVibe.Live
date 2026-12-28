@@ -36,7 +36,8 @@ stub('server/ai/media-analysis', {
     analyzeMedia: async (src, o) => { analysed.push([src, o.ref && o.ref.id]); return { overview: 'Made from the picture and sound.', transcript: '' }; },
     extractAnchors: async () => [],
 });
-stub('server/media-client', { playbackUrl: async () => 'https://openvibe.media/v/vod-9.mp4', signedMediaUrl: async () => ({ url: 'https://openvibe.media/v/vod-9.mp4?sig=x' }) });
+// Media says the recording is public now: its pictures may go (server/ai/frame-visibility.js).
+stub('server/media-client', { getVod: async (id) => ({ id, visibility: 'public' }), playbackUrl: async () => 'https://openvibe.media/v/vod-9.mp4', signedMediaUrl: async () => ({ url: 'https://openvibe.media/v/vod-9.mp4?sig=x' }) });
 
 const ai = require('../server/ai/ai-analysis');
 

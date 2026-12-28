@@ -177,8 +177,11 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
             <label style="display:block;font-size:0.78rem;opacity:0.7;margin:6px 0 2px">End</label>
             <input type="range" id="clip-trim-end" min="0" max="${dur}" step="0.1" value="${dur}" style="width:100%">
         </div>
-        <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
-               maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
+        <div style="position:relative;margin:10px 0 14px">
+            <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
+                   maxlength="200" style="width:100%;box-sizing:border-box;font-size:1rem;padding:10px 52px 10px 12px;height:44px">
+            <button type="button" id="clip-trim-ai" aria-label="Improve title with AI" title="Improve title with AI" style="position:absolute;right:4px;top:50%;transform:translateY(-50%);width:44px;height:44px;display:flex;align-items:center;justify-content:center;border:0;background:transparent;cursor:pointer;border-radius:10px;color:var(--ov-accent-text,#7dd3fc);font-size:1.05rem"><i class="fa-solid fa-wand-magic-sparkles"></i></button>
+        </div>
         <div id="clip-trim-actions" style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
             <button id="clip-trim-delete" type="button" class="btn btn-outline" style="min-height:44px;margin-right:auto;color:var(--danger-text,var(--danger))"><i class="fa-solid fa-trash"></i> Delete</button>
             <button id="clip-trim-skip" class="btn btn-outline" style="min-height:44px">Skip</button>
@@ -203,6 +206,8 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
     const titleInput = modal.querySelector('#clip-trim-title');
     const saveBtn = modal.querySelector('#clip-trim-save');
     const skipBtn = modal.querySelector('#clip-trim-skip');
+    const aiBtn = modal.querySelector('#clip-trim-ai');
+    const aiIcon = aiBtn.innerHTML;
     const deleteBtn = modal.querySelector('#clip-trim-delete');
     const actionsRow = modal.querySelector('#clip-trim-actions'), askRow = modal.querySelector('#clip-trim-ask');
     const keepBtn = modal.querySelector('#clip-trim-keep'), yesBtn = modal.querySelector('#clip-trim-delete-yes');
@@ -246,10 +251,20 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
     // Save moved the clip on (rebase): its ranges and title are then the saved clip's, not what it was opened with.
     const mine = () => _clipAccount() === owner;
     let closed = false, rebasing = false;
+    // The AI title assist in flight (an AbortController) and the person's own words before its answer landed (Escape
+    // puts them back). Closing, saving, deleting, a rebase or another account all end it without a word.
+    let aiRequest = null, aiSnapshot = null;
+    const cancelAssist = () => {
+        aiRequest?.abort();
+        aiRequest = null;
+        aiBtn.innerHTML = aiIcon;
+    };
     const close = () => {
         closed = true;
+        cancelAssist();
         work.views.delete(sync);
         window.removeEventListener('openvibe-auth-changed', sync);
+        document.removeEventListener('keydown', onDocKey);
         try { video.pause(); } catch {}
         overlay.remove();
     };
@@ -258,6 +273,8 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
         if (work.gone || !mine()) return close();
         if (base !== work.rev && !rebasing && !work.busy) rebase();
         saveBtn.disabled = deleteBtn.disabled = yesBtn.disabled = !!work.busy || rebasing;
+        if (work.busy || rebasing) cancelAssist();
+        aiBtn.disabled = !!work.busy || rebasing || !!aiRequest;
     }
     async function rebase() {
         rebasing = true;
@@ -286,6 +303,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
         // and so would a press before this dialog has read the clip a Save moved on.
         if (work.busy || work.gone || rebasing || base !== work.rev) return;
         if (!mine()) return close();
+        cancelAssist();
         const title = titleInput.value.trim();
         work.busy = 'save';
         _clipWorkChanged(work);
@@ -364,12 +382,57 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
         else toast(`Could not confirm the clip was deleted (${error}): check your clips before pressing again`, 'warning');
     };
 
+    // The sparkle inside the field: the AI rewrites the typed words (or proposes some) from the clip's context, as the
+    // account that pressed Clip (X-OV-Expected-Account, like Save). The result stays editable; Escape puts the person's
+    // own words back (a second Escape closes). A reply applies only to the exact draft and trim it was asked for, while
+    // this dialog is open, still the initiator's, and no Save or Delete runs: anything else wins silently.
+    aiBtn.onclick = async () => {
+        if (aiRequest || work.busy || work.gone || rebasing || base !== work.rev || asking) return;
+        if (!mine()) return close();
+        const snap = { title: titleInput.value, start: startT, end: endT, rev: base };
+        const request = aiRequest = new AbortController();
+        const current = () => aiRequest === request && !closed && modal.isConnected && mine() && !work.busy && !work.gone && !rebasing
+            && base === snap.rev && titleInput.value === snap.title && startT === snap.start && endT === snap.end;
+        aiBtn.disabled = true;
+        aiBtn.innerHTML = '<span class="ov-mark" data-state="busy"></span>';
+        try {
+            const token = localStorage.getItem('token');
+            const r = await fetch(`/api/clips/${Number(clipId)}/title-assist`, {
+                method: 'POST', signal: request.signal, credentials: 'include',
+                headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), 'X-OV-Expected-Account': owner },
+                body: JSON.stringify({ title: snap.title, start: snap.start, end: snap.end }),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!current()) return;
+            if (!r.ok || !data.title) toast(data.error || 'The AI could not improve the title just now.');
+            else if (data.unchanged) toast('Kept your wording.');
+            else { aiSnapshot = snap.title; titleInput.value = data.title; titleInput.focus(); }
+        } catch { if (current()) toast('The AI could not improve the title just now.'); }
+        finally {
+            if (aiRequest === request) {
+                aiRequest = null;
+                aiBtn.innerHTML = aiIcon;
+                if (!closed) sync();
+            }
+        }
+    };
+    const onEscape = (e) => {
+        if (e.key !== 'Escape') return;
+        if (aiSnapshot !== null) { e.preventDefault(); e.stopPropagation(); titleInput.value = aiSnapshot; aiSnapshot = null; toast('Your words are back.'); }
+        else close();
+    };
+    aiBtn.onkeydown = onEscape;
+    // While the assist runs its button is disabled and focus falls to the page, so Escape is also caught at the
+    // document (busy only): restore-or-close, exactly like the field.
+    function onDocKey(e) { if (e.key === 'Escape' && aiRequest) onEscape(e); }
+    document.addEventListener('keydown', onDocKey);
+
     saveBtn.onclick = doSave;
     deleteBtn.onclick = () => ask(true);
     keepBtn.onclick = () => ask(false);
     yesBtn.onclick = doDelete;
     askRow.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); ask(false); } };
     skipBtn.onclick = close;
-    titleInput.onkeydown = (e) => { if (e.key === 'Enter' && !asking) doSave(); if (e.key === 'Escape') close(); };
+    titleInput.onkeydown = (e) => { if (e.key === 'Enter' && !asking) doSave(); else onEscape(e); };
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
 }

@@ -103,6 +103,9 @@ async function applyAudience(ownerSubject, streamIds, audience) {
     let changed = 0;
     try {
         for (const streamId of streamIds) {
+            // An episode with no share row yet (written up before the sharing system, or its registration failed)
+            // is registered with this audience; it would otherwise stop the update loop and leave the rest as they were.
+            if (await register(streamId, ownerSubject, audience)) { changed++; continue; }
             await shares.update({ subject: { type: 'user', id: ownerSubject } }, { service: SERVICE, kind: KIND, id: String(streamId) }, { audience, members: [] });
             changed++;
         }

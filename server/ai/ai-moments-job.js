@@ -20,8 +20,10 @@ const chatReads = require('../chat/chat-reads');
 const ai = require('./ai-analysis');
 const aiService = require('./ai-service');
 const media = require('../media-client');
+const frameVis = require('./frame-visibility');
 const registry = require('./moment-registry');
 const clipPolicy = require('./clip-policy');
+const lookups = require('../media-proxy/lookups');
 const dedupe = require('./clip-dedupe');
 const explicit = require('./explicit');
 const clipScore = require('./clip-score');
@@ -37,7 +39,15 @@ const SETTING = 'home_hero_moments';
 let _busy = false;
 
 async function _load() { try { return JSON.parse(await db.getState(SETTING) || '{}') || {}; } catch { return {}; } }
-async function _due() { const p = await _load(); return !p.updated_at || (Date.now() - p.updated_at) >= INTERVAL_MS; }
+/**
+ * A run is due every INTERVAL_MS, and at once while the stored set holds a moment made before freshUntil existed: no
+ * reader shows such a moment (its age is unknown), so waiting for the clock would leave the home without AI moments.
+ */
+async function _due() {
+    const p = await _load();
+    if (Array.isArray(p.moments) && p.moments.some((m) => m && !Number.isFinite(Number(m.freshUntil)))) return true;
+    return !p.updated_at || (Date.now() - p.updated_at) >= INTERVAL_MS;
+}
 
 const _ADJ = ['wild', 'epic', 'cursed', 'feral', 'unhinged', 'chaotic', 'legendary', 'peak', 'rogue', 'hazy', 'unreal', 'prime'];
 const _NOUN = ['moment', 'clip', 'frame', 'scene', 'vibe', 'snippet', 'flash', 'glimpse', 'beat', 'take'];
@@ -50,15 +60,24 @@ function _mmss(sec) { sec = Math.max(0, Math.floor(sec || 0)); const m = Math.fl
 function _cleanText(t, max) { return String(t || '').replace(/\s+/g, ' ').trim().slice(0, max || 400); }
 function _cleanTitle(t) { return String(t || '').replace(/^["'\s]+|["'\s]+$/g, '').replace(/\s+/g, ' ').slice(0, 80); }
 
-// Lift a plain description out of a value that might still be a raw JSON blob (old rows).
+// Lift a plain description out of a value that might still be a raw JSON blob (old rows). A wrapper whose description
+// is empty, null or not text says nothing: '' (it once displaced a real frame nearby, or was shown as raw JSON).
 function _deJson(desc) {
-    let s = _cleanText(desc, 2000);
-    if (/^\{.*"description"\s*:/.test(s)) {
-        const dm = s.match(/"description"\s*:\s*"((?:[^"\\]|\\.)*)"/i);
-        if (dm) { try { return JSON.parse(`"${dm[1]}"`); } catch { return dm[1]; } }
-    }
-    return s;
+    const s = _cleanText(desc, 2000);
+    if (!/^\{.*"description"\s*:/.test(s)) return s;
+    try {
+        const o = JSON.parse(s);
+        if (o && typeof o === 'object' && !Array.isArray(o)) return typeof o.description === 'string' ? _cleanText(o.description, 2000) : '';
+    } catch { /* a cut-off blob: read the field by hand */ }
+    const dm = s.match(/"description"\s*:\s*"((?:[^"\\]|\\.)*)"/i);
+    if (dm) { try { return _cleanText(JSON.parse(`"${dm[1]}"`), 2000); } catch { return _cleanText(dm[1], 2000); } }
+    return '';
 }
+// A capture's scene note as text, '' when it has none (no description, or an empty legacy wrapper).
+function _note(m) { return m ? _deJson(m.description) : ''; }
+// What a capture shows, for a moment's public description and title: its note without the " — heard: "…"" clause, raw
+// speech-to-text kept for the AI's own context (db.publicMemoryText). The explicit checks still read the whole note.
+function _seen(m) { return db.publicMemoryText(_note(m)); }
 // The title when the AI gives none. A frame caption's first clause, when it reads as a title: never cut off on a
 // dangling word ("…Speaking To"). Otherwise the stream's own title and the moment's time ("Fortnite! at 41:20").
 const DANGLING = /\s+(to|in|with|a|an|of|and|the|on|at|is|are|was|from|for|by|near|while|as|or|into|onto|its|his|her|their|inside|outside|behind|under|over|through|toward|towards|around|about|like|that|which|who|where|when|what|[\w-]+-like)$/i;
@@ -77,6 +96,31 @@ function _captionTitle(desc) {
 function _publicTitle(title, vod, offset, desc) {
     const t = _cleanTitle(title);
     return t || _fallbackTitle(vod, offset, desc);
+}
+// A moment's public title must say what its frame shows or what was said there (AI-MEDIA-03): the model's title is kept
+// only when every word of it that names something is in the observed description or in the speech around the moment;
+// otherwise the title is made from that description. The model once titled a mug on a desk "Bicycle Race Finish" (it
+// described a scene it never saw); and on a talk stream the frame is the same face all evening, so the words are the title.
+const TITLE_FILLER = new Set(('a an the of on in at to with and or but for by from into onto over under up down out off '
+    + 'is are was were be been his her their its this that these those it as just very so all some one two '
+    + 'moment moments scene stream streamer live clip highlight epic wild crazy insane peak big huge great best vibe vibes '
+    + 'time shot view look looks '
+    // telling, not naming: who speaks, and that something was told, asked or went some way
+    + 'he she they him them who what when where why how not now then after before again finally about more '
+    + 'talks talking tells telling says saying said explains explaining asks asking answers reacts reaction story rant '
+    + 'goes going gets getting got went wrong right').split(' '));
+function _stem(w) { const s = w.replace(/'s$/, '').replace(/(?:ing|ed|es|s)$/, ''); return s.length >= 3 ? s : w; }
+function _titleGrounded(title, desc, speech = '') {
+    const words = (s) => (String(s || '').toLowerCase().match(/[a-z0-9']+/g) || []).map((w) => w.replace(/'/g, ''));
+    const seen = words(`${desc || ''} ${speech || ''}`).map(_stem);
+    if (!seen.length) return false;
+    const named = words(title).filter((w) => w.length >= 3 && !TITLE_FILLER.has(w)).map(_stem);
+    if (!named.length) return false;
+    return named.every((w) => seen.some((d) => d === w || (Math.min(d.length, w.length) >= 4 && (d.startsWith(w) || w.startsWith(d)))));
+}
+function _groundedTitle(title, vod, offset, desc, speech = '') {
+    const t = _cleanTitle(title);
+    return t && _titleGrounded(t, desc, speech) ? t : _fallbackTitle(vod, offset, desc);
 }
 function _fallbackTitle(vod, offset, desc) {
     const fromCaption = desc ? _captionTitle(desc) : null;
@@ -151,8 +195,17 @@ function _sample(arr, max) {
     for (let i = 0; i < max; i++) out.push(arr[Math.floor(i * step)]);
     return out;
 }
+// A row's second, or null when it has none: a NULL or empty offset is not second 0 (a genuine 0 is).
+function _sec(v) {
+    if (v == null || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+}
 async function _momentContext(streamId, vodId) {
-    const memories = _sample((await db.getStreamMemories(streamId) || []).filter(m => m.description), 45);
+    // `frames`: every described capture with a real second, for the note of the frame at a chosen second (the sample
+    // has gaps of minutes).
+    const frames = (await db.getStreamMemories(streamId) || []).filter(m => _note(m) && _sec(m.offset_seconds) != null);
+    const memories = _sample(frames, 45);
     // The picker reads a sample spread over the stream; the evidence at the chosen second reads everything near it.
     const said = await db.getStreamTranscriptSegments(streamId) || [];
     const transcript = _sample(said, 60);
@@ -185,13 +238,14 @@ async function _momentContext(streamId, vodId) {
     // A sound the stream hears all evening (a shooter's gunfire) is its background, not a moment: only the rare ones
     // count as evidence or as a place to cut (clip-score.rareSounds).
     const notable = clipScore.rareSounds(heard, spanSec);
-    return _inPart({ memories, transcript, said, clipTimes, spikes, sounds, heard: notable, chatAvg }, vodId);
+    return _inPart({ memories, frames, transcript, said, clipTimes, spikes, sounds, heard: notable, chatAvg }, vodId);
 }
 
 /**
  * The signals above are in stream time. A VOD that is one part of a stream (its broadcaster reconnected) starts later
  * (streaming/stream-history.js): its moments are picked from the signals inside it, moved to its own time. Clip times are
- * the VOD's own already. A VOD with no part on record keeps the stream's times, as before.
+ * the VOD's own already. A VOD with no part on record keeps the stream's times, as before. The picker's samples of
+ * scene notes and speech are drawn from the part's own rows: the stream-wide sample can skip every row of a short part.
  */
 async function _inPart(ctx, vodId) {
     const history = require('../streaming/stream-history');
@@ -200,19 +254,39 @@ async function _inPart(ctx, vodId) {
     const len = part.end != null ? part.end - part.at : Infinity;
     const inside = (t) => Number.isFinite(t) && t >= part.at && t - part.at <= len;
     const move = (t) => Math.round((t - part.at) * 10) / 10;
+    const frames = (ctx.frames || ctx.memories || []).filter(m => _note(m) && inside(_sec(m.offset_seconds))).map(m => ({ ...m, offset_seconds: move(_sec(m.offset_seconds)) }));
+    const said = (ctx.said || ctx.transcript || []).filter(t => inside(Number(t.start) || 0)).map(t => ({ ...t, start: move(Number(t.start) || 0), end: t.end == null ? null : move(Number(t.end)) }));
     return {
         ...ctx,
-        memories: ctx.memories.filter(m => inside(Number(m.offset_seconds) || 0)).map(m => ({ ...m, offset_seconds: move(Number(m.offset_seconds) || 0) })),
-        transcript: ctx.transcript.filter(t => inside(Number(t.start) || 0)).map(t => ({ ...t, start: move(Number(t.start) || 0), end: t.end == null ? null : move(Number(t.end)) })),
-        said: (ctx.said || []).filter(t => inside(Number(t.start) || 0)).map(t => ({ ...t, start: move(Number(t.start) || 0), end: t.end == null ? null : move(Number(t.end)) })),
+        memories: _sample(frames, 45),
+        frames,
+        transcript: _sample(said, 60),
+        said,
         spikes: ctx.spikes.filter(sp => inside(Number(sp.offset))).map(sp => ({ ...sp, offset: move(Number(sp.offset)) })),
         sounds: ctx.sounds.filter(e => inside(Number(e.start_sec))).map(e => ({ ...e, start_sec: move(Number(e.start_sec)), end_sec: e.end_sec == null ? null : move(Number(e.end_sec)) })),
         heard: (ctx.heard || []).filter(e => inside(Number(e.start_sec))).map(e => ({ ...e, start_sec: move(Number(e.start_sec)), end_sec: e.end_sec == null ? null : move(Number(e.end_sec)) })),
     };
 }
-function _nearestMemory(memories, offset) {
-    let best = null, bestD = Infinity;
-    for (const m of memories) { const d = Math.abs((m.offset_seconds || 0) - offset); if (d < bestD) { bestD = d; best = m; } }
+/**
+ * The captured frame a moment at `offset` is described by (AI-MEDIA-03): the nearest one with a description (an empty
+ * legacy wrapper has none) and a real second, at most NEAR_FRAME_SEC away (the boundary counts), the earlier one on a
+ * tie whatever the order. None that near is null: a scene minutes away once gave a moment's picture another scene's
+ * description, tags and explicit check.
+ * 90 s covers the default 120 s capture interval plus the job's 30 s poll.
+ */
+const NEAR_FRAME_SEC = 90;
+function _nearestMemory(memories, offset, maxGap = NEAR_FRAME_SEC) {
+    const at = Number(offset);
+    if (!Number.isFinite(at)) return null;
+    let best = null, bestD = Infinity, bestT = Infinity;
+    for (const m of memories || []) {
+        if (!_note(m)) continue;
+        const t = _sec(m.offset_seconds);
+        if (t == null) continue;
+        const d = Math.abs(t - at);
+        if (d > maxGap) continue;
+        if (d < bestD || (d === bestD && t < bestT)) { best = m; bestD = d; bestT = t; }
+    }
     return best;
 }
 /**
@@ -237,13 +311,18 @@ function _evidenceAt(ctx, t, pickedBy) {
 /** Transcript text around a moment, so dedupe can tell a new conversation from a repeated scene. */
 /**
  * What is known about the minute around a moment (VOD time), for the verifier (C09) to check a clip's title and
- * description against: scene notes, speech and sounds, each with its second.
+ * description against: scene notes, speech and sounds, each with its second. `chosen`, the frame the moment's
+ * description came from (up to NEAR_FRAME_SEC away, past `span`), is always among the scene notes.
  */
-function _linesNear(ctx, offset, span = 60) {
+function _linesNear(ctx, offset, span = 60, chosen = null) {
     const t = Number(offset) || 0;
     const near = (x) => Number.isFinite(x) && Math.abs(x - t) <= span;
+    let notes = (ctx.frames || ctx.memories || []).filter((m) => _note(m) && near(_sec(m.offset_seconds))).slice(0, 30);
+    if (_note(chosen) && _sec(chosen.offset_seconds) != null && !notes.includes(chosen)) {
+        notes = [...notes.slice(0, 29), chosen].sort((a, b) => _sec(a.offset_seconds) - _sec(b.offset_seconds));
+    }
     return {
-        timeline: (ctx.memories || []).filter((m) => near(Number(m.offset_seconds)) && m.description).slice(0, 30).map((m) => ({ t: Number(m.offset_seconds), text: _cleanText(_deJson(m.description), 300) })),
+        timeline: notes.map((m) => ({ t: _sec(m.offset_seconds), text: _cleanText(_note(m), 300) })),
         transcript: _rowsNear(ctx.said || ctx.transcript, t, span).map((r) => ({ t: r.start, text: _cleanText(r.text, 300) })),
         sounds: (ctx.heard || ctx.sounds || []).filter((e) => near(Number(e.start_sec)) && e.label).slice(0, 30).map((e) => ({ t: Number(e.start_sec), label: _cleanText(e.label, 80) })),
     };
@@ -276,7 +355,7 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
     const peopleClipped = flavor === 'clip' ? ctx.clipTimes : [];
     const avoidList = [...new Set([...(avoid || []), ...peopleClipped, ...await registry.usedOffsets(vod.vod_id, vod.stream_id)])].sort((a, b) => a - b);
     const farFromUsed = (t) => avoidList.every(a => Math.abs(a - t) >= registry.GAP_SEC);
-    if (!ctx.memories.length && !ctx.transcript.length) return null;
+    if (!ctx.memories.length && !ctx.transcript.length && !(ctx.frames || []).length && !(ctx.said || []).length) return null;
     const clamp = (t) => Math.max(1, Math.min(Math.floor(t || 0), dur > 3 ? dur - 2 : (t || 0)));
 
     if (await _aiOn()) {
@@ -306,9 +385,15 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
             if (!isNaN(t)) {
                 t = clamp(t);
                 if (!farFromUsed(t)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: pick at ${_mmss(t)} is next to a used moment — trying the objective signals instead`); throw new Error('near used'); }
-                const near = _nearestMemory(ctx.memories, t);
-                const result = { offset: t, title: _publicTitle(j.title, vod, t, j.desc), desc: _cleanText(_deJson(j.desc), 400) || (near && _deJson(near.description)) || '', speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
-                if (explicit.isExplicit(j.desc, j.title, near && near.description, result.desc)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: the pick at ${_mmss(t)} shows sexual content — no moment from it`); return null; }
+                // The moment is described by what was captured near it, never by the model's own words for the scene: a
+                // pick with no frame within NEAR_FRAME_SEC has nothing observed to show, so the signals pick instead.
+                const near = _nearestMemory(ctx.frames || ctx.memories, t);
+                if (!near) { console.log(`[AI-Moments] VOD ${vod.vod_id}: no frame was captured near the pick at ${_mmss(t)} — trying the objective signals instead`); if (explicit.isExplicit(j.desc, j.title)) return null; throw new Error('no frame'); }
+                // The title too: the model's words for a scene it did not see never headline the frame.
+                const seen = _seen(near);
+                const result = { offset: t, title: _groundedTitle(j.title, vod, t, seen, _speechNear(ctx.said || ctx.transcript, t)), desc: _cleanText(seen, 400), speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
+                // The title it would be posted under too: one not backed by the frame is the stream's own title at worst.
+                if (explicit.isExplicit(j.desc, j.title, near && near.description, result.desc, result.title)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: the pick at ${_mmss(t)} shows sexual content — no moment from it`); return null; }
                 return _isEmptyScene(result.desc) ? null : result;
             }
         } catch { /* fall through to signal-based pick */ }
@@ -323,14 +408,20 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
         ...(flavor === 'clip' ? [] : ctx.clipTimes.map(t => ({ t, w: 3, by: 'people' }))),   // where people clipped
         ...ctx.spikes.map(s => ({ t: s.offset, w: 2, by: 'chat' })),                         // busiest chat moments
         ...strongSounds.map(e => ({ t: Number(e.start_sec) || 0, w: 2, by: 'sound' })),     // laughter, a crowd, a bang
-        ...(flavor === 'clip' ? [] : ctx.memories.slice().sort((a, b) => String(b.description).length - String(a.description).length).slice(0, 8).map(m => ({ t: m.offset_seconds || 0, w: 1, by: 'scene' }))), // richest scene notes
+        ...(flavor === 'clip' ? [] : ctx.memories.slice().sort((a, b) => _note(b).length - _note(a).length).slice(0, 8).map(m => ({ t: m.offset_seconds || 0, w: 1, by: 'scene' }))), // richest scene notes
     ].filter(c => farFromUsed(clamp(c.t))).sort((a, b) => b.w - a.w);
-    if (!candidates.length) return null;
-    let offset = clamp(candidates[0].t);
-    const near = _nearestMemory(ctx.memories, offset);
-    const desc = near ? _deJson(near.description) : '';
-    if (near && explicit.isExplicit(near.description)) return null;   // never a moment of sexual content (server/ai/explicit.js)
-    return _isEmptyScene(desc) ? null : { offset, title: _fallbackTitle(vod, offset, desc), desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, candidates[0].by) };
+    // The strongest candidate with a frame captured near it: one with none would borrow another scene's description.
+    for (const c of candidates) {
+        const offset = clamp(c.t);
+        const near = _nearestMemory(ctx.frames || ctx.memories, offset);
+        if (!near) continue;
+        const desc = _seen(near);
+        const title = _fallbackTitle(vod, offset, desc);
+        // Never a moment of sexual content, in its frame's note or in the title it is posted under (server/ai/explicit.js).
+        if (explicit.isExplicit(near.description, title)) return null;
+        return _isEmptyScene(desc) ? null : { offset, title, desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, c.by) };
+    }
+    return null;
 }
 // True when a description says the frame is essentially empty — black/dark/loading/blank — so we
 // never turn "nothing" into a clip or paste.
@@ -338,6 +429,20 @@ function _isEmptyScene(text) {
     const t = String(text || '').toLowerCase();
     if (!t) return true;
     return /(black screen|dark screen|extremely dark|mostly (black|dark)|entirely (dark|black)|screen is (black|dark|blank)|blank (screen|frame)|no visible (content|activity)|almost no (visible|content|activity)|nothing (is )?(visible|happening)|no (content|activity)|loading screen|(brb|be right back|starting soon|intro) (screen|card|slate)|offline)/.test(t);
+}
+/**
+ * The moment after the vision pass of its extracted frame: a real description of the frame replaces the note's, with
+ * its tags, and the title is grounded again in it (a title kept from the note may not say what this frame shows).
+ * `sexual`: the title or description it would now be posted under says sex acts or porn (server/ai/explicit.js); a
+ * regrounded title can be the stream's own title, which no earlier check read.
+ */
+function _seenInFrame({ desc, tags, title }, vis, vod, offset, speech = '') {
+    let out = { desc, tags, title };
+    if (vis && vis.description && vis.description.length > 25) {
+        const seen = _cleanText(vis.description, 500);
+        out = { desc: seen, tags: Array.isArray(vis.tags) && vis.tags.length ? vis.tags.slice(0, 8) : tags, title: _groundedTitle(title, vod, offset, seen, speech) };
+    }
+    return { ...out, sexual: explicit.isExplicit(out.desc, out.title) };
 }
 function _memTags(m) {
     if (!m) return [];
@@ -368,33 +473,53 @@ function _dedupePastes() { /* moved to Media — sig-dedup happens pre-post */ }
 // stream memories, filtered by the shared freshness policy (clip-policy.js): footage from the
 // last 48h normally; the archive only after 72h of site quietness, one archival clip per UTC day.
 // Media down → an empty pool (and never "quiet": an outage does not open the archive).
+let _poolAnswered = false;   // the last pool was built from a real list (an outage or a malformed answer judges nothing)
+
+/** Media's VOD list, or null when the answer is not a list: an unknown answer is not "no VODs". */
+function _listed(r) { return Array.isArray(r) ? r : (r && Array.isArray(r.vods) ? r.vods : null); }
+/** A VOD the home may show: listed for everyone and finished (media-proxy/lookups.js isPublic). */
+function _eligible(v) { return !!v && typeof v === 'object' && lookups.isPublic(v) && !v.is_recording && !v.clips_only; }
+/**
+ * Whether a VOD is its channel's newest eligible one, the only kind a quiet channel's archive exception allows: the first
+ * eligible VOD in Media's newest-first list for that channel, or another part of the same stream. A newer VOD that is
+ * private or unfinished does not count; a newer eligible one does, whichever stream it came from. No known newest VOD
+ * is not "newest". (Whether the channel is quiet comes from Live's streams: a channel live now is not.)
+ */
+function _channelNewest(v, { newestVod = null } = {}) {
+    if (!v || !newestVod) return false;
+    const sid = v.stream_id != null ? Number(v.stream_id) : null;
+    return Number(v.id) === Number(newestVod.id) || (sid != null && newestVod.stream_id != null && sid === Number(newestVod.stream_id));
+}
+
 async function _momentPool(limit) {
+    _poolAnswered = false;
     try {
         const now = Date.now();
-        const r = await media.listVods({ limit: Math.max(24, limit * 2), order: 'newest' });
-        const all = r?.vods || (Array.isArray(r) ? r : []);
+        const all = _listed(await media.listVods({ limit: Math.max(24, limit * 2), order: 'newest' }));
+        if (!all) return [];   // not a list: unknown, and nothing is judged on it
         const history = require('../streaming/stream-history');
         const site = clipPolicy.siteStatus({ now, ...await clipPolicy.siteActivity(db, { now }), upstreamHealthy: true });
         let clipLog = [];
         try { const l = JSON.parse(await db.getState('auto_clip_log') || '[]'); if (Array.isArray(l)) clipLog = l; } catch { /* */ }
-        // The newest listed VOD per channel gives us the row (for `newest`), but the channel's
+        // The newest eligible listed VOD per channel gives us the row (for `newest`), but the channel's
         // latest ACTIVITY comes from Live's streams: a channel can be live right now without a new
         // VOD, and that live stream must keep it out of the quiet/archive exception.
         const firstByUser = new Map();
-        for (const v of all) if (v.user_id != null && !firstByUser.has(v.user_id)) firstByUser.set(v.user_id, v);
+        for (const v of all) if (_eligible(v) && v.user_id != null && !firstByUser.has(v.user_id)) firstByUser.set(v.user_id, v);
         const channelByUser = new Map();
         for (const [userId, first] of firstByUser) {
             const latest = await clipPolicy.latestStreamForUser(db, userId);
             const lastAt = clipPolicy.streamActivityAt(latest, now);
             channelByUser.set(userId, {
                 quiet: clipPolicy.channelStatus({ now, lastStreamAt: lastAt }).quiet,
-                stream_id: latest ? latest.id : null, vod_id: first.id,
+                newestVod: first,
             });
         }
         const anyQuiet = site.quiet || [...channelByUser.values()].some((c) => c.quiet);
         const archivalAllowed = anyQuiet && clipPolicy.archiveAllowed(clipLog, now);
         const rows = [];
         for (const v of all) {
+            if (!_eligible(v)) continue;
             try { if (!await db.isAiDerivationEnabled(v.user_id)) continue; } catch { /* opt-out unreadable: keep it */ }
             let stream = null, part = null;
             if (v.stream_id) {
@@ -402,62 +527,227 @@ async function _momentPool(limit) {
                 try { part = await history.partForVod(v.id); } catch { /* no part row */ }
             }
             const ch = channelByUser.get(v.user_id);
-            const channel = ch ? { quiet: ch.quiet, newest: ch.stream_id ? v.stream_id === ch.stream_id : v.id === ch.vod_id } : null;
+            const channel = ch ? { quiet: ch.quiet, newest: _channelNewest(v, ch) } : null;
             const verdict = clipPolicy.classifySource({ vod: v, stream, part, now, site, channel });
             if (!verdict.ok || (verdict.archival && !archivalAllowed)) continue;
-            rows.push({ ...v, archival: verdict.archival, captured_at: verdict.capturedAt, age_hours: verdict.ageHours, peak_viewers: stream ? stream.peak_viewers : 0 });
+            rows.push({ ...v, archival: verdict.archival, captured_at: verdict.capturedAt, ended_at: verdict.endedAt, age_hours: verdict.ageHours, peak_viewers: stream ? stream.peak_viewers : 0 });
             if (rows.length >= limit) break;
         }
-        if (rows.length) {
-            return (await Promise.all(rows.map(async (v) => {
-                const state = (db.getVodAiState && await db.getVodAiState(v.id)) || {};
-                // Media's list names the owner by id only: the moment's footer and title name them by username
-                // (pastes read "@null's stream" without it).
-                let username = v.username || null;
-                if (!username && v.user_id) { try { username = (await db.getUserById(v.user_id))?.username || null; } catch { /* */ } }
-                let memory_count = 0;
-                if (v.stream_id) {
-                    try { memory_count = (await db.get('SELECT COUNT(*) AS c FROM stream_memories WHERE stream_id = ?', [v.stream_id]))?.c || 0; } catch { /* */ }
-                }
-                return {
-                    vod_id: v.id, stream_id: v.stream_id || null, user_id: v.user_id || null,
-                    username, title: v.title || '',
-                    ai_overview: state.ai_overview_short || v.ai_overview_short || '',
-                    ai_overview_short: state.ai_overview_short || v.ai_overview_short || '',
-                    view_count: Number(v.view_count) || 0,
-                    duration: Number(v.duration_seconds ?? v.duration) || 0,
-                    peak_viewers: Number(v.peak_viewers) || 0, created_at: v.created_at || null,
-                    clip_count: Number(v.clip_count) || 0,
-                    memory_count, archival: !!v.archival,
-                    captured_at: v.captured_at, age_hours: v.age_hours,
-                };
-            })));
-        }
-    } catch { /* Media down */ }
+        const out = await Promise.all(rows.map(async (v) => {
+            const state = (db.getVodAiState && await db.getVodAiState(v.id)) || {};
+            // Media's list names the owner by id only: the moment's footer and title name them by username
+            // (pastes read "@null's stream" without it).
+            let username = v.username || null;
+            if (!username && v.user_id) { try { username = (await db.getUserById(v.user_id))?.username || null; } catch { /* */ } }
+            let memory_count = 0;
+            if (v.stream_id) {
+                try { memory_count = (await db.get('SELECT COUNT(*) AS c FROM stream_memories WHERE stream_id = ?', [v.stream_id]))?.c || 0; } catch { /* */ }
+            }
+            return {
+                vod_id: v.id, stream_id: v.stream_id || null, user_id: v.user_id || null,
+                username, title: v.title || '',
+                ai_overview: state.ai_overview_short || v.ai_overview_short || '',
+                ai_overview_short: state.ai_overview_short || v.ai_overview_short || '',
+                view_count: Number(v.view_count) || 0,
+                duration: Number(v.duration_seconds ?? v.duration) || 0,
+                peak_viewers: Number(v.peak_viewers) || 0, created_at: v.created_at || null,
+                clip_count: Number(v.clip_count) || 0,
+                memory_count, archival: !!v.archival,
+                captured_at: v.captured_at, ended_at: v.ended_at, age_hours: v.age_hours,
+            };
+        }));
+        _poolAnswered = true;   // a real list, read to the end: an empty pool now means "nothing eligible"
+        return out;
+    } catch { /* Media down, or a read failed half way: unknown */ }
     return [];
 }
 
 /**
  * The hero set after a run: this run's moments first, then the last set's (not the same VOD), up to the target. A run
  * that found little or nothing used to replace the set with what it found, and the home hero went empty (11-03: a run
- * where the AI declined every VOD left 0 moments for six hours).
+ * where the AI declined every VOD left 0 moments for six hours). An earlier moment is carried only while `stillFresh`
+ * allows it (the run passes the set _rejudge confirmed); without that check nothing is carried.
  */
-function keepHeroFull(fresh, previous, target) {
+function keepHeroFull(fresh, previous, target, stillFresh) {
     const out = [...(fresh || [])];
     const vods = new Set(out.map((m) => m && m.vodId));
+    const keep = typeof stillFresh === 'function' ? stillFresh : () => false;
     for (const m of Array.isArray(previous) ? previous : []) {
         if (out.length >= target) break;
-        if (!m || vods.has(m.vodId)) continue;
+        if (!m || vods.has(m.vodId) || !keep(m)) continue;
         vods.add(m.vodId);
         out.push(m);
     }
     return out;
 }
 
+// How long a hero moment may be shown past its last confirmation. The job confirms the set every five minutes
+// (_refresh); a moment it could not confirm (Media or Community not answering) leaves every reader when this runs out,
+// and one it found withdrawn leaves at once. Readers never show a moment past its freshUntil (home/routes.js).
+const LEASE_MS = 15 * 60 * 1000;
+const HOUR_MS = 3600_000;
+
+/**
+ * The last instant the freshness policy allows a moment with this verdict, by time alone: 48 hours after its stream
+ * ended, or for an archive pick 90 days after its footage was captured. Null without a known age.
+ */
+function _policyDeadline(verdict) {
+    if (!verdict || !verdict.ok) return null;
+    if (!verdict.archival) return verdict.endedAt == null ? null : verdict.endedAt + clipPolicy.FRESH_HOURS * HOUR_MS;
+    const from = verdict.capturedAt != null ? verdict.capturedAt : verdict.endedAt;
+    return from == null ? null : from + clipPolicy.ARCHIVE_DAYS * 24 * HOUR_MS;
+}
+
+/**
+ * What a hero moment needs for the freshness policy to be asked again on a later run: when its stream ended, when its
+ * footage was captured, whether it was an archive pick, whose channel and which stream it is, and until when readers
+ * may show it (freshUntil: the policy's deadline, and never more than LEASE_MS past this confirmation).
+ */
+function heroStamp(m, v, now = Date.now()) {
+    const out = { ...m, endedAt: v && v.ended_at != null ? v.ended_at : null, capturedAt: v && v.captured_at != null ? v.captured_at : null,
+        archival: !!(v && v.archival), userId: v && v.user_id != null ? Number(v.user_id) : null,
+        streamId: v && v.stream_id != null ? Number(v.stream_id) : null };
+    const deadline = _policyDeadline({ ok: true, archival: out.archival, endedAt: out.endedAt, capturedAt: out.capturedAt });
+    out.freshUntil = deadline == null ? 0 : Math.min(deadline, now + LEASE_MS);
+    return out;
+}
+
+/** The policy's verdict on a stored moment (clip-policy.js classifySource), with the site and channel as given. */
+function _heroVerdict(m, { now = Date.now(), site = { quiet: false }, channel = null } = {}) {
+    return clipPolicy.classifySource({ vod: { captured_at: m.capturedAt }, stream: { ended_at: m.endedAt }, now, site, channel });
+}
+
+/** The channel's AI opt-out, read now: true (on), false (verified off) or null (unreadable). */
+async function _derivationState(userId) {
+    try {
+        const row = await db.get('SELECT ai_derivation_enabled FROM channels WHERE user_id = ?', [userId]);
+        return !row || row.ai_derivation_enabled == null || Number(row.ai_derivation_enabled) !== 0;
+    } catch { return null; }
+}
+
+/** Is the moment's VOD still published? true, false (verified withdrawn: private, gone, unfinished) or null (unknown). */
+async function _vodPublished(m) {
+    const vodId = Number(m.vodId);
+    if (m.streamId != null) {
+        // A fresh, side-effect-free list of the stream's public parts; a stream missing from the answer is not known,
+        // and neither is a VOD missing from a page that may not be the last one (Media's `incomplete`).
+        const sid = Number(m.streamId);
+        const parts = await lookups.publicPartsForStreams([sid], { requireFresh: true });
+        if (!parts.has(sid)) return null;
+        if (parts.get(sid).some((v) => Number(v.id) === vodId)) return true;
+        return parts.incomplete instanceof Set && !parts.incomplete.has(sid) ? false : null;
+    }
+    try {
+        const v = await media.getVod(vodId);
+        if (!v || typeof v !== 'object') return null;
+        return Number(v.id) === vodId && _eligible(v);
+    } catch (e) { return e && (e.status === 404 || e.status === 410) ? false : null; }
+}
+
+/** Is the moment's paste (its frame) still up? true, false (deleted, hidden or no longer public) or null (unknown). */
+async function _pasteUp(m) {
+    if (!m.pasteSlug) return true;   // no paste: nothing to withdraw (a frame without one is never drawn, home/routes.js)
+    try {
+        const p = await require('../pastes-client').getPaste(m.pasteSlug);
+        if (!p || typeof p !== 'object') return null;
+        return lookups.isPublic(p) && !p.hidden && !p.is_hidden && !p.deleted_at;
+    } catch (e) { return e && (e.status === 404 || e.status === 410) ? false : null; }
+}
+
+/** The channel's newest eligible VOD, from Media's newest-first list for it: the row, null (none) or undefined (unknown). */
+async function _newestVodOf(userId) {
+    try {
+        const list = _listed(await media.listVods({ user_id: userId, limit: 20, order: 'newest' }));
+        if (!list) return undefined;
+        return list.find((v) => _eligible(v) && Number(v.user_id) === Number(userId)) || null;
+    } catch { return undefined; }
+}
+
+/**
+ * Judge the stored hero set again, as the picker would judge it now, and confirm what it shows is still allowed:
+ * the freshness policy (time, the site's and the channel's quiet), the channel's AI opt-out, the VOD still published
+ * and the moment's paste still up. → the set to store:
+ *   - confirmed: kept with a new freshUntil (the policy's deadline, at most LEASE_MS from now);
+ *   - verified retired (stale, opted out, withdrawn, or no stamp): left out;
+ *   - not known this time (an outage, a malformed answer): kept as it was, its freshUntil not extended, so readers drop
+ *     it when it runs out. Unknown is never read as "none".
+ * `healthy`: Media answered a real list in this pass; without it the archive is not judged open or closed.
+ */
+async function _rejudge(moments, { now = Date.now(), healthy = false } = {}) {
+    const list = (Array.isArray(moments) ? moments : []).filter(Boolean);
+    if (!list.length) return [];
+    const activity = await clipPolicy.siteActivity(db, { now });
+    const site = clipPolicy.siteStatus({ now, ...activity, upstreamHealthy: healthy });
+    const siteKnown = healthy && activity.lastFootageAt != null && activity.lastHumanActivityAt != null;
+    const channels = new Map();   // userId → { quiet, newestVod: row | null (none eligible) | undefined (unknown) }
+    const out = [];
+    for (const m of list) {
+        if (m.vodId == null || m.endedAt == null || m.userId == null) continue;   // unstamped: unknown age, goes
+        // Past the 90-day archive too (the most the policy could ever allow): retired whatever the site's state.
+        if (!_heroVerdict(m, { now, site: { quiet: true } }).ok) continue;
+        const uid = Number(m.userId);
+        let verdict = _heroVerdict(m, { now, site });
+        let known = true;
+        if (!verdict.ok && m.archival && !site.quiet) {
+            // The quiet-channel exception: the channel still quiet, and this still its newest eligible VOD.
+            if (!channels.has(uid)) {
+                const latest = await clipPolicy.latestStreamForUser(db, uid);
+                const quiet = clipPolicy.channelStatus({ now, lastStreamAt: clipPolicy.streamActivityAt(latest, now) }).quiet;
+                const newestVod = quiet && healthy ? await _newestVodOf(uid) : null;
+                channels.set(uid, { quiet, newestVod });
+            }
+            const ch = channels.get(uid);
+            if (ch.quiet && ch.newestVod === undefined) known = false;
+            else verdict = _heroVerdict(m, { now, site, channel: { quiet: ch.quiet, newest: _channelNewest({ id: m.vodId, stream_id: m.streamId }, ch) } });
+        }
+        if (!verdict.ok && !siteKnown) known = false;   // only the archive could keep it, and the site's state is unknown
+        if (!verdict.ok && known) continue;              // verified retired
+        const optIn = await _derivationState(uid);
+        if (optIn === false) continue;                   // the channel turned the AI off
+        const published = verdict.ok && healthy ? await _vodPublished(m) : null;
+        if (published === false) continue;               // withdrawn
+        const pasteUp = verdict.ok ? await _pasteUp(m) : null;
+        if (pasteUp === false) continue;                 // the moment's paste is gone
+        const deadline = _policyDeadline(verdict);
+        if (verdict.ok && known && optIn && published && pasteUp && deadline != null && deadline > now) {
+            out.push({ ...m, archival: verdict.archival, freshUntil: Math.min(deadline, now + LEASE_MS) });
+        } else {
+            // Not confirmed this time: stored as it was, never extended, and never past what the policy allows.
+            const until = Number(m.freshUntil) || 0;
+            out.push({ ...m, freshUntil: deadline != null ? Math.min(until, deadline) : until });
+        }
+    }
+    return out;
+}
+
+/**
+ * Between runs (every five minutes): confirm the stored set again (_rejudge) and store what changed, so a moment past
+ * its 48 hours, withdrawn or opted out leaves the stored set too, and confirmed ones keep a current freshUntil.
+ */
+async function _refresh() {
+    if (_busy) return;
+    _busy = true;
+    try {
+        const prev = await _load();
+        if (!Array.isArray(prev.moments) || !prev.moments.length) return;
+        let healthy = false;
+        try { healthy = !!_listed(await media.listVods({ limit: 1, order: 'newest' })); } catch { healthy = false; }
+        const moments = await _rejudge(prev.moments, { healthy });
+        if (JSON.stringify(moments) !== JSON.stringify(prev.moments)) {
+            await db.setState(SETTING, JSON.stringify({ ...prev, moments }));
+            if (moments.length < prev.moments.length) console.log(`[AI-Moments] ${prev.moments.length - moments.length} moment(s) left the home`);
+        }
+    } catch (e) {
+        console.warn('[AI-Moments] refresh error:', e.message);
+    } finally { _busy = false; }
+}
+
 async function tick(opts = {}) {
     // opts: { force } bypass the daily gate, { fresh } ignore the recently-used log,
     // { target } how many moments, { vodPool } how many VODs to consider, { perUser } cap.
-    if (_busy || (!opts.force && !await _due())) return;
+    if (_busy) return;
+    // Not due: the stored set is still confirmed again, so nothing past its deadline, withdrawn or opted out stays.
+    if (!opts.force && !await _due()) return await _refresh();
     const TARGET_N = Math.max(1, opts.target || TARGET);
     const VOD_POOL = Math.max(TARGET_N, opts.vodPool || 120);
     const perUser = Math.max(1, opts.perUser || 1);
@@ -477,12 +767,25 @@ async function tick(opts = {}) {
         // The VOD pool comes from OpenVibe.Media (most-viewed public VODs), overlaid with
         // Live-owned AI state (vod_ai_state) + stream-memory counts; legacy local rows
         // fill in if Media is unreachable.
+        const pooledAt = Date.now();   // this run's moments were last confirmed published here (_momentPool)
         let vods = (await _momentPool(VOD_POOL))
             .filter(v => v.vod_id && (v.memory_count > 0 || (v.ai_overview && v.ai_overview.length > 20)));
+        const poolByVod = new Map(vods.map((v) => [v.vod_id, v]));
+        if (!_poolAnswered) { _busy = false; return; }   // Media down or no real list: nothing to pick from, nothing judged
         const totalEligible = vods.length;
         const freshVods = vods.filter(v => !usedVods.has(v.vod_id));
         if (freshVods.length >= TARGET_N) vods = freshVods;
-        if (!vods.length) { _busy = false; return; }
+        if (!vods.length) {
+            // Nothing to pick from: the earlier set is still judged again, and loses what the policy no longer allows
+            // (the run time stays, so the job keeps looking every few minutes).
+            const kept = await _rejudge(prev.moments, { healthy: true });
+            if (JSON.stringify(kept) !== JSON.stringify(Array.isArray(prev.moments) ? prev.moments : [])) {
+                await db.setState(SETTING, JSON.stringify({ ...prev, moments: kept }));
+                const gone = (Array.isArray(prev.moments) ? prev.moments.length : 0) - kept.length;
+                if (gone > 0) console.log(`[AI-Moments] no fresh source; ${gone} stale moment(s) left the home`);
+            }
+            _busy = false; return;
+        }
 
         const ranked = await _rankVods(vods, TARGET_N * 3 + 2);
 
@@ -532,6 +835,9 @@ async function tick(opts = {}) {
             // Extract the real frame at this moment so the paste is a true IMAGE paste.
             // The source is the OpenVibe.Media playback URL — ffmpeg range-seeks the remote
             // file, so cold VODs still work.
+            // Made private (or unreadable) since the pool was listed: no frame of it goes to the vision run, and no moment.
+            const see = async () => await frameVis.itemNow('vod', v.vod_id) === 'public';
+            if (!await see()) { console.log(`[AI-Moments] Skipped VOD ${v.vod_id}: not public now`); continue; }
             let screenshotPath = null;
             let sexual = false;   // the vision pass says the frame shows sexual content (server/ai/explicit.js)
             let momentSource = null; // resolved Media URL, for clipping
@@ -552,13 +858,11 @@ async function tick(opts = {}) {
                         // tags, and it confirms we didn't grab a black/loading screen.
                         if (await _aiOn() && ai.analyzeImagePaste) {
                             try {
-                                const vis = await ai.analyzeImagePaste(outPath, title, 'moment_frame');
+                                const vis = await ai.analyzeImagePaste(outPath, title, 'moment_frame', { guard: see });
                                 if (vis && explicit.isExplicit(vis.description, (vis.tags || []).join(' '))) sexual = true;
-                                if (vis && vis.description && vis.description.length > 25) {
-                                    desc = _cleanText(vis.description, 500);
-                                    if (Array.isArray(vis.tags) && vis.tags.length) tags = vis.tags.slice(0, 8);
-                                    if (!moment.title) title = _fallbackTitle(v, offset, desc);
-                                }
+                                const after = _seenInFrame({ desc, tags, title }, vis, v, offset, moment.speech);
+                                ({ desc, tags, title } = after);
+                                if (after.sexual) sexual = true;
                             } catch { /* keep the moment desc */ }
                         }
                     }
@@ -570,6 +874,11 @@ async function tick(opts = {}) {
             // paste, which just clutters the pastes tab.
             if (!screenshotPath) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — could not extract moment frame (no local file).`);
+                continue;
+            }
+            if (!await see()) {   // made private while its frame was looked at: nothing of it is posted
+                try { fs.unlinkSync(screenshotPath); } catch { /* */ }
+                console.log(`[AI-Moments] Skipped VOD ${v.vod_id}: made private on the way`);
                 continue;
             }
             // Never post or clip a frame of sexual content.
@@ -645,7 +954,13 @@ async function tick(opts = {}) {
 
         const usedLog = [...newUsedVods, ...(prev.usedVods || [])].slice(0, 300);
         const found = moments.length;
-        const shown = keepHeroFull(moments, prev.moments, TARGET_N);
+        // This run's moments and the earlier set, judged again now (the picking can take minutes, and a VOD can be made
+        // private, its paste deleted or its channel opted out meanwhile): only what can still be shown is stored. A new
+        // moment's lease counts from when its VOD was last seen published (pooledAt) unless it is confirmed again now.
+        const picked = await _rejudge(moments.map((m) => heroStamp(m, poolByVod.get(m.vodId), pooledAt)), { healthy: true });
+        const carried = await _rejudge(prev.moments, { healthy: true });
+        const savedAt = Date.now();
+        const shown = keepHeroFull(picked, carried, TARGET_N, (m) => Number(m.freshUntil) > savedAt);
         await db.setState(SETTING, JSON.stringify({ moments: shown, usedVods: usedLog, rankCache: _rankCacheOut, updated_at: Date.now() }));
         console.log(`[AI-Moments] ${found} moment(s) from ${chosen.length}/${totalEligible} ranked VODs + pastes created${shown.length > found ? `; ${shown.length - found} kept from the last set` : ''}`);
     } catch (e) {
@@ -667,7 +982,7 @@ function start() {
     setInterval(() => { tick().catch(() => {}); }, 5 * 60 * 1000);
 }
 
-module.exports = { start, tick, findBestMoment: _findBestMoment, frameTooDark: _frameTooDark, makeSlug: _slug, publicTitle: _publicTitle, _internals: { rowsNear: _rowsNear, linesNear: _linesNear, momentPool: _momentPool, fallbackTitle: _fallbackTitle, captionTitle: _captionTitle, evidenceAt: _evidenceAt, keepHeroFull } };
+module.exports = { start, tick, findBestMoment: _findBestMoment, frameTooDark: _frameTooDark, makeSlug: _slug, publicTitle: _publicTitle, _internals: { nearestFrame: _nearestMemory, deJson: _deJson, groundedTitle: _groundedTitle, seenInFrame: _seenInFrame, NEAR_FRAME_SEC, rowsNear: _rowsNear, linesNear: _linesNear, momentPool: _momentPool, fallbackTitle: _fallbackTitle, captionTitle: _captionTitle, evidenceAt: _evidenceAt, keepHeroFull, heroStamp, rejudge: _rejudge, refresh: _refresh, channelNewest: _channelNewest, LEASE_MS } };
 
 // CLI: force a one-off regeneration, e.g. a whole-dataset "best of all-time" test run:
 //   node server/ai/ai-moments-job.js --fresh --target=6 --perUser=2

@@ -18,7 +18,8 @@
  *   - anomalies: orphan parts, cycles, malformed device keys, device rows keyed to parts that do
  *     not exist (a row for an existing part outside the window is only a note), invalid device
  *     values, device rows with a missing or unparseable time (never used as an observation, so
- *     they cannot invent a switch), device rows last observed before their part started, parts
+ *     they cannot invent a switch), device rows last observed before their part's row was created
+ *     (a report after creation but before a reserved row's first media counts as known at start), parts
  *     whose start times cannot be ordered, and parts that start before their linked ancestor
  *     (lineage order is kept: the resolved root is always the show's first part).
  * The window is an interval overlap: a part is in it when it is still running or ended at or after
@@ -129,6 +130,7 @@ function analyzeDeviceRows(input) {
             id,
             parent: r.broadcast_id != null && String(r.broadcast_id) !== String(id) ? r.broadcast_id : null,
             start: msOf(r.started_at) ?? msOf(r.created_at),
+            created: msOf(r.created_at),
             inWindow: r.in_window != null ? !!r.in_window : true,
         });
     }
@@ -233,9 +235,15 @@ function analyzeDeviceRows(input) {
                 observation = 'ok';
                 if (p.inWindow) partsWithDevice++;
                 if (p.start != null) {
-                    lastSeenLagMs = row.at - p.start;
-                    if (lastSeenLagMs < 0) anomalies.push({ type: 'device-before-part-start', streamId: p.id, detail: `device last observed ${-lastSeenLagMs}ms before the part started` });
-                    else if (p.inWindow) lagSamples.push(lastSeenLagMs);
+                    // A reserved row's started_at moves to its first media (database.js confirmOpenrePublication,
+                    // native), after the studio saved its device on connect. A report between the row's creation
+                    // and its start was known at start (lag 0); only one older than the row itself is impossible.
+                    const floor = p.created != null && p.created < p.start ? p.created : p.start;
+                    if (row.at < floor) anomalies.push({ type: 'device-before-part-start', streamId: p.id, detail: `device last observed ${floor - row.at}ms before the part's row was created` });
+                    else {
+                        lastSeenLagMs = Math.max(0, row.at - p.start);
+                        if (p.inWindow) lagSamples.push(lastSeenLagMs);
+                    }
                 }
             }
             return { id: p.id, device: observation === 'ok' ? row.device : null, observation, lastSeenLagMs, inWindow: p.inWindow };

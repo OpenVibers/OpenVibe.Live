@@ -222,13 +222,7 @@ router.put('/goals/:id', requireAuth, async (req, res) => {
 router.delete('/goals/:id', requireAuth, async (req, res) => {
     try {
         const g = await openvibeBucks.deleteGoal(parseInt(req.params.id, 10), req.user.id);
-        if (g && g.image_url && /^\/data\/offline\//.test(g.image_url)) {
-            try {
-                const fs = require('fs'); const path = require('path');
-                const p = path.join(require('../paths').dir('OFFLINE_SCREEN_PATH', 'offline'), path.basename(g.image_url));
-                if (fs.existsSync(p)) fs.unlinkSync(p);
-            } catch { /* orphan is harmless */ }
-        }
+        await openvibeBucks.removeGoalMedia(g);
         res.json({ goals: (await openvibeBucks.getManageGoals(req.user.id)).map(publicGoal) });
     } catch (err) {
         res.status(400).json({ error: err.message });

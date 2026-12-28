@@ -85,7 +85,7 @@ assert.strictEqual(sp.mask('lol ||he dies|| ok'), 'lol [spoiler] ok');
 const chatJs = read('public/js/chat.js');
 assert.ok(chatJs.includes('const _spoilFree = (t) => (window.OpenVibeSpoilers ? OpenVibeSpoilers.mask(t) : t);'));
 assert.ok(chatJs.includes("esc(_spoilFree(msg.reply_to.message || ''))"), 'reply headers mask spoilers');
-assert.ok(chatJs.includes('esc(_spoilFree(replyData.message))'), 'the reply bar masks spoilers');
+assert.ok(chatJs.includes("_spoilFree(replyData.message || '')") && chatJs.includes('quote.textContent = snippet'), 'the reply bar masks spoilers');
 assert.ok(chatJs.includes('OpenVibeChat.ttsReplaceLinks(_spoilFree(text), username)'), 'TTS does not read a spoiler aloud');
 
 // Loaded with the chat, the popout and the kiosk, before what renders with it; not on the home page's first load.

@@ -25,7 +25,7 @@ path are deleted. Without Live's service credentials (development, tests) chat i
   operation; each carries one idempotency key reused on every retry. A Chat 4xx is logged and dropped; a 5xx
   or timeout is retried past Chat's five-minute delivery lease, then logged and dropped; neither is thrown.
 - `server/chat/chat-delivery.js` also carries the surface Live's remaining modules used on the old
-  chat server: the push names (`broadcastToStream`, `broadcastToChannelRoom`, `sendDm`, …) go to the
+  chat server: the push names (`broadcastToStream`, `broadcastToChannelRoom`, …) go to the
   same ingress; synchronous reads (`getTotalConnections`, viewer counts, slow modes, a connected user's
   IP, anon ids) come from Chat's presence snapshot, polled every 3 s by `init()`; Live's IP-approval and
   ban writes send Chat a cache hint; a push with no ingress target (`forwardToGlobal`,
@@ -86,7 +86,7 @@ path are deleted. Without Live's service credentials (development, tests) chat i
 
 ### Real-time Chat
 - Per-stream chat rooms with global fallback
-- Authenticated and anonymous users (anon IDs like `anon123`)
+- Signed-in people and anons (anon IDs like `anon123`)
 - Message history on connect
 - User presence tracking (join/leave/count)
 
@@ -100,7 +100,7 @@ path are deleted. Without Live's service credentials (development, tests) chat i
 - Sub-only mode (`sub_only`: dashboard, or `/subonly` / `/subonly off` by the streamer, channel mods
   and chat staff): only people with an active channel subscription (`subscriptions`, asked through
   `GET /internal/chat-context/subscriber`), the streamer, channel mods and chat staff may chat; Network
-  VIP does not count, anonymous viewers cannot chat, and when Live cannot be asked the answer is no
+  VIP does not count, anons cannot chat, and when Live cannot be asked the answer is no
 - Blocks: someone who blocked a person on OpenVibe.Network no longer gets that person's lines, live or
   in history reads (only their own view; moderation logs show everything)
 - Word filtering and opsec filtering
@@ -220,7 +220,7 @@ content hash in the `translations` table and persisted by Chat into the message'
 `metadata.translation`, so history renders them too. Calls go through `ai/llm.js` (metered, budgeted, max 3 in flight;
 overflow lines simply stay untranslated).
 
-**Any line, your language.** Every chat message also has a hover 🌐 button that asks `POST /api/i18n/translate { text, to }` for the line in the viewer's browser language (rate-limited per IP: 15/min anonymous, 40/min signed in; cached like the automatic translations). This is the third direction — a Korean viewer reading a Japanese streamer, a Japanese viewer on an English stream — so nobody is left out, English users included.
+**Any line, your language.** Every chat message also has a hover 🌐 button that asks `POST /api/i18n/translate { text, to }` for the line in the viewer's browser language (rate-limited per IP: 15/min for anons, 40/min signed in; cached like the automatic translations). This is the third direction — a Korean viewer reading a Japanese streamer, a Japanese viewer on an English stream — so nobody is left out, English users included.
 
 Related surfaces: `GET /api/streams/channel/:username/bio-en` (bio in English),
 `GET /api/chat-ai/live-captions/:username` (English rendering of live speech — needs the AI

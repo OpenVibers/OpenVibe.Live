@@ -2,7 +2,7 @@
 // Unlisted streams (migration 0078; the owner, 12-24: a stream that only feeds RobotStreamer has no place on the front
 // page, and no AI looks at it). On the real schema, over HTTP where a page asks:
 //   - it is on no list: Live Now, the home's featured stream, who streamed lately, the site menu, the sitemap's read;
-//   - its channel is offline to everybody who does not name the slot; /@name/slot (number or name) gets it and only it;
+//   - its channel is offline to everybody who does not name the slot; /@name/slot (by its name) gets it and only it;
 //   - nobody is told: no global line, no live.stream.* event; going unlisted on air tells the others "ended";
 //   - the AI jobs read the listed streams only;
 //   - listed again, everything is back.
@@ -83,12 +83,14 @@ const db = require('../server/db/database');
         assert.deepStrictEqual((await db.getLiveStreams()).map((s) => Number(s.id)).sort(), [screensaver, show].sort(), 'the machinery still has it: recorder, restreams, chat relays');
 
         // Its channel is offline, except to who names the slot.
-        for (const p of ['/api/streams/channel/annie/live', '/api/streams/channel/annie?pollOnly=1', '/api/streams/channel/annie?pollOnly=1&mine=1', '/api/streams/channel/annie/live?slot=other']) {
+        // A slot with a name opens by it only: its number and its stream's count up (test/unlisted-by-name.test.js).
+        for (const p of ['/api/streams/channel/annie/live', '/api/streams/channel/annie?pollOnly=1', '/api/streams/channel/annie?pollOnly=1&mine=1', '/api/streams/channel/annie/live?slot=other',
+            `/api/streams/channel/annie/live?slot=${saver}`, `/api/streams/channel/annie?pollOnly=1&slot=${saver}`, `/api/streams/channel/annie/live?stream=${screensaver}`]) {
             const d = await get(p);
             assert.deepStrictEqual(titles(d.streams), [], p);
             assert.ok(!JSON.stringify(d).includes('Holiday') && !JSON.stringify(d.managed_streams || []).includes('saver'), `${p} does not name it`);
         }
-        for (const p of [`/api/streams/channel/annie/live?slot=${saver}`, '/api/streams/channel/annie/live?slot=saver', `/api/streams/channel/annie?pollOnly=1&slot=${saver}`, '/api/streams/channel/annie?vodManagedStreamSlug=saver', `/api/streams/channel/annie/live?stream=${screensaver}`]) {
+        for (const p of ['/api/streams/channel/annie/live?slot=saver', '/api/streams/channel/annie?pollOnly=1&slot=saver', '/api/streams/channel/annie?vodManagedStreamSlug=saver', `/api/streams/channel/annie/live?slot=saver&stream=${screensaver}`]) {
             const d = await get(p);
             assert.deepStrictEqual(titles(d.streams), ['Holiday screensaver'], p);
             assert.ok(!JSON.stringify(d).includes('aaaaaaaa'), 'and never its key');
@@ -99,9 +101,13 @@ const db = require('../server/db/database');
         // The pages that carry a slot in their own address pass it on: the OBS chat overlay, the embed, the pop-outs.
         const page = (f) => fs.readFileSync(path.join(__dirname, '..', 'public', f), 'utf8');
         assert.match(page('obs/chat.html'), /channel\/\$\{encodeURIComponent\(lookupUsername\)\}\$\{slotParam \? `\?slot=/);
-        assert.match(page('js/channel-embed.js'), /pollOnly=1\$\{wantSource \|\| wantSlot \? `&slot=/);
-        assert.match(page('js/stream-popout.js'), /pollOnly=1\$\{slotId \? `&slot=/);
-        assert.match(page('popout-chat.html'), /\/live\$\{pinnedStreamId \? `\?stream=/);
+        // By the slot's name first: a named unlisted slot opens by nothing else.
+        assert.match(page('js/channel-embed.js'), /pollOnly=1\$\{wantSlot \|\| wantSource \? `&slot=\$\{encodeURIComponent\(wantSlot \|\| wantSource\)\}/);
+        assert.match(page('js/stream-popout.js'), /pollOnly=1\$\{slotRef \? `&slot=/);
+        assert.match(page('js/stream-popout.js'), /const slotRef = cfg\.slotRef != null \? String\(cfg\.slotRef\) : slotId;/);
+        assert.match(page('popout-chat.html'), /if \(pinnedStreamId\) ask\.set\('stream', String\(pinnedStreamId\)\);\s+if \(pinnedSlot\) ask\.set\('slot', pinnedSlot\);/);
+        assert.match(page('popout-chat.html'), /const pinnedSlot = String\(params\.get\('slot'\) \|\| ''\)/);
+        assert.match(page('popout-chat.html'), /\+ \(pinnedSlot \? '\?slot=' \+ encodeURIComponent\(pinnedSlot\) : ''\);/, 'and keeps it when it tidies its address');
 
         // Nobody is told.
         assert.deepStrictEqual(await global(), { posted: false, why: 'unlisted' }); assert.strictEqual(sent.length, 0);
@@ -167,6 +173,28 @@ const db = require('../server/db/database');
         assert.deepStrictEqual(titles((await get('/api/streams/channel/annie/live')).streams), ['Holiday screensaver']);
         assert.deepStrictEqual(await global(), { posted: true });
         assert.strictEqual((await events.envelopeFor('ended', screensaver)).payload.dataset_eligible, false, 'hidden for a while: in no public dataset, listed again or not');
+        // The slot deleted while unlisted (migration 0079): its sessions keep out of everything, they do not come back.
+        await db.updateManagedStream(saver, ann, { unlisted: true });
+        await db.run("UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE id = ?", [screensaver]);
+        await db.deleteManagedStream(saver, ann);
+        require('../server/media-proxy/hidden-streams').forget(ann);
+        assert.strictEqual((await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [screensaver])).managed_stream_id, null, 'the slot is gone');
+        assert.strictEqual(await db.isStreamUnlisted(screensaver), true, 'still unlisted');
+        assert.strictEqual((await db.getStreamById(screensaver)).unlisted, true);
+        assert.ok(!(await db.getRecentStreams(20)).some((s) => Number(s.id) === screensaver), 'who streamed lately');
+        assert.ok(!(await get('/api/streams/recently-online?limit=10')).streamers.some((s) => s.username === 'annie'), 'who streamed lately, over HTTP');
+        assert.ok(!(await db.getStreamTagUsage()).some((r) => String(r.tags).includes('annies-tag')), 'tags in use');
+        assert.strictEqual(await require('../server/media-proxy/hidden-streams').isHidden(screensaver), true, 'its AI words stay off the public pages');
+        assert.strictEqual(await events.envelopeFor('ended', screensaver), null, 'no public fact');
+        const after = await doc();
+        assert.ok(after === null || !after.body.includes('Holiday'), 'Search');
+        assert.strictEqual(await db.isStreamUnlisted(show), false, 'another stream is untouched');
+        // A session that went live between the "not live" check and the delete keeps out too: no global line, no AI.
+        await db.run('UPDATE streams SET is_live = 1, ended_at = NULL WHERE id = ?', [screensaver]);
+        assert.deepStrictEqual(await global(), { posted: false, why: 'unlisted' }, 'nobody is told');
+        assert.deepStrictEqual((await db.getListedStreams()).map((s) => Number(s.id)), [show], 'the AI jobs read the listed streams');
+        assert.ok(!(await db.getChannelLiveStreams(ann)).length, 'its channel is offline');
+        await db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE id = ?', [screensaver]);
         quiet('unlisted-streams: on no list, only at its own address, told to nobody, no AI; and back when listed again');
         process.exit(0);
     } finally { server.close(); }

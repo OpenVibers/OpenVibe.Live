@@ -94,7 +94,21 @@ async function signal(res, html, userId) {
     return agentLayer.noTrainingMeta(html);
 }
 
+/**
+ * Everybody with a Network account, asked for in one go right after a start (server/index.js): the first visitor of a
+ * channel is often a crawler, and "not known yet" told it no for people who never said no (12-24). Later answers come from
+ * the events and the reader's own recheck. → how many said yes.
+ */
+async function warm(db = require('../db/database')) {
+    if (!enabled() || drill()) return 0;
+    const rows = await db.all("SELECT DISTINCT subject_id FROM linked_accounts WHERE service = 'network' AND subject_id IS NOT NULL");
+    const people = rows.map((r) => r.subject_id).filter((s) => SUBJECT_RE.test(s)).slice(0, MAX_KEPT);
+    const yes = new Set(await getReader().filter(people));
+    for (const s of people) if (getReader().known(s)) { kept.delete(s); kept.set(s, yes.has(s)); }
+    return yes.size;
+}
+
 /** Tests: forget everything (the next read builds a new reader from the env). */
 function _reset() { reader = null; kept.clear(); reading.clear(); }
 
-module.exports = { enabled, trainNow, onEvent, subjectOf, signal, _reset };
+module.exports = { enabled, trainNow, onEvent, subjectOf, signal, warm, _reset };

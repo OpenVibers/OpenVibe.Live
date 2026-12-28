@@ -9,7 +9,10 @@ const express = require('express');
 const db = require('../server/db/database');
 const recap = require('../server/recap/recap');
 
-const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().replace('T', ' ').slice(0, 19);
+// Every stamp comes from one reading of the clock: read per call, a second boundary between A's start and B's (the
+// inserts run in between) made B start 2401 s after A and the restart gap read 601 s.
+const NOW = Date.now();
+const ts = (minsAgo) => new Date(NOW - minsAgo * 60000).toISOString().replace('T', ' ').slice(0, 19);
 
 (async () => {
     await db.initDb();
@@ -77,8 +80,8 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
     media.listVods = async (q) => {
         mediaCalls.vods.push(Number(q.stream_id));
         return Number(q.stream_id) === A
-            ? { vods: [{ id: 700, watch_id: 'w700', status: 'ready', duration_seconds: 1800, thumbnail_url: null }, { id: 999, status: 'processing', duration_seconds: 0 }] }
-            : { vods: [{ id: 701, watch_id: 'w701', status: 'ready', duration_seconds: 3000, thumbnail_url: null }, { id: 700, watch_id: 'w700', status: 'ready', duration_seconds: 1800, thumbnail_url: null }] };
+            ? { vods: [{ id: 700, watch_id: 'w700', visibility: 'public', status: 'ready', duration_seconds: 1800, thumbnail_url: null }, { id: 999, status: 'processing', duration_seconds: 0 }] }
+            : { vods: [{ id: 701, watch_id: 'w701', visibility: 'public', status: 'ready', duration_seconds: 3000, thumbnail_url: null }, { id: 700, watch_id: 'w700', visibility: 'public', status: 'ready', duration_seconds: 1800, thumbnail_url: null }] };
     };
     media.listClips = async (q) => {
         mediaCalls.clips.push(Number(q.stream_id));

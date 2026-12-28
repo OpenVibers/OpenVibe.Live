@@ -31,6 +31,7 @@ const WebSocket = require('ws');
 const https = require('node:https');
 const crypto = require('node:crypto');
 const dgram = require('node:dgram');
+const audioWatch = require('./rs-audio-watch');
 
 let werift = null;
 try { werift = require('werift'); } catch { /* optional dep — relay disabled if absent */ }
@@ -306,6 +307,7 @@ async function openPlainIngest(sfu, roomId, producerId) {
         payloadType: info.payloadType, kind: info.kind, ssrc: info.ssrc,
         mimeType: info.mimeType, clockRate: info.clockRate, channels: info.channels,
         codecParameters: info.codecParameters || {},
+        levelExtId: audioWatch.levelExtId(info.headerExtensions),   // the audio-level extension, when the source sends it
     };
 }
 
@@ -322,6 +324,18 @@ function rebaseFor(last, h, now, clockRate) {
     const ts = (last.ts + advance - h.timestamp) >>> 0;
     return { seq, ts };
 }
+/**
+ * Hand one source audio packet to RobotStreamer's track (as payload type `pt`, our ingest's header extensions removed)
+ * and tell the audio watch what happened: it arrived, it was sent with this level, or the send threw (rethrown).
+ */
+function sendAudio(watch, track, p, levelExtId, pt, now) {
+    audioWatch.noteIn(watch, now);
+    const level = audioWatch.levelOf(p.header, levelExtId);
+    p.header.payloadType = pt; p.header.extensions = [];
+    try { track.writeRtp(p); } catch (e) { audioWatch.noteError(watch); throw e; }
+    audioWatch.noteOut(watch, now, level);
+}
+
 /** Apply a rebase to a packet header in place (seq mod 2^16, timestamp mod 2^32). */
 function applyRebase(h, rb) {
     if (!rb) return;
@@ -448,6 +462,7 @@ class RsPassthroughRelay {
             last_restart_reason: s.lastRestartReason,
             next_restart_at: s.nextRestartAt || null,
             has_audio: !!(st.hasAudio),
+            audio: s.state === 'live' ? audioWatch.audioState(st.audio, now) : null,   // { state, ok, quiet_ms, level_known, note? }
             video_codec: st.codec || null,
             packets_out: (st.vOut || 0) + (st.aOut || 0),
             keyframe_requests: st.pli || 0,
@@ -702,7 +717,10 @@ class RsPassthroughRelay {
             rtxDeep: 0, rtxMiss: 0, rtxTooOld: 0, gopDamaged: 0, lateFill: 0,
             ingestStalls: 0, ingestStallMs: 0, vAlien: 0, aAlien: 0,
             hasAudio: !!audioIn, codec: videoCodec.mimeType,
+            audio: audioWatch.createAudioWatch(!!audioIn),   // is sound really reaching RS (rs-audio-watch.js)
         };
+        // RS gave the audio no producer: packets written to the track go nowhere, so this run's sound never reaches RS.
+        if (audioIn && !aMedia?.ssrc) stats.audio.refused = true;
         session.stats = stats;
         const vPt = +vMedia.pts[0];
 
@@ -1015,8 +1033,7 @@ class RsPassthroughRelay {
                 _aLastOut = advanceLast(_aLastOut, p.header, now);
                 stats.aIn++;
                 noteIngest('audio', now);
-                p.header.payloadType = aPt; p.header.extensions = [];
-                audioTrack.writeRtp(p); stats.aOut++;
+                sendAudio(stats.audio, audioTrack, p, audioIn && audioIn.levelExtId, aPt, now); stats.aOut++;
             } catch (e) { if (stats.aErr++ === 0) log(sid, 'audio writeRtp failed (first of run):', e.message); }
         };
         if (audioIn && aMedia) audioIn.socket.on('message', onAudioPacket);
@@ -1214,4 +1231,4 @@ class RsPassthroughRelay {
 
 module.exports = new RsPassthroughRelay();
 // Exposed for the offline bridge test harness.
-module.exports._internals = { parseOffer, buildAnswer, buildProduceParams, rebaseFor, applyRebase, advanceLast };
+module.exports._internals = { parseOffer, buildAnswer, buildProduceParams, rebaseFor, applyRebase, advanceLast, sendAudio };

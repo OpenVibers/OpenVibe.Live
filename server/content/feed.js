@@ -42,6 +42,7 @@ const media = require('../media-client');
 const pastesClient = require('../pastes-client');
 const lookups = require('../media-proxy/lookups');
 const shownNow = require('../media-proxy/recording-shown');
+const hiddenStreams = require('../media-proxy/hidden-streams');
 const { videoUrl } = require('../web/video-url');
 const { publicFeedItem } = require('../web/serializers');
 
@@ -219,8 +220,10 @@ async function pasteItem(p, { ai }) {
 async function aiPasteShown(p, meta) {
     const link = typeof meta.vod_link === 'string' ? meta.vod_link.match(/^\/vod\/(\d+)/) : null;
     const ids = [meta.vod_id, link && link[1]].filter((id) => id != null && id !== '');
-    if (ids.length) return (await shownNow.vodsShown(ids)).size === new Set(ids.map(Number)).size;
-    return await shownNow.streamShown(p.stream_id != null ? p.stream_id : meta.stream_id);
+    const sid = p.stream_id != null ? p.stream_id : meta.stream_id;
+    // A frame named by its recording also leaves with a stream strangers may not watch (media-proxy/hidden-streams.js).
+    if (ids.length) return (await shownNow.vodsShown(ids)).size === new Set(ids.map(Number)).size && !(sid != null && await hiddenStreams.isHidden(sid).catch(() => true));
+    return await shownNow.streamShown(sid);
 }
 
 async function recapItem(r) {
@@ -228,6 +231,8 @@ async function recapItem(r) {
     if (!j || !j.write || !j.stream) return null;
     // The write-up and its frame come from the stream's recording: shown while all of it is public.
     if (!await shownNow.streamShown(r.stream_id, j.vod && j.vod.id != null ? [j.vod.id] : [])) return null;
+    // And every part of the broadcast, and the report's own Rundown audience, as the recap pages decide it.
+    if (!await require('../recap/recap').shownToEveryone(r.stream_id, { exact: true })) return null;
     const owner = await userById(r.user_id);
     if (!owner || banned(owner)) return null;
     return {

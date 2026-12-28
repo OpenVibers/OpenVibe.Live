@@ -105,14 +105,34 @@ async function memberSubjects(streamId) {
     } catch { return []; }
 }
 
+/**
+ * What the agent stream decides (migration 0027), when the stream is a session of one: its page opens a public one to
+ * everybody, an unlisted one only with its link's secret and a private one only to its owner and whom the sharing
+ * system lets in (agent-streams/service.js mayView). None of that travels with a stream number, so anything but public
+ * is Only me here. An agent slot with no agent_streams row reads as private (database.js agentHiddenSql). Any other
+ * stream: Everyone, so the episode's and the recording's own audiences decide. A failed read: null (callers fail closed).
+ */
+async function agentAudience(streamId) {
+    try {
+        const row = await db.get(`SELECT ms.kind, av.visibility FROM streams s
+            LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+            LEFT JOIN agent_streams av ON av.managed_stream_id = ms.id WHERE s.id = ?`, [Number(streamId)]);
+        if (!row || row.kind !== 'agent') return DEFAULT_AUDIENCE;
+        return row.visibility === 'public' ? 'public' : 'private';
+    } catch { return null; }
+}
+
 /** What the episode page says: the effective audience and where it came from. */
 async function effective(streamId) {
     const own = await ownAudience(streamId);
     const vod = await vodAudience(streamId);
-    // A failed local lookup is NOT Everyone (06:42): unknown own/vod visibility
+    const agent = await agentAudience(streamId);
+    // A failed local lookup is NOT Everyone (06:42): unknown own/vod/agent visibility
     // fails closed to private until a read succeeds.
-    if (own == null || vod == null) return { audience: 'private', members: [], following_vod: false, vod: vod || 'private', member_count: 0 };
-    const audience = stricter(own, vod);
+    if (own == null || vod == null || agent == null) return { audience: 'private', members: [], following_vod: false, vod: vod || 'private', member_count: 0 };
+    const recorded = stricter(own, vod);
+    const audience = stricter(recorded, agent);
+    if (audience !== recorded) return { own, vod, agent, audience, members: [], following_vod: false, following_agent: true, member_count: 0 };
     let members = [];
     if (audience === 'people') {
         const ownList = own === 'people' ? await memberSubjects(streamId) : null;
@@ -121,7 +141,7 @@ async function effective(streamId) {
         // the people on both lists. The effective audience is never wider than either list.
         members = ownList && vodList ? ownList.filter((id) => vodList.includes(id)) : (vodList || ownList || []);
     }
-    return { own, vod, audience, members, following_vod: audience !== own, member_count: members.length };
+    return { own, vod, agent, audience, members, following_vod: audience !== own, member_count: members.length };
 }
 
 /**
@@ -240,6 +260,8 @@ async function tighten(streamId, mediaVisibility, lists = []) {
  * keeps the stricter audience and asks Media about every part (recheck), once the change is readable.
  */
 async function noteVodChange(vodId, streamId, mediaVisibility, members = null) {
+    // Whatever the Rundown keeps, the stream's public rows and pictures follow at once too (media-proxy/hidden-streams.js).
+    await require('../media-proxy/hidden-streams').forgetRecording(vodId, streamId);
     let sid = Number(streamId);
     if (!Number.isSafeInteger(sid) || sid <= 0) {
         // A later part is no episode's vod_id: its takes name it.
@@ -286,6 +308,12 @@ async function vodIdsFor(streamId) {
     return first ? [first, ...ids] : ids;
 }
 
+/** A stream with no write-up still has its own recorded parts. Keep one extra to detect an incomplete read. */
+async function sourceVodIdsFor(streamId) {
+    const rows = await db.all("SELECT DISTINCT vod_id FROM stream_history WHERE stream_id = ? AND kind = 'part' AND vod_id IS NOT NULL ORDER BY vod_id LIMIT ?", [Number(streamId), MAX_PARTS + 1]);
+    return rows.map((r) => Number(r.vod_id));
+}
+
 const RECHECK_MS = 60 * 1000;
 const _rechecked = new Map();      // stream id → { at, audience }
 
@@ -293,7 +321,7 @@ const _rechecked = new Map();      // stream id → { at, audience }
  * Ask Media what the recording is now, until its event says the same thing (design: "until the event lands, the episode
  * page re-checks the VOD's visibility through media-client when it is opened, cached 60 s").
  */
-async function recheck(streamId, { fresh = false } = {}) {
+async function recheck(streamId, { fresh = false, sourceParts = null } = {}) {
     const id = Number(streamId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
     // A fresh authority read (06:13) skips the 60 s cache entirely and asks Media on
@@ -304,7 +332,7 @@ async function recheck(streamId, { fresh = false } = {}) {
     // Every part, not only the first: the takes (and so the episode's words) come from all of them, and one part
     // the owner made private must not be read as the stream's audience being Everyone. The strictest part decides;
     // a part Media does not answer for leaves the audience unknown, unless another is already Only me.
-    const parts = await vodIdsFor(id);
+    const parts = sourceParts === null ? await vodIdsFor(id) : sourceParts;
     if (!parts.length) return null;
     const before = writesOf(id);
     const media = require('../media-client');
@@ -314,6 +342,10 @@ async function recheck(streamId, { fresh = false } = {}) {
     const answers = await Promise.all(asked.map(async (vodId) => {
         try {
             const vod = await media.getVod(vodId, fresh ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
+            // For a new empty-episode answer the recording itself must be the stream's current source.
+            if (sourceParts !== null && (!vod || Number(vod.id) !== Number(vodId) || Number(vod.stream_id) !== id)) {
+                return { audience: null, members: null, watchId: null };
+            }
             // Media's `audience` is the share.v1 answer (people included); `visibility` keeps old servers working.
             const said = vod && (vod.audience || vod.visibility) ? mediaAudience(vod.audience || vod.visibility) : null;
             const list = vod && Array.isArray(vod.members) ? vod.members : (vod && Array.isArray(vod.share_members) ? vod.share_members : null);
@@ -385,6 +417,6 @@ function forget(streamId) { _rechecked.delete(Number(streamId)); }
 module.exports = {
     AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL,
     stricter, mediaAudience, mediaWord, label,
-    ownAudience, vodAudience, vodMembers, memberSubjects, effective,
-    noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, recheck, narrow, forget,
+    ownAudience, vodAudience, agentAudience, vodMembers, memberSubjects, effective,
+    noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, sourceVodIdsFor, recheck, narrow, forget,
 };

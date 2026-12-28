@@ -102,7 +102,7 @@ async function run() {
         const media = require('../server/media-client');
         const owner = (await db.run("INSERT INTO users (username, display_name, password_hash) VALUES ('moment-owner', 'Public credit', 'x') RETURNING id")).lastInsertRowid;
         await db.setState('home_hero_moments', JSON.stringify({ moments: [
-            { vodId: 22, title: 'Workshop moment', thumbnail: 'https://img.example/frame.jpg', userId: owner },
+            { vodId: 22, title: 'Workshop moment', thumbnail: 'https://img.example/frame.jpg', userId: owner, freshUntil: Date.now() + 3600_000 },
         ] }));
         let audience = 'public';
         const stream = (await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid;
@@ -119,7 +119,7 @@ async function run() {
             audience = 'public';
             assert.equal((await getMoment(path)).display_name, 'Public credit');
             audience = 'people';
-            assert.equal((await getMoment(path)).display_name, null, path + ' rechecks a warm credit');
+            assert.equal(await getMoment(path), undefined, path + ' rechecks a warm moment: a people-only recording leaves');
         }
 
         await reads.siteStats();
@@ -200,7 +200,7 @@ async function run() {
         assert.match(ready, /id="hero-quip"[^>]*>[^<]+&amp;[^<]+</);
         assert.match(ready, /id="hero-slogan-timer" data-next-at="[0-9]+"/);
         assert.match(ready, /<b data-clock>[0-9:]+<\/b>/);
-        assert.match(ready, /class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now">/);
+        assert.match(ready, /class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"(?: data-quiet)?>/);
         assert.doesNotMatch(ready, /ovsk-bar/);
         const clock = html => html.match(/<b data-clock>([0-9:]+)<\/b>/)?.[1];
         await new Promise(resolve => setTimeout(resolve, 1100));

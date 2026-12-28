@@ -327,7 +327,17 @@ const waitFor = async (pred, what, ms = 3000) => {
     await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', '501', 'usr_01J9ZZZZZZZZZZZZZZZZZZZZZZ')").run(viewer);
     await db.createChannel({ user_id: streamer, title: 'Streamer TV' });
     const channel = await db.getChannelByUserId(streamer);
-    const streamId = Number((await db.createStream({ user_id: streamer, channel_id: channel.id, title: 'Live now' })).lastInsertRowid);
+    const normalSlot = (await db.createManagedStream({
+        user_id: streamer, channel_id: channel.id, slug: 'archive-fixture',
+        title: 'Archive fixture', protocol: 'webrtc', stream_key: 'archive-fixture-key',
+    })).lastInsertRowid;
+    const streamId = Number((await db.createStream({
+        user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title: 'Live now',
+    })).lastInsertRowid);
+    // First media through the ingest's own call (first-media.js): stamped in the second the row started, as an RTMP
+    // publish stamps it, so a same-second stamp must count as evidence.
+    const fixtureMedia = async (id) => assert.strictEqual(await db.noteStreamMedia(id), true, `first media stamped for stream ${id}`);
+    await fixtureMedia(streamId);
     const broadcastRoot = streamId - 1;
     await d.prepare('UPDATE streams SET broadcast_id = ? WHERE id = ?').run(broadcastRoot, streamId);
     await d.prepare('INSERT INTO channel_moderators (channel_id, user_id, added_by) VALUES (?, ?, ?)').run(channel.id, mod, streamer);
@@ -344,9 +354,12 @@ const waitFor = async (pred, what, ms = 3000) => {
     app.use('/api/mod', require('../server/admin/mod-routes'));
     app.use('/api/streams', require('../server/streaming/routes'));
     const port = await listen(http.createServer(app));
+    // A fresh socket per request (Connection: close): the publication-proof step migrates a second PGlite database in
+    // this process, and on a loaded runner that outlasts the server's 5 s keep-alive, so a reused idle socket was
+    // reset under the next request (CI's ECONNRESET at 6c5591ad).
     const call = async (method, p, { token, body, headers = {} } = {}) => {
         const res = await fetch(`http://127.0.0.1:${port}${p}`, {
-            method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
+            method, headers: { 'Content-Type': 'application/json', Connection: 'close', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
             body: body ? JSON.stringify(body) : undefined,
         });
         const text = await res.text();
@@ -405,6 +418,7 @@ const waitFor = async (pred, what, ms = 3000) => {
 
         // 4. Streams, channel policy (language; settings and moderator ids are Chat's now), follows, bans with version.
         const s = (await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body;
+        assert.strictEqual(s.stream.archive_public, 1, 'stream projection confirms public chat for the archive');
         assert.strictEqual(s.stream.user_id, streamer);
         assert.strictEqual(Number(s.stream.broadcast_id), broadcastRoot, 'stream projection carries the durable broadcast chain id for Chat stream events');
         assert.strictEqual(s.owner.username, 'streamer');
@@ -414,6 +428,163 @@ const waitFor = async (pred, what, ms = 3000) => {
         assert.strictEqual(Number(pageRows.find((r) => r.id === streamId).broadcast_id), broadcastRoot, 'paged stream projection also carries broadcast_id');
         const active = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
         assert.ok(active.some((r) => r.id === streamId && r.is_live === 1 && Number(r.broadcast_id) === broadcastRoot));
+        // Only actually published public streams confirm channel chat archive eligibility.
+        const endedRes = await db.createStream({
+            user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title: 'Ended public',
+        });
+        const endedId = Number(endedRes.lastInsertRowid);
+        await fixtureMedia(endedId);
+        await db.endStream(endedId, 'streamer');
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${endedId}`, { token: READ })).body.stream.archive_public, 1, 'an ended public stream stays eligible');
+        const createOrdinary = async (title) => Number((await db.createStream({
+            user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title,
+        })).lastInsertRowid);
+        const pendingId = await createOrdinary('Waiting for first media');
+        // publication-proof: a stamp equal to the start is the ingest's (an RTMP publish stamps both in one second)
+        // unless migration 0058 copied it; 0090 tells the two apart from 0058's ledger time.
+        const sameSecondId = await createOrdinary('Media in the first second');
+        await db.run('UPDATE streams SET media_seen_at = started_at WHERE id = ?', [sameSecondId]);
+        // Streams from before 0058 (production applied it 12-17): its copy is no evidence, Live's own audio capture is.
+        await db.run("UPDATE ov_migrations SET applied_at = now() - interval '5 days' WHERE id = '0058'");
+        const createLegacy = async (title) => {
+            const id = await createOrdinary(title);
+            await db.run("UPDATE streams SET created_at = datetime('now', '-6 days'), started_at = datetime('now', '-6 days'), media_seen_at = datetime('now', '-6 days') WHERE id = ?", [id]);
+            return id;
+        };
+        const legacyId = await createLegacy('Old placeholder');
+        const legacyHeardId = await createLegacy('Old stream Live heard');
+        const legacySoundId = await createLegacy('Old stream with only sound');
+        const legacyTitledId = await createLegacy('Old placeholder with a title edit');
+        const migrationsDir = path.join(__dirname, '..', 'migrations');
+        const copiedFile = fs.readdirSync(migrationsDir).find((f) => /^\d{4,}_stream_media_seen_copied\.sql$/.test(f));
+        // The ledger production has when this release boots: every migration numbered below this one applied (main's 0081
+        // among them). The SDK's runner refuses a file numbered below an applied one, so this migration must come after all
+        // of them. Only the files numbered below it are copied: a migration added later numbers after it and is that
+        // change's own to prove.
+        {
+            const sql = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+            const before = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-chatctx-mig-'));
+            const upTo = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-chatctx-mig-'));
+            for (const f of sql.filter((f) => f < copiedFile)) {
+                fs.copyFileSync(path.join(migrationsDir, f), path.join(before, f));
+                fs.copyFileSync(path.join(migrationsDir, f), path.join(upTo, f));
+            }
+            fs.copyFileSync(path.join(migrationsDir, copiedFile), path.join(upTo, copiedFile));
+            const { createTestDb } = require('openvibe-sdk/testing');
+            const prod = await createTestDb({ migrations: before, store: 'pglite', service: 'live', max: 1 });
+            try {
+                const out = await prod.db.migrate({ dir: upTo, log: {} });
+                assert.deepStrictEqual(out.applied.map((m) => `${m.id}_${m.name}.sql`), [copiedFile], 'the chat archive migration applies on top of every migration already run');
+            } finally {
+                await prod.close();
+                fs.rmSync(before, { recursive: true, force: true });
+                fs.rmSync(upTo, { recursive: true, force: true });
+            }
+        }
+        const migrationCopied = fs.readFileSync(path.join(migrationsDir, copiedFile), 'utf8')
+            .replace(/^--.*$/gm, '').split(';').map((q) => q.trim()).filter(Boolean);
+        for (const q of migrationCopied) await db.run(q);
+        const copied = await db.all('SELECT id, media_seen_copied FROM streams WHERE id IN (?, ?, ?)', [streamId, sameSecondId, legacyId]);
+        assert.deepStrictEqual(Object.fromEntries(copied.map((r) => [Number(r.id), r.media_seen_copied])),
+            { [streamId]: false, [sameSecondId]: false, [legacyId]: true }, '0090 marks only the rows 0058 copied');
+        await db.addTimelineEvents([
+            { stream_id: legacyHeardId, kind: 'speech', start_sec: 12, end_sec: 14, text: 'hello chat' },
+            { stream_id: legacySoundId, kind: 'sound', start_sec: 30, label: 'Music' },
+            { stream_id: legacyTitledId, kind: 'title', start_sec: 0, text: 'A title', label: 'Manual title edit' },
+        ]);
+        for (const [id, expected, why] of [
+            [pendingId, 0, 'a stream with no first media is not published'],
+            [sameSecondId, 1, 'first media in the second the stream started is publication'],
+            [legacyId, 0, "0058's copy of the start time does not prove publication"],
+            [legacyHeardId, 1, 'an older stream whose speech Live transcribed keeps its public history'],
+            [legacySoundId, 1, 'an older stream whose sound Live heard keeps its public history'],
+            [legacyTitledId, 0, 'a title edit is not media evidence'],
+        ]) {
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${id}`, { token: READ })).body.stream.archive_public, expected, why);
+        }
+        const reserved = await db.createStream({
+            user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot,
+            title: 'Never published', awaitOpenrePublication: true,
+        });
+        const reservedId = Number(reserved.lastInsertRowid);
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${reservedId}`, { token: READ })).body.stream.archive_public, 0, 'an unpublished OpenRestream reservation is not public');
+        const agentSlot = async (slotId, visibility) => {
+            await db.run("INSERT INTO managed_streams (id, user_id, channel_id, title, kind, public_id) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 'agent', ?)", [slotId, streamer, channel.id, `Agent ${slotId}`, `ags_01J0000000000000000000${slotId}`]);
+            await db.run("INSERT INTO agent_streams (managed_stream_id, task, visibility, mode, state) VALUES (?, '{}'::jsonb, ?, 'watch', 'idle')", [slotId, visibility]);
+            return Number((await db.createStream({ user_id: streamer, channel_id: channel.id, managed_stream_id: slotId, title: `Agent stream ${slotId}` })).lastInsertRowid);
+        };
+        const privateId = await agentSlot(9301, 'private');
+        const unlistedId = await agentSlot(9302, 'unlisted');
+        const publicId = await agentSlot(9303, 'public');
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${privateId}`, { token: READ })).body.stream.archive_public, 0, 'private agent stream stays hidden');
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${unlistedId}`, { token: READ })).body.stream.archive_public, 0, 'unlisted agent stream stays hidden');
+        await fixtureMedia(publicId);
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 0, 'current visibility alone cannot prove the session was public');
+        await db.run('INSERT INTO stream_dataset_eligibility (stream_id, eligible_at_start, public_whole_session) VALUES (?, true, true)', [publicId]);
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 1, 'a proven and still-public agent stream is confirmed');
+        await db.run("UPDATE agent_streams SET visibility = 'private' WHERE managed_stream_id = 9303");
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 0, 'a withdrawn public agent stream stops being eligible');
+        const paged = (await call('GET', '/internal/chat-context/streams?after_id=0&limit=500', { token: READ })).body.rows;
+        const byId = new Map(paged.map((r) => [Number(r.id), Number(r.archive_public)]));
+        const archiveCases = [streamId, endedId, pendingId, sameSecondId, legacyId, legacyHeardId, legacySoundId, legacyTitledId, reservedId, privateId, unlistedId, publicId];
+        const archiveExpected = [1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0];
+        assert.deepStrictEqual(archiveCases.map((id) => byId.get(id)), archiveExpected, 'paged reads apply the same eligibility');
+        const activeArchive = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
+        const byActiveId = new Map(activeArchive.map((r) => [Number(r.id), Number(r.archive_public)]));
+        assert.deepStrictEqual(archiveCases.map((id) => byActiveId.get(id)), archiveExpected, 'active and recently ended reads apply the same eligibility');
+        assert.strictEqual((await call('GET', '/internal/chat-context/streams/999999', { token: READ })).body.stream, null, 'a missing stream is not confirmed');
+        // Unlisted (OpenVibe.Live#1884): every stream is still answered (rooms, relays and read aloud need it), and each
+        // row says whether its slot is unlisted, so Chat's public places can leave it out. A stream on no slot is listed.
+        {
+            assert.strictEqual(s.stream.unlisted, 0, 'a stream on a listed slot is listed');
+            const hider = await mkUser('hider', 'streamer');
+            const slot = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (?, 'quiet', 'Quiet', 'sk_quiet') RETURNING id", [hider])).lastInsertRowid);
+            // rtmp, so the session still classifies as an ordinary broadcast once its slot is deleted (archive_public below).
+            const hidden = Number((await db.createStream({ user_id: hider, managed_stream_id: slot, title: 'By link only', protocol: 'rtmp' })).lastInsertRowid);
+            await fixtureMedia(hidden);
+            const read = async () => {
+                const one = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body;
+                const page = (await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0];
+                const live = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows.find((r) => r.id === hidden);
+                const ms = (await call('GET', `/internal/chat-context/managed-streams?after_id=${slot - 1}&limit=1`, { token: READ })).body.rows[0];
+                assert.ok(live, 'an unlisted stream stays in the live rows: its room and relays keep working');
+                assert.ok(!('stream_key' in ms), 'the slot projection carries no stream key');
+                return [one.stream.unlisted, one.managed_stream.unlisted, page.unlisted, live.unlisted, ms.unlisted];
+            };
+            // The chat archive is public: an unlisted stream's chat is not in it, on any of the three reads.
+            const archived = async () => {
+                const one = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body.stream;
+                const page = (await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0];
+                const live = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows.find((r) => r.id === hidden);
+                return [one.archive_public, page.archive_public, live.archive_public];
+            };
+            assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'a listed slot reads 0 everywhere');
+            assert.deepStrictEqual(await archived(), [1, 1, 1], 'a listed, published stream is in the chat archive');
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]);
+            assert.deepStrictEqual(await read(), [1, 1, 1, 1, 1], 'the slot switched to unlisted reads 1 at once, on the stream it already runs too');
+            assert.deepStrictEqual(await archived(), [0, 0, 0], 'an unlisted stream is not in the public chat archive');
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body.stream.unlisted, 0, 'another slot is untouched');
+            await db.run('UPDATE managed_streams SET unlisted = false WHERE id = ?', [slot]);
+            assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'switched back, it is listed again');
+            assert.deepStrictEqual(await archived(), [1, 1, 1], 'switched back, its chat is archivable again');
+            await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [hidden]);
+            // The slot deleted while unlisted (migration 0079): its past session stays unlisted, it does not come back as
+            // listed; a listed slot deleted leaves its session listed.
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]);
+            const open = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (?, 'open', 'Open', 'sk_open') RETURNING id", [hider])).lastInsertRowid);
+            const shown = Number((await db.createStream({ user_id: hider, managed_stream_id: open, title: 'For all', protocol: 'rtmp' })).lastInsertRowid);
+            await fixtureMedia(shown);
+            await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [shown]);
+            await db.deleteManagedStream(slot, hider); await db.deleteManagedStream(open, hider);
+            const gone = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body;
+            assert.deepStrictEqual([gone.stream.managed_stream_id, gone.managed_stream], [null, null], 'the slot is gone');
+            assert.strictEqual(gone.stream.unlisted, 1, 'a deleted unlisted slot leaves its session unlisted');
+            assert.strictEqual(gone.stream.archive_public, 0, 'a deleted unlisted slot keeps its session out of the chat archive');
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0].unlisted, 1);
+            const shownGone = (await call('GET', `/internal/chat-context/streams/${shown}`, { token: READ })).body.stream;
+            assert.strictEqual(shownGone.unlisted, 0, 'a deleted listed slot leaves its session listed');
+            assert.strictEqual(shownGone.archive_public, 1, 'a deleted listed slot leaves its published rtmp session in the chat archive');
+        }
         const policy = (await call('GET', `/internal/chat-context/channels/${channel.id}/policy`, { token: READ })).body;
         // OpenVibe.Chat owns channel_moderation_settings/channel_moderators (roadmap T3) and reads them
         // locally; Live answers only the channel row and the language it owns.
@@ -1197,9 +1368,11 @@ const waitFor = async (pred, what, ms = 3000) => {
                         return res.end(JSON.stringify(a.body));
                     }
                     seen.push({ url: req.url, auth: req.headers.authorization, subject: req.headers['x-ov-subject'], body });
-                    const a = typeof answer === 'function' ? answer(body) : answer;
-                    res.statusCode = a.status;
-                    return res.end(JSON.stringify(a.body));
+                    // An answer may be held (a promise) until the test lets it go: Bot's late results.
+                    return Promise.resolve(typeof answer === 'function' ? answer(body) : answer).then((a) => {
+                        res.statusCode = a.status;
+                        res.end(JSON.stringify(a.body));
+                    });
                 });
             });
             await new Promise((r) => stub.listen(0, '127.0.0.1', r));
@@ -1240,10 +1413,11 @@ const waitFor = async (pred, what, ms = 3000) => {
                 // A robot made of buttons (Maticus's Cozmo Hobo: forward, turn_left, head_up … ir_light): Bot refuses drive
                 // and actuator before anything is spent, and the chat word is pressed as its button of that name. A hold
                 // button (Bot: "a hold button needs down or up") is pressed down for the pulse and released after it.
-                const NOT_ALLOWED = { status: 422, body: { code: 'bot.command_not_allowed', detail: 'not on this robot' } };
+                // Bot's own words for a command the robot cannot take (OpenVibe.Bot server/domain prepare and buildValue).
+                const notAllowed = (b) => ({ status: 422, body: { code: 'bot.command_not_allowed', detail: b.kind === 'button' ? 'this robot has no such button' : `this robot takes no ${b.kind} commands` } });
                 const BUTTONS = ['forward', 'turn_left', 'head_up', 'ir_light'];
                 answer = (b) => {
-                    if (b.kind !== 'button' || !BUTTONS.includes(b.value.name)) return NOT_ALLOWED;
+                    if (b.kind !== 'button' || !BUTTONS.includes(b.value.name)) return notAllowed(b);
                     if (b.value.name === 'head_up' && !b.value.state) return { status: 422, body: { code: 'bot.invalid_input', detail: 'a hold button needs down or up' } };
                     return { status: 200, body: { result: 'ack' } };
                 };
@@ -1257,7 +1431,7 @@ const waitFor = async (pred, what, ms = 3000) => {
                 assert.strictEqual((await hw({ from_user_id: viewer, command: 'head_up' })).body.ok, true);
                 await new Promise((r) => setTimeout(r, 700));
                 assert.deepStrictEqual(seen.slice(n1).map((x) => [x.body.kind, x.body.value, x.body.ms]), [
-                    ['actuator', { name: 'head', value: 1 }, 600], ['button', { name: 'head_up' }, undefined],
+                    ['actuator', { name: 'head', value: 1 }, undefined], ['button', { name: 'head_up' }, undefined],
                     ['button', { name: 'head_up', state: 'down' }, 600], ['button', { name: 'head_up', state: 'up' }, undefined]]);
                 const n2 = seen.length;
                 assert.strictEqual((await hw({ from_user_id: viewer, command: 'head_up' })).body.ok, true);
@@ -1275,6 +1449,115 @@ const waitFor = async (pred, what, ms = 3000) => {
                 const n4 = seen.length;
                 assert.strictEqual((await hw({ from_user_id: viewer, command: 'say:hi' })).body.reason, 'bot.command_not_allowed');
                 assert.strictEqual(seen.length - n4, 1, 'say is never pressed as a button');
+                // The camera words on a pan-tilt head (plan 177, the owner's Adeept): !headup tilts it, !lookleft pans it,
+                // each a place with no pulse, and on a robot of buttons !lookleft is still its button of that name.
+                answer = (b) => (b.kind === 'actuator' && ['pan', 'tilt'].includes(b.value.name) ? { status: 200, body: { result: 'ack' } }
+                    : b.kind === 'actuator' ? { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } } : notAllowed(b));
+                await pause();
+                const nLook = seen.length;
+                const sLook = stageSeen.length;
+                assert.strictEqual((await hw({ from_user_id: viewer, command: 'head_up' })).body.ok, true);
+                await pause();
+                assert.strictEqual((await hw({ from_user_id: viewer, command: 'button:lookleft' })).body.ok, true);
+                assert.deepStrictEqual(seen.slice(nLook).map((x) => [x.body.kind, x.body.value, x.body.ms]), [
+                    ['actuator', { name: 'head', value: 1 }, undefined], ['actuator', { name: 'tilt', value: 1 }, undefined],
+                    ['actuator', { name: 'pan', value: -1 }, undefined]]);
+                // Recognition (review of 7e651443): a camera word that came as button:<word> asks the robot's stage first,
+                // like any button word, and a stage that takes the word moves no head; Chat's own head_up does not.
+                assert.deepStrictEqual(stageSeen.slice(sLook).map((x) => x.body.word), ['lookleft']);
+                stageAnswer = (b) => (b.word === 'lookcenter' ? { status: 200, body: { handled: true, ok: true, message: 'You picked the centre camera.' } } : { status: 200, body: { handled: false } });
+                await pause();
+                const nStage = seen.length;
+                assert.deepStrictEqual((await hw({ from_user_id: viewer, command: 'button:lookcenter' })).body, { ok: true, result: 'stage', message: 'You picked the centre camera.' });
+                assert.strictEqual(seen.length, nStage, 'the stage\'s word moves no head');
+                stageAnswer = () => ({ status: 200, body: { handled: false } });
+                // Only what Bot confirmed is a success: centre's pan acked and its tilt refused is that refusal, and a nack
+                // is a failure.
+                answer = (b) => (b.kind === 'actuator' && b.value.name === 'pan' ? { status: 200, body: { result: 'ack' } }
+                    : b.kind === 'actuator' && b.value.name === 'tilt' ? { status: 403, body: { code: 'bot.not_your_turn', detail: 'wait for your turn' } }
+                        : b.kind === 'actuator' ? { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } } : notAllowed(b));
+                await pause();
+                const nCentre = seen.length;
+                const centre = await hw({ from_user_id: viewer, command: 'button:lookcenter' });
+                assert.deepStrictEqual([centre.body.ok, centre.body.reason, centre.body.message], [false, 'bot.not_your_turn', 'It is not your turn at the robot yet.']);
+                assert.deepStrictEqual(seen.slice(nCentre).map((x) => x.body.value), [{ name: 'head', value: 0 }, { name: 'pan', value: 0 }, { name: 'tilt', value: 0 }]);
+                answer = (b) => (b.kind === 'actuator' && b.value.name === 'pan' ? { status: 200, body: { result: 'nack' } } : { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } });
+                await pause();
+                const nacked = await hw({ from_user_id: viewer, command: 'button:lookright' });
+                assert.deepStrictEqual([nacked.body.ok, nacked.body.reason, nacked.body.result], [false, 'robot_nack', 'nack'], JSON.stringify(nacked.body));
+                answer = { status: 200, body: { result: 'expired' } };
+                await pause();
+                const expired = await hw({ from_user_id: viewer, command: 'forward' });
+                assert.deepStrictEqual([expired.body.ok, expired.body.reason, expired.body.message], [false, 'robot_expired', 'The robot did not answer in time.']);
+                answer = (b) => (b.kind === 'button' && b.value.name === 'lookleft' ? { status: 200, body: { result: 'ack' } } : notAllowed(b));
+                await pause();
+                const nLook2 = seen.length;
+                assert.strictEqual((await hw({ from_user_id: viewer, command: 'button:lookleft' })).body.ok, true);
+                assert.deepStrictEqual(seen.slice(nLook2).map((x) => [x.body.kind, x.body.value]), [['actuator', { name: 'pan', value: -1 }], ['button', { name: 'lookleft' }]]);
+                // A robot with no head commands and no button of that name either: the look's "does not do that" stands.
+                answer = (b) => notAllowed(b);
+                await pause();
+                const missingLook = await hw({ from_user_id: viewer, command: 'button:lookup' });
+                assert.deepStrictEqual([missingLook.body.ok, missingLook.body.reason, missingLook.body.message], [false, 'bot.command_not_allowed', 'This robot does not do that.']);
+                // Review of 0b327ad8, refusal versus unsupported. The owner's allowlist refusing this viewer the head
+                // ("actuator is not allowed for queue") is the refusal, said as theirs: the button of the same name is
+                // never pressed instead, even on a robot that has one and would ack it.
+                // Each call as its own viewer, so the route's per-viewer cooldown never needs a pause here.
+                const fresh = (() => { let n = 0; const A = 'ABCDEFGHJKMNPQRSTVWXYZ'; return () => `usr_01J9${A[n % 22].repeat(11)}${A[Math.floor(n++ / 22) % 22].repeat(11)}`; })();
+                answer = (b) => (b.kind === 'button' ? { status: 200, body: { result: 'ack' } } : { status: 422, body: { code: 'bot.command_not_allowed', detail: 'actuator is not allowed for queue' } });
+                const nRole = seen.length;
+                const role = await hw({ from_subject: fresh(), command: 'button:lookup' });
+                assert.deepStrictEqual([role.body.ok, role.body.reason, role.body.message], [false, 'bot.command_not_allowed', 'The robot\'s owner does not let you move its camera.'], JSON.stringify(role.body));
+                assert.deepStrictEqual(seen.slice(nRole).map((x) => x.body.kind), ['actuator'], 'no button pressed around the refusal');
+                // A robot that cannot take head commands at all presses its button, and that button's own refusal for the
+                // person (not your turn) is the answer, not "this robot does not do that".
+                answer = (b) => (b.kind === 'button' ? { status: 403, body: { code: 'bot.not_your_turn', detail: 'wait for your turn' } } : notAllowed(b));
+                const turn = await hw({ from_subject: fresh(), command: 'button:lookleft' });
+                assert.deepStrictEqual([turn.body.ok, turn.body.reason, turn.body.message], [false, 'bot.not_your_turn', 'It is not your turn at the robot yet.'], JSON.stringify(turn.body));
+                // Review of 0b327ad8, final settlement through the route: two viewers' camera words on one robot whose acks
+                // come back late, in both orders. The older one answers look.superseded (said by nobody), the newer its ack.
+                for (const order of ['newer answered first', 'older answered first']) {
+                    const held = [];
+                    let arrived = null;
+                    const next = () => new Promise((resolve) => { arrived = resolve; });
+                    answer = (b) => new Promise((resolve) => { held.push({ b, resolve }); if (arrived) { const a = arrived; arrived = null; a(); } });
+                    let came = next();
+                    const older = hw({ from_subject: fresh(), command: 'button:lookleft' });
+                    await came;
+                    came = next();
+                    const newer = hw({ from_subject: fresh(), command: 'button:lookright' });
+                    await came;
+                    assert.deepStrictEqual(held.map((h) => h.b.value), [{ name: 'pan', value: -1 }, { name: 'pan', value: 1 }], order);
+                    const ack = { status: 200, body: { result: 'ack' } };
+                    if (order === 'newer answered first') { held[1].resolve(ack); assert.deepStrictEqual((await newer).body, { ok: true, result: 'ack' }, order); held[0].resolve(ack); }
+                    else { held[0].resolve(ack); held[1].resolve(ack); }
+                    assert.deepStrictEqual((await older).body, { ok: false, reason: 'look.superseded' }, `${order}: the older look is not said as done`);
+                    assert.deepStrictEqual((await newer).body, { ok: true, result: 'ack' }, `${order}: the newer look's own answer`);
+                    // A late refusal of the older look is its answer, in either order.
+                    came = next();
+                    const olderRefused = hw({ from_subject: fresh(), command: 'button:lookup' });
+                    await came;
+                    came = next();
+                    const newerAcked = hw({ from_subject: fresh(), command: 'button:lookdown' });
+                    await came;
+                    const refusal = { status: 403, body: { code: 'bot.not_your_turn', detail: 'wait for your turn' } };
+                    if (order === 'newer answered first') { held[3].resolve(ack); held[2].resolve(refusal); } else { held[2].resolve(refusal); held[3].resolve(ack); }
+                    const late = (await olderRefused).body;
+                    assert.deepStrictEqual([late.ok, late.reason, late.message], [false, 'bot.not_your_turn', 'It is not your turn at the robot yet.'], `${order}: ${JSON.stringify(late)}`);
+                    assert.deepStrictEqual((await newerAcked).body, { ok: true, result: 'ack' }, order);
+                    // Review of e972aa68: a newer camera word from an account Bot refuses never reached the head, so the
+                    // older viewer's acked look is its success, in either order (it used to answer look.superseded).
+                    came = next();
+                    const operator = hw({ from_subject: fresh(), command: 'button:lookleft' });
+                    await came;
+                    came = next();
+                    const stranger = hw({ from_subject: fresh(), command: 'button:lookright' });
+                    await came;
+                    const notOperator = { status: 403, body: { code: 'bot.not_an_operator', detail: 'not an operator of this robot' } };
+                    if (order === 'newer answered first') { held[5].resolve(notOperator); held[4].resolve(ack); } else { held[4].resolve(ack); held[5].resolve(notOperator); }
+                    assert.deepStrictEqual((await operator).body, { ok: true, result: 'ack' }, `${order}: a refused newer word supersedes nothing`);
+                    assert.strictEqual((await stranger).body.reason, 'bot.not_an_operator', order);
+                }
                 // !drive / !join / !line / !turn get in the robot's line and !leave gets out (11-23): Bot's queue route as
                 // the viewer, its answer in chat words; on a robot that takes no turns the word is pressed as a button.
                 answer = (b) => ({ status: 200, body: { robot_id: ROBOT, queue: { active: false, position: 3, turn_ends_at: null } } });

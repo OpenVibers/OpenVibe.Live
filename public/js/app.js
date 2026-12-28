@@ -141,6 +141,7 @@ function channelPath(username, managedStreamIdOrSlug = null) {
     once if the sized copy fails (Media answers 404 for an object it cannot resize). */
 function ovImgW(url, w) {
     const s = String(url || '');
+    if (/^\/api\/rundown\/e\/[1-9]\d{0,11}\/picture$/.test(s)) return `${s}?w=${w}`;
     return /^https:\/\/openvibe\.media\/o\/med_[0-9A-Za-z]+$/.test(s) ? `${s}?w=${w}` : s;
 }
 const OV_IMG_RETRY = 'if(this.dataset.full&&this.src!==this.dataset.full){this.src=this.dataset.full;return}';
@@ -1000,7 +1001,7 @@ function doLogin() { window.location.href = '/api/auth/sso/login'; }
 function doRegister() { window.location.href = '/api/auth/sso/login'; }
 
 // Session hint: 'account' after a successful sign-in (silent SSO may re-sign you in when the
-// site token lapses), 'guest' after an explicit logout / "browse as guest" (never re-sign in).
+// site token lapses), 'guest' after an explicit logout / "browse as an anon" (never re-sign in).
 function _setSsoHint(v) { try { localStorage.setItem('ov_sso_hint', v); } catch { /* */ } }
 // Peer tabs only need to know that a cookie change committed, not who signed in.
 function _signalLiveSessionChange() {
@@ -1124,11 +1125,15 @@ function switchAccount() {
     _setSsoHint('account');
     location.href = '/api/auth/sso/login?prompt=select_account&next=' + encodeURIComponent(location.pathname + location.search);
 }
-/** "Browse as guest": signed out here only — openvibe.network still remembers you, so "Sign in" is one tap. */
-function browseAsGuest() { logout(); try { toast('Browsing as a guest — Sign in brings you straight back.', 'info'); } catch { /* */ } }
+/** "Browse as an anon": signed out here only — openvibe.network still remembers you, so "Sign in" is one tap. */
+function browseAsGuest() { logout(); try { toast('Browsing as an anon — Sign in brings you straight back.', 'info'); } catch { /* */ } }
 function logout() {
     _setSsoHint('guest');
     try { window.OpenVibeSSO && window.OpenVibeSSO.preventSilent(); } catch { /* */ }
+    // The small player's video in this tab (Shared's mini.js, plan 216) goes too: the navbar's own sign-out forgets it,
+    // but on Live the navbar hands sign-out to this function instead.
+    try { if (window.OpenVibeMini) window.OpenVibeMini.close(); } catch { /* */ }
+    try { sessionStorage.removeItem('ov-mini'); } catch { /* */ }
     // Clear server-side cookies via API
     fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
         .then(res => { if (res.ok) _signalLiveSessionChange(); }).catch(() => {});
@@ -1316,11 +1321,15 @@ function ovViewAttr(kind, id) {
         if (nav && (nav.globalPrivacyControl === true || nav.doNotTrack === '1')) return '';
     } catch { /* */ }
     const n = String(id == null ? '' : id);
+    // A paste is OpenVibe.Community's, named by its slug (its server/views/refs.js), so both sites add to one number.
+    if (kind === 'paste') return /^[\w-]{1,120}$/.test(n) ? ` data-ov-view="community:paste:${n}"` : '';
     if (!/^\d{1,15}$/.test(n)) return '';
     if (kind === 'clip' || kind === 'vod') return ` data-ov-view="media:${kind}:${n}"`;
     if (kind === 'stream') return ` data-ov-view="live:stream:${n}"`;
     return '';
 }
+/** A paste card's ref: only a public paste is counted (a private one is its owner's alone). */
+function pasteViewAttr(p) { return p && (!p.visibility || p.visibility === 'public') ? ovViewAttr('paste', p.slug) : ''; }
 // OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
 // with a [data-ov-view] element. Code that needs it waits for the script (and does nothing before the pin has it).
 function whenOpenVibeViews(fn, tries) {
@@ -1402,6 +1411,7 @@ function teardownRoute(nextPath) {
     stop('stopAiViewerActivity');
     stop('stopPlayerStatsPoll');
     stop('stopAgentStreamPage');
+    stop('stopRundownPage');   // a hidden Rundown page is not open: its episode's view clock stops (rundown.js)
     // The broadcast desk's polls only matter while you are on it. Leaving them running elsewhere
     // costs roughly a request a second for the rest of the session.
     const goingToBroadcast = typeof nextPath === 'string' && nextPath.startsWith('/broadcast');
@@ -1735,7 +1745,7 @@ function routeFromURL() {
         window.location.replace('/dmca');
         return;
     } else if (segments[0] === 'tos' || segments[0] === 'terms') {
-        window.location.replace('/tos');
+        window.location.replace('/terms');
         return;
     } else if (segments[0] === 'privacy') {
         window.location.replace('/privacy');
@@ -1783,9 +1793,9 @@ function routeFromURL() {
         }
     } else {
         // No such page here. Reached by an in-app move (a link, Back), the server has not seen this address: ask it
-        // once, as a page load. It knows the pages that moved to another site (server/web/moved-pages.js: /feed,
-        // /how-it-works …) and 301s there; anything else comes back as its 404 with this same shell, and this tab
-        // then shows the page below; so does a tab that is broadcasting, in a call or playing the small player, which a
+        // once, as a page load. It knows the pages that moved and the guessed ones (server/web/moved-pages.js: /feed,
+        // /how-it-works, /videos …) and 301s there; anything else comes back as its 404 with this same shell, and this
+        // tab then shows the page below; so does a tab that is broadcasting, in a call or playing the small player, which a
         // page load would cut off. The server's list of routes is server/web/page-status.js: keep the two in step.
         if (path !== OV_DOC_PATH && !_ovHoldsMedia()) { OV_DOC_PATH = path; location.replace(`${path}${location.search}${location.hash}`); return; }
         showNotFound();
@@ -1832,11 +1842,11 @@ function showNotFound({ title = 'Page not found', message = 'Nothing lives at th
                 if (!u || !u.username || !box.isConnected) return;
                 const href = `/@${u.username}`;
                 const a = document.createElement('a');
-                a.href = href; a.className = 'btn btn-primary'; a.textContent = `@${u.username}'s channel`;
+                a.href = href; a.className = 'btn btn-primary'; a.textContent = `@${u.display_name || u.username}'s channel`;
                 a.addEventListener('click', (e) => handleLinkClick(e, href));
                 links.querySelectorAll('.btn-primary').forEach((b) => b.classList.replace('btn-primary', 'btn-outline'));
                 links.prepend(a);
-                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.username}?`;
+                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.display_name || u.username}?`;
             }).catch(() => {});
         }
     }
@@ -1882,7 +1892,7 @@ function upgradeNotFound(el, { title, message, bare }) {
     if (bare) {
         asks.push(api(`/auth/user/${encodeURIComponent(bare)}`).then((d) => {
             const u = d && d.user;
-            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.username}'s channel`, meta: 'Channel', icon: 'user' });
+            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.display_name || u.username}'s channel`, meta: 'Channel', icon: 'user' });
         }).catch(() => {}));
     }
     asks.push(api('/streams').then((d) => {
@@ -2172,7 +2182,7 @@ async function openAnonChatInsight(anonId) {
     return _openChatInsightModal({
         title: anonId,
         iconClass: 'fa-user-secret',
-        subtitle: 'Anonymous chatter — how they chat today vs. overall, from their public messages.',
+        subtitle: 'Anon chatter — how they chat today vs. overall, from their public messages.',
         fetchUrl: `/chat/ai/anon/${encodeURIComponent(anonId)}`,
     });
 }
@@ -2577,7 +2587,10 @@ function _selSyncAllBtns() {
     document.querySelectorAll('.sel-all-btn[data-sel-container]').forEach(btn => {
         const c = document.getElementById(btn.dataset.selContainer);
         const wraps = c ? [...c.querySelectorAll('.sel-card-wrap[data-sel-type]')] : [];
-        btn.style.display = (window._selCtx.enabled && wraps.length) ? '' : 'none';
+        const on = !!(window._selCtx.enabled && wraps.length);
+        btn.style.display = on ? '' : 'none';
+        // The channel's Manage menu shows only while it has a tool (a class, not :has(): channel-state-classes.test.js).
+        btn.closest('.ch-owner-tools')?.classList.toggle('has-tools', on);
         const allSel = wraps.length && wraps.every(w => window._sel[w.dataset.selType]?.has(w.dataset.selId));
         const span = btn.querySelector('.sel-all-label');
         if (span) span.textContent = allSel ? 'Deselect all' : 'Select all';
@@ -3133,7 +3146,18 @@ document.addEventListener('click', (e) => {
     page.focus({ preventScroll: true }); page.scrollIntoView({ block: 'start' });
 }, true);
 
+// Closing the shared menu, a sheet or a picture takes its own step out of the history, at the same address: the page under it
+// stays as it is. It was drawn anew each time (12-26: closing the menu rebuilt the home and its row of apps stood still).
+const _addressNow = () => location.pathname + location.search + location.hash;
+let _addressSeen = _addressNow();
+for (const name of ['pushState', 'replaceState']) {
+    const step = history[name];
+    history[name] = function () { const out = step.apply(this, arguments); _addressSeen = _addressNow(); return out; };
+}
 window.addEventListener('popstate', () => {
+    const was = _addressSeen;
+    _addressSeen = _addressNow();
+    if (was === _addressSeen) return;
     if (location.pathname.startsWith('/popout')) return; // popout window: no SPA routing
     if (_userLoaded) {
         routeFromURL();
@@ -3173,13 +3197,57 @@ function ovLabelsOf(item) {
     if (item && (item.is_nsfw === true || Number(item.is_nsfw) === 1)) list.push('18+');
     return [...new Set(list)].filter((l) => Object.prototype.hasOwnProperty.call(OV_LABEL_NAMES, l));
 }
-function ovIsMine(item) {
-    try { return !!(currentUser && item && item.username && String(currentUser.username).toLowerCase() === String(item.username).toLowerCase()); } catch { return false; }
+/**
+ * Who posted it, as Live decides it: '@name', lower-cased, or '' without one. Kept in Live's own data-ov-labels-by,
+ * never in Shared's data-ov-labels-owner: Live's navbar runs auth: 'external', so ov-labels.js keeps the name it saw
+ * when it loaded and an owner mark it can read would keep the last person's 18+ things ungated after a sign-out.
+ */
+function ovOwnerMark(user) {
+    const name = user && typeof user.username === 'string' ? user.username.trim().toLowerCase() : '';
+    return name ? `@${name}` : '';
 }
-/** ' data-ov-labels="…"' for a card or player (empty for none, or for the viewer's own). */
+function ovIsMine(item) {
+    try { const me = ovOwnerMark(currentUser); return !!me && me === ovOwnerMark(item); } catch { return false; }
+}
+/**
+ * ' data-ov-labels="…"' for a card or player (empty for none). The full list and the poster's exact @name ride along
+ * (data-ov-labels-all, data-ov-labels-by), so a sign-in, sign-out or switch after the card was drawn re-decides
+ * whose it is (ovSyncLabelOwners); the attribute Shared and the 18+ blur act on is left off for the viewer's own.
+ */
 function ovLabelsAttr(item) {
     const labels = ovLabelsOf(item);
-    return labels.length && !ovIsMine(item) ? ` data-ov-labels="${esc(labels.join(','))}"` : '';
+    if (!labels.length) return '';
+    const all = esc(labels.join(','));
+    const owner = ovOwnerMark(item);
+    return `${ovIsMine(item) ? '' : ` data-ov-labels="${all}"`} data-ov-labels-all="${all}"${owner ? ` data-ov-labels-by="${esc(owner)}"` : ''}`;
+}
+/** Unmarked (the viewer's own, or no labels now): the label and every cover Shared put on it (Show, the 18+ gate) come off. */
+function ovUnmarkLabels(el) {
+    el.removeAttribute('data-ov-labels');
+    el.removeAttribute('data-ov-labels-state');
+    el.removeAttribute('data-ov-gate-opened');
+    if (el.hasAttribute('data-ov-gate')) {
+        // ov-labels.js added 'adult' for the 18+ label; a gate the page set for another reason stays.
+        el.setAttribute('data-ov-gate', String(el.getAttribute('data-ov-gate')).split(',').map((k) => k.trim()).filter((k) => k && k !== 'adult').join(','));
+        if (window.OVGate && typeof window.OVGate.apply === 'function') window.OVGate.apply(el);
+    }
+    const media = el.querySelector('[data-ov-labels-media]') || el;
+    media.classList.remove('ov-labels-cover', 'ov-gate-wait');
+    const gate = media.querySelector(':scope > .ov-labels-gate');
+    if (gate) gate.remove();
+}
+/** After the account changes: mark again what is no longer the viewer's own, release what now is. */
+function ovSyncLabelOwners(scope) {
+    const base = scope && scope.querySelectorAll ? scope : document;
+    const me = ovOwnerMark(currentUser);
+    for (const el of base.querySelectorAll('[data-ov-labels-all]')) {
+        const mine = !!me && el.getAttribute('data-ov-labels-by') === me;
+        if (mine) { if (el.hasAttribute('data-ov-labels')) ovUnmarkLabels(el); continue; }
+        if (el.hasAttribute('data-ov-labels')) continue;
+        el.setAttribute('data-ov-labels', el.getAttribute('data-ov-labels-all'));
+        if (el.hasAttribute('data-ov-labels-opened')) el.setAttribute('data-ov-gate-opened', '');
+    }
+    if (window.OVLabels && typeof window.OVLabels.apply === 'function') window.OVLabels.apply(base);
 }
 /** The chips, in words; 18+ in the warning colour. */
 function ovLabelChips(item) {
@@ -3190,10 +3258,16 @@ function ovLabelChips(item) {
 /** Mark (or unmark) an element already on the page, such as the channel's player. */
 function ovMarkLabels(el, item, { opened = false } = {}) {
     if (!el) return;
-    const labels = ovIsMine(item) ? [] : ovLabelsOf(item);
-    if (labels.length) el.setAttribute('data-ov-labels', labels.join(','));
-    else { el.removeAttribute('data-ov-labels'); el.removeAttribute('data-ov-labels-state'); }
+    const labels = ovLabelsOf(item);
+    const owner = ovOwnerMark(item);
+    if (labels.length) el.setAttribute('data-ov-labels-all', labels.join(',')); else el.removeAttribute('data-ov-labels-all');
+    if (labels.length && owner) el.setAttribute('data-ov-labels-by', owner); else el.removeAttribute('data-ov-labels-by');
     // The thing's own page (the channel's player): hide covers it rather than emptying the page (openvibe-shared 4.94.0).
     el.toggleAttribute('data-ov-labels-opened', Boolean(opened && labels.length));
+    if (labels.length && !ovIsMine(item)) el.setAttribute('data-ov-labels', labels.join(','));
+    else if (el.hasAttribute('data-ov-labels')) ovUnmarkLabels(el);
+    else el.removeAttribute('data-ov-labels-state');
     if (window.OVLabels && typeof window.OVLabels.apply === 'function') window.OVLabels.apply(el);
 }
+// A sign-in after the page was drawn (a silent one, a refreshed token), a sign-out or a switch: whose is it now.
+window.addEventListener('openvibe-auth-changed', () => { try { ovSyncLabelOwners(); } catch { /* labels are a courtesy */ } });

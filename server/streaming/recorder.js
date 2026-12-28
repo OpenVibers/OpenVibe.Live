@@ -412,7 +412,7 @@ class StreamRecorder {
             (rec.type === 'rtmp' || rec.type === 'rtp') &&
             await utcTimeline.readPolicy(streamId).catch(() => null);
         const requestTimeline = policy && Number(policy.user_id) === Number(stream.user_id);
-        const visibility = requestTimeline ? policy.visibility : await db.resolveStreamVodVisibility(stream);
+        let visibility = requestTimeline ? policy.visibility : await db.resolveStreamVodVisibility(stream);
         const { id } = await media.createVod({
             title: this._title(stream, opts),
             stream_id: streamId,
@@ -432,6 +432,18 @@ class StreamRecorder {
             },
         });
         rec.vodId = id;
+        // Asked again once Media answered (the timeline branch too): an agent stream made private while its VOD was
+        // being made records private (plan 319). A narrowing Media refused is written down for the agent sweep, which
+        // tries it again even after the stream ended or the process restarted.
+        if (visibility !== 'private' && stream.managed_stream_id
+            && await db.resolveStreamVodVisibility(stream) === 'private') {
+            visibility = 'private';
+            await media.updateVod(id, { visibility }).catch(async (err) => {
+                console.warn(`[VOD] stream ${streamId}: vod ${id} not made private yet:`, err.message);
+                await require('../agent-streams/recording-privacy').queue(stream.managed_stream_id, id)
+                    .catch((e) => console.warn(`[VOD] stream ${streamId}: vod ${id} narrowing not written down:`, e.message));
+            });
+        }
         // Remember what the recording was created with: a missing mirror row must not let a private-at-creation
         // recording look public to later readers (the AI viewer memory fold, Rundown episode audiences). Seed only:
         // a later part never overwrites the audience the stream's recording already has.
@@ -913,6 +925,20 @@ class StreamRecorder {
     }
 
     /**
+     * Does this stream still have a source to record? The room keeps its state for the resume
+     * grace, but with the producer gone there is no media: a new part would only fail after the
+     * wait and leave the owner another empty part (production, 12-18: stream 3445 healed at
+     * 08:52, 08:53 and 08:55, every attempt ending in "recording not started").
+     */
+    _hasLiveProducer(streamId) {
+        try {
+            const sfu = require('./webrtc-sfu');
+            if (typeof sfu.hasProducers !== 'function') return true;
+            return !!sfu.hasProducers('stream-' + streamId);
+        } catch { return true; }
+    }
+
+    /**
      * Heal recordings for live streams that should be recording but aren't (server
      * restart / Media restart). RTMP and JSMPEG re-point Media at the still-connected publisher;
      * WebRTC re-creates PlainRTP consumers via a fresh rtp ingest.
@@ -935,6 +961,10 @@ class StreamRecorder {
             const proto = stream.protocol;
             if (await this._recordedElsewhere(sid)) continue;
             if (WEBRTC_PROTOCOLS.has(proto)) {
+                // A part needs media. The RTMP branch below checks that its publisher is still
+                // there; the WebRTC branch must check the same, or a stream whose broadcaster is
+                // gone grows a new (empty) part on every heal.
+                if (!this._hasLiveProducer(sid)) continue;
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing recording for live ${proto} stream ${sid} (mode: ${mode})`);
                 try { await this.startRecording(sid, proto, {}, { mode }); }

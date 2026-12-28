@@ -77,6 +77,24 @@ const tokens = { getToken: async () => 'tok-run', invalidate() {} };
     assert.strictEqual(big.ok, false);
     assert.strictEqual((await a.decode(seg)).ok, true, 'still on the node after a segment that was too large');
 
+    // The same sound again (a retry, a restart) is answered from the cache, with no job; only the tokens are kept.
+    const posts = (calls) => calls.filter((c) => c.method === 'POST').length;
+    const loud = fakeRun({ result: { code: 0, stderr: `loading model… 600 MB\n${TOKEN_LINE}\ndone`, ms: 1400 } });
+    const c = createAsrRun({ env: ENV, fetchImpl: loud.fetchImpl, tokens, now, sleep, log: quiet });
+    const once = await c.decode(seg);
+    assert.deepStrictEqual([once.ok, once.cached], [true, false]);
+    const again = await c.decode(seg);
+    assert.deepStrictEqual([again.ok, again.cached, again.stderr, again.job], [true, true, TOKEN_LINE, 'job_1']);
+    assert.strictEqual(posts(loud.calls), 1, 'the same piece is never sent twice');
+    assert.strictEqual((await c.decode(seg, { language: 'de' })).cached, false, 'another language is another answer');
+    assert.strictEqual(posts(loud.calls), 2);
+    // Two decodes of one piece at once: both answered, one idempotency key, so Run runs it once.
+    const pair = fakeRun();
+    const d = createAsrRun({ env: ENV, fetchImpl: pair.fetchImpl, tokens, now, sleep, log: quiet });
+    const both = await Promise.all([d.decode(seg), d.decode(seg)]);
+    assert.ok(both.every((x) => x.ok));
+    assert.strictEqual(new Set(pair.calls.filter((x) => x.method === 'POST').map((x) => x.body.idempotency_key)).size, 1);
+
     // A failed job: { ok: false }, then five minutes local without asking Run, then the node again.
     const bad = fakeRun({ states: ['running', 'failed'] });
     const b = createAsrRun({ env: ENV, fetchImpl: bad.fetchImpl, tokens, now, sleep, log: quiet });
@@ -89,6 +107,7 @@ const tokens = { getToken: async () => 'tok-run', invalidate() {} };
     clock += 5 * 60 * 1000 + 1;
     await b.decode(seg);
     assert.ok(bad.calls.length > before, 'asked again after five minutes');
+    assert.strictEqual(posts(bad.calls), 2, 'a failure is never kept as an answer');
 
     // LIVE_ASR_LOCAL_FALLBACK=off (11-18: nothing heavy decodes on production): a failed segment is { ok: false } and
     // the next one asks the node again at once, no cooldown.
@@ -125,8 +144,38 @@ const tokens = { getToken: async () => 'tok-run', invalidate() {} };
     assert.ok(live.ok, live.error);
     assert.deepStrictEqual(live.segments.map((x) => [x.start, x.text]), [[21, 'Hello.']], 'the node\'s words, shifted like a local run\'s');
     assert.strictEqual(live.on, 'node');
+    // By word for a piece (live-pieces.js), on the piece's own clock; the second time from the cache.
+    const piece = await t.transcribeWavDetailed(seg, { live: true, offsetSec: 0, words: true });
+    assert.deepStrictEqual(piece.words, [{ t0: 1, t1: 1.5, text: 'Hello.' }]);
+    assert.strictEqual(piece.cached, true);
+    assert.strictEqual(posts(node.calls), 1);
+    assert.deepStrictEqual(t.phrasesOfWords([{ t0: 1, t1: 1.2, text: 'So' }, { t0: 1.3, t1: 1.4, text: 'uh,' }, { t0: 1.5, t1: 1.8, text: 'yes.' }, { t0: 4, t1: 4.3, text: 'Next' }]),
+        [{ start: 1, end: 1.8, text: 'So yes.' }, { start: 4, end: 4.3, text: 'Next' }], 'words back into lines by parseParakeet\'s rules');
     // Batch work stays local.
     const batch = await t.transcribeWavDetailed(seg, { offsetSec: 0 });
     assert.deepStrictEqual(batch.segments.map((x) => x.text), ['Local.']);
+
+    // Every piece live-pieces.js cuts fits the node's function: 30 s of talk with no pause (each cut at the longest
+    // piece), the local fallback off (11-18). A 14 s piece (448 KB) was refused before it was sent, and its words lost.
+    process.env.LIVE_ASR_LOCAL_FALLBACK = 'off';
+    const { wavBuffer } = require('../server/ai/caption-sessions');
+    const { createLivePieces, MAX_PIECE_SEC } = require('../server/ai/live-pieces');
+    const talkRun = fakeRun();
+    const talkNode = createAsrRun({ env: process.env, fetchImpl: talkRun.fetchImpl, tokens, log: quiet, sleep: async () => {} });
+    shared.asrRun = () => talkNode;
+    const lp = createLivePieces({ tmpDir: dir });
+    let noise = 1;
+    for (let k = 0; k < 3; k++) {
+        const pcm = Buffer.alloc(10 * 16000 * 2);
+        for (let i = 0; i < pcm.length / 2; i++) { noise = (noise * 1103515245 + 12345) % 2147483648; pcm.writeInt16LE(Math.round((noise / 2147483648 - 0.5) * 10000), i * 2); }
+        const file = path.join(dir, `talk-${k}.wav`);
+        fs.writeFileSync(file, wavBuffer(pcm));
+        await lp.take(3, { path: file, index: k, offsetSec: k * 10 });
+    }
+    const talked = lp.stats(3);
+    const sent = talkRun.calls.filter((x) => x.method === 'POST').map((x) => Buffer.from(x.body.args.audio_b64, 'base64').length);
+    assert.strictEqual(talked.failed, 0, `pieces lost: ${JSON.stringify(talked)}`);
+    assert.ok(talked.sent >= 2 && sent.length === talked.sent, `every piece went to the node: ${sent}`);
+    assert.ok(sent.every((n) => n <= MAX_WAV) && sent.some((n) => n === MAX_PIECE_SEC * 32000 + 44), `within ${MAX_WAV} bytes: ${sent}`);
     console.log('asr on the shared node: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));

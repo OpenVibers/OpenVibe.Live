@@ -74,6 +74,121 @@ const auto = require('../server/streaming/auto-title');
     const bcss = require('fs').readFileSync(require('path').join(__dirname, '../public/css/features/broadcast.css'), 'utf8');
     assert.ok(/\.gl-title-row\.is-auto \.gl-title-field \{ display: none; \}/.test(bcss), 'the box is hidden while it is on');
     assert.ok(!/Your own edit wins for a while/.test(ws), 'the toast no longer speaks of an edit there is no box for');
+
+    // old-title-manual-hold: past titles are style examples (a copy of one is refused, and the start waits for the next
+    // check instead of asking again every minute); the streamer's edit made while the AI writes is never overwritten.
+    {
+        const ms2 = (await db.createManagedStream({ user_id: uid, channel_id: null, slug: 'garage', title: 'Old garage tour', description: '', category: 'IRL', protocol: 'webrtc', streaming_method: 'browser', stream_key: 'g'.repeat(32), is_nsfw: 0 })).lastInsertRowid;
+        await db.run("INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at, ended_at, duration_seconds) VALUES (?, ?, 'Old garage tour', 0, '2026-12-11 10:00:00', '2026-12-11 12:00:00', 7200)", [uid, ms2]);
+        const sid2 = (await db.run('INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at) VALUES (?, ?, ?, 1, ?) RETURNING id', [uid, ms2, 'Old garage tour', started])).lastInsertRowid;
+        await auto.saveSettings(ms2, uid, { enabled: true, every_minutes: 10 });
+        const s2 = () => db.get('SELECT id, user_id, managed_stream_id, title, category, started_at FROM streams WHERE id = ?', [sid2]);
+        const old = () => db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', ['2026-01-01 00:00:00', ms2]);
+        let calls = 0;
+        const say = (title, during) => ({ complete: async () => { calls++; if (during) await during(); return { json: { title } }; } });
+        assert.strictEqual(await auto.titleFor({ slot: { id: ms2, title: 'x' }, stream: await s2(), userId: uid, start: true }, { llm: say('old GARAGE tour!'), styles: ['Old garage tour'], wordFilter: null }), null, 'a past title given back as it is is no title');
+        calls = 0;
+        assert.strictEqual(await auto.runFor(await s2(), { llm: say('Old garage tour'), wordFilter: null }), 'no-title', 'the start refuses a past title');
+        assert.strictEqual((await s2()).title, 'Old garage tour', 'and writes nothing');
+        assert.strictEqual(await auto.runFor(await s2(), { llm: say('a fresh garage title'), wordFilter: null }), 'not-due', 'a refused start waits for the next check');
+        assert.strictEqual(calls, 1, 'one AI call, not one a minute');
+        await old();
+        assert.strictEqual(await auto.runFor(await s2(), { llm: say('sorting the garage shelves'), wordFilter: null }), 'start');
+        await old();
+        assert.strictEqual(await auto.runFor(await s2(), { llm: say('Old garage tour'), wordFilter: null, now, styles: ['Old garage tour', 'sorting the garage shelves'] }), 'no-title', 'a check refuses a past title too');
+        assert.strictEqual(await auto.runFor(await s2(), { llm: say('x'), wordFilter: null, now }), 'not-due');
+        // The streamer edits while the AI writes (the route records the edit and sets the title): their title stays.
+        await old();
+        const edit = async () => {
+            await db.run('UPDATE streams SET title = ? WHERE id = ?', ['my title, typed mid-check', sid2]);
+            await auto.record({ userId: uid, msId: ms2, streamId: sid2, title: 'my title, typed mid-check', source: 'streamer' });
+        };
+        assert.strictEqual(await auto.runFor(await s2(), { llm: say('wiring the garage lights', edit), wordFilter: null, now, styles: [] }), 'streamer-edited', 'an edit during the check wins');
+        assert.strictEqual((await s2()).title, 'my title, typed mid-check', 'no stale overwrite of the live title');
+        assert.notStrictEqual((await db.getManagedStreamById(ms2)).title, 'wiring the garage lights', "nor of the slot's");
+        // A title changed with no history row (a stale tick row): the write still never lands over it.
+        await db.run("DELETE FROM stream_title_history WHERE managed_stream_id = ? AND source = 'streamer'", [ms2]);
+        await old();
+        const stale = await s2();
+        await db.run('UPDATE streams SET title = ? WHERE id = ?', ['changed elsewhere', sid2]);
+        const bare = async () => { await db.run('UPDATE streams SET title = ? WHERE id = ?', ['changed again mid-check', sid2]); };
+        assert.strictEqual(await auto.runFor(stale, { llm: say('wiring the garage lights', bare), wordFilter: null, now, styles: [] }), 'streamer-edited');
+        assert.strictEqual((await s2()).title, 'changed again mid-check', 'the conditional write leaves a changed title alone');
+        // The Go Live page's edit (PUT /managed/:id) writes the slot's title, then its history row: when the run checks
+        // between the two (or the best-effort row is never written), the slot's new title must still not be overwritten,
+        // and the live title not changed for it.
+        await old();
+        const slotEdit = async () => { await db.updateManagedStream(ms2, uid, { title: 'slot title typed mid-check' }); };
+        const before = (await s2()).title;
+        assert.strictEqual(await auto.runFor(await s2(), { llm: say('wiring the garage lights', slotEdit), wordFilter: null, now, styles: [] }), 'streamer-edited', "a slot edit during the check wins");
+        assert.strictEqual((await db.getManagedStreamById(ms2)).title, 'slot title typed mid-check', "no stale overwrite of the slot's title");
+        assert.strictEqual((await s2()).title, before, 'and the live title is left as it was');
+        assert.strictEqual((await auto.historyOf({ msId: ms2, limit: 1 }))[0].title !== 'wiring the garage lights', true, 'nothing kept as written');
+    }
+
+    // A refused start is not retried as a start for the rest of the stream: a streamer who keeps one title (every past
+    // stream "Coffee with Bob") gets that title back from the start prompt, which is refused as a copy. The next run, an
+    // interval later, checks what is happening (speech, camera, chat) like every check, instead of asking the start
+    // prompt again (no stream content, on their AI budget) every interval for the whole broadcast.
+    {
+        const ms3 = (await db.createManagedStream({ user_id: uid, channel_id: null, slug: 'coffee', title: 'Coffee with Bob', description: '', category: 'IRL', protocol: 'webrtc', streaming_method: 'browser', stream_key: 'c'.repeat(32), is_nsfw: 0 })).lastInsertRowid;
+        await db.run("INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at, ended_at, duration_seconds) VALUES (?, ?, 'Coffee with Bob', 0, '2026-12-12 10:00:00', '2026-12-12 12:00:00', 7200)", [uid, ms3]);
+        const sid3 = (await db.run('INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at) VALUES (?, ?, ?, 1, ?) RETURNING id', [uid, ms3, 'Coffee with Bob', started])).lastInsertRowid;
+        await auto.saveSettings(ms3, uid, { enabled: true, every_minutes: 10 });
+        const s3 = () => db.get('SELECT id, user_id, managed_stream_id, title, category, started_at FROM streams WHERE id = ?', [sid3]);
+        const seen = [];
+        const ai = (title) => ({ complete: async (o) => { seen.push(o); return { json: { title } }; } });
+        const happening = { speech: 'we are rebuilding the espresso machine pump today', picture: 'A man opening an espresso machine', sounds: '', chat: 'nice pump', any: true };
+        assert.strictEqual(await auto.runFor(await s3(), { llm: ai('Coffee with Bob'), wordFilter: null, now: happening }), 'no-title', 'the start gave back the one past title: refused');
+        // The start was tried on this stream (a minute after it began); an interval has passed since.
+        const tried = new Date(Date.now() - 19 * 60000).toISOString().replace('T', ' ').slice(0, 19);
+        await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', [tried, ms3]);
+        seen.length = 0;
+        assert.strictEqual(await auto.runFor(await s3(), { llm: ai('rebuilding the espresso pump'), wordFilter: null, now: happening }), 'auto', 'the next run is a check');
+        assert.ok(!/just starting/.test(seen[0].system) && /espresso machine pump/.test(seen[0].user), 'it reads what is happening, not the start prompt again');
+        assert.strictEqual((await s3()).title, 'rebuilding the espresso pump');
+        // With nothing happening yet, the retry is still a start (there is nothing to check).
+        const ms4 = (await db.createManagedStream({ user_id: uid, channel_id: null, slug: 'quiet', title: 'Quiet one', description: '', category: 'IRL', protocol: 'webrtc', streaming_method: 'browser', stream_key: 'q'.repeat(32), is_nsfw: 0 })).lastInsertRowid;
+        const sid4 = (await db.run('INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at) VALUES (?, ?, ?, 1, ?) RETURNING id', [uid, ms4, 'Quiet one', started])).lastInsertRowid;
+        await auto.saveSettings(ms4, uid, { enabled: true, every_minutes: 10 });
+        const s4 = () => db.get('SELECT id, user_id, managed_stream_id, title, category, started_at FROM streams WHERE id = ?', [sid4]);
+        const nothing = { speech: '', picture: '', sounds: '', chat: '', any: false };
+        assert.strictEqual(await auto.runFor(await s4(), { llm: ai('Quiet one'), wordFilter: null, now: nothing }), 'no-title');
+        await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', [tried, ms4]);
+        seen.length = 0;
+        assert.strictEqual(await auto.runFor(await s4(), { llm: ai('a quiet evening in'), wordFilter: null, now: nothing }), 'start');
+        assert.ok(/just starting/.test(seen[0].system), 'nothing to check yet: the start prompt again');
+    }
+
+    // Turned off or stopped while the AI writes: the page says "Auto title is off: write your own title" (or the stream
+    // is over), so the late answer writes nothing: not the live title, not the slot's, not the history. And a stream
+    // that ended before its turn in the tick gets no AI call at all.
+    {
+        const happening = { speech: 'we fix the bike chain', picture: 'A bike on a stand', sounds: '', chat: 'nice', any: true };
+        const cases = [
+            ['late-off', 'off', (ms) => auto.saveSettings(ms, uid, { enabled: false })],
+            ['late-stop', 'ended', (ms, sid) => db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE id = ?', [sid])],
+        ];
+        for (const [slug, want, during] of cases) {
+            const ms = (await db.createManagedStream({ user_id: uid, channel_id: null, slug, title: 'Bike day', description: '', category: 'IRL', protocol: 'webrtc', streaming_method: 'browser', stream_key: slug.slice(5, 6).repeat(32), is_nsfw: 0 })).lastInsertRowid;
+            const sid = (await db.run('INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at) VALUES (?, ?, ?, 1, ?) RETURNING id', [uid, ms, 'Bike day', started])).lastInsertRowid;
+            await auto.saveSettings(ms, uid, { enabled: true, every_minutes: 10 });
+            await auto.record({ userId: uid, msId: ms, streamId: sid, title: 'Bike day', source: 'start' });
+            await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', ['2026-01-01 00:00:00', ms]);
+            const row = await db.get('SELECT id, user_id, managed_stream_id, title, category, started_at FROM streams WHERE id = ?', [sid]);
+            const late = { complete: async () => { await during(ms, sid); return { json: { title: 'fixing the bike chain' } }; } };
+            assert.strictEqual(await auto.runFor(row, { llm: late, wordFilter: null, now: happening, styles: [] }), want, `${slug}: the late answer is not written`);
+            assert.strictEqual((await db.get('SELECT title FROM streams WHERE id = ?', [sid])).title, 'Bike day', `${slug}: the live title stays`);
+            assert.strictEqual((await db.getManagedStreamById(ms)).title, 'Bike day', `${slug}: the slot's title stays`);
+            assert.strictEqual((await auto.historyOf({ msId: ms, limit: 1 }))[0].title, 'Bike day', `${slug}: nothing kept as written`);
+            if (want === 'ended') {
+                await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', ['2026-01-01 00:00:00', ms]);
+                let asked = 0;
+                assert.strictEqual(await auto.runFor(row, { llm: { complete: async () => { asked++; return { json: { title: 'another bike title' } }; } }, wordFilter: null, now: happening, styles: [] }), 'ended', 'a tick row of a stream that ended since');
+                assert.strictEqual(asked, 0, 'no AI call for a stream that is over');
+            }
+        }
+    }
     console.log('auto title: a start title in their style, then what is happening, their edits win, every title kept');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
