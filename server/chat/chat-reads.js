@@ -279,6 +279,21 @@ function knownWindowStats(o = {}) {
     return load('known' + windowKey(b), async () => await remoteKnownWindowStats(b), () => null);
 }
 /**
+ * The same, only as Chat confirmed it within CACHE_TTL_MS: for a caller that shows the count as "now" and keeps its own
+ * copy (the home's quiet board, server/home/quiet-now.js). Chat not answering throws `Chat unavailable` even while an
+ * older answer is kept, so that caller shows no number and asks again, never re-keeping the old one as fresh; the last
+ * good value stays for every other reader. Outside chat mode there is no count: null.
+ */
+async function confirmedWindowStats(o = {}) {
+    if (!remote()) return null;
+    const b = bucketWindow(o);
+    const key = 'known' + windowKey(b);
+    await load(key, async () => await remoteKnownWindowStats(b), () => null);
+    const hit = fresh(key);
+    if (!hit) throw unavailable('window stats');
+    return hit.value;
+}
+/**
  * The same, for a caller that cannot await (the home-stats snapshot, the digest). Answers the last
  * good value, else null — never a synchronous local scan, so the hero never presents a local
  * count as Chat's; the caller decides what an unknown window means.
@@ -453,6 +468,23 @@ async function moderationMessageScope(id) {
         throw unavailable('moderation message scope');
     }
     return { id: scope.id, stream_id: scope.stream_id, channel_user_id: scope.channel_user_id };
+}
+
+/**
+ * Who said one chat line, for moderation by a guest label (Chat's CHAT_GUEST_LABELS): a label is what people see of a
+ * guest, two guests can hold the same one and one guest's can be another's after it left, so Live acts on the author
+ * Chat keeps beside the clicked line (its anon id, server side only). Asked of Chat now, never cached.
+ * { id, anon_id, stream_id, channel_user_id } for a guest's visible line (channel_user_id undefined when Chat did not
+ * say it); null when the line is gone, hidden or not a guest's; throws (the route answers 503) when Chat does not answer.
+ */
+async function guestLineAuthor(id) {
+    const out = await client.readMessages({ id });
+    if (!out || !Array.isArray(out.messages)) throw unavailable('anon line author');
+    const row = out.messages[0];
+    if (!row || Number(row.id) !== id) return null;
+    if (row.user_id || row.source_platform || typeof row.anon_id !== 'string' || !row.anon_id) return null;
+    const channel = row.channel_user_id === undefined ? undefined : (Number(row.channel_user_id) || null);
+    return { id, anon_id: row.anon_id, stream_id: Number(row.stream_id) || null, channel_user_id: channel };
 }
 
 /** Newest `limit` messages of a channel, oldest→newest (the AI persona's chat delta reads the cache). */
@@ -857,8 +889,8 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 
 module.exports = {
     siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
-    windowStats, windowStatsPeek, knownWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
-    moderationMessageScope, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
+    windowStats, windowStatsPeek, knownWindowStats, confirmedWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
+    moderationMessageScope, guestLineAuthor, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,

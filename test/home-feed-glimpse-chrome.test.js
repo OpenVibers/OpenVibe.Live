@@ -97,7 +97,7 @@ const head = [
 const markup = '<!doctype html><html data-theme-mode="dark"><head>' + head.join('') + '</head><body>' +
     '<main id="page-home" class="page active"><div class="container"><div style="height:2100px"></div>' +
     section + '</div></main><button id="openvibe-login-btn" hidden>Sign in</button><script src="/fixture.js"></script></body></html>';
-const localAssets = new Set(['/css/style.css', '/css/features/home.css', '/js/ov-loader.js', '/js/app-home.js']);
+const localAssets = new Set(['/css/style.css', '/css/features/home.css', '/js/ov-loader.js', '/js/app-home.js', '/js/home-feed-layout.js']);
 const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://test');
     const p = url.pathname;
@@ -162,7 +162,8 @@ async function checkCard(page, width) {
         const posts = [...list.querySelectorAll(':scope > article')];
         const first = posts[0];
         const brand = first.querySelector('.ov-site-chip.is-badge');
-        // Shared 4.504: a card's chip shows the site's short name beside its mark, at every width.
+        // Shared 4.504: a card's chip shows the site's short name beside its mark, at every width, and the whole name
+        // (OpenVibe.Live) is its tooltip (Ask 44, ov-home.js brandOf).
         const label0 = brand.querySelector('.ovsc-name');
         const picture = first.querySelector('.ovfd-media img');
         const actions = first.querySelector('.ovfd-acts');
@@ -178,7 +179,7 @@ async function checkCard(page, width) {
             templated: !!first.querySelector('a.ovfd-card') && !root.querySelector('.home-fg-card'),
             sharedMounted: !!window.OpenVibeHome?.glimpse,
             columns: getComputedStyle(list).gridTemplateColumns.split(' ').length,
-            visualBrand: label0.textContent, names: brand.querySelectorAll('.ovsc-name').length,
+            visualBrand: label0.textContent, names: brand.querySelectorAll('.ovsc-name').length, brandTip: brand.title,
             longFits: label.width > 0 && label.right <= header.right + 1,
             actualMark: brand.querySelector('.ov-mark')?.dataset.variant,
             author: first.querySelector('.ovfd-name').textContent, level: first.querySelector('.ovfd-lvl').textContent,
@@ -197,7 +198,8 @@ async function checkCard(page, width) {
     assert.equal(info.columns, width === 390 ? 1 : width >= 1500 ? 4 : 3);
     assert.equal(info.rendered % info.columns, 0, width + 'px: every row of the glimpse is full');
     assert.equal(info.actualMark, 'live', 'actual Shared OpenVibe.Live mark variant');
-    assert.deepEqual([info.visualBrand, info.names, info.longFits], ['Live', 1, true]);
+    assert.deepEqual([info.visualBrand, info.names, info.brandTip, info.longFits], ['Live', 1, 'OpenVibe.Live', true],
+        width + 'px: one name beside the mark, the short one, inside the header; the whole name as its tooltip');
     assert.deepEqual([info.author, info.level], ['Alex Example', 'Lv 23']);
     assert.deepEqual(info.actions, ['41 views', '3 comments', 'Like, 7 likes', 'Share']);
     assert.ok(!info.clipped && info.ctaHeight >= 44 && info.ctaBelow, 'layout and touch target');
@@ -235,14 +237,14 @@ async function checkCard(page, width) {
                     const label = range.getBoundingClientRect();
                     const header = card.querySelector('.ovfd-head').getBoundingClientRect();
                     const targets = [...card.querySelectorAll('.ovfd-acts button')];
-                    const info = { name: getComputedStyle(long).display === 'none' ? '' : long.textContent,
+                    const info = { name: getComputedStyle(long).display === 'none' ? '' : long.textContent, tip: chip.title,
                         readable: label.width > 0 && label.right <= header.right + 1,
                         mark: chip.querySelector('.ov-mark').dataset.variant,
                         minTarget: Math.min(...targets.map(button => button.offsetHeight)) };
                     card.style.maxWidth = '';
                     return info;
                 })()`);
-                assert.deepEqual([result.name, result.readable, result.mark], ['Live', true, 'live'],
+                assert.deepEqual([result.name, result.tip, result.readable, result.mark], ['Live', 'OpenVibe.Live', true, 'live'],
                     width + 'px ' + id + ': narrow cards keep the full site name and mark');
                 assert.ok(result.minTarget >= 44, width + 'px ' + id + ': Feed actions are at least 44px high');
             }

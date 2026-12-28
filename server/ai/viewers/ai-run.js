@@ -25,7 +25,7 @@ const localOnly = require('./local-only');
  *                                   AI was asked and said no (429 quota, 503 resting, a failed run) or could not be
  *                                   reached; retryAfterMs is AI's own Retry-After for THIS request, or null
  */
-async function viewerAttempt(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null }) {
+async function viewerAttempt(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null, prepareInput = null }) {
     const own = provider ? provider.credentialSubject : null;
     if (provider && !own) return { kind: 'skipped', reason: 'no_key' };
     if (!aiService.enabled()) return { kind: 'skipped', reason: 'ai_off' };
@@ -39,7 +39,11 @@ async function viewerAttempt(workflow, input, { provider = null, ownerUserId = n
     if (guard && !await guard()) return { kind: 'skipped', reason: 'stopped' };
     if (!await local()) return { kind: 'skipped', reason: 'local_only' };
     const started = Date.now();
-    const { run: r, cancelled, problem } = await aiService.runOutcome(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard: fence });
+    // prepareInput builds time-sensitive input after the fence above passed; it gets the fence and must await it as its
+    // last step (after its own reads), so the switch is read right before the request even when preparing took a while.
+    // A prepareInput that answers null sends nothing: the run is skipped (cancelled), never counted as AI refusing it.
+    const prepare = prepareInput && (() => prepareInput(fence));
+    const { run: r, cancelled, problem } = await aiService.runOutcome(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard: fence, prepareInput: prepare });
     if (cancelled && !r) return { kind: 'skipped', reason: 'stopped' };
     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
     if (!r) return refusedFrom(problem);

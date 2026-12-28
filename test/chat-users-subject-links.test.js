@@ -73,7 +73,8 @@ assert.equal(deco.querySelector('b'), null, 'a decorated display name is text, n
 assert.equal(deco.querySelector('img').getAttribute('src'), 'https://openvibe.media/o/med_abc', 'an uploaded picture is kept as it is');
 
 const anon = rows().find((r) => r.classList.contains('chat-users-anon'));
-assert.ok(anon && !anon.querySelector('a'), 'anonymous viewers are a count with no link');
+assert.ok(anon && !anon.querySelector('a'), 'anons are a count with no link');
+assert.equal(anon.textContent.trim(), '2 anons');
 assert.equal(panel.querySelectorAll(`a[href^="/u/"]`).length, 1, 'only the person with a subject gets a subject link');
 
 // Update: the list arrives again after Ada's socket rejoined under her new name; her link does not move.
@@ -104,10 +105,15 @@ assert.equal(first.logged[0].avatar_url, 'https://openvibe.network/avatar/ada?s=
     assert.equal(pop.document.querySelector('.pg-row[data-username="legacy_bob"] img').getAttribute('src'), 'https://openvibe.network/avatar/legacy_bob', 'no subject: as it was');
 }
 
+renderChatUsersList({ logged: [], anonCount: 1 });
+assert.equal(panel.querySelector('.chat-users-anon').textContent.trim(), '1 anon');
+renderChatUsersList({ logged: [], anonCount: 0 });
+assert.equal(panel.querySelector('.chat-users-anon'), null);
+
 // The helper on its own: odd input never throws and never makes a /u/ link.
 assert.equal(typeof chatUserRowRefs, 'function');
 assert.deepEqual(chatUserRowRefs({ username: 'x', subject: SUBJ.toLowerCase() }), { href: '/@x', avatar: null });
 assert.deepEqual(chatUserRowRefs({ username: 'x', subject: SUBJ, avatar_url: `https://openvibe.network/avatar/u/${SUBJ}` }),
     { href: `/u/${SUBJ}`, avatar: `https://openvibe.network/avatar/u/${SUBJ}` });
 assert.deepEqual(chatUserRowRefs(null), { href: '/@', avatar: null });
-console.log("chat who's-here: renamed member by subject, in-app move, popout and mention pictures, no-subject fallback, decorated name, anonymous count, update");
+console.log("chat who's-here: renamed member by subject, in-app move, popout and mention pictures, no-subject fallback, decorated name, anon counts, update");

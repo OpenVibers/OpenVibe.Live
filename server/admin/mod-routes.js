@@ -55,6 +55,30 @@ function invalidateRelayHidden(channelId) {
     chatReads.invalidate(channelId ? `hru:${Number(channelId)}` : 'hru:');
 }
 
+// A guest label (Guest-XXXXX, Chat's CHAT_GUEST_LABELS) is what people see of a guest in one room for one UTC day. It
+// names no one by itself: two guests can hold the same label, and the one a moderator sees on a line can be another
+// guest's once its holder left. So a label goes with the clicked line (message_id) and the action is on that line's
+// author, the anon id Chat keeps beside the row, read now (chat-reads guestLineAuthor). The line must be a guest's,
+// said in the room acted in (roomId; undefined: a staff lookup in any room). The line ({ anon_id, stream_id,
+// channel_user_id }), or null once it has answered: 400 (no line), 404 (the line is gone or not a guest's), 409
+// (another room's line) or 503 (Chat did not answer).
+async function guestOfLine(res, label, rawMessageId, roomId) {
+    const id = typeof rawMessageId === 'number' || (typeof rawMessageId === 'string' && /^[0-9]+$/.test(rawMessageId)) ? Number(rawMessageId) : NaN;
+    if (!Number.isSafeInteger(id) || id < 1) {
+        res.status(400).json({ error: `${label} is an anon label: act on it from one of its lines (message_id)` });
+        return null;
+    }
+    let line;
+    try { line = await chatReads.guestLineAuthor(id); }
+    catch (err) { if (chatReadError(res, err)) return null; throw err; }
+    if (!line) { res.status(404).json({ error: `That line of ${label} is not in chat now` }); return null; }
+    if (roomId !== undefined && (line.stream_id || null) !== (roomId || null)) {
+        res.status(409).json({ error: `That line of ${label} was said in another room` });
+        return null;
+    }
+    return line;
+}
+
 // All mod routes require auth (individual routes check specific permissions)
 router.use(requireAuth);
 
@@ -279,13 +303,26 @@ router.post('/stream-ban', async (req, res) => {
 
             res.json({ message: `${targetUser.username} banned from stream` });
         } else {
-            // Anon ban — look up IP from connected anon client
-            const anonClient = delivery.findClientByAnonId(anon_id, streamId);
+            // Anon ban — look up IP from connected anon client. A guest label (Guest-XXXXX) names the author of the
+            // clicked line in this room (guestOfLine): the ban row keeps that guest's anon id, as it always kept one.
+            let anonId = String(anon_id);
+            if (delivery.isGuestLabel(anonId)) {
+                const line = await guestOfLine(res, anonId, req.body.message_id, streamId);
+                if (!line) return;
+                anonId = line.anon_id;
+            }
+            const anonClient = delivery.findClientByAnonId(anonId, streamId);
             const resolvedIp = ip_address || anonClient?.ip || null;
+            // Chat holds a guest out by its address (it checks the account and the IP when a message comes in, never
+            // the anon id): with no address the row would stop no one, and the moderator would be told it did. A guest
+            // who left this chat (whose label may be someone else's now) is refused, and nothing is saved.
+            if (!resolvedIp) {
+                return res.status(409).json({ error: `${anon_id} is not in this chat now, so a ban would not hold: ban them while they are here` });
+            }
 
             await db.run(
                 `INSERT INTO bans (stream_id, ip_address, anon_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
-                [streamId, resolvedIp, anon_id, banReason, req.user.id, expires]
+                [streamId, resolvedIp, anonId, banReason, req.user.id, expires]
             );
 
             // Disconnect the anon user
@@ -296,9 +333,10 @@ router.post('/stream-ban', async (req, res) => {
                 scope_id: streamId,
                 actor_user_id: req.user.id,
                 action_type: 'stream_ban_anon',
-                details: { anon_id, reason: banReason, duration_hours: duration_hours || null },
+                details: { anon_id: anonId, reason: banReason, duration_hours: duration_hours || null },
             });
 
+            // The name the moderator used: a label answer never shows the anon id behind it.
             res.json({ message: `${anon_id} banned from stream` });
         }
     } catch (err) {
@@ -470,14 +508,37 @@ router.post('/delete-user-messages', async (req, res) => {
             }
         }
 
+        // A guest label: the author of the clicked line, which must be the room deleted in (a label on another room's
+        // line, or on a Global line deleted in a stream, is refused, never widened to the whole site).
+        let anonId = anon_id ? String(anon_id) : null;
+        if (!user_id && anonId && delivery.isGuestLabel(anonId)) {
+            const label = anonId;
+            const line = await guestOfLine(res, label, req.body.message_id, stream_id ? parseInt(stream_id) : null);
+            if (!line) return;
+            // A line of an offline channel's chat (no stream, one channel): Chat deletes a guest's lines in one stream
+            // or everywhere, never in one channel, so Delete all there would erase the guest's lines in every stream.
+            // Refused; its lines can be deleted one by one. (A channel Chat did not say is read as one: refused too.)
+            // So is a line said in no room (a forwarded Global line) clicked on an offline channel's page, which names
+            // that channel (channel_user_id) and no stream: the delete would reach every stream, not that chat.
+            const viewedChannel = !stream_id && req.body.channel_user_id != null && req.body.channel_user_id !== '';
+            if (!line.stream_id && (line.channel_user_id !== null || viewedChannel)) {
+                return res.status(409).json({ error: `Delete all for ${label} cannot be kept to this channel's chat: delete its lines one by one` });
+            }
+            anonId = line.anon_id;
+        }
+
         // Chat deletes the rows and broadcasts the deletes (also the site-wide one) itself.
         const [action, subject] = user_id ? ['delete-user-messages', { user_id: parseInt(user_id) }]
-            : anon_id ? ['delete-anon-messages', { anon_id: String(anon_id) }] : ['delete-relay-messages', { username: String(relay_username) }];
+            : anonId ? ['delete-anon-messages', { anon_id: anonId }] : ['delete-relay-messages', { username: String(relay_username) }];
         const scoped = { stream_id: scopedStreamId ? parseInt(scopedStreamId) : undefined, deleted_by: req.user.id };
         const r = await delivery.moderate(action, { ...subject, ...scoped });
-        const ids = (r && Array.isArray(r.ids)) ? r.ids : [];
+        // Chat answers the ids it deleted; no answer (down, refused, timed out) is not "0 deleted": the lines are still up.
+        if (!r || !Array.isArray(r.ids)) return res.status(503).json({ error: 'Chat did not confirm the deletion' });
+        const ids = r.ids;
 
-        const target = user_id ? `user ${user_id}` : anon_id ? `anon ${anon_id}` : `relay ${relay_username}`;
+        const target = user_id ? `user ${user_id}` : anonId ? `anon ${anonId}` : `relay ${relay_username}`;
+        // The audit keeps the anon id; the moderator's answer names whom they picked (a label stays a label).
+        const shown = !user_id && anonId && anonId !== String(anon_id) ? `anon ${anon_id}` : target;
         await delivery.logModeration({
             scope_type: scopedStreamId ? 'stream' : 'site',
             scope_id: scopedStreamId || undefined,
@@ -487,7 +548,7 @@ router.post('/delete-user-messages', async (req, res) => {
             details: { target, count: ids.length, stream_id: scopedStreamId || null },
         });
 
-        res.json({ message: `Deleted ${ids.length} message(s) from ${target}`, ids, count: ids.length });
+        res.json({ message: `Deleted ${ids.length} message(s) from ${shown}`, ids, count: ids.length });
     } catch (err) {
         console.error('[Mod] Bulk delete error:', err.message);
         res.status(500).json({ error: 'Failed to delete messages' });
@@ -745,7 +806,15 @@ router.get('/ip/user/:userId', permissions.requireGlobalMod, async (req, res) =>
 // ── Get IP info for an anon ──────────────────────────────────
 router.get('/ip/anon/:anonId', permissions.requireGlobalMod, async (req, res) => {
     try {
-        const anonId = req.params.anonId;
+        let anonId = req.params.anonId;
+        // A guest label (Guest-XXXXX): the author of the clicked line (?message_id=), in its room when one is given
+        // (?stream_id=), as Ban from stream and Delete all messages find it.
+        if (delivery.isGuestLabel(anonId)) {
+            const streamId = parseInt(req.query.stream_id);
+            const line = await guestOfLine(res, anonId, req.query.message_id, streamId || undefined);
+            if (!line) return;
+            anonId = line.anon_id;
+        }
         const latest = await db.getLatestIpForAnon(anonId);
         const linked = await db.getLinkedAccountsByAnon(anonId);
 

@@ -20,7 +20,7 @@ async function fetchSlotRsIntegration(managedStreamId, { force = false } = {}) {
     const cached = _rsSlotIntegrationCache.get(managedStreamId);
     if (!force && cached && Date.now() - cached.fetchedAt < 60000) return cached.integration;
     try {
-        const data = await api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`);
+        const data = await api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}&settings_only=1`);
         const integration = data.exists ? data.integration : null;
         _rsSlotIntegrationCache.set(managedStreamId, { fetchedAt: Date.now(), integration });
         return integration;
@@ -723,19 +723,58 @@ function setRobotStreamerStatus(message, tone = 'info', targetId = 'bc-rsStatus'
     el.style.color = colors[tone] || colors.info;
 }
 
-function populateRobotStreamerSelect(robots = [], selectedRobotId = '') {
+function populateRobotStreamerSelect(rs, { keepChoice = false } = {}) {
     const select = document.getElementById('bc-rsRobotSelect');
     if (!select) return;
-    const items = Array.isArray(robots) ? robots : [];
-    select.innerHTML = '<option value="">Validate to load your RobotStreamer streams</option>';
-    items.forEach((robot) => {
+    const previous = keepChoice && select.value;
+    const selectedId = String(rs.robotId || '');
+    const items = Array.isArray(rs.availableRobots) ? rs.availableRobots : [];
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = rs.robotListAvailable === false ? 'RobotStreamer list unavailable'
+        : rs.robotListAvailable === true ? (items.length ? 'Select a RobotStreamer stream' : 'No robots returned by RobotStreamer')
+            : 'Validate to load your RobotStreamer streams';
+    select.replaceChildren(placeholder);
+    for (const robot of items) {
         const option = document.createElement('option');
         option.value = robot.robot_id;
-        const viewers = Number(robot.viewers || 0);
-        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${viewers} viewer${viewers === 1 ? '' : 's'}`;
+        const count = robot.viewers;
+        const viewers = Number.isInteger(count) && count >= 0 ? `${count} viewer${count === 1 ? '' : 's'}` : 'viewer count unknown';
+        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'unknown'} • ${viewers}`;
         select.appendChild(option);
-    });
-    if (selectedRobotId) select.value = String(selectedRobotId);
+    }
+    if (selectedId && !items.some(robot => String(robot.robot_id) === selectedId)) {
+        const saved = document.createElement('option');
+        saved.value = selectedId;
+        saved.textContent = `${rs.streamName || `Robot ${selectedId}`} (saved)`;
+        select.appendChild(saved);
+    }
+    select.value = previous && Array.from(select.options).some(option => option.value === previous) ? previous : selectedId;
+}
+
+let _rsPanelRead = 0, _rsPanelWrite = 0;
+
+function _rsPanelSettings(integration, slot) {
+    return {
+        loaded: true, managedStreamId: slot || null,
+        enabled: !!integration.enabled, mirrorChat: integration.mirror_chat !== false,
+        hasToken: !!integration.has_token, robotId: String(integration.robot_id || ''),
+        ownerId: String(integration.owner_id || ''), ownerName: integration.owner_name || '',
+        streamName: integration.stream_name || '', passthrough: !!integration.passthrough,
+    };
+}
+
+function _rsSamePanelTarget(a, b) {
+    return a.managedStreamId === b.managedStreamId && a.hasToken === b.hasToken
+        && a.ownerId === b.ownerId && a.ownerName === b.ownerName && a.robotId === b.robotId;
+}
+
+function _rsPanelRoster(integration, previous) {
+    return typeof integration.robot_list_available === 'boolean' ? {
+        availableRobots: integration.available_robots || [], robotListAvailable: integration.robot_list_available,
+    } : {
+        availableRobots: previous?.availableRobots || [], robotListAvailable: previous?.robotListAvailable ?? null,
+    };
 }
 
 function syncRobotStreamerUI() {
@@ -746,7 +785,7 @@ function syncRobotStreamerUI() {
     setCheck('bc-rsEnabled', rs.enabled);
     setCheck('bc-rsMirrorChat', rs.mirrorChat);
     setVal('bc-rsRobotInput', rs.robotId);
-    populateRobotStreamerSelect(rs.availableRobots, rs.robotId);
+    populateRobotStreamerSelect(rs);
 
     const tokenEl = document.getElementById('bc-rsToken');
     if (tokenEl) tokenEl.placeholder = rs.hasToken
@@ -789,30 +828,38 @@ function syncRobotStreamerUI() {
 }
 
 async function loadRobotStreamerIntegration() {
+    const request = ++_rsPanelRead;
+    const write = _rsPanelWrite;
+    const managedStreamId = _restreamPanelSlotId();
+    const current = () => _rsPanelRead === request && _rsPanelWrite === write && _restreamPanelSlotId() === managedStreamId;
     const doLoad = async () => {
         try {
-            // The settings here are the RobotStreamer config of the slot this page is on. Without a
-            // slot the server answers only whether it relays the video (passthrough), exists:false.
-            const managedStreamId = _restreamPanelSlotId();
-            const data = await api(managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration');
+            // Settings are available without waiting for the optional provider roster.
+            const url = managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration';
+            const data = await api(managedStreamId ? `${url}&settings_only=1` : url);
+            if (!current()) return;
             const integration = data.integration || {};
-            broadcastState.robotStreamer = {
-                loaded: true,
-                managedStreamId: managedStreamId || null,
-                enabled: !!integration.enabled,
-                mirrorChat: integration.mirror_chat !== false,
-                hasToken: !!integration.has_token,
-                robotId: integration.robot_id || '',
-                ownerId: integration.owner_id || '',
-                streamName: integration.stream_name || '',
-                ownerName: integration.owner_name || '',
-                availableRobots: integration.available_robots || [],
-                passthrough: !!integration.passthrough,
+            const next = _rsPanelSettings(integration, managedStreamId);
+            const previous = broadcastState.robotStreamer;
+            const state = broadcastState.robotStreamer = {
+                ...next, ..._rsPanelRoster(integration, _rsSamePanelTarget(previous, next) ? previous : null),
             };
-            console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
             syncRobotStreamerUI();
+            if (managedStreamId && state.hasToken) {
+                // A preference-only save updates this same object. A replacement
+                // credential, target, account or slot cannot inherit its roster request.
+                const applyRoster = (roster) => {
+                    if (broadcastState.robotStreamer !== state || _restreamPanelSlotId() !== managedStreamId) return;
+                    if (roster && (!_rsSamePanelTarget(state, _rsPanelSettings(roster, managedStreamId))
+                        || roster.robot_list_available == null)) return;
+                    Object.assign(state, _rsPanelRoster(roster || { robot_list_available: false }));
+                    populateRobotStreamerSelect(state, { keepChoice: true });
+                };
+                api(url).then(({ integration: roster }) => { if (roster) applyRoster(roster); }, () => applyRoster(null));
+            }
         } catch (err) {
-            broadcastState.robotStreamer.loaded = true; // Mark loaded even on error so we don't block forever
+            if (!current()) return;
+            broadcastState.robotStreamer.loaded = true;
             setRobotStreamerStatus(err.message || 'Failed to load RobotStreamer settings', 'error');
         }
     };
@@ -827,7 +874,8 @@ function getRobotStreamerFormData() {
         enabled: !!document.getElementById('bc-rsEnabled')?.checked,
         mirror_chat: !!document.getElementById('bc-rsMirrorChat')?.checked,
         token: document.getElementById('bc-rsToken')?.value.trim() || '',
-        robot_input: selectRobot || inputRobot,
+        robot_input: inputRobot && inputRobot !== String(broadcastState.robotStreamer.robotId || '')
+            ? inputRobot : selectRobot || inputRobot,
         managed_stream_id: _restreamPanelSlotId() || null,
     };
 }
@@ -842,24 +890,23 @@ function _rsNeedsSlot(payload) {
 async function validateRobotStreamerIntegration() {
     const payload = getRobotStreamerFormData();
     if (_rsNeedsSlot(payload)) return;
+    const write = ++_rsPanelWrite;
+    const current = () => write === _rsPanelWrite && _restreamPanelSlotId() === payload.managed_stream_id;
     setRobotStreamerStatus('Validating RobotStreamer settings…', 'info');
     try {
         const data = await api('/robotstreamer/integration/validate', { method: 'POST', body: payload });
+        if (!current()) return;
         const integration = data.integration || {};
+        const next = _rsPanelSettings(integration, payload.managed_stream_id);
+        const previous = broadcastState.robotStreamer;
         broadcastState.robotStreamer = {
-            ...broadcastState.robotStreamer,
-            loaded: true,
-            hasToken: !!integration.has_token || !!payload.token,
-            robotId: integration.robot_id || payload.robot_input || '',
-            ownerId: integration.owner_id || '',
-            streamName: integration.stream_name || '',
-            ownerName: integration.owner_name || '',
-            availableRobots: integration.available_robots || [],
+            ...next, enabled: previous.enabled, mirrorChat: previous.mirrorChat, ..._rsPanelRoster(integration),
         };
         syncRobotStreamerUI();
         setRobotStreamerStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`}.`, 'success');
         toast('RobotStreamer settings validated', 'success');
     } catch (err) {
+        if (!current()) return;
         setRobotStreamerStatus(err.message || 'RobotStreamer validation failed', 'error');
         toast(err.message || 'RobotStreamer validation failed', 'error');
     }
@@ -868,22 +915,19 @@ async function validateRobotStreamerIntegration() {
 async function saveRobotStreamerIntegration() {
     const payload = getRobotStreamerFormData();
     if (_rsNeedsSlot(payload)) return;
+    const write = ++_rsPanelWrite;
+    const current = () => write === _rsPanelWrite && _restreamPanelSlotId() === payload.managed_stream_id;
     setRobotStreamerStatus('Saving RobotStreamer settings…', 'info');
     try {
         const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
+        if (!current()) return;
         const integration = data.integration || {};
-        broadcastState.robotStreamer = {
-            ...broadcastState.robotStreamer,
-            loaded: true,
-            enabled: !!integration.enabled,
-            mirrorChat: integration.mirror_chat !== false,
-            hasToken: !!integration.has_token,
-            robotId: integration.robot_id || '',
-            ownerId: integration.owner_id || '',
-            streamName: integration.stream_name || '',
-            ownerName: integration.owner_name || '',
-            availableRobots: integration.available_robots || broadcastState.robotStreamer.availableRobots || [],
-        };
+        const next = _rsPanelSettings(integration, payload.managed_stream_id);
+        const previous = broadcastState.robotStreamer;
+        const preferencesOnly = !payload.token && integration.robot_list_available == null
+            && _rsSamePanelTarget(previous, next);
+        if (preferencesOnly) Object.assign(previous, next);
+        else broadcastState.robotStreamer = { ...next, ..._rsPanelRoster(integration) };
         const tokenEl = document.getElementById('bc-rsToken');
         if (tokenEl) tokenEl.value = '';
         syncRobotStreamerUI();
@@ -908,6 +952,7 @@ async function saveRobotStreamerIntegration() {
         }
         toast('RobotStreamer settings saved', 'success');
     } catch (err) {
+        if (!current()) return;
         setRobotStreamerStatus(err.message || 'Failed to save RobotStreamer settings', 'error');
         toast(err.message || 'Failed to save RobotStreamer settings', 'error');
     }
@@ -1384,6 +1429,7 @@ async function bcDeleteRecording(btn) {
         const item = btn.closest('.bc-last-item');
         if (item) item.remove();
         toast(window.VodDelete ? window.VodDelete.said(r).replace(/^Video/, 'Recording') : 'Recording deleted', 'success');
+        if (window.VodDelete && window.VodDelete.after) window.VodDelete.after(r, { noun: 'Recording' });   // a stored copy still going (plan 16)
     } catch (e) { btn.disabled = false; toast(e.message || 'Could not delete the recording', 'error'); }
 }
 window.bcDeleteRecording = bcDeleteRecording;
@@ -2278,7 +2324,7 @@ function syncSettingsUI() {
     setVal('bc-ttsDuration', s.ttsDuration); setVal('bc-ttsNames', s.ttsNames); setVal('bc-ttsQueue', s.ttsQueue);
     setVal('bc-notificationVolume', s.notificationVolume); setVal('bc-manualGain', s.manualGain);
     setCheck('bc-autoGain', s.autoGain); setCheck('bc-echoCancellation', s.echoCancellation);
-    setCheck('bc-noiseSuppression', s.noiseSuppression); setCheck('bc-manualGainEnabled', s.manualGainEnabled);
+    setCheck('bc-noiseSuppression', s.noiseSuppression); setCheck('gl-noise-cut', s.noiseSuppression); setCheck('bc-manualGainEnabled', s.manualGainEnabled);
     setCheck('bc-force48kSampleRate', s.force48kSampleRate);
     // Restore the opt-in alerts from localStorage (not synced to server — local preferences). Both
     // disconnect toggles (browser and encoder settings) show the one preference.
@@ -4115,10 +4161,10 @@ async function captureMediaInto(ss, opts = {}) {
                 } catch (secondErr) {
                     tried.push(secondErr);
                     if (_cameraAnswerIsFinal(secondErr)) throw secondErr;
-                    // Fallback 2: bare minimum — just {video: true, audio: true}
+                    // Fallback 2: bare minimum — any camera, any microphone, heard as chosen
                     console.warn('[Broadcast] facingMode fallback failed, trying bare minimum:', secondErr.message);
                     try {
-                        ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: true });
+                        ss.localStream = await _getUserMediaWithTimeout({ video: true, audio: _bcSoundWishes(s) });
                     } catch (thirdErr) {
                         tried.push(thirdErr);
                         if (_cameraAnswerIsFinal(thirdErr)) throw thirdErr;
@@ -4130,7 +4176,7 @@ async function captureMediaInto(ss, opts = {}) {
                 console.warn('[Broadcast] Combined capture failed, trying separate:', tried[tried.length - 1].message);
                 let vStream = null, aStream = null, lastErr = tried[tried.length - 1];
                 try { vStream = await _getUserMediaWithTimeout({ video: true }); } catch (e) { lastErr = e; tried.push(e); }
-                try { aStream = await _getUserMediaWithTimeout({ audio: true }); } catch (e) { lastErr = e; tried.push(e); }
+                try { aStream = await _getUserMediaWithTimeout({ audio: _bcSoundWishes(s) }); } catch (e) { lastErr = e; tried.push(e); }
                 // The browser's own reasons ride along (12-13: the report said only "Could not access any camera"),
                 // and the words people see follow the real one (blocked, busy, not found).
                 if (!vStream && !aStream) throw Object.assign(new Error('Could not access any camera or microphone'), {
@@ -4484,6 +4530,26 @@ function _goLiveMediaProblem({ error = null, verdict = null, mode = 'camera', so
     return box;
 }
 
+/**
+ * How the microphone hears, as the person set it: the room as it is, unless they turned a cleaner on. Always said, never
+ * left out: a browser that is asked for plain sound (`audio: true`) switches its own cleaning on, and an Android phone then
+ * goes into call mode (a gate, narrow sound) for the whole stream (12-26, @Maticus: the preview's microphone went live
+ * that way, and only leaving the page and coming back brought the good sound). Wishes, not demands: no phone refuses them.
+ */
+function _bcSoundWishes(s = broadcastState.settings) {
+    return { autoGainControl: !!s.autoGain, echoCancellation: !!s.echoCancellation, noiseSuppression: !!s.noiseSuppression };
+}
+
+/** One switch for a noisy place (the go-live card's "Cut background noise"): the three cleaners together. */
+function _bcSetNoiseCut(on) {
+    for (const key of ['autoGain', 'echoCancellation', 'noiseSuppression']) {
+        broadcastState.settings[key] = !!on;
+        const box = document.getElementById(`bc-${key}`);
+        if (box) box.checked = !!on;
+    }
+    saveBroadcastSettings();
+}
+
 function buildAudioConstraints(s, forceAudio, { soft = false } = {}) {
     const audio = {};
     const audioDevice = forceAudio || s.forceAudio;
@@ -4492,7 +4558,7 @@ function buildAudioConstraints(s, forceAudio, { soft = false } = {}) {
     if (audioDevice && audioDevice !== 'default') {
         audio.deviceId = soft ? audioDevice : { exact: audioDevice };
     }
-    audio.autoGainControl = !!s.autoGain; audio.echoCancellation = !!s.echoCancellation; audio.noiseSuppression = !!s.noiseSuppression;
+    Object.assign(audio, _bcSoundWishes(s));
     if (s.force48kSampleRate) audio.sampleRate = 48000;
     return audio;
 }
@@ -7920,6 +7986,7 @@ function initBroadcastSettingsListeners() {
         const el = document.getElementById(`bc-${key}`);
         if (el) el.addEventListener('change', () => {
             updateBroadcastSetting(key, el.checked);
+            if (key === 'noiseSuppression') { const cut = document.getElementById('gl-noise-cut'); if (cut) cut.checked = el.checked; }
             // Re-acquire audio track live if an audio processing setting changed while streaming
             if (['autoGain', 'echoCancellation', 'noiseSuppression', 'force48kSampleRate'].includes(key)) {
                 const ss = getActiveStreamState();

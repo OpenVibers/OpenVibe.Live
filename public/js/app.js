@@ -141,6 +141,7 @@ function channelPath(username, managedStreamIdOrSlug = null) {
     once if the sized copy fails (Media answers 404 for an object it cannot resize). */
 function ovImgW(url, w) {
     const s = String(url || '');
+    if (/^\/api\/rundown\/e\/[1-9]\d{0,11}\/picture$/.test(s)) return `${s}?w=${w}`;
     return /^https:\/\/openvibe\.media\/o\/med_[0-9A-Za-z]+$/.test(s) ? `${s}?w=${w}` : s;
 }
 const OV_IMG_RETRY = 'if(this.dataset.full&&this.src!==this.dataset.full){this.src=this.dataset.full;return}';
@@ -1000,7 +1001,7 @@ function doLogin() { window.location.href = '/api/auth/sso/login'; }
 function doRegister() { window.location.href = '/api/auth/sso/login'; }
 
 // Session hint: 'account' after a successful sign-in (silent SSO may re-sign you in when the
-// site token lapses), 'guest' after an explicit logout / "browse as guest" (never re-sign in).
+// site token lapses), 'guest' after an explicit logout / "browse as an anon" (never re-sign in).
 function _setSsoHint(v) { try { localStorage.setItem('ov_sso_hint', v); } catch { /* */ } }
 // Peer tabs only need to know that a cookie change committed, not who signed in.
 function _signalLiveSessionChange() {
@@ -1124,8 +1125,8 @@ function switchAccount() {
     _setSsoHint('account');
     location.href = '/api/auth/sso/login?prompt=select_account&next=' + encodeURIComponent(location.pathname + location.search);
 }
-/** "Browse as guest": signed out here only — openvibe.network still remembers you, so "Sign in" is one tap. */
-function browseAsGuest() { logout(); try { toast('Browsing as a guest — Sign in brings you straight back.', 'info'); } catch { /* */ } }
+/** "Browse as an anon": signed out here only — openvibe.network still remembers you, so "Sign in" is one tap. */
+function browseAsGuest() { logout(); try { toast('Browsing as an anon — Sign in brings you straight back.', 'info'); } catch { /* */ } }
 function logout() {
     _setSsoHint('guest');
     try { window.OpenVibeSSO && window.OpenVibeSSO.preventSilent(); } catch { /* */ }
@@ -1410,6 +1411,7 @@ function teardownRoute(nextPath) {
     stop('stopAiViewerActivity');
     stop('stopPlayerStatsPoll');
     stop('stopAgentStreamPage');
+    stop('stopRundownPage');   // a hidden Rundown page is not open: its episode's view clock stops (rundown.js)
     // The broadcast desk's polls only matter while you are on it. Leaving them running elsewhere
     // costs roughly a request a second for the rest of the session.
     const goingToBroadcast = typeof nextPath === 'string' && nextPath.startsWith('/broadcast');
@@ -1840,11 +1842,11 @@ function showNotFound({ title = 'Page not found', message = 'Nothing lives at th
                 if (!u || !u.username || !box.isConnected) return;
                 const href = `/@${u.username}`;
                 const a = document.createElement('a');
-                a.href = href; a.className = 'btn btn-primary'; a.textContent = `@${u.username}'s channel`;
+                a.href = href; a.className = 'btn btn-primary'; a.textContent = `@${u.display_name || u.username}'s channel`;
                 a.addEventListener('click', (e) => handleLinkClick(e, href));
                 links.querySelectorAll('.btn-primary').forEach((b) => b.classList.replace('btn-primary', 'btn-outline'));
                 links.prepend(a);
-                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.username}?`;
+                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.display_name || u.username}?`;
             }).catch(() => {});
         }
     }
@@ -1890,7 +1892,7 @@ function upgradeNotFound(el, { title, message, bare }) {
     if (bare) {
         asks.push(api(`/auth/user/${encodeURIComponent(bare)}`).then((d) => {
             const u = d && d.user;
-            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.username}'s channel`, meta: 'Channel', icon: 'user' });
+            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.display_name || u.username}'s channel`, meta: 'Channel', icon: 'user' });
         }).catch(() => {}));
     }
     asks.push(api('/streams').then((d) => {
@@ -2180,7 +2182,7 @@ async function openAnonChatInsight(anonId) {
     return _openChatInsightModal({
         title: anonId,
         iconClass: 'fa-user-secret',
-        subtitle: 'Anonymous chatter — how they chat today vs. overall, from their public messages.',
+        subtitle: 'Anon chatter — how they chat today vs. overall, from their public messages.',
         fetchUrl: `/chat/ai/anon/${encodeURIComponent(anonId)}`,
     });
 }
@@ -2585,7 +2587,10 @@ function _selSyncAllBtns() {
     document.querySelectorAll('.sel-all-btn[data-sel-container]').forEach(btn => {
         const c = document.getElementById(btn.dataset.selContainer);
         const wraps = c ? [...c.querySelectorAll('.sel-card-wrap[data-sel-type]')] : [];
-        btn.style.display = (window._selCtx.enabled && wraps.length) ? '' : 'none';
+        const on = !!(window._selCtx.enabled && wraps.length);
+        btn.style.display = on ? '' : 'none';
+        // The channel's Manage menu shows only while it has a tool (a class, not :has(): channel-state-classes.test.js).
+        btn.closest('.ch-owner-tools')?.classList.toggle('has-tools', on);
         const allSel = wraps.length && wraps.every(w => window._sel[w.dataset.selType]?.has(w.dataset.selId));
         const span = btn.querySelector('.sel-all-label');
         if (span) span.textContent = allSel ? 'Deselect all' : 'Select all';
@@ -3141,7 +3146,18 @@ document.addEventListener('click', (e) => {
     page.focus({ preventScroll: true }); page.scrollIntoView({ block: 'start' });
 }, true);
 
+// Closing the shared menu, a sheet or a picture takes its own step out of the history, at the same address: the page under it
+// stays as it is. It was drawn anew each time (12-26: closing the menu rebuilt the home and its row of apps stood still).
+const _addressNow = () => location.pathname + location.search + location.hash;
+let _addressSeen = _addressNow();
+for (const name of ['pushState', 'replaceState']) {
+    const step = history[name];
+    history[name] = function () { const out = step.apply(this, arguments); _addressSeen = _addressNow(); return out; };
+}
 window.addEventListener('popstate', () => {
+    const was = _addressSeen;
+    _addressSeen = _addressNow();
+    if (was === _addressSeen) return;
     if (location.pathname.startsWith('/popout')) return; // popout window: no SPA routing
     if (_userLoaded) {
         routeFromURL();

@@ -92,7 +92,7 @@ function reportedCost(v) {
  * answered 5xx without AI's own code, or a 2xx answer could not be read.
  */
 function _retryAfterSeconds(res) { const n = Number(res && res.headers && res.headers.get('retry-after')); return n > 0 ? n : null; }   // a huge one is kept (the caller caps it)
-async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, { runNotFound = false, outcome = null, why = null, track = null } = {}) {
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, { runNotFound = false, outcome = null, why = null, track = null, prepareInput = null } = {}) {
     const note = (o) => { if (outcome) Object.assign(outcome, o); };
     const explain = (o) => { if (why) Object.assign(why, { status: 0, code: '', detail: '', retry_after_seconds: null, sent: false, uncertain: false }, o); };
     let headers;
@@ -105,6 +105,14 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
     // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
     // billable run POST (nor its 401 retry).
     if (guard && !await guard()) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
+    // A caller with time-sensitive input constructs it only after every dispatch prerequisite.
+    // Rebuild even on the authenticated retry; a stale protected snapshot must never be reused.
+    // No input (null) means the caller withdrew the run: nothing was sent, so it is cancelled, not refused.
+    if (prepareInput) {
+        const input = await prepareInput();
+        if (input == null) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'withdrawn before the request was sent' }); return null; }
+        body = { ...body, input };
+    }
     let res;
     if (track) { track.sent = true; track.status = null; }
     try {
@@ -130,7 +138,7 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
         if (guard && !await guard()) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true, guard, { runNotFound, outcome, why, track });
+        return await _fetchJson(method, path, body, timeoutMs, true, guard, { runNotFound, outcome, why, track, prepareInput });
     }
     // AI's own answer that it has no such run (run.not_found), for a caller that keeps run ids: not an outage.
     if (runNotFound && res.status === 404 && json && json.code === 'run.not_found') return { runNotFound: true };
@@ -196,7 +204,7 @@ async function runOutcome(workflow, input, opts = {}) {
     return { run: r, cancelled: !!outcome.cancelled, problem: outcome.problem || null };
 }
 
-async function _run(workflow, input, { target, attribution, idempotencyKey, maxCostUsd = null, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false, track = null } = {}, outcome = null) {
+async function _run(workflow, input, { target, attribution, idempotencyKey, maxCostUsd = null, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false, track = null, prepareInput = null } = {}, outcome = null) {
     if (!enabled()) { if (outcome) outcome.cancelled = true; return null; }
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -208,7 +216,7 @@ async function _run(workflow, input, { target, attribution, idempotencyKey, maxC
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
         options: options || undefined,
-    }, wait + 15000, false, guard, { outcome, why, track });
+    }, wait + 15000, false, guard, { outcome, why, track, prepareInput });
     let r = created && created.run;
     if (!r) {
         if (outcome && !outcome.cancelled && !outcome.problem) outcome.problem = { status: 0, code: 'run.missing', retry_after_seconds: null };

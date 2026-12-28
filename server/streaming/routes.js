@@ -69,6 +69,14 @@ const chatRelayService = require('../integrations/chat-relay-service');
 const { TAG_FILTER_RE, streamTagSources } = require('./tags');
 // The six chat tables are OpenVibe.Chat's (roadmap T3); the few reads here go through its client.
 const moderation = require('../chat/moderation-client');
+// Only these two moderation settings are public, on both channel reads.
+function publicChatLimits(settings = {}) {
+    return {
+        max_message_length: Math.max(1, Number(settings.max_message_length) || 500),
+        tts_max_length: Math.max(10, Number(settings.tts_max_length) || 200),
+    };
+}
+
 const chatReads = require('../chat/chat-reads');
 // Stream voice channels are OpenVibe.Chat's: Live tells it when a stream's call starts or ends.
 const callsAuthority = require('./calls-authority');
@@ -641,10 +649,7 @@ async function channelPage(req, res) {
             viewerIsChannelMod = !!(req.user && m.moderator_ids.includes(Number(req.user.id)));
         } catch { /* default off */ }
         // Public chat limits so the client can cap the input + truncate TTS to the streamer's max.
-        publicChannel.chat_limits = {
-            max_message_length: Math.max(1, Number(_modSettings.max_message_length) || 500),
-            tts_max_length: Math.max(10, Number(_modSettings.tts_max_length) || 200),
-        };
+        publicChannel.chat_limits = publicChatLimits(_modSettings);
         publicChannel.mods_can_edit_about = modsCanEditAbout;
         publicChannel.viewer_can_edit_about = !!(isOwner || (modsCanEditAbout && viewerIsChannelMod));
         // Social links (server/social/links.js): saved links plus connected restream platforms. Editors also get
@@ -922,9 +927,15 @@ router.get('/channel/:username/live', async (req, res) => {
         await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
         if (liveStreams.some(stream => stream.playback)) res.set('Cache-Control', 'private, no-store');
 
+        let chatLimits;
+        if (req.query.chatLimits === '1') {
+            const policy = await moderation.getChannelModeration(channel.id);
+            chatLimits = publicChatLimits(policy.settings || {});
+        }
         res.json({
             channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
-                subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id) },
+                subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id),
+                ...(chatLimits ? { chat_limits: chatLimits } : {}) },
             streams: liveStreams,
         });
     } catch (err) {

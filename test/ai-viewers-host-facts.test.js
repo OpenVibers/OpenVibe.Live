@@ -173,6 +173,9 @@ async function until(cond, what) {
     assert.ok(!/channels on other sites/.test(none) && /The streamer's page here/.test(none), 'no stream: the site and page only');
 
     // ── Addressed looks (stream B has no frame yet) ──
+    // A look goes only to a stream part that is live now (#1655: stream-memory-job reads the current part before the
+    // grab), so B goes live on its own slot for the looks below.
+    await db.run('UPDATE streams SET is_live = 1, ended_at = NULL WHERE id = ?', [B]);
     // Nothing analyzed (the memory pipeline is off): no success logged.
     logs.length = 0; runs.length = 0;
     memoryOn = false;

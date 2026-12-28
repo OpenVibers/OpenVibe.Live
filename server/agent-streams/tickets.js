@@ -77,7 +77,7 @@ async function issueView(managedStreamId, { subject = null, via = 'owner', renew
     if (via === 'owner') {
         await db.run('INSERT INTO agent_view_tickets (managed_stream_id, token_hash, subject, via, expires_at, renews_until) VALUES (?, ?, ?, ?, ?, ?)', values);
     } else {
-        if (!stream || !stream.visibility) throw new Error('a guest view ticket needs the stream it was allowed by');
+        if (!stream || !stream.visibility) throw new Error('an invited viewer’s ticket needs the stream it was allowed by');
         const made = await db.run(`INSERT INTO agent_view_tickets (managed_stream_id, token_hash, subject, via, expires_at, renews_until)
             SELECT ?::bigint, ?::text, ?::text, ?::text, ?::timestamptz, ?::timestamptz FROM (
                 SELECT 1 FROM agent_streams WHERE managed_stream_id = ? AND visibility = ?

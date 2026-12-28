@@ -11,6 +11,8 @@
  *   GET  /t/:slug               one topic and every take on it
  *   GET  /e/:streamId           one stream as an episode, with its segments
  *   GET  /s/:username           a streamer's episodes, topics, lines and crossovers
+ *   POST /views/check {refs}    which of these view refs are still counted now (read.js stillCounted): asked right
+ *                                before a page lets a card be counted, and again while one stays counted on it
  *   POST /react {type, id, reaction}     one per reader per item (fire, lol, dead, cap, facts); the same again takes it back
  *   POST /hide {type, id}       staff: take a segment, episode or topic down
  *   GET|PUT /opt-out {out}      signed in: keep yourself out of the Rundown (or come back)
@@ -101,6 +103,14 @@ router.get('/t/:slug', optionalAuth, async (req, res) => {
         res.json(t);
     } catch (err) { fail(res, err, 'Failed to load the topic'); }
 });
+// This permanent notice address resolves today's public art, never an image URL stored in yesterday's chat.
+router.get('/e/:streamId/picture', async (req, res) => {
+    fresh(res);
+    try {
+        const url = await require('./chat-picture').publicPicture(req.params.streamId);
+        return url ? res.redirect(302, url) : res.status(404).end();
+    } catch { return res.status(503).end(); }
+});
 router.get('/e/:streamId', optionalAuth, async (req, res) => {
     // ?fresh=1 authority read (06:06, 06:13): the proof is claimed only when the read
     // actually bypassed the 60 s recording cache and Media answered (read.js marks
@@ -108,7 +118,7 @@ router.get('/e/:streamId', optionalAuth, async (req, res) => {
     // callers gating on it fail closed instead of trusting a stale episode.
     const authority = req.query && req.query.fresh === '1';
     try {
-        const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req), fresh: authority });
+        const e = await read.episode(req.params.streamId, { viewer: await viewerOf(req), fresh: authority, allowEmpty: true });
         if (!e) return res.status(404).json({ error: 'No such episode' });
         if (authority && e._freshProof) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
         else if (!authority) fresh(res);
@@ -135,6 +145,12 @@ async function streamerPage(req, res) {
         return res.json(result);
     } catch (err) { return fail(res, err, 'Failed to load the streamer'); }
 }
+router.post('/views/check', async (req, res) => {
+    // The same answer for every reader: nobody's account changes what everyone may see. A failure answers none.
+    res.set('Cache-Control', 'no-store');
+    const refs = req.body && Array.isArray(req.body.refs) ? req.body.refs : [];
+    res.json({ counted: [...await read.stillCounted(refs)] });
+});
 router.post('/react', optionalAuth, async (req, res) => {
     try { const b = req.body || {}; res.json(await read.react(String(b.type || ''), b.id, await voterKey(req), String(b.reaction || ''))); }
     catch (err) { fail(res, err, 'Failed to react'); }
