@@ -363,11 +363,20 @@ router.delete('/ban/:id', async (req, res) => {
                 // This user's own site rows, and the one standalone address row performGlobalBan wrote with this ban,
                 // matched exactly: other people's bans with the same reason by the same moderator stay.
                 await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [ban.user_id]);
-                const banned = ban.ip_address ? await db.getUserById(ban.user_id) : null;
-                if (banned) {
-                    await db.run(`DELETE FROM bans WHERE user_id IS NULL AND stream_id IS NULL AND ip_address = ?
-                                  AND reason = ? AND banned_by IS NOT DISTINCT FROM ?`,
-                        [ban.ip_address, (ban.reason || '') + ` (IP of ${banned.username})`, ban.banned_by]);
+                if (ban.ip_address) {
+                    // The address row names the handle the account had when it was banned: Network may have renamed
+                    // it since, so every handle it has had counts.
+                    const banned = await db.getUserById(ban.user_id);
+                    const names = new Set(banned ? [banned.username] : []);
+                    for (const h of await db.all('SELECT old_username, new_username FROM username_history WHERE user_id = ?', [ban.user_id])) {
+                        names.add(h.old_username); names.add(h.new_username);
+                    }
+                    const reasons = [...names].map((n) => (ban.reason || '') + ` (IP of ${n})`);
+                    if (reasons.length) {
+                        await db.run(`DELETE FROM bans WHERE user_id IS NULL AND stream_id IS NULL AND ip_address = ?
+                                      AND reason = ANY(?::text[]) AND banned_by IS NOT DISTINCT FROM ?`,
+                            [ban.ip_address, reasons, ban.banned_by]);
+                    }
                 }
             }
         } else {

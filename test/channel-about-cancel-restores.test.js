@@ -109,5 +109,23 @@ assert.deepStrictEqual(now(), { ...ORIGINAL, edit: false }, 'the About loads');
     await uploading;
     assert.strictEqual(now().panels[0].image, '', 'a late upload after Cancel changes nothing');
 
+    // 6. A save whose answer comes after the page moved to another channel leaves that channel's About alone: the
+    // other channel does not show this one's bio, and its own editor would not open on it.
+    putGate = new Promise((r) => { release = r; });
+    run('toggleAboutEdit()');
+    run("_aboutBio = 'Ana late bio';");
+    const accountBio = ctx.currentUser.bio;
+    const late = run('saveAboutInline()');
+    run(`currentChannelUsername = 'bo'; _renderChannelAbout({ username: 'bo', viewer_can_edit_about: true, bio: 'Bo bio',
+        ai_overview_pref: 'hide', panels: JSON.stringify([{ title: 'Bo panel' }]) })`);
+    release();
+    await late;
+    putGate = null;
+    assert.strictEqual(puts[puts.length - 1].bio, 'Ana late bio', 'the save was sent');
+    assert.deepStrictEqual({ bio: now().bio, titles: now().panels.map((p) => p.title), aiPref: now().aiPref },
+        { bio: 'Bo bio', titles: ['Bo panel'], aiPref: 'hide' }, "the other channel's About is untouched by the late save");
+    assert.strictEqual(views[views.length - 1].bio, 'Bo bio', "the view still shows the other channel's bio");
+    assert.strictEqual(ctx.currentUser.bio, accountBio, "the signed-in account's bio is not set from another channel's save");
+
     console.log('channel-about-cancel-restores: Cancel and the pencil put back the About the editor opened with');
 })().catch((e) => { console.error(e); process.exit(1); });

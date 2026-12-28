@@ -4784,9 +4784,12 @@ async function saveAboutInline() {
         // channel (not their own). Server enforces the edit permission.
         const socials = window.ChannelSocials ? ChannelSocials.payload() : undefined;
         const sent = { bio: _aboutBio, panels: JSON.stringify(_aboutPanels), aiPref: _aboutAiPref };
-        const saved = await api(`/streams/channel/${encodeURIComponent(currentChannelUsername)}/about`, {
+        const channel = currentChannelUsername;
+        const saved = await api(`/streams/channel/${encodeURIComponent(channel)}/about`, {
             method: 'PUT', body: { bio: sent.bio, panels: sent.panels, ai_overview_pref: sent.aiPref, hide_ai_overview: sent.aiPref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
         });
+        // The page moved to another channel while the save was on its way: that channel's About is not this one.
+        if (currentChannelUsername !== channel) { toast('About saved', 'success'); return; }
         // The view shows what was stored, also if Cancel was pressed while the save was on its way.
         _aboutBio = sent.bio; _aboutPanels = JSON.parse(sent.panels); _aboutAiPref = sent.aiPref; _aboutSaved = null;
         if (saved && Array.isArray(saved.social_links)) {
