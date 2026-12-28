@@ -67,6 +67,9 @@ async function currentExpiry(managedStreamId) {
  * A guest's ticket (`via` link or share) also names `stream`, the row the caller was let in by: it is minted only while
  * the stream still has that visibility and that link (the row is share-locked for the insert), so a link rotated or a
  * stream made private while the request was on its way gets no ticket (null). The owner's tickets need no row.
+ *
+ * A ticket the sharing system let in (`via` share) on a stream that is not public is minted, first or renewed, only
+ * while the sharing system still lets its person in (shareOpen): a share taken back or run out stops the renewals too.
  */
 async function issueView(managedStreamId, { subject = null, via = 'owner', renewsUntil = null, stream = null } = {}) {
     const raw = token('wvt_');
@@ -78,6 +81,7 @@ async function issueView(managedStreamId, { subject = null, via = 'owner', renew
         await db.run('INSERT INTO agent_view_tickets (managed_stream_id, token_hash, subject, via, expires_at, renews_until) VALUES (?, ?, ?, ?, ?, ?)', values);
     } else {
         if (!stream || !stream.visibility) throw new Error('an invited viewer’s ticket needs the stream it was allowed by');
+        if (via === 'share' && !await shareOpen(stream, subject)) return null;
         const made = await db.run(`INSERT INTO agent_view_tickets (managed_stream_id, token_hash, subject, via, expires_at, renews_until)
             SELECT ?::bigint, ?::text, ?::text, ?::text, ?::timestamptz, ?::timestamptz FROM (
                 SELECT 1 FROM agent_streams WHERE managed_stream_id = ? AND visibility = ?
@@ -98,6 +102,32 @@ async function expireGuestViews(managedStreamId) {
         WHERE managed_stream_id = ? AND via <> 'owner' AND expires_at > now()`, [managedStreamId]);
 }
 
+/** Whether the sharing system lets this person (a subject id) open this stream now. A public stream is open to all. */
+async function shareOpen(stream, subject) {
+    if (stream.visibility === 'public') return true;
+    if (!subject || !stream.public_id) return false;
+    const { shareRef } = require('./service');
+    return await require('./sharing').canView(shareRef(stream.public_id), { subject: { type: 'user', id: subject } });
+}
+
+/**
+ * A share was changed on the Share sheet: the tickets of every person it no longer lets in stop at once, as
+ * expireGuestViews does for a changed link or visibility. Tickets the link or the owner let in are not touched.
+ */
+async function expireEndedShares(stream) {
+    if (!stream || stream.visibility === 'public') return 0;
+    const held = await db.all(`SELECT DISTINCT subject FROM agent_view_tickets
+        WHERE managed_stream_id = ? AND via = 'share' AND expires_at > now()`, [stream.managed_stream_id]);
+    let ended = 0;
+    for (const { subject } of held) {
+        if (await shareOpen(stream, subject)) continue;
+        const done = await db.run(`UPDATE agent_view_tickets SET expires_at = now()
+            WHERE managed_stream_id = ? AND via = 'share' AND subject IS NOT DISTINCT FROM ? AND expires_at > now()`, [stream.managed_stream_id, subject]);
+        ended += Number(done && done.changes) || 0;
+    }
+    return ended;
+}
+
 /** The live view ticket this raw value names, for this stream, or null. */
 async function findViewById(raw, managedStreamId) {
     if (typeof raw !== 'string' || !/^wvt_[A-Za-z0-9_-]{43}$/.test(raw)) return null;
@@ -115,5 +145,5 @@ async function prune() {
 module.exports = {
     PUBLISH_TICKET_TTL_MS, VIEW_TICKET_TTL_MS,
     issuePublish, findPublish, bindSession, revokeAll, currentExpiry,
-    issueView, expireGuestViews, findViewById, prune,
+    issueView, expireGuestViews, expireEndedShares, findViewById, prune,
 };

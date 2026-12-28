@@ -118,6 +118,30 @@ function router(options) {
     return shares.router({ service: SERVICE, ...options });
 }
 
+/**
+ * A Share sheet write about an agent stream (PUT, POST, DELETE … /api/v1/agent-stream/<id>/share): once it is answered
+ * (the SDK commits before it answers), the view tickets of everyone it no longer lets in stop (tickets.expireEndedShares).
+ * Called by server/index.js before the share router.
+ */
+function watchShareWrite(req, res) {
+    if (!req || !res || req.method === 'GET' || req.method === 'HEAD') return false;
+    let path;
+    try { path = new URL(req.url, 'http://share.local').pathname; } catch { return false; }
+    const m = /^\/api\/v1\/([^/]+)\/([^/]+)\/share(?:\/|$)/.exec(path);
+    if (!m) return false;
+    let kind, id;
+    try { kind = decodeURIComponent(m[1]); id = decodeURIComponent(m[2]); } catch { return false; }
+    if (kind !== KIND) return false;
+    res.once('finish', () => {
+        if (res.statusCode >= 400) return;
+        (async () => {
+            const row = await require('./service').getByPublicId(id);
+            if (row) await require('./tickets').expireEndedShares(row);
+        })().catch((err) => console.warn(`[AgentStream] tickets after a share change on ${id}: ${err.message}`));
+    });
+    return true;
+}
+
 /** Send the sharing system's queued deliveries (events and notices). Called by the housekeeping loop, never inline. */
 async function flushDeliveries() {
     const shares = store_();
@@ -125,4 +149,4 @@ async function flushDeliveries() {
     return await shares.flush();
 }
 
-module.exports = { SERVICE, KIND, available, register, setAudience, canView, router, flushDeliveries, audienceFor, _setNetwork, _reset() { store = undefined; loaded = false; networkOverride = null; } };
+module.exports = { SERVICE, KIND, available, register, setAudience, canView, router, watchShareWrite, flushDeliveries, audienceFor, _setNetwork, _reset() { store = undefined; loaded = false; networkOverride = null; } };
