@@ -253,6 +253,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
         isAiDerivationEnabled: async () => true,
+        listedSql: () => 'TRUE',   // the Rundown read's listed-stream clause (its db.all answers no takes)
         // The director's dispatch-time snapshot: the same broadcast, still current, no Kill. Style from real
         // chat stays off, so a plan carries exactly the volatile text the engine built.
         getCurrentViewerDirectorStream: async (sid, uid) => (Number(sid) === stream.id && Number(uid) === stream.user_id
@@ -317,7 +318,13 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
             if (reaction) candidates[0] = { bot: BOTS[p % 3], text: reaction[1], topic: reaction[2], target: 'ambient' };
             // A heard, annotated speech moment gets one reply built from its own anchor phrase. Only the
             // engine's heard-speech context can trigger it, and each moment is answered once per replay.
-            const heardLive = ' ' + tokens(live.split('\n\n').find((part) => part.startsWith('Heard on stream')) || '') + ' ';
+            // The director's private context (Live#1568) is JSON with the heard lines in transcript_last_minute;
+            // an older engine's free text has them in its "Heard on stream" part.
+            const heard = (() => {
+                try { return (JSON.parse(live.split('\n\nChannel style (from real chat):')[0]).transcript_last_minute || []).map((r) => r.text).join(' \n '); }
+                catch { return live.split('\n\n').find((part) => part.startsWith('Heard on stream')) || ''; }
+            })();
+            const heardLive = ' ' + tokens(heard) + ' ';
             const replies = [], replyIds = [];
             for (const m of fixture.big_moments) {
                 if (m.type !== 'transcript' || answered.has(m.id)) continue;
@@ -345,6 +352,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         // Past streams read an episode's own audience SQL from it; at load it needs only the mocked database.
         'server/rundown/visibility.js',
         'server/streaming/category.js',
+        'server/ai/viewers/highlights.js',
     ]);
     const sandbox = vm.createContext({ ...clock.globals, URL,
         fetch: async () => { denied.push('fetch'); throw new Error('Replay forbids outbound fetch'); },
