@@ -1042,12 +1042,19 @@ class StreamRecorder {
         return resumed;
     }
 
-    /** Called by the Media webhook when a vod finishes/fails so state can't go stale. */
-    onVodSettled(vodId) {
+    /**
+     * Called by the Media webhook when a vod finishes/fails so state can't go stale. A part Media finished while it was
+     * still active here ends here (the twin of checkActiveRecordings, whichever notices first): a ready one hands its
+     * stills over the same way, before the next part's first still deletes them.
+     */
+    onVodSettled(vodId, { ready = false } = {}) {
         for (const [sid, rec] of this.activeRecordings) {
             if (rec.vodId === vodId) {
                 this._closePlainConsumers(rec.webrtcState);
                 this.activeRecordings.delete(sid);
+                if (ready && rec.type !== 'external' && rec.mediaStartedAt && !rec.clipsOnly) {
+                    try { require('./stills-to-media').partEnded(sid, rec.vodId); } catch { /* never breaks the event */ }
+                }
                 break;
             }
         }

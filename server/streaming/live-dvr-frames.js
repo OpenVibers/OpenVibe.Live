@@ -238,7 +238,7 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
  * Runs after the stream's pending note, so a new part's first note, which
  * deletes this part's files, comes after it. Resolves to
  * { partStartMs, sheets: [{ bytes, cols, rows, tile_w, tile_h, tiles }] } or
- * null (no pictures, drill mode, unreadable).
+ * null (no pictures, drill mode, a sheet unreadable or the tail not pressed).
  */
 function partSheets(streamId, vodId) {
     const sid = validId(streamId);
@@ -254,17 +254,20 @@ function partSheets(streamId, vodId) {
         });
         const sheets = [];
         for (const sh of state.sheets) {
+            // A sheet that cannot be read, or a tail that cannot be pressed, is not "none": a part with a
+            // hole is not handed over at all (Media then makes pictures of the whole recording itself).
             let bytes;
-            try { bytes = fs.readFileSync(path.join(state.dir, sh.file)); } catch { continue; }
+            try { bytes = fs.readFileSync(path.join(state.dir, sh.file)); } catch { return null; }
             const tiles = sh.tiles.filter((t) => t.index >= 0 && t.index < sheetSize());
-            if (bytes.length && tiles.length) sheets.push(entry(bytes, tiles));
+            if (!bytes.length || !tiles.length) return null;
+            sheets.push(entry(bytes, tiles));
         }
         const rest = state.recent.slice(0, sheetSize());
         if (rest.length) {
-            try {
-                const bytes = await composeSheet(require('sharp'), state.dir, rest);
-                if (bytes && bytes.length) sheets.push(entry(bytes, rest.map((t, i) => ({ index: i, at_ms: t.atMs }))));
-            } catch { /* the sheets alone */ }
+            let bytes;
+            try { bytes = await composeSheet(require('sharp'), state.dir, rest); } catch { return null; }
+            if (!bytes || !bytes.length) return null;
+            sheets.push(entry(bytes, rest.map((t, i) => ({ index: i, at_ms: t.atMs }))));
         }
         return sheets.length ? { partStartMs: state.partStartMs, sheets } : null;
     });

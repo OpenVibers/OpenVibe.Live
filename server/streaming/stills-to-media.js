@@ -22,6 +22,12 @@
  *   - Every recording the same way, private and unlisted ones too: the
  *     pictures take the recording's own access in Media, and Live never
  *     serves them from there.
+ *   - Only stills that cover the whole part go: no gap wider than maxGapMs
+ *     from its start, between two stills, or before its end. The thumbnail
+ *     takes no still while nobody watches, the frames keep at most a few
+ *     hours of sheets and none after 12 h, and the total cap drops old
+ *     sheets: a part with such a hole is not sent, so Media makes its own
+ *     pictures of the whole recording instead of keeping a part of them.
  *   - Bounded: at most maxPending parts held, at most maxBytes each.
  */
 const drill = require('../drill');
@@ -31,6 +37,7 @@ const config = {
     maxRetryAfterMs: 30 * 60000,
     maxPending: 16,
     maxBytes: 8 * 1024 * 1024,
+    maxGapMs: 2 * 60000,   // the widest hole the stills may leave (live-dvr-frames' widest still spacing)
 };
 
 const TEMPORARY = new Set([0, 408, 409, 425, 429, 500, 502, 503, 504]);
@@ -38,6 +45,18 @@ const pending = new Map();   // vodId → { timer }
 
 function enabled() {
     return process.env.LIVE_STILLS_TO_MEDIA === '1' && !drill.enabled;
+}
+
+/** Whether the stills reach over the whole part: every hole, the first and the last one too, within maxGapMs. */
+function covers(sheets, durationMs) {
+    const ats = sheets.flatMap((s) => s.tiles.map((t) => Number(t.at_ms))).sort((a, b) => a - b);
+    if (!ats.length || !ats.every(Number.isFinite) || !(durationMs > 0)) return false;
+    let prev = 0;
+    for (const at of ats.concat(durationMs)) {
+        if (at - prev > config.maxGapMs) return false;
+        prev = at;
+    }
+    return true;
 }
 
 function forget(vodId) {
@@ -64,12 +83,14 @@ function partEnded(streamId, vodId, { endedAt = Date.now(), deps = {} } = {}) {
         const sheets = part && Array.isArray(part.sheets) ? part.sheets : [];
         const bytes = sheets.reduce((n, s) => n + s.bytes.length, 0);
         if (!sheets.length || bytes > config.maxBytes) return forget(id);
+        const durationMs = Math.max(0, Math.floor(endedAt - part.partStartMs));
+        if (!covers(sheets, durationMs)) return forget(id);
         const job = {
             layout: {
                 version: 1,
                 tile_w: sheets[0].tile_w,
                 tile_h: sheets[0].tile_h,
-                duration_ms: Math.max(0, Math.floor(endedAt - part.partStartMs)),
+                duration_ms: durationMs,
                 sheets: sheets.map((s) => ({ cols: s.cols, rows: s.rows, tiles: s.tiles })),
             },
             sheets: sheets.map((s) => s.bytes),

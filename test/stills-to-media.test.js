@@ -14,6 +14,12 @@
  *   retry    a refusal that may pass is tried again a few times, then
  *            forgotten; any other refusal is forgotten at once
  *   bounded  a part over the byte bound is not sent
+ *   whole    only stills that cover the whole part go: a part nobody watched
+ *            (one still), one whose oldest sheets fell off, one whose stills
+ *            stop long before its end, a sheet that cannot be read, a tail
+ *            that cannot be pressed: none of them is sent (Media makes its own)
+ *   settled  a part Media reports ready while it is still active here
+ *            (recorder.onVodSettled) hands its stills over too; a failed one not
  *
  *   node test/stills-to-media.test.js
  */
@@ -124,7 +130,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         // ── retry: tried a few times, then forgotten ──
         for (let i = 0; i < 4; i++) await note(52, 'vodC', 1000 + i * 30000);
         answers.vodC = [503];
-        await stills.partEnded(52, 'vodC');
+        await stills.partEnded(52, 'vodC', { endedAt: T0 + 120000 });
         await until('vodC', 3);
         await sleep(80);
         assert.strictEqual(triesOf('vodC'), 3, 'three tries, no more');
@@ -133,16 +139,65 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         // ── a refusal that will not pass is forgotten at once ──
         for (let i = 0; i < 4; i++) await note(53, 'vodD', 1000 + i * 30000);
         answers.vodD = [422];
-        await stills.partEnded(53, 'vodD');
+        await stills.partEnded(53, 'vodD', { endedAt: T0 + 120000 });
         await until('vodD', 1);
         await sleep(80);
         assert.strictEqual(triesOf('vodD'), 1, 'one try');
         assert.deepStrictEqual(stills.waiting(), []);
 
+        // ── whole: only stills that cover the part go ──
+        const partOf = (sid, vod) => path.join(frames.dir(), String(sid), vod);
+        await note(56, 'vodLone', 10000);                                        // nobody watched: one still
+        await stills.partEnded(56, 'vodLone', { endedAt: T0 + 3600000 });
+        assert.deepStrictEqual(stills.waiting(), [], 'one still for an hour is not the recording\'s pictures');
+        await note(57, 'vodShort', 10000);                                       // the same still, a one-minute part
+        await stills.partEnded(57, 'vodShort', { endedAt: T0 + 60000 });
+        assert.deepStrictEqual(stills.waiting(), ['vodShort'], 'a still that covers the part goes');
+        stills.reset();
+        for (let i = 0; i < 4; i++) await note(58, 'vodStop', 1000 + i * 30000); // stills stop at 91 s of 10 min
+        await stills.partEnded(58, 'vodStop', { endedAt: T0 + 600000 });
+        assert.deepStrictEqual(stills.waiting(), [], 'stills that stop long before the end are not sent');
+        frames.config.maxSheetsPerPart = 1;                                      // a long part: the oldest sheets fall off
+        for (let i = 0; i < 12; i++) await note(59, 'vodLong', 1000 + i * 30000);
+        frames.config.maxSheetsPerPart = 48;
+        assert.deepStrictEqual(fs.readdirSync(partOf(59, 'vodLong')).filter((n) => /^sheet-\d+\.jpg$/.test(n)), ['sheet-2.jpg']);
+        await stills.partEnded(59, 'vodLong', { endedAt: T0 + 360000 });
+        assert.deepStrictEqual(stills.waiting(), [], 'a part whose first sheets fell off is not sent');
+        for (let i = 0; i < 6; i++) await note(60, 'vodSheet', 1000 + i * 30000); // a sheet that cannot be read
+        fs.rmSync(path.join(partOf(60, 'vodSheet'), 'sheet-0.jpg'));
+        fs.mkdirSync(path.join(partOf(60, 'vodSheet'), 'sheet-0.jpg'));
+        assert.strictEqual(await frames.partSheets(60, 'vodSheet'), null, 'an unreadable sheet: nothing, not the rest');
+        await stills.partEnded(60, 'vodSheet', { endedAt: T0 + 200000 });
+        assert.deepStrictEqual(stills.waiting(), [], 'an unreadable sheet: not sent');
+        for (let i = 0; i < 6; i++) await note(61, 'vodTail', 1000 + i * 30000);  // a tail tile that cannot be pressed
+        fs.writeFileSync(path.join(partOf(61, 'vodTail'), 't-151000.jpg'), 'not a picture');
+        assert.strictEqual(await frames.partSheets(61, 'vodTail'), null, 'a tail that fails: nothing, not the sheets alone');
+        await stills.partEnded(61, 'vodTail', { endedAt: T0 + 200000 });
+        assert.deepStrictEqual(stills.waiting(), [], 'a tail that fails: not sent');
+
+        // ── settled: Media finished the part while it was still active here ──
+        const recorder = require('../server/streaming/recorder');
+        recorder._closePlainConsumers = () => {};
+        const T1 = Date.now() - 125000;   // these parts end now (the event's own time)
+        const noteNow = (sid, vod, at) => frames.noteThumbnail(sid, src, { vodId: vod, partStartMs: T1, now: T1 + at });
+        for (let i = 0; i < 4; i++) await noteNow(62, 'vodSet', 1000 + i * 30000);
+        recorder.activeRecordings.set(62, { vodId: 'vodSet', type: 'rtmp', mediaStartedAt: T1, startedAt: T1 });
+        recorder.onVodSettled('vodSet', { ready: true });
+        assert.ok(!recorder.activeRecordings.has(62), 'the part ended here');
+        assert.deepStrictEqual(stills.waiting(), ['vodSet'], 'a ready part hands its stills over');
+        await noteNow(62, 'vodSetNext', 5000);                                     // the next part's first still
+        await until('vodSet', 1);
+        assert.strictEqual(seen.filter((x) => x.vod === 'vodSet')[0].files.length, 1, 'its sheet, read before the next part deleted it');
+        for (let i = 0; i < 4; i++) await noteNow(63, 'vodFail', 1000 + i * 30000);
+        recorder.activeRecordings.set(63, { vodId: 'vodFail', type: 'rtmp', mediaStartedAt: T1, startedAt: T1 });
+        recorder.onVodSettled('vodFail');
+        assert.ok(!recorder.activeRecordings.has(63));
+        assert.deepStrictEqual(stills.waiting(), [], 'a failed part sends nothing');
+
         // ── bounded, and nothing for a part without pictures ──
         stills.config.maxBytes = 10;
         for (let i = 0; i < 4; i++) await note(54, 'vodE', 1000 + i * 30000);
-        await stills.partEnded(54, 'vodE');
+        await stills.partEnded(54, 'vodE', { endedAt: T0 + 120000 });
         assert.deepStrictEqual(stills.waiting(), [], 'over the byte bound: not sent');
         await stills.partEnded(55, 'vodNone');
         assert.deepStrictEqual(stills.waiting(), [], 'no pictures: nothing');
