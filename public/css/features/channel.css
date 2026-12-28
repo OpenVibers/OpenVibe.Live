@@ -1767,7 +1767,10 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     body:is(.on-channel, #page-channel.active) .chat-sidebar { top: 0; height: 100vh; height: 100dvh; }
     /* The player's controls run along the bottom edge: the chat button moves to the top right corner. */
     #page-channel .mobile-chat-toggle { --fab: 44px; top: 10px; bottom: auto; right: 10px; width: 44px; height: 44px; font-size: 0.95rem; }
-    #page-channel .mobile-chat-toggle.ch-fab .mobile-chat-badge { top: -7px; right: -7px; min-width: 20px; height: 20px; }   /* whole, 3 px from the edge */
+    /* The bubble takes this corner's 44 px (its own rule below only gives 58 px when no --fab is set here; 12-27: it set its
+       own 58 px, which won over this one, so the corner kept the upright phone's size), and its number stands whole, 3 px
+       from both edges of the screen. */
+    #page-channel .mobile-chat-toggle.ch-fab .mobile-chat-badge { top: -7px; right: -7px; min-width: 20px; height: 20px; padding: 0 5px; border-width: 2px; font-size: .72rem; }
 }
 
 /* The next scheduled stream, from OpenVibe.Today (offline header). */
@@ -2779,7 +2782,7 @@ html[data-ov-motion="off"] #page-channel.ch-is-live.ch-bot-activity .stream-layo
    at a time: typing dots, people, a gift, a spark. The bubble never moves away and no mark ever leaves it. The dots are
    CSS alone and stand there from the first paint; the marks only start taking turns once all three glyphs are drawn, and
    each stays solid until the next one is in. So there is no moment (nor a paused one) without a face. */
-#page-channel .mobile-chat-toggle.ch-fab { --fab: 58px; width: var(--fab); height: var(--fab); padding: 0; border-radius: 0; background: none; box-shadow: none; isolation: isolate;
+#page-channel .mobile-chat-toggle.ch-fab { width: var(--fab, 58px); height: var(--fab, 58px); padding: 0; border-radius: 0; background: none; box-shadow: none; isolation: isolate;
     -webkit-tap-highlight-color: transparent; animation: chFabIn .5s cubic-bezier(.2, 1.5, .4, 1); }
 #page-channel .ch-fab-back, #page-channel .ch-fab-bubble { position: absolute; inset: 0; border-radius: 42% 42% 14% 42%; }
 #page-channel .ch-fab-back { z-index: -1; background: color-mix(in srgb, var(--accent) 58%, var(--bg-secondary)); border-radius: 42% 42% 42% 14%;
@@ -2971,7 +2974,8 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
     #page-channel .ch-elsewhere-link { flex:1 1 100%; }
 }
 html[data-ov-motion=off] #page-channel :is(.ch-elsewhere-link,.ch-social-tile,.ch-tabs-wrap,.ch-tab-panel,.ch-rail-skeleton) { animation:none; transition:none; transform:none; }
-#page-channel :is(#ch-panel-videos,#ch-panel-clips-taken,#ch-panel-pastes):not(:has(.ch-owner-tools[open])) .sel-card-check { display:none; }
+/* Selection checkboxes only while the section's Manage menu is open (app-channel.js _chSyncManageOpen writes .ch-manage-open). */
+#page-channel :is(#ch-panel-videos,#ch-panel-clips-taken,#ch-panel-pastes):not(.ch-manage-open) .sel-card-check { display:none; }
 #page-channel .ch-person-main .ch-about-panels { grid-template-columns:repeat(12,minmax(0,1fr)); }
 /* Beside the person's card this grid is two thirds of the page: a quarter of it is too narrow for a panel, and one panel alone takes the row. */
 @container channel-content (min-width: 640.02px) {

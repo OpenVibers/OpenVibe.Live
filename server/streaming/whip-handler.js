@@ -155,7 +155,48 @@ function findSessionsByStreamId(streamId) {
     return matches;
 }
 
+// One owner at a time for a stream's WHIP lifecycle: an offer registering its session (admission) and Live ending the
+// stream (termination) run one after the other, never interleaved. Until 12-27 a reconnect that registered while the
+// last session's end was tearing the stream down was ended with it: its stream marked over, its room and transport
+// closed under a session still tracked. Now an end never meets a session that came after its turn: an offer admitted
+// first is the replacement (the end sees it and leaves the stream to it), one that comes during the end waits, finds
+// the stream over and is published into the slot's next session instead. streamId → the tail of its chain.
+const streamLifecycles = new Map();
+// What runWhipOffer answers, without a response, when its stream ended before its session was registered.
+const STREAM_ENDED = Symbol('whip_stream_ended');
+
+async function withStreamLifecycle(streamId, fn) {
+    const prev = streamLifecycles.get(streamId) || Promise.resolve();
+    let release;
+    const mine = new Promise((resolve) => { release = resolve; });
+    const tail = prev.then(() => mine);
+    streamLifecycles.set(streamId, tail);
+    await prev;
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (streamLifecycles.get(streamId) === tail) streamLifecycles.delete(streamId);
+    }
+}
+
+/**
+ * Register an offer's session under the stream's lifecycle. The row is read again there: a stream that ended while
+ * the offer was on its way (or waited here for that end) answers STREAM_ENDED and `register` is never called.
+ */
+async function admitWhipSession(streamId, register) {
+    return withStreamLifecycle(streamId, async () => {
+        const current = await db.getStreamById(streamId);
+        if (!current || !current.is_live) return STREAM_ENDED;
+        return register();
+    });
+}
+
 const _WHIP_KEEPALIVE_INTERVAL_MS = 30000;
+// ICE consent is off for WHIP (OBS never answers it), so an encoder that crashes or loses its network leaves no sign
+// but this: not one packet arrives. A sender that is there always sends some (sound reports, even with a frozen or
+// muted picture). Dead air (server/streaming/dead-air.js, 30 minutes) is for a sender that is there and shows nothing.
+const _WHIP_GONE_MS = 120000;
 
 /**
  * Close every WHIP session of a stream that Live is ending for its own reasons (dead air, a lost heartbeat): the
@@ -185,27 +226,78 @@ async function touchWhipHeartbeat(streamId, reason = 'whip_session') {
     } catch (e) { console.warn(`[WHIP] heartbeat for stream ${streamId} (${reason}) failed: ${e.message}`); }
 }
 
+// findSessionsByStreamId answers { resourceId, session } pairs: the ICE state is the session's. Until 12-27 this read
+// the pair's (always undefined), so closing one session ended the stream under a connected sibling.
 function hasActiveSessionsForStream(streamId) {
-    return findSessionsByStreamId(streamId).some(session => session.iceReady === true);
+    return findSessionsByStreamId(streamId).some(({ session }) => session.iceReady === true);
 }
 
 function ensureWhipHeartbeatTimer(session) {
     if (!session || session.heartbeatTimer || !session.iceReady) return;
-    session.heartbeatTimer = setInterval(async () => {
-        if (!sessions.has(session.resourceId) || !session.iceReady) {
-            if (session.heartbeatTimer) {
-                clearInterval(session.heartbeatTimer);
-                session.heartbeatTimer = null;
-            }
-            return;
-        }
-        await touchWhipHeartbeat(session.streamId, 'whip_keepalive');
+    // A throw from a timer would exit the process (see server/index.js).
+    session.heartbeatTimer = setInterval(() => {
+        whipKeepaliveTick(session).catch(err => console.warn(`[WHIP] keepalive for stream ${session.streamId} failed: ${err.message}`));
     }, _WHIP_KEEPALIVE_INTERVAL_MS);
 }
 
-async function endActiveWhipStream(streamId, reason = 'whip_cleanup') {
+/**
+ * One keepalive beat of a session: touch the stream's heartbeat, or close the session once its sender is gone. A
+ * quiet session ends the stream only when it was the stream's last session: a second one (a reconnect that raced the
+ * first, its ICE still settling) is the encoder that is there, and ending the stream would close its room under it.
+ * If that one never connects, its own ICE failure or the lost heartbeat ends the stream. A browser studio may publish
+ * into the same stream beside the encoder: while anything else is on air in its room, the stream stays.
+ */
+async function whipKeepaliveTick(session, now = Date.now()) {
+    if (!sessions.has(session.resourceId) || !session.iceReady) {
+        if (session.heartbeatTimer) {
+            clearInterval(session.heartbeatTimer);
+            session.heartbeatTimer = null;
+        }
+        return;
+    }
+    if (await senderGone(session, now)) {
+        if (!sessions.has(session.resourceId)) return; // closed while the stats were read
+        console.warn(`[WHIP] No packet from stream ${session.streamId} (session ${session.resourceId}) for ${Math.round(_WHIP_GONE_MS / 1000)} s: its sender is gone`);
+        await cleanupSession(session.resourceId, { endStreamIfNoActiveSessions: false, reason: 'sender_gone' });
+        if (findSessionsByStreamId(session.streamId).length === 0 && !hasSfuProducers(session.streamId)) await endWhipStreamForSession(session, 'sender_gone');
+        return;
+    }
+    await touchWhipHeartbeat(session.streamId, 'whip_keepalive');
+}
+
+/** True once a session's transport has received nothing at all for _WHIP_GONE_MS. Unknown counts as there. */
+async function senderGone(session, now = Date.now()) {
+    let bytes = null;
+    try {
+        const transport = webrtcSFU.rooms?.get(session.roomId)?.transports.get(`${session.peerId}-${session.transportId}`);
+        const stats = transport && typeof transport.getStats === 'function' ? await transport.getStats() : null;
+        if (stats && stats[0] && Number.isFinite(Number(stats[0].bytesReceived))) bytes = Number(stats[0].bytesReceived);
+    } catch { /* closing, or a worker that is restarting */ }
+    if (bytes === null || bytes !== session.receivedBytes) {
+        session.receivedBytes = bytes;
+        session.receivedAt = now;
+        return false;
+    }
+    return now - session.receivedAt >= _WHIP_GONE_MS;
+}
+
+/**
+ * End a live WHIP stream and everything that hangs off it, as the owner of the stream's lifecycle (no offer is
+ * admitted until this is done). `replaced`, when given, is asked once the stream's row has been read: if it answers
+ * true, a session that registered since the caller decided now owns the stream (an encoder that reconnected), and
+ * nothing is ended. Answers false then, true otherwise.
+ */
+async function endActiveWhipStream(streamId, reason = 'whip_cleanup', { replaced = null } = {}) {
+    return withStreamLifecycle(streamId, () => endLiveWhipStream(streamId, reason, { replaced }));
+}
+
+async function endLiveWhipStream(streamId, reason, { replaced = null } = {}) {
     const stream = await db.getStreamById(streamId);
-    if (!stream || !stream.is_live) return;
+    if (replaced && replaced()) {
+        console.log(`[WHIP] Not ending stream ${streamId} (${reason}): a new WHIP session took it over`);
+        return false;
+    }
+    if (!stream || !stream.is_live) return true;
 
     console.log(`[WHIP] Ending live stream ${streamId} due to WHIP session termination (${reason})`);
     try {
@@ -238,6 +330,7 @@ async function endActiveWhipStream(streamId, reason = 'whip_cleanup') {
     try { require('./whep-handler').closeAllForStream(streamId); } catch (err) { /* ignore */ }
     try { webrtcSFU.closeRoom(`stream-${streamId}`); } catch (err) { /* ignore */ }
     try { await require('./calls-authority').removeStreamChannel(streamId); } catch (err) { /* ignore */ }
+    return true;
 }
 
 // ── SDP Parsing Utilities ────────────────────────────────────
@@ -738,7 +831,9 @@ async function handleAgentWhipPost(req, res) {
             stream = await createAgentSession(agent);
             if (!stream) return sendWhipError(res, 500, 'session_create_failed', 'Failed to create the stream session');
         }
-        return await runWhipOffer(req, res, { stream, userId: user.id, agent, ticket });
+        if (await runWhipOffer(req, res, { stream, userId: user.id, agent, ticket }) === STREAM_ENDED) {
+            return sendWhipError(res, 409, 'stream_not_live', 'This agent stream\'s session ended while the offer was answered');
+        }
     } catch (err) {
         console.error('[WHIP] agent POST error:', err.message || err);
         sendWhipError(res, 500, 'internal_server_error', 'WHIP negotiation failed');
@@ -775,7 +870,17 @@ async function handleWhipPost(req, res) {
     if (!sdpTransform) {
         return sendWhipError(res, 503, 'whip_unavailable', 'WHIP not available (sdp-transform not installed)');
     }
+    // An encoder reconnecting while its stream's last session is being ended finds the stream live, then waits for
+    // that end (admitWhipSession): the second look finds the slot's next session (a stream key or slot key opens
+    // one), or answers that the stream is over.
+    for (let attempt = 0; attempt < 2; attempt++) {
+        if (await publishWhipOffer(req, res) !== STREAM_ENDED) return;
+    }
+    sendWhipError(res, 409, 'stream_not_live', 'The stream ended while this offer was answered — send it again');
+}
 
+/** One look at who publishes into which stream, then its offer; STREAM_ENDED (unanswered) or anything else. */
+async function publishWhipOffer(req, res) {
     try {
         const pathParam = req.params.streamId;
         const authHeader = req.headers.authorization;
@@ -995,57 +1100,67 @@ async function runWhipOffer(req, res, { stream, userId, agent = null, ticket = n
         if (!webrtcSFU.ready) return sendWhipError(res, 503, 'sfu_unavailable', 'WebRTC SFU unavailable');
         logWhipStage('stream_validation', streamId, { protocol: stream.protocol, live: stream.is_live });
 
-        await cleanupExistingSessionsForStream(streamId);
-
-        // Parse SDP offer
-        const offerSdpStr = req.body;
-        if (!offerSdpStr || typeof offerSdpStr !== 'string') {
-            return sendWhipError(res, 400, 'missing_sdp', 'Missing SDP offer in request body');
-        }
-
-        let offerSdp;
-        try {
-            offerSdp = sdpTransform.parse(offerSdpStr);
-        } catch (err) {
-            console.warn('[WHIP] Invalid SDP offer:', err.message);
-            return sendWhipError(res, 400, 'invalid_sdp', 'Invalid SDP offer');
-        }
-
-        const offerCandidateSummary = (offerSdp.media || []).map(media => {
-            const count = Array.isArray(media.candidates) ? media.candidates.length : 0;
-            return `${media.type || 'unknown'}=${count}`;
-        }).join(', ');
-        console.log(`[WHIP] offer candidate counts for stream ${streamId}: ${offerCandidateSummary}`);
-
+        // Admission: the stream's lifecycle is this offer's until its session is registered (an end of the stream
+        // waits for it, and this waits for an end in flight). A stream that ended meanwhile is not published into.
         const roomId = `stream-${streamId}`;
-        const room = await webrtcSFU.getOrCreateRoom(roomId);
-        // Check authority again after room creation in case supported ingest protocols change.
-        if (await refusedByOpenre(stream.managed_stream_id, userId)) {
-            return sendWhipError(res, 401, 'invalid_stream_key', 'Stream key not recognized');
+        let offerSdp = null, room = null, resourceId = null, peerId = null, session = null;
+        const admitted = await admitWhipSession(streamId, async () => {
+            await cleanupExistingSessionsForStream(streamId);
+
+            // Parse SDP offer
+            const offerSdpStr = req.body;
+            if (!offerSdpStr || typeof offerSdpStr !== 'string') {
+                return sendWhipError(res, 400, 'missing_sdp', 'Missing SDP offer in request body');
+            }
+
+            try {
+                offerSdp = sdpTransform.parse(offerSdpStr);
+            } catch (err) {
+                console.warn('[WHIP] Invalid SDP offer:', err.message);
+                return sendWhipError(res, 400, 'invalid_sdp', 'Invalid SDP offer');
+            }
+
+            const offerCandidateSummary = (offerSdp.media || []).map(media => {
+                const count = Array.isArray(media.candidates) ? media.candidates.length : 0;
+                return `${media.type || 'unknown'}=${count}`;
+            }).join(', ');
+            console.log(`[WHIP] offer candidate counts for stream ${streamId}: ${offerCandidateSummary}`);
+
+            room = await webrtcSFU.getOrCreateRoom(roomId);
+            // Check authority again after room creation in case supported ingest protocols change.
+            if (await refusedByOpenre(stream.managed_stream_id, userId)) {
+                return sendWhipError(res, 401, 'invalid_stream_key', 'Stream key not recognized');
+            }
+            logWhipStage('room_creation', streamId, { roomId });
+
+            resourceId = generateResourceId();
+            peerId = `whip-${resourceId}`;
+
+            session = {
+                streamId,
+                roomId,
+                peerId,
+                transportId: null,
+                producerIds: [],
+                userId,
+                createdAt: Date.now(),
+                resourceId,
+                iceReady: false,
+                heartbeatTimer: null,
+                // An agent stream owns this session: the bearer was its publish ticket, and the resource lives under
+                // /whip/agent/<ags>/… so the desk's PATCH and DELETE address the same kind.
+                agentStreamId: agent ? agent.public_id : null,
+                agentManagedStreamId: agent ? agent.managed_stream_id : null,
+                ticketId: ticket ? ticket.id : null,
+            };
+            sessions.set(resourceId, session);
+            return session;
+        });
+        if (admitted === STREAM_ENDED) {
+            logWhipStage('stream_validation', streamId, { live: false, reason: 'ended_before_admission' });
+            return STREAM_ENDED;
         }
-        logWhipStage('room_creation', streamId, { roomId });
-
-        const resourceId = generateResourceId();
-        const peerId = `whip-${resourceId}`;
-
-        const session = {
-            streamId,
-            roomId,
-            peerId,
-            transportId: null,
-            producerIds: [],
-            userId,
-            createdAt: Date.now(),
-            resourceId,
-            iceReady: false,
-            heartbeatTimer: null,
-            // An agent stream owns this session: the bearer was its publish ticket, and the resource lives under
-            // /whip/agent/<ags>/… so the desk's PATCH and DELETE address the same kind.
-            agentStreamId: agent ? agent.public_id : null,
-            agentManagedStreamId: agent ? agent.managed_stream_id : null,
-            ticketId: ticket ? ticket.id : null,
-        };
-        sessions.set(resourceId, session);
+        if (!admitted) return; // answered inside
         await touchWhipHeartbeat(streamId, 'whip_post');
 
         let transportInfo;
@@ -1345,16 +1460,30 @@ async function cleanupSession(resourceId, { endStreamIfNoActiveSessions = true, 
     }
 
     if (endStreamIfNoActiveSessions && !hasActiveSessionsForStream(session.streamId)) {
-        await endActiveWhipStream(session.streamId, reason || 'session_cleanup');
-        // An agent stream lives exactly as long as its one WHIP session: when the desk leaves, the card stays but the
-        // state ends (and the worked time and the last frame are what remain).
-        if (session.agentManagedStreamId) {
-            try {
-                const service = require('../agent-streams/service');
-                const row = await service.getByManagedStreamId(session.agentManagedStreamId);
-                if (row && row.state !== 'ended') await service.end(row, { reason: 'session_ended' });
-            } catch (err) { console.warn(`[WHIP] agent stream ${session.agentStreamId} not ended: ${err.message}`); }
-        }
+        await endWhipStreamForSession(session, reason || 'session_cleanup');
+    }
+}
+
+/**
+ * End the stream a closed WHIP session belonged to, and the agent stream it carried. The caller decided on the
+ * sessions it saw; a session of the stream admitted before the end's turn came (an encoder reconnecting right then:
+ * its POST still found the stream live) is the replacement, and the stream, its room and the agent stream are left
+ * to it. An offer that comes once the end has its turn waits for it (admitWhipSession) and never meets its teardown.
+ */
+async function endWhipStreamForSession(session, reason) {
+    const known = new Set(findSessionsByStreamId(session.streamId).map(({ resourceId }) => resourceId));
+    const replaced = () => findSessionsByStreamId(session.streamId).some(({ resourceId }) => !known.has(resourceId));
+    if (!await endActiveWhipStream(session.streamId, reason, { replaced })) return;
+    // After the lifecycle is let go: ending the agent stream ends its WHIP stream again (a no-op now), which waits
+    // for the lifecycle itself.
+    // An agent stream lives exactly as long as its one WHIP session: when the desk leaves, the card stays but the
+    // state ends (and the worked time and the last frame are what remain).
+    if (session.agentManagedStreamId) {
+        try {
+            const service = require('../agent-streams/service');
+            const row = await service.getByManagedStreamId(session.agentManagedStreamId);
+            if (row && row.state !== 'ended') await service.end(row, { reason: 'session_ended' });
+        } catch (err) { console.warn(`[WHIP] agent stream ${session.agentStreamId} not ended: ${err.message}`); }
     }
 }
 
@@ -1399,4 +1528,8 @@ module.exports = {
     _selectDtlsFingerprint: selectDtlsFingerprint,
     _getDtlsSetupAttribute: getDtlsSetupAttribute,
     _sendWhipError: sendWhipError,
+    _senderGone: senderGone,
+    _whipKeepaliveTick: whipKeepaliveTick,
+    _admitWhipSession: admitWhipSession,
+    _STREAM_ENDED: STREAM_ENDED,
 };

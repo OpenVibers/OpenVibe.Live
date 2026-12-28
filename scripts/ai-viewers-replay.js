@@ -349,6 +349,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/viewers/style-guide.js', 'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
         'server/ai/viewers/scene-moments.js',
+        // Past streams read an episode's own audience SQL from it; at load it needs only the mocked database.
+        'server/rundown/visibility.js',
         'server/streaming/category.js',
         'server/ai/viewers/highlights.js',
     ]);

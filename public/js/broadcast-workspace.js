@@ -3223,9 +3223,25 @@ function _wsDiscardChanges() {
     if (_wsState.selectedId) _wsSelectStream(_wsState.selectedId);
 }
 
+/**
+ * Show a studio window in the browser's top layer (app.js `ovTopLayer`). On a phone the site's bar and the app bar lie over every
+ * z-index a page can give: the restream window's title was under one and its Save button under the other (the owner, 12-27: "I don't
+ * see a save button on this interface").
+ */
+function _wsShowOverlay(overlay) {
+    overlay.setAttribute('data-ov-top', '');
+    document.body.appendChild(overlay);
+    if (typeof ovTopLayer === 'function') ovTopLayer(overlay, true);
+}
+function _wsHideOverlay(overlay) {
+    if (typeof ovTopLayer === 'function') ovTopLayer(overlay, false);
+    overlay.remove();
+}
+
 /* ── Custom confirm modal (replaces browser confirm()) ───────── */
 
-function _wsConfirmUnsaved(message) {
+/** Save, Discard or Cancel. `canSave: false`: what is there cannot be saved yet, so Save is not offered. */
+function _wsConfirmUnsaved(message, { canSave = true } = {}) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');
         overlay.className = 'bc-ws-confirm-overlay';
@@ -3234,24 +3250,32 @@ function _wsConfirmUnsaved(message) {
                 <h3><i class="fa-solid fa-triangle-exclamation" style="color:var(--warning-text, var(--warning))"></i> Unsaved Changes</h3>
                 <p>${esc(message || 'You have unsaved changes.')}</p>
                 <div class="bc-ws-confirm-actions">
-                    <button class="btn btn-small" id="bc-ws-confirm-cancel">Cancel</button>
+                    <button class="btn btn-small" id="bc-ws-confirm-cancel">${canSave ? 'Cancel' : 'Keep editing'}</button>
                     <button class="btn btn-small btn-outline" id="bc-ws-confirm-discard">Discard</button>
-                    <button class="btn btn-small btn-primary" id="bc-ws-confirm-save">
+                    ${canSave ? `<button class="btn btn-small btn-primary" id="bc-ws-confirm-save">
                         <i class="fa-solid fa-floppy-disk"></i> Save
-                    </button>
+                    </button>` : ''}
                 </div>
             </div>
         `;
-        document.body.appendChild(overlay);
+        _wsShowOverlay(overlay);
 
         const cleanup = (result) => {
-            overlay.remove();
+            _wsHideOverlay(overlay);
             resolve(result);
         };
         overlay.querySelector('#bc-ws-confirm-cancel').onclick = () => cleanup('cancel');
         overlay.querySelector('#bc-ws-confirm-discard').onclick = () => cleanup('discard');
-        overlay.querySelector('#bc-ws-confirm-save').onclick = () => cleanup('save');
+        if (canSave) overlay.querySelector('#bc-ws-confirm-save').onclick = () => cleanup('save');
         overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup('cancel'); });
+        // The keyboard is in the question while it is asked: Tab goes round its buttons, Escape is Cancel.
+        const buttons = [...overlay.querySelectorAll('button')];
+        overlay.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') { e.stopPropagation(); cleanup('cancel'); }
+            const end = e.shiftKey ? buttons[0] : buttons.at(-1);
+            if (e.key === 'Tab' && document.activeElement === end) { e.preventDefault(); (e.shiftKey ? buttons.at(-1) : buttons[0]).focus(); }
+        });
+        overlay.querySelector(canSave ? '#bc-ws-confirm-save' : '#bc-ws-confirm-cancel').focus({ preventScroll: true });
     });
 }
 
@@ -3270,10 +3294,10 @@ function _wsConfirmAction(message, { title = 'Are you sure?', okLabel = 'Confirm
                 </div>
             </div>
         `;
-        document.body.appendChild(overlay);
+        _wsShowOverlay(overlay);
 
         const cleanup = (result) => {
-            overlay.remove();
+            _wsHideOverlay(overlay);
             resolve(result);
         };
         overlay.querySelector('#bc-ws-confirm-cancel').onclick = () => cleanup(false);
@@ -5269,6 +5293,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     <div class="bc-ws-confirm-dialog bc-restream-sheet" role="dialog" aria-modal="true" aria-labelledby="ws-rs-title" tabindex="-1">
         <header class="bc-restream-sheet-header">
             <h3 id="ws-rs-title">${isEdit || isRsEdit ? 'Edit' : 'Add'} Restream Destination</h3>
+            <button type="button" class="bc-restream-close" id="ws-rs-close" aria-label="Close"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
         </header>
         <div class="bc-restream-sheet-body">
             <input type="hidden" id="ws-rs-platform" value="${esc(selPlatform)}">
@@ -5416,7 +5441,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         </footer>
     </div>`;
 
-    document.body.appendChild(overlay);
+    _wsShowOverlay(overlay);
     const field = (id) => document.getElementById(id);
     const platformField = field('ws-rs-platform');
     const login = field('ws-rs-rs-login');
@@ -5463,14 +5488,30 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     };
     const close = () => {
         loginController.abort();
-        overlay.remove();
+        _wsHideOverlay(overlay);
         restoreTrigger();
+    };
+    // Closing it any other way than Cancel asks first when something was changed: a tap beside the window used to drop it without a word.
+    let changed = false, asking = false;
+    const leave = async () => {
+        if (!changed) return close();
+        if (asking) return;
+        asking = true;
+        const canSave = !save.disabled;
+        const answer = await _wsConfirmUnsaved(canSave ? 'Your changes to this restream are not saved yet.'
+            : 'Your changes to this restream cannot be saved yet: something it needs is still empty.', { canSave });
+        asking = false;
+        if (!overlay.isConnected) return;
+        if (answer === 'discard') return close();
+        dialog.focus({ preventScroll: true });
+        if (answer === 'save') save.click();
     };
     const tiles = overlay.querySelectorAll('[data-restream-platform]');
     tiles.forEach(tile => tile.addEventListener('click', () => {
         const previous = platformField.value;
         const next = tile.dataset.restreamPlatform;
         if (previous === next || saving || login.disabled) return;
+        if (isEdit || isRsEdit) changed = true;   // in a new destination, looking through the platforms changes nothing yet
         const previousPlatform = _wsRestreamPlatforms[previous];
         if (!isEdit && field('ws-rs-name').value === previousPlatform?.name) field('ws-rs-name').value = '';
         if (!isEdit && field('ws-rs-server-url').value === previousPlatform?.defaultUrl) field('ws-rs-server-url').value = '';
@@ -5499,17 +5540,19 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             }
         }
     });
-    overlay.addEventListener('input', syncSave);
+    overlay.addEventListener('input', () => { changed = true; syncSave(); });
     overlay.addEventListener('change', (event) => {
+        changed = true;
         if (event.target.name === 'ws-rs-rs-robot') field('ws-rs-rs-robot-input').value = '';
         syncSave();
     });
     cancel.onclick = close;
-    overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
+    field('ws-rs-close').onclick = leave;
+    overlay.addEventListener('click', event => { if (event.target === overlay) leave(); });
     overlay.addEventListener('keydown', event => {
         if (event.key === 'Escape') {
             event.stopPropagation();
-            close();
+            leave();
         }
         if (event.key !== 'Tab') return;
         const focusable = Array.from(overlay.querySelectorAll('button, input, select, summary'))
@@ -5554,7 +5597,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                 _wsRenderRestreamList();
             }
             if (overlay.isConnected) close();
-            toast('RobotStreamer configured for this stream slot', 'success');
+            toast(body.enabled ? 'Saved: this slot goes to RobotStreamer when you are live' : 'Saved: auto-restream to RobotStreamer is off for this slot', 'success');
             return;
         }
 
