@@ -103,6 +103,11 @@ const frames = `new Promise((r) => requestAnimationFrame(() => requestAnimationF
         await w.p.evaluate(`OvPopoutStage.update({ mature: true, stream: ${JSON.stringify(STREAM)} })`);
         assert.match(await blur(), /blur\(24px\)/, 'a channel marked mature while the stream runs');
         await w.p.evaluate(`OvPopoutStage.update({ mature: false })`);
+        // The streamer sees their own 18+ still; the next person at this browser does not.
+        await w.p.evaluate(`currentUser = { id: 7, username: 'Maticus' }; OvPopoutStage.update({ stream: ${JSON.stringify({ ...STREAM, is_nsfw: 1 })} })`);
+        assert.strictEqual(await blur(), 'none', 'the streamer\'s own');
+        await w.p.evaluate(`currentUser = null; window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
+        assert.match(await blur(), /blur\(24px\)/, 'signed out: covered again at once');
         await w.p.evaluate(`OvPopoutStage.update({ stream: ${JSON.stringify(STREAM)} })`);
         // A press plays it there; the stream ending takes the player away.
         f = await w.press('.ps-play');

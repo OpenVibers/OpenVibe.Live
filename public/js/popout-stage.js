@@ -174,7 +174,7 @@
     // Signed in or out in this window, or in another one of this browser (app.js _signalLiveSessionChange and its token).
     const otherPerson = () => { clipsAsk += 1; clipsOf = null; clips.replaceChildren(); more.hidden = true; lay(); };
     window.addEventListener('openvibe-auth-changed', otherPerson);
-    window.addEventListener('storage', (e) => { if (e.key === null || /^(ov_live_session_epoch|token|ov_token)$/.test(e.key)) otherPerson(); });
+    window.addEventListener('storage', (e) => { if (e.key === null || /^(ov_live_session_epoch|token|ov_token|ov_sso_hint)$/.test(e.key)) otherPerson(); });
     if (typeof ResizeObserver === 'function') new ResizeObserver(lay).observe(col);
     else window.addEventListener('resize', lay);
 
@@ -184,9 +184,9 @@
             now = { ...now, ...next };
             if (playing != null && (!now.stream || now.stream.id !== playing)) stopPlayer();
             stage.classList.toggle('is-live', !!now.stream);
-            const s = now.stream || {}, said = s.content_labels && Array.isArray(s.content_labels.labels) ? s.content_labels.labels.map(String) : [];
-            if (now.stream && (Number(s.is_nsfw) || now.mature) && !said.includes('18+')) said.push('18+');
-            if (said.length && !(typeof ovIsMine === 'function' && ovIsMine(s))) stage.setAttribute('data-ov-labels', said.join(' ')); else stage.removeAttribute('data-ov-labels');
+            // Marked by the page's own rule (app.js), so a sign-in, a sign-out or another person here decides again whose it is.
+            const s = now.stream;
+            if (typeof ovMarkLabels === 'function') ovMarkLabels(stage, s ? { ...s, username: s.username || now.name, is_nsfw: Number(s.is_nsfw) || now.mature ? 1 : 0 } : {});
             play.hidden = !now.stream;
             title.textContent = now.stream ? (now.stream.title || 'Live') : `${now.name || ''}`;
             if (now.name) open.href = channelPath();
