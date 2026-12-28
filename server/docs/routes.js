@@ -278,7 +278,7 @@ function renderPage({ name, title, html, headings }) {
     const graph = { '@context': 'https://schema.org', '@graph': [
         seo.jsonLd.organization(),
         seo.jsonLd.website({ name: 'OpenVibe.Live', url: `${publicBase()}/`, description: 'Go live, watch streams' }),
-        seo.jsonLd.webPage({ name: title || 'OpenVibe.Live Docs', url: canonical, description: description || undefined, siteUrl: publicBase() }),
+        seo.jsonLd.webPage({ name: title || 'OpenVibe.Live Docs', url: canonical, description: description || undefined, siteUrl: `${publicBase()}/` }),
         seo.jsonLd.breadcrumbs([{ name: 'OpenVibe.Live', url: `${publicBase()}/` }, { name: 'Docs', url: `${publicBase()}/docs` }, ...(name === 'README' ? [] : [{ name: title || name, url: canonical }])]),
     ].map(({ '@context': _context, ...node }) => node) };
     const jsonLdTag = `<script type="application/ld+json">${JSON.stringify(graph).replace(/</g, '\\u003c')}</script>`;

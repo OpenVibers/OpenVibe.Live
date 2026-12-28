@@ -244,6 +244,8 @@ function baseUrl() {
     if (/localhost|127\.0\.0\.1/.test(b)) b = 'https://openvibe.live'; // never emit localhost in public meta
     return b.replace(/\/+$/, '');
 }
+/** The site's address with its slash, as the home's canonical: every page names one WebSite, `${siteRoot()}#site` (12-28). */
+function siteRoot() { return `${baseUrl()}/`; }
 function abs(url) {
     if (!url) return '';
     if (/^https?:\/\//i.test(url)) return url;
@@ -304,18 +306,18 @@ async function _pageMeta(routePath, { page = 1, query = null, identity = null } 
     if (p === '/chat') {
         const description = 'Free live chat on OpenVibe.Live: the global chat room open to everyone on the OpenVibe network, plus chat beside every live stream. Read without an account; post free with one.';
         return { title: `Free live chat rooms online | ${SITE_NAME}`, description, canonicalPath: '/chat', image: shareCard('live-chat'), ogType: 'website', robots: 'index,follow',
-            jsonLd: [seo.jsonLd.webPage({ name: 'Free live chat rooms online', url: abs('/chat'), description, siteUrl: bu }), _breadcrumb([{ name: 'Home', url: '/' }, { name: 'Chat', url: '/chat' }])] };
+            jsonLd: [seo.jsonLd.webPage({ name: 'Free live chat rooms online', url: abs('/chat'), description, siteUrl: siteRoot() }), _breadcrumb([{ name: 'Home', url: '/' }, { name: 'Chat', url: '/chat' }])] };
     }
     // The API docs and the deploy log had the home page's title and description and no canonical: duplicates of "/".
     if (p === '/documentation') {
         const description = 'The free OpenVibe.Live API: sign-in and tokens, streams and channels, WebRTC and WHIP broadcasting, chat bots, robots, AI, VODs, clips and webhooks.';
         return { title: `API docs | ${SITE_NAME}`, description, canonicalPath: '/documentation', ogType: 'website', robots: 'index,follow',
-            jsonLd: [seo.jsonLd.webPage({ name: 'OpenVibe.Live API docs', url: abs('/documentation'), description, siteUrl: bu })] };
+            jsonLd: [seo.jsonLd.webPage({ name: 'OpenVibe.Live API docs', url: abs('/documentation'), description, siteUrl: siteRoot() })] };
     }
     if (p === '/updates') {
         const description = 'Every change deployed to OpenVibe.Live, newest first: each line is a commit from its open-source repository on GitHub.';
         return { title: `Updates | ${SITE_NAME}`, description, canonicalPath: '/updates', ogType: 'website', robots: 'index,follow',
-            jsonLd: [seo.jsonLd.webPage({ name: 'OpenVibe.Live updates', url: abs('/updates'), description, siteUrl: bu })] };
+            jsonLd: [seo.jsonLd.webPage({ name: 'OpenVibe.Live updates', url: abs('/updates'), description, siteUrl: siteRoot() })] };
     }
 
     return null;
@@ -755,7 +757,7 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
         const t = d.topic;
         const desc = clean(t.summary || t.headline || `${t.streamers} streamer${t.streamers === 1 ? '' : 's'} on ${t.title}.`, 200);
         return { ...base, title: `${clean(t.title, 80)} — The Rundown | ${SITE_NAME}`, description: desc, canonicalPath: `/rundown/t/${t.slug}`, robots: 'index,follow',
-            jsonLd: [seo.jsonLd.webPage({ name: clean(t.title, 110), url: abs(`/rundown/t/${t.slug}`), description: desc, siteUrl: baseUrl() }), _breadcrumb([...crumbs, { name: 'Topics', url: '/rundown/topics' }, { name: t.title, url: `/rundown/t/${t.slug}` }])],
+            jsonLd: [seo.jsonLd.webPage({ name: clean(t.title, 110), url: abs(`/rundown/t/${t.slug}`), description: desc, siteUrl: siteRoot() }), _breadcrumb([...crumbs, { name: 'Topics', url: '/rundown/topics' }, { name: t.title, url: `/rundown/t/${t.slug}` }])],
             snapshot: `<article><h1>${esc(clean(t.title, 110))}</h1><p>${esc(desc)}</p><p><a href="${esc(abs('/rundown/topics'))}">Every topic</a> · <a href="${esc(abs('/rundown'))}">The Rundown</a></p></article>` };
     }
     if ((m = p.match(/^\/rundown\/e\/(\d{1,12})$/))) {
@@ -928,7 +930,7 @@ async function _homeMeta() {
     const shownMedia = mediaSections.find(([, items]) => items.some((it) => it && it.url));
     const lists = shownMedia ? [itemList(shownMedia[0], shownMedia[1])] : [];
     const jsonLd = [
-        seo.jsonLd.website({ name: SITE_NAME, url: baseUrl(), description: clean(description, 300) }),
+        seo.jsonLd.website({ name: SITE_NAME, url: siteRoot(), description: clean(description, 300) }),
         {
             ...seo.jsonLd.softwareApp({ name: SITE_NAME, url: baseUrl(), category: 'MultimediaApplication',
                 description: 'Live streaming you start from a web browser: no OBS, no downloads and no follower minimum.' }),
@@ -1263,7 +1265,7 @@ function _siteGraph(meta) {
     const typed = (t) => nodes.some((n) => n && (n['@type'] === t || (Array.isArray(n['@type']) && n['@type'].includes(t))));
     return [
         ...(typed('Organization') ? [] : [seo.jsonLd.organization()]),
-        ...(typed('WebSite') ? [] : [seo.jsonLd.website({ name: SITE_NAME, url: baseUrl(), description: SITE_DESCRIPTION, searchUrl: abs('/search?q={q}') })]),
+        ...(typed('WebSite') ? [] : [seo.jsonLd.website({ name: SITE_NAME, url: siteRoot(), description: SITE_DESCRIPTION, searchUrl: abs('/search?q={q}') })]),
         ...nodes,
     ];
 }
