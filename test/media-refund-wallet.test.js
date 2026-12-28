@@ -80,7 +80,7 @@ globalThis.fetch = async (url, opts = {}) => {
 
     const express = require('express');
     const app = express();
-    app.use(express.json());
+    app.use(express.json({ limit: '1mb' }));
     app.use('/api/media', require('../server/media/routes'));
     const server = http.createServer(app).listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
@@ -205,6 +205,27 @@ globalThis.fetch = async (url, opts = {}) => {
         await mq.failRequest(k, 'Playback failed');
         assert.strictEqual((await row(k)).last_error, 'Playback failed Refunded.');
         assert.strictEqual(net.balance, 62);
+
+        // ── The caller's text is cleaned in linear time ───────────────────────────────
+        // A channel manager's /fail body can carry a long run of spaces; a backtracking suffix pattern took seconds
+        // on it (quadratic) and held the event loop for every viewer. 60 000 spaces took ~4 s that way; now ~1 ms.
+        const m = await paidRequest(1);
+        const spaces = ' '.repeat(60_000);
+        let startedAt = Date.now();
+        r = await refund(m, 'fail', { error: `${spaces}x${spaces}` });
+        const tookMs = Date.now() - startedAt;
+        assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+        assert.ok(tookMs < 1500, `a long whitespace run is cleaned in linear time (took ${tookMs} ms)`);
+        assert.strictEqual(r.json.request.last_error, `${spaces}x Refunded.`);
+        assert.strictEqual(net.balance, 63);
+        // The fixed-length suffix check still drops a claimed "Refunded." with whitespace round it, any case.
+        const p = await paidRequest(1);
+        net.mode = 'down';
+        startedAt = Date.now();
+        const failedN = await mq.failRequest(p, `That video is private.${spaces}rEfUnDeD.${spaces}`);
+        assert.ok(Date.now() - startedAt < 1500, 'the suffix check stays linear');
+        assert.strictEqual(failedN.last_error, 'That video is private.', 'a claimed "Refunded." never stays when no coins came back');
+        net.mode = 'ok';
     } finally {
         server.close();
     }

@@ -16,6 +16,18 @@ async function assertFetchableUrl(url) {
     }
 }
 
+// A failure report's text without a trailing "Refunded." (any case, any whitespace round it). Linear in the text's
+// length: the text comes from a channel manager's request body (up to 1 MiB), and a backtracking pattern such as
+// /\s*Refunded\.\s*$/ takes quadratic time on a long run of spaces, holding the event loop for everyone.
+const REFUNDED_SUFFIX = 'refunded.';
+function withoutRefundedSuffix(message) {
+    let text = String(message || '').trimEnd();
+    if (text.length >= REFUNDED_SUFFIX.length && text.slice(-REFUNDED_SUFFIX.length).toLowerCase() === REFUNDED_SUFFIX) {
+        text = text.slice(0, -REFUNDED_SUFFIX.length).trimEnd();
+    }
+    return text || 'Playback failed';
+}
+
 const DEFAULTS = {
     enabled: 1,
     request_cost: 25,
@@ -653,7 +665,7 @@ class MediaQueue {
         if (!request) return null;
 
         // The caller's text never decides it: a "Refunded." it carries is dropped and added back only after a refund.
-        const text = String(errorMessage || 'Playback failed').replace(/\s*Refunded\.\s*$/i, '') || 'Playback failed';
+        const text = withoutRefundedSuffix(errorMessage);
         // Only while it is still queued or playing, decided in the write: a late report for a request that already
         // played, was skipped or was removed keeps its status, and is not refunded.
         const failed = await db.failOpenMediaRequest(requestId, text, new Date().toISOString());
