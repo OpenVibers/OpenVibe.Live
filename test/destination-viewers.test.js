@@ -19,6 +19,12 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
     await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (9400, 940, 'Dest stream', 'irl', 'rtmp', 1, ov_now())`).run();
     await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (9401, 940, 'Dest stream again', 'irl', 'rtmp', 1, ov_now())`).run();
 
+    // The actual mirror lookup is part of the reader; only upstream replies are fixtures.
+    const bind = (id, slot) => raw.prepare(`INSERT INTO openre_sessions
+        (session_id, managed_stream_id, stream_id, state) VALUES (?, ?, ?, 'live')`).run(`session-${id}`, slot, id);
+    const reply = (id, destinations) => ({ live: true, session_id: `session-${id}`, destinations });
+    await bind(9400, 77);
+
     // ── The merge: new platforms join, counted platforms are not added twice, nulls stay listed ──
     let places = dv.placesFromDestinations([
         { platform: 'twitch', viewers: 42, at: 'x' },
@@ -37,26 +43,27 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
     dv._reset();
     let calls = 0;
     let down = false;
+    const observedAt = Date.now();
     const fakeClient = {
         enabled: () => true,
         destinationViewers: async () => {
             calls++;
             if (down) throw new Error('openre down');
-            return { live: true, destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }] };
+            return reply(9400, [{ platform: 'twitch', viewers: 3, at: observedAt }]);
         },
     };
-    assert.deepStrictEqual(await dv.destinationsForSlot(77, { injected: fakeClient }), { destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }], complete: true });
-    await dv.destinationsForSlot(77, { injected: fakeClient });
+    assert.deepStrictEqual(await dv.destinationsForSlot(77, { streamId: 9400, startedAt: observedAt - 1000, injected: fakeClient }), { destinations: [{ platform: 'twitch', viewers: 3, at: observedAt }], peakDestinations: [{ platform: 'twitch', viewers: 3, at: observedAt }], complete: true });
+    await dv.destinationsForSlot(77, { streamId: 9400, startedAt: observedAt - 1000, injected: fakeClient });
     assert.strictEqual(calls, 1, 'the second read within the minute is cached');
     down = true;
     // After the cache expires, an outage keeps the last known sample but marks it incomplete.
     const realNow = Date.now;
     Date.now = () => realNow() + dv.CACHE_MS + 1;
-    assert.deepStrictEqual(await dv.destinationsForSlot(77, { injected: fakeClient }),
-        { destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }], complete: false }, 'an outage keeps the known sample but marks it incomplete');
+    assert.deepStrictEqual(await dv.destinationsForSlot(77, { streamId: 9400, startedAt: observedAt - 1000, injected: fakeClient }),
+        { destinations: [{ platform: 'twitch', viewers: 3, at: observedAt }], peakDestinations: [], complete: false }, 'an outage keeps the known sample but marks it incomplete');
     Date.now = realNow;
     dv._reset();
-    assert.deepStrictEqual(await dv.destinationsForSlot(78, { injected: fakeClient }), { destinations: [], complete: false }, 'down with nothing cached answers no destinations, never counts, and is incomplete');
+    assert.deepStrictEqual(await dv.destinationsForSlot(78, { streamId: 9402, startedAt: observedAt - 1000, injected: fakeClient }), { destinations: [], peakDestinations: [], complete: false }, 'down with nothing cached answers no destinations, never counts, and is incomplete');
 
     // ── Inside the one count (#1439): forStream includes the OpenRestream platforms, each once ──
     const dvPath = require.resolve('../server/openre/destination-viewers');
@@ -94,17 +101,20 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
     // broadcast's 42 can never become its peak; an outage answers the new broadcast nothing, never the old count ──
     {
         dv._reset();
-        const t0 = new Date('2026-12-17T04:00:00.000Z');
+        const t0 = new Date(Date.now() - 100_000);
         const at = (ms) => new Date(t0.getTime() + ms).toISOString();
         let n = 0; let outage = false;
+        await bind(9401, 88);
+        await bind(9402, 89);
         const seq = {
+            sessionForStream: async (id) => ({ session_id: `session-${id}`, managed_stream_id: 88, state: 'live' }),
             enabled: () => true,
             destinationViewers: async () => {
                 n++;
                 if (outage) throw new Error('openre down');
                 return n === 1
-                    ? { live: true, destinations: [{ platform: 'youtube', viewers: 42, at: at(50_000) }] }
-                    : { live: true, destinations: [{ platform: 'youtube', viewers: 2, at: at(95_000) }] };
+                    ? reply(9400, [{ platform: 'youtube', viewers: 42, at: at(50_000) }])
+                    : reply(9401, [{ platform: 'youtube', viewers: 2, at: at(95_000) }]);
             },
         };
         const first = await dv.destinationsForSlot(88, { streamId: 9400, startedAt: at(0), injected: seq });
@@ -120,18 +130,18 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
         await dv.notePeaks(9401, [{ platform: 'youtube', viewers: 2, at: at(95_000) }], at(80_000));
         assert.deepStrictEqual((await db.getDestinationPeaks([9401]))[9401], { youtube: 2 }, 'a sample inside this broadcast writes its peak');
         // And a sample that predates the broadcast is not even shown for it.
-        const staleClient = { enabled: () => true, destinationViewers: async () => ({ live: true, destinations: [{ platform: 'youtube', viewers: 42, at: at(50_000) }] }) };
+        const staleClient = { enabled: () => true, destinationViewers: async () => reply(9402, [{ platform: 'youtube', viewers: 42, at: at(50_000) }]) };
         const stale = await dv.destinationsForSlot(89, { streamId: 9402, startedAt: at(80_000), injected: staleClient });
-        assert.deepStrictEqual(stale, { destinations: [], complete: false }, 'a carried-over sample from before the broadcast is dropped and incomplete');
+        assert.deepStrictEqual(stale, { destinations: [], peakDestinations: [], complete: false }, 'a carried-over sample from before the broadcast is dropped and incomplete');
         assert.deepStrictEqual(await dv.destinationsForSlot(89, { streamId: 9402, startedAt: at(80_000), injected: staleClient }),
-            { destinations: [], complete: false }, 'the cached empty stale result keeps complete false');
+            { destinations: [], peakDestinations: [], complete: false }, 'the cached empty stale result keeps complete false');
         // Outage within the minute: the new broadcast gets nothing — never the previous broadcast's cached count.
         outage = true;
-        assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9403, startedAt: at(100_000), injected: seq }), { destinations: [], complete: false },
+        assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9403, startedAt: at(100_000), injected: seq }), { destinations: [], peakDestinations: [], complete: false },
             'upstream down for the new broadcast answers none, not the old broadcast\'s cache');
         const realNow2 = Date.now;
         Date.now = () => realNow2() + dv.CACHE_MS + 1;
-        assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9401, startedAt: at(80_000), injected: seq }), { ...second, complete: false },
+        assert.deepStrictEqual(await dv.destinationsForSlot(88, { streamId: 9401, startedAt: at(80_000), injected: seq }), { ...second, peakDestinations: [], complete: false },
             'the same broadcast down still answers its own last good sample, marked incomplete');
         Date.now = realNow2;
     }

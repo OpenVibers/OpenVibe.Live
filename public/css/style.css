@@ -2033,6 +2033,8 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .video-container.always-show-controls .video-overlay { opacity: 1; }
 /* Keyboard focus inside the bar (Tab to Fullscreen, Jump to live, …) shows it, as a hover does; a mouse press's focus does not. */
 .video-container .video-overlay:has(:focus-visible), .video-container:fullscreen .video-overlay:has(:focus-visible) { opacity: 1; }
+/* and the LIVE dot breathes with it (features/channel.css: only while someone is at the player) */
+.video-container .video-overlay:has(:focus-visible) .dvr-live-btn:not(.dvr-behind) .live-dot::after { animation: vc-live-breathe 1.8s ease-in-out infinite; }
 
 /* ── Custom Themed Player Controls ──────────────────────────── */
 .video-controls {
