@@ -364,7 +364,8 @@ const H = 3600_000, D = 24 * H;
     const rs = require('../server/integrations/robotstreamer-service');
     require('../server/streaming/restream-manager').getExternalViewerCountsForUser = async () => ({ total: 0, breakdown: [] });
     require('../server/streaming/broadcast-server').getViewerCount = () => 0;
-    db.getLiveStreams = async () => [{ id: 9301, user_id: 930, managed_stream_id: 1, viewer_count: 3 }];
+    const rsStartedAt = new Date(Date.now() - 60_000);
+    db.getLiveStreams = async () => [{ id: 9301, user_id: 930, managed_stream_id: 1, viewer_count: 3, started_at: rsStartedAt }];
     totals.totalsInfoById = realTotalsInfoById;
     rs.chatBridges = new Map([[9301, {}]]);
     rs._activePublish = new Set();
@@ -372,7 +373,13 @@ const H = 3600_000, D = 24 * H;
     const liveText = async () => { context.render(await routes._buildPulse()); return document.querySelector('.pulse-fact-card').textContent.replace(/\s+/g, ' '); };
     assert.match(await liveText(), /LIVE NOW.*3.*at least this many watching/, 'rs-unknown: RobotStreamer silent, the total is a floor');
     rs.setRsViewerCount(930, 9, 1);
+    assert.match(await liveText(), /LIVE NOW.*12.*at least this many watching/, 'rs-unknown: a count not measured for this broadcast is a floor');
+    // A count is verified only when it was measured for this broadcast and the slot's saved robot (#1669).
+    const realIntegrationForStream = rs.getIntegrationForStream;
+    rs.getIntegrationForStream = async () => ({ enabled: true, token: 'pulse-fixture', robot_id: '77' });
+    rs.setRsViewerCount(930, 9, 1, { streamId: 9301, sampledAt: Date.now(), count: 9, token: 'pulse-fixture', robotId: '77' });
     assert.match(await liveText(), /LIVE NOW.*12.*viewers watching/, 'rs-unknown: RobotStreamer answered, the total is the count');
+    rs.getIntegrationForStream = realIntegrationForStream;
     rs.chatBridges = new Map();
     // home-pulse-more::clips-no-count (W3-USAGE-02 review): Media's clip series answering something that is no count
     // (negative, true, a fraction) is no answer: never "down 600%" or "up 400% on last week", and no card for a total

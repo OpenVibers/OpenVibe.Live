@@ -1570,8 +1570,10 @@ async function initWebRTC(stream, options = {}) {
         loadMediasoupClient().catch(() => { /* the session's own step retries it */ });
 
         // Status phase tracking — shown in the rich placeholder so the viewer can see what is happening.
+        let _sessionEnded = false;   // the server said stream-ended: nothing still under way covers the ended card
         const _updateStatus = (text, options = {}) => {
             if (!dvrState.isLive) return; // a background live reconnect must not cover the DVR
+            if (_sessionEnded) return;
             _setPlayerStatus({
                 protocol: 'webrtc',
                 phase: options.phase || 'signal',
@@ -1891,6 +1893,16 @@ async function initWebRTC(stream, options = {}) {
                         if (_broadcasterDisconnectTimer) clearTimeout(_broadcasterDisconnectTimer);
                         _hideReconnectingIndicator();
                         _viewerIntentionalClose = true; // don't reconnect on explicit end
+                        // A set-up still under way (a moved source's watch a moment before) ends with the stream: its
+                        // transport is retired, so its late answers neither say "Almost there" nor play again.
+                        _sessionEnded = true;
+                        if (player) {
+                            player._ended = true;
+                            try { player._viewerHealth?.stop(); } catch { /* the monitor is optional */ }
+                            const current = player._sfuRecvTransport;
+                            player._sfuRecvTransport = null;
+                            try { if (current) current.close(); } catch { /* */ }
+                        }
                         showStreamEnded();
                         break;
                     case 'video-paused':
@@ -2106,7 +2118,7 @@ async function _loadSfuViewerDevice(Device, rtpCapabilities) {
 }
 
 async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatch) {
-    if (!player) return;
+    if (!player || player._ended) return;
 
     if (player._iceTimeout) { clearTimeout(player._iceTimeout); player._iceTimeout = null; }
     if (player._stallTimer) { clearTimeout(player._stallTimer); player._stallTimer = null; }
@@ -2188,6 +2200,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
             iceCandidates: transportParams.iceCandidates,
             dtlsParameters: transportParams.dtlsParameters,
         }, iceServers);
+        if (!player || player._ended) { try { recvTransport.close(); } catch { /* */ } return; }   // the stream ended meanwhile
         player._sfuRecvTransport = recvTransport;
 
         // Wire transport 'connect' event — mediasoup-client fires this when DTLS needs to start
@@ -2591,6 +2604,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         console.log(`[Player] SFU viewer consuming ${consumedCount} track(s)`);
 
     } catch (err) {
+        if (!player || player._ended) { try { if (recvTransport) recvTransport.close(); } catch (_) {} return; }
         // A browser mediasoup-client has no WebRTC handler for fails the same way on every try: say so now
         // instead of re-watching 25 times first.
         if (err && err.name === 'UnsupportedError') {
