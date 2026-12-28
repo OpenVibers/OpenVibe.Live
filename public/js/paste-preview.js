@@ -2,7 +2,7 @@
  * A paste's preview: its first readable lines, its kind and its language, from what the list answer already carries
  * (Community's stored `preview`, else the first 300 characters it sends to its own cards). The server draws the lines
  * on a channel's Pastes page (server/seo/pages.js) and the browser hands the same object to openvibe-shared's
- * OvPreview.tip for the hover and keyboard-focus view (public/js/app-channel.js, and this file on the section page), so
+ * OvPreview.tip for the hover and keyboard-focus view (public/js/app-channel.js, and public/js/channel-list.js on the section page), so
  * hovering asks the server nothing.
  *
  * Only a paste everybody may open has one: public, not locked, not burn-after-read, not adult, not shared with named
@@ -13,6 +13,13 @@
     const CODE = /^(?:js|jsx|ts|tsx|javascript|typescript|python|py|go|rust|rs|java|kotlin|swift|css|scss|html|xml|sql|bash|sh|shell|zsh|powershell|yaml|yml|toml|ini|json|c|h|cpp|c\+\+|csharp|cs|php|ruby|rb|lua|dart|diff|dockerfile|makefile)$/;
     const LICENCE = /\b(?:copyright|licen[cs]ed?|licen[cs]es|spdx-license-identifier|all rights reserved|permission is hereby granted)\b|\(c\)\s*\d{4}/i;
     const CLOSE = { '/*': '*/', '<!--': '-->', '"""': '"""', "'''": "'''" };
+    // A name's ending and a shebang's program, as a language: "test-microsd.sh" is code whatever its first comment looks like.
+    const EXT = { sh: 'bash', bash: 'bash', zsh: 'zsh', py: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript', ts: 'typescript',
+        tsx: 'tsx', jsx: 'jsx', go: 'go', rs: 'rust', rb: 'ruby', php: 'php', java: 'java', kt: 'kotlin', swift: 'swift', c: 'c', h: 'c',
+        cpp: 'cpp', cs: 'csharp', lua: 'lua', sql: 'sql', css: 'css', scss: 'scss', html: 'html', xml: 'xml', json: 'json', yml: 'yaml',
+        yaml: 'yaml', toml: 'toml', ini: 'ini', ps1: 'powershell', dart: 'dart', diff: 'diff', md: 'markdown', markdown: 'markdown' };
+    const SHEBANG = { sh: 'bash', node: 'javascript', deno: 'typescript', python: 'python', bash: 'bash', zsh: 'zsh', ruby: 'ruby', php: 'php', lua: 'lua' };
+    const UNSAID = /^(?:|text|plain|plaintext|txt|auto|none)$/;
 
     /** Where a comment block at the top of the text ends (blank lines inside it count), from line `i`. */
     function headerEnd(all, i, markdown) {
@@ -51,15 +58,34 @@
             && !p.deleted_at && !p.is_nsfw && (p.audience == null || p.audience === 'public');
     }
 
+    /**
+     * What a paste is: its stored language when it names one, else its name's ending, else the shebang on its content's
+     * first line (or the preview's, when no content came), else what Community's preview says (its own guess drew
+     * "test-microsd.sh", language bash, as Markdown), else text.
+     */
+    function kindOf(p, stored, text) {
+        const said = [p.language, stored && stored.language].map((l) => String(l || '').toLowerCase().slice(0, 32)).find((l) => !UNSAID.test(l)) || '';
+        const md = (l) => /^(?:md|markdown)$/.test(l);
+        if (CODE.test(said) || md(said)) return { kind: md(said) ? 'markdown' : 'code', language: said };
+        const end = /\.([a-z0-9]{1,10})$/i.exec(String(p.title || '').trim());
+        const named = end && EXT[end[1].toLowerCase()];
+        if (named) return { kind: md(named) ? 'markdown' : 'code', language: named };
+        // The original's first line before the preview's: Community's stored lines may start after the shebang.
+        const firstOf = (t) => String(t == null ? '' : t).replace(/^\s+/, '').split('\n')[0];
+        const bang = [p.content, text].map((t) => /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?([A-Za-z]+)/.exec(firstOf(t))).find(Boolean);
+        if (bang) return { kind: 'code', language: SHEBANG[bang[1].toLowerCase()] || bang[1].toLowerCase().slice(0, 32) };
+        const kind = stored && /^[a-z][a-z0-9-]{0,31}$/.test(String(stored.kind)) ? stored.kind : 'text';
+        return { kind, language: said || 'text' };
+    }
+
     /** { kind, title, lines, language } for OvPreview, or null when the paste has none to show. */
     function previewOf(p, max = 6) {
         if (!shown(p)) return null;
         const stored = p.preview && typeof p.preview === 'object' && Array.isArray(p.preview.lines) ? p.preview : null;
-        const language = String((stored && stored.language) || p.language || 'text').toLowerCase().slice(0, 32);
-        const lines = readableLines(stored ? stored.lines.join('\n') : p.content, max, language);
+        const text = stored ? stored.lines.join('\n') : p.content;
+        const { kind, language } = kindOf(p, stored, text);
+        const lines = readableLines(text, max, language);
         if (!lines.length) return null;
-        const kind = stored && /^[a-z][a-z0-9-]{0,31}$/.test(String(stored.kind)) ? stored.kind
-            : CODE.test(language) ? 'code' : /^(?:md|markdown)$/.test(language) ? 'markdown' : 'text';
         return { kind, title: String(p.title || 'Untitled paste').slice(0, 120), lines, language };
     }
 
@@ -82,10 +108,7 @@
         }
     }
 
-    const api = { readableLines, previewOf, shown, bind, CODE };
+    const api = { readableLines, previewOf, kindOf, shown, bind, CODE };
     if (typeof module === 'object' && module.exports) { module.exports = api; return; }
     root.PastePreview = api;
-    // The section page (?section=pastes) loads this after /shared/ov-preview.js, both deferred: its cards are there, and
-    // the server linked ov-preview.css (#ov-preview-style) after them.
-    if (root.document && root.document.querySelector('.ch-list-page')) bind(root.document);
 }(typeof window !== 'undefined' ? window : globalThis));

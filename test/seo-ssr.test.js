@@ -215,10 +215,11 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await check('full lists are server-rendered, paginated and self-canonical', async () => {
         const first = (await get('/@alice?section=videos')).body;
         assert.deepStrictEqual(canonicalsOf(first), ['https://openvibe.live/@alice?section=videos']);
-        assert.ok(first.includes('<main class="ch-list-content">'));
+        // A page of the site: drawn in the shell's own section for it, shown from the first paint.
+        assert.ok(first.includes('<section id="page-channel-list" class="page active"><div class="content-container ch-list-content" data-for="/@alice?section=videos">'));
         assert.ok(first.includes('Build night 100'));
         assert.ok(first.includes('rel="next"'));
-        assert.ok(!first.includes('id="app"'));
+        assert.ok(first.includes('id="app"'));
         const second = (await get('/@alice?section=videos&page=2')).body;
         assert.deepStrictEqual(canonicalsOf(second), ['https://openvibe.live/@alice?section=videos&amp;page=2']);
         assert.ok(second.includes('rel="prev"'));

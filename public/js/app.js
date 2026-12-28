@@ -1638,6 +1638,7 @@ function _pasteHandOver(target) {
 
 // The address the server answered for the document in this tab (routeFromURL: an unknown address is asked of it once).
 let OV_DOC_PATH = window.location.pathname;
+let OV_DOC_URL = window.location.pathname + window.location.search;
 function routeFromURL() {
     // Remove the server-rendered SEO prerender block once the SPA takes over (it's crawlable
     // content for no-JS scrapers; JS clients render the real interactive page instead).
@@ -1783,7 +1784,19 @@ function routeFromURL() {
         // Channel page: /@username or /@username/:managedStreamIdOrSlug
         // Backward compat: /@username?stream=sessionId
         const username = normalizeChannelUsername(segments[0]);
-        if (CHANNEL_USERNAME_RE.test(username)) {
+        const here = `${path}${location.search}`;
+        const list = segments.length === 1 && /^(?:videos|clips|clips-taken|pastes)$/.test(new URLSearchParams(location.search).get('section') || '')
+            ? document.querySelector('#page-channel-list > [data-for]') || false : null;
+        if (list && (list.getAttribute('data-for') === here || here === OV_DOC_URL)) {
+            // A channel's videos, clips or pastes: the page the server drew for this address (server/seo/pages.js), its
+            // features those of the address the server accepted (data-for: /@name?section=…), not of the one typed
+            // (/@name/?section=… is the same page and matches the channel page's route).
+            showPage('channel-list', list.getAttribute('data-for'));
+            setPageTitle(list.querySelector('h1')?.textContent);
+        } else if (list !== null && here !== OV_DOC_URL) {
+            // Reached in the app (a link, Back to another one): a page load draws it.
+            OV_DOC_URL = here; location.replace(`${here}${location.hash}`); return;
+        } else if (CHANNEL_USERNAME_RE.test(username)) {
             showPage('channel');
             const managedStreamRef = segments[1] || null;
             const legacyStreamParam = new URLSearchParams(window.location.search).get('stream');
@@ -1911,7 +1924,8 @@ function upgradeNotFound(el, { title, message, bare }) {
 const _PAGE_LABELS = { broadcast: 'Go Live', recap: 'recap' };
 function _pageLabel(page) { return _PAGE_LABELS[page] || String(page).replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase()); }
 
-function showPage(page) {
+/** `route`: the address whose features the page loads, when it is not this one's path (a section page's canonical address). */
+function showPage(page, route = null) {
     const changed = currentPage !== page;
     currentPage = page;
     const el = document.getElementById(`page-${page}`);
@@ -1920,7 +1934,7 @@ function showPage(page) {
     // change only — re-rendering the page you are already on should not restart either.
     // A page move: the page stays hidden until its route's styles and code are in (never unstyled), with a progress
     // bar, a "Loading …" line if it takes a moment, and a fade-in (openvibe-shared web-runtime enter()).
-    if (changed) { if (window.ov && ov.enter && el) ov.enter(el, ov.route(location.pathname), { label: el.dataset.title || _pageLabel(page) }); }
+    if (changed) { if (window.ov && ov.enter && el) ov.enter(el, ov.route(route || location.pathname), { label: el.dataset.title || _pageLabel(page) }); }
     // One event for modules that react to the visible page (voice mini bar, floating chat…), instead
     // of each attaching MutationObservers to every section's class attribute.
     try { document.dispatchEvent(new CustomEvent('ov:page', { detail: { page, changed } })); } catch { /* */ }

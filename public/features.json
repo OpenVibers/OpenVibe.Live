@@ -495,6 +495,14 @@
     "updates": {
       "fragment": "updates"
     },
+    "channelList": {
+      "css": [
+        "/css/features/channel-list.css"
+      ],
+      "js": [
+        "/js/channel-list.js"
+      ]
+    },
     "glossary": {
       "fragment": "glossary",
       "css": [
@@ -677,7 +685,13 @@
       ]
     },
     {
-      "path": "^/@",
+      "path": "^/@[A-Za-z0-9_]+\\?(?:[^#]*&)?section=(?:videos|clips|clips-taken|pastes)(?:[&#]|$)",
+      "features": [
+        "channelList"
+      ]
+    },
+    {
+      "path": "^/@(?![A-Za-z0-9_]+\\?(?:[^#]*&)?section=(?:videos|clips|clips-taken|pastes)(?:[&#]|$))",
       "features": [
         "channel"
       ],
