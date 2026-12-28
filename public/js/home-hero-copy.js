@@ -105,21 +105,41 @@
         return `<section class="hsd-now" aria-label="Right now"${quiet ? ' data-quiet' : ''}>${head}<div class="hsd-now-stack"><div class="hsd-now-row"${quiet ? ' aria-hidden="true" inert' : ''}>${row}</div>${quietHTML(q, !quiet)}</div>${spark || ''}</section>`;
     }
 
-    /** In the page: turn a drawn section to what a newer answer says (live or quiet), in place, with no change of size. */
+    /** In the page: turn a drawn section to what a newer answer says (live or quiet), in place, with no change of size.
+     *  A section drawn without the quiet layer (the first answer had no facts: one from before them, or a read that
+     *  failed or timed out) gets its stack on the first answer that has them. An answer without facts (`q` null, the
+     *  read unavailable) is never "nobody live": the live numbers show, the old layer is kept out of sight for the
+     *  height, and the next answer with facts draws it again. */
     function apply(el, q) {
-        const stack = el && q ? el.querySelector('.hsd-now-stack') : null;
-        if (!stack) return false;
-        const quiet = isQuiet(q);
-        const row = stack.querySelector('.hsd-now-row');
-        const old = stack.querySelector('.hsd-quiet');
-        // Drawn again only when the words change (the page's serialisation of the layer differs from the markup).
-        const html = quietHTML(q, !quiet);
-        if (!old || stack._ovQuiet !== html) {
-            if (old) old.outerHTML = html; else stack.insertAdjacentHTML('beforeend', html);
-            stack._ovQuiet = html;
-            if (root.OpenVibeKitWeb && typeof root.OpenVibeKitWeb.enhance === 'function') { try { root.OpenVibeKitWeb.enhance(stack); } catch { /* the time stays as drawn */ } }
+        if (!el) return false;
+        const facts = q && typeof q === 'object' && !Array.isArray(q) ? q : null;
+        let stack = el.querySelector('.hsd-now-stack');
+        const row = (stack || el).querySelector('.hsd-now-row');
+        if (!row) return false;
+        if (!stack) {
+            if (!facts) return true;   // the live numbers alone, as drawn
+            stack = el.ownerDocument.createElement('div');
+            stack.className = 'hsd-now-stack';
+            row.before(stack);
+            stack.appendChild(row);
         }
-        if (row) { row.toggleAttribute('inert', quiet); if (quiet) row.setAttribute('aria-hidden', 'true'); else row.removeAttribute('aria-hidden'); }
+        const quiet = isQuiet(facts);
+        const old = stack.querySelector('.hsd-quiet');
+        if (facts) {
+            // Drawn again only when the words change (the page's serialisation of the layer differs from the markup).
+            const html = quietHTML(facts, !quiet);
+            if (!old || stack._ovQuiet !== html) {
+                if (old) old.outerHTML = html; else stack.insertAdjacentHTML('beforeend', html);
+                stack._ovQuiet = html;
+                if (root.OpenVibeKitWeb && typeof root.OpenVibeKitWeb.enhance === 'function') { try { root.OpenVibeKitWeb.enhance(stack); } catch { /* the time stays as drawn */ } }
+            }
+        } else if (old) {
+            old.setAttribute('aria-hidden', 'true');
+            old.toggleAttribute('inert', true);
+            stack._ovQuiet = '';
+        }
+        row.toggleAttribute('inert', quiet);
+        if (quiet) row.setAttribute('aria-hidden', 'true'); else row.removeAttribute('aria-hidden');
         el.toggleAttribute('data-quiet', quiet);
         return true;
     }

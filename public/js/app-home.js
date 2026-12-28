@@ -887,8 +887,10 @@ function _startHeroStatsLive() {
                 });
             }
             _markHeroChatStatsStale(wrap, outages);
-            // Somebody went live, or the last one ended: the panel turns in place, the same height either way.
-            if (window.OVHomeHeroCopy && OVHomeHeroCopy.now && d.quiet) OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet);
+            // Somebody went live, or the last one ended: the panel turns in place, the same height either way. Every answer
+            // is applied: the first with facts builds the quiet layer under a board drawn without it, and one without them
+            // (null, the read unavailable) shows the live numbers rather than keeping an older "Nobody is live".
+            if (window.OVHomeHeroCopy && OVHomeHeroCopy.now) OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet || null);
             // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
             // disclosure follow the same poll, not just the first render.
             const aiNow = Number(d.aiViewersNow) || 0;

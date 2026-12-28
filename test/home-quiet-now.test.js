@@ -107,6 +107,29 @@ async function run() {
         assert.match(await home(), /<p class="hsd-q-lead">Nobody is live<\/p>/, 'a quiet day is not a headline zero either');
         chatAnswer = async () => ({ messages: 40, chatters: 12 });
 
+        // ── chat-outage-after-good: Chat answered once, then fails. The quiet board shows no number (never the older
+        //    12 again as today's) and keeps nothing, so the next answer asks again; other readers keep their last good ──
+        {
+            const T = Date.now();
+            fresh();
+            assert.equal((await quietNow.current(T)).chatted, 12, 'a good read first');
+            chatAnswer = async () => { throw new Error('chat down'); };
+            quietNow._reset();
+            reads._age(reads.CACHE_TTL_MS + 1000);   // both snapshots past their time: the next read asks Chat
+            assert.equal((await quietNow.current(T)).chatted, null, 'Chat failing now is no number, not its older 12');
+            let asked = 0;
+            const confirmed = reads.confirmedWindowStats;
+            reads.confirmedWindowStats = (...a) => { asked++; return confirmed(...a); };
+            try {
+                assert.equal((await quietNow.current(T)).chatted, null, 'still no number');
+                assert.equal(asked, 1, 'the failed read was not kept: the next answer asked again');
+            } finally { reads.confirmedWindowStats = confirmed; }
+            assert.equal((await reads.knownWindowStats({ since: T - 86_400_000 })).chatters, 12, 'other readers keep Chat\'s last good answer');
+            pages._clearCache();
+            assert.match(await home(), /<p class="hsd-q-lead">Nobody is live<\/p>/, 'the first paint shows no stale count either');
+            chatAnswer = async () => ({ messages: 40, chatters: 12 });
+        }
+
         // ── the live count failing is not "nobody live": the live numbers stay, and the next answer reads again ──
         const realGet = db.get;
         let calls = 0;
@@ -131,6 +154,32 @@ async function run() {
         const shared = require('../public/js/home-hero-copy').now;
         assert.equal(shared.section('ROW', 'SPARK', null), '<section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">ROW</div>SPARK</section>');
         assert.match(shared.section('ROW', '', { live: 0, chatted: null, last: null, next: null }), /href="\/broadcast"[^]*Go live/, 'nothing to tell: a way to go live, not zeros');
+
+        // ── legacy-to-fresh-poll: a board drawn without the quiet layer (the first answer had no facts) turns quiet on
+        //    the first poll that has them; an answer without facts (null) shows the live numbers, never an older quiet ──
+        {
+            const { parseHTML } = require('linkedom');
+            const facts = { live: 0, chatted: 5, last: { username: 'quietpal', display_name: 'Quiet Pal', title: 'Soldering a radio', when: { iso: new Date().toISOString(), text: '2 h ago', ago: true } }, next: null };
+            const { document } = parseHTML(`<!doctype html><html><body><div id="hero-stats">${shared.section('<b>0</b>', '<i class="spark"></i>', null)}</div></body></html>`);
+            const el = document.querySelector('.hsd-now');
+            assert.equal(shared.apply(el, null), true, 'no facts on a board without the layer: nothing to change');
+            assert.equal(el.querySelector('.hsd-now-stack'), null);
+            assert.equal(shared.apply(el, facts), true, 'the first fresh facts are applied');
+            const stack = el.querySelector('.hsd-now-stack');
+            assert.ok(stack, 'the stack is built');
+            assert.ok(el.hasAttribute('data-quiet'), 'quiet now');
+            assert.equal(stack.querySelector('.hsd-now-row').innerHTML, '<b>0</b>', 'the live numbers moved into it, as drawn');
+            assert.ok(stack.querySelector('.hsd-now-row').hasAttribute('inert'), 'the zeros out of reach');
+            assert.match(stack.querySelector('.hsd-quiet').outerHTML, /^<div class="hsd-quiet"><p class="hsd-q-lead">Nobody is live · <b>5<\/b> chatted today<\/p><a class="hsd-q-last" href="\/@quietpal">/);
+            assert.equal(el.lastElementChild.className, 'spark', 'the viewers line stays after the panel');
+            assert.equal(shared.apply(el, null), true, 'explicit unavailable is applied too');
+            assert.ok(!el.hasAttribute('data-quiet'), 'unavailable is not "nobody live"');
+            assert.ok(!stack.querySelector('.hsd-now-row').hasAttribute('inert') && !stack.querySelector('.hsd-now-row').hasAttribute('aria-hidden'), 'the live numbers show');
+            assert.ok(stack.querySelector('.hsd-quiet').hasAttribute('inert'), 'the old quiet layer kept out of sight, for the height');
+            assert.equal(shared.apply(el, facts), true);
+            assert.ok(el.hasAttribute('data-quiet') && !stack.querySelector('.hsd-quiet').hasAttribute('inert'), 'the next facts draw it again');
+            assert.equal(el.querySelectorAll('.hsd-now-stack').length, 1, 'one stack');
+        }
 
         // ── styled from the first paint: the home's blocking subset of home.css carries the panel's rules ──
         const core = require('../server/web/critical-css').subset('/css/features/home.core.css');
@@ -163,6 +212,18 @@ async function run() {
                     await setLive(false);
                     const back = await h.eventually(async () => { const b = await page.evaluate(readNow); assert.ok(b && b.quiet, `${width}px: quiet again`); return b; }, { timeout: 30000, every: 500 });
                     assert.ok(Math.abs(back.height - q.height) <= 1, `${width}px: still the same height (${back.height})`);
+                    // legacy-to-fresh-poll in the page: the board as drawn from an answer without facts turns quiet on the
+                    // page's own next poll; then an answer whose facts are unavailable (null) turns it to the live numbers.
+                    assert.equal(await page.evaluate(`(() => { const n = document.querySelector('#hero-stats .hsd-now'), st = n.querySelector('.hsd-now-stack'), row = st.querySelector('.hsd-now-row');
+                        st.before(row); st.remove(); row.removeAttribute('inert'); row.removeAttribute('aria-hidden'); n.removeAttribute('data-quiet'); return !n.querySelector('.hsd-quiet'); })()`), true);
+                    const turned = await h.eventually(async () => { const b = await page.evaluate(readNow); assert.ok(b && b.quiet && b.quietShown && !b.rowShown, `${width}px: legacy board turned quiet`); return b; }, { timeout: 30000, every: 500 });
+                    assert.ok(Math.abs(turned.height - q.height) <= 1, `${width}px: the built stack is the same height (${turned.height})`);
+                    const realCurrent = quietNow.current;
+                    quietNow.current = async () => null;
+                    try {
+                        const gone = await h.eventually(async () => { const b = await page.evaluate(readNow); assert.ok(b && !b.quiet && b.rowShown && !b.quietShown && b.quietInert, `${width}px: unavailable shows the live numbers`); return b; }, { timeout: 30000, every: 500 });
+                        assert.ok(Math.abs(gone.height - q.height) <= 1, `${width}px: still the same height (${gone.height})`);
+                    } finally { quietNow.current = realCurrent; }
                     browserNote += ` ${width}px ${q.height}px;`;
                 } finally {
                     await page.close().catch(() => {});

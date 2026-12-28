@@ -9,7 +9,8 @@
  *                   public/js/home-hero-copy.js `now`, which the server's first paint and the browser's board draw with.
  *
  * `live` is the count of listed live streams, or null when it could not be read: only a counted 0 draws the quiet
- * panel. `chatted` is Chat's own answer or null (never a zero filled in for a Chat that did not answer). The last
+ * panel. `chatted` is Chat's own answer, confirmed for this read, or null (never a zero filled in for a Chat that did not answer,
+ * nor an older answer for one that did not answer now: that read is not kept, so the next one asks again). The last
  * stream follows the home's own rules: listed, not 18+ (the stream's flag, its channel's and its labels), not a test,
  * banned or deleted account, and a title the front page may show (else the name and the time alone).
  */
@@ -47,7 +48,9 @@ async function load(now) {
         safe(db.get(`SELECT a.title, a.starts_at, u.username, u.display_name FROM agent_stream_schedules a JOIN users u ON u.id = a.user_id
             WHERE a.state = 'scheduled' AND a.visibility = 'public' AND a.starts_at > ? AND ${person}
             ORDER BY a.starts_at LIMIT 1`, [new Date(now).toISOString()])),
-        within(safe(require('../chat/chat-reads').knownWindowStats({ since: now - DAY_MS })), CHAT_WAIT_MS),
+        // Only a count Chat confirmed just now: an outage answers no number and is asked again, never Chat's older answer
+        // kept here as fresh (confirmedWindowStats throws; the other readers keep their last good value).
+        within(safe(require('../chat/chat-reads').confirmedWindowStats({ since: now - DAY_MS })), CHAT_WAIT_MS),
     ]);
     const n = live === FAILED || !live ? NaN : Number(live.n);
     const chatters = chat === FAILED || !chat ? null : chat.chatters;
