@@ -2361,7 +2361,9 @@ async function takeCamStill() {
             postBtn.addEventListener('click', async () => {
                 postBtn.disabled = true;
                 try {
-                    await api('/cam/post-share', { method: 'POST', body: { stream_id: stream.id, text: share.text } });
+                    const res = await api('/cam/post-share', { method: 'POST', body: { stream_id: stream.id, text: share.text } });
+                    // Chat can refuse the line or be away: only a line Chat took is "Posted".
+                    if (!res || res.posted !== true) throw { message: 'Could not post to chat' };
                     postBtn.textContent = 'Posted to chat';
                 } catch (err) {
                     toast((err && err.message) || 'Could not post to chat', 'error');
@@ -4000,7 +4002,10 @@ let _aboutIsOwner = false;    // is the viewer the streamer?
 let _aboutCanEdit = false;    // can the viewer edit (streamer, or an allowed mod)?
 let _aboutEditMode = false;
 let _aboutDirty = false;      // has anything changed since entering edit mode?
-let _aboutSaved = null;       // bio, panels and AI overview choice as they were when the editor opened
+let _aboutSaved = null;       // bio, panels and AI overview choice as visitors see them, kept while the editor is open
+let _aboutSession = 0;        // bumps whenever the editor opens or closes: late answers from an older session change nothing
+let _aboutRevision = 0;       // bumps on every change: a save's answer only closes the editor for the revision it sent
+const _aboutPanelUploads = new WeakMap(); // panel → its latest picture request; an older one that lands later is dropped
 let _aboutModsCanEdit = false;// owner setting: may channel mods edit About?
 let _aboutChannelId = null;   // owner's channel id (for saving the mods setting)
 const ABOUT_WIDTHS = ['sm', 'md', 'lg', 'full'];
@@ -4035,7 +4040,9 @@ function _renderChannelAbout(ch, data = null) {
     _aboutData = data;
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
+    _aboutDirty = false;
     _aboutSaved = null;
+    _aboutSession++;
     _renderAboutView();
 }
 let _aboutAiOverview = '';
@@ -4669,15 +4676,19 @@ function editAboutFromTab() {
 }
 function toggleAboutEdit() {
     if (!_aboutCanEdit) return;
+    // Closing the editor with the pencil is Cancel: it puts back the About the editor opened with.
     if (_aboutEditMode) { cancelAboutEdit(); return; }
+    // Each panel is copied: the inputs change panels in place.
     _aboutSaved = { bio: _aboutBio, panels: _aboutPanels.map(p => ({ ...p })), aiPref: _aboutAiPref };
     _aboutEditMode = true;
+    // Changes count from the moment the editor opens; a redraw while editing keeps them (and the Save button).
+    _aboutDirty = false;
+    _aboutSession++;
     _renderAboutEdit();
 }
 function _renderAboutEdit() {
     const host = document.getElementById('ch-about-content');
     if (!host) return;
-    _aboutDirty = false;
     const modsToggle = _aboutIsOwner ? `
             <label class="ch-about-mods-toggle" title="Let your channel moderators edit your About section & panels">
                 <input type="checkbox" id="ch-about-mods-edit" ${_aboutModsCanEdit ? 'checked' : ''} onchange="_setAboutModsCanEdit(this.checked)">
@@ -4717,7 +4728,7 @@ function _renderAboutEdit() {
     _updateAboutSaveBtn();
     if (_aboutIsOwner && _aboutChannelId === null) _loadAboutModsSetting();
 }
-function _markAboutDirty() { _aboutDirty = true; _updateAboutSaveBtn(); }
+function _markAboutDirty() { _aboutDirty = true; _aboutRevision++; _updateAboutSaveBtn(); }
 function _updateAboutSaveBtn() {
     const btn = document.getElementById('ch-about-save-btn');
     if (btn) btn.classList.toggle('is-visible', !!_aboutDirty);
@@ -4775,7 +4786,7 @@ function _aboutPanelEditHTML(p, i) {
         <div class="ch-panel-img-row">
             <img class="ch-panel-img-preview" src="${p.image ? esc(p.image) : ''}" style="${p.image ? '' : 'display:none'}">
             <input type="file" accept="image/*" onchange="uploadAboutPanelImage(${i}, this)">
-            ${p.image ? `<button class="btn btn-xs btn-outline" onclick="_aboutPanels[${i}].image='';_markAboutDirty();_renderAboutEdit()">Remove image</button>` : ''}
+            ${p.image ? `<button class="btn btn-xs btn-outline" onclick="_removeAboutPanelImage(${i})">Remove image</button>` : ''}
         </div>
         <textarea rows="2" placeholder="Text (URLs become links)" oninput="_aboutPanels[${i}].body=this.value;_markAboutDirty()">${esc(p.body)}</textarea>
         <input type="text" placeholder="Link URL (optional)" value="${esc(p.link)}" oninput="_aboutPanels[${i}].link=this.value;_markAboutDirty()">
@@ -4787,56 +4798,128 @@ function addAboutPanel(type) {
     _markAboutDirty();
 }
 function removeAboutPanel(i) { _aboutPanels.splice(i, 1); _renderAboutEdit(); _markAboutDirty(); }
-// Leaving the editor without saving puts back the About it opened with: the page shows what visitors see.
+// Leaving the editor without saving puts back the About it opened with (or the one a save since stored): the page
+// shows what visitors see, and opening the editor again starts from it. An editor holding just that About keeps its
+// panels as they are (the same objects), so the session alone decides which late pictures are dropped.
 function cancelAboutEdit() {
-    if (_aboutSaved) {
-        _aboutBio = _aboutSaved.bio;
-        _aboutPanels = _aboutSaved.panels.map(p => ({ ...p }));
-        _aboutAiPref = _aboutSaved.aiPref;
-        _aboutSaved = null;
+    const kept = _aboutSaved;
+    if (kept && JSON.stringify([_aboutBio, _aboutPanels, _aboutAiPref]) !== JSON.stringify([kept.bio, kept.panels, kept.aiPref])) {
+        _aboutBio = kept.bio;
+        _aboutPanels = kept.panels.map(p => ({ ...p }));
+        _aboutAiPref = kept.aiPref;
     }
-    _aboutEditMode = false; _aboutDirty = false;
+    _aboutSaved = null;
+    _aboutEditMode = false; _aboutDirty = false; _aboutSession++;
     if (window.ChannelSocials) ChannelSocials.reset();
     _renderAboutView();
+}
+// Remove image is the panel's newest picture choice: a picture still going up for it is dropped when it lands.
+function _removeAboutPanelImage(i) {
+    const panel = _aboutPanels[i];
+    if (!panel) return;
+    _aboutPanelUploads.set(panel, {});
+    panel.image = '';
+    _markAboutDirty();
+    _renderAboutEdit();
 }
 async function uploadAboutPanelImage(i, input) {
     const file = input.files && input.files[0];
     if (!file) return;
     const panel = _aboutPanels[i];
+    const session = _aboutSession;
+    const request = {};
+    if (panel) _aboutPanelUploads.set(panel, request);
+    // Only the open editor this picture was chosen in, for its panel's newest request, may take it:
+    // Cancel/close (also when reopened with the same panels), a removed panel, or a later pick for the panel drop it.
+    const current = () => _aboutEditMode && session === _aboutSession && !!panel && _aboutPanels.includes(panel) && _aboutPanelUploads.get(panel) === request;
     try {
         const fd = new FormData(); fd.append('file', file);
         const token = localStorage.getItem('token');
         const res = await fetch(`${API}/api/streams/panel-image`, { method: 'POST', headers: token ? { Authorization: 'Bearer ' + token } : {}, body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Upload failed');
-        if (!_aboutEditMode || _aboutPanels[i] !== panel) return; // cancelled, or the panel is gone: not put in
-        _aboutPanels[i].image = data.url;
+        if (!current()) return;
+        panel.image = data.url;
+        _markAboutDirty();
         _renderAboutEdit();
-    } catch (e) { toast(e.message || 'Image upload failed', 'error'); }
+    } catch (e) { if (current()) toast(e.message || 'Image upload failed', 'error'); }
     input.value = '';
 }
-async function saveAboutInline() {
-    try {
+// Saves go one at a time, in the order Save was pressed: each waits for the one before it to be answered, so the
+// server takes them in that order and their answers come back in that order too. An older answer can then never
+// put an older bio or older social links over a newer one that was already acknowledged.
+let _aboutSaveChain = Promise.resolve();
+let _aboutSaveSeq = 0;        // bumps on every Save press; an answer whose save is not the newest leaves the editor to it
+// The socials editor changes its link objects in place as the owner types: a save that waits its turn keeps a copy,
+// so it sends the links as they were when its Save was pressed.
+function _aboutSnapshot(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
+function saveAboutInline() {
+    // The answer acknowledges what was sent, nothing newer: take what is sent now, when Save is pressed.
+    const job = {
+        seq: ++_aboutSaveSeq,
+        session: _aboutSession,
+        revision: _aboutRevision,
+        ch: _aboutCh,
+        me: currentUser,
+        meId: currentUser ? currentUser.id : null,
+        wasOwner: _aboutIsOwner,
         // Targets the channel by username, so an allowed mod writes to the STREAMER's
         // channel (not their own). Server enforces the edit permission.
-        const socials = window.ChannelSocials ? ChannelSocials.payload() : undefined;
-        const sent = { bio: _aboutBio, panels: JSON.stringify(_aboutPanels), aiPref: _aboutAiPref };
-        const channel = currentChannelUsername;
-        const saved = await api(`/streams/channel/${encodeURIComponent(channel)}/about`, {
-            method: 'PUT', body: { bio: sent.bio, panels: sent.panels, ai_overview_pref: sent.aiPref, hide_ai_overview: sent.aiPref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
+        username: currentChannelUsername,
+        bio: _aboutBio,
+        panels: JSON.stringify(_aboutPanels),
+        pref: _aboutAiPref,
+        socials: window.ChannelSocials ? _aboutSnapshot(ChannelSocials.payload()) : undefined,
+    };
+    const run = _aboutSaveChain.then(() => _sendAboutSave(job));
+    _aboutSaveChain = run.catch(() => {});
+    return run;
+}
+async function _sendAboutSave(job) {
+    const { session, revision, ch, me, wasOwner, bio, socials } = job;
+    // A save that waited its turn goes only as the account that pressed it.
+    if ((currentUser ? currentUser.id : null) !== job.meId) {
+        toast('About not saved: you are signed in as someone else now', 'error');
+        return;
+    }
+    try {
+        const saved = await api(`/streams/channel/${encodeURIComponent(job.username)}/about`, {
+            method: 'PUT', body: { bio, panels: job.panels, ai_overview_pref: job.pref, hide_ai_overview: job.pref === 'hide' ? 1 : 0, ...(socials ? { social_links: socials } : {}) },
         });
-        // The page moved to another channel while the save was on its way: that channel's About is not this one.
-        if (currentChannelUsername !== channel) { toast('About saved', 'success'); return; }
-        // The view shows what was stored, also if Cancel was pressed while the save was on its way.
-        _aboutBio = sent.bio; _aboutPanels = JSON.parse(sent.panels); _aboutAiPref = sent.aiPref; _aboutSaved = null;
-        if (saved && Array.isArray(saved.social_links)) {
+        if (wasOwner && me && currentUser === me) me.bio = bio;
+        const sameEditor = _aboutEditMode && session === _aboutSession && _aboutCh === ch;
+        // Changed after Save was pressed: those changes are not in this answer, so the editor stays open with Save.
+        const newer = sameEditor && revision !== _aboutRevision;
+        // This channel's About is now what was sent. An editor that is open keeps its own edits, and Cancel there puts
+        // back the stored About. With no editor open (Cancel was pressed while the save was on its way) the view
+        // shows it. Another channel's page, or a reloaded About, is left alone.
+        if (_aboutCh === ch) {
+            const stored = { bio, panels: JSON.parse(job.panels).map(_normalizeAboutPanel), aiPref: job.pref };
+            if (_aboutEditMode) _aboutSaved = stored;
+            else { _aboutBio = stored.bio; _aboutPanels = stored.panels; _aboutAiPref = stored.aiPref; _aboutSaved = null; _renderAboutView(); }
+        }
+        if (saved && Array.isArray(saved.social_links) && _aboutCh === ch) {
             _aboutSocials = saved.social_links;
             if (_aboutCh) { _aboutCh.social_links = saved.social_links; if (saved.social_links_editor) _aboutCh.social_links_editor = saved.social_links_editor; }
-            if (window.ChannelSocials) { ChannelSocials.reset(); ChannelSocials.pills(document.getElementById('ch-socials-offline'), _aboutSocials); }
+            if (window.ChannelSocials) {
+                // Only an editor this answer closes (or none open) starts the socials over; open edits stay.
+                if (!_aboutEditMode || (sameEditor && !newer)) ChannelSocials.reset();
+                ChannelSocials.pills(document.getElementById('ch-socials-offline'), _aboutSocials);
+            }
         }
-        if (_aboutIsOwner && currentUser) currentUser.bio = _aboutBio;
-        _aboutEditMode = false;
-        _renderAboutView();
+        if (newer) {
+            _updateAboutSaveBtn();
+            // A later Save is already waiting its turn and carries those changes: it speaks for them.
+            if (job.seq === _aboutSaveSeq) toast('About saved; your newer changes are not saved yet', 'info');
+            return;
+        }
+        if (sameEditor) {
+            _aboutEditMode = false;
+            _aboutDirty = false;
+            _aboutSaved = null;
+            _aboutSession++;
+            _renderAboutView();
+        }
         toast('About saved', 'success');
     } catch (e) { toast(e.message || 'Save failed', 'error'); }
 }

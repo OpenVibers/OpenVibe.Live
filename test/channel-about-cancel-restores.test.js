@@ -1,8 +1,9 @@
 'use strict';
 /**
  * About editor: Cancel, and closing the editor with the pencil, put back the bio, panels and AI overview choice it
- * opened with. The view then shows what visitors see, and a later Save sends that, not the cancelled edits. Runs the
- * real editor functions from public/js/app-channel.js with the view and editor drawing stubbed.
+ * opened with. The view then shows what visitors see, and a later Save sends that, not the cancelled edits. A save
+ * answered while the editor is open leaves the open edits alone, and Cancel there puts back the About that save stored.
+ * Runs the real editor functions from public/js/app-channel.js with the view and editor drawing stubbed.
  *
  *   node test/channel-about-cancel-restores.test.js
  */
@@ -24,15 +25,15 @@ function extract(name) {
     }
     throw new Error('unbalanced ' + name);
 }
-// The About state as the file declares it (every top-level `let _about…` and the widths list).
-const state = src.split('\n').filter((l) => /^(let _about\w+ =|const ABOUT_WIDTHS =)/.test(l)).join('\n');
+// The About state as the file declares it (every top-level `let _about…`, the widths list and the upload map).
+const state = src.split('\n').filter((l) => /^(let _about\w+ =|const (ABOUT_WIDTHS|_aboutPanelUploads) =)/.test(l)).join('\n');
 
 const views = [];
 const puts = [];
 let putGate = null;
 let fetchGate = null;
 const ctx = {
-    Math, Number, String, JSON, Array, Promise, Error,
+    Math, Number, String, JSON, Array, Promise, Error, WeakMap,
     console: { log() {}, warn() {}, error() {} },
     document: { getElementById: (id) => (id === 'ch-about-content' ? { innerHTML: '' } : null) },
     currentUser: { id: 7, username: 'ana' },
@@ -49,11 +50,11 @@ vm.createContext(ctx);
 vm.runInContext([
     state,
     ['_normalizeAboutPanel', '_renderChannelAbout', 'toggleAboutEdit', 'cancelAboutEdit', 'removeAboutPanel',
-        'uploadAboutPanelImage', 'saveAboutInline'].map(extract).join('\n'),
+        'uploadAboutPanelImage', '_aboutSnapshot', 'saveAboutInline', '_sendAboutSave', '_markAboutDirty'].map(extract).join('\n'),
     // Drawing is not under test: the view records what it would show.
     'function _renderAboutView() { globalThis.__view({ bio: _aboutBio, panels: JSON.parse(JSON.stringify(_aboutPanels)), aiPref: _aboutAiPref, edit: _aboutEditMode }); }',
     'function _renderAboutEdit() {}',
-    'function _markAboutDirty() { _aboutDirty = true; }',
+    'function _updateAboutSaveBtn() {}',
 ].join('\n'), ctx);
 ctx.__view = (v) => views.push(JSON.parse(JSON.stringify(v))); // into this realm, for deepStrictEqual
 const run = (code) => vm.runInContext(code, ctx);
@@ -125,7 +126,40 @@ assert.deepStrictEqual(now(), { ...ORIGINAL, edit: false }, 'the About loads');
     assert.deepStrictEqual({ bio: now().bio, titles: now().panels.map((p) => p.title), aiPref: now().aiPref },
         { bio: 'Bo bio', titles: ['Bo panel'], aiPref: 'hide' }, "the other channel's About is untouched by the late save");
     assert.strictEqual(views[views.length - 1].bio, 'Bo bio', "the view still shows the other channel's bio");
-    assert.strictEqual(ctx.currentUser.bio, accountBio, "the signed-in account's bio is not set from another channel's save");
+    assert.notStrictEqual(accountBio, 'Ana late bio');
+    assert.strictEqual(ctx.currentUser.bio, 'Ana late bio', "the account's bio follows its own channel's save, as main does");
+
+    // 7. Cancel, then the editor opened again and edited while a save is on its way: the open edits stay (an older
+    // session's answer changes nothing in the editor), and Cancel there puts back what the save stored.
+    run(`currentChannelUsername = 'ana'; _renderChannelAbout({ username: 'ana', viewer_can_edit_about: true, bio: 'Old bio',
+        ai_overview_pref: 'auto', panels: JSON.stringify([{ title: 'Keep me', body: 'Rules' }]) })`);
+    putGate = new Promise((r) => { release = r; });
+    run('toggleAboutEdit()');
+    run("_aboutBio = 'Sent bio'; _markAboutDirty();");
+    const sent7 = run('saveAboutInline()');
+    run('cancelAboutEdit()');
+    run('toggleAboutEdit()');
+    run("_aboutBio = 'Typing again'; _markAboutDirty();");
+    release();
+    await sent7;
+    putGate = null;
+    assert.deepStrictEqual({ bio: now().bio, edit: now().edit }, { bio: 'Typing again', edit: true }, 'the reopened editor keeps its edits');
+    run('cancelAboutEdit()');
+    assert.strictEqual(views[views.length - 1].bio, 'Sent bio', 'Cancel there shows the bio the server stored');
+
+    // 8. Changed while the save was on its way, in the same editor: the editor stays open with its change, and Cancel
+    // puts back what that save stored, not the About the editor opened with.
+    putGate = new Promise((r) => { release = r; });
+    run('toggleAboutEdit()');
+    run("_aboutBio = 'Saved first'; _markAboutDirty();");
+    const sent8 = run('saveAboutInline()');
+    run("_aboutBio = 'Then changed'; _markAboutDirty();");
+    release();
+    await sent8;
+    putGate = null;
+    assert.deepStrictEqual({ bio: now().bio, edit: now().edit }, { bio: 'Then changed', edit: true }, 'the newer change stays open');
+    run('cancelAboutEdit()');
+    assert.strictEqual(views[views.length - 1].bio, 'Saved first', 'Cancel shows the bio that save stored');
 
     console.log('channel-about-cancel-restores: Cancel and the pencil put back the About the editor opened with');
 })().catch((e) => { console.error(e); process.exit(1); });

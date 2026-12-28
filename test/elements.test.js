@@ -48,6 +48,7 @@ console.warn = () => {};
     const sent = { chat: [], events: [], alerts: [], bots: [], envelopes: [] };
     delivery.message = async (body) => { sent.chat.push(body); return 900 + sent.chat.length; };
     delivery.event = async (target, frame, opts) => { sent.events.push({ target, frame, opts }); return {}; };
+    const realEmit = overlay.emit;
     overlay.emit = async (args) => { sent.alerts.push(args); return { id: `a${sent.alerts.length}` }; };
     bot.command = async (...args) => { sent.bots.push(args); if (sent.botRefuse) throw new bot.BotRefusal('bot.not_an_operator', 'you are not an operator on this robot', 403); return { id: args[2].id, result: 'ack' }; };
     bot.role = async (robotId, subject) => (subject === BOB ? 'operator' : null);
@@ -183,6 +184,32 @@ console.warn = () => {};
         assert.equal(r.points_spent, 0);
         assert.equal(await db.getChannelPoints(3, 2), 100, 'a refused action gives the points back');
         delivery.message = async (body) => { sent.chat.push(body); return 900 + sent.chat.length; };
+        // An alert Chat refused or never got did not show on the overlay: the press is refused and the points go back.
+        const stubEmit = overlay.emit;
+        overlay.emit = realEmit;
+        delivery.event = async (target, frame, opts) => { sent.events.push({ target, frame, opts }); return null; };
+        const alerting = await make({
+            name: 'Alert paid', position: 32, capabilities: ['screen.alert'],
+            recipe: recipe({ conditions: { cost: { points: 10 }, cooldown: { per_person_seconds: 0 } }, actions: [{ kind: 'screen.alert', product: 'live', title: 'Confetti' }] }),
+        });
+        reset();
+        r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: alerting.id });
+        assert.ok(sent.events.some((e) => e.frame && e.frame.type === 'overlay-alert'), 'the overlay was asked');
+        assert.equal(r.ok, false, `an alert that did not show is no success: ${JSON.stringify(r)}`);
+        assert.equal(r.code, 'action');
+        assert.ok(r.message.endsWith('The overlay is not available right now.'), r.message);
+        assert.equal(r.refunded, true);
+        assert.equal(r.points_spent, 0);
+        assert.equal(await db.getChannelPoints(3, 2), 100, 'an alert that did not show gives the points back');
+        // The same press Chat takes is a paid success.
+        delivery.event = async (target, frame, opts) => { sent.events.push({ target, frame, opts }); return {}; };
+        reset();
+        r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: alerting.id });
+        assert.equal(r.ok, true, JSON.stringify(r));
+        assert.equal(r.points_spent, 10);
+        assert.equal(await db.getChannelPoints(3, 2), 90);
+        await db.applyChannelPoints({ userId: 3, streamerId: 2, delta: 10, key: 'topup3:bob' });
+        overlay.emit = stubEmit;
     }
 
     // ── Cooldown and daily cap ───────────────────────────────────────────────
