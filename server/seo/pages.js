@@ -1448,7 +1448,9 @@ function _homeStatBoard(stats) {
         total('', 'fa-scissors', 'Clips', stats.clips, R.clips), total('', 'fa-brain', 'AI moments', stats.aiMemories, R.aiMoments),
         total('', 'fa-clock', 'Hours archived', stats.streamHours, R.hours, 'h'), economy,
     ];
-    return `<div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${now.join('')}</div>${spark}</section><section class="hsd-grid" aria-label="People and all time">${grid.join('')}</section></div>`;
+    // With nobody live the section tells what there is instead (home-hero-copy.js `now`, the browser's renderer too).
+    const nowSection = require('../../public/js/home-hero-copy').now.section(now.join(''), spark, stats.quiet || null);
+    return `<div class="hero-stat-strip hsd">${nowSection}<section class="hsd-grid" aria-label="People and all time">${grid.join('')}</section></div>`;
 }
 
 function _homeHero(html, batch, stats) {
@@ -1810,6 +1812,8 @@ async function middleware(req, res, next) {
     const gen = () => (rundownPage ? _rundownGeneration : channelPage ? _channelGeneration : 0);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
+    // "Right now" with nobody live: read for each page sent (never kept with a stored copy), bounded like the counts.
+    const homeQuiet = homeCopy ? _within(require('../home/quiet-now').current(), LIST_WAIT_MS) : null;
     const homeFrame = homeCopy ? _within(_homeHeroImage(), LIST_WAIT_MS) : null;
     // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
     // build (just after a restart) is not waited for: the page's own stats draw the board until it is ready. The wait
@@ -1826,7 +1830,8 @@ async function middleware(req, res, next) {
             const [batch, waited] = await Promise.all([homeCopy, homeBoard]);
             const board = homeBuilt || waited;
             const built = board?.payload?.stats || homeStats;
-            const stats = built ? { ...built, ...await homeCounts } : null;
+            const quiet = await homeQuiet;
+            const stats = built ? { ...built, ...await homeCounts, quiet: quiet === _TIMED_OUT ? null : quiet } : null;
             html = _homeHero(html, batch, stats);
             const frame = await homeFrame;
             html = _homeHeroFrame(html, frame === _TIMED_OUT ? null : frame);

@@ -43,6 +43,12 @@ const SERVER_DRAWN = { 'features/home.css': [
     // The board's own rule must come too: it outranks the strip's 1024-1279 px flex row, which without it set the number
     // and label side by side until the full home.css stacked them (12-22, the review of #1802).
     '.hero-stat-strip .hero-stat-meta', '#hero-stats .hsd .hero-stat-meta',
+    // "Right now" draws its quiet panel only while nobody is live, and keeps the other layer invisible (home-hero-copy.js `now`):
+    // a run while someone streams, or while nobody does, sees one of the two.
+    ...['.hsd-now-stack', '.hsd-now-stack > *', '.hsd-now-stack > [inert]', '.hsd-now[data-quiet] .hsd-pulse', '.hsd-now[data-quiet] .hsd-pulse::after',
+        '.hsd-quiet', '.hsd-q-lead', '.hsd-q-lead b', '.hsd-q-last', '.hsd-q-last:hover', '.hsd-q-last:focus-visible', '.hsd-q-next:focus-visible',
+        '.hsd-q-who', '.hsd-q-who .hsd-q-em', '.hsd-q-title', '.hsd-q-when', '.hsd-q-watch', '.hsd-q-next', '.hsd-q-next span', '.hsd-q-next .hsd-q-em', '.hsd-q-next:hover .hsd-q-em']
+        .map((s) => `#hero-stats ${s}`),
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
     '.hero-apps',
