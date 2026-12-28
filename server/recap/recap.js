@@ -259,13 +259,20 @@ async function gather(streamId) {
 }
 
 // ── People named in a report ─────────────────────────────────
-// A report names its top chatters and its top tipper. Each entry keeps the person's Live user id, so one who deletes
-// their account is left out whenever the report is read (withoutErased), and eraseUsers takes them out of the stored
-// report (forgetPerson). A report written before the ids were kept is matched by the handle the person had when
-// they were erased, never by a later lookup of that handle: a freed handle may belong to someone else by then.
+// A report names its top chatters and its top tipper. Each entry keeps the person's Live user id (null: a guest or a
+// relayed name), so one who deletes their account is left out whenever the report is read (withoutErased), and
+// eraseUsers takes them out of the stored report (forgetPerson). An entry from before the ids were kept has no
+// user_id at all: it is named only while an account that still stands holds that handle and held it when the report
+// was made (an erased person's handle is freed, and may be someone else's by now). The erase matches such an entry by
+// every handle the person held, each only for the time they held it.
 const personId = (v) => { const n = Number(v); return v != null && Number.isSafeInteger(n) && n > 0 ? n : null; };
+/** An entry written before the ids were kept (no user_id key); one with `user_id: null` is a guest's. */
+const beforeIds = (e) => !Object.prototype.hasOwnProperty.call(e, 'user_id');
+const handleOf = (e) => (typeof e.username === 'string' && e.username.trim() ? e.username.trim().toLowerCase() : null);
+/** When the report was made (ms), or NaN. */
+const reportTime = (r, fallback) => { const t = parseTs(r && r.generated_at); return Number.isFinite(t) ? t : parseTs(fallback); };
 const reEscape = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-/** The people a report names: [{ entry, where }] for chat.top and love.top_tipper. */
+/** The people a report names: the entries of chat.top and love.top_tipper. */
 function namedPeople(r) {
     const out = [];
     for (const e of (r && r.chat && Array.isArray(r.chat.top) ? r.chat.top : [])) if (e && typeof e === 'object') out.push(e);
@@ -292,30 +299,70 @@ function dropPeople(r, gone) {
     return true;
 }
 /**
- * Leave out the named people whose account is deleted (users.deleted_at) or gone. A failed lookup leaves out every
- * entry with an id: it is not read as "nobody deleted". Entries with no id (a guest tipper, a report from before the
- * ids) stay; eraseUsers already took an erased person out of those. Mutates and returns `r`.
+ * Leave out of these reports the named people whose account is deleted (users.deleted_at) or gone, and the entries
+ * from before the ids whose handle no standing account held when the report was made. A failed lookup leaves out
+ * every entry it was to check: it is not read as "nobody deleted". Guests (user_id null) stay. `lock`: inside a
+ * transaction, hold the people's rows (FOR SHARE) until it ends, so an erase either waits for the write or is seen by
+ * it. Mutates and returns `reports`.
  */
-async function withoutErased(r) {
-    const people = namedPeople(r).filter((e) => personId(e.user_id) != null);
-    if (!people.length) return r;
-    let standing = null;
-    try {
-        const ids = [...new Set(people.map((e) => personId(e.user_id)))];
-        standing = new Set((await db.all('SELECT id FROM users WHERE id = ANY(?) AND deleted_at IS NULL', [ids]) || []).map((u) => Number(u.id)));
-    } catch { standing = new Set(); }
-    dropPeople(r, people.filter((e) => !standing.has(personId(e.user_id))));
+async function withoutErasedAll(reports, { lock = false } = {}) {
+    const list = (Array.isArray(reports) ? reports : []).filter((r) => r && typeof r === 'object');
+    const byId = [], byHandle = [];
+    for (const r of list) {
+        for (const e of namedPeople(r)) {
+            if (personId(e.user_id) != null) byId.push([r, e]);
+            else if (beforeIds(e)) byHandle.push([r, e]);
+        }
+    }
+    const gone = new Map();
+    const drop = (r, e) => { if (!gone.has(r)) gone.set(r, []); gone.get(r).push(e); };
+    if (byId.length) {
+        let standing;
+        try {
+            const ids = [...new Set(byId.map(([, e]) => personId(e.user_id)))];
+            standing = new Set((await db.all(`SELECT id FROM users WHERE id = ANY(?) AND deleted_at IS NULL${lock ? ' FOR SHARE' : ''}`, [ids]) || []).map((u) => Number(u.id)));
+        } catch { standing = new Set(); }
+        for (const [r, e] of byId) if (!standing.has(personId(e.user_id))) drop(r, e);
+    }
+    if (byHandle.length) {
+        let holders;
+        try {
+            const handles = [...new Set(byHandle.map(([, e]) => handleOf(e)).filter(Boolean))];
+            // Since when each standing holder has had the handle: its account's start, or its latest rename to it.
+            holders = new Map((handles.length ? await db.all(`SELECT lower(u.username) AS handle, u.created_at,
+                    (SELECT MAX(h.changed_at) FROM username_history h WHERE h.user_id = u.id AND lower(h.new_username) = lower(u.username)) AS got_at
+                FROM users u WHERE lower(u.username) = ANY(?) AND u.deleted_at IS NULL`, [handles]) || [] : [])
+                .map((u) => [u.handle, Math.max(parseTs(u.created_at) || 0, parseTs(u.got_at) || 0)]));
+        } catch { holders = new Map(); }
+        for (const [r, e] of byHandle) {
+            const since = holders.get(handleOf(e));
+            const at = reportTime(r);
+            if (since == null || !Number.isFinite(at) || since > at) drop(r, e);
+        }
+    }
+    for (const [r, entries] of gone) dropPeople(r, entries);
+    return reports;
+}
+/** withoutErasedAll for one report → the report. */
+async function withoutErased(r, opts) {
+    await withoutErasedAll([r], opts);
     return r;
 }
 /**
  * A person being erased (account-data.js eraseUsers, before their row becomes a tombstone): their entries in this
- * report, by user id, or, in an entry with no id, by the handle they have now. Mutates `r`; → whether it changed.
+ * report, by user id, or, in an entry from before the ids, by a handle they held when the report was made. `handles`:
+ * [{ handle, from, to }] (ms; NaN = open); `username`: one handle held throughout. `madeAt`: the report row's
+ * created_at, when the report has no generated_at. Mutates `r`; → whether it changed.
  */
-function forgetPerson(r, { userId, username }) {
+function forgetPerson(r, { userId, username = null, handles = [], madeAt = null }) {
     const id = personId(userId);
-    const handle = typeof username === 'string' && username ? username.toLowerCase() : null;
+    const held = [...(Array.isArray(handles) ? handles : []), ...(typeof username === 'string' && username ? [{ handle: username, from: NaN, to: NaN }] : [])]
+        .filter((h) => h && typeof h.handle === 'string' && h.handle).map((h) => ({ ...h, handle: h.handle.toLowerCase() }));
+    const at = reportTime(r, madeAt);
+    const heldThen = (handle) => held.some((h) => h.handle === handle && (!Number.isFinite(at)
+        || ((!Number.isFinite(h.from) || at >= h.from) && (!Number.isFinite(h.to) || at < h.to))));
     const gone = namedPeople(r).filter((e) => (id != null && personId(e.user_id) === id)
-        || (personId(e.user_id) == null && handle && typeof e.username === 'string' && e.username.toLowerCase() === handle));
+        || (beforeIds(e) && handleOf(e) && heldThen(handleOf(e))));
     return dropPeople(r, gone);
 }
 
@@ -363,8 +410,15 @@ async function buildRecap(streamId, { ai = true } = {}) {
     const usedAi = !!write;
     if (!write) write = templateWriteup(g);
     const recap = { ...g, write, ai: usedAi, generated_at: new Date().toISOString() };
-    await db.run(`INSERT INTO stream_recaps (stream_id, user_id, json, ai, created_at) VALUES (?, ?, ?, ?, ov_now())
+    // The people it names are checked again right before the write: one erased while the write-up was made (the AI
+    // call takes seconds) is not stored, since the channel list, the feed and chat read the stored headline as it is.
+    // Their rows are held until the write commits: an erase running now either waits for it and then finds the row,
+    // or erased first and is seen here.
+    await db.tx(async () => {
+        await withoutErased(recap, { lock: true });
+        await db.run(`INSERT INTO stream_recaps (stream_id, user_id, json, ai, created_at) VALUES (?, ?, ?, ?, ov_now())
             ON CONFLICT(stream_id) DO UPDATE SET json = excluded.json, ai = excluded.ai, created_at = ov_now()`, [reportId, g.streamer.id, JSON.stringify(recap), usedAi ? 1 : 0]);
+    });
     return recap;
 }
 
@@ -464,8 +518,12 @@ const lookAt = (limit) => Math.min(60, limit * 4 + 12);
 
 /** Latest recaps for a channel (for the channel page / "more nights like this"), for the streamer: see everyoneOnly. */
 async function listRecaps(userId, limit = 6) {
-    return (await db.all('SELECT stream_id, json, ai, created_at FROM stream_recaps WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]) || []).map(r => {
-        try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
+    const rows = (await db.all('SELECT stream_id, json, ai, created_at FROM stream_recaps WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]) || [])
+        .map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
+    // The headline may name a top chatter or tipper: only people who still have an account (withoutErasedAll).
+    await withoutErasedAll(rows.map((x) => x.j));
+    return rows.map(({ r, j }) => {
+        try { return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
     }).filter(Boolean);
 }
 
@@ -474,7 +532,9 @@ async function listRecentRecaps(limit = 6, excludeUserId = null) {
     const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
         ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
-    return (await everyoneOnly(rows, limit)).map(r => { try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
+    const shown = (await everyoneOnly(rows, limit)).map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
+    await withoutErasedAll(shown.map((x) => x.j));
+    return shown.map(({ r, j }) => { try { return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
 }
 
 /** Streams that ended recently, ran long enough, and have no recap yet. */
@@ -527,6 +587,9 @@ async function announce(recap, tickState = null) {
     try {
         if (tickState && tickState.chatDown) return false;
         if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
+        // Anybody reads that chat: the headline names only people who still have an account, checked now (one
+        // erased while the audience was asked is not sent).
+        await withoutErased(recap);
         const delivery = require('../chat/chat-delivery');
         const g = recap.write.grade;
         const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
@@ -567,5 +630,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, withoutErased, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };
