@@ -145,6 +145,17 @@ function sheetSize() {
     return Math.max(2, config.sheetCols * config.sheetRows);
 }
 
+/** One sprite sheet (JPEG) of tiles on disk, left to right, top to bottom. */
+async function composeSheet(sharp, pdir, batch) {
+    const cols = config.sheetCols;
+    const composed = await Promise.all(batch.map((t, i) => sharp(path.join(pdir, t.file))
+        .resize(config.tileW, config.tileH, { fit: 'cover' }).toBuffer()
+        .then((b) => ({ input: b, left: (i % cols) * config.tileW, top: Math.floor(i / cols) * config.tileH }))));
+    return sharp({
+        create: { width: cols * config.tileW, height: Math.ceil(batch.length / cols) * config.tileH, channels: 3, background: '#000' },
+    }).composite(composed).jpeg({ quality: 72 }).toBuffer();
+}
+
 /**
  * File one fresh thumbnail still as a 160 px tile of the stream's active
  * recording part. Resolves to { atMs } or null (nothing recorded, drill mode,
@@ -194,16 +205,7 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
             const batch = state.recent.slice(0, size);
             const n = state.sheets.length ? state.sheets[state.sheets.length - 1].n + 1 : 0;
             let sheet = null;
-            try {
-                const tiles = await Promise.all(batch.map((t) => sharp(path.join(pdir, t.file)).toBuffer()));
-                const cols = config.sheetCols;
-                const composed = await Promise.all(tiles.map((input, i) => sharp(input)
-                    .resize(config.tileW, config.tileH, { fit: 'cover' }).toBuffer()
-                    .then((b) => ({ input: b, left: (i % cols) * config.tileW, top: Math.floor(i / cols) * config.tileH }))));
-                sheet = await sharp({
-                    create: { width: cols * config.tileW, height: Math.ceil(tiles.length / cols) * config.tileH, channels: 3, background: '#000' },
-                }).composite(composed).jpeg({ quality: 72 }).toBuffer();
-            } catch { break; }
+            try { sheet = await composeSheet(sharp, pdir, batch); } catch { break; }
             if (!sheet || !sheet.length) break;
             const name = `sheet-${n}.jpg`;
             const tmp = path.join(pdir, `.${name}.tmp`);
@@ -226,6 +228,45 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
         }
         capAfterWrite();
         return { atMs };
+    });
+}
+
+/**
+ * A finished part's pictures as bytes, for the hand-over to Media
+ * (stills-to-media.js): every sheet with its layout, and the tiles not yet
+ * pressed pressed into a last, shorter sheet in memory (nothing is written).
+ * Runs after the stream's pending note, so a new part's first note, which
+ * deletes this part's files, comes after it. Resolves to
+ * { partStartMs, sheets: [{ bytes, cols, rows, tile_w, tile_h, tiles }] } or
+ * null (no pictures, drill mode, unreadable).
+ */
+function partSheets(streamId, vodId) {
+    const sid = validId(streamId);
+    if (sid == null || drill.enabled || !validVod(vodId)) return Promise.resolve(null);
+    return chained(sid, async () => {
+        const state = readPart(sid, vodId);
+        if (!state) return null;
+        const cols = config.sheetCols;
+        // rows from the highest tile index on the sheet (a tile left out keeps its place).
+        const entry = (bytes, tiles) => ({
+            bytes, cols, rows: Math.floor(Math.max(...tiles.map((t) => t.index)) / cols) + 1,
+            tile_w: config.tileW, tile_h: config.tileH, tiles: tiles.map((t) => ({ index: t.index, at_ms: t.at_ms })),
+        });
+        const sheets = [];
+        for (const sh of state.sheets) {
+            let bytes;
+            try { bytes = fs.readFileSync(path.join(state.dir, sh.file)); } catch { continue; }
+            const tiles = sh.tiles.filter((t) => t.index >= 0 && t.index < sheetSize());
+            if (bytes.length && tiles.length) sheets.push(entry(bytes, tiles));
+        }
+        const rest = state.recent.slice(0, sheetSize());
+        if (rest.length) {
+            try {
+                const bytes = await composeSheet(require('sharp'), state.dir, rest);
+                if (bytes && bytes.length) sheets.push(entry(bytes, rest.map((t, i) => ({ index: i, at_ms: t.atMs }))));
+            } catch { /* the sheets alone */ }
+        }
+        return sheets.length ? { partStartMs: state.partStartMs, sheets } : null;
     });
 }
 
@@ -529,6 +570,7 @@ module.exports = {
     dir,
     noteThumbnail,
     indexFor,
+    partSheets,
     framePath,
     enforceTotalCap,
     sweep,
