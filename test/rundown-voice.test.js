@@ -37,13 +37,20 @@ voice._setSynth(async (v, text, username) => { calls.push({ sig: v.sig, text, us
     assert.strictEqual(ok2, 30, 'signed in: 30 per minute');
     console.log('✅ voice: per-IP limits');
 
-    // HTTP: streams the file with a week of caching; announcer works without a user.
+    // HTTP: streams the file; the browser asks again on each play (the address does not name the voice, and the
+    // person may change it) and gets a 304 while the clip is the same one.
     const express = require('express'); const app = express(); app.use('/api/rundown', require('../server/rundown/routes'));
     const srv = await new Promise(r => { const s = app.listen(0, () => r(s)); });
     await db.setSetting('arena_voice_daily_max', '100');
-    const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/rundown/voice/goosely?t=${encodeURIComponent('you think your chat is loud?')}`);
-    assert.strictEqual(res.status, 200); assert.strictEqual(res.headers.get('content-type'), 'audio/mpeg'); assert.ok(/max-age=604800/.test(res.headers.get('cache-control'))); assert.strictEqual(res.headers.get('x-cache'), 'HIT');
+    const lineUrl = `http://127.0.0.1:${srv.address().port}/api/rundown/voice/goosely?t=${encodeURIComponent('you think your chat is loud?')}`;
+    const res = await fetch(lineUrl);
+    assert.strictEqual(res.status, 200); assert.strictEqual(res.headers.get('content-type'), 'audio/mpeg'); assert.strictEqual(res.headers.get('x-cache'), 'HIT');
+    assert.ok(!/immutable|max-age=[1-9]/.test(res.headers.get('cache-control')) && /no-cache/.test(res.headers.get('cache-control')), 'never kept a week under an address that does not name the voice: ' + res.headers.get('cache-control'));
+    const etag = res.headers.get('etag');
+    assert.ok(/^"[a-f0-9]{32}"$/.test(etag || ''), 'the clip carries its voice-and-text key: ' + etag);
     assert.strictEqual((await res.text()), 'AUDIO:you think your chat is loud?');
+    const again = await fetch(lineUrl, { headers: { 'If-None-Match': `W/${etag}` } });
+    assert.strictEqual(again.status, 304, 'the same clip is not sent twice');
     assert.strictEqual((await fetch(`http://127.0.0.1:${srv.address().port}/api/rundown/voice/nobody?t=hi`)).status, 404);
     assert.strictEqual((await fetch(`http://127.0.0.1:${srv.address().port}/api/rundown/voice/goosely?t=`)).status, 400);
     srv.close();
@@ -62,6 +69,21 @@ voice._setSynth(async (v, text, username) => { calls.push({ sig: v.sig, text, us
     const line = await voice.speak({ user, text: 'you think your chat is loud?' });
     assert.ok(voice.cachedByName(path.basename(line.path)), 'a spoken line is served from the clip cache');
     console.log('✅ one-off clip stash + arena voice cache');
+
+    // A stand-in clip (the engine refused, Gary spoke instead) is never kept as the voice: the next play asks the
+    // engine again, and the HTTP answer is not stored.
+    voice._setSynth(async (v, text) => { calls.push({ sig: v.sig, text }); return { audio: Buffer.from(`GARY:${text}`).toString('base64'), mimeType: 'audio/wav', engine: 'espeak-ng', voiceId: 'voice_twofat', fallback: true }; });
+    const before = calls.length;
+    const f1 = await voice.speak({ user, text: 'the engine is down today' });
+    assert.strictEqual(f1.fallback, true);
+    const f2 = await voice.speak({ user, text: 'the engine is down today' });
+    assert.strictEqual(f2.cached, false, 'a stand-in clip is not served as the voice');
+    assert.strictEqual(calls.length - before, 2, 'each play asks the engine again');
+    const srv2 = await new Promise(r => { const s = app.listen(0, () => r(s)); });
+    const fr = await fetch(`http://127.0.0.1:${srv2.address().port}/api/rundown/voice/goosely?t=${encodeURIComponent('the engine is down again')}`);
+    assert.strictEqual(fr.status, 200); assert.strictEqual(fr.headers.get('cache-control'), 'no-store'); assert.strictEqual(fr.headers.get('etag'), null);
+    srv2.close();
+    console.log('✅ voice: a stand-in clip is never cached as the voice');
     console.log('\n✅ All Rundown voice tests passed');
     process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
