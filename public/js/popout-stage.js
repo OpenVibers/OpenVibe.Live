@@ -169,6 +169,9 @@
         try { localStorage.setItem(KEY, wanted ? 'on' : 'off'); } catch { /* */ }
         lay();
     });
+    // Somebody else at this browser: what the clips list held for the person before (their own private ones) goes at once, an
+    // answer still on its way is dropped, and the list is asked for as the one who is here now.
+    window.addEventListener('openvibe-auth-changed', () => { clipsAsk += 1; clipsOf = null; clips.replaceChildren(); more.hidden = true; lay(); });
     if (typeof ResizeObserver === 'function') new ResizeObserver(lay).observe(col);
     else window.addEventListener('resize', lay);
 
