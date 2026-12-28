@@ -17,6 +17,7 @@ const WebSocket = require('ws');
 const { extractWsToken, authenticateWs, wsTokenAllows } = require('../auth/auth');
 const db = require('../db/database');
 const webrtcSFU = require('./webrtc-sfu');
+const { selectPlaybackProducers } = require('./offers');
 // Per-address cap on viewer sockets (a household or office behind one NAT watching several tabs fits).
 const MAX_VIEWER_SOCKETS_PER_IP = 16;
 const config = require('../config');
@@ -429,6 +430,15 @@ class BroadcastServer extends EventEmitter {
                     ws.close(4003, 'View ticket required');
                     return;
                 }
+            }
+            // Any other stream's picture asks what every read of a stream by its number asks (stream-gate.js): a named
+            // unlisted slot's joins with its name (&slot=, which the player and the PIP add), and a session kept unlisted
+            // after its slot was deleted for its streamer and staff only. So does an agent stream whose row could not be
+            // read (agent_hidden comes with the stream): a failed lookup is not a public stream. Refused as not live, as
+            // the reads by number answer 404.
+            if (!agentStream && require('./stream-gate').unlistedStreamClosed({ user, query: { slot: url.searchParams.get('slot') || '' } }, stream)) {
+                ws.close(4004, 'Stream not live');
+                return;
             }
             let fromIp = 0;
             for (const info of this.clients.values()) if (info.role === 'viewer' && info.ip === ip) fromIp++;
@@ -1608,10 +1618,7 @@ class BroadcastServer extends EventEmitter {
 
         // One producer per kind: the current one (findProducerByKind), never also the one a reconnect left behind. A
         // viewer given both played the first video track it got, which could be the dead one.
-        const chosen = ['video', 'audio'].map((kind) => {
-            const cur = webrtcSFU.findProducerByKind(roomId, kind);
-            return (cur && liveProducers.find((p) => p.id === cur.id)) || liveProducers.find((p) => p.kind === kind);
-        }).filter(Boolean);
+        const chosen = selectPlaybackProducers(webrtcSFU, roomId, liveProducers);
         // Send capabilities + producer list — viewer will use mediasoup-client Device
         this.safeSend(ws, {
             type: 'sfu-viewer-ready',

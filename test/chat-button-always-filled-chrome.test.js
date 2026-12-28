@@ -6,7 +6,7 @@
 // a mark is on the bubble and inside it, nothing on it is ever paused as off screen, it stands above the app bar and
 // takes the tap, and opening the chat leaves its marks as they are. From the first frame too: the typing dots are CSS
 // alone, and the other marks only join once the real glyph script has drawn them (late here, as on a slow phone; never in
-// the second page). Turned on its side, the unread number is whole.
+// the second page). Turned on its side, the button is the corner's 44 px and the unread number is whole.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -110,11 +110,22 @@ const server = http.createServer((req, res) => {
         const still = JSON.parse(await p.evaluate(`(() => { document.documentElement.setAttribute('data-ov-motion', 'off');
             return JSON.stringify([...document.querySelectorAll('.ch-fab-face')].map((f) => Number(getComputedStyle(f).opacity))); })()`));
         assert.deepStrictEqual(still, [1, 0, 0, 0], 'motion Off keeps the dots');
-        // The phone on its side: the button is in the top right corner, its number whole.
+        // The phone on its side: the button is the top right corner's 44 px (12-27: the bubble's own 58 px won there), its
+        // mark on the bubble and its number whole. Measured once the number has come in: in its first frame it is still
+        // 18 px lower and smaller, which is not where it stands.
         await p.send('Emulation.setDeviceMetricsOverride', { width: 844, height: 390, deviceScaleFactor: 1, mobile: true });
-        const badge = JSON.parse(await p.evaluate(`JSON.stringify((() => { const b = document.getElementById('mobile-chat-badge'); b.style.display = ''; b.textContent = '99+';
-            const r = b.getBoundingClientRect(); return { top: r.top, right: r.right, w: r.width }; })())`));
-        assert.ok(badge.w > 0 && badge.top >= 0 && badge.right <= 844, `the unread number is not cut at the edge: ${JSON.stringify(badge)}`);
+        const side = JSON.parse(await p.evaluate(`(async () => {
+            document.documentElement.removeAttribute('data-ov-motion');
+            const fab = document.getElementById('mobile-chat-toggle'), b = document.getElementById('mobile-chat-badge'); b.style.display = ''; b.textContent = '99+';
+            await Promise.all([...fab.getAnimations(), ...b.getAnimations()].map((a) => a.finished));   // their entrances, motion on again
+            const r = fab.getBoundingClientRect(), q = b.getBoundingClientRect(), d = fab.querySelector('.ch-fab-talk').getBoundingClientRect(), bubble = fab.querySelector('.ch-fab-bubble').getBoundingClientRect();
+            return JSON.stringify({ w: r.width, h: r.height, top: r.top, right: r.right, screen: document.documentElement.clientWidth, badge: { top: q.top, right: q.right, w: q.width, h: q.height },
+                dots: d.width > 10 && d.left >= bubble.left && d.right <= bubble.right && d.top >= bubble.top && d.bottom <= bubble.bottom });
+        })()`));
+        assert.deepStrictEqual([side.w, side.h], [44, 44], `turned on its side the button is the corner's 44 px: ${JSON.stringify(side)}`);
+        assert.ok(side.top >= 0 && side.right <= side.screen && side.dots, `in the corner, its mark on the bubble: ${JSON.stringify(side)}`);
+        assert.ok(side.badge.w > 0 && side.badge.top >= 0 && side.badge.top <= 6 && side.badge.right <= side.screen && side.badge.right >= side.screen - 6 && side.badge.h <= side.h * 0.6,
+            `the unread number is whole, at the corner, and smaller than the button: ${JSON.stringify(side)}`);
         await p.close();
         // The glyph script never comes: the dots stay, solid, and nothing takes a turn with an empty mark.
         const bare = await h.openPage(browser, context, { width: 390, height: 844 });

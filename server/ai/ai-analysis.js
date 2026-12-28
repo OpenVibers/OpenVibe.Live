@@ -47,6 +47,16 @@ async function sharedKeyReady() { return await isEnabled() && await withinBudget
 /** Background analysis jobs stop at the bulk reserve (85 % of the cap) and the day's pace, leaving room for one-call jobs. */
 async function bulkKeyReady() { return await isEnabled() && await bulkWithinBudget(); }
 
+// A caller-supplied capture/analysis guard must be rechecked at the actual model dispatch,
+// after every await (budget preflight, image conversion, timeline reads) and fail closed.
+async function _guardOk(guard) {
+    if (guard == null) return true;
+    if (typeof guard !== 'function') return false;
+    try { return (await guard()) === true; } catch { return false; }
+}
+/** The requester's guard as a payer gate (_payer): absent stays absent, anything else fails closed through _guardOk. */
+function _gateOf(guard) { return guard == null ? null : () => _guardOk(guard); }
+
 // ── Public analysis functions ──
 
 /** Describe an image paste → { description, tags }. guard: as analyzeStreamFrame's. */
@@ -65,43 +75,117 @@ async function analyzeTextPaste(content, title) {
 }
 
 /**
- * Analyze a live-stream frame → { description, tags }. guard: the requester's check (stream-memory-job's 'see'),
- * awaited by the run right before its request leaves, after the frame's conversion and the service token: a frame
- * withdrawn while it was converted never reaches OpenVibe.AI.
+ * Who pays for a stream-memory run: the site's stream-memory budget (no payer), or a payer such as the AI viewers
+ * ({ ownerUserId, source, credentialSubject, guard, look }): on the site's AI it is metered to that owner and source
+ * (so their daily cap counts it); with a credentialSubject it runs on that person's own key in OpenVibe.AI (metered 'byo').
+ * A payer's guard is its admission (12-21: OpenVibe.AI's per-streamer cap covers only live.viewers.* workflows, so a
+ * look's live.stream.* runs are held to the streamer's cap here): it is asked before the run is built and again by
+ * ai-service right before the run is sent, and a payer without one is refused. Its look is the one reservation the
+ * whole look holds (viewers/budget.js reserveLook, taken by stream-memory-job before the frame grab): each run is sent
+ * only while the look has room left for it, with that room as its max_cost_usd and an idempotency key, after its
+ * ceiling was written to ai_usage, and tells the look what it is known to have cost once it is over (a paid failure
+ * too); a payer without one is refused. `gate`: a further admission for any payer (the stream-memory
+ * job's own switch), asked at the same points and BEFORE the payer's guard (12-21, review of #1612 on 93a58326: asked
+ * after it, a Pause landing while the switch was read still let the run go out), so the last thing asked before a run
+ * is sent is the payer's own fence, which ends on Pause, Stop and Kill read with no await after them.
  */
-async function analyzeStreamFrame(image, { guard = null } = {}) {
+function _payer(payer, gate = null) {
+    const extra = typeof gate === 'function' ? gate : null;
+    if (!payer || typeof payer !== 'object') {
+        return {
+            ready: async () => await bulkKeyReady() && (!extra || await extra()),
+            spend: async (fn) => await fn(() => {}, null),
+            opts: (kind, role) => ({ meter: { kind, role }, ...(extra ? { guard: extra } : {}) }),
+        };
+    }
+    const own = payer.credentialSubject ? String(payer.credentialSubject) : null;
+    const base = typeof payer.guard === 'function' ? payer.guard : async () => false;
+    const guard = extra ? async () => await extra() && await base() : base;
+    const look = payer.look && typeof payer.look.begin === 'function' ? payer.look : null;
+    const meter = (kind, role) => ({ kind, role, ownerUserId: payer.ownerUserId || null, source: payer.source || null, provider: own ? 'byo' : 'openvibe-ai', paidFailures: true });
+    return {
+        ready: async () => !!look && (own ? aiService.enabled() : await sharedKeyReady()) && await guard(),
+        // The look's room for one more run is taken right before it (its ceiling held in ai_usage), and reconciled with
+        // what it cost once it is over. fn(onSettled, slot): the run goes out with the slot's key and ceiling (opts).
+        spend: async (fn, role = null) => {
+            let slot = null;
+            try { slot = look ? await look.begin({ role }) : null; } catch { slot = null; }
+            if (!slot || typeof slot.settle !== 'function') return null;
+            let info = null, run = null;
+            try { return await fn((r, settled) => { run = r || null; info = settled || null; }, slot); }
+            finally { try { await slot.settle(info || { known: false }, run); } catch { /* the ceiling stays held */ } }
+        },
+        // 12-22 (review of #1612 on 819923ce): every run sent for a look carries its idempotency key and its ceiling
+        // (max_cost_usd); a held run's cost goes on its held row (meter.held), never on a second one.
+        opts: (kind, role, slot = null) => ({
+            meter: { ...meter(kind, role), ...(slot && slot.holdId != null ? { held: true } : {}) },
+            credentialSubject: own, attribution: aiService.ownerRef(payer.ownerUserId), guard,
+            ...(slot && slot.key ? { idempotencyKey: slot.key } : {}),
+            ...(slot && slot.maxCostUsd != null ? { maxCostUsd: slot.maxCostUsd } : {}),
+        }),
+    };
+}
+
+/**
+ * Analyze a live-stream frame → { description, tags }. `payer`, `guard`: see _payer (default: the site's stream memory).
+ * guard is the requester's check (stream-memory-job's 'see'), awaited by the run right before its request leaves, after
+ * the frame's conversion and the service token: a frame withdrawn while it was converted never reaches OpenVibe.AI.
+ */
+async function analyzeStreamFrame(image, payer = null, { includeSceneTags = false, guard = null } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
-    if (!await bulkKeyReady()) return null;
+    // The requester's guard rides as the payer's gate, failing closed (a throw or a non-function guard refuses).
+    const pay = _payer(payer, _gateOf(guard));
+    if (!await pay.ready()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
-    const o = img ? await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' }, guard: guard || undefined }) : null;
-    return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
+    if (!img) return null;
+    // Recheck budget/permission at the actual model handoff: image conversion awaited, and the
+    // service call itself rechecks guard after resolving its token.
+    if (!await pay.ready()) return null;
+    const o = await pay.spend((settled, slot) => aiService.structured('live.stream.describe_frame', { image: img }, { ...pay.opts('stream_memory', 'vision', slot), onSettled: settled }), 'vision');
+    if (!await _guardOk(guard)) return null;
+    if (!o || !o.description) return null;
+    const result = { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' };
+    if (includeSceneTags) {
+        // The legacy workflow tags are clipped and sometimes inferred from malformed model output.
+        // Only an explicitly validated complete set is scene evidence. Older, malformed or
+        // truncated output is unknown, even if it carries an empty/partial array.
+        const raw = o.scene_tags;
+        result.sceneTags = o.scene_tags_status === 'valid' && Array.isArray(raw) && raw.every(tag => typeof tag === 'string')
+            ? require('./viewers/scene-moments').normalizeTags(raw) : null;
+    }
+    return result;
 }
 
 /** Fixed category taxonomy the AI picks from (matches the go-live selector). */
 const CATEGORIES = ['outdoors', 'travel', 'building', 'music', 'gaming', 'robot', 'desktop', 'irl', 'other'];
 function normalizeCategory(c) { const t = String(c || '').toLowerCase().trim(); if (!t) return null; if (CATEGORIES.includes(t)) return t; const map = { 'just chatting': 'irl', chatting: 'irl', talk: 'irl', coding: 'desktop', programming: 'desktop', software: 'desktop', tech: 'desktop', art: 'building', craft: 'building', diy: 'building', cooking: 'irl', hiking: 'outdoors', driving: 'travel', 'road trip': 'travel', robotics: 'robot', game: 'gaming', games: 'gaming', dj: 'music' }; return map[t] || null; }
 
-/** Condense a stream's memories into a one-line "AI Overview" for the home card. guard: as analyzeStreamFrame's. */
-async function summarizeStreamMemories(memories, streamId = null, { guard = null } = {}) {
+/** Condense a stream's memories into a one-line "AI Overview" for the home card. payer, guard: as analyzeStreamFrame's. */
+async function summarizeStreamMemories(memories, streamId = null, payer = null, { guard = null } = {}) {
     // Use observations from across the whole session (capped for token budget) so the
     // overview reflects the entire stream since it started, not just the latest frame.
     const observations = (memories || []).slice(-80).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
-    if (!observations.length || !await bulkKeyReady()) return null;
+    const pay = _payer(payer, _gateOf(guard));
+    if (!observations.length || !await pay.ready()) return null;
     // The audio timeline, when one exists, goes along with its timestamps: what was SAID and what
     // was HEARD, both anchored in time.
     const input = { observations };
     if (streamId) {
         try {
             input.speech = (await db.getTimeline(streamId, { kind: 'speech', limit: 400 }) || []).slice(-200).map(r => ({ start_sec: Number(r.start_sec) || 0, text: String(r.text || '').slice(0, 2000) }));
+            if (!await _guardOk(guard)) return null;
             // Tagged sounds above their bar only, by tag (sound-captions.evidence): the long tail is mostly wrong.
             input.sounds = require('./sound-captions').evidence((await db.getTimeline(streamId, { kind: 'sound', limit: 120 }) || []).slice(-60)
                 .map(r => ({ start_sec: Number(r.start_sec) || 0, label: String(r.label || '').slice(0, 120), confidence: Number(r.confidence || 0) })));
         } catch { /* timeline optional */ }
     }
+    if (!await pay.ready()) return null;
     // The same run also classifies the stream: the category is inferred from what is actually on
-    // screen / said, never from the streamer's go-live selector.
-    const o = await aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, meter: { kind: 'stream_memory', role: 'legacy' }, guard: guard || undefined });
+    // screen / said, never from the streamer's go-live selector. The service rechecks guard at
+    // the actual network handoff (after token resolution, before POST and 401 retry).
+    const o = await pay.spend((settled, slot) => aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, ...pay.opts('stream_memory', 'legacy', slot), onSettled: settled }), 'legacy');
+    if (!await _guardOk(guard)) return null;
     return o && o.overview ? { overview: o.overview, category: normalizeCategory(o.category), tags: Array.isArray(o.tags) ? o.tags.map(String).slice(0, 6) : [] } : null;
 }
 

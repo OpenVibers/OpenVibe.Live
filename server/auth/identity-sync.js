@@ -42,6 +42,20 @@ async function subjectOf(liveUserId) {
 }
 
 /**
+ * subjectOf for many Live user ids in one read: Map(user id → subject id), with the same rule (one network link, its
+ * subject set). Ids with none are left out. For Chat's decor lookups, up to 500 people at once. A failed read throws.
+ */
+async function subjectsOf(liveUserIds) {
+    const ids = [...new Set((liveUserIds || []).map(Number).filter(Number.isSafeInteger))];
+    const out = new Map();
+    if (!ids.length) return out;
+    const rows = await db.all(`SELECT user_id, min(subject_id) AS subject_id FROM linked_accounts
+        WHERE service = 'network' AND user_id IN (${ids.map(() => '?').join(',')}) GROUP BY user_id HAVING count(*) = 1`, ids);
+    for (const r of rows || []) if (r.subject_id) out.set(Number(r.user_id), r.subject_id);
+    return out;
+}
+
+/**
  * The Network subject of each of these Live usernames, in one read: Map(lowercase username → usr_…). For pages that name
  * people: a name with its subject (data-ov-subject) wears what they have equipped (openvibe-shared items.js). Subjects
  * are public identifiers on the network.
@@ -123,4 +137,4 @@ async function backfillSubjects() {
     return total;
 }
 
-module.exports = { noteSubject, subjectOf, subjectsByUsername, attachSubjects, syncLegacyMap, backfillSubjects, networkPost };
+module.exports = { noteSubject, subjectOf, subjectsOf, subjectsByUsername, attachSubjects, syncLegacyMap, backfillSubjects, networkPost };

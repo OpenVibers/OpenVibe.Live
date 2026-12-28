@@ -66,27 +66,40 @@ function seg10(index) {
     const stream = { id: 5, user_id: 9, is_live: 1 };
     state.live = [stream];
     console.log = () => {};
+    // A tick starts each stream's drain and returns; the drains run beside it (one per stream).
+    const tick = async () => { await job.tick(); await job.drained(); };
 
     // 8 s of talk with no pause yet: held for the next pause, nothing written, the segment file is done with.
     state.pending = [seg(0)];
-    await job.tick();
+    await tick();
     assert.deepStrictEqual(state.written, []);
     assert.deepStrictEqual(state.discarded, ['seg-000000.wav']);
     assert.strictEqual(pieces.has(5), true);
 
     // Hearing turned off: what was held is forgotten, so it is never decoded or written later.
     state.hearing = 'false';
-    await job.tick();
+    await tick();
     assert.strictEqual(pieces.has(5), false);
+
+    // Hearing turned off while a drain started before is still decoding: that drain goes on with the segments it had,
+    // but the sound it holds when it ends is forgotten too, never decoded once hearing is back.
+    state.hearing = 'true';
+    state.pending = [seg(10), seg(11)];
+    await job.tick();                          // the drain starts and runs on
+    state.hearing = 'false';
+    await job.tick();                          // Off while it decodes
+    await job.drained();
+    assert.strictEqual(pieces.has(5), false, 'held sound of a drain running at Off is forgotten when it ends');
+    state.written = []; state.discarded = [];
 
     // On again; the stream ends: its held sound is decoded and written at its stream time, then the spool goes.
     state.hearing = 'true';
     state.pending = [seg(1)];
-    await job.tick();
+    await tick();
     assert.deepStrictEqual(state.written, []);
     state.live = [];
     state.spooled = [5];
-    await job.tick();
+    await tick();
     assert.deepStrictEqual(state.written.map((e) => [e.stream_id, e.kind, e.start_sec, e.text]), [[5, 'speech', 11, 'Hello.']]);
     assert.deepStrictEqual(state.purged, [5]);
     assert.strictEqual(pieces.has(5), false);
@@ -100,17 +113,17 @@ function seg10(index) {
     Object.assign(state, { written: [], spooled: [], purged: [], discarded: [], live: [s6] });
     const a = seg10(0), b = seg10(1), c = seg10(2);
     state.pending = [a];
-    await job.tick();
+    await tick();
     state.pending = [b, c]; state.failWrite = 1;
-    await job.tick();
+    await tick();
     assert.deepStrictEqual([starts(), state.discarded], [[12], [a.name, c.name]], 'the segment whose lines failed stays on disk');
     state.pending = [b];
-    await job.tick();
+    await tick();
     assert.deepStrictEqual(starts(), [12, 1], 'the retried segment\'s lines, once');
     assert.deepStrictEqual(state.discarded, [a.name, c.name, b.name]);
     // A hearing setting that could not be read is not "off": nothing held is forgotten.
     state.failSetting = 1;
-    await job.tick();
+    await tick();
     assert.strictEqual(pieces.has(6), true, 'held sound kept over a settings read that failed');
     // A readiness check that throws fails the tick, as before this switch, and forgets nothing held either.
     state.failReady = 1;
@@ -118,9 +131,9 @@ function seg10(index) {
     assert.strictEqual(pieces.has(6), true, 'held sound kept over a readiness check that threw');
     // The stream ends and the write of its held sound fails: the spool stays, and the next tick writes the same lines.
     state.live = []; state.spooled = [6]; state.failWrite = 1;
-    await job.tick();
+    await tick();
     assert.deepStrictEqual([starts(), state.purged, pieces.has(6)], [[12, 1], [], true], 'not purged while its last lines are unwritten');
-    await job.tick();
+    await tick();
     assert.deepStrictEqual(starts(), [12, 1, 23], 'every second once, at its stream time');
     assert.deepStrictEqual([state.purged, pieces.has(6)], [[6], false]);
 
@@ -130,18 +143,18 @@ function seg10(index) {
     const s7 = { id: 7, user_id: 9, is_live: 1 };
     Object.assign(state, { written: [], spooled: [], purged: [], discarded: [], live: [s7] });
     state.pending = [seg10(0)];
-    await job.tick();
+    await tick();
     state.pending = [seg10(1)];
-    await job.tick();
+    await tick();
     assert.deepStrictEqual(starts(), [1]);
     state.live = []; state.spooled = [7]; state.unlisted = [7];
-    await job.tick();
+    await tick();
     assert.deepStrictEqual([state.purged, pieces.has(7)], [[7], false], 'unlisting forgets the held sound');
     state.spooled = []; state.unlisted = []; state.live = [s7];
     state.pending = [Object.assign(seg10(0), { offsetSec: 200 })];
-    await job.tick();
+    await tick();
     state.pending = [Object.assign(seg10(1), { offsetSec: 210 })];
-    await job.tick();
+    await tick();
     assert.deepStrictEqual(starts(), [1, 201], 'relisted: fresh sound gets its own lines');
     pieces.drop(7);
 
@@ -149,7 +162,7 @@ function seg10(index) {
     delete process.env.LIVE_ASR_CUT;
     state.written = []; state.spooled = []; state.live = [stream];
     state.pending = [seg(2)];
-    await job.tick();
+    await tick();
     assert.deepStrictEqual(state.written.map((e) => [e.start_sec, e.text]), [[21, 'Hello.']]);
     assert.strictEqual(pieces.has(5), false);
 

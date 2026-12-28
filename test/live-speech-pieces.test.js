@@ -61,7 +61,7 @@ function fakeTranscribe({ failAt = -1, lasts }) {
         phrasesOfWords,
         async transcribeWavDetailed(file, opts) {
             const pcm = wavPcm(fs.readFileSync(file));
-            seen.push({ sec: pcm.length / 2 / RATE, bytes: fs.statSync(file).size, offsetSec: opts.offsetSec, words: opts.words });
+            seen.push({ sec: pcm.length / 2 / RATE, bytes: fs.statSync(file).size, offsetSec: opts.offsetSec, words: opts.words, live: opts.live, streamKey: opts.streamKey });
             if (seen.length - 1 === failAt) return { ok: false, error: 'the node did not answer' };
             const words = [];
             let cur = null;
@@ -117,6 +117,9 @@ function fakeTranscribe({ failAt = -1, lasts }) {
     const decodedAll = tx.seen.length;
     assert.deepStrictEqual(await lp.finish(42), last, 'the end again (its write failed): the same lines');
     assert.strictEqual(tx.seen.length, decodedAll, 'nothing decoded twice');
+    // Each piece names its stream: its decodes take that stream's turn (transcribe.js), beside other streams', not one
+    // shared unkeyed turn for every stream's pieces.
+    assert.ok(tx.seen.every((x) => x.live === true && x.streamKey === 42), 'every piece decodes on the live lane as stream 42');
     lp.drop(42);
     assert.ok(shorts >= 10, `segments with a dropped tail: ${shorts}`);
 

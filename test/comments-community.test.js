@@ -76,6 +76,8 @@ async function check(name, fn) {
         101: { id: 101, user_id: 3, title: 'Private VOD', visibility: 'private', is_public: 0, status: 'ready' },
         102: { id: 102, user_id: 3, title: 'Unlisted VOD', visibility: 'unlisted', is_public: 0, status: 'ready' },
         103: { id: 103, user_id: 3, title: 'Later VOD', visibility: 'public', is_public: 1, status: 'ready' },
+        104: { id: 104, user_id: 3, title: 'Empty VOD', visibility: 'public', is_public: 1, status: 'ready' },
+        105: { id: 105, user_id: 3, title: 'Empty inline VOD', visibility: 'public', is_public: 1, status: 'ready' },
     };
     const CLIPS = { 200: { id: 200, user_id: 5, stream_id: streamA, title: 'Public clip', visibility: 'public', is_public: 1, status: 'ready' } };
     const missing = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
@@ -132,6 +134,25 @@ async function check(name, fn) {
         assert.ok((await call('GET', '/api/comments/vod/102')).json.thread, 'unlisted items are linked too');
         assert.strictEqual((await call('GET', '/api/comments/vod/101', 3)).json.thread, undefined, 'private items never are');
         assert.strictEqual((await call('GET', '/api/comments/vod/101')).status, 404);
+    });
+
+    await check('empty comments: a stale thread reference resolves the actual empty thread, not a missing item', async () => {
+        for (const [id, query] of [[104, ''], [105, '?inline=1']]) {
+            await raw.prepare("INSERT INTO comment_thread_refs (content_type, content_id, thread_id, access_id) VALUES ('vod', ?, NULL, ?)").run(id, 'cth_' + String(id).padStart(22, '0'));
+            const r = await call('GET', `/api/comments/vod/${id}${query}`);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.json.comments, []);
+            assert.strictEqual(r.json.total, 0);
+            if (query) assert.strictEqual(r.json.next_cursor, null);
+            const ref = await raw.prepare("SELECT access_id FROM comment_thread_refs WHERE content_type = 'vod' AND content_id = ?").get(id);
+            assert.strictEqual(ref.access_id, r.json.thread.id, 'the confirmed reference replaces the stale one');
+            assert.strictEqual(stub.threads.filter((t) => t.ref.type === 'vod' && t.ref.id === String(id)).length, 1);
+            const missing = await call('GET', `/api/comments/vod/999999${query}`, 7);
+            const privateItem = await call('GET', `/api/comments/vod/101${query}`, 7);
+            assert.strictEqual(missing.status, 404);
+            assert.strictEqual(privateItem.status, 404);
+            assert.strictEqual(privateItem.text, missing.text, 'private and missing items have identical bodies');
+        }
     });
 
     await check('post: as the signed-in person\'s subject, the old response shape, notifications to the owner and the parent\'s author', async () => {
@@ -273,10 +294,13 @@ async function check(name, fn) {
     await check('a thread Community\'s moderators hid is hidden on Live too, whoever asks', async () => {
         const t = stub.threads.find((x) => x.ref.type === 'clip' && x.ref.id === '200');
         t.visibility = 'hidden';
+        const threadCount = stub.threads.length;
         for (const user of [null, 5]) {
             const r = await call('GET', '/api/comments/clip/200', user);
             assert.deepStrictEqual([r.status, r.json], [404, { error: 'Comments are hidden here', code: 'comments_hidden' }], `user ${user}`);
+            assert.strictEqual((await call('GET', '/api/comments/clip/200?inline=1', user)).status, 404);
         }
+        assert.strictEqual(stub.threads.length, threadCount, 'a hidden thread is not replaced by an empty one');
         t.visibility = 'public';
         assert.strictEqual((await call('GET', '/api/comments/clip/200')).status, 200);
     });

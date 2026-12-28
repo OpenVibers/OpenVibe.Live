@@ -1,5 +1,8 @@
 /* The notice in place of what sells while Billing takes no payments (js/vibes.js _paymentsClosedNote). */
 .payments-closed { display: grid; justify-items: center; gap: 10px; padding: 6px 4px 4px; text-align: center; }
+/* Below something that still works (Vibes a person already has), or above it: apart from it, never stuck to a button. */
+.payments-closed:not(:first-child) { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--border); }
+.payments-closed:not(:last-child) { margin-bottom: 22px; }
 .payments-closed-badge { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 20px; font-size: 32px;
     color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent); }
 .payments-closed h4 { margin: 4px 0 0; font-size: 1.25rem; line-height: 1.25; color: var(--text-primary); text-wrap: balance; }

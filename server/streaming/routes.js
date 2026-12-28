@@ -38,6 +38,7 @@ const recorder = require('./recorder');
 const utcTimeline = require('../media-proxy/utc-timeline');
 const openreAuthority = require('../openre/authority');
 const openreMirror = require('../openre/mirror');
+const { unlistedStreamClosed, STREAM_GATE_SQL } = require('./stream-gate');
 const broadcastEvents = require('./broadcast-events');
 const streamHealth = require('./stream-health');
 
@@ -69,6 +70,14 @@ const chatRelayService = require('../integrations/chat-relay-service');
 const { TAG_FILTER_RE, streamTagSources } = require('./tags');
 // The six chat tables are OpenVibe.Chat's (roadmap T3); the few reads here go through its client.
 const moderation = require('../chat/moderation-client');
+// Only these two moderation settings are public, on both channel reads.
+function publicChatLimits(settings = {}) {
+    return {
+        max_message_length: Math.max(1, Number(settings.max_message_length) || 500),
+        tts_max_length: Math.max(10, Number(settings.tts_max_length) || 200),
+    };
+}
+
 const chatReads = require('../chat/chat-reads');
 // Stream voice channels are OpenVibe.Chat's: Live tells it when a stream's call starts or ends.
 const callsAuthority = require('./calls-authority');
@@ -389,7 +398,7 @@ async function channelPage(req, res) {
         const media = require('../media-client');
         const mediaLookups = require('../media-proxy/lookups');
         const _rows = (r, k) => (r && r[k]) || (Array.isArray(r) ? r : []);
-        let vods = [], vodTotal = 0, clips = [], clipTotal = 0, clipsOfStreams = [], clipsOfTotal = 0, aiClips = [], aiClipsTotal = 0;
+        let vods = [], vodTotal = 0, clips = [], clipTotal = 0, clipsOfStreams = [], clipsOfTotal = 0, clipsOfFailed = false, aiClips = [], aiClipsTotal = 0;
         if (!pollOnly) {
             // People's clips and the AI's are separate lists (roadmap 33.6: made, then derived). The
             // auto-clip job cuts in the streamer's name, so without auto_generated=0 its clips would
@@ -403,8 +412,33 @@ async function channelPage(req, res) {
                 media.listClips({ channel_user_id: channel.user_id, auto_generated: 1, limit: aiClipsLimit, offset: aiClipsOffset, ...ownerReal }).catch(() => null),
             ]);
             vods = _rows(vr, 'vods'); vodTotal = vr?.total ?? vods.length;
+            // A multi-part recording is listed once, by its first part, with a recording summary
+            // (parts count, whole duration). About groups parts under one item, so attach the
+            // authorized recording metadata — every part row — for the multi-part recordings in
+            // this page, and read each first part at whole length (review FIX Live#1625):
+            // duration, links and playback come from the recording from the start, never from
+            // title guessing. Bounded to the page; a failed lookup leaves the summary only.
+            vods.forEach((v) => media.wholeVideo(v));
+            const multiPart = vods.filter((v) => v && v.recording && Number(v.recording.parts) > 1 && v.stream_id != null).slice(0, 12);
+            await Promise.all(multiPart.map(async (v) => {
+                const rec = v.recording || {};
+                const recId = Number(rec.recording_id != null ? rec.recording_id : rec.id);
+                const advertised = Number(rec.parts) || 0;
+                try {
+                    const r = await media.listVods({ stream_id: v.stream_id, user_id: channel.user_id, include_private: canSeeHidden ? 1 : 0, order: 'oldest', include_parts: 1, limit: 200, ...ownerReal }, { timeoutMs: 4000 });
+                    const rows = _rows(r, 'vods').filter((pp) => {
+                        if (!pp || Number(pp.stream_id) !== Number(v.stream_id)) return false;
+                        if (!Number.isFinite(recId)) return true;
+                        const pr = pp.recording || {};
+                        const rid = Number(pr.recording_id != null ? pr.recording_id : pr.id);
+                        return Number.isFinite(rid) && rid === recId;
+                    });
+                    if (rows.length > 1) v.recording_parts = rows.map((pp) => ({ ...pp }));
+                    if (advertised > rows.length) { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
+                } catch { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
+            }));
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
-            clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length;
+            clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length; clipsOfFailed = cor == null;
             aiClips = _rows(air, 'clips').filter(isAi); aiClipsTotal = air?.total ?? aiClips.length;
             // Media's include_private=0 reads the old visibility column; a row shared with named people or by link can
             // still say public there. Everyone but the owner and staff gets what everyone may see: finished public
@@ -616,10 +650,7 @@ async function channelPage(req, res) {
             viewerIsChannelMod = !!(req.user && m.moderator_ids.includes(Number(req.user.id)));
         } catch { /* default off */ }
         // Public chat limits so the client can cap the input + truncate TTS to the streamer's max.
-        publicChannel.chat_limits = {
-            max_message_length: Math.max(1, Number(_modSettings.max_message_length) || 500),
-            tts_max_length: Math.max(10, Number(_modSettings.tts_max_length) || 200),
-        };
+        publicChannel.chat_limits = publicChatLimits(_modSettings);
         publicChannel.mods_can_edit_about = modsCanEditAbout;
         publicChannel.viewer_can_edit_about = !!(isOwner || (modsCanEditAbout && viewerIsChannelMod));
         // Social links (server/social/links.js): saved links plus connected restream platforms. Editors also get
@@ -724,6 +755,7 @@ async function channelPage(req, res) {
             clipsOfLimit,
             clipsOfOffset,
             clipsOfHasMore: clipsOfOffset + clipsOfStreams.length < clipsOfTotal,
+            ...(clipsOfFailed ? { clipsOfFailed: true } : {}),   // Media did not answer: an empty list here is not "none"
             // AI Moments of this channel: auto-clips, listed after people's clips and labelled.
             aiClips,
             aiClipsTotal,
@@ -897,9 +929,16 @@ router.get('/channel/:username/live', async (req, res) => {
         await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
         if (liveStreams.some(stream => stream.playback)) res.set('Cache-Control', 'private, no-store');
 
+        let chatLimits;
+        if (req.query.chatLimits === '1') {
+            const policy = await moderation.getChannelModeration(channel.id);
+            chatLimits = publicChatLimits(policy.settings || {});
+        }
         res.json({
             channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
-                subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id) },
+                subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id),
+                is_nsfw: Number(channel.is_nsfw) ? 1 : 0,   // marked mature while a stream runs: the stream's own flag is from its start
+                ...(chatLimits ? { chat_limits: chatLimits } : {}) },
             streams: liveStreams,
         });
     } catch (err) {
@@ -2519,9 +2558,14 @@ router.post('/managed/:id/regenerate-key', requireAuth, async (req, res) => {
             return res.status(403).json({ error: 'Not your managed stream' });
         }
 
+        const crypto = require('crypto');
         // OpenRestream ingests this slot: OpenRestream rotates its key (the old one stops working at once) and
         // the new one is shown here, once.
         if (openreAuthority.authorityOf(ms) === 'openre') {
+            // Live's own key for the slot is replaced too, first and never shown: Live refuses it only while the slot is
+            // on OpenRestream, a move back makes it usable again, and only a written key takes the slot off the owner's
+            // list of keys that may still be the ones exposed until 2026-09-17 (server/admin/stream-key-exposure.js).
+            await db.run('UPDATE managed_streams SET stream_key = ?, updated_at = ov_now() WHERE id = ?', [crypto.randomBytes(20).toString('hex'), msId]);
             try {
                 const subject = await require('../auth/identity-sync').subjectOf(ms.user_id);
                 return res.json(await openreAuthority.rotateFor(ms, subject));
@@ -2530,7 +2574,6 @@ router.post('/managed/:id/regenerate-key', requireAuth, async (req, res) => {
             }
         }
 
-        const crypto = require('crypto');
         const newKey = crypto.randomBytes(20).toString('hex');
         await db.run('UPDATE managed_streams SET stream_key = ?, updated_at = ov_now() WHERE id = ?', [newKey, msId]);
         res.json({ stream_key: newKey });
@@ -2570,24 +2613,7 @@ router.post('/managed/:id/openre-recording', requireAuth, async (req, res) => {
 // viewer cannot see is listed without its VOD.
 // A live stream's PIPs now (attachPips), for a player already showing it: it asks again every 30 s, so a PIP whose
 // stream goes live later appears, and one that ends goes.
-// A stream's number counts up: one of a named unlisted slot is read by its streamer (or staff), or by a read that names
-// the slot (?slot=<name>), never by the number alone, which would tell its name, its PIPs and its parts. `stream` needs
-// user_id, managed_stream_id, unlisted and managed_stream_slug. GET /:id, /:id/pips, /:id/health and /:id/history.
-// A private or unlisted agent stream's session (migration 0027) is read here by its streamer (or staff) only: its own page
-// (/agent/ags_…, server/agent-streams/routes.js) lets in the others it lets in, with a link secret, a share or a view
-// ticket, and the number alone opens nothing. Nor does it open a session whose hidden slot was deleted (kept_unlisted,
-// migration 0079): no address is left that opens it, and it may have been a private agent stream's. `stream` needs
-// agent_hidden and kept_unlisted too.
-function unlistedStreamClosed(req, stream) {
-    if (!stream) return false;
-    const mine = !!(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)));
-    if ((stream.agent_hidden || stream.kept_unlisted) && !mine) return true;
-    return !!(stream.unlisted && db.unlistedNamed({ slug: stream.managed_stream_slug }) && !mine
-        && !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80)));
-}
-const STREAM_GATE_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.protocol, s.kept_unlisted, COALESCE(ms.unlisted, false) AS unlisted, ms.slug AS managed_stream_slug,
-        ${db.agentHiddenSql('ms')} AS agent_hidden, ms.kind AS managed_stream_kind
-    FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ?`;
+// unlistedStreamClosed and STREAM_GATE_SQL: stream-gate.js (the Vibes leaderboard of a stream asks the same).
 /**
  * The gate of every read of a stream by its number (GET /:id, /:id/pips, /:id/health, /:id/history): unlistedStreamClosed
  * above (a named unlisted slot's; a private or unlisted agent stream's, its streamer's and staff's only). → true when
@@ -2667,6 +2693,61 @@ router.get('/:id/health-summary', requireAuth, async (req, res) => {
     } catch (err) {
         console.error('[Streaming]', err.message);
         res.status(500).json({ error: 'Could not load stream health' });
+    }
+});
+
+// ── DVR hover pictures ─────────────────────────────────────────
+// The seek bar's hover stills come from the stream's own thumbnails, not
+// Media's timeline (server/streaming/live-dvr-frames.js): the index at
+// GET /:id/dvr-frames/:vod names one recording part's sheets and recent
+// tiles, and GET /:id/dvr-frames/:vod/:file serves one picture. The part's
+// VOD is in both: every part starts again at sheet-0.jpg, so a cached picture
+// of an earlier part can never answer for the next one, and a URL of a part
+// that is no longer the active one answers 404. Same-origin, so the bar
+// fetches them with its own credentials; only a public recording on a listed
+// slot is cached shared (live-dvr-frames.js checkAccess).
+function dvrFramesDenied(res, status) {
+    return res.set('Cache-Control', 'no-store').status(status).json({ error: status === 503 ? 'Try again' : 'Not found' });
+}
+
+router.get('/:id/dvr-frames/:vod', optionalAuth, async (req, res) => {
+    try {
+        const frames = require('./live-dvr-frames');
+        const checked = await frames.checkAccess(req, req.params.id);
+        if (checked.denied) return dvrFramesDenied(res, checked.denied);
+        if (String(req.params.vod) !== String(checked.rec.vodId)) return dvrFramesDenied(res, 404);
+        const body = frames.indexFor(checked.stream.id, checked.rec.vodId)
+            || { frames: { status: 'pending', max_distance_ms: frames.config.maxDistanceMs, sheets: [], recent: [] }, ranges: [], gaps: [] };
+        res.set('Cache-Control', checked.indexCache);
+        res.json(body);
+    } catch (err) {
+        console.error('[Streams] dvr-frames error:', err.message);
+        dvrFramesDenied(res, 503);
+    }
+});
+
+router.get('/:id/dvr-frames/:vod/:file', optionalAuth, async (req, res) => {
+    try {
+        const frames = require('./live-dvr-frames');
+        const checked = await frames.checkAccess(req, req.params.id);
+        if (checked.denied) return dvrFramesDenied(res, checked.denied);
+        if (String(req.params.vod) !== String(checked.rec.vodId)) return dvrFramesDenied(res, 404);
+        const abs = frames.framePath(checked.stream.id, checked.rec.vodId, req.params.file);
+        if (!abs) return dvrFramesDenied(res, 404);
+        const { pipeline } = require('stream');
+        const fs = require('fs');
+        res.writeHead(200, {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': fs.statSync(abs).size,
+            // Shared for a minute only for a public recording on a listed slot
+            // (a recording made private stops being served within it); every
+            // other read is never stored.
+            'Cache-Control': checked.cache,
+        });
+        return pipeline(fs.createReadStream(abs), res, () => {});
+    } catch (err) {
+        console.error('[Streams] dvr-frames file error:', err.message);
+        if (!res.headersSent) dvrFramesDenied(res, 503);
     }
 });
 
@@ -3103,7 +3184,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
                 streamKey: null,
                 streamKeyHint: ingest.stream_key_hint || 'Press Regenerate to get your OpenRe.Stream stream key',
                 keyManagedBy: 'openre',
-                ...(stream.protocol === 'rtmp' ? { flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv` } : {}),
+                ...(stream.protocol === 'rtmp' ? { flvUrl: streamOffers.flvPath(stream) } : {}),
             };
             return res.json({ endpoint, stream_key: null });
         }
@@ -3146,7 +3227,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
             endpoint = {
                 rtmpUrl: `rtmp://${rtmpHost}${rtmpPortSuffix}/live`,
                 streamKey: msKey,
-                flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv`,
+                flvUrl: streamOffers.flvPath(stream),
             };
         }
 
@@ -3317,10 +3398,11 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();
+        // The broadcast chain key goes on only behind LIVE_CHAT_EVENT_CHAIN=1 (Chat refuses unknown fields).
         const sent = await require('../chat/chat-client').event({
             key: `live:stream-event:${stream.id}:${event.kind}:${Math.floor(at / 1000)}`,
             target: { kind: 'stream', id: stream.id },
-            frame: { type: 'stream-event', ...event },
+            frame: broadcastEvents.chatFrame(stream, event),
         });
         res.json({ ok: true, sent: !!sent });
     } catch (err) {
@@ -3431,11 +3513,14 @@ router.post('/channel/:username/follow', requireAuth, async (req, res) => {
 // ── RTMP FLV Proxy ───────────────────────────────────────────
 // Proxies HTTP-FLV from the internal NMS server so the browser fetches
 // from the same HTTPS origin, avoiding CSP / mixed-content issues.
-router.get('/rtmp-proxy/:streamId.flv', async (req, res) => {
+// The picture of a stream read by its number asks what every such read asks (stream-gate.js unlistedStreamClosed): a
+// named unlisted slot's opens with its name (?slot=, which offers.flvPath puts in the link), and a private agent stream's
+// or a deleted hidden slot's to its streamer and staff only.
+router.get('/rtmp-proxy/:streamId.flv', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.streamId);
-        if (!stream || !stream.is_live || stream.protocol !== 'rtmp') {
-            return res.status(404).end();
+        if (!stream || !stream.is_live || stream.protocol !== 'rtmp' || unlistedStreamClosed(req, stream)) {
+            return res.set('Cache-Control', 'no-store').status(404).end();
         }
         let url;
         const mirrored = await openreMirror.sessionForStream(stream.id);

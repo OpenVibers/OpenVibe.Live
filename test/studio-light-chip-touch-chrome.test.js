@@ -48,7 +48,8 @@ const page = `<!doctype html><meta charset="utf-8"><meta name="viewport" content
   const ac = new AudioContext(); camera.addTrack(ac.createMediaStreamDestination().stream.getAudioTracks()[0]);
   document.getElementById('bc-video-preview').srcObject = camera;
   var broadcastState = { activeStreamId: 1, settings: {} };
-  function getActiveStreamState() { return { localStream: camera }; }
+  const streamState = { localStream: camera };   // one object for the stream, as the page keeps it: its Mic choice lives there
+  function getActiveStreamState() { return streamState; }
   ${noteCode}
 </script><script src="/broadcast-studio.js"></script>`;
 const server = http.createServer((req, res) => {

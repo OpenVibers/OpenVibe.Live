@@ -30,7 +30,17 @@ assert.ok(start > 0 && end > start, 'the event-card code is in chat.js');
 const parseSlice = src.slice(src.indexOf('function _parseMsgTime('), src.indexOf('function _parseMsgTime(') + 400);
 // The real code, with only its read time limit made short so the test need not wait it out.
 const READ_LIMIT = /const _CHAT_EV_READ_MS = \d+;/;
-const slice = (parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3) + src.slice(start, end)).replace(READ_LIMIT, 'const _CHAT_EV_READ_MS = 700;');
+// The card's de-dupe reads the real delivery helpers (_chatActiveScope, _chatRowAlreadyRendered,
+// _chatAlreadyShown, _chatMarkRow): run chat.js's own copies, not stand-ins.
+const cut = (from, to) => {
+    const a = src.indexOf(from), b = src.indexOf(to, a + 1);
+    assert.ok(a > 0 && b > a, `${from} is in chat.js`);
+    return src.slice(a, b);
+};
+const roomKey = cut('function _chatRoomKey(', '\n}\n') + '\n}\n';
+const delivery = cut('let _chatStaging = null;', 'let _fcwHistoryBuffer');
+const slice = ('let chatStreamId = null, chatChannelUserId = null;\n' + parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3)
+    + roomKey + delivery + src.slice(src.indexOf('/* ── Chat rows beside the Shared scroll parts'),src.indexOf('/* ── end of chat rows beside the Shared scroll parts')) + src.slice(src.indexOf('function _chatActions('),src.indexOf('function _applyChatEdited(')) + src.slice(start, end)).replace(READ_LIMIT, 'const _CHAT_EV_READ_MS = 700;');
 // The real videoHref from app.js: a recording's link goes to OpenVibe.Video, never a hand-made /vod/ path on Live.
 const appSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
 const hrefAt = appSrc.indexOf('function videoHref(');
@@ -46,6 +56,7 @@ body{margin:0;background:var(--bg);font-family:system-ui,sans-serif}
 .col{box-sizing:border-box;display:flex;flex-direction:column;gap:2px;padding:8px 12px;overflow-y:auto;scrollbar-gutter:stable}
 .chat-msg{font-size:.85rem;line-height:1.4;padding:2px 0;position:relative}</style></head><body>
 <script>
+window._spoilFree = s => s;
 window.chatSettings = { showTimestamps: true, timestampFormat: '12h' };
 window._loadingHistory = false;
 window.MAIN_CHAT_MAX_MESSAGES = 500;
@@ -68,7 +79,9 @@ window.card = (username, sid, { name = username, at = Date.parse('2026-12-23T10:
         metadata: { kind: 'live_link', url: location.origin + '/@' + username, name, username,
             thumb: location.origin + '/api/thumbnails/first-' + sid + '.jpg' },
         timestamp: new Date(at).toISOString() }), { isGlobal: true });
-    return window.__col.lastElementChild;
+    const row = [...window.__col.querySelectorAll('.chat-ev')].at(-1);
+    const group = row.closest('details.chat-event-fold'); if (group) group.open = true;
+    return row;
 };
 window.view = (el) => {
     const cta = el.querySelector('.chat-ev-cta'), rp = el.querySelector('.chat-ev-replay');

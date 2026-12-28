@@ -22,6 +22,16 @@ function jsmpegWsUrl(publicUrl, port) {
     } catch { return null; }
 }
 
+/**
+ * Where a browser plays an RTMP stream: Live's FLV proxy (streaming/routes.js GET /rtmp-proxy/:id.flv), which asks the
+ * stream-gate.js question of every read of a stream by its number. A named unlisted slot's stream opens there only with
+ * the slot's name, so the link carries it: whoever was handed this link already came by the name (or is its streamer).
+ */
+function flvPath(stream) {
+    const name = stream && stream.unlisted ? String(stream.managed_stream_slug || '').trim() : '';
+    return `/api/streams/rtmp-proxy/${stream.id}.flv${name ? `?slot=${encodeURIComponent(name)}` : ''}`;
+}
+
 /** The existing viewer endpoint. The stream key is internal to the relay lookup, never part of the result. */
 async function endpointFor(stream, { key, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl }) {
     switch (stream && stream.protocol) {
@@ -31,7 +41,7 @@ async function endpointFor(stream, { key, jsmpegRelay, webrtcEndpoint, jsmpegPub
             return wsUrl ? { ...info, wsUrl } : info;
         }
         case 'webrtc': return webrtcEndpoint(stream.id);
-        case 'rtmp': return { flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv` };
+        case 'rtmp': return { flvUrl: flvPath(stream) };
         default: return undefined;
     }
 }
@@ -54,12 +64,67 @@ function offerRegistry(contracts) {
     } catch { return null; }
 }
 
+function producerReady(p) {
+    return !!p && (p.kind === 'video' || p.kind === 'audio') && !p.paused &&
+        p.dtlsState === 'connected' && (p.iceState === 'connected' || p.iceState === 'completed');
+}
+
 function readyOnLive(sfu, id) {
     if (!sfu || sfu.ready !== true) return false;
-    try {
-        return sfu.getProducers(`stream-${id}`).some(p => (p.kind === 'video' || p.kind === 'audio') && !p.paused &&
-            p.dtlsState === 'connected' && (p.iceState === 'connected' || p.iceState === 'completed'));
-    } catch { return false; }
+    try { return sfu.getProducers(`stream-${id}`).some(producerReady); }
+    catch { return false; }
+}
+
+// The media codecs a stream's ready producers actually carry, in the contract's known names
+// (streaming.offer@1 `codecs`), so a player can pick an offer by device support. Retransmission
+// and FEC auxiliaries (rtx/red/ulpfec) are not media codecs and are ignored; any other codec we
+// cannot name omits the field entirely rather than claiming a partial set. [] means "omit".
+const MEDIA_CODECS = new Set(['h264', 'h265', 'vp8', 'vp9', 'av1', 'mpeg1', 'opus', 'aac', 'mp2', 'mp3', 'pcm']);
+const AUX_CODECS = new Set(['rtx', 'red', 'ulpfec', 'flexfec-03']);
+function selectPlaybackProducers(sfu, roomId, producers) {
+    const list = Array.isArray(producers) ? producers : [];
+    let curFor = () => null;
+    if (typeof sfu?.findProducerByKind === 'function') {
+        curFor = (kind) => {
+            try { return sfu.findProducerByKind(roomId, kind) || null; }
+            catch { return null; }
+        };
+    }
+    return ['video', 'audio'].map((kind) => {
+        const cur = curFor(kind);
+        return (cur && list.find((p) => p && p.id === cur.id && p.kind === kind)) || list.find((p) => p && p.kind === kind);
+    }).filter(Boolean);
+}
+
+function producerCodecs(sfu, id) {
+    if (typeof sfu?.findProducerByKind !== 'function') return [];
+    let producers;
+    try { producers = sfu.getProducers(`stream-${id}`); }
+    catch { return []; }
+    const list = Array.isArray(producers) ? producers : [];
+    const live = list.filter(producerReady);
+    const selectedTracks = selectPlaybackProducers(sfu, `stream-${id}`, live);
+    const out = [];
+    // The same selection playback makes (broadcast-server): the current ready producer if it is
+    // live, otherwise the first live producer of that kind. Every published kind needs a selected
+    // track with media-codec evidence; otherwise omit the field rather than claim a partial set.
+    for (const kind of ['video', 'audio']) {
+        const present = list.some((p) => p && p.kind === kind);
+        if (!present) continue;
+        const selected = selectedTracks.find((p) => p.kind === kind);
+        if (!selected) return [];
+        let evidence = 0;
+        for (const mime of selected.codecs || []) {
+            const sub = String(mime || '').split('/')[1]?.toLowerCase();
+            if (!sub || AUX_CODECS.has(sub)) continue;
+            if (!MEDIA_CODECS.has(sub)) return [];
+            evidence++;
+            if (!out.includes(sub)) out.push(sub);
+        }
+        if (!evidence) return [];
+        if (out.length > 8) return [];
+    }
+    return out;
 }
 
 /** One bounded authority read per response. With the old Contracts pin (or missing evidence), omit the field. */
@@ -85,12 +150,14 @@ function createPlaybackProjection({ db, sfu, contracts }) {
         for (const id of allowed) {
             const stream = candidates.get(Number(id));
             if (!stream || !readyOnLive(sfu, Number(id))) continue; // the producer can disappear during the DB read
+            const codecs = producerCodecs(sfu, Number(id));
             const offer = {
                 stream_id: String(id),
                 live: true,
                 audience: 'public',
                 offers: [{
                     tech: 'webrtc', url, latency_class: 'realtime', path: 'passthrough', container: 'rtp',
+                    ...(codecs.length ? { codecs } : {}),
                     dvr: false, audience: 'public', authorization: 'anonymous', delivery: 'direct',
                 }],
             };
@@ -101,4 +168,4 @@ function createPlaybackProjection({ db, sfu, contracts }) {
     };
 }
 
-module.exports = { endpointFor, jsmpegWsUrl, createPlaybackProjection };
+module.exports = { endpointFor, flvPath, jsmpegWsUrl, createPlaybackProjection, selectPlaybackProducers };

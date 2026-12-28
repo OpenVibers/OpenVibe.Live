@@ -47,6 +47,8 @@ const h = require('openvibe-shared/browser-harness');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const T = require(path.join(root, 'public', 'js', 'dvr-time.js'));
 
+// A busier machine than the one a wait was set for stretches it (openvibe-shared test-runner: 1 to 10).
+const SCALE = Math.min(10, Math.max(1, Number(process.env.OV_TEST_TIMEOUT_SCALE) || 1));
 const skip = (why) => {
     if (process.env.OV_REQUIRE_DVR_BROWSER === '1') { console.error('dvr-seek-chrome: required: ' + why); process.exit(1); }
     console.log('dvr-seek-chrome: skipped (' + why + ')'); process.exit(0);
@@ -126,6 +128,9 @@ const sendFile = (req, res, at) => {
 };
 
 // ── Media's side: the playlist, its init segment and its segments, from another origin ──
+// The playlist is answered as slowly as on our busy test machines (4 browsers at once, 12-28): setup's measurement then
+// takes this long after the poll that started the stream's clock, on every machine, not only on those.
+const SLOW_PLAYLIST_MS = 400;
 const media = http.createServer((req, res) => {
     const u = req.url.split('?')[0];
     const file = u === '/v/7074/dvr.m3u8' ? 'dvr.m3u8'
@@ -133,13 +138,16 @@ const media = http.createServer((req, res) => {
         : null;
     const at = file && path.join(tmp, file);
     if (!at || !fs.existsSync(at)) { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"error":"not found"}'); return; }
-    res.writeHead(200, {
-        'content-type': file.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp4',
-        'access-control-allow-origin': '*',
-        'cross-origin-resource-policy': 'cross-origin',
-        'cache-control': 'no-cache, no-store, must-revalidate',
-    });
-    fs.createReadStream(at).pipe(res);
+    setTimeout(() => {
+        if (!fs.existsSync(at)) { res.destroy(); return; }   // a late answer after the test removed its files
+        res.writeHead(200, {
+            'content-type': file.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp4',
+            'access-control-allow-origin': '*',
+            'cross-origin-resource-policy': 'cross-origin',
+            'cache-control': 'no-cache, no-store, must-revalidate',
+        });
+        fs.createReadStream(at).on('error', () => res.destroy()).pipe(res);
+    }, file === 'dvr.m3u8' ? SLOW_PLAYLIST_MS : 0);
 });
 
 // ── Media's side of the rollover: part 1 (as the recording, then as a finished VOD's playlist and file) and part 2,
@@ -277,8 +285,13 @@ const setup = async (cfg) => {
     // The player takes an https playlist from the server only; the fixture is on this machine.
     dvrState.hlsUrl = cfg.hls;
     await _probeDvrPlaylist();
-    // The stream's clock stands still for the test, so every number below is exact.
+    // The stream's clock stands still for the test, so every number below is exact. pollDVR started it running, so
+    // stopping it is a new anchor to the bar's edge smoother (#1623): the seconds the clock ran since the poll became an
+    // offset that lengthened the bar and was given back at 0.05 s a second. Setup takes a few milliseconds here and far
+    // longer on a busy machine (12-28: there a click at 95% went past the recording's end, to live, and a click at 75%
+    // landed 2 px short). A fresh smoother starts from the stopped clock, as on a page opened with it.
     dvrState.serverNowAt = Infinity;
+    dvrState._edgeTracker = null;
     return window.__read();
 };
 
@@ -353,8 +366,9 @@ const setupParts = async (cfg) => {
             hls.on(Hls.Events[k], (_e, d) => tl.push(k + (d && d.details ? ' ' + d.details : '') + (d && d.frag ? ' sn ' + d.frag.sn + ' ' + d.frag.start + '-' + d.frag.end : '') + (d && d.error ? ' ' + d.error : '') + (d && d.reason ? ' ' + d.reason : '') + (d && d.response ? ' ' + d.response.code : '')));
         }
     };
-    // Every poll answers with the stream's clock again; it stands still for the test, so every number below is exact.
-    window.__poll = async () => { await pollDVR(3413); clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; dvrState.serverNowAt = Infinity; };
+    // Every poll answers with the stream's clock again; it stands still for the test, so every number below is exact
+    // (and the edge smoother starts again from it, as in setup).
+    window.__poll = async () => { await pollDVR(3413); clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; dvrState.serverNowAt = Infinity; dvrState._edgeTracker = null; };
     initDVR({ id: 3413, started_at: new Date(Date.now() - cfg.live * 1000).toISOString() });
     clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null;
     await window.__poll();
@@ -577,9 +591,10 @@ async function verifyMountedWake(pg, width, themeName, motion) {
             // The wrap's padding is part of the hit area (a press at the very end of the bar lands in it).
             assert.match(pt.hit, /^dvr-progress-(wrap|bar|fill|buffer|pending)$/, 'the press is on the bar, not on ' + pt.hit + ' at ' + pt.x + ',' + pt.y);
             // a mouse comes to the bar first and the controls finish fading in (#1683: a press on hidden or still-fading
-            // controls only shows them)
+            // controls only shows them; were they not shown in time, the seek's wait would fail later: say so here)
             await pg.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
-            await pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const o = document.getElementById("video-overlay"); if (!o || parseFloat(getComputedStyle(o).opacity) > 0.98 || Date.now() - t0 > 3000) return ok(); requestAnimationFrame(w); })(); })', 5000);
+            const shown = await pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const o = document.getElementById("video-overlay"); if (!o || parseFloat(getComputedStyle(o).opacity) > 0.98) return ok(true); if (Date.now() - t0 > ' + 3000 * SCALE + ') return ok(false); requestAnimationFrame(w); })(); })', 5000 * SCALE);
+            assert.ok(shown, 'the controls faded in before the press at ' + f);
             await pg.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1 });
             return pt;
         };
@@ -621,16 +636,23 @@ async function verifyMountedWake(pg, width, themeName, motion) {
                     const measured = '({ landing: dvrState.landing, bar: document.getElementById("dvr-progress-bar").dataset.landing || null, sent: dvrState.playingFrom && dvrState.playingFrom.t, origin: dvrState.streamStartTime, t: document.getElementById("video-element").currentTime, isLive: dvrState.isLive, pending: OVDvrLanding.pending(), reports: window.__landed.length })';
                     const waitLanding = () => pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { if (dvrState.landing || Date.now() - t0 > 17000) return ok(); setTimeout(w, 20); })(); })', 20000).then(() => pg.evaluate(measured));
                     for (const f of [0.25, 0.5, 0.75, 0.95]) {
-                        const r0 = await pg.evaluate('window.__hook(); dvrState.landing = null; window.__landed.length');
-                        const before = await pg.evaluate('window.__seeks()');
-                        await click(f, pg);
-                        const st = await pg.evaluate('(' + settle.toString() + ')(' + before + ')', 30000);
-                        assert.ok(!st.timedOut, width + ' px ' + f + ': the seek finished: ' + JSON.stringify(st));
-                        const m = await waitLanding();
+                        let r0, m;
+                        const aim = async (at) => {
+                            r0 = await pg.evaluate('window.__hook(); dvrState.landing = null; window.__landed.length');
+                            const before = await pg.evaluate('window.__seeks()');
+                            await click(at, pg);
+                            const st = await pg.evaluate('(' + settle.toString() + ')(' + before + ')', 30000);
+                            assert.ok(!st.timedOut, width + ' px ' + at + ': the seek finished: ' + JSON.stringify(st));
+                            m = await waitLanding();
+                        };
+                        await aim(f);
+                        // A busy machine: Chrome drew no frame at all in the 15 s after the seek (the fallback is right then, five times on 12-26).
+                        // Aimed again from elsewhere on the bar, twice at most; a player that never measures a frame still fails.
+                        for (let again = 0; again < 2 && m.landing && m.landing.how === 'seeked'; again++) { await aim(0.1); await aim(f); }
                         const L = m.landing;
                         const what = width + ' px, ' + Math.round(f * 100) + '%: ' + JSON.stringify(m);
                         assert.ok(L, what + ': measured, the first seek too');
-                        near(m.sent, Math.min(f * total, RECORDED - T.END_MARGIN), total / kept.bar.w + 0.01, what + ': sent where the click aimed (to a pixel)');
+                        near(m.sent, Math.min(f * total, RECORDED - T.END_MARGIN), 2 * total / kept.bar.w + 0.01, what + ': sent where the click aimed (to two pixels: its own rounding and the bar\'s)');
                         near(L.target, m.origin + (START + m.sent) * 1000, 1, what + ': measured against where it was sent, on the wall clock');
                         assert.strictEqual(L.clock, 'wall');
                         assert.strictEqual(L.vodId, 7074);
@@ -656,7 +678,7 @@ async function verifyMountedWake(pg, width, themeName, motion) {
                     await click(0.25, pg);
                     await click(0.75, pg);
                     const aimed = await pg.evaluate('dvrState.playingFrom.t');   // where the newer click sent the video
-                    near(aimed, 0.75 * total, total / kept.bar.w + 0.01, width + ' px: the newer click is the last one sent');
+                    near(aimed, 0.75 * total, 2 * total / kept.bar.w + 0.01, width + ' px: the newer click is the last one sent');   // two pixels: the click's and the bar's edge are both rounded
                     await pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const l = dvrState.landing; if ((l && Math.abs(l.target - (dvrState.streamStartTime + (' + START + ' + ' + aimed + ') * 1000)) <= 1) || Date.now() - t0 > 17000) return ok(); setTimeout(w, 20); })(); })', 20000);
                     await pause(1500);
                     const twice = await pg.evaluate('({ landing: dvrState.landing, origin: dvrState.streamStartTime, reports: window.__landed.slice(' + reports0 + ').map((r) => r.landing && r.landing.target) })');

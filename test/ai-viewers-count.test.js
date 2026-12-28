@@ -1246,17 +1246,18 @@ const path = require('path');
         // The same stop fence reaches final admission after AI budget preflight, before any provider request.
         const aiService = require('../server/ai/ai-service');
         const llm = require('../server/ai/llm');
-        const origEnabled = aiService.enabled, origRun = aiService.run;
+        const origEnabled = aiService.enabled, origRun = aiService.run, origRunOutcome = aiService.runOutcome;
         const origLlmEnabled = llm.isEnabled, origWithin = llm.withinBudget;
         const origFoldConfig = db.getChannelAiConfig;
         let preflightAlive = true, providerRuns = 0;
         aiService.enabled = () => true;
         aiService.run = async () => { providerRuns++; throw new Error('provider must not start after no-fold stop'); };
+        aiService.runOutcome = async () => { providerRuns++; throw new Error('provider must not start after no-fold stop'); };   // viewer runs go through runOutcome
         llm.isEnabled = async () => { preflightAlive = false; return true; };
         llm.withinBudget = async () => true;
         db.getChannelAiConfig = async () => ({ settings_json: '{}' });
         const preflightFold = await fold.foldAll(foldWorker, { provider: null, guard: async () => preflightAlive });
-        aiService.enabled = origEnabled; aiService.run = origRun; llm.isEnabled = origLlmEnabled; llm.withinBudget = origWithin;
+        aiService.enabled = origEnabled; aiService.run = origRun; aiService.runOutcome = origRunOutcome; llm.isEnabled = origLlmEnabled; llm.withinBudget = origWithin;
         db.getChannelAiConfig = origFoldConfig;
         assert.strictEqual(preflightFold, null, 'a no-fold stop during AI budget preflight returns no fold result');
         assert.strictEqual(providerRuns, 0, 'the provider request never starts after the preflight stop');
@@ -1328,8 +1329,13 @@ const path = require('path');
         Object.assign(sw, { tickTimer: null, foldTimer: null, lastTickAt: 0, lastVolatileHash: null, lastChatId: 0, lastSeenMemoryId: null,
             nextTickAt: Date.now() + 60000, lastSkipLogAt: Date.now(), lastRealInputAt: Date.now(),
             intents: [{ kind: 'streamer', text: 'hello', soft: false, at: Date.now() }] });
-        sw.stream = { id: 9641, user_id: 950, is_live: 1, protocol: 'rtmp' };
-        db.getStreamById = async (id) => id === 9641 ? sw.stream : null;
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, started_at)
+            OVERRIDING SYSTEM VALUE VALUES (9641, 950, ?, 'Delayed Pause fixture', 'irl', 'rtmp', 1, ov_now())`).run(ch.id);
+        assert.ok(!await db.getCurrentPublishedBroadcast(9641), 'an unstarted fixture is not eligible before its media arrives');
+        assert.strictEqual(await db.noteStreamMedia(9641), true, 'RTMP media publishes the fixture');
+        sw.stream = await origGetStream(9641);
+        assert.strictEqual(Number((await db.getCurrentPublishedBroadcast(9641))?.id), 9641, 'the production publication query accepts the fixture');
+        db.getStreamById = origGetStream;
         engine.workers.set(9641, sw);
         const guard = engine._aiGuard(sw);
         assert.strictEqual(await guard(), true, 'guard passes while running');

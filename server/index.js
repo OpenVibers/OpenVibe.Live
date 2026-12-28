@@ -416,7 +416,7 @@ app.use(helmet({
             imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
             // https://cloudflareinsights.com is where Cloudflare Web Analytics' beacon (script-src static.cloudflareinsights.com) reports.
             // https://openvibe.chat: the channel chat's feed card asks Chat which feed a slot shows (public/js/chat.js).
-            connectSrc: ["'self'", "wss:", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
+            connectSrc: ["'self'", "wss:", "https://openvibe.design/api/v1/overlays/lint", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
             // VODs/clips play from openvibe.media (the /api proxies 302 there), which may
             // itself redirect to presigned B2/R2 object-store URLs or, for a B2 copy, to its
             // origin shield edge.openvibe.media — all must be allowed or the browser blocks
@@ -579,15 +579,17 @@ app.use('/api/vods/clips', uploadLimiter);
 // ── Ban page + owner exemption ───────────────────────────────
 const escBanHtml = (t) => String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const DEFAULT_BAN_REASON = 'Repeated disrespect toward the owner of this site. Permanent.';
+// Ban enforcement runs on every request, including side-effect-free GET/HEAD reads (e.g. Media's transcript alias):
+// the identity is resolved read-only, so it never creates/links an account or touches an API token's last_used_at.
 /** The signed-in user for an HTTP request (token cookie / Bearer / API token), null for none; throws when it could not be read. */
 async function readRequestUser(req) {
-    const { extractToken, verifyToken, resolveNetworkUser, authenticateApiToken } = require('./auth/auth');
+    const { extractToken, verifyToken, resolveNetworkUserReadOnly, authenticateApiTokenReadOnly } = require('./auth/auth');
     const token = extractToken(req);
     if (!token) return null;
-    const apiUser = await authenticateApiToken(token);
+    const apiUser = await authenticateApiTokenReadOnly(token);
     if (apiUser) return apiUser;
     const decoded = await verifyToken(token);
-    return decoded ? await resolveNetworkUser(decoded) : null;
+    return decoded ? await resolveNetworkUserReadOnly(decoded) : null;
 }
 /** Resolve the signed-in user for an HTTP request, cached per request; a read that fails counts as signed out. */
 async function banRequestUser(req) {
@@ -837,11 +839,9 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js). They leave with their
-// recording (media-proxy/hidden-streams.js), so no cache may keep one for a month: five minutes, then it asks again.
-app.use('/data/ai-moments', require('./media-proxy/hidden-streams').pictureGate, express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
-    maxAge: '5m', index: false, dotfiles: 'deny',
-}));
+// AI moment frames are eligible only while their exact thumbnail is published, and a stream's frames leave with its
+// recording (media-proxy/hidden-streams.js). Every answer is private, no-store: no cache keeps one after it goes.
+app.use('/data/ai-moments', require('./ai/moment-frames').createRoutes({ db, media: require('./media-client') }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
 // media.vod.* / media.clip.* / media.storage.* (MEDIA_EVENTS_SECRET), applied once per outcome
@@ -862,16 +862,11 @@ app.post('/internal/openre-events', require('./openre/mirror').webhookHandler);
 
 // Internal (server-to-server) routes — allow openvibe.network to call into this service
 // Summary numbers for the Network's navigation service (ordering sites by real use).
-// A service token with live.analytics.read (loopback only); returns totals, never rows.
+// A service token with live.analytics.read (loopback only); totals and opt-in aggregate daily counts, never raw events.
 // The window's totals from the daily rollups, one computation per window per 10 minutes (./analytics/summary-cache).
-const { createSummaryCache, rollupSummary } = require('./analytics/summary-cache');
-const analyticsSummary = createSummaryCache(async (days) => ({ summary: await rollupSummary(db.getDb(), { days }) }));
-app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), async (req, res) => {
-    try {
-        const days = Math.min(parseInt(req.query.days, 10) || 7, 90);
-        res.json({ ok: true, summary: await analyticsSummary(days) });
-    } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
-});
+const { createSummaryCache, rollupSummary, createSummaryHandler } = require('./analytics/summary-cache');
+const analyticsSummary = createSummaryCache((days) => rollupSummary(db.getDb(), { days, daily: true }));
+app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), createSummaryHandler(analyticsSummary));
 
 // OpenVibe.Chat reads Live data and asks for side effects here, with Network service tokens
 // (server/chat/live-context-routes.js); mounted before the X-Internal-Key routes below.
@@ -922,6 +917,8 @@ app.use('/api/auth', authRoutes);
 // The signed-in person's picture-in-picture layout, in their Network account (server/me/routes.js); 404 until the
 // pinned contracts carry live.layout, so the browser's own copy keeps working.
 app.use('/api/me', require('./me/routes').createLayoutRouter());
+// The Overlays tab's cards, arranged by the person and kept in their Network account (LIVE_ARRANGE_OVERLAYS, off: 404).
+app.use('/api/me/arrange', require('./me/arrange').createArrangeRouter());
 app.use('/api/me/elements', require('./elements/routes').ownerRouter);   // the streamer's element library (Elements, stage 1)
 app.use('/api/bench-stream', require('./bench-stream/routes'));
 // Channel ↔ OpenVibe.Bot robot binding (LIVE_BOT_EMBED, off by default: the route answers 404).
@@ -964,6 +961,8 @@ function shareRouterFor(req, res, next) {
     if (!_shareRouter) return next();
     // A Rundown episode's audience changed: its kept anonymous pages go once the change is committed.
     require('./rundown/sharing').watchShareWrite(req, res);
+    // An agent stream's share taken back: that person's view tickets stop once the change is committed.
+    require('./agent-streams/sharing').watchShareWrite(req, res);
     return _shareRouter(req, res, next);
 }
 app.use(shareRouterFor);
@@ -995,6 +994,20 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
 app.use('/api/comments', commentRoutes);
+// Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
+require('./streaming/capabilities').mountAdminCapabilities(app, {
+    config,
+    contracts: require('openvibe-contracts'),
+    requireAuth,
+    requireAdmin: permissions.requireAdmin,
+    readRuntime: () => ({
+        drill: drill.enabled,
+        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
+        broadcast: !!broadcastServer.wss,
+        whip: whipHandler.available === true,
+        rtmp: rtmpServer.hasIngestListener(),
+    }),
+});
 app.use('/api/admin/openre', require('./openre/routes'));
 // The Rundown's episode pictures: owner-only settings before the general admin router (which also serves /api/admin).
 app.use('/api/admin/rundown', require('./rundown/admin').router);
@@ -1848,6 +1861,9 @@ async function start() {
 
             // Also clean up old live-stream thumbnails (>1 hour)
             liveThumbs.cleanupOldThumbnails();
+            // And the DVR hover pictures kept from them (per-part caps and
+            // post-stream retention live in live-dvr-frames.js; off in drills).
+            require('./streaming/live-dvr-frames').sweep().catch((e) => console.warn('[DVR frames] sweep:', e.message));
 
             // Live pictures are their own 5 s timer below (server/streaming/live-thumb-cadence.js): a first
             // picture within 15 s of go-live and a fresh one about every 30 s while someone is watching. This

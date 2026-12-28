@@ -1936,6 +1936,125 @@
     justify-content: flex-end;
 }
 .bc-ws-confirm-actions .btn { min-width: 90px; }
+
+/* Restream setup keeps the title and actions within reach on small screens. */
+body .bc-restream-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    overflow: hidden;
+    background: rgb(0 0 0 / .5);
+}
+.bc-ws-confirm-dialog.bc-restream-sheet {
+    display: flex;
+    flex-direction: column;
+    width: min(100%, 480px);
+    max-width: none;
+    padding: 0;
+    overflow: hidden;
+}
+.bc-restream-sheet-header,
+.bc-restream-sheet-footer {
+    flex: none;
+    padding: 12px 16px;
+}
+.bc-restream-sheet-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); }
+.bc-restream-close { display: grid; place-items: center; flex: none; width: 44px; height: 44px; margin: -6px -8px -6px 0; padding: 0; border: 0; border-radius: 12px;
+    background: transparent; color: var(--text-secondary); font-size: 1.15rem; cursor: pointer; }
+.bc-restream-close:hover { background: var(--bg-hover, rgb(127 127 127 / .16)); color: var(--text-primary); }
+.bc-restream-sheet-header h3 { margin: 0; }
+/* The dialog receives initial focus so its title is announced without drawing a ring. */
+.bc-restream-sheet:focus { outline: none; }
+.bc-restream-sheet-body {
+    min-height: 0;
+    padding: 12px 16px;
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+.bc-restream-sheet-footer { border-top: 1px solid var(--border); }
+.bc-restream-sheet-footer .btn,
+.bc-restream-sheet-body .btn { min-height: 44px; }
+.bc-restream-sheet-footer #ws-rs-rs-status {
+    margin: 0 0 8px;
+    color: var(--text-secondary);
+    font-size: .875rem;
+    overflow-wrap: anywhere;
+}
+.bc-restream-sheet-footer #ws-rs-rs-status:empty { margin: 0; }
+.bc-restream-sheet-footer #ws-rs-rs-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
+.bc-restream-roster-status {
+    margin: 0 0 12px;
+    color: var(--text-secondary);
+    font-size: .875rem;
+    overflow-wrap: anywhere;
+}
+.bc-restream-roster-status:empty { display: none; }
+.bc-restream-roster-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
+.bc-restream-choices {
+    min-inline-size: 0;
+    margin: 0 0 12px;
+    padding: 0;
+    border: 0;
+}
+.bc-restream-choices legend {
+    margin-bottom: 8px;
+    padding: 0;
+    font-weight: 600;
+}
+.bc-restream-platform-tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(115px, 100%), 1fr));
+    gap: 6px;
+}
+.bc-restream-platform-tile,
+.bc-restream-robot-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    cursor: pointer;
+}
+.bc-restream-platform-tile { justify-content: center; font: inherit; font-size: .875rem; }
+.bc-restream-platform-tile i { color: var(--bc-platform-color); }
+.bc-restream-platform-tile[aria-pressed="true"],
+.bc-restream-robot-card:has(:checked) {
+    border-color: var(--accent);
+}
+.bc-restream-robot-list { display: grid; gap: 6px; }
+.bc-restream-robot-card span { flex: 1; overflow-wrap: anywhere; }
+.bc-restream-robot-online { color: var(--success-text, var(--success)); }
+.bc-restream-disclosure {
+    margin-bottom: 12px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+.bc-restream-disclosure summary {
+    padding: 12px 0;
+    min-height: 44px;
+    cursor: pointer;
+}
+.bc-restream-disclosure[open] { padding-bottom: 12px; }
+
+@media (max-width: 560px) {
+    body .bc-restream-overlay { align-items: flex-end; padding: 0; }
+    .bc-ws-confirm-dialog.bc-restream-sheet {
+        max-height: calc(100dvh - max(12px, env(safe-area-inset-top)));
+        border-radius: 12px 12px 0 0;
+    }
+    .bc-restream-sheet-footer { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+    .bc-restream-sheet-footer #ws-rs-save { flex: 1; }
+}
+
 .bc-ws-quality,
 .bc-ws-screen-quality { margin: 8px 0 4px; }
 .bc-ws-quality summary i,
@@ -2597,6 +2716,9 @@ body.bc-studio-on #bc-chat-messages {
     -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28%); mask-image: linear-gradient(to bottom, transparent, #000 28%);
 }
 body.bc-studio-on #bc-chat-messages::-webkit-scrollbar { display: none; }
+/* Shared ov-scroll's "Jump to the end" keeps its own sticky place at the list's visible bottom (an absolute one scrolls
+   away with the rows, out of sight); over the picture it is a 44 px touch target. */
+body.bc-studio-on #bc-chat-messages > .ovs-end { min-width: 44px; min-height: 44px; margin-top: -48px; }
 body.bc-studio-on #bc-chat-messages .chat-msg {
     width: fit-content; max-width: 88%; margin: 2px 0; padding: 3px 9px; border-radius: 12px; font-size: 0.86rem; line-height: 1.3;
     background: rgba(0,0,0,0.42); color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.85);
@@ -3080,6 +3202,8 @@ html[data-ov-motion=off] .bc-clip-name-timer{display: none}
 /* The lens row belongs to the camera's: no line between them, its label under the camera's name. */
 .bc-setup-sub { min-height: 44px; padding-top: 0; padding-left: 36px; }
 .bc-setup-sub .bc-setup-label { font-size: 0.8rem; font-weight: 600; color: var(--text-secondary); }
+.bc-setup-switch { cursor: pointer; margin: 0; }
+.bc-setup-row:has(.bc-toggle input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Front | Back and the lenses: a segmented switch, the chosen side filled. */
 .bc-cam-sides, .bc-cam-lenses {
     flex: 0 0 auto; max-width: 100%; margin-left: auto; display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px;
@@ -3706,6 +3830,10 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 
 /* Restream places (12-08): the line above the destinations that says how many and why. */
 .bc-ws-restream-places { margin: 0 0 8px; font-size: .82rem; color: var(--text-muted); }
+/* More places (12-22): Billing's quote and its button, wrapping under each other on a phone. */
+.bc-ws-restream-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; font-size: .82rem; color: var(--text-secondary, var(--text-muted)); }
+.bc-ws-restream-more span { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
+@media (pointer: coarse) { .bc-ws-restream-more .btn { min-height: 44px; min-width: 44px; } }
 
 /* The Go live card on a phone (UI note #182; Codex 12-09 at 320x568: the title clipped beside Suggest, the address cut
    off, and the floating Go Live over the details): the title has a row of its own with Suggest under it, the address
@@ -4339,3 +4467,6 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
     .bcs .bcs-top .bcs-live { gap: 5px; padding: 0 9px 0 8px; }
     .bcs .bcs-top .bcs-end { gap: 5px; padding: 0 10px; }
 }
+
+/* Restream sheet's account box (Retry, Sign in again, Disconnect): finger-sized on touch. */
+@media (pointer: coarse) { #ws-rs-connect .btn { min-height: 44px; } }

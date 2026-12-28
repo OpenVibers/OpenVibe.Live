@@ -135,7 +135,10 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
         assert.strictEqual(r.sockets.length, 1);
         const w = r.sockets[0];
         assert.strictEqual(w.url, 'wss://openvibe.live/ws/broadcast?streamId=3301&role=viewer&token=', 'signed out: the player\'s own address');
-        assert.match(player, /const wsUrl = openreSignal \|\| `\$\{protocol\}:\/\/\$\{host\}\$\{portSuffix\}\/ws\/broadcast\?streamId=\$\{streamRef\.id\}&role=viewer&token=\$\{token\}`;/, 'the address the player builds');
+        assert.match(player, /const wsUrl = (?:offeredUrl \|\| )?openreSignal \|\| `\$\{protocol\}:\/\/\$\{host\}\$\{portSuffix\}\/ws\/broadcast\?streamId=\$\{streamRef\.id\}&role=viewer\$\{slotAsk\}&token=\$\{token\}`;/, 'the address the player builds');
+        // Its slot's name joins it only for a named unlisted slot's stream, which a bare /@name read (the one this socket
+        // starts from) never carries: the two addresses stay the same.
+        assert.match(player, /const slotAsk = stream\.unlisted && stream\.managed_stream_slug \? /);
         assert.strictEqual(r.early.ws.ws, w);
         // The media library starts loading with it: the very file the player imports, so the player finds it evaluated.
         const lib = /import\('(\/js\/vendor\/mediasoup-client-[0-9.]+\.min\.js)'\)/.exec(player);
@@ -205,7 +208,7 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
             assert.ok(!ctx.window.__ovEarly.ws, `${why}: gone`);
         });
         // The session counts the head's ask as its own and skips the broadcaster-ready it answered.
-        assert.match(player, /const early = _takeEarlySocket\(wsUrl\);\s*const ws = _guardSocket\(early \? early\.ws : new WebSocket\(wsUrl\)\);/);
+        assert.match(player, /const early = (?:handed \|\| )?_takeEarlySocket\(wsUrl\);\s*const ws = _guardSocket\(early \? early\.ws : new WebSocket\(wsUrl\)\);/);
         assert.match(player, /if \(early\.watchAt\) \{ player\.watchSent = true; player\._watchSentAt = \{ ws, at: early\.watchAt \}; \}/);
         assert.match(player, /early\.buf\.splice\(0\)\) \{\s*if \(m\.answered\) continue;/);
     });

@@ -14,7 +14,13 @@
  *
  * Fuses chat velocity + AI scene notes + audio transcript, and degrades gracefully when AI is
  * off (a much stronger chat spike is then required).
+ *
+ * A kept live clip that actually cut also notifies the AI viewers highlight bridge (behind its
+ * source/timestamp/privacy/budget gates), after the protected-recording, already-used registry
+ * and cut-success gates, and skips stale buckets and repeated/re-bucketed peaks across polls so a
+ * rejected signal never advances source dedupe state or wakes a worker.
  */
+const crypto = require('node:crypto');
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
 const aiService = require('./ai-service');
@@ -25,7 +31,9 @@ const registry = require('./moment-registry');
 const clipPolicy = require('./clip-policy');
 const dedupe = require('./clip-dedupe');
 const clipScore = require('./clip-score');
+const aiActivity = require('./ai-activity');
 const clipTrim = require('./clip-trim');
+const highlightLive = require('./viewers/highlights-live');
 
 // ── Tunables ────────────────────────────────────────────────
 const CHECK_INTERVAL_MS = 90 * 1000;
@@ -43,8 +51,18 @@ let _busy = false;
 
 async function _aiOn() { return !!(ai.isEnabled && await ai.isEnabled() && ai.bulkWithinBudget && await ai.bulkWithinBudget()); }
 // A streamer can turn AI Moments off for their channel (channels.ai_derivation_enabled, dashboard
-// Home → AI Moments from my streams): nothing is cut from their streams, live or from VODs.
-async function _derivationOn(userId) { try { return await db.isAiDerivationEnabled(userId); } catch { return true; } }
+// Home → AI Moments from my streams): nothing is cut from their streams, live or from VODs. A
+// failed consent read also fails closed instead of defaulting the channel on.
+async function _derivationOn(userId) {
+    if (userId == null || userId === '') return false;
+    try {
+        if (typeof db.getChannelByUserId === 'function') {
+            const row = await db.getChannelByUserId(userId);
+            return !row || row.ai_derivation_enabled == null || Number(row.ai_derivation_enabled) !== 0;
+        }
+        return await db.isAiDerivationEnabled(userId) === true;
+    } catch { return false; }
+}
 function _clean(t, n) { return String(t || '').replace(/\s+/g, ' ').trim().slice(0, n || 300); }
 
 // ── Auto-clip log (replaces the old clips-table queries) ────
@@ -107,6 +125,83 @@ async function _confirmLiveMoment(stream) {
     } catch { return { clip: false, transcript, sounds, notable }; }
 }
 
+/** Detector spike bucket time (seconds) → strict moment ms; never falls back to the poll clock. */
+function _highlightMomentAt(peak) {
+    const sec = peak && peak.tsEpoch;
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) return null;
+    const ms = sec * 1000;
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/** A detector bucket older than the detector's own WINDOW_SEC is stale and never wakes viewers. */
+function _highlightBucketFresh(atMs, nowMs = Date.now()) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return false;
+    const ageSec = Math.floor(nowMs / 1000) - Math.floor(atMs / 1000);
+    return ageSec <= WINDOW_SEC;
+}
+
+// Bounded cross-poll memory of the last emitted highlight moment per stream: a re-bucketed peak
+// (same spike shifting to the next 15s bucket / overlapping detector window) wakes once; a stale
+// older bucket and repeated polls stay quiet; a genuinely newer moment after the window emits.
+const HIGHLIGHT_WAKE_MAX_STREAMS = 200;
+const _recentHighlightWakes = new Map();   // String(streamId) → { at }
+function _highlightWakeSuppressed(streamId, atMs) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return false;
+    const last = _recentHighlightWakes.get(String(streamId));
+    if (!last) return false;
+    if (atMs <= last.at) return true;
+    return (atMs - last.at) < highlightLive.HIGHLIGHT_DEDUPE_WINDOW_MS;
+}
+function _rememberHighlightWake(streamId, atMs) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return;
+    const key = String(streamId);
+    _recentHighlightWakes.delete(key);
+    _recentHighlightWakes.set(key, { at: atMs });
+    while (_recentHighlightWakes.size > HIGHLIGHT_WAKE_MAX_STREAMS) _recentHighlightWakes.delete(_recentHighlightWakes.keys().next().value);
+}
+
+// A highlight refused after its clip was cut (for example a full viewer queue or a failed bridge
+// delivery) stays pending for as long as the live bridge itself would accept its timestamp (the
+// bridge's 10-minute max age, not just the 150s detector bucket). The 12-minute clip spacing
+// cooldown would otherwise block every later poll before the bridge is retried, letting the moment
+// expire; retry it separately on each poll without recording the wake or consuming source state.
+const _pendingHighlights = new Map();   // String(streamId) → { at, rated: { verdict, score } }
+const PENDING_HIGHLIGHT_MAX_AGE_MS = Number.isFinite(highlightLive.HIGHLIGHT_MAX_AGE_MS)
+    ? highlightLive.HIGHLIGHT_MAX_AGE_MS
+    : 10 * 60 * 1000;
+const PENDING_HIGHLIGHT_MAX_FUTURE_MS = Number.isFinite(highlightLive.HIGHLIGHT_MAX_FUTURE_MS)
+    ? highlightLive.HIGHLIGHT_MAX_FUTURE_MS
+    : 60 * 1000;
+function _highlightPendingFresh(atMs, nowMs = Date.now()) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return false;
+    return atMs >= nowMs - PENDING_HIGHLIGHT_MAX_AGE_MS && atMs <= nowMs + PENDING_HIGHLIGHT_MAX_FUTURE_MS;
+}
+function _rememberPendingHighlight(streamId, atMs, rated) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return;
+    if (!_highlightPendingFresh(atMs)) return;
+    const key = String(streamId);
+    _pendingHighlights.delete(key);
+    _pendingHighlights.set(key, { at: atMs, rated: { verdict: rated.verdict, score: rated.score } });
+    while (_pendingHighlights.size > HIGHLIGHT_WAKE_MAX_STREAMS) _pendingHighlights.delete(_pendingHighlights.keys().next().value);
+}
+async function _retryPendingHighlight(stream) {
+    const streamId = stream && stream.id;
+    if (streamId == null) return;
+    const key = String(streamId);
+    const pending = _pendingHighlights.get(key);
+    if (!pending) return;
+    if (!_highlightPendingFresh(pending.at) || _highlightWakeSuppressed(streamId, pending.at)) {
+        _pendingHighlights.delete(key);
+        return;
+    }
+    let emitted = null;
+    try { emitted = await highlightLive.notifyLiveHighlight(stream, pending.rated, pending.at); } catch { emitted = null; }
+    if (emitted) {
+        _rememberHighlightWake(streamId, pending.at);
+        _pendingHighlights.delete(key);
+    }
+}
+
 /** What was said around a stream second: the registry uses it so a static camera alone is not a repeat. */
 function _speechNear(transcript, sec, windowSec = 45) {
     try {
@@ -121,6 +216,9 @@ async function _checkLiveStream(stream) {
     try {
         if (!await _derivationOn(stream.user_id)) return;
         if (db.isStreamClipRecordingEnabled && !await db.isStreamClipRecordingEnabled(stream)) return;
+        // Retry a refused, still-fresh highlight from an earlier clip cut before the clip spacing
+        // cooldown can return, so the 12-minute cooldown never strands a 150-second highlight.
+        await _retryPendingHighlight(stream);
         // Hourly cap + min spacing.
         if (await _countClipsSince(streamId, 60) >= MAX_PER_HOUR) return;
         if (await _countClipsSince(streamId, MIN_SPACING_MIN) > 0) return;
@@ -168,6 +266,8 @@ async function _checkLiveStream(stream) {
         const chatters = await chatReads.recentChatters(streamId, BUCKET_SEC * 2).catch(() => null);
         const rated = clipScore.score({ spike: { peak: peak.count, avg }, chatters, sounds: verdict.notable || verdict.sounds, speechWords: near ? near.split(/\s+/).length : 0, ai: { clip: verdict.clip } });
         if (rated.verdict === 'skip') { console.log(`[AutoClip] stream ${streamId}: skipped a weak moment (score ${rated.score}${rated.reasons.length ? `: ${rated.reasons.join('; ')}` : ''})`); return; }
+        // A kept moment wakes the stream's AI viewers with its salience (only the number leaves, never its content).
+        try { require('./viewers/engine').noteHighlight(stream, rated); } catch { /* AI viewers not loaded */ }
         const why = await registry.usedReason({ vod_id: rec.vodId, stream_id: streamId, offset: momentOffset, desc: verdict.desc, title, speech });
         if (why) { console.log(`[AutoClip] stream ${streamId}: ${why}`); return; }
         // Start and end on sentences (server/ai/clip-trim.js): rows are in stream time, the cut in recording time.
@@ -188,7 +288,33 @@ async function _checkLiveStream(stream) {
             // deduplicated: Media handed back a clip someone already cut of this window. It stays in
             // the log for the caps, but it is theirs, not the AI's (syncAutoClipFlags skips it).
             await _logClip({ stream_id: streamId, vod_id: rec.vodId, start_time: clipStart, title, clip_id: clip.id, dedup: !!clip.deduplicated || undefined, desc: verdict.desc || '', speech, sig: _sceneSig(verdict.desc || title), score: rated.score, visibility: rated.verdict === 'public' ? 'public' : 'unlisted', bucket: rated.bucket, peak: peak.count, chatters: chatters == null ? undefined : chatters });
+            // Counted only once Media confirms a ready, public clip: here for a clip ready at once (or whose clip.ready came
+            // before this log entry: Media is read again), else on clip.ready (ai-activity.js).
+            await aiActivity.settleAiCut({ clip, requested: visibility });
             console.log(`[AutoClip] LIVE clip for stream ${streamId} @${Math.round(momentOffset)}s ("${title}") — spike ${peak.count} msgs, score ${rated.score}, verdict ${rated.verdict}${cut.snapped ? ', on sentences' : ''}`);
+            // A kept score that actually cut a fresh clip is also an ambient highlight moment for the
+            // running AI viewers, behind the live-source, timestamp, privacy, budget, stale and
+            // cross-poll dedupe gates (server/ai/viewers/highlights-live.js). Missing/malformed
+            // timestamps pass null and stay quiet; stale/re-bucketed protected/used/failed signals
+            // never touch source state. Never breaks the clip.
+            const highlightAt = _highlightMomentAt(peak);
+            const staleBucket = highlightAt != null && !_highlightBucketFresh(highlightAt);
+            const repeatedWake = highlightAt != null && _highlightWakeSuppressed(streamId, highlightAt);
+            if (!clip.deduplicated && !staleBucket && !repeatedWake) {
+                try {
+                    const emitted = await highlightLive.notifyLiveHighlight(stream, rated, highlightAt);
+                    if (emitted && highlightAt != null) {
+                        _rememberHighlightWake(streamId, highlightAt);
+                        _pendingHighlights.delete(String(streamId));
+                    } else if (!emitted && highlightAt != null) {
+                        // Refusal: do not remember a wake yet; retry while the bridge would still accept the moment.
+                        _rememberPendingHighlight(streamId, highlightAt, rated);
+                    }
+                } catch {
+                    /* highlight moments never break auto-clip; a failed delivery is retried */
+                    if (highlightAt != null) _rememberPendingHighlight(streamId, highlightAt, rated);
+                }
+            }
         }
     } catch (e) {
         console.warn(`[AutoClip] live check failed for stream ${streamId}:`, e.message);
@@ -212,6 +338,45 @@ async function _tick() {
 const BACKFILL_SETTING = 'auto_clip_backfill';
 const BACKFILL_PER_RUN = 3;                       // a few recent clips…
 const BACKFILL_INTERVAL_MS = 6 * 60 * 60 * 1000;  // …every 6h
+
+// Each run's refusals, as counts per reason ({ at, made, rejected: { weak: 2, duplicate: 1 } }), so the clip audit
+// (scripts/diagnostics/clip-audit-live.sql) can count weak and duplicate refusals over time without reading logs.
+// Counts only, no VOD ids. Bounded: 120 runs is 30 days at one run every 6 hours. The list has a key of its own: the
+// release before this one writes auto_clip_backfill whole and would drop a list kept inside it, and each run is added
+// in one statement (db.appendStateList) so two runs that end together are both kept.
+const BACKFILL_RUNS_SETTING = 'auto_clip_backfill_runs';
+const BACKFILL_RUNS_KEPT = 120;
+const _counts = (rejected) => {
+    const out = {};
+    for (const [reason, ids] of Object.entries(rejected && typeof rejected === 'object' ? rejected : {})) {
+        const n = Array.isArray(ids) ? ids.length : Number(ids);
+        if (Number.isInteger(n) && n > 0) out[reason] = n;
+    }
+    return out;
+};
+// The runs a stored state owes the run history, oldest first. A state from before the list (no `runs` mark: the
+// release before writes it) owes its own run, when it says one (lastRejected), with the id `prev-<its time>`. A state
+// this release wrote says so (`runs: 1`): its run was added to the list before that state was written (a run adds
+// itself first), so it owes nothing more, unless that add failed. Then it keeps the runs not added (`unrecorded`: the
+// run that wrote it and any before it that were not added either), and the next run adds them before itself, so a
+// history write that fails loses no run. Every entry has an id and the list takes an id only once, so two runs that
+// both add the same owed run (two runs at once from one state) add it once.
+const _validRun = (r) => !!r && typeof r === 'object' && Number(r.at) > 0;
+const _runKey = (r) => (r && r.id ? `id:${r.id}` : JSON.stringify(r));
+function _owedRuns(state) {
+    if (!state || typeof state !== 'object') return [];
+    if (!state.runs) {
+        const at = Number(state.updated_at);
+        return state.lastRejected && at > 0 ? [{ at, made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected), id: `prev-${at}` }] : [];
+    }
+    return (Array.isArray(state.unrecorded) ? state.unrecorded.filter(_validRun) : []).slice(-BACKFILL_RUNS_KEPT);
+}
+// The stored state. A read that fails throws (an empty answer would wipe the skip list and the run history at the
+// next write); a value that is not JSON is unusable either way and counts as empty.
+async function _readBackfill() {
+    const raw = await db.getState(BACKFILL_SETTING);
+    try { const p = JSON.parse(raw || '{}'); return p && typeof p === 'object' ? p : {}; } catch { return {}; }
+}
 
 async function _backfillDue() {
     try { const p = JSON.parse(await db.getState(BACKFILL_SETTING) || '{}'); return !p.updated_at || (Date.now() - p.updated_at) >= BACKFILL_INTERVAL_MS; }
@@ -295,8 +460,9 @@ async function _resolveVodSource(vodId) {
 // or waste an AI call on every run.
 async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}) {
     if (!force && !await _backfillDue()) return 0;
-    let prev = {};
-    try { prev = JSON.parse(await db.getState(BACKFILL_SETTING) || '{}') || {}; } catch { /* */ }
+    let prev;
+    try { prev = await _readBackfill(); }
+    catch (e) { console.warn('[AutoClip] backfill state unreadable, run left for later:', e.message); return 0; }
     const skip = new Set(prev.skip || []);
     const moments = require('./ai-moments-job');
     // Over-fetch so skipped/dead VODs don't starve a batch.
@@ -304,15 +470,20 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
     let made = 0;
     let archiveMade = 0;
     const newSkip = [];
+    // Why each VOD gave no clip this run, by reason ({ weak: [vod ids], duplicate: [...] }): a thin moment and a repeat
+    // of a used one are different outcomes (the owner, 10-29: repeated clips and weak clips are two problems), so the
+    // run says which was which instead of calling both "unclippable".
+    const rejected = {};
+    const reject = (reason, vodId) => { (rejected[reason] = rejected[reason] || []).push(vodId); };
     for (const v of pool) {
         if (made >= limit) break;
         if (v.archival && archiveMade >= clipPolicy.ARCHIVE_PER_DAY) continue;   // one archive clip per UTC day
         try {
             const source = await _resolveVodSource(v.vod_id);
-            if (!source) { newSkip.push(v.vod_id); continue; } // media gone / unreadable
+            if (!source) { newSkip.push(v.vod_id); reject('no_source', v.vod_id); continue; } // media gone / unreadable
             // Clip flavor (a beat, not a frame) and never within 2 min of a moment a paste already used.
             const moment = await moments.findBestMoment(v, { flavor: 'clip', avoid: await registry.usedOffsets(v.vod_id, v.stream_id) });
-            if (!moment) { newSkip.push(v.vod_id); continue; }
+            if (!moment) { newSkip.push(v.vod_id); reject('no_moment', v.vod_id); continue; }
             // Pixel backstop: don't clip a black/empty frame.
             try {
                 const thumbs = require('../media-proxy/live-thumbs');
@@ -320,24 +491,52 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
                 if (await thumbs.extractFrameToFile(source, moment.offset, probe)) {
                     const dark = moments.frameTooDark ? await moments.frameTooDark(probe) : false;
                     try { require('node:fs').unlinkSync(probe); } catch { /* */ }
-                    if (dark) { console.log(`[AutoClip] backfill skip VOD ${v.vod_id} — dark/empty frame`); newSkip.push(v.vod_id); continue; }
+                    if (dark) { console.log(`[AutoClip] backfill skip VOD ${v.vod_id} — dark/empty frame`); newSkip.push(v.vod_id); reject('dark', v.vod_id); continue; }
                 }
             } catch { /* probe optional */ }
-            const clip = await clipVodMoment({ vod: v, offset: moment.offset, title: moment.title, desc: moment.desc, speech: moment.speech, segments: moment.rows, lines: moment.lines, evidence: moment.evidence, archival: v.archival, source });
+            const outcome = {};
+            const clip = await clipVodMoment({ vod: v, offset: moment.offset, title: moment.title, desc: moment.desc, speech: moment.speech, segments: moment.rows, lines: moment.lines, evidence: moment.evidence, archival: v.archival, source, outcome });
             if (clip) { made++; if (v.archival) archiveMade++; console.log(`[AutoClip] Backfilled VOD ${v.vod_id}${v.archival ? ' (archive)' : ''} ("${String(moment.title || '').slice(0, 60)}")`); }
             else if (v.archival && !clipPolicy.archiveAllowed(await _clipLog(), Date.now())) continue; // another cutter took today's archive slot: not this VOD's fault, don't skip it forever
-            else newSkip.push(v.vod_id); // cut failed (e.g. unseekable/short) — don't retry forever
-        } catch (e) { newSkip.push(v.vod_id); console.warn(`[AutoClip] backfill VOD ${v.vod_id} failed:`, e.message); }
+            else { newSkip.push(v.vod_id); reject(outcome.reason || 'cut_failed', v.vod_id); } // weak, a repeat, or the cut failed (e.g. unseekable/short) — don't retry forever
+        } catch (e) { newSkip.push(v.vod_id); reject('error', v.vod_id); console.warn(`[AutoClip] backfill VOD ${v.vod_id} failed:`, e.message); }
     }
-    const mergedSkip = [...new Set([...(prev.skip || []), ...newSkip])].slice(-2000);
-    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: Date.now(), lastMade: made, skip: mergedSkip })); } catch { /* */ }
-    if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped (unclippable)`);
+    // Read again just before the write: a run started beside this one (the CLI beside the timer) may have stored its
+    // skips and its run meanwhile, and they are kept. A read that fails now falls back to what this run started from.
+    let latest = prev;
+    try { latest = await _readBackfill(); } catch { /* the start-of-run state */ }
+    const mergedSkip = [...new Set([...(latest.skip || []), ...(prev.skip || []), ...newSkip])].slice(-2000);
+    const now = Date.now();
+    // The run is added to the list before the state is written: until then the stored state is still the earlier run's
+    // (or another run's that has already added itself, and says so), so a run beside this one never counts this one
+    // as owed. Runs the state still owes (the release before's run, or runs an earlier failed add left) go in first.
+    const owed = _owedRuns(latest);
+    const added = [...owed, { at: now, made, rejected: _counts(rejected), id: crypto.randomBytes(8).toString('hex') }].slice(-BACKFILL_RUNS_KEPT);
+    let recorded = false;
+    try { await db.appendStateList(BACKFILL_RUNS_SETTING, added, BACKFILL_RUNS_KEPT); recorded = true; }
+    catch (e) { console.warn('[AutoClip] backfill run not added to the run history, kept for the next run:', e.message); }
+    // The state is written on top of what is stored at that moment, under its lock, not over it: a run that ended
+    // beside this one may have stored runs it could not add (or the release before its own run) and skips after this
+    // run last read, and they stay owed. Only the runs this run has just added leave; its own stay when its add failed.
+    try {
+        await db.mergeState(BACKFILL_SETTING, (cur) => {
+            const done = new Set(added.map(_runKey));
+            const stillOwed = _owedRuns(cur).filter((r) => !done.has(_runKey(r)));
+            const unrecorded = [...stillOwed, ...(recorded ? [] : added)].slice(-BACKFILL_RUNS_KEPT);
+            const skip = [...new Set([...(Array.isArray(cur.skip) ? cur.skip : []), ...mergedSkip])].slice(-2000);
+            return { updated_at: now, lastMade: made, lastRejected: rejected, skip, runs: 1, ...(unrecorded.length ? { unrecorded } : {}) };
+        });
+    } catch (e) { console.warn('[AutoClip] backfill state not written:', e.message); }
+    const why = Object.entries(rejected).map(([reason, ids]) => `${ids.length} ${reason.replace(/_/g, ' ')} (VOD ${ids.join(', ')})`).join(', ');
+    if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped${why ? `: ${why}` : ''}`);
     return made;
 }
 
 /**
  * Cut a clip around a moment the AI-moments pipeline already chose for a finished VOD.
- * @param {object} o { vod (row w/ user_id, stream_id, vod_id/id), offset, title, desc, speech, evidence, archival, source }
+ * @param {object} o { vod (row w/ user_id, stream_id, vod_id/id), offset, title, desc, speech, evidence, archival, source, outcome }
+ *   `outcome`, when given, is filled with why no clip was cut: { reason: 'weak' | 'duplicate' | 'explicit' | 'protected'
+ *   | 'unsupported' | 'archive_taken' | 'opted_out' | 'cut_failed', … } (the backfill run reports each reason on its own).
  *
  * The moment is scored before anything is cut (item 151, C08), by the same clip-score.js as the live cutter: `evidence`
  * (ai-moments-job's evidenceAt) is the chat bucket at the moment against the stream's average, the people in it, the
@@ -397,28 +596,31 @@ async function _verifyMoment({ vod, offset, title, desc, lines, evidence }) {
 
 async function clipVodMoment(o) {
     let archiveHeld = false;
+    const out = o && o.outcome && typeof o.outcome === 'object' ? o.outcome : {};
+    const no = (reason, extra) => { Object.assign(out, { reason }, extra); return null; };
+    out.reason = 'cut_failed';
     try {
         const { vod, offset, title, desc, speech, archival, evidence } = o || {};
         if (!vod || !(offset >= 0)) return null;
-        if (!await _derivationOn(vod.user_id)) return null;   // the channel turned AI Moments off
+        if (!await _derivationOn(vod.user_id)) return no('opted_out');   // the channel turned AI Moments off
         const rated = rateVodMoment(evidence);
         if (rated.verdict === 'skip') {
             console.log(`[AutoClip] VOD ${vod.vod_id || vod.id} @${Math.round(offset)}s not cut — score ${rated.score}: ${(rated.reasons || []).slice(-2).join('; ') || 'below the bar'}`);
-            return null;
+            return no('weak', { score: rated.score });
         }
         if (require('./explicit').isExplicit(desc, title)) {     // never a clip of sexual content (server/ai/explicit.js)
             console.log(`[AutoClip] skip VOD ${vod.vod_id || vod.id} — the AI describes the moment as sexual content`);
-            return null;
+            return no('explicit');
         }
         if (await _isDuplicateAutoClip(vod, offset, desc, title, speech)) {
             console.log(`[AutoClip] skip VOD ${vod.vod_id || vod.id} — duplicate/near-identical auto-clip already exists`);
-            return null;
+            return no('duplicate', { score: rated.score });
         }
         const vodId = vod.vod_id || vod.id;
         // Never more visible than the recording (C16); a protected recording is never cut. Media would otherwise make
         // the clip public whatever the recording is.
         const publication = require('./clip-publication');
-        if (!publication.mayCut(vodId)) { console.log(`[AutoClip] VOD ${vodId}: protected, not cut`); return null; }
+        if (!publication.mayCut(vodId)) { console.log(`[AutoClip] VOD ${vodId}: protected, not cut`); return no('protected'); }
         // Public only when the verifier backs the title and description (C09); an unbacked claim is not cut at all.
         let wanted = rated.verdict === 'public' ? 'public' : 'unlisted';
         let verified = null;
@@ -426,7 +628,7 @@ async function clipVodMoment(o) {
             verified = await _verifyMoment({ vod, offset, title, desc, lines: o.lines, evidence });
             if (verified.verdict === 'unsupported') {
                 console.log(`[AutoClip] VOD ${vodId} @${Math.round(offset)}s not cut — the title or description is not backed by the moment${verified.unsupported && verified.unsupported.length ? ` (${verified.unsupported.slice(0, 2).join('; ')})` : ''}`);
-                return null;
+                return no('unsupported');
             }
             if (verified.verdict !== 'supported') wanted = 'unlisted';
         }
@@ -444,7 +646,7 @@ async function clipVodMoment(o) {
         if (archival) {
             if (!clipPolicy.reserveArchive(await _clipLog(), Date.now())) {
                 console.log(`[AutoClip] VOD ${vodId}: today's archival clip is already taken`);
-                return null;
+                return no('archive_taken');
             }
             archiveHeld = true;
         }
@@ -455,11 +657,15 @@ async function clipVodMoment(o) {
             visibility,
         });
         if (clip) {
+            out.reason = null;
             archiveHeld = false;   // the clip exists: keep the day reserved even if the log write fails
             const sp = (evidence && evidence.spike) || {};
             await _logClip({ stream_id: vod.stream_id || null, vod_id: vodId, start_time: start, title: title || 'Standout Moment', clip_id: clip.id, dedup: !!clip.deduplicated || undefined, desc: desc || '', speech, archival: archival || undefined, sig: _sceneSig(desc || title),
                 score: rated.score, visibility: wanted, bucket: rated.bucket, peak: Number(sp.peak) || 0, chatters: evidence.chatters == null ? undefined : evidence.chatters,
                 picked_by: evidence.picked_by || undefined, policy: VOD_POLICY, verified: verified ? verified.verdict : undefined });
+            // Counted only once Media confirms a ready, public clip: here for a clip ready at once (or whose clip.ready came
+            // before this log entry: Media is read again), else on clip.ready (ai-activity.js).
+            await aiActivity.settleAiCut({ clip, requested: visibility });
             console.log(`[AutoClip] VOD ${vodId} @${Math.round(offset)}s cut (${evidence.picked_by || 'signals'}) — score ${rated.score}, verdict ${wanted}${verified ? ` (check: ${verified.verdict})` : ''}, bucket ${rated.bucket}${cut.snapped ? ', on sentences' : ''}`);
         }
         return clip || null;
@@ -531,7 +737,7 @@ function stop() {
     require('./clip-evaluation').stop();
 }
 
-module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, VOD_POLICY } };
+module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, highlightMomentAt: _highlightMomentAt, highlightBucketFresh: _highlightBucketFresh, pendingHighlight: (streamId) => _pendingHighlights.get(String(streamId)) || null, clearPendingHighlight: (streamId) => _pendingHighlights.delete(String(streamId)), VOD_POLICY, BACKFILL_RUNS_KEPT, BACKFILL_RUNS_SETTING } };
 
 // CLI: force a historical backfill batch, e.g. `node server/ai/auto-clip-job.js --backfill --limit=4`
 if (require.main === module) {

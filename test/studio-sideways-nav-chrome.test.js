@@ -166,6 +166,17 @@ async function tap(page, sel) {
                 assert.ok(b.l >= 0 && b.r <= go.vw, `${at}: ${id} is inside the screen (${px(b)})`);
                 for (const [what, n] of go.nav) assert.ok(!overlap(b, n), `${at}: ${what} (${px(n)}) is not over ${id} (${px(b)})`);
             }
+            // The Go live page goes on building after it shows: the AI card (two reads, then 286 px above Go live), the
+            // styled selects, the ranges. The sweep measures the page's height once, so it waits for the finished page
+            // (a sweep of one still growing never scrolls to the controls at its new bottom).
+            let shape = null;
+            await h.eventually(async () => {
+                const now = await ready.evaluate(`JSON.stringify([!!document.querySelector('#gl-ai-intro:not([hidden]) #gl-ai-intro-title'),
+                    document.querySelectorAll('#page-broadcast select:not(.ov-sel-native)').length, document.documentElement.scrollHeight])`);
+                const [intro, plain] = JSON.parse(now), same = now === shape;
+                shape = now;
+                assert.ok(intro && plain === 0 && same, `${at}: the Go live page is built and has stopped changing (${now})`);
+            }, { timeout: 15000, every: 200 });
             const sweep = JSON.parse(await ready.evaluate(SWEEP, 30000));
             assert.ok(sweep.checked > 10, `${at}: the sweep saw the page's controls (${sweep.checked})`);
             assert.deepStrictEqual(sweep.never, [], `${at}: every control on the Go live page can be scrolled clear of the bars`);
