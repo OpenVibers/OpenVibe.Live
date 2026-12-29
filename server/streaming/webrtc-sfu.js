@@ -109,7 +109,7 @@ class WebRTCSFU extends EventEmitter {
         this.worker = plane;
         await this._adoptPlane(await plane.snapshot());
         this.ready = true;
-        console.log(`[WebRTC] media plane attached (worker PID ${plane.pid}, ${this.rooms.size} room(s) carried on)`);
+        console.log(`[WebRTC] media plane attached (release ${plane.release || 'unknown'}, worker PID ${plane.pid}, ${this.rooms.size} room(s) carried on)`);
     }
 
     /**
