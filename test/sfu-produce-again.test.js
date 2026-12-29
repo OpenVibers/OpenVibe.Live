@@ -8,6 +8,7 @@
 //     transport is up; dead ones from an earlier socket do not count);
 //   - a viewer that finds only dead producers makes the server ask the connected broadcaster, once a backoff step;
 //   - the server answers a page's ping (its socket check after a network change);
+//   - the media plane dying with the stream tells the studio at once that its send transport is gone (`gone`);
 //   - the page produces again itself: a failed transport, or one disconnected for 12 s, goes through _sfuProduceLost,
 //     which schedules _ensureSfuBroadcastReady, and only the stream's current transport can trigger it;
 //   - after a network change the page pings an open socket and replaces it if no pong comes in 5 s, gives the send
@@ -98,6 +99,15 @@ const server = require('../server/streaming/broadcast-server');
         assert.deepStrictEqual(broadcaster.sent.filter((m) => m.type === 'pong'), [{ type: 'pong', t: 42 }]);
         server.clients.delete(broadcaster);
 
+        // The media plane died with the stream (docs/media-plane.md): the studio is told at once that its send transport
+        // is gone, so it produces again now instead of answering "already producing" until its connection times out.
+        server._bindSfuEvents();
+        server.clients.set(broadcaster, client);
+        broadcaster.sent.length = 0;
+        sfu.emit('plane-lost', { roomIds: [`stream-${streamId}`, 'stream-9999'] });
+        assert.deepStrictEqual(broadcaster.sent, [{ type: 'sfu-produce-request', gone: true }], 'the plane lost: the studio is told its transport is gone, at once');
+        server.clients.delete(broadcaster);
+
         // Replaced by a new socket, or gone: nothing to ask on the old one.
         sfuRoom.producers.delete('v6c');
         before = asked();
@@ -124,6 +134,9 @@ const server = require('../server/streaming/broadcast-server');
     assert.ok(/_cleanupSfuProduce\(streamId\);/.test(lost) && /_ensureSfuBroadcastReady\(streamId, 'transport-lost'\)/.test(lost),
         'a lost transport is cleaned up and produced again');
     assert.ok(/Math\.min\(1000 \* 2 \*\* r\.n, 15000\)/.test(lost), 'retries back off from 1 s to 15 s');
+    assert.ok(/case 'sfu-produce-request':[^]*?_sfuProduceRequested\(streamId, msg\)/.test(page)
+        && /if \(msg\.gone && _sfuProduceStates\.has\(streamId\)\) return _sfuProduceLost\(streamId, 'gone on the server'\)/.test(page),
+        'told its transport is gone, the page lets it go and produces again');
     assert.ok(/if \(!getStreamState\(streamId\)\)/.test(lost), 'no retry after the stream ended');
     const handler = page.slice(page.indexOf("transport.on('connectionstatechange', (connState) => {"), page.indexOf("transport.on('connectionstatechange', (connState) => {") + 4200);
     assert.ok(/s\.transport === transport/.test(handler), "only the stream's current transport counts");

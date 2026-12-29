@@ -461,6 +461,9 @@ function _follow(streamId, entry) {
         if (mine) _capturing.delete(streamId);
         try { cleanup(); } catch { /* */ }
         if (!mine || entry.stopped) return;
+        // The media plane died with it (docs/media-plane.md): not its own failure, so the next tick starts it again at once,
+        // on Live's own worker.
+        if (ff.lost) { _retry.delete(streamId); return; }
         // ffmpeg ended by itself while the stream is live: pause before the next try when it did not last.
         const ran = Date.now() - entry.startedAt;
         const prev = _retry.get(streamId);

@@ -558,12 +558,27 @@ stream for it:
 - **A plane that dies with streams on it.** Their rooms go at once, and they come back as after a restart of Live,
   onto Live's own worker, within the usual reconnect times: the WHIP and WHEP sessions are dropped without ending the
   stream (the stream row, its number and start time stay, and its heartbeat gives the publisher time), so the
-  encoder's next offer lands on Live's worker; the player is told the source is gone and the studio is asked to
-  produce again; the plane's FFmpeg, relays and speech captures count as ended, so their restart rules run on Live's
-  worker; the recorder moves to the new producer as at a reconnect. Nothing waits for the plane.
+  encoder's next offer lands on Live's worker; the player is told the source is gone; the studio is told its send
+  transport is gone (`sfu-produce-request` with `gone`) and produces again at once (before, it answered "already
+  producing" until its own connection timed out: 18 s without a picture in the test); the plane's FFmpeg, relays and
+  speech captures count as ended, so their restart rules run on Live's worker, and a speech capture starts again at
+  the next tick with no pause (it did not fail by itself); the recorder moves to the new producer as at a reconnect.
+  Nothing waits for the plane.
+- The plane's own FFmpeg and relays must end with it, or the old FFmpeg keeps the destination's one publish slot. Under
+  systemd they do: its default `KillMode=control-group` ends the rest of the unit when the main process dies (an
+  FFmpeg whose input stopped ignores the SIGTERM and ends on the SIGKILL that follows). Keep that default in the unit.
 - `/api/ready` says `degraded` with the reason (above), and the journal says it once.
+- **Draining** (`LIVE_MEDIA_PLANE=drain`, The way back): if Live's own worker dies, the next new stream starts it again;
+  new streams never go back to the plane.
 
-So a stopped or failing plane unit costs the streams it held one reconnect, and nothing after that.
+So a stopped or failing plane unit costs the streams it held one reconnect, and nothing after that. The rehearsal's
+third act measures each part (below).
+
+`test/media-plane-away-chrome.test.js` checks the browser studio and the site's player in real Chrome: the studio runs
+`broadcast.js`'s own produce code and the player is `stream-player.js` itself. Both play on the plane, the plane is
+killed, the studio produces again on Live's own worker after 1.1 s, and the player plays it again after 2.0 to 2.7 s,
+both on ports in Live's half. The stream keeps its row and start time, and the streamer sees no message. Without `gone`,
+the same run took 18 s and 20 s.
 
 ## What still drops when Live restarts with the switch on
 
@@ -586,6 +601,9 @@ So a stopped or failing plane unit costs the streams it held one reconnect, and 
   earlier costs those streams one reconnect, onto Live's worker (above). Then
   `sudo systemctl disable --now openvibe-live-media`, and remove the line at the next Live deploy. That deploy, and
   every one while the line says `drain`, cuts the streams on Live's own worker, as with the switch off.
+  `test/media-plane-restart.test.js` runs this with processes: a WHIP stream on the plane, Live restarted with `drain`
+  (the stream goes on, longest gap 92 to 100 ms), a new stream on Live's own worker, the first stream ends
+  (`streams.plane` is 0), the plane is stopped, and the new stream goes on (longest gap 81 to 83 ms).
 - **Quick:** remove `LIVE_MEDIA_PLANE=1` (or set it empty) and restart Live when nobody is live
   (`ovhost deploy live --restart --wait-idle`). Live starts its own worker again: exactly today's path. Then
   `sudo systemctl disable --now openvibe-live-media`. Leaving the plane running does no harm, but it holds no streams.
@@ -617,6 +635,9 @@ changes nothing on the server.
   captured, and a thumbnail and an AI frame are taken.
 
 Then it stops its Live with SIGTERM, then SIGKILL (in turn, `--restarts` times), and starts it again each time.
+Then, as its third act, it kills the plane (SIGKILL) with everything running, and its FFmpeg and relays with it, as
+systemd does. Its publisher sends a new offer once its connection leaves `connected` (as an encoder does), and the
+studio page and player page do what Live asks of them.
 
 **What it prints.** First the settings it uses: the release, the port, `DATA_DIR`, the socket, the RTP ports, the
 fakes and the limits. No secret is printed: the plane's secret is made for the run and never shown. Then one line per
@@ -634,9 +655,10 @@ restart, then the table:
 | speech | the capture's FFmpeg pid | how late a 5 s segment came |
 | thumbnail | the still the plane holds | from Live's start until a grab that works began |
 
-A part is OK when it is the same before and after and its gap is at most 500 ms. The WHIP and WHEP sessions count
-as the same only if their DELETE still reaches them at the end. A thumbnail grab itself takes 5 to 7 s (ffmpeg's
-4 s probe), before a restart as after, so the rehearsal does not count that time as a gap.
+A part is OK when it is the same before and after and its gap is at most 500 ms. The WHIP and WHEP sessions count as the
+same only if Live still holds them after the restarts (a DELETE would reach them); the new ones of the third act get
+their DELETE at the end. A thumbnail grab itself takes 5 to 7 s (ffmpeg's 4 s probe), before a restart as after, so the
+rehearsal does not count that time as a gap.
 
 Exit codes:
 
@@ -645,6 +667,14 @@ Exit codes:
 - 2: it refused, or cannot run here (no Chrome, ffmpeg, mediasoup worker or PGlite). Then nothing was rehearsed.
 
 On this PC, with two restarts, it took 45 s, and every gap was 0 to 122 ms.
+
+Then a second table, for the plane killed: for each part, how long it was away (from the kill until it worked again)
+and where it is now. A part is OK when it came back within 30 s on Live's own worker: a WebRTC connection whose media
+port is in Live's half, an FFmpeg that Live started, and the rest because `/api/ready` counts every stream on Live's
+worker. On this PC, over three runs: the studio 0.1 s, the player page 1.6 s, the publisher 6.4 to 7.2 s and the
+viewer 6.6 to 8.5 s (the time Chrome takes to see a dead connection), the recording 6.7 to 7.6 s, the restream and
+speech 9.5 to 10.3 s, RobotStreamer 11.9 to 12.7 s (its 3 s restart rule after the publisher), and the thumbnail at
+the first grab after that (the same, an upper bound). The two tables take about 75 s together.
 
 **What it refuses**, before it makes anything:
 
@@ -689,8 +719,8 @@ The test is `test/media-plane-rehearsal.test.js`:
 - the refusals (production's database, another database, production's ports, a port in use, a relative `TMPDIR`
   and one in the release or in production, each before it makes anything);
 - the guard: TCP and UDP to a port on 127.0.0.1 that is not the run's, or past 127.0.0.1, are refused;
-- a full run with two restarts, whose table is all OK, which leaves no process and no directory, and whose logs
-  `--keep-logs` keeps;
+- a full run with two restarts, whose table is all OK, then the plane killed, whose second table has every part back
+  on Live's own worker; it leaves no process and no directory, and `--keep-logs` keeps its logs;
 - a run killed with SIGKILL while its 14 processes ran, which leaves nothing either.
 
 ## Steps
@@ -711,7 +741,8 @@ The test is `test/media-plane-rehearsal.test.js`:
    releases, and the review fixes of step 3b; the rehearsal (above), the script an operator runs against a second Live
    on another port of the same server; with the switch on and no plane, Live falls back to its own worker for new
    streams and says so in `/api/ready` (When the plane is away), and `LIVE_MEDIA_PLANE=drain` turns it off while
-   streams run (The way back).
+   streams run (The way back); the studio produces again at once when the plane dies, checked in real Chrome with the
+   studio's and the player's own code; `drain` with processes; and the rehearsal's third act, the plane killed.
 6. **`ovhost`**: installs the plane unit and drop-in, keeps the pinned release from pruning, and
    `ovhost restart live-media --wait-idle`. Then the 45-minute stopgap can go for streams the plane carries.
 

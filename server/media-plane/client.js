@@ -284,7 +284,8 @@ class Plane extends EventEmitter {
         this.emit('died');
         // A plane that died took its FFmpeg and relays with it: each ends now, so its restart rules run on Live's own
         // worker at once instead of waiting for a plane that may not come back.
-        for (const o of objects) if (o instanceof RemoteProcess) o._exit(null, 'SIGKILL');
+        // `lost`: it ended with the plane, not by itself (stream-audio.js starts a speech capture again without a pause).
+        for (const o of objects) if (o instanceof RemoteProcess) { o.lost = true; o._exit(null, 'SIGKILL'); }
     }
 
     /**

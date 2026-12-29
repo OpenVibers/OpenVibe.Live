@@ -11,7 +11,9 @@
  * PGlite database, a fake Media, a fake restream destination and a fake RobotStreamer. Headless Chrome publishes a
  * picture and a tone and watches it; a studio page and a player page do the same over /ws/broadcast. Live is stopped
  * with SIGTERM and SIGKILL in turn and started again, and a table says, for each part, whether it is the same before
- * and after and its longest gap. Exit 0 when every part is OK, 1 when one is not, 2 when it refused or cannot run here.
+ * and after and its longest gap. Then the plane is killed with everything running, and a second table says how long
+ * each part was away and whether it came back on Live's own worker. Exit 0 when every part of both is OK, 1 when one
+ * is not, 2 when it refused or cannot run here.
  *
  * It reads no env file, names no database it did not make, binds RTP only in a range clear of production's and free,
  * lets nothing in it connect anywhere but its own ports on 127.0.0.1, makes its directory only in an absolute TMPDIR
@@ -33,6 +35,7 @@ const LIMIT_MS = 500, MAX_MS = 5 * 60 * 1000, MAX_BYTES = 1.5 * 1024 ** 3;
 const TAKEN = [['production\'s HTTP port', 3000, 3000], ['production\'s RTP range', 10000, 10100],
     ['Media\'s RTP ingest', 12000, 12199], ['the held stills', 27100, 27399]];
 const PARTS = ['publisher', 'viewer', 'player page', 'studio', 'recording', 'ffmpeg restream', 'RobotStreamer', 'speech', 'thumbnail'];
+const BACK_MS = 30000;   // the third act: how long a part may take to come back on Live's own worker
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hex = (n) => crypto.randomBytes(n).toString('hex');
 
@@ -216,6 +219,13 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer().l
 const pidsWith = (text, comm) => fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).filter((pid) => {
     try { return (!comm || fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === comm) && fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(text); } catch { return false; }
 }).map(Number);
+const parentOf = (pid) => { try { return Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop().split(' ')[1]); } catch { return null; } };
+// The processes under `pid` (its children, theirs, …).
+function under(pid) {
+    const all = fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).map(Number), out = [];
+    for (let more = [pid]; more.length;) { const next = all.filter((p) => more.includes(parentOf(p))); out.push(...next); more = next; }
+    return out;
+}
 
 async function rehearse(opts, tmp, run, closers, say) {
     const harness = require('openvibe-shared/browser-harness');
@@ -224,6 +234,8 @@ async function rehearse(opts, tmp, run, closers, say) {
     const { fakeDestination, askPlane } = require('../test/helpers/media-plane-restream');
     const { fakeRobotStreamer } = require('../test/helpers/fake-robotstreamer');
     const [lo, hi] = opts.ports, mid = lo + Math.floor((hi - lo + 1) / 2);
+    // The plane's half of its range and Live's own worker's (config.mediasoup.splitPorts()).
+    const half = Math.floor((lo + mid - 1) / 2), onOwn = (port) => port > half && port < mid;
     const logs = path.join(tmp, 'logs');
     fs.mkdirSync(path.join(tmp, 'tmp'));
     process.env.TMPDIR = path.join(tmp, 'tmp');   // Chrome's own files too
@@ -244,7 +256,7 @@ async function rehearse(opts, tmp, run, closers, say) {
     say(`release    ${REPO}`);
     say(`Live       ${origin}, DATA_DIR ${env.DATA_DIR}, database: embedded PGlite made now (no DATABASE_URL)`);
     say(`plane      socket ${env.LIVE_MEDIA_PLANE_SOCKET}, secret: 64 random hex characters made now (not shown)`);
-    say(`RTP ports  plane ${lo}-${mid - 1}, fake RobotStreamer ${mid}-${hi} (free; clear of ${TAKEN.map(([, a, b]) => `${a}-${b}`).join(', ')})`);
+    say(`RTP ports  plane ${lo}-${half}, Live's own worker ${half + 1}-${mid - 1}, fake RobotStreamer ${mid}-${hi} (free; clear of ${TAKEN.map(([, a, b]) => `${a}-${b}`).join(', ')})`);
     say(`fakes      Media ${media.url}, restream destination ${dest.url}, RobotStreamer ${rs.origin}`);
     say(`outside    no env file read; nothing connects anywhere but ports ${env.OV_REHEARSAL_PORTS} on 127.0.0.1; limits: nice ${os.getPriority()}, 1.5 GB, 5 minutes`);
 
@@ -282,7 +294,7 @@ async function rehearse(opts, tmp, run, closers, say) {
     // While no Live is attached: the transport the plane holds for the stream's stills (its id and tag only).
     const heldStill = async () => (await askPlane(env)).list.filter((o) => o.t === 'transport' && o.appData && o.appData.still).map((o) => o.id).join(' ');
     await page.goto(pages.url, { maxMs: 5000 });
-    const { whip, whep } = await page.evaluate(`__go(${J(origin)}, ${J(agentId)}, ${J(ticket)}, ${vp8}, true)`, 40000);
+    let { whip, whep } = await page.evaluate(`__go(${J(origin)}, ${J(agentId)}, ${J(ticket)}, ${vp8}, true)`, 40000);
     await studioPage.goto(`${pages.url}broadcast`, { maxMs: 5000 });
     await studioPage.evaluate('new Promise((r) => { const t = setInterval(() => { if (window.__player) { clearInterval(t); r(true); } }, 20); })', 10000);
     const studio = await studioPage.evaluate(`__studio(${J(origin)}, ${seeded.streamId}, ${J(seeded.token)})`, 30000);
@@ -333,25 +345,106 @@ async function rehearse(opts, tmp, run, closers, say) {
     if (media0.vods !== 1 || media0.stops !== 0) bad.recording.push(`${media0.vods} VOD(s), finished ${media0.stops} time(s)`);
     if (dest0.connections !== 1) bad['ffmpeg restream'].push(`${dest0.connections} publishers at the destination`);
     if (rs0.connections !== 1) bad.RobotStreamer.push(`${rs0.connections} sockets to RobotStreamer`);
-    const delWhep = (await fetch(new URL(whep, origin), { method: 'DELETE' })).status;
-    const delWhip = (await fetch(new URL(whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${ticket}` } })).status;
-    const after = { publisher: delWhip === 200 ? before.publisher : `gone (${delWhip})`, viewer: delWhep === 200 ? before.viewer : `gone (${delWhep})`,
+    // Live still holds both sessions (a DELETE would reach them; the third act's own get one at the end).
+    const held = (id) => (end.sessions.includes(id) ? id : 'gone');
+    const after = { publisher: held(before.publisher), viewer: held(before.viewer),
         'player page': last.b.consumerId, studio: last.b.producerId, recording: end.recording,
         'ffmpeg restream': end.restreams.map((r) => r.pid).join(' '), RobotStreamer: rs0.producers.join(' '),
         speech: pidsWith(speech.spool, 'ffmpeg').join(' '), thumbnail: last.held };
-    const refused = [planeLog, ...Array.from({ length: starts }, (_, k) => fs.readFileSync(path.join(logs, `live-${k}.log`), 'utf8'))]
-        .join('').split('\n').filter((l) => l.startsWith('[rehearsal] refused')).length;
-    if (refused) say(`outside    ${refused} connection(s) past the run's own ports refused (see the logs)`);
-    return PARTS.map((p) => {
+    const rows = PARTS.map((p) => {
         const same = before[p] && before[p] === after[p];
         const why = [...(same ? [] : ['not the same']), ...bad[p], ...(gap[p] > LIMIT_MS ? ['over 500 ms'] : [])];
         return { part: p, before: String(before[p] || '-'), after: String(after[p] || '-'), gap: gap[p] === Infinity ? 'lost' : `${Math.round(gap[p])} ms`,
             result: why.length ? why.join(', ') : 'OK, under 500 ms' };
     });
+
+    // The third act: the plane is killed with everything running (docs/media-plane.md, When the plane is away). Each part
+    // comes back on Live's own worker: the WHIP publisher with a new offer once its connection leaves 'connected' (as an
+    // encoder does), the studio when Live says its transport is gone, the player when its source is, and the rest by
+    // Live's own restart rules. For each: how long it was away, and where it is now.
+    const p0 = await page.evaluate('__now()'), s0 = await studioPage.evaluate('__now()');
+    const planeKids = under(plane.pid);
+    await new Promise((resolve) => { plane.once('exit', resolve); plane.kill('SIGKILL'); });
+    const t0 = Date.now();
+    // Its FFmpeg and relays go with it, as systemd ends the rest of a unit whose main process died (KillMode=control-group;
+    // an FFmpeg whose input stopped does not end on its SIGTERM, only on the SIGKILL that follows).
+    for (const pid of planeKids) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+    say(`plane      killed (SIGKILL) with everything running; its ${planeKids.length} FFmpeg and relay process(es) ended with it, as under systemd`);
+    const away = Object.fromEntries(PARTS.map((p) => [p, Infinity])), where = {}, bad3 = Object.fromEntries(PARTS.map((p) => [p, []]));
+    const since = () => Date.now() - t0;
+    const sdpPort = (sdp) => Number((/a=candidate:\S+ \d+ udp \d+ \S+ (\d+)/i.exec(sdp || '') || [])[1]);
+    const oldPid = { restream: before['ffmpeg restream'], speech: before.speech };
+    const oldProducers = before.RobotStreamer.split(' ');
+    const publisher = (async () => {
+        for (let i = 0; i < BACK_MS / 100 && await page.evaluate('__pub.connectionState') === 'connected'; i++) await sleep(100);
+        await page.evaluate('__pub.close(); __view.close(); true');
+        ({ whip, whep } = await page.evaluate(`__go(${J(origin)}, ${J(agentId)}, ${J(ticket)}, ${vp8}, true)`, 40000));
+        away.publisher = since();
+        where.publisher = sdpPort(await page.evaluate('__pub.remoteDescription.sdp'));
+        where.viewer = sdpPort(await page.evaluate('__view.remoteDescription.sdp'));
+    })().catch((err) => bad3.publisher.push(`no new offer: ${err.message}`));
+    let newPusher = null, newRsAt = null;
+    for (let i = 0; i < BACK_MS / 100 && PARTS.some((p) => p !== 'thumbnail' && away[p] === Infinity); i++) {
+        await sleep(100);
+        if (i % 20 === 19) await post('speech').catch(() => {});   // the timeline job's tick, every 2 s
+        if (away.viewer === Infinity && away.publisher !== Infinity) {
+            const first = await page.evaluate('(() => { const s = window.__samples || []; const k = s.findIndex((x) => x[1] > 0); return k >= 0 ? s[k][0] : null; })()');
+            if (first != null) away.viewer = Math.round(first - p0);
+        }
+        const st = await studioPage.evaluate('({ studio: __b.studio.again[0] || null, player: __b.player.again[0] || null })');
+        if (away.studio === Infinity && st.studio) away.studio = Math.round(st.studio - s0);
+        if (away['player page'] === Infinity && st.player) {
+            const b = await studioPage.evaluate(`__breport(${st.player})`);
+            if (b.frames > 0) away['player page'] = Math.round(st.player - s0);
+        }
+        if (away.recording === Infinity && media.report(t0 + 200).packets > 5) away.recording = since();
+        if (!newPusher) {
+            const pid = dest.pushers().find((x) => String(x) !== oldPid.restream);
+            if (pid) newPusher = { pid, at: Date.now(), parent: parentOf(pid) };
+        }
+        if (away['ffmpeg restream'] === Infinity && newPusher && dest.report(newPusher.at).chunks > 5) away['ffmpeg restream'] = since();
+        if (!newRsAt && rs.report(0).producers.some((id) => !oldProducers.includes(id))) newRsAt = Date.now();
+        if (away.RobotStreamer === Infinity && newRsAt && rs.report(newRsAt).packets > 5) away.RobotStreamer = since();
+        if (away.speech === Infinity && pidsWith(speech.spool, 'ffmpeg').some((pid) => String(pid) !== oldPid.speech)
+            && fs.readdirSync(speech.spool).some((f) => { try { return fs.statSync(path.join(speech.spool, f)).mtimeMs > t0 + 200; } catch { return false; } })) away.speech = since();
+    }
+    await publisher;
+    const grabbedAt = since(), grabbed3 = await grab();
+    away.thumbnail = grabbedAt + grabbed3.wait;
+    const ready = await (await fetch(`${origin}/api/ready`)).json(), plane3 = ready.checks.media_plane.detail || {};
+    const allOwn = plane3.attached === false && plane3.streams && plane3.streams.plane === 0 && plane3.streams.live >= 1;
+    const ownProcess = (pids) => pids.length > 0 && pids.every((pid) => parentOf(pid) === live.child.pid);
+    const pageLog = await studioPage.evaluate('__b.log.slice(-2).join("; ")');
+    if (pageLog) bad3.studio.push(pageLog);
+    where.studio = (await studioPage.evaluate('__ports("studio")'))[0];
+    where['player page'] = (await studioPage.evaluate('__ports("player")'))[0];
+    const own = { publisher: onOwn(where.publisher), viewer: onOwn(where.viewer), studio: onOwn(where.studio), 'player page': onOwn(where['player page']),
+        recording: allOwn, RobotStreamer: allOwn, thumbnail: allOwn && grabbed3.wait !== Infinity,
+        'ffmpeg restream': !!newPusher && newPusher.parent === live.child.pid,
+        speech: ownProcess(pidsWith(speech.spool, 'ffmpeg').filter((pid) => String(pid) !== oldPid.speech)) };
+    const now3 = await state();
+    if (!now3.stream || now3.stream.id !== was.stream.id || now3.stream.startedAt !== was.stream.startedAt) bad3.publisher.push('not the same stream');
+    if (!allOwn) bad3.recording.push(`ready says ${JSON.stringify(plane3.streams || null)}`);
+    const delWhep = (await fetch(new URL(whep, origin), { method: 'DELETE' })).status;
+    const delWhip = (await fetch(new URL(whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${ticket}` } })).status;
+    if (delWhip !== 200) bad3.publisher.push(`its DELETE got ${delWhip}`);
+    if (delWhep !== 200) bad3.viewer.push(`its DELETE got ${delWhep}`);
+    say(`back       every part asked again; /api/ready: media_plane ${plane3.attached ? 'attached' : `away (${plane3.reason})`}, streams ${JSON.stringify(plane3.streams || null)}`);
+    const killed = PARTS.map((p) => {
+        const back = away[p] !== Infinity && away[p] <= BACK_MS;
+        const why = [...(back ? [] : [`not back within ${BACK_MS / 1000} s`]), ...(own[p] ? [] : ['not on Live\'s own worker']), ...bad3[p]];
+        return { part: p, away: back ? `${Math.round(away[p])} ms` : 'lost', on: own[p] ? 'Live\'s own worker' : '?',
+            result: why.length ? why.join(', ') : 'OK, back on Live\'s own worker' };
+    });
+
+    const refused = [planeLog, ...Array.from({ length: starts }, (_, k) => fs.readFileSync(path.join(logs, `live-${k}.log`), 'utf8'))]
+        .join('').split('\n').filter((l) => l.startsWith('[rehearsal] refused')).length;
+    if (refused) say(`outside    ${refused} connection(s) past the run's own ports refused (see the logs)`);
+    return { rows, killed };
 }
 
-function table(rows) {
-    const cols = ['part', 'before', 'after', 'gap', 'result'], head = { part: 'part', before: 'before', after: 'after', gap: 'longest gap', result: 'result' };
+function table(rows, head = { part: 'part', before: 'before', after: 'after', gap: 'longest gap', result: 'result' }) {
+    const cols = Object.keys(head);
     const cut = (s) => (s.length > 24 ? `${s.slice(0, 21)}...` : s);
     const width = cols.map((c) => Math.max(...[head, ...rows].map((r) => cut(r[c]).length)));
     return [head, ...rows].map((r) => cols.map((c, k) => (k === cols.length - 1 ? r[c] : cut(r[c]).padEnd(width[k]))).join('  ')).join('\n');
@@ -399,9 +492,10 @@ async function main(argv) {
     }
     let code;
     try {
-        const rows = await rehearse(opts, tmp, run, closers, say);
-        say(`\n${table(rows)}\n`);
-        code = rows.every((r) => r.result.startsWith('OK')) ? 0 : 1;
+        const { rows, killed } = await rehearse(opts, tmp, run, closers, say);
+        say(`\nLive restarted ${opts.restarts} time(s):\n${table(rows)}\n`);
+        say(`The plane killed:\n${table(killed, { part: 'part', away: 'away', on: 'now on', result: 'result' })}\n`);
+        code = [...rows, ...killed].every((r) => r.result.startsWith('OK')) ? 0 : 1;
         say(code === 0 ? 'every part is OK' : 'not every part is OK');
     } catch (err) {
         if (!finishing) say(`${err.refused ? 'refused' : 'failed'}: ${err.message}`);

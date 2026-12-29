@@ -146,7 +146,10 @@ class WebRTCSFU extends EventEmitter {
         return this._localStarting;
     }
 
-    /** Live's own worker died under the switch: its rooms close as today's worker death closes them. */
+    /**
+     * Live's own worker died under the switch: its rooms close as today's worker death closes them. Draining, the next
+     * new stream starts it again (getOrCreateRoom), so new streams never go back to the plane meanwhile.
+     */
     _localDied(worker) {
         if (this.local !== worker) return;
         console.error('[WebRTC] Live\'s own mediasoup worker died');
@@ -162,7 +165,9 @@ class WebRTCSFU extends EventEmitter {
     /** The plane is attached and Live's own worker holds no stream any more: it stops. */
     _retireLocal() {
         const w = this.local;
-        if (!w || this._closed || this.worker === w || mediaPlane.draining() || [...this.rooms.values()].some((r) => r.local)) return;
+        // A room still opening on it (a stream that began just before the attach) keeps it too: it is local once made.
+        if (!w || this._closed || this.worker === w || mediaPlane.draining() || this._localOpening
+            || [...this.rooms.values()].some((r) => r.local)) return;
         this.local = null;
         w.close();
         console.log('[WebRTC] Live\'s own mediasoup worker stopped: every stream is on the media plane');
@@ -493,19 +498,26 @@ class WebRTCSFU extends EventEmitter {
         if (!this._roomsOpening) this._roomsOpening = new Map();
         if (this._roomsOpening.has(roomId)) return this._roomsOpening.get(roomId);
         const opening = (async () => {
-            // Draining (LIVE_MEDIA_PLANE=drain): a new stream goes to Live's own worker even with the plane attached.
-            const worker = mediaPlane.draining() && this.local ? this.local : this.worker;
-            const router = await worker.createRouter({
-                mediaCodecs: config.mediasoup.mediaCodecs,
-                appData: { roomId },   // a media plane names the room to the next Live (docs/media-plane.md)
-            });
+            // Draining (LIVE_MEDIA_PLANE=drain): a new stream goes to Live's own worker even with the plane attached,
+            // started again if it died; the plane only when it cannot start.
+            const worker = (mediaPlane.draining() && (this.local || await this._startLocal())) || this.worker;
+            const own = !!worker && worker === this.local;
+            if (own) this._localOpening = (this._localOpening || 0) + 1;   // _retireLocal waits for it
+            try {
+                const router = await worker.createRouter({
+                    mediaCodecs: config.mediasoup.mediaCodecs,
+                    appData: { roomId },   // a media plane names the room to the next Live (docs/media-plane.md)
+                });
 
-            const room = this._newRoom(router);
-            if (worker === this.local) room.local = true;   // made while the plane was away: it stays here until it ends
+                const room = this._newRoom(router);
+                if (own) room.local = true;   // made on Live's own worker: it stays there until it ends
 
-            this.rooms.set(roomId, room);
-            console.log(`[WebRTC] Room created: ${roomId}`);
-            return room;
+                this.rooms.set(roomId, room);
+                console.log(`[WebRTC] Room created: ${roomId}`);
+                return room;
+            } finally {
+                if (own) { this._localOpening--; this._retireLocal(); }
+            }
         })();
         this._roomsOpening.set(roomId, opening);
         try { return await opening; } finally { this._roomsOpening.delete(roomId); }

@@ -15,13 +15,23 @@ const freePort = () => new Promise((resolve) => {
 // A restream destination: an RTMP ingest (ffmpeg -listen) that takes only its key, behind a proxy that notes when the
 // restream's data arrives and how many publishers connect.
 async function fakeDestination(key) {
-    const inner = await freePort(), outer = await freePort();
-    const ingest = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-listen', '1', '-i', `rtmp://127.0.0.1:${inner}/app/${key}`,
+    let inner = await freePort();
+    const outer = await freePort();
+    // One publisher at a time, as an RTMP ingest takes one per key: once it ends, the next publisher gets a new one.
+    const listen = () => spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-listen', '1', '-i', `rtmp://127.0.0.1:${inner}/app/${key}`,
         '-c', 'copy', '-f', 'null', '-'], { stdio: 'ignore' });
+    const ingests = [listen()];
     const at = [], sockets = [];
     let connections = 0;
-    const server = net.createServer((c) => {
+    const server = net.createServer(async (c) => {
         connections++;
+        const ingest = ingests[ingests.length - 1];
+        if (ingest.exitCode !== null || ingest.signalCode !== null) {
+            c.pause();
+            inner = await freePort();
+            ingests.push(listen());
+            await sleep(300);
+        }
         const up = net.connect(inner, '127.0.0.1');
         sockets.push(c, up);
         c.on('data', () => at.push(Date.now()));
@@ -43,7 +53,7 @@ async function fakeDestination(key) {
         pushers: () => fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).filter((pid) => {
             try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(mark); } catch { return false; }
         }).map(Number),
-        close() { for (const c of sockets) c.destroy(); server.close(); ingest.kill('SIGKILL'); },
+        close() { for (const c of sockets) c.destroy(); server.close(); for (const i of ingests) i.kill('SIGKILL'); },
     };
 }
 

@@ -14,7 +14,8 @@
  * Step 5: /fixture/stills/:id grabs a live thumbnail and an AI frame of the agent stream, /fixture/speech/:id starts its
  * speech capture (what the timeline job's tick does), and SIGTERM stops the captures as the shutdown does.
  * The plane away (docs/media-plane.md): with SEED_TWO=1, SEED also makes user n+1 a second agent stream (`second`), and
- * /api/ready is server/index.js's readiness with its sfu and media_plane checks.
+ * /api/ready is server/index.js's readiness with its sfu and media_plane checks. /fixture/state lists the WHIP and WHEP
+ * sessions Live holds (scripts/media-plane-rehearsal.js checks them without ending the stream).
  */
 process.env.NODE_ENV = 'test';
 const express = require('express');
@@ -94,6 +95,8 @@ async function main() {
         res.json({
             state: agent && agent.state, live: !!live, sfuReady: sfu.ready,
             publishing: !!(live && whip.hasActiveSessionsForStream(live.id)), viewers: live ? whep.countForStream(live.id) : 0,
+            // The WHIP and WHEP sessions Live holds (their resource ids): a DELETE to one of them would reach it.
+            sessions: [...whip.sessions.keys(), ...whep.sessions.keys()],
             stream: live && { id: live.id, startedAt: String(live.started_at),
                 rows: Number((await db.get('SELECT COUNT(*) AS n FROM streams WHERE managed_stream_id = ?', [agent.managed_stream_id])).n) },
             recording: live && recorder.getActiveRecording(live.id) ? recorder.getActiveRecording(live.id).vodId : null,

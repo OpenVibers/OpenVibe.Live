@@ -253,9 +253,16 @@ class BroadcastServer extends EventEmitter {
             if (m) this._onStudioSendTransportDown(parseInt(m[1], 10), peerId, transportId, iceState);
         });
 
-        // The media plane died with these streams (docs/media-plane.md): each studio produces again, on Live's own worker.
+        // The media plane died with these streams (docs/media-plane.md): each studio produces again at once, on Live's own
+        // worker (`gone`: its send transport went with the plane; a page from before that ignores it is asked by the backoff).
         webrtcSFU.on('plane-lost', ({ roomIds }) => {
-            for (const roomId of roomIds) { const m = /^stream-(\d+)$/.exec(roomId); if (m) this._askStaleBroadcaster(Number(m[1])); }
+            for (const roomId of roomIds) {
+                const m = /^stream-(\d+)$/.exec(roomId);
+                if (!m) continue;
+                const bws = this.rooms.get(Number(m[1]))?.broadcaster;
+                if (bws && bws.readyState === WebSocket.OPEN && this.clients.get(bws)?.role === 'broadcaster') this.safeSend(bws, { type: 'sfu-produce-request', gone: true });
+                this._askStaleBroadcaster(Number(m[1]));
+            }
         });
 
         // When a WHIP producer is removed (ICE timeout / DELETE), notify active SFU viewers
