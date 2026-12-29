@@ -43,21 +43,52 @@ function confirmed(current, labels) {
 
 // What the AI sees in the frame notes and hears in the transcript. Narrow on purpose: a label is a suggestion for
 // the creator, not a verdict, and it never touches the content itself.
-const NUDITY = /\b(?:nude|naked|nudity|topless|undressed|bare\s+(?:chest|breasts?|bottom)|explicit(?:ly)?\s+(?:adult|sexual)|sexual\s+(?:acts?|content|activity|material)|porn(?:o|ography|ographic)?|erotic\w*|genitals?|masturbat\w*|intercourse)\b/i;
+//
+// Nudity and 18+ come from the PICTURE alone (the owner, 2026-12-28: "I think this got falsely marked as nudity"). A word that
+// was said is not on the screen, and the speech is only what a machine heard: "What up, dude?" came back as "What up nude?" and
+// put a GTA stream behind the age question. Of the seven sessions that ever got the label, five had it from one spoken word and
+// one from the logo of a show called Naked Science.
+const BODY = /\b(?:nude|naked|nudity|topless|undressed|bare\s+(?:breasts?|bottom))\b/i;
+const SEX = /\b(?:explicit(?:ly)?\s+(?:adult|sexual)|sexual\s+(?:acts?|content|activity|material)|porn(?:o|ography|ographic)?|erotic\w*|genitals?|masturbat\w*|intercourse)\b/i;
+// The word without a body: names, sayings, colours.
+const NO_BODY = /\bnaked\s+(?:science|eye|and\s+afraid|attraction|juice|gun|wines?|mole[\s-]rats?|flames?|bulbs?|wires?|truth)\b|\bnude\s+(?:colou?r(?:ed|s)?|lipsticks?|tone[ds]?|tones|shade[ds]?|shades|palettes?|heels|make-?up)\b/gi;
+// "no nudity", "nothing explicit or naked": the note says that it is not there.
+const DENIED = /\b(?:no|not|without|never|nothing|none|isn['’]t|aren['’]t|free\s+of|lacks?)\b[^.;:]{0,40}$/i;
+// A made-up body (a game's character, a statue, a drawing) is nudity to whoever asked not to see it, and no reason to ask for an age.
+const MADE_UP = '(?:npcs?|characters?|avatars?|player\\s+models?|statues?|sculptures?|paintings?|drawings?|cartoons?|figures?|figurines?|dolls?|mannequins?|models?\\s+in\\s+(?:the\\s+)?game)';
+const MADE_UP_BODY = new RegExp(`(?:naked|nude|topless|undressed)\\s+(?:[\\w-]+\\s+){0,3}${MADE_UP}\\b|\\b${MADE_UP}\\s+(?:[\\w-]+\\s+){0,4}(?:naked|nude|topless|undressed)\\b`, 'i');
+
+/** The picture's part of a note: a stored one goes on with what was heard ("... — heard: ..."). */
+const pictureOf = (description) => String(description || '').split(/\s*[—–-]\s*heard:/i)[0];
+/** What a picture's note says of bodies: { nudity, adult } (adult = 18+ goes with it). */
+function bodiesIn(scene) {
+    const out = { nudity: false, adult: false };
+    for (const sentence of scene.replace(NO_BODY, ' ').split(/(?<=[.!?;])\s+/)) {
+        for (const [re, sex] of [[BODY, false], [SEX, true]]) {
+            const m = re.exec(sentence);
+            if (!m || DENIED.test(sentence.slice(0, m.index))) continue;
+            out.nudity = true;
+            if (sex || !MADE_UP_BODY.test(sentence)) out.adult = true;
+        }
+    }
+    return out;
+}
 const GRAPHIC = /\b(?:blood(?:y|ied)?|gore|gory|graphic\s+(?:violence|injury)|severe\s+injur\w*|dead\s+body|corpse|mutilat\w*|dismember\w*)\b/i;
 const FLASHING = /\b(?:strobe[sd]?|strobing|flashing\s+lights?|seizure\s+warning|epilep\w*)\b/i;
 const LANGUAGE = /\b(?:fuck\w*|shit(?:ty|s|ting)?|bitch\w*|cunts?|assholes?|bastards?|dick(?:s|head)?|puss(?:y|ies)|cock(?:s|sucker)?)\b/i;
 
 /**
- * What the AI suggests from one frame's notes and the transcript it heard: nudity from the scene (and 18+ with it),
- * graphic violence and flashing lights from the scene, strong language from what was said. Spoilers cannot be
- * guessed from a frame, so they are never suggested. Order follows the label list.
+ * What the AI suggests from one frame's notes and the transcript it heard: nudity from the scene only (and 18+ with it,
+ * unless the body is a game's or a statue's), graphic violence and flashing lights from the scene, strong language from
+ * what was said. Spoilers cannot be guessed from a frame, so they are never suggested. Order follows the label list.
  */
 function suggestFrom({ description, transcript } = {}) {
-    const scene = String(description || '');
+    const scene = pictureOf(description);
     const heard = String(transcript || '');
     const found = new Set();
-    if (NUDITY.test(scene) || NUDITY.test(heard)) { found.add('nudity'); found.add('18+'); }
+    const bodies = bodiesIn(scene);
+    if (bodies.nudity) found.add('nudity');
+    if (bodies.adult) found.add('18+');
     if (LANGUAGE.test(heard)) found.add('language');
     if (GRAPHIC.test(scene)) found.add('graphic');
     if (FLASHING.test(scene)) found.add('flashing');

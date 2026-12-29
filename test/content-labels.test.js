@@ -54,6 +54,27 @@ console.warn = () => {};
         assert.deepStrictEqual(suggestFrom({ description: 'A player wins a round in Fortnite', transcript: 'nice shot' }), []);
         ok('the suggester reads the scene and the transcript, never a spoiler');
 
+        // Nudity comes from the picture alone (the owner, 12-28). The first four are the real cases: a misheard "dude" in a GTA
+        // stream, a spoken word, a show's logo, a game's character.
+        const say = (description, transcript) => suggestFrom({ description, transcript }).filter((l) => l !== 'language').join(' ');
+        for (const [description, transcript, want] of [
+            ['GTA V roleplay scene.', "Oh, what's up dude? What up nude? Oh, hold on.", ''],
+            ['The streamer talks to the camera at a desk.', 'he was naked, like, porn, whatever', ''],
+            ['an aquarium setup with rocks, moss, and a jar inside the tank, plus a Naked Science blue overlay', '', ''],
+            ['The streamer, playing as a sheriff, is standing face-to-face with a naked NPC in a snowy game environment.', '', 'nudity'],
+            ['GTA V roleplay scene. — heard: "What up nude?"', '', ''],
+            ['A man plays guitar. There is no nudity or sexual content in the frame.', '', ''],
+            ['Two people sit on a couch, not naked, laughing.', '', ''],
+            ['The streamer paints a wall in nude tones.', '', ''],
+            ['A museum hall with a marble statue that is nude.', '', 'nudity'],
+            ['A shirtless man lifts weights, bare chest to the camera.', '', ''],
+            ['A nude woman stands in front of the camera.', '', 'nudity 18+'],
+            ['The streamer sits naked beside a screen with a video game character.', '', 'nudity 18+'],
+            ['No nudity in the first window. The second window shows a naked man.', '', 'nudity 18+'],
+            ['The browser shows pornographic content.', '', 'nudity 18+'],
+        ]) assert.strictEqual(say(description, transcript), want, `${description} / ${transcript}`);
+        ok('nudity and 18+ come from the picture: never from speech, a name, a denial; a game body asks nobody for an age');
+
         // Two slots: one plain, one labelled 18+. Their live sessions carry the labels.
         const plain = await makeSlot('plain', ['language']);
         const adult = await makeSlot('adult', ['18+']);
