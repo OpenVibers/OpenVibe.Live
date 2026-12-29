@@ -5,7 +5,8 @@
 //   - in download mode, many polls run one download for it;
 //   - an extraction that fails falls back to one download, which a direct call for it joins;
 //   - once a run has settled, the next one for the request can start (nothing is left held);
-//   - a request that can no longer play (skipped) starts nothing, whatever its old download status says.
+//   - a request that can no longer play (skipped, played) or is held out of the queue while its charge is not settled
+//     starts nothing, whatever its old download status says.
 //   node --import ./test/helpers/pg-preload.mjs test/media-stream-url-once.test.js
 const assert = require('node:assert/strict');
 const express = require('express');
@@ -108,9 +109,14 @@ const tick = () => new Promise((r) => setTimeout(r, 20));
         extracts = 0; downloads = 0;
         await add(13, 'skipped', 'extracting');
         await add(14, 'played', null);
-        for (let i = 0; i < 3; i++) { await poll(13); await poll(14); }
+        // A paid request whose charge is still running or could not be confirmed is held out of the queue as 'failed'.
+        await add(15, 'failed', null);
+        await db.updateMediaRequest(15, { charge_state: 'charging' });
+        await add(16, 'failed', null);
+        await db.updateMediaRequest(16, { charge_state: 'unknown' });
+        for (let i = 0; i < 3; i++) { for (const id of [13, 14, 15, 16]) await poll(id); }
         await tick();
-        assert.equal(extracts + downloads, 0, 'a skipped or played request starts no extraction');
+        assert.equal(extracts + downloads, 0, 'a skipped or played request, or one whose charge is not settled, starts no extraction');
     } finally {
         server.close();
     }
