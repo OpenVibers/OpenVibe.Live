@@ -4976,7 +4976,7 @@ function _wsRenderSlotRsCard() {
             <span class="muted" style="font-size:0.78rem">RobotStreamer WebSocket · Robot ${esc(rs.robot_id || '?')}${rs.owner_name ? ` · ${esc(rs.owner_name)}` : ''}</span>
             <span class="muted" style="font-size:0.78rem">${rs.has_token ? 'Token saved for this slot' : 'No token — will inherit account default'}</span>
         </div>
-        ${_wsSlotRsPageThere && rs.robot_id && window.ovPageThere ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" data-robot="${esc(String(rs.robot_id))}" onclick="ovPageThere.open(_wsState.selectedId, this.dataset.robot)">Your page there: name, description, buttons</button>` : ''}
+        ${_wsSlotRsPageThere && rs.robot_id && window.ovPageThere ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" data-robot="${esc(String(rs.robot_id))}" onclick="ovPageThere.open(_wsState.selectedId, this.dataset.robot)">Your RobotStreamer page: name, description, buttons</button>` : ''}
     </div>`;
 }
 
