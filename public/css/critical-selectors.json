@@ -380,7 +380,6 @@
     "body :is(.bc-ws-confirm-overlay)",
     "body :is(.bucks-log-overlay)",
     "body :is(.cgw-pop-overlay)",
-    "body :is(.chat-slur-nudge-modal)",
     "body :is(.cosmetics-modal-overlay)",
     "body :is(.image-censor-overlay)",
     "body :is(.link-preview-overlay)",

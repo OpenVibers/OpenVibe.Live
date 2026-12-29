@@ -4051,7 +4051,7 @@ textarea.form-input { resize: vertical; min-height: 60px; }
    scroll, the dialog stays centred while it fits (safe center; browsers without it keep plain center), and scrolling
    stops at the overlay instead of moving the page behind it (owner, 2026-10-20). `body :is()` outranks each
    overlay's own later `align-items: center` (feature stylesheets load after this one). */
-body :is(.modal-overlay), body :is(.bc-ws-confirm-overlay), body :is(.bc-modal), body :is(.bc-perm-overlay), body :is(.bucks-log-overlay), body :is(.user-ai-modal-overlay), body :is(.paste-modal-overlay), body :is(.vc-modal-overlay), body :is(.chat-slur-nudge-modal), body :is(.cosmetics-modal-overlay), body :is(.link-trust-overlay), body :is(.link-preview-overlay), body :is(.cgw-pop-overlay), body :is(.image-censor-overlay) {
+body :is(.modal-overlay), body :is(.bc-ws-confirm-overlay), body :is(.bc-modal), body :is(.bc-perm-overlay), body :is(.bucks-log-overlay), body :is(.user-ai-modal-overlay), body :is(.paste-modal-overlay), body :is(.vc-modal-overlay), body :is(.cosmetics-modal-overlay), body :is(.link-trust-overlay), body :is(.link-preview-overlay), body :is(.cgw-pop-overlay), body :is(.image-censor-overlay) {
     overflow-y: auto;
     overscroll-behavior: contain;
     align-items: safe center;
@@ -7634,56 +7634,6 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
 .fcw-msg-source.fcw-src-global {
     background: rgba(120, 130, 150, 0.22);
     color: #9aa4b8;
-}
-
-/* ── Chat Anti-Slur Nudge Modal ─────────────────────────────── */
-.chat-slur-nudge-modal {
-    position: fixed;
-    inset: 0;
-    z-index: 10020;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 18px;
-    background: rgba(3, 5, 10, 0.75);
-    backdrop-filter: blur(6px);
-}
-
-.chat-slur-nudge-card {
-    width: min(520px, 100%);
-    border-radius: 14px;
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    background: linear-gradient(170deg, rgba(20, 24, 36, 0.98), rgba(14, 17, 27, 0.96));
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
-    padding: 20px 20px 16px;
-}
-
-.chat-slur-nudge-card h3 {
-    margin: 0 0 10px;
-    font-size: 1.1rem;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--text-primary);
-}
-
-.chat-slur-nudge-card h3 i {
-    color: var(--accent);
-}
-
-.chat-slur-nudge-card p {
-    margin: 0 0 10px;
-    color: var(--text-secondary);
-    line-height: 1.5;
-}
-
-.chat-slur-nudge-sub {
-    font-size: 0.84rem;
-    opacity: 0.85;
-}
-
-.chat-slur-nudge-card .btn {
-    margin-top: 4px;
 }
 
 /* ── Mini Voice Channel Bar ───────────────────────────────────── */

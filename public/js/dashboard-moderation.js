@@ -107,8 +107,8 @@ function renderDashModerationChannels(channels) {
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-links-${channel.id}" ${Number(settings.links_allowed ?? 1) ? 'checked' : ''}> Allow Links</label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-gifs-${channel.id}" ${Number(settings.gifs_enabled ?? 1) ? 'checked' : ''}> Allow GIFs (Tenor / Giphy)</label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-filter-${channel.id}" ${Number(settings.aggressive_filter || 0) ? 'checked' : ''}> Aggressive Filter</label>
-                            <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-enabled-${channel.id}" ${Number(settings.slur_filter_enabled || 0) ? 'checked' : ''}> Streamer Anti-Slur Nudge (optional, includes core slur protection)</label>
-                            <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-builtin-${channel.id}" ${Number(settings.slur_filter_use_builtin ?? 1) ? 'checked' : ''}> Use built-in hate/slur regex pack</label>
+                            <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-enabled-${channel.id}" ${Number(settings.slur_filter_enabled || 0) ? 'checked' : ''}> <span>Anti-Slur Nudge: hide lines with slurs from your viewers. You and your mods have them in red, with Show and Delete.</span></label>
+                            <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-builtin-${channel.id}" ${Number(settings.slur_filter_use_builtin ?? 1) ? 'checked' : ''}> Use the built-in word list</label>
                             <div style="margin-left:1.2rem;display:flex;flex-direction:column;gap:0.15rem">
                                 <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-cat-n_word-${channel.id}" ${!disabledCats.includes('n_word') ? 'checked' : ''}> Block N-word</label>
                                 <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-cat-antisemitic-${channel.id}" ${!disabledCats.includes('antisemitic') ? 'checked' : ''}> Block antisemitic slurs</label>
@@ -116,16 +116,12 @@ function renderDashModerationChannels(channels) {
                                 <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-slur-cat-racial-${channel.id}" ${!disabledCats.includes('racial') ? 'checked' : ''}> Block racial slurs (spic, chink)</label>
                             </div>
                             <label>
-                                <span>Blocked Terms (comma or newline separated, added to core list)</span>
+                                <span>Your own words for Anti-Slur Nudge (comma or newline separated)</span>
                                 <textarea id="dash-mod-slur-terms-${channel.id}" class="form-input" rows="3" placeholder="Put words/phrases you want blocked in this channel chat only">${esc(String(settings.slur_filter_terms || ''))}</textarea>
                             </label>
                             <label>
-                                <span>Custom Regex Rules (one per line, applied to normalized text)</span>
+                                <span>Your own patterns for Anti-Slur Nudge (regex, one per line)</span>
                                 <textarea id="dash-mod-slur-regex-${channel.id}" class="form-input" rows="4" placeholder="Example: \\bk+[*_ ]*y+[*_ ]*k+[*_ ]*e+\\b">${esc(String(settings.slur_filter_regexes || ''))}</textarea>
-                            </label>
-                            <label>
-                                <span>Nudge Message (optional custom response)</span>
-                                <textarea id="dash-mod-slur-msg-${channel.id}" class="form-input" rows="2" placeholder="Friendly/funny message shown when blocked">${esc(String(settings.slur_filter_nudge_message || ''))}</textarea>
                             </label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-followers-${channel.id}" ${Number(settings.followers_only || 0) ? 'checked' : ''}> Followers Only</label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-subonly-${channel.id}" ${Number(settings.sub_only || 0) ? 'checked' : ''}> <span>Sub-only chat (subscribers and mods; also <code>/subonly</code>)</span></label>
@@ -310,7 +306,6 @@ window.dashSaveChannelModerationSettings = async function dashSaveChannelModerat
                 ),
                 slur_filter_terms: String(document.getElementById(`dash-mod-slur-terms-${channelId}`)?.value || ''),
                 slur_filter_regexes: String(document.getElementById(`dash-mod-slur-regex-${channelId}`)?.value || ''),
-                slur_filter_nudge_message: String(document.getElementById(`dash-mod-slur-msg-${channelId}`)?.value || ''),
                 followers_only: !!document.getElementById(`dash-mod-followers-${channelId}`)?.checked,
                 sub_only: !!document.getElementById(`dash-mod-subonly-${channelId}`)?.checked,
                 soundboard_enabled: !!document.getElementById(`dash-mod-soundboard-${channelId}`)?.checked,
