@@ -186,7 +186,7 @@ class WebRTCSFU extends EventEmitter {
         const lost = [];
         for (const [roomId, room] of [...this.rooms]) {
             if (room.local) continue;
-            this.rooms.delete(roomId);
+            this._forgetPlaneRoom(roomId, room);
             lost.push(roomId);
             for (const { producer } of room.producers.values()) this.emit('producer-removed', { roomId, producerId: producer.id, kind: producer.kind });
         }
@@ -222,7 +222,7 @@ class WebRTCSFU extends EventEmitter {
      * passthroughs outlive a Live; the rest closed with it.
      */
     async _adoptPlane(objects) {
-        for (const [roomId, room] of [...this.rooms]) if (!room.local) this.rooms.delete(roomId);   // Live's own rooms stay
+        for (const [roomId, room] of [...this.rooms]) if (!room.local) this._forgetPlaneRoom(roomId, room);   // Live's own rooms stay
         this._dropHeld();
         const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [], relays = [];
         const captures = new Map(), captureRuns = [], stills = [];
@@ -459,6 +459,19 @@ class WebRTCSFU extends EventEmitter {
                 done();
             },
         };
+    }
+
+    /**
+     * A plane room this Live lets go of without closing anything there (the plane died, or an attach lists what it holds
+     * now). Its still's port pair is given back here: the stand-ins of a lost connection never hear their close, so the
+     * pair stayed held for the life of this Live, and each plane that died took one more of the stills' 150 pairs.
+     * At an attach the still the plane still holds is taken back and held again (_keepStill).
+     */
+    _forgetPlaneRoom(roomId, room) {
+        if (this.rooms.get(roomId) === room) this.rooms.delete(roomId);
+        const still = room.still;
+        room.still = null;
+        if (still && still.rtpPort) holdRtpPair(still.rtpPort, false);
     }
 
     /** A still consumer, made or taken back from the plane: kept in its room, its port pair held while it lives. */

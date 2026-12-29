@@ -10,7 +10,8 @@
  * ended, with its exit code, until Live closes it. The plane runs nothing but its own ffmpeg (Live names the program,
  * never a path), writes the SDP itself and removes
  * it, and the stream key is in nothing it prints or answers. A speech capture's spool stays at its cap while no Live
- * reads it. The full restart, from a real WHIP publisher through
+ * reads it. A plane killed while its FFmpeg pushes takes that FFmpeg with it at once, freeing the destination's one
+ * publish slot. The full restart, from a real WHIP publisher through
  * Live's restream manager, is test/media-plane-restart.test.js.
  */
 const assert = require('node:assert/strict');
@@ -39,6 +40,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     planeProc.stderr.on('data', (d) => { out += d; });
     const attach = async () => { const p = new Plane({ file: env.LIVE_MEDIA_PLANE_SOCKET, secret: env.LIVE_MEDIA_PLANE_SECRET }); await p.attach(); return p; };
     const held = async (live) => (await live.snapshot()).filter((o) => o._t === 'process');
+    const pushArgs = () => ['-hide_banner', '-progress', 'pipe:1', '-stats_period', '1', '-loglevel', 'warning', '-re', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=30',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30', '-flush_packets', '1', '-rtmp_live', 'live', '-f', 'flv', `${dest.url}/${key}`];
+    // Still running: its /proc entry is there and it is not a zombie waiting to be reaped.
+    const running = (p) => { try { return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${p}/stat`, 'utf8')); } catch { return false; } };
+    let orphan = null;
     try {
         for (let i = 0; i < 200 && !/ready on/.test(out); i++) await sleep(50);
         assert.match(out, /ready on/, `the media plane did not start\n${out}`);
@@ -58,9 +64,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
         // A restream: FFmpeg pushes to the destination with its key on the address, as restream-manager.js builds it.
         // This Live names the program and, for an older plane, the path: a plane that knows `program` ignores `bin`.
-        const proc = live.spawn({ program: 'ffmpeg', bin: path.join(tmp, 'ffmpeg'), appData: { restream: { streamId: 1, destId: 2, platform: 'custom' } }, args: [
-            '-hide_banner', '-progress', 'pipe:1', '-stats_period', '1', '-loglevel', 'warning', '-re', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=30',
-            '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30', '-flush_packets', '1', '-rtmp_live', 'live', '-f', 'flv', `${dest.url}/${key}`] });
+        const proc = live.spawn({ program: 'ffmpeg', bin: path.join(tmp, 'ffmpeg'), appData: { restream: { streamId: 1, destId: 2, platform: 'custom' } }, args: pushArgs() });
         let progress = '';
         proc.stdout.on('data', (d) => { progress += d; });
         for (let i = 0; i < 150 && !(dest.report(Date.now() - 500).chunks > 10 && /frame=[1-9]/.test(progress)); i++) await sleep(100);
@@ -178,13 +182,36 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         speech.kill('SIGKILL');
         await speechEnded;
 
+        // The plane dies (a crash, SIGKILL) while an FFmpeg of it pushes: that FFmpeg ends by itself at once (setpriv's
+        // parent-death signal). Before, it went on pushing until systemd's SIGKILL, up to 90 s later, holding the
+        // destination's one publish slot, so the restream Live started again was refused.
+        const before = dest.report(0).connections;
+        const last = live.spawn({ program: 'ffmpeg', appData: { restream: { streamId: 1, destId: 5 } }, args: pushArgs() });
+        for (let i = 0; i < 150 && !(last.pid && dest.pushers().includes(last.pid) && dest.report(Date.now() - 500).chunks > 5); i++) await sleep(100);
+        orphan = last.pid;
+        assert.deepEqual(dest.pushers(), [orphan], 'the plane\'s FFmpeg pushes');
+        assert.equal(fs.readFileSync(`/proc/${orphan}/comm`, 'utf8').trim(), 'ffmpeg', 'the same process is ffmpeg itself (setpriv execs it)');
         live.close();
+        await new Promise((resolve) => { planeProc.once('exit', resolve); planeProc.kill('SIGKILL'); });
+        const killedAt = Date.now();
+        for (let i = 0; i < 40 && running(orphan); i++) await sleep(50);
+        assert.equal(running(orphan), false, 'the plane\'s FFmpeg ended with it, by itself');
+        const endedIn = Date.now() - killedAt;
+        assert.ok(endedIn < 2000, `within ${endedIn} ms`);
+        for (let i = 0; i < 20 && dest.pushers().length; i++) await sleep(50);
+        assert.deepEqual(dest.pushers(), [], 'the destination\'s publish slot is free');
+        assert.equal(dest.report(0).connections, before + 1, 'and nothing else pushed meanwhile');
+        orphan = null;
+
         assert.equal(out.includes(key), false, 'the key is in no line the plane printed');
         assert.match(out, /ffmpeg \d+ started \(stream 1 to destination 2\)/, 'the plane\'s journal names the restream by stream and destination');
-        console.log(`media-plane-restream: FFmpeg ${pid} carried through a let-go and a vanished Live, ${report.chunks} chunks, longest gap ${report.gap} ms`);
+        console.log(`media-plane-restream: FFmpeg ${pid} carried through a let-go and a vanished Live, ${report.chunks} chunks, longest gap ${report.gap} ms; with the plane killed its FFmpeg ended in ${endedIn} ms`);
     } finally {
+        if (orphan && running(orphan)) try { process.kill(orphan, 'SIGKILL'); } catch { /* gone */ }
         dest.close();
-        await new Promise((resolve) => { if (planeProc.exitCode !== null) return resolve(); planeProc.once('exit', resolve); planeProc.kill('SIGTERM'); });
+        // Killed above, it has a signalCode and no exitCode: waiting for an 'exit' already heard left the run with nothing to
+        // do, and node ended it with code 0, swallowing the failure.
+        await new Promise((resolve) => { if (planeProc.exitCode !== null || planeProc.signalCode !== null) return resolve(); planeProc.once('exit', resolve); planeProc.kill('SIGTERM'); });
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 })().catch((err) => { console.error(err); process.exitCode = 1; });

@@ -422,7 +422,11 @@ class RsPassthroughRelay {
         remote.once('exit', () => {
             if (session.remote !== remote || session.stopped) return;
             Object.assign(session, { remote: null, remoteStatus: null });
-            this._scheduleRestart(session, 'the media plane\'s relay process ended').catch(err => log(session.streamId, 'restart check error:', err.message));
+            // One that ended with the plane (`lost`) did not fail by itself: it starts again at once, on Live's own worker,
+            // where it waits for its source (before, 3 s for nothing: a studio is back in under 1 s).
+            const lost = remote.lost === true;
+            this._scheduleRestart(session, lost ? 'the media plane went away' : 'the media plane\'s relay process ended', { now: lost })
+                .catch(err => log(session.streamId, 'restart check error:', err.message));
         });
         clearInterval(session.sourceCheck);
         session.sourceCheck = setInterval(async () => {
@@ -680,7 +684,7 @@ class RsPassthroughRelay {
      * Bails out (stops the session) when the source stream is no longer live, backs off
      * exponentially, and gives up after MAX_RESTARTS consecutive attempts.
      */
-    async _scheduleRestart(session, reason = 'unspecified') {
+    async _scheduleRestart(session, reason = 'unspecified', { now = false } = {}) {
         if (session.stopped || session.restartTimer) return;
         session.lastRestartReason = reason;
         session.lastError = reason;
@@ -703,7 +707,7 @@ class RsPassthroughRelay {
             log(session.streamId, `❌ ${session.lastError}`);
             return;
         }
-        const delay = Math.min(RESTART_BASE_MS * 2 ** (session.restarts - 1), RESTART_MAX_MS);
+        const delay = now ? 0 : Math.min(RESTART_BASE_MS * 2 ** (session.restarts - 1), RESTART_MAX_MS);
         session.state = 'restarting';
         session.nextRestartAt = Date.now() + delay;
         log(session.streamId, `⚠️ passthrough restart #${session.restarts}/${MAX_RESTARTS} in ${delay}ms — reason: ${reason} ` +

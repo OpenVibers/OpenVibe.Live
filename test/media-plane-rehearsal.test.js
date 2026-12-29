@@ -68,6 +68,16 @@ async function guardCheck() {
             const sent = (...a) => new Promise((resolve) => u.send(b, ...a, (e) => resolve(e ? e.code : 'sent')));
             for (const a of [[P.uOther, '127.0.0.1'], [0, 1, P.uOther, '127.0.0.1'], [P.uOther], [{ address: '8.8.8.8', port: 53 }]]) out.refusedSend.push(await sent(...a));
             await sent(P.uOurs, '127.0.0.1'); await sent(0, 1, P.uOurs, '127.0.0.1'); await sent(P.uOurs);
+            // A STUN binding request for a server outside (werift's, at each RobotStreamer relay start): answered here.
+            const stun = Buffer.alloc(20);
+            stun.writeUInt16BE(1, 0); stun.writeUInt32BE(0x2112A442, 4); stun.write('abcdefghijkl', 8);
+            const answer = new Promise((resolve) => {
+                setTimeout(() => resolve(null), 1000);
+                u.once('message', (m, r) => resolve({ type: m.readUInt16BE(0), id: m.toString('utf8', 8, 20), port: m.readUInt16BE(26) ^ 0x2112, from: r.address + ':' + r.port }));
+            });
+            out.stunSend = await new Promise((resolve) => u.send(stun, 19302, '74.125.250.129', (e) => resolve(e ? e.code : 'sent')));
+            out.stun = await answer;
+            out.stunPort = u.address().port;
             const c = dgram.createSocket('udp4');
             c.connect(P.uOther, '127.0.0.1', (e) => { out.connectOther = e ? e.code : 'connected'; c.close(); u.close(); console.log('GUARD ' + JSON.stringify(out)); });
         })();`;
@@ -85,6 +95,11 @@ async function guardCheck() {
     assert.ok(m, log);
     const out = JSON.parse(m[1]);
     assert.equal(out.connectOther, 'ECONNREFUSED', `dgram connect() to a port not the run's: ${log}`);
+    assert.equal(out.stunSend, 'sent', log);
+    assert.deepEqual(out.stun, { type: 0x0101, id: 'abcdefghijkl', port: out.stunPort, from: '74.125.250.129:19302' },
+        `a STUN binding request for a server outside is answered here with the socket's own address, as the server would: ${log}`);
+    assert.ok(log.includes('[rehearsal] answered a STUN binding request for 74.125.250.129:19302 here (nothing left)'), log);
+    assert.ok(!log.includes('refused UDP to 74.125.250.129'), log);
     return { tcp: out.tcp, udp: got, refusedSend: out.refusedSend, log };
 }
 
@@ -149,9 +164,11 @@ async function guardCheck() {
         assert.match(out, /restart 1\/2 {2}SIGTERM: .*\n.*restart 2\/2 {2}SIGKILL: /);
         for (const part of PARTS) assert.match(out, new RegExp(`^${part} +\\S+ +\\S+ +\\d+ ms +OK, under 500 ms$`, 'm'), `${part}: OK\n${out}`);
         // The third act: the plane killed with everything running; each part back on Live's own worker, with its time away.
-        assert.match(out, /^plane +killed \(SIGKILL\) with everything running/m);
+        // Its FFmpeg and relays end by themselves (setpriv's parent-death signal; a relay's IPC channel closing): nothing ends them.
+        assert.match(out, /^plane +killed \(SIGKILL\) with everything running; its \d+ FFmpeg and relay process\(es\) ended by themselves within \d+ ms$/m);
         assert.match(out, /^back +.*media_plane away \(not_running\), streams \{"plane":0,"live":2\}$/m);
-        for (const part of PARTS) assert.match(out, new RegExp(`^${part} +\\d+ ms +Live's own worker +OK, back on Live's own worker$`, 'm'), `${part}: back\n${out}`);
+        // Each one fed by the WHIP stream within 6 s of its source (the publisher's new offer, the encoder's own wait).
+        for (const part of PARTS) assert.match(out, new RegExp(`^${part} +\\d+ ms +(\\d+ ms|-) +Live's own worker +OK, back on Live's own worker$`, 'm'), `${part}: back\n${out}`);
         assert.match(out, /^every part is OK$/m);
         assert.deepEqual(await left(run), { processes: [], dirs: [] }, 'a rehearsal that ends leaves nothing behind');
         assert.deepEqual(fs.readdirSync(keep).filter((n) => /^(plane\.log|live-[012]\.log|rehearsal\.txt)$/.test(n)).sort(),

@@ -26,6 +26,13 @@ ExecStart=/usr/bin/env node /opt/openvibe.live/media-plane/server/media-plane/se
 # The plane exits 1 when its mediasoup worker dies; systemd starts a fresh one and Live attaches again.
 Restart=always
 RestartSec=1
+# A plane that dies or stops lets go of everything at once. Its FFmpeg end with it by themselves (setpriv's
+# parent-death signal) and its RobotStreamer relays when their IPC channel closes; this is the net under that.
+# control-group: whatever is left in the unit is signalled too, never left running for the next plane.
+KillMode=control-group
+# An FFmpeg whose input stopped ignores the SIGTERM; without this it got the SIGKILL 90 s later, holding the
+# destination's one publish slot (the restream Live starts again was refused) and holding back the restart.
+TimeoutStopSec=5
 # The socket's directory (mode 0700; the socket itself is 0600). Kept over a restart of this unit so a
 # Live that is attaching finds the same path.
 RuntimeDirectory=openvibe-live-media

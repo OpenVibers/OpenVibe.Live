@@ -126,6 +126,14 @@ async function recorderUnderThePlane() {
 // The plane dying drops only the plane's rooms and sessions, and keeps their streams live. One log line per change.
 async function fallbackWithoutProcesses() {
     const sfu = require('../server/streaming/webrtc-sfu');
+    const { allocateRtpPair, holdRtpPair } = require('../server/streaming/rtp-ports');
+    // A still as _keepStill keeps it: its pair held while it lives. freePair: the pair can be handed out again (then let go).
+    const holdStill = (r, rtpPort) => { holdRtpPair(rtpPort, true); r.still = { rtpPort, rtcpPort: rtpPort + 1, transport: { id: `still-${rtpPort}` }, consumer: {} }; };
+    const freePair = async (rtpPort) => {
+        const got = await allocateRtpPair(rtpPort, 2).then((p) => p.rtpPort, (err) => err.message);
+        holdRtpPair(rtpPort, false);
+        return got;
+    };
     const whip = require('../server/streaming/whip-handler');
     const recorder = require('../server/streaming/recorder');
     const restreams = require('../server/streaming/restream-manager');
@@ -159,7 +167,11 @@ async function fallbackWithoutProcesses() {
         // An attach keeps the room and the WHIP session on Live's own worker; the plane's list has nothing else.
         whip.sessions.set('r-local', { resourceId: 'r-local', streamId: 50, roomId: 'stream-50', producerIds: [], heartbeatTimer: null });
         whip.sessions.set('r-plane', { resourceId: 'r-plane', streamId: 51, roomId: 'stream-51', producerIds: [], heartbeatTimer: null });
+        // The plane's room had a held still (its port pair kept while it lives): the plane no longer lists it, so its
+        // pair is given back (before, it stayed held for the life of this Live).
+        holdStill(sfu.rooms.get('stream-51'), 27398);
         await sfu._adoptPlane([]);
+        assert.deepEqual(await freePair(27398), 27398, 'the still\'s port pair is free again after the attach');
         assert.deepEqual([...sfu.rooms.keys()], ['stream-50'], 'the plane\'s rooms come from its list; Live\'s own stays');
         assert.ok(whip.sessions.has('r-local'), 'the session on Live\'s own worker is not dropped at the attach');
         assert.ok(!whip.sessions.has('r-plane'), 'one the plane no longer holds is');
@@ -169,11 +181,15 @@ async function fallbackWithoutProcesses() {
         global.setTimeout = () => setT(() => {}, 0);   // no attach again here
         const plane = sfu.worker;
         sfu.rooms.set('stream-52', room(false));
+        holdStill(sfu.rooms.get('stream-52'), 27396);
         whip.sessions.set('r-52', { resourceId: 'r-52', streamId: 52, roomId: 'stream-52', producerIds: [], heartbeatTimer: null });
         const lost = new Promise((resolve) => sfu.once('plane-lost', resolve));
         sfu._planeLost(plane);
         global.setTimeout = setT;
         assert.deepEqual((await lost).roomIds, ['stream-52']);
+        // Its still's stand-ins never hear their close (the connection is gone): the port pair is given back here, so a
+        // plane that dies again and again does not use up the stills' 150 pairs.
+        assert.deepEqual(await freePair(27396), 27396, 'the still\'s port pair is free again once the plane died');
         await sleep(10);
         assert.deepEqual([...sfu.rooms.keys()], ['stream-50']);
         assert.ok(!whip.sessions.has('r-52') && whip.sessions.has('r-local'), 'only the plane\'s session goes (its stream stays live: the browser run checks the row)');

@@ -36,6 +36,10 @@ const TAKEN = [['production\'s HTTP port', 3000, 3000], ['production\'s RTP rang
     ['Media\'s RTP ingest', 12000, 12199], ['the held stills', 27100, 27399]];
 const PARTS = ['publisher', 'viewer', 'player page', 'studio', 'recording', 'ffmpeg restream', 'RobotStreamer', 'speech', 'thumbnail'];
 const BACK_MS = 30000;   // the third act: how long a part may take to come back on Live's own worker
+// The third act: how long a part fed by the WHIP stream may take once its source is back (the publisher's new offer, a
+// wait that is the encoder's: Chrome seeing a dead connection). What it takes after that is Live's own, and the destination's.
+const AFTER_SOURCE_MS = 6000;
+const FROM_SOURCE = ['viewer', 'recording', 'ffmpeg restream', 'RobotStreamer', 'speech', 'thumbnail'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hex = (n) => crypto.randomBytes(n).toString('hex');
 
@@ -93,12 +97,47 @@ function guardOutside(dir, ports = process.env.OV_REHEARSAL_PORTS) {
             try { connected = fn === 'send' && !!this.remoteAddress(); } catch { /* not connected */ }
             const t = udpTarget(fn, args, connected);
             if (!t || ok(t.host, t.port)) return orig.apply(this, args);
+            if (fn === 'send' && stunAnswered(this, args, t)) return undefined;
             refuse(`UDP to ${t.host || 'localhost'}:${t.port}`);
             const cb = args[args.length - 1];
             if (typeof cb === 'function') process.nextTick(cb, refusal());
             return undefined;
         };
     }
+}
+
+const STUN_COOKIE = 0x2112A442;
+/**
+ * The guard's answer to a STUN binding request for a server outside (werift's server-reflexive query, which the
+ * RobotStreamer relay makes at each start: stun.l.google.com by default, which production reaches): a binding success
+ * with the socket's own address, given here as the server would, and nothing leaves. Dropped, it cost the relay
+ * werift's 5 s STUN timeout at each start, a wait production does not have (RobotStreamer was back 12 s after the
+ * plane died, 5 s of them this). → true when it was one and is answered.
+ */
+function stunAnswered(socket, args, t) {
+    const msg = Array.isArray(args[0]) && args[0].length === 1 ? args[0][0] : args[0];
+    if (!Buffer.isBuffer(msg) || msg.length < 20 || msg.readUInt16BE(0) !== 0x0001 || msg.readUInt32BE(4) !== STUN_COOKIE) return false;
+    let local;
+    try { local = socket.address(); } catch { return false; }
+    if (!net.isIPv4(local.address) || !net.isIPv4(String(t.host || ''))) return false;
+    const host = local.address === '0.0.0.0' ? '127.0.0.1' : local.address;
+    const out = Buffer.alloc(32);
+    out.writeUInt16BE(0x0101, 0);   // binding success
+    out.writeUInt16BE(12, 2);
+    out.writeUInt32BE(STUN_COOKIE, 4);
+    msg.copy(out, 8, 8, 20);        // its transaction id
+    out.writeUInt16BE(0x0020, 20);  // XOR-MAPPED-ADDRESS, IPv4
+    out.writeUInt16BE(8, 22);
+    out.writeUInt16BE(0x0001, 24);
+    out.writeUInt16BE(local.port ^ (STUN_COOKIE >>> 16), 26);
+    out.writeUInt32BE((host.split('.').reduce((a, o) => a * 256 + Number(o), 0) ^ STUN_COOKIE) >>> 0, 28);
+    console.warn(`[rehearsal] answered a STUN binding request for ${t.host}:${t.port} here (nothing left)`);
+    const cb = args[args.length - 1];
+    setImmediate(() => {
+        socket.emit('message', out, { address: t.host, family: 'IPv4', port: t.port, size: out.length });
+        if (typeof cb === 'function') cb(null, msg.length);
+    });
+    return true;
 }
 
 // Every port something on this machine has bound or connected from (/proc/net).
@@ -215,10 +254,19 @@ function parseArgs(argv) {
 }
 
 const freePort = () => new Promise((resolve) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
-// The pids of the running processes whose command line holds `text` (and whose program is `comm`).
-const pidsWith = (text, comm) => fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).filter((pid) => {
-    try { return (!comm || fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === comm) && fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(text); } catch { return false; }
-}).map(Number);
+// The pids of the running processes whose command line holds `text` (and whose program is `comm`). A path counts by
+// the way it was given and by its real path: under a TMPDIR that is a link, Live names the spool by its real path.
+const pidsWith = (text, comm) => {
+    let real = text;
+    try { real = fs.realpathSync(text); } catch { /* not a path, or not there */ }
+    return fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).filter((pid) => {
+        try {
+            if (comm && fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() !== comm) return false;
+            const line = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+            return line.includes(text) || line.includes(real);
+        } catch { return false; }
+    }).map(Number);
+};
 const parentOf = (pid) => { try { return Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop().split(' ')[1]); } catch { return null; } };
 // The processes under `pid` (its children, theirs, …).
 function under(pid) {
@@ -366,12 +414,18 @@ async function rehearse(opts, tmp, run, closers, say) {
     const planeKids = under(plane.pid);
     await new Promise((resolve) => { plane.once('exit', resolve); plane.kill('SIGKILL'); });
     const t0 = Date.now();
-    // Its FFmpeg and relays go with it, as systemd ends the rest of a unit whose main process died (KillMode=control-group;
-    // an FFmpeg whose input stopped does not end on its SIGTERM, only on the SIGKILL that follows).
-    for (const pid of planeKids) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
-    say(`plane      killed (SIGKILL) with everything running; its ${planeKids.length} FFmpeg and relay process(es) ended with it, as under systemd`);
     const away = Object.fromEntries(PARTS.map((p) => [p, Infinity])), where = {}, bad3 = Object.fromEntries(PARTS.map((p) => [p, []]));
     const since = () => Date.now() - t0;
+    // Its FFmpeg and relays end by themselves (docs/media-plane.md): an FFmpeg on the plane's death signal (setpriv), a
+    // relay when its IPC channel closes. Nothing here ends them; one still running after 2 s is ended and counted.
+    const running = (pid) => { try { return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return false; } };
+    const kidsGone = (async () => {
+        for (let i = 0; i < 40 && planeKids.some(running); i++) await sleep(50);
+        const left = planeKids.filter(running);
+        for (const pid of left) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+        if (left.length) bad3['ffmpeg restream'].push(`${left.length} FFmpeg or relay process(es) of the plane outlived it`);
+        return { left: left.length, at: since() };
+    })();
     const sdpPort = (sdp) => Number((/a=candidate:\S+ \d+ udp \d+ \S+ (\d+)/i.exec(sdp || '') || [])[1]);
     const oldPid = { restream: before['ffmpeg restream'], speech: before.speech };
     const oldProducers = before.RobotStreamer.split(' ');
@@ -383,6 +437,17 @@ async function rehearse(opts, tmp, run, closers, say) {
         where.publisher = sdpPort(await page.evaluate('__pub.remoteDescription.sdp'));
         where.viewer = sdpPort(await page.evaluate('__view.remoteDescription.sdp'));
     })().catch((err) => bad3.publisher.push(`no new offer: ${err.message}`));
+    // A thumbnail and an AI frame, tried once the source is back (before it, the AI frame waits 6 s for one and fails):
+    // away until a grab that works began (one takes 5 to 7 s itself, as before the kill).
+    const thumbnail = publisher.then(async () => {
+        for (;;) {
+            const k = since();
+            if (k > BACK_MS) return Infinity;
+            const got = await post('stills').catch(() => null);
+            if (got && Object.values(got).every(Boolean)) return k;
+            await sleep(200);
+        }
+    });
     let newPusher = null, newRsAt = null;
     for (let i = 0; i < BACK_MS / 100 && PARTS.some((p) => p !== 'thumbnail' && away[p] === Infinity); i++) {
         await sleep(100);
@@ -409,8 +474,10 @@ async function rehearse(opts, tmp, run, closers, say) {
             && fs.readdirSync(speech.spool).some((f) => { try { return fs.statSync(path.join(speech.spool, f)).mtimeMs > t0 + 200; } catch { return false; } })) away.speech = since();
     }
     await publisher;
-    const grabbedAt = since(), grabbed3 = await grab();
-    away.thumbnail = grabbedAt + grabbed3.wait;
+    away.thumbnail = await thumbnail;
+    const kids = await kidsGone;
+    say(`plane      killed (SIGKILL) with everything running; its ${planeKids.length} FFmpeg and relay process(es) ${kids.left
+        ? `did not all end with it: ${kids.left} ended here after 2 s` : `ended by themselves within ${kids.at} ms`}`);
     const ready = await (await fetch(`${origin}/api/ready`)).json(), plane3 = ready.checks.media_plane.detail || {};
     const allOwn = plane3.attached === false && plane3.streams && plane3.streams.plane === 0 && plane3.streams.live >= 1;
     const ownProcess = (pids) => pids.length > 0 && pids.every((pid) => parentOf(pid) === live.child.pid);
@@ -419,7 +486,7 @@ async function rehearse(opts, tmp, run, closers, say) {
     where.studio = (await studioPage.evaluate('__ports("studio")'))[0];
     where['player page'] = (await studioPage.evaluate('__ports("player")'))[0];
     const own = { publisher: onOwn(where.publisher), viewer: onOwn(where.viewer), studio: onOwn(where.studio), 'player page': onOwn(where['player page']),
-        recording: allOwn, RobotStreamer: allOwn, thumbnail: allOwn && grabbed3.wait !== Infinity,
+        recording: allOwn, RobotStreamer: allOwn, thumbnail: allOwn && away.thumbnail !== Infinity,
         'ffmpeg restream': !!newPusher && newPusher.parent === live.child.pid,
         speech: ownProcess(pidsWith(speech.spool, 'ffmpeg').filter((pid) => String(pid) !== oldPid.speech)) };
     const now3 = await state();
@@ -432,8 +499,11 @@ async function rehearse(opts, tmp, run, closers, say) {
     say(`back       every part asked again; /api/ready: media_plane ${plane3.attached ? 'attached' : `away (${plane3.reason})`}, streams ${JSON.stringify(plane3.streams || null)}`);
     const killed = PARTS.map((p) => {
         const back = away[p] !== Infinity && away[p] <= BACK_MS;
-        const why = [...(back ? [] : [`not back within ${BACK_MS / 1000} s`]), ...(own[p] ? [] : ['not on Live\'s own worker']), ...bad3[p]];
-        return { part: p, away: back ? `${Math.round(away[p])} ms` : 'lost', on: own[p] ? 'Live\'s own worker' : '?',
+        // After its source: from the publisher's new offer (the encoder's wait) until it worked again (Live's own, and the destination's).
+        const after = FROM_SOURCE.includes(p) && back && away.publisher !== Infinity ? Math.max(0, Math.round(away[p] - away.publisher)) : null;
+        const why = [...(back ? [] : [`not back within ${BACK_MS / 1000} s`]), ...(own[p] ? [] : ['not on Live\'s own worker']),
+            ...(after !== null && after > AFTER_SOURCE_MS ? [`over ${AFTER_SOURCE_MS / 1000} s after its source`] : []), ...bad3[p]];
+        return { part: p, away: back ? `${Math.round(away[p])} ms` : 'lost', after: after === null ? '-' : `${after} ms`, on: own[p] ? 'Live\'s own worker' : '?',
             result: why.length ? why.join(', ') : 'OK, back on Live\'s own worker' };
     });
 
@@ -494,7 +564,7 @@ async function main(argv) {
     try {
         const { rows, killed } = await rehearse(opts, tmp, run, closers, say);
         say(`\nLive restarted ${opts.restarts} time(s):\n${table(rows)}\n`);
-        say(`The plane killed:\n${table(killed, { part: 'part', away: 'away', on: 'now on', result: 'result' })}\n`);
+        say(`The plane killed:\n${table(killed, { part: 'part', away: 'away', after: 'after its source', on: 'now on', result: 'result' })}\n`);
         code = [...rows, ...killed].every((r) => r.result.startsWith('OK')) ? 0 : 1;
         say(code === 0 ? 'every part is OK' : 'not every part is OK');
     } catch (err) {
