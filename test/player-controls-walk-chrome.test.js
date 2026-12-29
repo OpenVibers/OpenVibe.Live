@@ -87,7 +87,7 @@ const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
     if (u.pathname === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(html); }
     // The shared player's files, beside ov-player-core.js (asked for only with the switch on)
-    if (/^\/shared\/(ov-player-core|ov-player-canvas|player|player-prefs)\.(js|css)$/.test(u.pathname)) {
+    if (/^\/shared\/(ov-player-[a-z]+|player|player-prefs)\.(js|css)$/.test(u.pathname)) {
         sharedAsked.push(u.pathname);
         res.writeHead(200, { 'content-type': u.pathname.endsWith('.css') ? 'text/css' : 'application/javascript' });
         return res.end(fs.readFileSync(path.join(SHARED, u.pathname.slice(8))));
