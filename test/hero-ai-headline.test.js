@@ -259,6 +259,8 @@ const read = `(() => {
                 patterns: fullStyles.map(url => ({ urlPattern: srv.base + url + '*' })),
             });
             const expect = async (generated, label, audience = 'copper radio makers') => {
+                // What the next frame draws: the headline's sizes and room are written in the Frame's beat (app-home.js _measureHeroCopy).
+                await page.evaluate('new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))');
                 // Query all static text in this document, including any duplicate copy outside the hero.
                 documentRoot ??= (await page.send('DOM.getDocument', { depth: 0 })).root.backendNodeId;
                 const [found, ax] = await Promise.all([
@@ -332,8 +334,9 @@ const read = `(() => {
             assert.strictEqual(loaded.buttonTop, shown.buttonTop, 'late styles do not move Go Live');
             if (width === 390) assert.ok(loaded.buttonUncovered && loaded.appBarTop !== null && loaded.buttonBottom <= loaded.appBarTop,
                 scheme + ': late styles keep Go Live above the appbar');
-            const turning = await page.evaluate(`(() => {
+            const turning = await page.evaluate(`(async () => {
                 heroFixture.advance(5200);
+                await new Promise((ok) => requestAnimationFrame(ok));   // the copies are laid over the line in the Frame's beat
                 const copies = [...document.querySelectorAll('.hero-ghost')], line = document.getElementById('hero-tagline-generated');
                 const at = line.getBoundingClientRect(), drawn = copies.map((c) => c.getBoundingClientRect());
                 return { copies: copies.length, words: copies.map((c) => c.querySelectorAll('.hero-w').length), last: copies[1]?.textContent.includes('weekend astronomy clubs'),
@@ -470,6 +473,7 @@ const read = `(() => {
                     startSloganCountdown(_heroSloganView, nextAt);
                     for (const motion of ['full', 'off']) {
                         await OpenVibeThemeLoader.display.set({ motion }, { local: true, noRepaint: true });
+                        await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));   // as the frame draws it
                         states.push({ timer, motion, state: ${read} });
                     }
                 }

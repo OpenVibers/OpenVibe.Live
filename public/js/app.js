@@ -215,22 +215,26 @@ function toggleCardAi(e, el) {
 
 // After layout, drop the expand chevron on overviews that have nothing to expand:
 // no longer full version AND the summary isn't actually truncated by the clamp.
+// Every overview is read first, then written (12-29: each read the clamp right after the one before had dropped its
+// chevron, a layout forced per card); in the Frame's beat (OpenVibeFrame.measure, navbar.js) when the page has it.
 function _refineAiToggle(box) {
     if (!box || box.dataset.aiRefined || box.classList.contains('expanded')) return;
     const clamp = box.querySelector('.card-ai-clamp');
     if (!clamp || clamp.clientHeight === 0) return; // not laid out yet — try again later
-    box.dataset.aiRefined = '1';
-    const hasFull = !!box.dataset.full;
-    const truncated = clamp.scrollHeight > clamp.clientHeight + 1;
-    if (!hasFull && !truncated) {
+    const plain = !box.dataset.full && clamp.scrollHeight <= clamp.clientHeight + 1;
+    return () => {
+        box.dataset.aiRefined = '1';
+        if (!plain) return;
         box.querySelector('.card-ai-toggle')?.remove();
         box.classList.add('card-ai-static');
         box.removeAttribute('role');
         box.removeAttribute('tabindex');
-    }
+    };
 }
 function _scanAiToggles() {
-    document.querySelectorAll('.card-ai-overview:not([data-ai-refined])').forEach(_refineAiToggle);
+    const read = () => { const writes = [...document.querySelectorAll('.card-ai-overview:not([data-ai-refined])')].map(_refineAiToggle); return () => writes.forEach((w) => w && w()); };
+    const F = typeof OpenVibeFrame === 'object' && OpenVibeFrame;
+    if (F && F.measure) F.measure('ov-ai-toggles', read); else read()();
 }
 // Overviews are injected across many render paths — observe the DOM and refine each new one on the next frame (once
 // it's laid out and measurable). An overview comes only from _cardAiHTML, so the page is watched only for a few seconds
