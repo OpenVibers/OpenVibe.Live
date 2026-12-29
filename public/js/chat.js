@@ -1452,7 +1452,8 @@ function _swapChatHistory(container, staging) {
     const dividers = [...container.querySelectorAll(':scope > .chat-divider:not([data-stream-ev-id])')];
     container.replaceChildren(...staging.childNodes);
     for (const d of dividers) {
-        if (container.querySelector(`:scope > .chat-divider[data-kind="${d.dataset.kind}"]`)) continue;
+        // The history has it when one of its own stands at about the same time, not when some restart of hours ago does.
+        if ([...container.querySelectorAll(`:scope > .chat-divider[data-kind="${d.dataset.kind}"]`)].some((el) => Math.abs(Number(el.dataset.at || 0) - Number(d.dataset.at || 0)) <= _CHAT_DIVIDER_FOLD_MS)) continue;
         const after = [...container.querySelectorAll(':scope > .chat-msg[data-timestamp]')].find((el) => _parseMsgTime(el.dataset.timestamp).getTime() > Number(d.dataset.at || 0) + 1000);
         container.insertBefore(d, after || null);
     }
@@ -2304,8 +2305,11 @@ function addChatDivider(kind, { gapS = 0, id = '', at = Date.now() } = {}) {
     const { messages: container } = getChatEl();
     if (!container) return null;
     if (id && container.querySelector(`.chat-divider[data-stream-ev-id="${CSS.escape(String(id))}"]`)) return null;
-    const recent = [...container.querySelectorAll(':scope > .chat-divider')].slice(-1)[0];
-    let row = recent && recent.dataset.kind === kind && Math.abs(at - Number(recent.dataset.at || 0)) <= _CHAT_DIVIDER_FOLD_MS ? recent : null;
+    // The nearest one it can be the same thing as. Two that both carry an event's id are two things, however close.
+    const apart = (el) => Math.abs(at - Number(el.dataset.at || 0));
+    let row = [...container.querySelectorAll(':scope > .chat-divider')]
+        .filter((el) => el.dataset.kind === kind && !(id && el.dataset.streamEvId) && apart(el) <= _CHAT_DIVIDER_FOLD_MS)
+        .sort((x, y) => apart(x) - apart(y))[0] || null;
     if (!row) {
         row = document.createElement('div');
         row.className = 'chat-msg system chat-divider';

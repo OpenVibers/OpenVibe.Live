@@ -195,6 +195,15 @@ const GEOMETRY = `(() => {
             await p.evaluate("addChatDivider('ended')");
             await p.evaluate('hydrateActiveChatHistory(chatStreamId)');
             await h.eventually(async () => assert.deepStrictEqual((await facts()).dividers.map((d) => d.text), ['Stream restarted, 44 s', 'Stream ended']), { timeout: 5000, every: 100 });
+            // Two restarts a moment apart are two; the first one said again (a replay) changes neither.
+            send({ type: 'stream-event', id: 'ev-5', kind: 'reconnect', gap_s: 5, timestamp: new Date().toISOString() });
+            const both = ['Stream restarted, 44 s', 'Stream ended', 'Stream restarted, 5 s'];
+            await h.eventually(async () => assert.deepStrictEqual((await facts()).dividers.map((d) => d.text), both), { timeout: 5000, every: 100 });
+            send({ ...state.events.find((e) => e.id === 'ev-44') });
+            state.events.pop();
+            send({ type: 'chat', id: 990, user_id: 51, username: 'alex', display_name: 'Alex', message: 'after the replay', timestamp: new Date().toISOString(), stream_id: state.live });
+            await h.eventually(async () => assert.ok(await p.evaluate("document.body.innerText.includes('after the replay')")), { timeout: 5000, every: 100 });
+            assert.deepStrictEqual((await facts()).dividers.map((d) => d.text), both, 'two restarts stay two');
             await shot('popout-after');
             // The same rows in light: theme tokens only.
             if (process.env.OV_SHOTS) {
