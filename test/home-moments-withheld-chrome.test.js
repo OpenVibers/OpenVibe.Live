@@ -56,6 +56,7 @@ const slice = [
     between('// ── Hero floating thumbnail collage', '// ── Hero data: stats + collage + AI slogans'),
     between("let _heroMediaKey = '';", '// Playful countdown'),
     'let _homePulseRequest = 0;',
+    fn(source, '_homeLater'),
     fn(source, 'loadHomePulse'),
     between('function _renderHomePulse(', '/* ── "While you were away"'),
 ].join('\n');

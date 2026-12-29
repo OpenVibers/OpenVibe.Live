@@ -15,7 +15,7 @@ const cut = (src, name) => { const at = src.search(new RegExp(`^(?:async )?funct
 const list = { innerHTML: '' }, header = { style: {} };
 const ctx = vm.createContext({
     navigator: {}, window: {}, esc: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'), escapeHtml: (s) => String(s), ovNumber: (n) => String(n), ovImgW: (u) => u, OV_IMG_RETRY: '',
-    timeAgo: () => '1m ago', _ovNameAttr: () => '', _cardAiHTML: () => '', homeRailRange: () => ({ offset: 0, limit: 4, append: false, rail: {} }), homeRailLoaded() {}, renderHomePagination() {},
+    timeAgo: () => '1m ago', _ovNameAttr: () => '', _cardAiHTML: () => '', homeRailRange: () => ({ offset: 0, limit: 4, append: false, rail: {} }), homeRailLoaded() {}, renderHomePagination() {}, _homeLater: (_el, _key, fn) => fn,
     document: { getElementById: (id) => (id === 'home-pastes-list' ? list : id === 'home-pastes-header' ? header : null) }, ovPutCards: (el, html) => { el.innerHTML = html; },
     apiSWR: async (url, render) => render({ pastes: ctx.pastes }), pasteHref: (s) => `/p/${s}`,
 });
