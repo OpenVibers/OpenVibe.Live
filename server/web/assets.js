@@ -58,6 +58,7 @@ const MANIFEST_MARK = '<!--ov:asset-manifest-->';
 // the one a link from another OpenVibe page carried, with the display settings (the season switch among them).
 const LOOK_BOOT_MARK = '<!--ov:look-boot-->';
 const { BOOT: LOOK_BOOT } = require('openvibe-shared/look-boot');
+const themePaint = require('./theme-paint');
 const ROUTE_CSS_MARK = '<!--ov:route-css-->';
 const ROUTE_JS_MARK = '<!--ov:route-js-->';
 const FEATURES_PATH = path.join(PUBLIC_DIR, 'features.json');
@@ -364,7 +365,7 @@ function soonAssets(urlPath, kind, have) {
 }
 
 /** Rewrite asset references in an HTML string and fill the manifest placeholder, if present. */
-function rewriteHtml(html) {
+function rewriteHtml(html, themed = true) {
     let out = html.replace(REF_RE, (m, q, urlPath) => {
         const h = hashOf(urlPath);
         return h ? `${q}${urlPath}?v=${h}${q}` : m;
@@ -374,7 +375,9 @@ function rewriteHtml(html) {
     // The network's icons, drawn here rather than swapped in the browser (plan L49; server/web/glyphs-html.js).
     out = glyphHtml.render(out);
     if (out.includes('</head>') && /\bovg" data-ovg=/.test(out) && !out.includes('id="ov-glyphs-first"')) out = out.replace('</head>', () => `<style id="ov-glyphs-first">${glyphHtml.STYLE}</style>\n</head>`);
-    if (out.includes(LOOK_BOOT_MARK)) out = out.replace(LOOK_BOOT_MARK, () => `<script>${LOOK_BOOT}</script>`);
+    const hasLookBoot = out.includes(LOOK_BOOT_MARK);
+    if (hasLookBoot) out = out.replace(LOOK_BOOT_MARK, () => themePaint.urls() ? '' : `<script>${LOOK_BOOT}</script>`);
+    if (themed) out = themePaint.apply(out, hasLookBoot);
     if (out.includes(MANIFEST_MARK)) {
         const reg = features();
         const payload = {
@@ -521,20 +524,21 @@ function document(relPath) {
     if (!file.startsWith(PUBLIC_DIR + path.sep)) throw new Error('document outside public/');
     const now = Date.now();
     const cached = docs.get(file);
-    if (cached && now - cached.checkedAt < RECHECK_MS) return cached;
+    const themeKey = themePaint.key();
+    if (cached && cached.themeKey === themeKey && now - cached.checkedAt < RECHECK_MS) return cached;
     let st;
     try { st = fs.statSync(file); } catch { return cached || null; }
     // Touch every referenced hash so `generation` reflects the current files before comparing.
     if (cached && cached.mtimeMs === st.mtimeMs) {
         for (const ref of cached.refs) hashOf(ref);
         manifest();
-        if (cached.gen === generation) { cached.checkedAt = now; return cached; }
+        if (cached.gen === generation && cached.themeKey === themeKey) { cached.checkedAt = now; return cached; }
     }
     let raw = fs.readFileSync(file, 'utf8');
     const refs = new Set();
     raw.replace(REF_RE, (m, q, urlPath) => { refs.add(urlPath); return m; });
-    const html = rewriteHtml(raw);
-    const entry = { html, mtimeMs: st.mtimeMs, gen: generation, checkedAt: now, refs, version: `${st.mtimeMs}:${generation}` };
+    const html = rewriteHtml(raw, !/^obs\//.test(relPath));
+    const entry = { html, mtimeMs: st.mtimeMs, gen: generation, checkedAt: now, refs, themeKey, version: `${st.mtimeMs}:${generation}${themeKey ? `:${themeKey}` : ''}` };
     docs.set(file, entry);
     return entry;
 }

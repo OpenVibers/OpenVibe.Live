@@ -2,6 +2,7 @@
 
 const path = require('path');
 const assets = require('./assets');
+const themePaint = require('./theme-paint');
 const frame = require('openvibe-shared/frame');
 const { applyStandaloneCsp, documentProfile } = require('./standalone-csp');
 
@@ -23,6 +24,7 @@ let _finishFailed = false;
  * (its data-ov-first-nav style) is sent as it is: finishDocument's mount pattern would reach past the printed bar.
  */
 function finishHtml(html, urlPath) {
+    html = themePaint.apply(html);
     const source = String(html);
     if (!source.includes('id="navbar-mount"') || source.includes('<style data-ov-first-nav')) return html;
     const here = String(urlPath || '/').replace(/\/+$/, '') || '/';
@@ -52,6 +54,7 @@ function sendDocument(res, relPath, urlPath) {
     // The SPA shell carries only the assets of the route being opened (see public/features.json).
     let html = relPath === 'index.html' ? assets.renderRoute(doc.html, urlPath || '/') : doc.html;
     if (relPath === 'index.html') html = finishHtml(html, urlPath);
+    else if (!/^obs\//.test(relPath)) html = themePaint.apply(html);
     try { res.setHeader('Content-Security-Policy-Report-Only', assets.cspReportOnly(html)); } catch { /* */ }
     applyStandaloneCsp(res, documentProfile(path.normalize(relPath)));
     res.type('html').send(html);

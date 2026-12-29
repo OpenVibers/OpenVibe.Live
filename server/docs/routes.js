@@ -386,7 +386,7 @@ function sendDoc(req, res, name) {
     const rendered = renderMarkdown(markdown);
     res.set('Cache-Control', cache.htmlHeaders({ maxAge: 300 }));
     res.set('Link', agentLayer.linkHeaderTags(pagePath(name)).header);
-    res.type('html').send(renderPage({ name, ...rendered }));
+    res.type('html').send(require('../web/theme-paint').apply(renderPage({ name, ...rendered }), true));
 }
 
 /** A relative link in a doc's Markdown as its twin serves it: another doc is that doc's twin (whip.md → /docs/whip.md). */
