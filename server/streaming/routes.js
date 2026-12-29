@@ -1508,6 +1508,20 @@ router.get('/following', requireAuth, async (req, res) => {
     }
 });
 
+// Which of these ended streams may still be shown to everybody: { shown, hidden, unknown } (media-proxy/hidden-streams.js).
+// OpenVibe.Network's feed asks for its cards ("Alex went live", "4 people watched Alex live"), so they leave with a
+// recording that was deleted or is not public any more (the owner, 12-28: "These should prolly clear from feed when vod is
+// deleted"). It says no more than /replay/<id> does: whether there is something to watch.
+router.get('/shown', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const ids = String(req.query.ids || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!ids.length || ids.length > 100 || !ids.every((x) => /^\d{1,12}$/.test(x))) return res.status(400).json({ error: 'ids: 1 to 100 stream numbers, separated by commas' });
+    try { res.json(await require('../media-proxy/hidden-streams').sort(ids.map(Number))); } catch (err) {
+        console.warn('[Streams] which streams are shown:', err.message);
+        res.status(503).json({ error: 'Try again' });
+    }
+});
+
 // ── Is Each Announced Stream Still On (chat's "went live" lines) ─────
 // 12-23 (the owner, a channel's chat): "went live" lines kept a red Watch for streams over for hours. → { streams:
 // { id: { live: true } | { live: false, vod_id, settled } } }. vod_id is a public, finished recording with a length

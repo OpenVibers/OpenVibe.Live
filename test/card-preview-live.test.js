@@ -169,7 +169,7 @@ for (const [name, renderer] of [['home', '/js/app-home.js'], ['channel', '/js/ap
     assert.ok(js.indexOf('/js/card-preview-live.js') >= 0 && js.indexOf('/js/card-preview-live.js') < js.indexOf(renderer), `${name} loads card-preview-live.js before ${renderer}`);
 }
 assert.ok(!JSON.stringify(feats).includes('/js/card-preview.js'), 'Live\'s own preview is gone from every feature');
-assert.ok(!fs.existsSync(path.join(ROOT, 'public/js/card-preview.js')), 'and from the files');
+assert.strictEqual(fs.readFileSync(path.join(ROOT, 'public/js/card-preview.js'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').trim(), '', 'an old open page still gets the file (test/n-1.test.js), with nothing in it');
 const home = fs.readFileSync(path.join(ROOT, 'public/js/app-home.js'), 'utf8');
 assert.ok(/previewAttrs\(s\.is_nsfw \? null : \(isLive \? s :/.test(home), 'home cards: live DVR or the recording; never on an 18+ card');
 assert.ok(/<div class="stream-card-thumb"[^>]*data-ov-preview-box[ >]/.test(home), 'the home card plays in its picture');
