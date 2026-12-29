@@ -206,6 +206,16 @@ const GEOMETRY = `(() => {
             send({ type: 'chat', id: 990, user_id: 51, username: 'alex', display_name: 'Alex', message: 'after the replay', timestamp: new Date().toISOString(), stream_id: state.live });
             await h.eventually(async () => assert.ok(await p.evaluate("document.body.innerText.includes('after the replay')")), { timeout: 5000, every: 100 });
             assert.deepStrictEqual((await facts()).dividers.map((d) => d.text), both, 'two restarts stay two');
+            // Straight after each other, nothing between them; the first said again; and one drawn live while the history that
+            // has it too is on its way.
+            send({ type: 'stream-event', id: 'ev-9', kind: 'reconnect', gap_s: 9, timestamp: new Date().toISOString() });
+            await h.eventually(async () => assert.strictEqual((await facts()).dividers.at(-1).text, 'Stream restarted, 9 s'), { timeout: 5000, every: 100 });
+            await p.evaluate(`addChatDivider('restarted', { gapS: 5, id: 'ev-5', at: Date.now() })`);
+            assert.deepStrictEqual((await facts()).dividers.map((d) => d.text), [...both, 'Stream restarted, 9 s'], 'each its own line');
+            state.events.push({ type: 'stream-event', id: 'ev-7', kind: 'reconnect', gap_s: 7, timestamp: new Date().toISOString() });
+            await p.evaluate(`(async () => { const read = hydrateActiveChatHistory(chatStreamId); addChatDivider('restarted', { gapS: 7, id: 'ev-7', at: Date.now() }); await read; })()`);
+            assert.strictEqual((await facts()).dividers.filter((d) => d.text === 'Stream restarted, 7 s').length, 1, 'one line for one restart');
+            state.events.length = state.events.findIndex((e) => e.id === 'ev-9');
             await shot('popout-after');
             // The same rows in light: theme tokens only.
             if (process.env.OV_SHOTS) {

@@ -25,7 +25,7 @@ const ROWS = [
     row(4, 'Somebody', 'taken away by a moderator', { is_deleted: 1 }),
     row(5, 'Alex', 'true'),
 ];
-let history = ROWS;
+let history = ROWS, slow = 0;
 const json = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); };
 const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -33,6 +33,7 @@ const server = http.createServer((req, res) => {
     // /overlay/chat/<name> shows every slot of that person (the channel's room), /overlay/chat/<name>/<slot> one of them.
     if (url.pathname === '/api/chat/channel/1/history') return json(res, { messages: history });
     if (url.pathname === '/api/chat/9/history') return json(res, { messages: history });
+    if (/^\/api\/streams\/channel\//.test(url.pathname) && slow > 0) { slow--; res.statusCode = 503; return res.end(); }
     if (/^\/api\/streams\/channel\//.test(url.pathname)) return json(res, { channel: { user_id: 1 }, stream: { id: 9, managed_stream_slug: 'irl' }, streams: [] });
     if (url.pathname.startsWith('/api/')) return json(res, {});
     const from = url.pathname.startsWith('/shared/') ? SHARED : PUBLIC;
@@ -59,11 +60,11 @@ wss.on('connection', (ws) => { sockets.add(ws); ws.on('close', () => sockets.del
             want.forEach((w, i) => assert.ok(got[i].includes(w), `${why}, line ${i + 1}: ${got[i]}`));
         }, { timeout: 8000 });
         const OLD = ['filters or sploofs are standard', 'What did you get for Christmas', 'true'];
-        for (const [name, list, address] of [['every slot', [...ROWS].reverse(), 'alex'], ['one slot', ROWS, 'alex/irl']]) {
-            history = list;
+        for (const [name, list, address] of [['every slot', [...ROWS].reverse(), 'alex'], ['one slot', ROWS, 'alex/irl'], ['the channel answers late', ROWS, 'alex']]) {
+            history = list; slow = name === 'the channel answers late' ? 1 : 0;
             const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 600 });
             await p.goto(`${base}/overlay/chat/${address}?fade=0`, { maxMs: 8000 });
-            await says(p, OLD, `the last lines are there at once, in order (${name}); no system line, nothing a moderator took away`);
+            await says(p, OLD, `the last lines are there, in order (${name}); no system line, nothing a moderator took away`);
             await h.eventually(async () => assert.ok(sockets.size > 0, 'it joined the chat'), { timeout: 8000 });
             const send = (m) => { for (const ws of sockets) ws.send(JSON.stringify(m)); };
             const line = (id, message, more = {}) => send({ type: 'chat', id, stream_id: 9, username: 'Patrick', message, message_type: 'chat', timestamp: '2026-12-28T23:00:00Z', ...more });

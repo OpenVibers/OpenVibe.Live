@@ -814,6 +814,7 @@ body.no-shadow .msg { text-shadow: none; }
             // Re-resolve in case stream changed
             const ok = await resolveStream();
             if (ok) {
+                if (inChannelRoom && !began) await begin();   // the channel did not answer when the overlay opened
                 connectChat();
             } else {
                 // Channel offline — keep polling
@@ -846,6 +847,15 @@ body.no-shadow .msg { text-shadow: none; }
         } catch { /* ignore */ }
     }
 
+    /** The emotes (and again every few minutes) and the last lines, once. */
+    let began = false;
+    async function begin() {
+        began = true;
+        await loadEmotes();
+        await loadHistory();
+        setInterval(loadEmotes, EMOTE_LOAD_INTERVAL);
+    }
+
     // ── Bootstrap ──────────────────────────────────────────────
     async function init() {
         // demo=1: sample messages from each platform, again and again, so the dashboard's preview shows the look (fade,
@@ -866,12 +876,8 @@ body.no-shadow .msg { text-shadow: none; }
         document.addEventListener('DOMContentLoaded', decorateOnReady);
         const ok = await resolveStream();
         if (ok) {
-            await loadEmotes();
-            await loadHistory();
+            await begin();
             connectChat();
-
-            // Periodic emote refresh
-            setInterval(loadEmotes, EMOTE_LOAD_INTERVAL);
         } else {
             // Poll until stream comes online
             scheduleReconnect();

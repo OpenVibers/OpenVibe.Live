@@ -1326,6 +1326,8 @@ function _chatPutBackNotice(container, n) {
         return;
     }
     const el = n.node;
+    // A restart line of an event the history brought too: one is enough.
+    if (el?.dataset?.streamEvId && container.querySelector(`.chat-divider[data-stream-ev-id="${CSS.escape(el.dataset.streamEvId)}"]`)) return;
     if (!el || el.classList.contains('chat-msg-deleted') || el.isConnected) return;
     const id = _chatId(el.dataset.msgId);
     if (id != null && _chatRowAlreadyRendered(container, id, el.dataset.chatScope || _chatActiveScope())) return;
