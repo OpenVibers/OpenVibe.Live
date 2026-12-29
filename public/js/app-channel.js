@@ -3507,13 +3507,26 @@ function _applyBotEmbed(botEmbed, username) {
     function presenceUI() {
         if (!presenceRow) return;
         const state = presenceState(), folded = !!(state && state.collapsed);
-        const visible = !!(robotId && state && (state.online === false || folded));
+        const known = !!(robotId && state && (state.online === false || folded));
+        // Folded, an offline robot takes no room at all (the owner, 12-28, a phone: "waste of space"): it is one line in the
+        // channel's menu, and its panel is back by itself when it is online. Opened from there, the row says so and closes it.
+        const away = known && folded && state.online === false;
+        const visible = known && !away;   // closed by hand while it is online: the row stays, to open it again
         presenceRow.hidden = !visible;
+        const menuItem = document.getElementById('ch-menu-robot');
+        if (menuItem) {
+            menuItem.hidden = !away;
+            const called = botEmbed && (botEmbed.robot_name || botEmbed.name);
+            const words = menuItem.querySelector('span');
+            if (words) words.textContent = `${typeof called === 'string' && called.trim() ? called.trim().slice(0, 40) : 'Robot'} (offline)`;
+        }
         if (pageEl && pageEl.classList) pageEl.classList.toggle('ch-bot-presence-row', visible);
         if (section && section.classList) {
             section.classList.toggle('ch-bot-offline-folded', folded);
+            section.classList.toggle('ch-bot-away', away);
             section.setAttribute('aria-labelledby', folded ? 'ch-bot-offline-name' : 'ch-bot-heading');
         }
+        if (away && presenceButton) { presenceButton.setAttribute('aria-expanded', 'false'); presenceButton.textContent = 'Show'; }
         if (!visible) return;
         const name = botEmbed && (botEmbed.robot_name || botEmbed.name);
         if (presenceName) presenceName.textContent = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : 'Robot';
@@ -3565,6 +3578,17 @@ function _applyBotEmbed(botEmbed, username) {
         presenceButton.addEventListener('click', () => {
             const visit = _applyBotEmbed.presenceVisit;
             if (visit && !visit.refused) visit.availability.toggle(presenceButton.getAttribute('aria-expanded') !== 'true');
+        });
+    }
+    const robotItem = document.getElementById('ch-menu-robot');
+    if (robotItem && robotItem.dataset.bound !== '1') {
+        robotItem.dataset.bound = '1';
+        robotItem.addEventListener('click', () => {
+            const visit = _applyBotEmbed.presenceVisit;
+            document.getElementById('ch-more')?.removeAttribute('open');
+            if (visit && !visit.refused) visit.availability.toggle(true);
+            document.getElementById('ch-bot-section')?.scrollIntoView({ block: 'nearest' });
+            if (presenceButton) presenceButton.focus({ preventScroll: true });   // the way back: Hide
         });
     }
     // Another robot (or none): its stage says again whether it has a game.
