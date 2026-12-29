@@ -81,6 +81,7 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
     return { all, total: Number(countRow.n || 0) };
 }
 
+const HOUR_MS = 3600000;
 /** Where the day's cited summary is cached (deleting a take of that day drops it: server/rundown/today.js forgetTakes). */
 const summaryKey = (date) => `rundown_day_summary:${date}`;
 
@@ -160,8 +161,25 @@ async function summary(date, takes) {
     // made public after the fact (12-28).
     const read = new Set(fits ? summaryTakeIds(cached) || [] : []);
     const settled = ended && takes.slice(0, 30).every((t) => read.has(Number(t.id)));
-    if (fits && (settled || Date.now() - Number(cached.generated_at) < 3600000) && summaryTakeIds(cached)
-        && await sourcesPublic(summaryTakeIds(cached))) return cached;
+    // An empty answer (the writer cited nothing, or the call failed) is kept for the hour too, so the AI is not asked
+    // again on every page view; unlike a ready one it is asked again after that hour even once the day is over.
+    const fresh = cached && Date.now() - Number(cached.generated_at) < HOUR_MS;
+    const kept = fits && (cached.sentences.length ? (settled || fresh) : fresh);
+    if (kept && summaryTakeIds(cached) && await sourcesPublic(summaryTakeIds(cached))) return cached;
+    return await writeOnce(key, () => write(date, takes, key));
+}
+
+/** One AI run per day at a time: requests that arrive while it writes wait for the same answer. */
+const writing = new Map();
+function writeOnce(key, run) {
+    if (writing.has(key)) return writing.get(key);
+    const p = Promise.resolve().then(run).finally(() => writing.delete(key));
+    writing.set(key, p);
+    return p;
+}
+
+/** Ask the AI for the day's cited summary and store what came back, an empty answer included (bound to its takes). */
+async function write(date, takes, key) {
     const enabled = await db.getSetting('ai_rundown_day_summary_enabled');
     if (!['true', '1'].includes(String(enabled))) return { status: 'disabled', sentences: [] };
     const llm = require('../ai/llm');
@@ -173,9 +191,15 @@ async function summary(date, takes) {
         streamer: t.channel.username, when: t.time, what: `[take:${t.id}] ${t.what}`, take: t.take,
         quote: t.topic && t.topic.title ? `Topic: ${t.topic.title}` : null,
     })) };
+    // An answer with no sentence is stored too, with its time, bound to the takes fed (a delete of one still drops it).
+    const empty = async () => {
+        const none = { status: 'unavailable', generated_at: Date.now(), sentences: [], source_ids: fed.map((t) => Number(t.id)) };
+        try { await storeBound(key, none, none.source_ids); } catch { /* best effort: the answer is the same */ }
+        return { status: 'unavailable', sentences: [] };
+    };
     let out;
     try { out = await require('../ai/ai-service').structured('live.rundown.topic', input, { meter: { kind: 'rundown_day', role: 'chat', source: 'rundown' } }); }
-    catch { return { status: 'unavailable', sentences: [] }; }
+    catch { return await empty(); }
     // A sentence may cite only a take the model read: those are the ones source_ids lists, so a delete of any take a
     // sentence rests on finds the summary (a take past the 30 fed was never in its words).
     const ids = new Set(fed.map((t) => t.id));
@@ -191,14 +215,15 @@ async function summary(date, takes) {
     // A take made non-public, hidden or deleted while the AI wrote: its sentences are not kept.
     let still;
     try { still = new Set((await dayData(date, { viewer: null, offset: 0, limit: 100 })).all.map((t) => t.id)); }
-    catch { return { status: 'unavailable', sentences: [] }; }
+    catch { return await empty(); }
     for (let i = sentences.length - 1; i >= 0; i--) if (sentences[i].take_ids.some((id) => !still.has(id))) sentences.splice(i, 1);
     const channelByTake = new Map(takes.map((t) => [t.id, t.channel.id]));
     for (const sentence of sentences) sentence.channel_ids = [...new Set(sentence.take_ids.map((id) => channelByTake.get(id)).filter((id) => id != null))];
     // source_ids: every take the model read, so a delete can tell whether this summary used one (today.js forgetTakes).
     const result = { status: sentences.length ? 'ready' : 'unavailable', generated_at: Date.now(), sentences, source_ids: fed.map((t) => Number(t.id)) };
     // A take that went (or stopped being public) while this was written takes the summary with it.
-    if (sentences.length && !await storeBound(key, result, result.source_ids)) return { status: 'unavailable', sentences: [] };
+    if (!sentences.length) return await empty();
+    if (!await storeBound(key, result, result.source_ids)) return { status: 'unavailable', sentences: [] };
     return result;
 }
 
@@ -210,8 +235,12 @@ async function getDay(date, opts = {}) {
     // The summary is stored once per day and every visitor reads it, so it is written from what a guest sees, never
     // from a signed-in streamer's own private or limited takes (audit 12-24).
     const guest = !(opts.viewer && opts.viewer.userId);
-    const summaryRows = guest && offset === 0 && limit >= 100 ? all : (await dayData(date, { viewer: null, offset: 0, limit: 100 })).all;
-    const summaryData = await summary(date, summaryRows);
+    // Only the first page carries it: later pages of the same day (the front page reads up to three more) say null.
+    let summaryData = null;
+    if (offset === 0) {
+        const summaryRows = guest && limit >= 100 ? all : (await dayData(date, { viewer: null, offset: 0, limit: 100 })).all;
+        summaryData = await summary(date, summaryRows);
+    }
     return { date, summary: summaryData, timeline: { items: all, total, offset, limit, next_offset: offset + all.length < total ? offset + all.length : null } };
 }
 

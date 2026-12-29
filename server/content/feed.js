@@ -235,6 +235,8 @@ async function recapItem(r) {
     if (!await require('../recap/recap').shownToEveryone(r.stream_id, { exact: true })) return null;
     const owner = await userById(r.user_id);
     if (!owner || banned(owner)) return null;
+    // The headline and summary may name a top chatter or tipper: only people who still have an account.
+    await require('../recap/recap').withoutErased(j);
     return {
         kind: 'recap', id: Number(r.stream_id), href: `/recap/${Number(r.stream_id)}`,
         title: clean(j.write.headline || j.stream.title, 140) || 'After-show report',

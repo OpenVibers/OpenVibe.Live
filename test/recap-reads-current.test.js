@@ -32,6 +32,9 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
 
     await db.createUser({ username: 'nightowl', email: 'nightowl@example.test', password_hash: 'x', display_name: 'Nightowl', stream_key: 'nightowl'.padEnd(32, '0') });
     const host = Number((await db.get('SELECT id FROM users WHERE username = ?', ['nightowl'])).id);
+    // The busiest chatter has an account on Live: a report names only people whose account still stands.
+    await db.createUser({ username: 'busyfan', email: 'busyfan@example.test', password_hash: 'x', display_name: 'Busy Fan', stream_key: 'busyfan'.padEnd(32, '0') });
+    const fan = Number((await db.get('SELECT id FROM users WHERE username = ?', ['busyfan'])).id);
     const addStream = async (title, startedMins, endedMins, extra = {}) => Number((await db.run(
         `INSERT INTO streams (user_id, title, category, protocol, is_live, started_at, ended_at, duration_seconds, end_reason, deliberate_end, broadcast_id)
          VALUES (?, ?, 'irl', 'webrtc', 0, ?, ?, ?, ?, ?, ?) RETURNING id`,
@@ -50,7 +53,7 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
         askedChat.push(body.kind);
         if (chatDown.has(body.kind)) return null;
         if (body.kind === 'stream') return { messages: Number(body.stream_id) === sid ? 420 : 30, chatters: 37, sounds: 2 };
-        if (body.kind === 'channel-top') return { top_chatters: [{ user_id: host + 1000, username: 'busyfan', display_name: 'Busy Fan', count: 50 }] };
+        if (body.kind === 'channel-top') return { top_chatters: [{ user_id: fan, username: 'busyfan', display_name: 'Busy Fan', count: 50 }] };
         if (body.kind === 'site') return { messages: 900, chatters: 60 };
         return null;
     };
