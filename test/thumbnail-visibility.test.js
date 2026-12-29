@@ -85,7 +85,7 @@ const jpeg = (n) => Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer
             const a = await get(`/api/thumbnails/${live}`);
             assert.deepStrictEqual([a.status, a.headers.get('cache-control')], [200, 'no-cache'], `public ${s.sid}: live frame`);
             const b = await get(`/api/thumbnails/${first}`);
-            assert.deepStrictEqual([b.status, b.headers.get('cache-control')], [200, 'public, max-age=86400'], `public ${s.sid}: first frame`);
+            assert.deepStrictEqual([b.status, b.headers.get('cache-control')], [200, 'public, max-age=600'], `public ${s.sid}: first frame`);
             const c = await get(`/api/thumbnails/${current}`);
             assert.deepStrictEqual([c.status, c.headers.get('cache-control')], [200, 'public, max-age=30'], `public ${s.sid}: current file`);
             const d = await get(`/api/thumbnails/${old}`);
