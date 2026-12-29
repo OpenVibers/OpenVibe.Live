@@ -160,6 +160,58 @@ publisher). The stream-slot settings form (`broadcast-workspace.js`) exposes per
 quality preset, video/audio bitrate, fps, x264 encoder speed, and for `srt://` URLs the latency
 and passphrase.
 
+## Your page there
+
+`server/profiles-elsewhere/` keeps your page on another site in step with what you set on OpenVibe.Live: one small
+file per site (`fields()`, `check(field, value)`, `read`, `write`) and one common part (`index.js`). RobotStreamer is
+the first site; its name and description are built, its button rows, Twitch, YouTube and Kick come next.
+
+What the common part promises, for every site:
+
+- Only the owner of the stream slot reads or writes its page (403 for anybody else, staff included).
+- One write at a time per account there: two slots on one RobotStreamer account are written one after the other.
+- Read, change only what differs, write everything back, read again and compare. Nothing is written when nothing
+  differs. A field the site refused is an error in the site's own words (RobotStreamer answers `status: true` with
+  `error[]`, so its own robot and field are looked for there).
+- The five versions before the last changes of each field are kept (in memory, lost on a restart) so a change can be
+  taken back.
+- At most one save a minute per account (429 with `retry_after`). The stream-title mirror is outside that count: every
+  new title still reaches the robot's name as often as it changes, as before.
+- Tokens never leave the server: answers carry only the fields, and an error that would name a token has it cut out.
+- The description is drawn as HTML in other people's browsers: only what the slot's owner typed goes in. The title
+  mirror can write the name only.
+
+The routes (off unless `LIVE_PAGES_ELSEWHERE=1`; they answer 404 otherwise):
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /api/streams/managed/:id/elsewhere/robotstreamer` | | `{ site, fields, page: { name, description }, versions }` |
+| `PUT /api/streams/managed/:id/elsewhere/robotstreamer` | `{ name?, description? }` | `{ changed, page }`, or `{ error, problems }` (400), `{ error, refused }` (422), `retry_after` (429) |
+| `POST /api/streams/managed/:id/elsewhere/robotstreamer/take-back` | `{ field }` | `{ changed, page }`, or 409 when there is nothing to take back |
+
+### RobotStreamer's rules
+
+Measured on robot 6980 on 2026-12-28. Saving is `POST /v1/get_user_settings`, then `/v2/set_user_settings` with the
+whole account and every robot: a robot left out is deleted. A refused description leaves the old one.
+
+| Field | Rule | Our words when it is broken |
+| --- | --- | --- |
+| Name | 1 to 140 characters, one line; emoji, quotes, @ and % pass | "The name is 150 characters; RobotStreamer takes at most 140. Take out 10." |
+| Description: length | at most 7000 characters | "It is 7010 characters; RobotStreamer takes at most 7000. Take out 10." |
+| Description: characters | letters a-z and A-Z, digits, space and `. , < > = ? & : / - _ # ! $` only | `'` `"` backtick: "A quote mark is not allowed there. Leave it out." Line break: "A line break is not allowed. Use <br> instead." Tab, @, and any other (`% ; + * ( ) [ ] { } ~ \| ^ \`, accents, emoji): said by name |
+| Description: tags | `<img>`, `<br>` and `<a>` only; `</a>` closes a link; comments `<!-- -->` pass | "The tag <div> is not allowed. RobotStreamer takes only <img>, <br> and <a>." |
+| `<img>` | `src`, `width`, `height` only; `src` starts with `https://i.imgur.com/` (`http://` passes too), has no `?`, ends in `.gif`, `.png` or `.jpg`; sizes are numbers | "A picture must be on imgur: its address starts with https://i.imgur.com/." |
+| `<a>` | `href` only, any address (`#jump`, `mailto:` pass), but no `@` or `%` in it | "<a> takes only href. Leave out target." |
+| `<br>` | nothing more | "<br> takes nothing more. Leave out class." |
+
+Attribute values are written without quotes (`<img src=https://i.imgur.com/abc.png width=300>`): a double quote is
+never sent. RobotStreamer draws the description centred, 12 px on a phone and 14 px on a computer, grey on
+rgb(44, 44, 50), 349 px wide on a 360 px phone and 709 px at 1280; pictures at most 100 % wide and 1000 px tall;
+links open a new tab. An open page reads the name and description again every 30 to 60 seconds.
+
+Tests: `test/pages-elsewhere-robotstreamer.test.js` (a stub of RobotStreamer that saves the whole account, deletes a
+robot left out and answers `status: true` with `error[]`; never the real site).
+
 ## Tests
 
 - `test/rs-passthrough-lifecycle.test.js` — stop-when-source-ended, backoff, cap, relaunch, status.
