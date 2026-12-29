@@ -372,13 +372,15 @@ async function stillsUnderThePlane() {
         const run = (id, streamId, transportId, state) => new RemoteProcess(plane, { t: 'process', id, pid: 5000 + streamId, state,
             appData: { capture: { streamId, kind: 'speech', transportId, producerId: 'pa', firstIndex: 4, startedAt: Date.now() - 40000,
                 runs: [{ firstIndex: 0, baseSec: 2 }, { firstIndex: 4, baseSec: 60 }] } } });
-        const pc = run('pc', 31, 'tc', 'started'), pc2 = run('pc2', 32, 'tc2', 'ended');
+        // Held, as the plane's list gives them (#2128's snapshot): their end waits until Live watches them.
+        const pc = Object.assign(run('pc', 31, 'tc', 'started'), { _held: true }), pc2 = Object.assign(run('pc2', 32, 'tc2', 'ended'), { _held: true });
         await sfu._adoptPlane([router, ts, ts2, ts3, tc, tc2, tc3, cs, cs3, ...consumers, pc, pc2]);
         const room = sfu.rooms.get('stream-31');
         assert.ok(room && room.still && room.still.transport === ts, 'the still consumer is taken back');
         assert.equal(cs.paused, true, 'paused again: the Live before stopped in the middle of a grab');
         assert.ok(ts2.closed && ts3.closed && !ts.closed, 'a still with no consumer and a second still in the room are closed');
         assert.ok(audio.isCapturing(31), 'the speech capture the plane runs is this Live\'s again: no second ffmpeg starts');
+        assert.equal(pc._held, false, 'and watched: its end reaches the capture\'s listeners');
         assert.ok(!audio.isCapturing(32) && !audio.isCapturing(33));
         assert.ok(!tc.closed && tc2.closed && tc3.closed, 'the transports of an ended capture and of none are closed');
         assert.deepEqual(asked, ['close pc2'], 'the capture that ended meanwhile is closed in the plane, the running one left');
@@ -399,6 +401,40 @@ async function stillsUnderThePlane() {
         assert.equal(second.info.transportId, 'ts', 'the next grab gets the same consumer, not a new one');
         await second.release(false);
         assert.ok(ts.closed && !room.still, 'a failed grab lets it go; the next makes a fresh one');
+
+        // Review of #2129. A fresh still is kept although the close of the one before is not heard yet.
+        const to = obj('transport', 'to', 'r1', still), co = obj('consumer', 'co', 'to', {}, rtp('video'));
+        room.still = { transport: to, consumer: Object.assign(co, { closed: true }), rtpPort: 27150, rtcpPort: 27151 };
+        room.transports.set('plain-to', to);
+        const tn = obj('transport', 'tn', 'r1', { still: { rtpPort: 27152, rtcpPort: 27153 } }), cn = obj('consumer', 'cn', 'tn', {}, rtp('video'));
+        assert.ok(sfu._keepStill({ roomId: 'stream-31', transport: tn, consumer: cn, info: { transportId: 'tn' } }), 'the fresh still is kept');
+        assert.ok(room.still.transport === tn && !tn.closed, 'as the room\'s still');
+        assert.ok(to.closed && !room.transports.has('plain-to'), 'and the one before it is let go');
+        tn.close();
+        // An AI frame from the held still claims no port pair of its own (26700-26999) and gives the still back.
+        const ports = require('../server/streaming/rtp-ports');
+        const visionPath = require.resolve('../server/ai/stream-vision');
+        const { allocateRtpPair, holdRtpPair } = ports;
+        assert.ok(!Object.hasOwn(sfu, 'borrowStill') && !Object.hasOwn(sfu, 'waitForProducer'));
+        let claims = 0, released = null;
+        const warn = console.warn;
+        try {
+            console.warn = () => {};
+            ports.allocateRtpPair = async (...a) => { claims++; return allocateRtpPair(...a); };
+            delete require.cache[visionPath];
+            sfu.waitForProducer = async () => ({ id: 'p1' });
+            sfu.borrowStill = async () => ({ info: { transportId: 'ts', payloadType: 101, mimeType: 'video/VP8', clockRate: 90000 },
+                rtpPort: 27150, rtcpPort: 27151, start: async () => { throw new Error('the test stops it here'); }, release: async (ok) => { released = ok; } });
+            assert.equal(await require(visionPath).captureFrame({ id: 31, protocol: 'webrtc' }), null);
+            assert.equal(claims, 0, 'a held grab claims no port');
+            assert.equal(released, false, 'and gives the still back');
+        } finally {
+            console.warn = warn;
+            Object.assign(ports, { allocateRtpPair, holdRtpPair });
+            delete sfu.borrowStill;   // the class's own again
+            delete sfu.waitForProducer;
+            delete require.cache[visionPath];
+        }
 
         asked.length = 0;
         assert.equal(audio.stopAllCaptures(), 0);

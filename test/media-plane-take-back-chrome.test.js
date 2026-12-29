@@ -11,8 +11,9 @@
  *     message helpers): kept, it goes on with the same producers; not kept, it produces again; the ask not sent, it
  *     says so and the caller produces again.
  *
- * And the server (broadcast-server.js _handleSfuViewerResume): a transport given back with no consumer left answers
- * ok: false and is closed, so the player above watches again at once.
+ * And the server (broadcast-server.js _handleSfuViewerResume, _handleSfuResume): a transport given back with no consumer
+ * (no producer, for the studio) left answers ok: false and is closed, so the player watches again and the studio
+ * produces again at once.
  *
  *   node test/media-plane-take-back-chrome.test.js      (OV_SKIP_BROWSER=1 or no Chrome: the server part only)
  */
@@ -44,6 +45,17 @@ function serverSide() {
         assert.deepEqual(sent, [{ type: 'sfu-viewer-resumed', ok: false }], 'no consumer left: ok: false, so the player watches again');
         assert.deepEqual(closed, [['stream-5', 'peer-1', 'tv']], 'and the empty transport is let go');
         assert.equal(client._sfuViewerTransportId, undefined, 'the socket does not take it as its own');
+
+        // The studio's send transport with no producer left (review of #2129): the same, so the page produces again.
+        sent.length = 0;
+        closed.length = 0;
+        let notified = 0;
+        const notify = broadcast._notifyPendingWatchers;
+        broadcast._notifyPendingWatchers = () => { notified++; };
+        try { broadcast._handleSfuResume(ws, client, { transportId: 'tv', key: 'k' }); } finally { broadcast._notifyPendingWatchers = notify; }
+        assert.deepEqual(sent, [{ type: 'sfu-resumed', ok: false }], 'no producer left: ok: false, so the studio produces again');
+        assert.deepEqual(closed, [['stream-5', 'sfu-peer-1', 'tv']], 'and the empty send transport is let go');
+        assert.equal(notified, 0, 'no watcher is told the stream is back');
     } finally {
         console.log = quiet;
         sfu.claimTransport = claim;

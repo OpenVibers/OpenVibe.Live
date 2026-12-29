@@ -379,6 +379,9 @@ All three read the stream from plain RTP consumers. On a plane whose hello says 
   its ffmpeg runs in the plane like a restream's (`spawn`), writing its segments to `<DATA_DIR>/asr/<stream>` as
   before. The process is tagged with what the next Live needs to number on: its first segment, its start and the
   runs before it.
+- **While no Live is attached** nobody reads the speech segments, so the plane keeps the newest `AI_HEAR_MAX_SPOOL`
+  (40 by default, from the same env file) and the one being written, checking every 5 s, as Live drops the oldest
+  past that cap when it reads them. A Live away for days no longer fills the disk (about 115 MB an hour a stream).
 - **At Live's shutdown** the speech capture is left running (`stopAllCaptures`); every other capture stops as today.
 - **At the next Live's attach** the still consumer is the stream's again (paused, if Live stopped in the middle of a
   grab), and each running speech capture is this Live's again (`adoptPlaneCaptures`): no segment is dropped as an old

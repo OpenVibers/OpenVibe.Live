@@ -128,16 +128,17 @@ async function captureWebrtc(stream, gate) {
     const publishing = () => !strict || webrtcSFU.producerEvidenceCurrent(roomId, videoProducer);
     if (strict && !gate.bindPublication(publishing)) return null;
 
-    // Probe for a free pair instead of deriving one from stream.id (see rtp-ports.js).
-    let rtpPort, rtcpPort;
-    try { ({ rtpPort, rtcpPort } = await allocateRtpPair(26700)); }
-    catch (e) { console.warn(`[AI-See] stream ${stream.id}: ${e.message}`); return null; }
-
-    let consumer;
+    let consumer, rtpPort, rtcpPort;
     if ((gate && !await mayCapture(gate)) || !publishing()) return null;
     // A media plane that carries stills lends the stream's one held consumer, paused until start() (webrtc-sfu.js).
     const held = webrtcSFU.borrowStill ? await webrtcSFU.borrowStill(roomId, videoProducer.id).catch(() => null) : null;
     if (held) ({ rtpPort, rtcpPort, info: consumer } = held);
+    // Otherwise probe for a free pair instead of deriving one from stream.id (see rtp-ports.js): only now, so a held
+    // grab claims none, and the claim is fresh after a wait for the still.
+    else {
+        try { ({ rtpPort, rtcpPort } = await allocateRtpPair(26700)); }
+        catch (e) { console.warn(`[AI-See] stream ${stream.id}: ${e.message}`); return null; }
+    }
     try {
         if (!held) consumer = await webrtcSFU.createPlainConsumer(roomId, videoProducer.id, '127.0.0.1', rtpPort, rtcpPort,
             strict ? { paused: true } : undefined);

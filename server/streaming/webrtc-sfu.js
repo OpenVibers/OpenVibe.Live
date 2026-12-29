@@ -314,6 +314,7 @@ class WebRTCSFU extends EventEmitter {
         try {
             if (still && (still.consumer.closed || still.transport.closed || still.consumer.producerId !== producerId)) {
                 this.closePlainConsumer(roomId, still.transport.id);
+                if (room.still === still) room.still = null;   // gone now, not once its transport's close is heard
                 still = null;
             }
             if (!still) {
@@ -354,10 +355,13 @@ class WebRTCSFU extends EventEmitter {
     /** A still consumer, made or taken back from the plane: kept in its room, its port pair held while it lives. */
     _keepStill({ roomId, transport, consumer, info }) {
         const room = this.rooms.get(roomId);
-        if (!room || !consumer || transport.closed || (room.still && room.still.transport !== transport)) {
+        const other = room && room.still && room.still.transport !== transport && !room.still.transport.closed && !room.still.consumer.closed;
+        if (!room || !consumer || transport.closed || other) {
             this.closePlainConsumer(roomId, transport.id);   // nothing reads it, or the room has its still already
             return null;
         }
+        // One before it whose close is not heard yet (its consumer went first): closed now, the fresh one is the room's.
+        if (room.still && room.still.transport !== transport) this.closePlainConsumer(roomId, room.still.transport.id);
         const { rtpPort, rtcpPort } = transport.appData.still;
         const still = room.still = { transport, consumer, info, rtpPort, rtcpPort };
         holdRtpPair(rtpPort, true);
