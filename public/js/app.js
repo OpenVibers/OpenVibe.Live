@@ -1728,6 +1728,10 @@ function routeFromURL() {
         const _t = parseFloat(new URLSearchParams(window.location.search).get('t'));
         location.replace(videoHref(segments[0], segments[1], Number.isFinite(_t) && _t > 0 ? _t : null));
         return;
+    } else if (segments.length === 2 && segments[0] === 'to' && /^[A-Za-z0-9_]{3,24}$/.test(segments[1])) {
+        // /to/<name>: a channel's link for sites that refuse an @ (server/web/page-status.js sends a full load on).
+        navigate(`/@${segments[1]}`, true);
+        return;
     } else if (segments[0] === 'dashboard') {
         showPage('dashboard');
         whenRouteReady('dashboard', () => { if (typeof loadDashboard === 'function') loadDashboard(); });
