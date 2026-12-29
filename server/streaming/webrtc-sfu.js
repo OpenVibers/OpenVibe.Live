@@ -111,27 +111,30 @@ class WebRTCSFU extends EventEmitter {
     }
 
     /**
-     * Rooms from what the plane holds. WHIP and WHEP connections and the recorder's plain transports outlive a Live;
-     * the rest closed with it.
+     * Rooms from what the plane holds. WHIP and WHEP connections, the recorder's plain transports, the restreams'
+     * (with their FFmpeg) and the site's player's and the browser studio's (held for their pages) outlive a Live; the
+     * rest closed with it.
      */
     async _adoptPlane(objects) {
         this.rooms.clear();
         this._dropHeld();
-        const byRouter = new Map(), byTransport = new Map(), recordings = [];
+        const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [];
         for (const o of objects) {
-            if (o._t === 'router') {
+            if (o._t === 'process') {
+                processes.push(o);
+            } else if (o._t === 'router') {
                 if (!o.appData.roomId) { o.close(); continue; }
                 const room = this._newRoom(o);
                 this.rooms.set(o.appData.roomId, room);
                 byRouter.set(o.id, room);
             } else if (o._t === 'transport') {
                 const room = byRouter.get(o._parent);
-                if (room && o.appData.recording) {
-                    const carried = { ...o.appData.recording, mediaStartedAt: o.appData.mediaStartedAt || null,
+                if (room && (o.appData.recording || o.appData.restream)) {
+                    const carried = { ...(o.appData.recording || {}), mediaStartedAt: o.appData.mediaStartedAt || null,
                         roomId: room.router.appData.roomId, transport: o, consumer: null };
                     room.transports.set(`plain-${o.id}`, o);
                     byTransport.set(o.id, { room, plain: carried });
-                    recordings.push(carried);
+                    if (o.appData.recording) recordings.push(carried); else restreams.set(o.id, carried);
                     continue;
                 }
                 if (room && o.appData.broadcast) { byTransport.set(o.id, { room, peerId: this._holdForClaim(room, o) }); continue; }
@@ -160,6 +163,7 @@ class WebRTCSFU extends EventEmitter {
         await require('./whip-handler').adoptPlaneSessions(this.rooms);
         require('./whep-handler').adoptPlaneSessions(this.rooms);
         await require('./recorder').adoptPlaneRecordings(recordings);
+        await require('./restream-manager').adoptPlaneRestreams(processes, restreams);
     }
 
     /**
@@ -899,6 +903,21 @@ class WebRTCSFU extends EventEmitter {
         const entry = evidence && room?.producers.get(candidate.id);
         return !!entry && entry.producer === evidence.producer && !entry.producer.closed &&
             !this._recorderTransportDead(room.transports.get(`${entry.peerId}-${entry.transportId}`));
+    }
+
+    /**
+     * A recording's source that a media plane carried through Live's restart (recorder.adoptPlaneRecordings): the plane
+     * was sending its RTP to Media all along, so it gets the evidence a fresh payload would give, bound to the producer
+     * and transport as they are now. A transport that is not up gets none.
+     */
+    adoptSourceEvidence(roomId, candidate) {
+        const room = this.rooms.get(roomId);
+        const entry = candidate && room?.producers.get(candidate.id);
+        const transport = entry && room.transports.get(`${entry.peerId}-${entry.transportId}`);
+        if (!entry || entry.producer.closed || entry.producer.paused || !this._recorderTransportUp(transport)) return false;
+        this._recorderEvidence.set(candidate, { producer: entry.producer, transport,
+            epoch: this._recorderTransportEpoch.get(transport), producerEpoch: this._recorderProducerEpoch.get(entry.producer) });
+        return true;
     }
 
     /** A selection remains usable only while this exact producer and its observed transport epoch are healthy. */

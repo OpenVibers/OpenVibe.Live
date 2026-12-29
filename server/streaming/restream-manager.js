@@ -24,6 +24,7 @@ const os = require('os');
 const config = require('../config');
 const restreamIssues = require('./restream-issues');
 const { timestamp, viewerCount, isCurrent, latestMeasurement } = require('./viewer-measurement');
+const { RemoteProcess } = require('../media-plane/client');
 
 const VIEWER_CACHE_MS = 180000;
 const YOUTUBE_POLL_MS = 300000;
@@ -213,6 +214,8 @@ class RestreamManager extends EventEmitter {
         this._destStops = new Map();
         /** @type {Map<number, number>} streamId → `_actionSeq` of its End */
         this._streamEnds = new Map();
+        /** @type {Set<string>} media plane runs stopped while the plane was not attached: stopped at the next attach */
+        this._planeStops = new Set();
     }
 
     /** A Start request's place in line, taken as it arrives; release it when the request is answered. */
@@ -633,6 +636,10 @@ class RestreamManager extends EventEmitter {
             return null;
         }
 
+        // A media plane's run of this destination taken back meanwhile (adoptPlaneRestreams) is the one: no second FFmpeg.
+        const carried = this.sessions.get(key);
+        if (carried && (carried.status === 'live' || carried.status === 'starting')) return carried;
+
         const session = {
             key,
             streamId,
@@ -895,6 +902,10 @@ class RestreamManager extends EventEmitter {
         let audioRtpPort, audioRtcpPort;
 
         let videoConsumer, audioConsumer;
+        // A media plane that runs restreams (docs/media-plane.md, step 3) keeps these consumers and the FFmpeg through a
+        // Live restart: each transport says whose it is, so the next Live finds it (adoptPlaneRestreams).
+        const onPlane = this._planeRestreams();
+        const carry = (kind) => (onPlane ? { appData: { restream: { streamId: session.streamId, destId: session.destId, kind } } } : undefined);
         const closeConsumers = () => {
             if (videoConsumer) webrtcSFU.closePlainConsumer(roomId, videoConsumer.transportId);
             if (audioConsumer) webrtcSFU.closePlainConsumer(roomId, audioConsumer.transportId);
@@ -903,7 +914,7 @@ class RestreamManager extends EventEmitter {
         };
         try {
             videoConsumer = await webrtcSFU.createPlainConsumer(
-                roomId, videoProducerId, '127.0.0.1', videoRtpPort, videoRtcpPort
+                roomId, videoProducerId, '127.0.0.1', videoRtpPort, videoRtcpPort, carry('video')
             );
             console.log(`[Restream] WebRTC: Video consumer created — PT:${videoConsumer.payloadType} SSRC:${videoConsumer.ssrc} port:${videoRtpPort}`);
             if (stopped()) { closeConsumers(); return; }
@@ -912,7 +923,7 @@ class RestreamManager extends EventEmitter {
                 audioRtpPort = await this._allocateFreePort();
                 audioRtcpPort = audioRtpPort + 1;
                 audioConsumer = await webrtcSFU.createPlainConsumer(
-                    roomId, audioProducerId, '127.0.0.1', audioRtpPort, audioRtcpPort
+                    roomId, audioProducerId, '127.0.0.1', audioRtpPort, audioRtcpPort, carry('audio')
                 );
                 console.log(`[Restream] WebRTC: Audio consumer created — PT:${audioConsumer.payloadType} SSRC:${audioConsumer.ssrc} port:${audioRtpPort}`);
                 if (stopped()) { closeConsumers(); return; }
@@ -929,10 +940,14 @@ class RestreamManager extends EventEmitter {
         // Step 4: Build SDP file
         // A file per run: a previous run's cleanup must never delete the file this run is about to read.
         this._sdpSeq = (this._sdpSeq || 0) + 1;
-        const sdpPath = path.join(os.tmpdir(), `openvibe-restream-${session.key.replace(':', '-')}-${this._sdpSeq}.sdp`);
         const sdpContent = this._buildSdp(videoConsumer, audioConsumer, videoRtpPort, audioRtpPort);
-        fs.writeFileSync(sdpPath, sdpContent, 'utf8');
-        console.log(`[Restream] WebRTC: SDP written to ${sdpPath}`);
+        // On a media plane the plane writes it, in a /tmp of its own, where its FFmpeg reads it.
+        const sdpPath = onPlane ? require('../media-plane/client').SDP_ARG
+            : path.join(os.tmpdir(), `openvibe-restream-${session.key.replace(':', '-')}-${this._sdpSeq}.sdp`);
+        if (!onPlane) {
+            fs.writeFileSync(sdpPath, sdpContent, 'utf8');
+            console.log(`[Restream] WebRTC: SDP written to ${sdpPath}`);
+        }
 
         // Store SFU state for cleanup
         session.webrtcState = {
@@ -947,6 +962,7 @@ class RestreamManager extends EventEmitter {
             // Whether THIS ffmpeg invocation was built with an audio mapping. Read by
             // _handleAudioProducerAdded to avoid restarting sessions that already have it.
             hasAudio: !!audioConsumer,
+            ...(onPlane ? { onPlane: true, sdp: sdpContent } : {}),
         };
 
         // Step 5: Spawn FFmpeg with SDP input → RTMP output
@@ -979,16 +995,26 @@ class RestreamManager extends EventEmitter {
         this._spawnFFmpeg(session, args);
         this._startSourceCheck(session);
 
-        // On FFmpeg close, clean up this run's SFU consumers + SDP (never a newer run's).
-        const runState = session.webrtcState;
-        session.dataTapCleanup = () => {
+        session.dataTapCleanup = this._webrtcRunCleanup(session, session.webrtcState);
+    }
+
+    /** On FFmpeg close, clean up this run's SFU consumers + SDP (never a newer run's). */
+    _webrtcRunCleanup(session, runState) {
+        const webrtcSFU = require('./webrtc-sfu');
+        return () => {
             if (!runState) return;
             const { roomId: rid, videoTransportId, audioTransportId, sdpPath: sdp } = runState;
             if (videoTransportId) webrtcSFU.closePlainConsumer(rid, videoTransportId);
             if (audioTransportId) webrtcSFU.closePlainConsumer(rid, audioTransportId);
-            try { fs.unlinkSync(sdp); } catch {}
+            if (sdp && !runState.onPlane) { try { fs.unlinkSync(sdp); } catch {} }
             if (session.webrtcState === runState) session.webrtcState = null;
         };
+    }
+
+    /** Does the media plane attached now run restreams (step 3), so a WebRTC restream's FFmpeg outlives Live? */
+    _planeRestreams() {
+        const worker = require('./webrtc-sfu').worker;
+        return !!(worker && worker.attached && Array.isArray(worker.can) && worker.can.includes('restream') && typeof worker.spawn === 'function');
     }
 
     /**
@@ -1232,13 +1258,28 @@ class RestreamManager extends EventEmitter {
         // ffmpeg then reports frame/fps/bitrate/speed on stdout, which is both the live ACK and
         // the health line the dashboard shows.
         const spawnArgs = args[0] === '-hide_banner' ? ['-hide_banner', '-progress', 'pipe:1', '-stats_period', '1', ...args.slice(1)] : ['-progress', 'pipe:1', ...args];
-        const proc = spawn(ffmpegBin, spawnArgs, {
-            stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        // On a media plane the plane runs it (its stand-in has a ChildProcess's shape), tagged with what the next Live
+        // needs to find it: never the destination's address or key.
+        const state = session.webrtcState;
+        const proc = state?.onPlane && require('./webrtc-sfu').worker?.spawn
+            ? require('./webrtc-sfu').worker.spawn({ bin: ffmpegBin, args: spawnArgs, sdp: state.sdp, appData: { restream: {
+                streamId: session.streamId, destId: session.destId, platform: session.destination?.platform || null,
+                videoProducerId: state.videoProducerId, audioProducerId: state.audioProducerId, videoTransportId: state.videoTransportId,
+                audioTransportId: state.audioTransportId, hasAudio: !!state.hasAudio } } })
+            : spawn(ffmpegBin, spawnArgs, {
+                stdio: ['pipe', 'pipe', 'pipe'],
+            });
+        this._runFFmpeg(session, proc);
+    }
 
+    /**
+     * Watch one FFmpeg run: its progress (the live signal), its exit (the restart rules) and the ACK window. `adopted`:
+     * a media plane's run that this Live took back after its start ({ startedAt, sending }), watched the same way.
+     */
+    _runFFmpeg(session, proc, adopted = null) {
         session.process = proc;
         this._newAttempt(session);
-        session.startedAt = Date.now();
+        session.startedAt = adopted ? adopted.startedAt : Date.now();
         session.liveAt = null;
         session.liveConfirmedThisRun = false; // reset per ffmpeg run; set true once this run reaches 'live'
         session.noSpawnThisAttempt = false;
@@ -1383,6 +1424,7 @@ class RestreamManager extends EventEmitter {
             console.warn(`[Restream] ${session.key}: ${session.lastError}`);
             try { proc.kill('SIGTERM'); } catch { /* */ }
         }, LIVE_ACK_TIMEOUT_MS).unref?.();
+        if (adopted?.sending) confirmLive();
     }
 
     /**
@@ -1626,6 +1668,8 @@ class RestreamManager extends EventEmitter {
         if (session.sourceTimer) { clearInterval(session.sourceTimer); session.sourceTimer = null; }
         if (session.dataTapCleanup) { session.dataTapCleanup(); session.dataTapCleanup = null; }
         if (session.process) {
+            // A media plane's run while the plane is not attached: stopped at the next attach (adoptPlaneRestreams).
+            if (session.process instanceof RemoteProcess && session.process.closed) this._planeStops.add(session.process.id);
             try { session.process.stdin?.end(); } catch {}
             try { session.process.kill('SIGTERM'); } catch {}
             // Force kill after 5s if SIGTERM doesn't work
@@ -2661,12 +2705,82 @@ class RestreamManager extends EventEmitter {
         for (const key of [...this._startTokens.keys()]) this._cancelPendingStart(key);
         for (const runs of this._streamRuns.values()) for (const run of runs) run.cancelled = true;
         this._streamRuns.clear();
+        let left = 0;
         for (const [, session] of this.sessions) {
             session.status = 'stopped';
+            if (session.process instanceof RemoteProcess && !session.process.closed) {
+                // The media plane runs it: it goes on, with its consumers, and the next Live takes it back. Only timers end.
+                for (const t of ['restartTimer', 'stableTimer']) if (session[t]) { clearTimeout(session[t]); session[t] = null; }
+                if (session.sourceTimer) { clearInterval(session.sourceTimer); session.sourceTimer = null; }
+                left++;
+                continue;
+            }
             this._killProcess(session);
         }
+        if (left) console.log(`[Restream] Left ${left} restream(s) to the media plane`);
         this.sessions.clear();
         this._stoppedViewerOutputs.clear();
+    }
+
+    /**
+     * After Live (re)attaches to a media plane (webrtc-sfu.js _adoptPlane): each FFmpeg the plane still runs is a session
+     * of this process again, with its plain consumers, so the boot's resume finds it running and starts no second one.
+     * One that ended while Live was away is handled as an exit is (the restart rules); one whose destination was turned
+     * off or deleted, or whose stream is no longer live, is stopped. A run of this process that the plane no longer
+     * holds (the plane restarted) has ended.
+     * @param {Array<RemoteProcess>} processes
+     * @param {Map<string, { roomId: string }>} plains transport id → a restream's plain transport the plane carried
+     */
+    async adoptPlaneRestreams(processes = [], plains = new Map()) {
+        const db = require('../db/database');
+        const webrtcSFU = require('./webrtc-sfu');
+        const used = new Set(), seen = new Set();
+        for (const proc of processes) {
+            const tag = proc.appData.restream || {};
+            const streamId = Number(tag.streamId), key = this._key(streamId, Number(tag.destId));
+            const transports = [tag.videoTransportId, tag.audioTransportId].filter(Boolean);
+            const roomId = plains.get(tag.videoTransportId)?.roomId || `stream-${streamId}`;
+            const had = this.sessions.get(key);
+            // Attached again, same Live: its own stand-in goes on (a run it was replacing is stopped, its consumers swept).
+            const mine = had && [had.process, had.replaced].find((p) => p instanceof RemoteProcess && p.id === proc.id);
+            if (mine) {
+                seen.add(proc.id);
+                if (mine === had.process) transports.forEach((id) => used.add(id));
+                proc._plane.objects.set(proc.id, mine);
+                Object.assign(mine, { _plane: proc._plane, closed: false });
+                if (proc.state === 'ended') mine._exit(proc.exitCode, proc.signalCode);
+                else if (mine !== had.process || this._planeStops.has(proc.id)) mine.kill('SIGTERM');
+                continue;
+            }
+            const [dest, stream] = had || this._planeStops.has(proc.id) ? [] : await Promise.all([
+                db.getRestreamDestinationById(Number(tag.destId)).catch(() => null), db.getStreamById(streamId).catch(() => null)]);
+            if (!dest?.enabled || !stream?.is_live || this.sessions.has(key) || !transports.length || !transports.every((id) => plains.has(id))) {
+                console.log(`[Restream] ${key}: the media plane's FFmpeg is no longer wanted — stopping it`);
+                proc.close();
+                continue;
+            }
+            transports.forEach((id) => used.add(id));
+            const session = {
+                key, streamId, destId: dest.id, destination: dest, streamInfo: { protocol: 'webrtc' }, status: 'starting', process: null,
+                startedAt: null, restartAttempts: 0, restartDelay: RESTART_BASE_DELAY, viewerReplacement: null, restartTimer: null,
+                stableTimer: null, lastError: null, dataTapCleanup: null,
+                webrtcState: { roomId, onPlane: true, videoProducerId: tag.videoProducerId, audioProducerId: tag.audioProducerId || null,
+                    videoTransportId: tag.videoTransportId, audioTransportId: tag.audioTransportId || null, hasAudio: !!tag.hasAudio },
+            };
+            this.sessions.set(key, session);
+            this._bindSfuEvents();
+            this._runFFmpeg(session, proc, { startedAt: Number(proc.startedAt) || Date.now(), sending: !!proc.sendingAt });
+            session.dataTapCleanup = this._webrtcRunCleanup(session, session.webrtcState);
+            this._startSourceCheck(session);
+            seen.add(proc.id);
+            console.log(`[Restream] ${key}: carried on by the media plane (FFmpeg ${proc.pid}, ${proc.state})`);
+            if (proc.state === 'ended') proc._exit(proc.exitCode, proc.signalCode);
+        }
+        for (const [id, { roomId }] of plains) if (!used.has(id)) webrtcSFU.closePlainConsumer(roomId, id);
+        this._planeStops.clear();
+        for (const session of this.sessions.values()) {
+            for (const p of [session.process, session.replaced]) if (p instanceof RemoteProcess && !seen.has(p.id)) p._exit(null, 'SIGKILL');
+        }
     }
 
     /**

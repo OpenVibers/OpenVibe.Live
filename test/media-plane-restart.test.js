@@ -12,7 +12,9 @@
  * start time). Step 2, the recorder: the recording's RTP reaches the test's Media with no gap over 500 ms, in the one
  * VOD it started in, and is finished once, at the publisher's DELETE. The same with the switch off is today's
  * behaviour: the picture and the recording stop and the publisher loses its session. A plane from before step 2
- * carries no PlainRTP: then the recorder makes no Media VOD for a WebRTC stream.
+ * carries no PlainRTP: then the recorder makes no Media VOD for a WebRTC stream. Step 3, the restreams: a fake
+ * destination (an RTMP ingest that takes only its key) gets the restream through both restarts from the same FFmpeg
+ * (one process, the same pid), with no gap over 500 ms; the key is in nothing the plane prints or answers.
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -22,8 +24,9 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const harness = require('openvibe-shared/browser-harness');
+const { fakeDestination, askPlane } = require('./helpers/media-plane-restream');
 const mediasoup = require('mediasoup');
 
 // The recorder on a media plane, without processes: a plane from before step 2 (no 'plain' in its hello) gets no
@@ -65,6 +68,11 @@ async function recorderUnderThePlane() {
         calls.length = 0;
 
         // The next Live: stream 11 has an older part (paused at a roll), the new one, and a third that never began.
+        // Its WHIP transport carries the camera (p1) and, later, a second video track (p2).
+        const producer = (id) => ({ id, kind: 'video', closed: false, paused: false });
+        const room = { producers: new Map([['p1', { producer: producer('p1'), peerId: 'pub', transportId: 'tw' }]]),
+            transports: new Map([['pub-tw', { id: 'tw', closed: false, iceState: 'connected', dtlsState: 'connected' }]]), consumers: new Map() };
+        sfu.rooms.set('stream-11', room);
         const plain = (id) => ({ id, closed: false, close() { this.closed = true; } });
         const consumer = (paused) => ({ producerId: 'p1', closed: false, paused });
         await recorder.adoptPlaneRecordings([
@@ -79,6 +87,13 @@ async function recorderUnderThePlane() {
         assert.equal(rec.mediaStartedAt, 200, 'its footage keeps its time 0');
         assert.equal(rec.webrtcState.videoTransportId, 't2');
         assert.ok(recorder.canServerClip(11), 'a live clip can be cut from it again');
+        assert.ok(sfu.producerEvidenceCurrent('stream-11', rec.sources.video), 'the carried camera reads as healthy');
+        const replaced = [], queue = recorder._queueTrackReplacement;
+        recorder._queueTrackReplacement = (...a) => replaced.push(a[3]);
+        room.producers.set('p2', { producer: producer('p2'), peerId: 'pub', transportId: 'tw' });
+        sfu.emit('producer-added', { roomId: 'stream-11', producerId: 'p2', kind: 'video' });
+        recorder._queueTrackReplacement = queue;
+        assert.deepEqual(replaced, [], 'a second track on the same transport starts no extra part');
         assert.ok(!recorder.activeRecordings.has(13), 'a stream that ended meanwhile keeps no recording');
         await sleep(20);
         const sorted = (list) => list.map((c) => c.join(' ')).sort();
@@ -98,6 +113,91 @@ async function recorderUnderThePlane() {
         Object.assign(recorder, { _startRtpRecording: start, _recordedElsewhere: elsewhere });
         process.env.LIVE_MEDIA_PLANE = '';
         sfu.worker = null;
+        sfu.rooms.clear();
+    }
+}
+
+// The restreams on a media plane, without processes: the next Live takes back the FFmpeg that still sends, as a live
+// session the boot's resume leaves alone; it stops the one whose destination was turned off and the one whose stream
+// ended, closes a plain transport no FFmpeg reads, and handles one that ended while it was away by today's restart
+// rules. Live's shutdown leaves the plane's run alone. Off, or on a plane without 'restream': no plane run.
+async function restreamsUnderThePlane() {
+    const restreams = require('../server/streaming/restream-manager');
+    const sfu = require('../server/streaming/webrtc-sfu');
+    const db = require('../server/db/database');
+    const { RemoteProcess } = require('../server/media-plane/client');
+    const saved = { getRestreamDestinationById: db.getRestreamDestinationById, getStreamById: db.getStreamById,
+        clearRestreamDestinationCooldown: db.clearRestreamDestinationCooldown };
+    const closePlain = sfu.closePlainConsumer;
+    const asked = [], closedPlain = [];
+    const plane = { attached: true, can: ['plain', 'restream'], objects: new Map(), spawn() {},
+        async request(m, a) { asked.push(`${a.fn} ${a.id}`); return { result: null, self: null }; } };
+    db.getRestreamDestinationById = async (id) => ({ id, platform: 'custom', enabled: id === 6 ? 0 : 1 });
+    db.getStreamById = async (id) => ({ id, is_live: id === 22 ? 0 : 1 });
+    db.clearRestreamDestinationCooldown = async () => {};
+    sfu.closePlainConsumer = (roomId, id) => closedPlain.push(id);
+    const proc = (id, destId, streamId, more = {}) => new RemoteProcess(plane, { t: 'process', id, pid: 4000 + destId, state: 'sending',
+        startedAt: Date.now() - 60000, sendingAt: Date.now() - 59000, appData: { restream: { streamId, destId, videoProducerId: 'p1',
+            videoTransportId: `v${destId}`, hasAudio: false } }, ...more });
+    try {
+        sfu.worker = plane;
+        assert.equal(restreams._planeRestreams(), true);
+        const plains = new Map(['v5', 'v6', 'v7', 'v8', 'orphan'].map((id) => [id, { roomId: 'stream-21' }]));
+        await restreams.adoptPlaneRestreams([
+            proc('a', 5, 21), proc('b', 6, 21), proc('c', 7, 22), proc('d', 8, 21, { state: 'ended', exitCode: 1 }),
+        ], plains);
+        const kept = restreams.sessions.get('21:5');
+        assert.equal(kept && kept.status, 'live', 'the FFmpeg that sends is a live session again');
+        assert.equal(kept.process.pid, 4005);
+        assert.equal(kept.webrtcState.videoProducerId, 'p1', 'it knows its producer (the source check, a producer that goes away)');
+        assert.ok(!restreams.sessions.has('21:6') && !restreams.sessions.has('22:7'));
+        const failed = restreams.sessions.get('21:8');
+        assert.equal(failed && failed.status, 'error', 'one that ended while Live was away is a failed run');
+        assert.ok(failed.restartTimer, 'and is restarted by today\'s rules');
+        assert.deepEqual(asked.sort(), ['close b', 'close c', 'close d'], 'turned off, stream ended, ended: closed in the plane; the live one is left');
+        assert.deepEqual(closedPlain.sort(), ['orphan', 'v6', 'v7', 'v8'], 'the stopped and the failed runs\' plain transports are closed, and one no FFmpeg reads');
+        const started = [];
+        restreams._getDestinationsForStream = async () => [{ id: 5, platform: 'custom', enabled: 1, server_url: 'rtmp://127.0.0.1/app', stream_key: 'k' }];
+        restreams.startRestream = async (streamId, dest) => { started.push(dest.id); };
+        await restreams._resumeForStream(21, 1, { protocol: 'webrtc' }, { cancelled: false });
+        delete restreams._getDestinationsForStream;   // back to the prototype's
+        delete restreams.startRestream;
+        assert.deepEqual(started, [], 'the boot\'s resume starts no second FFmpeg for the carried run');
+        asked.length = 0;
+        restreams.stopAll();
+        assert.deepEqual(asked, [], 'Live\'s shutdown leaves the plane\'s run alone');
+        assert.equal(restreams.sessions.size, 0);
+        // The plane's connection drops for a moment and comes back (a new connection): the same run goes on through it.
+        const plane2 = { ...plane, objects: new Map(), async request(m, a) { asked.push(`again ${a.fn} ${a.id}`); return { result: null, self: null }; } };
+        await restreams.adoptPlaneRestreams([proc('f', 5, 21)], new Map([['v5', { roomId: 'stream-21' }]]));
+        const same = restreams.sessions.get('21:5').process;
+        same.closed = true;   // client.js _lost
+        await restreams.adoptPlaneRestreams([new RemoteProcess(plane2, { t: 'process', id: 'f', pid: 4005, state: 'sending', appData: same.appData })],
+            new Map([['v5', { roomId: 'stream-21' }]]));
+        assert.equal(restreams.sessions.get('21:5').process, same, 'the same stand-in goes on');
+        assert.equal(plane2.objects.get('f'), same, 'and hears the new connection\'s events');
+        assert.equal(same.kill('SIGTERM'), true);
+        assert.deepEqual(asked.filter((x) => x.startsWith('again')), ['again kill f'], 'and asks through it');
+        restreams.stopAll();
+        restreams.sessions.clear();
+        asked.length = 0;
+        // Stop pressed while the plane's connection was down for a moment: the run is stopped at the next attach.
+        await restreams.adoptPlaneRestreams([proc('e', 5, 21)], new Map([['v5', { roomId: 'stream-21' }]]));
+        restreams.sessions.get('21:5').process.closed = true;   // the connection dropped (client.js _lost)
+        restreams.stopRestream(21, 5);
+        asked.length = 0;
+        await restreams.adoptPlaneRestreams([proc('e', 5, 21)], new Map([['v5', { roomId: 'stream-21' }]]));
+        assert.deepEqual(asked, ['close e'], 'a run stopped while the plane was away is stopped at the attach');
+        assert.ok(!restreams.sessions.has('21:5'));
+        sfu.worker = { attached: true, can: ['plain'], spawn() {} };
+        assert.equal(restreams._planeRestreams(), false, 'a step-2 plane runs no restream');
+        sfu.worker = { pid: 1 };
+        assert.equal(restreams._planeRestreams(), false, 'switch off (Live\'s own worker): today\'s path');
+    } finally {
+        Object.assign(db, saved);
+        sfu.closePlainConsumer = closePlain;
+        sfu.worker = null;
+        restreams.stopAll();
     }
 }
 
@@ -186,6 +286,7 @@ async function broadcastUnderThePlane() {
         studioT.close();
         producer.emit('transportclose');   // what the plane sends for the producer of a transport that closed
         assert.deepEqual(removed, ['p1'], 'a taken-back studio that goes away tells the viewers its source is gone');
+
     } finally {
         console.log = quiet;
         sfu.createTransport = create;
@@ -238,6 +339,7 @@ async function fakeMedia() {
         close() { for (const v of vods.values()) if (v.socket) v.socket.close(); server.close(); },
     };
 }
+
 
 const REPO = path.resolve(__dirname, '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -496,9 +598,11 @@ async function startPlane(env) {
     return { child, log: () => out };
 }
 
-async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
+async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
     const port = await freePort();
     const mediaFake = await fakeMedia();
+    const key = `live_${crypto.randomBytes(12).toString('hex')}`;
+    const dest = ffmpeg ? await fakeDestination(key) : null;
     const origin = `http://127.0.0.1:${port}`;
     const env = {
         ...process.env, PORT: String(port), DATA_DIR: path.join(tmp, 'data'), INDEXNOW_KEY: '',
@@ -508,7 +612,8 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
         LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'),
     };
     const planeProc = plane ? await startPlane(env) : null;
-    let live = startLive({ ...env, SEED: String(seed) }, 'first start');
+    let live = startLive({ ...env, SEED: String(seed), ...(dest ? { DEST_URL: dest.url, DEST_KEY: key } : {}) }, 'first start');
+    const lives = [live];
     const page = await harness.openPage(browser, await browser.newContext());
     const studioPage = await harness.openPage(browser, await browser.newContext());
     const state = async () => (await fetch(`${origin}/fixture/state/${agentId}`)).json();
@@ -526,8 +631,17 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
         for (let i = 0; i < 175 && mediaFake.report(0).packets < 60; i++) await sleep(200);
         const recording = mediaFake.report(Date.now() - 1000);
         assert.ok(recording.packets > 10 && recording.gap < 500 && recording.vods === 1, `the recording reaches Media before the restart: ${JSON.stringify(recording)}\n${live.log().slice(-4000)}`);
+        // The restream (the WHIP ingest's resume) reaches the destination from one FFmpeg.
+        for (let i = 0; dest && i < 200 && !(dest.report(Date.now() - 1000).chunks > 10); i++) await sleep(200);
         const was = await state();
-        assert.deepEqual({ ...was, stream: undefined, recording: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined });
+        const restream = dest && { report: dest.report(Date.now() - 1000), pushers: dest.pushers(), sessions: was.restreams };
+        if (dest) {
+            assert.ok(restream.report.chunks > 10 && restream.report.gap < 500 && restream.report.connections === 1,
+                `the restream reaches the destination before the restart: ${JSON.stringify(restream)}\n${live.log().slice(-4000)}`);
+            assert.equal(restream.sessions.length, 1);
+            assert.deepEqual(restream.pushers, [restream.sessions[0].pid], 'one FFmpeg, the session\'s');
+        }
+        assert.deepEqual({ ...was, stream: undefined, recording: undefined, restreams: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined, restreams: undefined });
         assert.equal(was.stream.rows, 1);
 
         // Step 4: a browser studio goes live and the site's player watches it.
@@ -549,8 +663,11 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
             const b0 = await studioPage.evaluate('__b.hold = true; __now()');
             const t0ms = Date.now();
             await stopLive(live, signal);
+            // While Live is down the plane still runs the restream, and says so without the key.
+            const heard = plane && dest ? await askPlane(env) : null;
             await sleep(1000);   // Live is down
             live = startLive(env, `start after ${signal}`);
+            lives.push(live);
             assert.equal((await live.ready).ready, true, live.log());
             // Before the pages are back: somebody else's socket asks for their transports, without their keys.
             const stranger = plane ? await strangerAsks(origin, studioId, [
@@ -561,14 +678,22 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
             await studioPage.evaluate('__b.hold = false');
             await sleep(plane ? 2500 : 8000);
             results.push({ signal, report: await page.evaluate(`__report(${t0})`), recording: mediaFake.report(t0ms), state: await state(),
-                broadcast: await studioPage.evaluate(`__breport(${b0})`), studio: await studioState(), stranger });
+                broadcast: await studioPage.evaluate(`__breport(${b0})`), studio: await studioState(), stranger,
+                dest: dest && { report: dest.report(t0ms), pushers: dest.pushers() }, heard: heard && {
+                    hasKey: heard.raw.includes(key), hello: heard.hello,
+                    processes: heard.list.filter((o) => o.t === 'process').map((o) => ({ pid: o.pid, state: o.state, args: o.args })),
+                } });
         }
         const deleteWhep = await fetch(new URL(whep, origin), { method: 'DELETE' });
         const deleteWhip = await fetch(new URL(whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${first.seeded.ticket}` } });
         for (let i = 0; i < 20 && plane && mediaFake.report(0).stops < 1; i++) await sleep(100);
-        return { results, was, studio, viewer, studioWas, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0) };
+        for (let i = 0; dest && i < 80 && dest.pushers().length; i++) await sleep(100);
+        return { results, was, restream, studio, viewer, studioWas, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0),
+            pushersAfterEnd: dest ? dest.pushers() : [],
+            keyIn: { plane: !!planeProc && planeProc.log().includes(key), live: lives.some((l) => l.log().includes(key)) } };
     } finally {
         mediaFake.close();
+        if (dest) dest.close();
         await page.evaluate('__pub && __pub.close(); __view && __view.close()').catch(() => {});
         await page.close();
         await studioPage.evaluate('__b.hold = true; __b.studio.ws && __b.studio.ws.close(); __b.player.ws && __b.player.ws.close()').catch(() => {});
@@ -580,6 +705,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
 
 (async () => {
     await recorderUnderThePlane();
+    await restreamsUnderThePlane();
     await broadcastUnderThePlane();
     if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) return console.log('media-plane-restart: skipped (no Chrome)');
     if (!fs.existsSync(mediasoup.workerBin)) return console.log('media-plane-restart: skipped (no mediasoup worker)');
@@ -602,20 +728,37 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
         const vp8 = router.rtpCapabilities.codecs.find((c) => c.mimeType === 'video/VP8').preferredPayloadType;
         worker.close();
 
-        const on = await scenario({ plane: true, tmp, browser, pageUrl, seed: 1, vp8 });
+        const ffmpeg = spawnSync('ffmpeg', ['-hide_banner', '-version'], { stdio: 'ignore' }).status === 0;
+        if (!ffmpeg) console.log('media-plane-restart: restreams skipped (no ffmpeg)');
+        const on = await scenario({ plane: true, tmp, browser, pageUrl, seed: 1, vp8, ffmpeg });
         for (const { signal, report, recording, state } of on.results) {
             assert.equal(report.pub, 'connected', `${signal}: the publisher's connection stays up: ${JSON.stringify(report)}`);
             assert.deepEqual(report.states.pub.map(([, s]) => s).filter((s) => s !== 'connecting' && s !== 'connected'), [], `${signal}: the publisher never left 'connected'`);
             assert.equal(report.view, 'connected', `${signal}: ${JSON.stringify(report)}`);
             assert.ok(report.frames > 60, `${signal}: frames keep being decoded: ${JSON.stringify(report)}`);
             assert.ok(report.gap <= 500, `${signal}: no gap over 500 ms in the picture: ${JSON.stringify(report)}`);
-            assert.deepEqual({ ...state, stream: undefined, recording: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined }, `${signal}: the stream's state comes back`);
+            assert.deepEqual({ ...state, stream: undefined, recording: undefined, restreams: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined, restreams: undefined }, `${signal}: the stream's state comes back`);
             assert.deepEqual(state.stream, on.was.stream, `${signal}: the stream keeps its row, number and start time (no new stream, no second go-live)`);
             assert.ok(recording.packets > 100 && recording.gap <= 500, `${signal}: the recording reaches Media with no gap over 500 ms: ${JSON.stringify(recording)}`);
             assert.equal(recording.vods, 1, `${signal}: no second VOD`);
             assert.equal(recording.stops, 0, `${signal}: the recording is not finished by the restart`);
             assert.equal(state.recording, on.was.recording, `${signal}: the restarted Live carries the same recording on`);
             console.log(`media-plane-restart: on, Live ${signal} + start: ${report.frames} frames, longest gap ${report.gap} ms, publisher ${report.pub}; recording ${recording.packets} packets, longest gap ${recording.gap} ms`);
+            if (!on.restream) continue;
+            const { dest, heard } = on.results.find((r) => r.signal === signal);
+            const pid = on.restream.sessions[0].pid;
+            assert.deepEqual(state.restreams.map((r) => [r.pid, r.status]), [[pid, 'live']], `${signal}: the restarted Live carries the same FFmpeg on, live`);
+            assert.deepEqual(dest.pushers, [pid], `${signal}: exactly one FFmpeg for the destination, the same process`);
+            assert.equal(dest.report.connections, 1, `${signal}: the destination never saw a second publisher`);
+            assert.ok(dest.report.chunks > 30 && dest.report.gap <= 500, `${signal}: the restream reaches the destination with no gap over 500 ms: ${JSON.stringify(dest.report)}`);
+            assert.ok(heard.hello.can.includes('restream'), `${signal}: the plane says it runs restreams`);
+            assert.deepEqual(heard.processes, [{ pid, state: 'sending', args: undefined }], `${signal}: while Live is down the plane lists the FFmpeg, sending, without its arguments`);
+            assert.equal(heard.hasKey, false, `${signal}: the key is not in the plane's hello or list`);
+            console.log(`media-plane-restart: on, Live ${signal} + start: restream FFmpeg ${pid} carried on, ${dest.report.chunks} chunks, longest gap ${dest.report.gap} ms`);
+        }
+        if (on.restream) {
+            assert.deepEqual(on.pushersAfterEnd, [], 'the stream ended: its FFmpeg is stopped in the plane');
+            assert.deepEqual(on.keyIn, { plane: false, live: false }, 'the stream key is in no log line of the plane or of Live');
         }
         // Step 4: the browser studio and the site's player.
         assert.ok(on.studio.resumable && on.viewer.resumable, 'on a plane that knows them, the studio and the player each get a key');
@@ -640,9 +783,13 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
         assert.equal(on.deleteWhip, 200, 'the publisher\'s DELETE reaches its session after the restarts');
         assert.equal(on.after.state, 'ended');
 
-        const off = await scenario({ plane: false, tmp, browser, pageUrl, seed: 2, vp8 });
-        const [{ report, recording }] = off.results;
+        const off = await scenario({ plane: false, tmp, browser, pageUrl, seed: 2, vp8, ffmpeg });
+        const [{ report, recording, dest }] = off.results;
         assert.ok(report.gap > 500, `switch off: the picture stops, as today: ${JSON.stringify(report)}`);
+        if (off.restream) {
+            assert.ok(dest.report.gap > 500, `switch off: the restream stops, as today: ${JSON.stringify(dest.report)}`);
+            assert.ok(!dest.pushers.includes(off.restream.sessions[0].pid), 'switch off: its FFmpeg ended with Live, as today');
+        }
         assert.ok(recording.gap > 500, `switch off: the recording stops, as today: ${JSON.stringify(recording)}`);
         assert.notEqual(report.pub, 'connected', `switch off: the publisher loses its connection, as today: ${JSON.stringify(report)}`);
         assert.equal(off.deleteWhip, 404, 'switch off: the restarted Live has no session for the publisher');
