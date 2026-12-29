@@ -22,10 +22,13 @@ function _mirrorChannelState() {
         const on = page.classList.contains('active');
         const live = on && page.classList.contains('ch-is-live');
         const b = document.body, h = document.documentElement;
-        b.classList.toggle('on-channel', on);
-        b.classList.toggle('on-channel-live', live);
-        b.classList.toggle('on-channel-live-chat', live && !page.classList.contains('chat-collapsed'));
-        h.classList.toggle('on-channel-live', live);
+        // Only a class that changes is written: a toggle to the same state still rewrites the class attribute and wakes
+        // every observer of the page (12-28: once a second while a stream played).
+        const set = (el, name, v) => { if (el.classList.contains(name) !== v) el.classList.toggle(name, v); };
+        set(b, 'on-channel', on);
+        set(b, 'on-channel-live', live);
+        set(b, 'on-channel-live-chat', live && !page.classList.contains('chat-collapsed'));
+        set(h, 'on-channel-live', live);
     };
     sync();
     new MutationObserver(sync).observe(page, { attributes: true, attributeFilter: ['class'] });
@@ -896,6 +899,7 @@ async function loadChannelPastes(username = currentChannelUsername, { append = f
         if (header) header.style.display = '';
         grid.style.display = '';
         grid.innerHTML = pastes.map(p => _selWrap('paste', p.slug, _channelPasteCardHTML(p, canManage), !!(p.owner_is_owner || data.owner_is_owner))).join('');
+        _channelPasteTips(grid, pastes, append);
         const total = Number(data.total) || pastes.length;
         _channelRail(grid, offset, pastes.length, total, () => loadChannelPastes(username, { append: true }), oldCards);
         const all = document.getElementById('ch-pastes-all');
@@ -913,6 +917,26 @@ function setChannelPastesSort(sort) {
     loadChannelPastes(u);
 }
 
+// A paste's first lines open openvibe-shared's rich preview on hover and keyboard focus (ov-preview.js), drawn from what
+// /pastes/by-user already sent (public/js/paste-preview.js): hovering asks the server nothing, and a paste not everyone
+// may open (private, unlisted, locked, one-read, adult) gets no preview.
+// The rail's pastes are kept on it (a redraw replaces them, a next page adds to them), so a draw that finishes loading
+// after a newer one (another channel, another order) reads what the rail shows now, not what it showed then.
+async function _channelPasteTips(grid, pastes, append) {
+    const known = append && grid.__ovPastes ? grid.__ovPastes : new Map();
+    for (const p of pastes) if (p && p.slug) known.set(p.slug, p);
+    grid.__ovPastes = known;
+    if (!window.ov || !pastes.some((p) => p && p.type !== 'screenshot')) return;
+    try { await Promise.all([ov.loadScript('/js/paste-preview.js'), ov.loadScript('/shared/ov-preview.js')]); } catch { return; }
+    if (!window.PastePreview || !grid.isConnected) return;
+    for (const card of grid.querySelectorAll('a.ch-paste-card[data-paste]:not([data-ov-preview])')) {
+        const p = grid.__ovPastes.get(card.getAttribute('data-paste'));
+        const item = p && PastePreview.previewOf(p);
+        if (item) card.setAttribute('data-ov-preview', JSON.stringify(item));
+    }
+    PastePreview.bind(grid, typeof ov.url === 'function' ? ov.url('/shared/ov-preview.css') : '/shared/ov-preview.css');
+}
+
 function _channelPasteCardHTML(p, canManage) {
     const isShot = p.type === 'screenshot';
     const vis = (canManage && p.visibility && p.visibility !== 'public')
@@ -920,7 +944,7 @@ function _channelPasteCardHTML(p, canManage) {
     const thumb = (isShot && p.screenshot_url)
         ? `<div class="ch-paste-thumb"><img src="${esc(p.screenshot_url)}" alt="" loading="lazy"></div>`
         : `<div class="ch-paste-thumb ch-paste-thumb-icon"><i class="fa-solid ${isShot ? 'fa-image' : 'fa-code'}"></i></div>`;
-    return `<a class="ch-paste-card" href="${esc(pasteHref(p.slug))}"${pasteViewAttr(p)}>
+    return `<a class="ch-paste-card" href="${esc(pasteHref(p.slug))}" data-paste="${esc(p.slug)}"${pasteViewAttr(p)}>
         ${thumb}
         <div class="ch-paste-info">
             <div class="ch-paste-title">${esc(p.title || 'Untitled')} ${vis}</div>
@@ -5622,24 +5646,40 @@ async function loadStreamGoals(streamId) {
         }
     } catch { /* silent */ }
 }
+/**
+ * The player's "live for" clock (H:MM:SS). 12-28 (the owner: a page at rest does nothing): it replaced its text node
+ * every second, which woke every observer of the page and restyled what depends on :has(). It writes into its own text
+ * node, only when the words change, each second while someone sees the bar (ovPlayerBarSeen, stream-player.js) and each
+ * minute while nobody does; a pointer, a touch or a key on the player (ov-player-bar-wake) brings it to the second at once.
+ */
 function startUptime(startedAt) {
-    clearInterval(uptimeInterval);
+    clearTimeout(uptimeInterval);
+    if (typeof window !== 'undefined' && startUptime._wake) window.removeEventListener('ov-player-bar-wake', startUptime._wake);
     if (!startedAt) return;
     // An ISO time ("…T00:45:59Z") is read as it is; a SQL one ("… 00:45:59") is UTC. Appending Z to an ISO time made
     // "…ZZ" and the player said NaN:NaN:NaN (12-01, the owner's robot stream).
     const raw = String(startedAt);
     const start = Date.parse(raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z');
     if (!Number.isFinite(start)) return;
-    const update = () => {
-        const d = Date.now() - start;
-        const h = Math.floor(d / 3600000);
-        const m = Math.floor((d % 3600000) / 60000);
-        const sec = Math.floor((d % 60000) / 1000);
+    let minute = -1;
+    const update = (woken) => {
+        clearTimeout(uptimeInterval);
+        const d = Math.max(0, Date.now() - start);
         const el = document.getElementById('vc-uptime');
-        if (el) el.textContent = `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+        const seen = woken === true || typeof ovPlayerBarSeen !== 'function' || ovPlayerBarSeen(el);
+        if (el && (seen || Math.floor(d / 60000) !== minute)) {
+            minute = Math.floor(d / 60000);
+            const sec = Math.floor(d / 1000);
+            const words = `${Math.floor(sec / 3600)}:${String(Math.floor(sec % 3600 / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+            const text = el.firstChild;
+            if (text && text.nodeType === 3 && !text.nextSibling) { if (text.nodeValue !== words) text.nodeValue = words; }
+            else if (el.textContent !== words) el.textContent = words;
+        }
+        uptimeInterval = setTimeout(update, seen ? 1000 - d % 1000 + 5 : 60000 - d % 60000 + 5);
     };
-    update();
-    uptimeInterval = setInterval(update, 1000);
+    startUptime._wake = () => update(true);
+    if (typeof window !== 'undefined') window.addEventListener('ov-player-bar-wake', startUptime._wake);
+    update(true);
 }
 
 /* A phone turned on its side on a channel page: the player fills the screen (channel.css, "A phone on its side"), so

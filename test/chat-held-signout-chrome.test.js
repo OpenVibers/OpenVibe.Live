@@ -219,6 +219,32 @@ let browser;
             await p.close();
         }
 
+        // 6a. The floating window gets its copy of the Global page's history in an idle moment, after the page drew it.
+        //     Signed out before that moment came, the writer's rows (their held line among them) are not put in the
+        //     guest's floating list. (Idle moments are held here, to come when the test chooses: on a busy machine they
+        //     came after the sign-out, and step 6 saw the line come back in the floating list.)
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base + '?as=writer', { maxMs: 5000 });
+            await p.evaluate('window.__idle = []; window.requestIdleCallback = (fn) => { window.__idle.push(fn); return window.__idle.length; }; true');
+            const idleNow = "window.__idle.splice(0).forEach((fn) => fn({ didTimeout: false, timeRemaining: () => 50 }))";
+            await p.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg', OWN)), 'the writer sees their own line');
+            assert.ok(!await p.evaluate(has('#fcw-messages .chat-msg', OWN)), 'the floating list waits for an idle moment');
+            await p.evaluate(`${idleNow}; true`);
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', OWN)), 'which gives it the writer\'s rows while they are here');
+            await p.evaluate('hydrateActiveChatHistory(null, { clear: true }).then(() => true)');
+            assert.ok(await p.evaluate('window.__idle.length > 0'), 'the next read\'s copy waits for an idle moment too');
+            assert.ok(!await p.evaluate(`(() => { ${signOut}; ${idleNow}; return ${has('body', OWN)}; })()`),
+                'signed out before the idle moment: the writer\'s held line is not copied into the guest\'s floating list');
+            await waitFor(p, settled + ' && ' + has('#global-chat-messages .chat-msg', MINE), 'the Global page is the guest\'s again');
+            await p.evaluate(`${idleNow}; true`);
+            assert.ok(!await p.evaluate(has('body', OWN)), 'and the guest\'s own copy does not bring it back');
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', MINE)), 'the guest\'s floating list has their rows');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
         // 6b. The same while the socket is reconnecting at the sign-out: it is rebuilt for the guest, and a reconnect keeps
         //     the rows on screen, so nothing redraws the pane until the guest's read (slow here) answers. The writer's held
         //     line still goes at once.

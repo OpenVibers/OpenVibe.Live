@@ -404,7 +404,7 @@ assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro
     const css = fs.readFileSync(path.join(root, 'public/css/style.css'), 'utf8');
     assert.match(css, /\.dvr-progress-markers \{[^}]*pointer-events: none;/);
     assert.match(css, /\.dvr-step-btn \{[^}]*width: 28px;/);
-    assert.match(src, /_dvrGapPaint\(\);\n\s*if \(typeof _dvrMarkersPaint === 'function'\) _dvrMarkersPaint\(m\);/);
+    assert.match(src, /_dvrGapPaint\(\);\n\s*if \(seen && typeof _dvrMarkersPaint === 'function'\) _dvrMarkersPaint\(m\);/);
     assert.match(src, /prevMoment\.onclick = \(e\) =>[\s\S]*_dvrStepMarker\(-1\)/);
     assert.match(src, /nextMoment\.onclick = \(e\) =>[\s\S]*_dvrStepMarker\(1\)/);
     assert.match(src, /_updateDvrMarkerFeed\(_dvrMarkerFeedFromInfo\(info\)\)/);

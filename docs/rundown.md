@@ -235,6 +235,7 @@ The pages that put many people's items together show Everyone items and nothing 
 
 - the front page and stream by stream, the topics index, topic pages, trending, who's been talking, the streamer list, and the "more from the streamer" on an episode page;
 - the counts ("789 takes", "4 streamers") count Everyone items only;
+- a session of an agent stream that is not public (or of an agent slot with no agent stream row) is not Everyone there, whatever its episode and recording say, as on its episode page (`visibility.AGENT_OPEN_SQL`; the day page and the topic pages ask it too); its streamer still sees it;
 - a topic whose takes are all non-public disappears from those pages, and its page answers 404;
 - a topic's page (headline and summary) is written from its Everyone takes only: a take of a non-public episode or recording, or of a streamer who keeps themself out, is never sent to AI for it (a topic with none left has no page);
 - **the after-show report follows the same setting** (`/recap/:streamId`, `server/recap/routes.js`): a list of reports shows Everyone ones plus the streamer's own, and `GET /api/recap/:streamId` answers 404 to a reader the episode is not shared with.
@@ -291,7 +292,7 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
 ## Pages
 
 - `/rundown`, the front page:
-  - the masthead (date, counts) and the "On air now" strip, showing who is live and what they are talking about;
+  - the masthead (date, counts) and the "On air now" strip, showing who is live and what they are talking about (their latest take everyone may see, and its topic; nothing from an Only me episode or one staff hid);
   - **Today's rundown:** one AI-written card from today's takes: a headline, the day in a few sentences and up to three highlights, each linking to the take it came from (rewritten at most every 30 minutes while new takes arrive);
   - **Top take:** the best take of the last day (else the week), its quote set large;
   - **Stream by stream:** each stream the desk wrote about, newest first, with its episode title and logline (or, live, a Live now tag) and its 3 best takes on a timeline: the moment's timestamp (▶ to the VOD), the topic, the headline, the quote (else what they talked about), the desk's quip and reactions. "Read the episode" opens the rest. 8 streams a page (`/api/rundown/streams?before=`);

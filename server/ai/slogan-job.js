@@ -58,7 +58,10 @@ function _topUp(fresh, old, cap) {
 }
 const SLOGAN_FORMAT = 4; // bump to force a one-time regen after a prompt/format change (4: no copy about looks)
 async function _loadPool() {
-    try { const cur = await db.getState('home_hero_slogans'); const o = typeof cur === 'string' ? JSON.parse(cur) : cur; if (o) return { audiences: o.audiences || [], quips: o.quips || [], activities: cleanActivities(o.activities), updated_at: o.updated_at || 0, v: o.v || 1 }; } catch { /* */ }
+    try { return _poolFrom(await db.getState('home_hero_slogans')); } catch { return _poolFrom(null); }
+}
+function _poolFrom(cur) {
+    try { const o = typeof cur === 'string' ? JSON.parse(cur) : cur; if (o) return { audiences: o.audiences || [], quips: o.quips || [], activities: cleanActivities(o.activities), updated_at: o.updated_at || 0, v: o.v || 1 }; } catch { /* */ }
     return { audiences: [], quips: [], activities: [], updated_at: 0, v: 0 };
 }
 
@@ -71,11 +74,28 @@ function _logSkip(reason) {
     console.log(`[Slogans] due batch skipped: ${reason}`);
 }
 
+// One batch at a time. The lock is taken before the first await: taken after the AI and budget checks, two callers
+// (the moments run and this job's own timer) that both found a batch due both passed it while those checks were
+// answering, and both asked for a paid batch (12-27 review).
 async function tick() {
     if (_busy) return;
+    _busy = true;
+    try { await _generate(); } finally { _busy = false; }
+}
+
+// A batch only when one is due by the slogans' own clock, the check and the batch under the same lock, so two due
+// checks at once ask for one batch.
+async function tickIfDue() {
+    if (_busy) return;
+    _busy = true;
+    try {
+        if (await _dueForRegen()) await _generate();
+    } finally { _busy = false; }
+}
+
+async function _generate() {
     if (!await ai.isEnabled()) { _logSkip('AI is off'); return; }
     if (!await ai.withinBudget()) { _logSkip('the daily AI budget is used up'); return; }
-    _busy = true;
     try {
         // ── Global chat AI: overview + running memory + timeline ──
         // The global chat-AI summary is OpenVibe.Chat's (roadmap T3), read through its public API.
@@ -155,11 +175,12 @@ async function tick() {
             v: SLOGAN_FORMAT, audiences, quips, ...(activities.length ? { activities } : {}), updated_at: Date.now(),
         }));
         console.log(`[Slogans] Fresh daily batch: ${audiences.length} words, ${quips.length} slogans (from full AI context)`);
+        // A batch saved with too few words is still due by _dueForRegen, so without this every check (the moments run's
+        // and this job's own, every five minutes) asked for a new paid batch: it waits the hour a failed batch waits.
+        if (audiences.length < MIN_AUDIENCES) { _failedAt = Date.now(); console.warn(`[Slogans] only ${audiences.length} words; trying again in an hour`); }
     } catch (e) {
         _failedAt = Date.now();
         console.warn('[Slogans] generation failed:', e.message);
-    } finally {
-        _busy = false;
     }
 }
 
@@ -168,13 +189,19 @@ async function tick() {
 // A failed attempt waits an hour before the next one (from 11-10 to 11-13 a failing model was asked 850 times, once
 // every five minutes).
 const RETRY_AFTER_FAIL_MS = 60 * 60 * 1000;
+const MIN_AUDIENCES = 8;   // fewer stored words than this and a batch is due
 let _failedAt = 0;
 
+// A clock that cannot be read is not due: _loadPool answers a failed read with an empty pool, which looked like a
+// cold start and asked for a paid batch on every check while the database was unreachable (12-27 review). Nothing
+// stored yet is a cold start and is due.
 async function _dueForRegen() {
     if (_failedAt && Date.now() - _failedAt < RETRY_AFTER_FAIL_MS) return false;
-    const pool = await _loadPool();
+    let stored;
+    try { stored = await db.getState('home_hero_slogans'); } catch { return false; }
+    const pool = _poolFrom(stored);
     if (pool.v !== SLOGAN_FORMAT) return true;                 // new prompt/format
-    if (pool.audiences.length < 8) return true;                // empty / too small
+    if (pool.audiences.length < MIN_AUDIENCES) return true;    // empty / too small
     if (pool.audiences.some(a => _BAD_AUDIENCE.test(String(a)))) return true; // old buggy shapes ("… live streaming")
     if (!pool.updated_at || (Date.now() - pool.updated_at) >= INTERVAL_MS) return true; // 12h elapsed
     return false;
@@ -185,10 +212,11 @@ function start() {
     // Poll every 5 min and regenerate whenever a fresh batch is due — self-correcting across
     // restarts and keeps the hero countdown honest (regenerates within ~5 min of hitting 12h).
     const CHECK_MS = 5 * 60 * 1000;
-    _timer = setInterval(() => _dueForRegen().then((due) => { if (due) return tick(); }).catch((e) => console.warn('[Slogans] check:', e.message)), CHECK_MS);
+    const check = () => tickIfDue().catch((e) => console.warn('[Slogans] check:', e.message));
+    _timer = setInterval(check, CHECK_MS);
     if (_timer.unref) _timer.unref();
-    setTimeout(() => _dueForRegen().then((due) => { if (due) return tick(); }).catch((e) => console.warn('[Slogans] check:', e.message)), 60 * 1000);
+    setTimeout(check, 60 * 1000);
     console.log('[Slogans] hero-slogan job started (12h batch from full AI context)');
 }
 
-module.exports = { start, tick };
+module.exports = { start, tick, tickIfDue };

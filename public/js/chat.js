@@ -1586,14 +1586,25 @@ function _chatReaderRehydrate() {
  * that arrived live over the socket.
  */
 async function _catchUpRejoinedStream(streamId, container) {
-    if (!streamId || !container) return;
+    if ((!streamId && !chatChannelUserId) || !container) return;
     const gen = ++_chatRejoinGen;
     const current = () => gen === _chatRejoinGen && chatStreamId === streamId && getChatEl().messages === container;
+    // Only what is newer than the newest line on screen (Chat's history spans the channel, so the lines of the stream
+    // before are still the room's); without one on screen, the newest page.
+    const after = _chatNewestId(container);
+    const base = streamId ? `/chat/${streamId}/history` : `/chat/channel/${chatChannelUserId}/history`;
     let data = null;
-    try { data = await api(`/chat/${streamId}/history?limit=500`); } catch { return; }
+    try { data = await api(`${base}?${after ? `after_id=${after}&` : ''}limit=500`); } catch { if (current()) _chatStaleLater(container); return; }
     if (!data || !current()) return;
+    const room = _chatRoomKey(streamId);
+    if (after && data.complete === false) {
+        // More was said than one read brings: the newest page, drawn as a room's history is.
+        container.dataset.room = room;
+        return hydrateActiveChatHistory(streamId);
+    }
     const scope = _chatActiveScope();
     _chatObserveRemoved(data.messages, scope);
+    if (after && Array.isArray(data.deleted_ids) && data.deleted_ids.length) removeMessagesFromDom(data.deleted_ids, scope);
     const rows = [];
     const stamp = (v) => { const t = Date.parse(String(v || '').replace(' ', 'T')); return isNaN(t) ? 0 : t; };
     for (const ev of (data.events || [])) {
@@ -1626,6 +1637,9 @@ async function _catchUpRejoinedStream(streamId, container) {
     } finally {
         _loadingHistory = prevLoading;
     }
+    container.dataset.room = room;
+    container.dataset.channel = chatChannelUserId ? String(chatChannelUserId) : '';
+    _chatStaleDone(container);
     if (chatSettings.autoScroll && _chatPinned) scrollChatToBottom();
 }
 
@@ -1660,19 +1674,29 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
     if (!messages) { if (!streamId) hydrateWidgetOnly(); return; }
     const gen = ++_chatHydrateGen;
     const room = _chatRoomKey(streamId);
+    const channel = chatChannelUserId ? String(chatChannelUserId) : '';
     _watchChatPin(messages);
 
     // 1. Instant paint from this browser's last copy of the room.
     const roomChanged = messages.dataset.room !== room;
+    // Another stream of the same channel: its history is the channel's, so the lines on screen stay and only the newer
+    // ones are read. A stored copy is painted only into an empty chat (12-28: it replaced lines a minute old with ones
+    // two hours old, and nothing told the reader).
+    if (roomChanged && !clear && channel && messages.dataset.channel === channel && _chatNewestId(messages)) {
+        _chatHydrating = false;
+        return _catchUpRejoinedStream(streamId, messages);
+    }
     if (roomChanged || clear || !messages.querySelector('.chat-msg')) {
         const cached = _chatCacheRead(room);
         if (cached) {
             _chatPinned = true;
             _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, _historyPieces(cached, 50)[0]));
             messages.dataset.room = room;
+            messages.dataset.channel = channel;
         } else if (clear || roomChanged) {
             messages.innerHTML = '<div class="chat-loading-history"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Loading history…</div>';
             messages.dataset.room = room;
+            messages.dataset.channel = channel;
         }
     }
 
@@ -1709,6 +1733,8 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         const pieces = _historyPieces(payload, 10, 50);
         _swapChatHistory(messages, _renderHistoryOffscreen(now, pieces[0]));
         messages.dataset.room = room;
+        messages.dataset.channel = channel;
+        _chatStaleDone(messages);
         _chatCacheWrite(room, payload);
         // 3. Live messages that raced the fetch (main timeline and cross-feed), merged by stable id with the
         // swapped history and each other; deletion/expiry/removal notices issued during the fetch win.
@@ -1755,11 +1781,53 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         _chatLiveCrossfeedDuringHydrate = [];
         _chatLiveNoticesDuringHydrate = [];
         messages.querySelector(':scope > .chat-loading-history')?.remove();
+        _chatStaleLater(messages);
     }
 
     applyChatSettings();
     if (_chatPinned) scrollChatToBottom();
     _fcwScrollToBottom();
+}
+
+/** The newest id of the room's own lines on screen (a cross-feed line has an id of the site-wide chat). */
+function _chatNewestId(container) {
+    let max = 0;
+    for (const el of container.querySelectorAll('.chat-msg[data-msg-id]:not(.chat-msg-deleted)')) {
+        if (el.dataset.chatScope === 'global' || !/^\d+$/.test(el.dataset.msgId)) continue;
+        max = Math.max(max, Number(el.dataset.msgId));
+    }
+    return max || null;
+}
+// A read of the room's lines that failed (offline, the socket down, Chat slow to answer): the lines on screen stay, one
+// line at the end says how far they go, and the read is tried again by itself when the network or the socket is back,
+// else after 2, 5 and 15 s, then every 30 s. The line goes once the newer lines are there.
+const _CHAT_STALE_WAITS = [2000, 5000, 15000, 30000];
+let _chatStaleTries = 0, _chatStaleTimer = 0;
+function _chatStaleLater(container) {
+    if (!container || getChatEl().messages !== container) return;
+    const times = [...container.querySelectorAll('.chat-msg[data-timestamp]')].map((el) => _parseMsgTime(el.dataset.timestamp).getTime()).filter((t) => t > 0);
+    let row = container.querySelector(':scope > .chat-stale-note');
+    if (times.length) {
+        if (!row) { row = document.createElement('div'); row.className = 'chat-msg system chat-stale-note'; row.setAttribute('role', 'status'); }
+        const at = new Date(Math.max(...times)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        row.textContent = `Lines up to ${at}. Newer ones come when you are back online.`;
+        if (row !== container.lastElementChild) container.appendChild(row);
+        scrollChat();
+    } else row?.remove();
+    clearTimeout(_chatStaleTimer);
+    _chatStaleTimer = setTimeout(_chatStaleRetry, _CHAT_STALE_WAITS[Math.min(_chatStaleTries++, _CHAT_STALE_WAITS.length - 1)]);
+}
+function _chatStaleRetry() {
+    clearTimeout(_chatStaleTimer);
+    _chatStaleTimer = 0;
+    if (!_chatStaleTries || !_chatActive || _chatIntentionalClose) return;
+    hydrateActiveChatHistory(chatStreamId).catch(() => {});
+}
+function _chatStaleDone(container) {
+    _chatStaleTries = 0;
+    clearTimeout(_chatStaleTimer);
+    _chatStaleTimer = 0;
+    container?.querySelector(':scope > .chat-stale-note')?.remove();
 }
 
 // ── Local history cache ──────────────────────────────────────────────────────────────────────
@@ -2008,7 +2076,10 @@ function initChat(streamId, channelUserId = null) {
     // dropped the socket, and ate whatever the viewer was typing. Instead: rejoin on
     // the SAME socket, move the rendered history and the input draft to the new
     // surface, and the viewer keeps chatting the moment the swap happens.
-    if (chatWs && chatWs.readyState === WebSocket.OPEN && _chatActive
+    // 12-28 (the owner, a modem restart): a switch while the socket was down took the full teardown, and the lines on
+    // screen gave way to this browser's old copy of the room. A socket that is not open now reconnects to the new stream
+    // instead, keeping the lines; the catch-up below brings what is newer.
+    if (chatWs && _chatActive
         && channelUserId && prevChannelUserId === channelUserId && chatStreamId !== streamId) {
         const prevTargetId = chatRenderTargetId;
         const prevMsgs = prevTargetId ? document.getElementById(prevTargetId) : null;
@@ -2019,10 +2090,16 @@ function initChat(streamId, channelUserId = null) {
         chatWs._replyRefSupported = false;
         chatRenderTargetId = nextTargetId;
         _suppressNextAuthNotice = true;
-        try {
-            const token = localStorage.getItem('token');
-            chatWs.send(JSON.stringify({ type: 'join', streamId, channelUserId, token: token || undefined }));
-        } catch { /* send failed → the onclose reconnect path takes over */ }
+        if (chatWs.readyState === WebSocket.OPEN) {
+            try {
+                const token = localStorage.getItem('token');
+                chatWs.send(JSON.stringify({ type: 'join', streamId, channelUserId, token: token || undefined }));
+            } catch { /* send failed → the onclose reconnect path takes over */ }
+        } else {
+            if (_chatReconnectTimer) { clearTimeout(_chatReconnectTimer); _chatReconnectTimer = null; }
+            if (!_chatConnDropAt) _chatConnDropAt = Date.now();
+            _reconnectChatWs(streamId);
+        }
         // History continuity: transplant the already-rendered messages into the new
         // container instead of clearing + refetching (no skeleton, no jump).
         const nextMsgs = nextTargetId ? document.getElementById(nextTargetId) : null;
@@ -2249,6 +2326,7 @@ function _scheduleChatReconnect(streamId) {
 
 // Coming back online retries immediately instead of waiting out the backoff.
 window.addEventListener('online', () => {
+    if (_chatStaleTries && chatWs && chatWs.readyState === WebSocket.OPEN) _chatStaleRetry();
     if (!_chatReconnectTimer || _chatIntentionalClose || !_chatActive) return;
     clearTimeout(_chatReconnectTimer); _chatReconnectTimer = null;
     _reconnectChatWs(chatStreamId ?? null);
@@ -2332,7 +2410,7 @@ function _reconnectChatWs(streamId) {
         _chatConnState('connected');
         // Messages sent while we were away are only in the history. Refill it — but not under a reader
         // who has scrolled back, since reloading history redraws the list.
-        if (outage > 1500 && !_chatUserScrolledUp) hydrateActiveChatHistory(streamId).catch(() => {});
+        if ((outage > 1500 && !_chatUserScrolledUp) || _chatStaleTries) hydrateActiveChatHistory(streamId).catch(() => {});
         _fcwRefreshIfRelevant('reconnect');
     };
 
@@ -2375,6 +2453,8 @@ function destroyChat(forceClose = false) {
     _chatLiveDuringHydrate = [];
     _chatLiveCrossfeedDuringHydrate = [];
     _chatLiveNoticesDuringHydrate = [];
+    _chatStaleTries = 0;   // a read of the room left behind is not tried again
+    clearTimeout(_chatStaleTimer);
     _removeFeedCard();
     _chatIntentionalClose = true;
     _chatActive = false;
@@ -7831,9 +7911,14 @@ function _processTTSAudioQueue() {
     if (msg.engine === 'browser') {
         const next = () => { _ttsAudioPlaying = false; _processTTSAudioQueue(); };
         if (!window.speechSynthesis) { next(); return; }
-        if (msg.notice && msg.code === 'ai.allowance_spent') {
-            const key = 'ov:voice-notice:' + (msg.sender_key || msg.username || '') + ':' + String(msg.retryAt || '').slice(0, 10);
-            try { if (!sessionStorage.getItem(key)) { addSystemMessage('Using this device’s voice until the free AI allowance starts again.'); sessionStorage.setItem(key, '1'); } } catch { /* storage unavailable */ }
+        // One person's share of the day, or what OpenVibe spends on cloud voices: both say until when.
+        if (msg.notice && (msg.code === 'ai.allowance_spent' || msg.code === 'ai.speech_cap_reached')) {
+            const whose = msg.code === 'ai.allowance_spent' ? (msg.sender_key || msg.username || '') : 'everybody';
+            const key = 'ov:voice-notice:' + whose + ':' + String(msg.retryAt || '').slice(0, 10);
+            const at = msg.retryAt ? new Date(msg.retryAt) : null;
+            const far = at && at - Date.now() > 86400000;
+            const until = at && !isNaN(at) ? ` until ${ovDateText(at, [], far ? { month: 'long', day: 'numeric' } : { hour: 'numeric', minute: '2-digit' })}` : ' for now';
+            try { if (!sessionStorage.getItem(key)) { addSystemMessage(`Using this device’s voice${until}: the free cloud voices for ${far ? 'this month' : 'today'} are used up.`); sessionStorage.setItem(key, '1'); } } catch { /* storage unavailable */ }
         }
         const text = OpenVibeChat.ttsReplaceLinks(_spoilFree(msg.message || msg.text || ''), msg.username).slice(0, _ttsMaxLen());
         if (window.OVCompat?.speech?.available) {
@@ -9108,7 +9193,10 @@ function closeChatUsersPanel(btn) {
     let touch = null, lastGesture = null;
     const cancelTouch = () => { if (touch) clearTimeout(touch.timer); touch = null; };
     const activate = row => { const target = _chatReplyTarget(row); if (target && row.isConnected) setChatReply({ ...target }, row); };
-    const gesture = row => { lastGesture = {row,until:Date.now()+1000}; activate(row); };
+    // A swipe or a hold opens the reply, and the reply bar can move the list under the finger: the browser's click
+    // after that touch lands on whatever slid there (a card's link, a fold, a button). Swallow that one click wherever
+    // it lands; the next touch clears this, so a plain tap still presses.
+    const gesture = row => { lastGesture = {until:0}; activate(row); };
     document.addEventListener('pointerdown', e => { if(e.pointerType === 'mouse') lastGesture = null; }, {passive:true});
     document.addEventListener('touchstart', e => {
         lastGesture = null;
@@ -9129,8 +9217,11 @@ function closeChatUsersPanel(btn) {
         else if (Math.abs(dx)>12) clearTimeout(touch.timer);
     };
     document.addEventListener('touchmove', e => { if (e.touches.length !== 1) cancelTouch(); else moved(e.touches[0]); }, {passive:true});
-    document.addEventListener('touchend', e => { moved(e.changedTouches[0]); cancelTouch(); }, {passive:true});
-    document.addEventListener('touchcancel', cancelTouch, {passive:true});
+    document.addEventListener('touchend', e => {
+        moved(e.changedTouches[0]); cancelTouch();
+        if (lastGesture && !lastGesture.until) lastGesture.until = Date.now() + 1000;
+    }, {passive:true});
+    document.addEventListener('touchcancel', () => { cancelTouch(); lastGesture = null; }, {passive:true});
     document.addEventListener('keydown', e => {
         if (e.key === 'Escape' && _chatReplyTo && !e.defaultPrevented) { clearChatReply(); e.preventDefault(); return; }
         if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.chat-msg-hoverable')) {
@@ -9138,7 +9229,7 @@ function closeChatUsersPanel(btn) {
         }
     });
     document.addEventListener('click', e => {
-        if (lastGesture && Date.now() < lastGesture.until && lastGesture.row.contains(e.target)) {
+        if (lastGesture?.until && Date.now() < lastGesture.until && e.detail > 0) {
             lastGesture = null; e.preventDefault(); e.stopImmediatePropagation();
         }
     }, true);
