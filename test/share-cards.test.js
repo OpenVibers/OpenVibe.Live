@@ -58,7 +58,7 @@ const social = require('openvibe-shared/social');
         assert.match(src, /const base = \{ image: shareCard\('live-rundown'\)/, 'The Rundown');
         assert.match(src, /canonicalPath: '\/chat', image: shareCard\('live-chat'\)/, 'Chat');
         assert.match(src, /LIST_CARDS = \{ content: 'live-content', vods: 'live-content', clips: 'live-content', pastes: 'live-content', moments: 'live-moments' \}/);
-        for (const f of ['index.html', 'tos.html', 'privacy.html', 'dmca.html']) {
+        for (const f of ['index.html']) {
             const html = fs.readFileSync(path.join(__dirname, '..', 'public', f), 'utf8');
             assert.ok(!html.includes('og-image.png'), `${f} still names /og-image.png`);
             assert.ok(html.includes('content="https://openvibe.live/shared/social/live.jpg"'), f);

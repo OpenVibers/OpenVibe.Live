@@ -19,7 +19,7 @@ const { JSMPEGRelay } = require('../server/streaming/jsmpeg-relay');
 const { fixture: jsmpegSample, TS_SIZE } = require('./helpers/jsmpeg-first-media-fixtures');
 const { summarizeHistory } = require('../server/home/recent-facts');
 const http = require('http');
-const { EventEmitter, once } = require('events');
+const { EventEmitter } = require('events');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (fn, ms = 1000) => { const until = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > until) return null; await sleep(10); } };
 // Send real transport chunks to the HTTP relay; optionally disconnect before the declared request ends.
@@ -36,14 +36,11 @@ const post = (port, key, data, { abort = false } = {}) => new Promise((resolve) 
         else req.end();
     }, 10);
 });
-// This fixture exercises real HTTP ingest, not the production port numbering. Bind each listener at port 0
-// so the kernel assigns and holds the port in one operation (no find-free/rebind race across test processes).
+// This fixture exercises real HTTP ingest, not the production port numbering. Base port 0 lets the kernel assign
+// and hold each port in one operation (no find-free/rebind race across test processes).
 const openRelayChannel = async (relay, key) => {
-    relay.nextVideoPort = relay.nextAudioPort = 0;
-    relay.createChannel(key);
-    const { videoServer, audioServer } = relay.channels.get(key);
-    await Promise.all([videoServer, audioServer].map(s => s.listening ? null : once(s, 'listening')));
-    return { videoPort: videoServer.address().port, audioPort: audioServer.address().port };
+    relay.basePort = 0;
+    return relay.createChannel(key);
 };
 
 (async () => {
@@ -263,6 +260,30 @@ const openRelayChannel = async (relay, key) => {
         assert.strictEqual(bad.rejected, true);
         assert.strictEqual(first._watching.size, 0, 'a refused publisher is not watched');
         assert.strictEqual(rtmp.activeStreams.has(key), false, 'the departed publisher leaves no live recording slot or heartbeat');
+
+        // Native RTMP rollback after a Go Live OpenRestream reservation: the waiting row has an unpublished
+        // reservation, so the real ingest predicate must admit it; its first picture then publishes it.
+        const u4 = await mk('firstmedia4');
+        const rollbackKey = 'rtmprollback4'.padEnd(32, '0');
+        const rollbackSlot = Number((await db.run(`INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, ingest_authority, openre_stream_id, created_at, updated_at)
+            VALUES (?, ?, 'Rollback slot', 'rtmp', ?, 'openre', ?, ov_now(), ov_now()) RETURNING id`,
+        [u4, 'rtmp-rollback-4', rollbackKey, 'std_rollback4'])).lastInsertRowid);
+        const waitingReservation = Number((await db.createStream({ user_id: u4, managed_stream_id: rollbackSlot,
+            protocol: 'rtmp', title: 'Waiting reservation', awaitOpenrePublication: true })).lastInsertRowid);
+        await db.run("UPDATE managed_streams SET ingest_authority = 'live' WHERE id = ?", [rollbackSlot]);
+        const rollbackPublisher = createPublisher();
+        rollbackPublisher.session.publishStreamPath = `/live/${rollbackKey}`;
+        const rollbackSessionId = rollbackPublisher.session.id;
+        rtmp.nms.sessions.set(rollbackSessionId, rollbackPublisher.session);
+        await rtmp.nms.handlers.prePublish(rollbackSessionId, `/live/${rollbackKey}`, {});
+        assert.strictEqual(rtmp.activeStreams.get(rollbackKey)?.streamId, waitingReservation, 'native RTMP rollback binds the waiting reservation row');
+        rollbackPublisher.send(9, video.config);
+        rollbackPublisher.send(9, video.frame);
+        assert.ok(await waitFor(() => seenAt(waitingReservation)), 'first native picture on the reservation is noted');
+        assert.ok(await db.get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ? AND published_at IS NOT NULL', [waitingReservation]), 'first picture publishes the waiting reservation');
+        await rtmp.nms.handlers.donePublish(rollbackSessionId, `/live/${rollbackKey}`, {});
+        rollbackPublisher.close();
+        rtmp.nms.sessions.delete(rollbackSessionId);
     }
 
     // JSMPEG: the newest stream of the key with proven media, live or not: an encoder that sends its first picture and drops at once is still a stream that had media.
@@ -334,7 +355,9 @@ const openRelayChannel = async (relay, key) => {
     assert.ok(watch >= 0 && watch < preSrc.indexOf('await '), 'the publisher is watched before anything is awaited');
     assert.ok(preSrc.indexOf('publisher.bind(streamId)') > preSrc.indexOf('await '), 'and its evidence is attached to the stream once it is known');
     const relaySrc = read('server/streaming/jsmpeg-relay.js');
-    assert.strictEqual(relaySrc.split("require('./first-media').jsmpegRequestNotifier(streamKey)").length - 1, 2, 'each encoder request, picture or sound, has its own notifier');
+    const handlerSrc = relaySrc.slice(relaySrc.indexOf("req.method === 'POST'"), relaySrc.indexOf("req.on('data'"));
+    assert.ok(handlerSrc.includes("require('./first-media').jsmpegRequestNotifier(streamKey, {"), 'each encoder request has its own notifier');
+    assert.ok(relaySrc.includes("makeServer('video', videoWss)") && relaySrc.includes("makeServer('audio', audioWss)"), 'picture and sound ports share that request handler');
     assert.ok(!relaySrc.includes('mediaNoted'), 'no latch shared across requests');
     const doneSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('donePublish'"), rtmpSrc.indexOf("this.nms.on('prePlay'"));
     const end = doneSrc.indexOf('endRtmpSession(id, streamPath)');

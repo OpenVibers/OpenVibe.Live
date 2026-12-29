@@ -14,6 +14,7 @@
  * GET    /api/admin/money                  - Money authority (OpenVibe.Billing), freeze state, Billing health
  * POST   /api/admin/money/freeze           - Owner: freeze/unfreeze Live money writes { on, reason }
  * POST   /api/admin/money/actions/:id/resolve - Owner: re-send a Billing action whose outcome is unknown
+ * GET    /api/admin/security/stream-key-exposure - Owner: slots whose key may still be one exposed until 2026-09-17
  * GET    /api/admin/settings               - Get all site settings
  * PUT    /api/admin/settings               - Update site settings (bulk)
  * PUT    /api/admin/settings/:key          - Update a single setting
@@ -241,6 +242,7 @@ router.post('/users/:id/ban', async (req, res) => {
 
         await db.run('UPDATE users SET is_banned = 1, ban_reason = ? WHERE id = ?',
             [reason || 'Banned by admin', req.params.id]);
+        require('../auth/usernames').invalidateChannels();
 
         await db.run(
             `INSERT INTO bans (user_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?)`,
@@ -266,6 +268,7 @@ router.post('/users/:id/ban', async (req, res) => {
 router.delete('/users/:id/ban', permissions.requireOwner, async (req, res) => {
     try {
         await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [req.params.id]);
+        require('../auth/usernames').invalidateChannels();
         await db.run('DELETE FROM bans WHERE user_id = ?', [req.params.id]);
 
         await delivery.logModeration({
@@ -461,6 +464,17 @@ router.post('/money/actions/:id/resolve', permissions.requireOwner, async (req, 
     }
 });
 
+// ── Stream keys exposed until 2026-09-17: which slots have not had a new key since (read-only, no keys) ──
+router.get('/security/stream-key-exposure', permissions.requireOwner, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        res.json(await require('./stream-key-exposure').report());
+    } catch (err) {
+        console.error('[Admin] Stream key exposure check failed:', err.message);
+        res.status(503).json({ error: 'Could not read the slots: nothing is verified', verified: null });
+    }
+});
+
 // ── Get All Settings ─────────────────────────────────────────
 router.get('/settings', async (req, res) => {
     try {
@@ -477,9 +491,20 @@ router.get('/settings', async (req, res) => {
 router.get('/ai/usage', async (req, res) => {
     try {
         const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
-        res.json({ days, usage: await db.getAiUsageSummary(days) });
+        res.json({ days, usage: await db.getAiUsageSummary(days), budget: await require('../ai/llm').budgetToday() });
     } catch (err) {
         res.status(500).json({ error: 'Failed to get AI usage' });
+    }
+});
+
+// Batch against ordinary: the cost of completed runs by the tier AI says they ran on (server/ai/batch-savings.js).
+// Read this before claiming a batch saving; a failed read is an error, never "no saving".
+router.get('/ai/batch-savings', async (req, res) => {
+    try {
+        res.json(await require('../ai/batch-savings').compare(parseInt(req.query.days, 10) || 30));
+    } catch (err) {
+        console.error('[Admin] Batch savings error:', err.message);
+        res.status(500).json({ error: 'Failed to compare batch and ordinary AI costs' });
     }
 });
 
@@ -508,7 +533,7 @@ router.post('/ai/viewers/:userId/:action', async (req, res) => {
         const userId = parseInt(req.params.userId, 10);
         const action = String(req.params.action || '');
         if (action === 'stop') { viewers.stopForUser(userId); await db.upsertChannelAiConfig(userId, { enabled: 0 }); return res.json({ ok: true, message: 'Stopped and disabled' }); }
-        if (['pause', 'resume', 'nudge'].includes(action)) return res.json({ ok: true, message: viewers.onModCommand(userId, null, [action], { by: `admin:${req.user.username}` }) });
+        if (['pause', 'resume', 'nudge'].includes(action)) return res.json({ ok: true, message: await viewers.onModCommand(userId, null, [action], { by: `admin:${req.user.username}` }) });
         res.status(400).json({ error: 'Unknown action' });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });

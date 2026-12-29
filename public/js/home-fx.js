@@ -7,6 +7,7 @@
   *   - scroll reveal: section headers, cards and grids slide/fade in as they enter the viewport
  *   - count-up: hero stat numbers tick up from 0 when first painted
  *   - card tilt: stream cards tilt slightly toward the pointer
+ *   - rest: the hero holds still while nobody is there (home-rest.js, loaded after the first paint)
  * Everything is disabled with motion off (Calm plays it), paused when the tab is hidden, and the
  * canvas is skipped on a device short of memory or saving data — never because its screen is narrow.
  */
@@ -39,14 +40,15 @@
             const c = COLORS[(Math.random() * COLORS.length) | 0];
             return { x: Math.random() * w, y: h + 10 + Math.random() * 40, r: 1 + Math.random() * 2.4, vy: 12 + Math.random() * 26, vx: (Math.random() - 0.5) * 10, sw: Math.random() * Math.PI * 2, fill: `rgb(${c})`, glow: `rgba(${c},0.8)`, a: 0.25 + Math.random() * 0.5 };
         }
-        // A phone's hero is narrow: fewer sparks, and no glow around each (the blur is the costly part of a frame).
-        const N = Math.min(70, Math.max(16, Math.round(w / 18)));
+        // A phone's hero is narrow: fewer sparks (o.n, the page's count), and no glow around each (the blur is the costly part of a frame).
+        const N = o.n || Math.min(70, Math.max(16, Math.round(w / 18)));
         for (let i = 0; i < N; i++) { const p = spawn(); p.y = Math.random() * h; parts.push(p); }
-        // At most 60 frames a second: a 120 Hz screen (a tablet's) drew the same slow drift twice as often (2026-11-19: the
-        // sparks were the largest script cost of a tablet's home page). Colours are prepared per spark; the fade is alpha.
+        // At most 30 frames a second (12-29): the drift moves a spark under 1.3 px a frame at 30, so it looks the same, and
+        // at 60 the worker took 2.8 s of a phone's processor in the home's first 8 s (4x slower, 390 px). The motion is by
+        // time (dt), not by frame, so the speed is the same at any rate. Colours are prepared per spark; the fade is alpha.
         function tick(now) {
             if (!running) return;
-            if (last && now - last < 15) { id = raf(tick); return; }
+            if (last && now - last < 28) { id = raf(tick); return; }
             const dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
             ctx.clearRect(0, 0, w, h);
             ctx.shadowBlur = o.glow;
@@ -91,48 +93,58 @@ self.onmessage = (e) => {
     function startSparks() {
         if (sparksStop || LITE) return;
         const hero = document.querySelector('#page-home .hero');
-        if (!hero) return;
+        if (!hero || typeof ResizeObserver !== 'function') return;
         const canvas = document.createElement('canvas');
         canvas.className = 'hfx-sparks';
         canvas.setAttribute('aria-hidden', 'true');
         hero.insertBefore(canvas, hero.firstChild);
         const COLORS = ['139,92,246', '167,139,250', '125,211,252', '251,191,36', '244,114,182'];
-        const heroSize = () => { const r = hero.getBoundingClientRect(); return [Math.max(1, Math.round(r.width)), Math.max(1, Math.round(r.height))]; };
-        const [w0, h0] = heroSize();
-        const opts = { w: w0, h: h0, glow: COARSE ? 0 : 8, colors: COLORS };
-
-        // Off the main thread where the browser can (OffscreenCanvas in a worker); here otherwise.
         let control = null;
-        if (typeof canvas.transferControlToOffscreen === 'function' && typeof Worker === 'function' && typeof OffscreenCanvas === 'function') {
-            try {
-                const off = canvas.transferControlToOffscreen();
-                const url = URL.createObjectURL(new Blob([sparkWorkerSource()], { type: 'text/javascript' }));
-                const worker = new Worker(url);
-                worker.onmessage = () => URL.revokeObjectURL(url);
-                worker.postMessage({ type: 'init', canvas: off, ...opts }, [off]);
-                control = {
-                    run: (on) => worker.postMessage({ type: 'run', on }),
-                    size: (w, h) => worker.postMessage({ type: 'size', w, h }),
-                    stop: () => { worker.postMessage({ type: 'stop' }); setTimeout(() => worker.terminate(), 200); },
-                };
-            } catch (e) { control = null; }
+        // A phone draws a third fewer sparks (15 on a 390 px hero, 22 before 12-29), at the same pace and size.
+        function begin(w, h) {
+            const opts = { w, h, glow: COARSE ? 0 : 8, colors: COLORS, n: COARSE ? Math.min(46, Math.max(12, Math.round(w / 26))) : 0 };
+            // Off the main thread where the browser can (OffscreenCanvas in a worker); here otherwise.
+            if (typeof canvas.transferControlToOffscreen === 'function' && typeof Worker === 'function' && typeof OffscreenCanvas === 'function') {
+                try {
+                    const off = canvas.transferControlToOffscreen();
+                    const url = URL.createObjectURL(new Blob([sparkWorkerSource()], { type: 'text/javascript' }));
+                    const worker = new Worker(url);
+                    worker.onmessage = () => URL.revokeObjectURL(url);
+                    worker.postMessage({ type: 'init', canvas: off, ...opts }, [off]);
+                    control = {
+                        run: (on) => worker.postMessage({ type: 'run', on }),
+                        size: (w, h) => worker.postMessage({ type: 'size', w, h }),
+                        stop: () => { worker.postMessage({ type: 'stop' }); setTimeout(() => worker.terminate(), 200); },
+                    };
+                } catch (e) { control = null; }
+            }
+            if (!control) {
+                canvas.width = opts.w; canvas.height = opts.h;
+                control = sparkLoop(canvas.getContext('2d'), opts, (f) => requestAnimationFrame(f), (i) => cancelAnimationFrame(i));
+            }
         }
-        if (!control) {
-            canvas.width = opts.w; canvas.height = opts.h;
-            control = sparkLoop(canvas.getContext('2d'), opts, (f) => requestAnimationFrame(f), (i) => cancelAnimationFrame(i));
-        }
-        // Drawn only while the tab is visible and the hero is on screen: scrolled past, it kept drawing every frame.
-        let heroOnScreen = true;
-        const sync = () => control.run(!document.hidden && heroOnScreen);
-        const resize = () => { const [w, h] = heroSize(); control.size(w, h); };
+        // Drawn only while the tab is visible, the hero is on screen and someone is there (home-rest.js): scrolled past, it
+        // kept drawing every frame. Resting, the sparks hold their last frame.
+        let heroOnScreen = true, was = '';
+        const sync = () => control && control.run(!document.hidden && heroOnScreen && !hero.hasAttribute('data-fx-rest'));
+        // The hero's size comes from a ResizeObserver, after the browser's own layout, and again whenever it changes: read
+        // right after the canvas went in, it made the browser restyle and lay out the whole page then and there (410 ms at
+        // 390 px with the processor slowed 4x, 12-29).
+        const ro = new ResizeObserver((entries) => {
+            const en = entries[entries.length - 1], box = en.borderBoxSize && en.borderBoxSize[0];
+            const w = Math.max(1, Math.round(box ? box.inlineSize : en.contentRect.width)), h = Math.max(1, Math.round(box ? box.blockSize : en.contentRect.height));
+            if (was === w + 'x' + h) return;
+            was = w + 'x' + h;
+            if (control) control.size(w, h); else { begin(w, h); sync(); }
+        });
+        ro.observe(hero);
         const heroIo = 'IntersectionObserver' in window
             ? new IntersectionObserver((entries) => { heroOnScreen = entries[entries.length - 1].isIntersecting; sync(); })
             : null;
         if (heroIo) heroIo.observe(hero);
-        window.addEventListener('resize', resize);
         document.addEventListener('visibilitychange', sync);
-        sync();
-        sparksStop = () => { control.stop(); if (heroIo) heroIo.disconnect(); window.removeEventListener('resize', resize); document.removeEventListener('visibilitychange', sync); canvas.remove(); sparksStop = null; };
+        hero.addEventListener('hfx-rest', sync);
+        sparksStop = () => { ro.disconnect(); if (control) control.stop(); if (heroIo) heroIo.disconnect(); document.removeEventListener('visibilitychange', sync); hero.removeEventListener('hfx-rest', sync); canvas.remove(); sparksStop = null; };
     }
 
     // ── Cursor spotlight + magnetic buttons ─────────────────────
@@ -174,32 +186,30 @@ self.onmessage = (e) => {
      * sections that mount late.
      */
     let revealScrollHooked = false;
-    // Every waiting element's place is read first, then the ones on screen (or passed) are shown: adding the class
-    // between two reads made the next read lay the whole page out again (550 ms of a tablet's first seconds, 11-19).
     // A section that skips its rendering while off screen (content-visibility: auto: .home-part, .home-section-lazy) is
-    // read by its own box first: reading anything inside it made the browser render the whole section to answer
-    // (1,160 elements, 250 ms of a slow laptop's first seconds per sweep, 11-20). Below the screen: nothing in it is
-    // shown yet; above it (passed): all of it is; on screen: each element as before.
+    // placed by its own box first: placing anything inside it made the browser render the whole section to answer (1,160
+    // elements, 250 ms of a slow laptop's first seconds per sweep, 11-20). Below the screen: nothing in it is shown yet;
+    // above it (passed): all of it is; on screen: each element is looked at again by the reveal's observer, whose first
+    // report shows it if it is on screen or passed. Places come from observers, worked out with the browser's next frame
+    // (12-29): getBoundingClientRect, even window.innerHeight, on a page that had just changed made it restyle and lay out
+    // the whole page then and there, on every sweep (the sweep timer was one 515 ms task at 390 px, processor slowed 4x).
     function revealOnScreen() {
-        const vh = window.innerHeight;
-        const show = [];
-        const places = new Map();
+        if (!io) return;
+        const parts = new Map(), again = (el) => { io.unobserve(el); io.observe(el); };
         document.querySelectorAll('.hfx-reveal:not(.is-in)').forEach((el) => {
             const part = el.closest('.home-part, .home-section-lazy');
-            if (part && part !== el) {
-                let place = places.get(part);
-                if (place === undefined) {
-                    const p = part.getBoundingClientRect();
-                    place = p.bottom <= 0 ? 'passed' : p.top >= vh ? 'below' : 'here';
-                    places.set(part, place);
-                }
-                if (place === 'below') return;
-                if (place === 'passed') { show.push(el); return; }
-            }
-            const r = el.getBoundingClientRect();
-            if (r.height && r.top < vh) show.push(el);
+            if (part && part !== el) { if (!parts.has(part)) parts.set(part, []); parts.get(part).push(el); } else again(el);
         });
-        for (const el of show) el.classList.add('is-in');
+        if (!parts.size) return;
+        const once = new IntersectionObserver((entries) => {
+            for (const en of entries) {
+                const p = en.boundingClientRect, els = parts.get(en.target);
+                once.unobserve(en.target);
+                if (p.bottom <= 0) els.forEach((el) => el.classList.add('is-in'));
+                else if (!en.rootBounds || p.top < en.rootBounds.height) els.forEach(again);
+            }
+        });
+        parts.forEach((els, part) => once.observe(part));
     }
     function startRevealSafety() {
         if (revealSafety) return;
@@ -250,8 +260,10 @@ self.onmessage = (e) => {
             if (r.matches && r.matches(REVEAL_SEL)) candidates.push(r);
             if (r.querySelectorAll) r.querySelectorAll(REVEAL_SEL).forEach(el => candidates.push(el));
         }
+        // Nothing inside a folded block (home-fold.js) is touched: it is taken up when the block opens.
+        const folded = (el) => window.OVHomeFold && !OVHomeFold.isOpen(el);
         candidates.forEach((el, i) => {
-            if (el.classList.contains('hfx-reveal') || el.dataset.hfxWait) return;
+            if (el.classList.contains('hfx-reveal') || el.dataset.hfxWait || folded(el)) return;
             if (!firstRevealPass) { el.dataset.hfxWait = '1'; lateIo.observe(el); return; }
             el.classList.add('hfx-reveal');
             el.style.setProperty('--d', `${(i % 6) * 60}ms`);
@@ -362,9 +374,12 @@ self.onmessage = (e) => {
     function boot() {
         attachHeroPointer();
         attachViewportAnimations(); attachCountUp(); attachTilt();
-        const apply = () => { if (onHome()) { startSparks(); attachReveal(); } else if (sparksStop) sparksStop(); };
+        // The hero's rest (home-rest.js) is loaded after the first paint, as a feature: it matters only after seconds untouched.
+        const rest = () => { if (window.ov && ov.load) ov.load('homeRest').then(() => { if (onHome() && window.ovHeroRest) ovHeroRest(); }, () => { /* the hero just keeps moving */ }); };
+        const apply = () => { if (onHome()) { rest(); startSparks(); attachReveal(); } else if (sparksStop) sparksStop(); };
         apply();
         const page = document.getElementById('page-home');
+        if (page) page.addEventListener('ov-home-fold-open', (e) => { if (onHome()) attachReveal([e.target]); });
         if (page && 'MutationObserver' in window) new MutationObserver(apply).observe(page, { attributes: true, attributeFilter: ['class'] });
         // New cards arrive as sections load — reveal them too.
         const container = page && page.querySelector('.container');

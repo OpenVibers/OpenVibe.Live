@@ -11,9 +11,9 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'chat.js'
 assert.ok(!src.includes('<div class="ctx-loading">'), 'no "Loading..." box in the name card');
 assert.match(src, /menu\.innerHTML = basicContextCard\(username\);/, 'the basic card is shown at once');
 assert.match(src, /api\(`\/chat\/user\/\$\{encodeURIComponent\(username\)\}\/profile`, \{ signal: AbortSignal\.timeout\(8000\) \}\)/, 'the profile waits eight seconds at most');
-assert.match(src, /if \(!menu\.isConnected\) return;/, 'a dismissed card is left alone');
+assert.match(src, /if \(!menu\.isConnected \|\| menu\._profileAttempt !== attempt\) return;/, 'a dismissed card is left alone');
 
-const fn = /function basicContextCard\(username\) \{[\s\S]*?\n\}/.exec(src);
+const fn = /function basicContextCard\(username, \{ retry = false \} = \{\}\) \{[\s\S]*?\n\}/.exec(src);
 assert.ok(fn, 'basicContextCard exists');
 const ctx = { esc: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') };
 vm.createContext(ctx);

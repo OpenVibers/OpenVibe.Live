@@ -22,3 +22,4 @@ moderation, recordings and clips, the dashboard, and running your own copy.
 
 ## Architecture
 - [System Overview](architecture.md) — Server components, protocols, data flow
+- [The Media Plane](media-plane.md) — WHIP and WHEP streams that go on while Live restarts (`LIVE_MEDIA_PLANE`, off by default): the cut, restarts, upgrades, server setup and the way back

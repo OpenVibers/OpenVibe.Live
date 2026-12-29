@@ -87,8 +87,12 @@ assert.ok(routes.includes("const { takeViews, viewTotal, publicCounts } = requir
 // The featured home live card carries the same stream ref, and its route returns public counts only.
 const featured = read('public/js/home-featured.js');
 assert.ok(featured.includes("const viewAttr = typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : '';") && featured.includes('data-stream-id="${escText(s.id)}"${viewAttr}'), 'the featured live card carries the stream ref');
-assert.ok(featured.includes("const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';") && featured.includes('${viewsBadge}'), 'the featured live card displays its public views badge');
-assert.ok(featured.includes("const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';") && featured.includes("st.el.querySelector('.hf-top .stream-card-viewers')"), 'featured polling refreshes the views badge');
+// The two counts never share a picture (the owner, 12-22: "why 2 view counters use same icon"): people = watching now, eye = views.
+assert.ok(featured.includes('data-ov-icon="members"') && featured.includes('watching${ai > 0'), 'watching now: the people icon and the word');
+assert.ok(featured.includes('data-ov-icon="eye" aria-hidden="true"></i> ${viewsText(n)}') && featured.includes('v.hidden = n == null'), 'views: the eye and the word, and an unknown count shows nothing');
+assert.ok(/<button type="button" class="hf-viewers"/.test(featured) && featured.includes("ov.load('viewerPlaces')"), 'a tap on the count opens what both numbers mean');
+assert.ok(!featured.includes('ovViewsBadge('), 'no second eye pill on the featured picture');
+assert.ok(/function apply|updateCounts\(s\);/.test(featured) && (featured.match(/updateCounts\(s\);/g) || []).length >= 2, 'the first draw and every poll refresh both counts');
 const featuredCss = read('public/css/features/featured.css');
 assert.ok(/\.hf-top\s*\{[^}]*flex-wrap:\s*wrap/.test(featuredCss), 'featured top chips wrap instead of pushing the Hide button out of the preview');
 assert.ok(/\.hf-top-end\s*\{[^}]*flex:\s*none/.test(featuredCss), 'featured action buttons never shrink out of hit targets');

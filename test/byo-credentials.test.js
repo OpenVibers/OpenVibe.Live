@@ -124,7 +124,7 @@ const ai = http.createServer((req, res) => {
         fields = { byo_model: 'llama3.1:8b', byo_base_url: '' };
         assert.deepStrictEqual(await byo.applyConfig(30, await db.getChannelAiConfig(30), undefined, fields, { provider: 'node', machine: 'nope' }).then((r) => r && r.code), 'credentials.machine', 'a computer named');
         fields = { byo_model: 'llama3.1:8b', byo_base_url: '' };
-        assert.strictEqual(await byo.applyConfig(30, await db.getChannelAiConfig(30), undefined, fields, { provider: 'node', machine: MACHINE }), null);
+        assert.strictEqual(await byo.applyConfig(30, await db.getChannelAiConfig(30), undefined, fields, { provider: ' node ', machine: MACHINE }), null, 'spaces around it are what settings.js trims off when it saves: the same choice');
         const nodePut = calls[calls.length - 1];
         assert.deepStrictEqual([nodePut.method, nodePut.body], ['PUT', { provider: 'node', machine: MACHINE, models: { chat: 'llama3.1:8b' } }], 'no key, no address');
         assert.deepStrictEqual([fields.byo_key, fields.byo_in_ai], ['', 1]);

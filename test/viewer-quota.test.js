@@ -1,7 +1,7 @@
 'use strict';
 // A streamer's AI-viewer daily budget is a cap in OpenVibe.AI (roadmap WS-O task 2, server/ai/viewer-quota.js),
 // against a stub Network (token endpoint) and a stub AI: the site's AI with a budget sets the cap for live:user:<id>
-// on live.viewers.* in dollars a day; their own key or no budget removes it; a missing cap is 'none'; AI down is
+// on live.viewers.* in dollars a day (a $0 or old 0 budget is the smallest cap, 1¢, never none); their own key removes it; a missing cap is 'none'; AI down is
 // reported, never thrown.
 //   node test/viewer-quota.test.js
 const assert = require('assert');
@@ -56,8 +56,18 @@ const ai = http.createServer((req, res) => {
         await db.upsertChannelAiConfig(50, { use_shared_key: 0 });
         assert.strictEqual(await quota.sync(50), 'removed', 'their own key: the site cap goes');
         assert.strictEqual(await quota.sync(50), 'none', 'nothing left to remove');
+        calls.length = 0;
         await db.upsertChannelAiConfig(50, { use_shared_key: 1, daily_budget_cents: 0 });
-        assert.strictEqual(await quota.sync(50), 'none', 'no budget: no cap');
+        assert.strictEqual(await quota.sync(50), 'set', 'a $0 budget on the site\'s AI is still a cap');
+        assert.deepStrictEqual(calls[0], { method: 'PUT', attr: 'live:user:50', body: { window: 'day', max_cost_usd: 0.01, workflow_prefix: 'live.viewers.' } }, 'AI gets the smallest cap');
+        // A row that holds 0 (no budget): the smallest cap, never none.
+        await db.run('UPDATE channel_ai_config SET daily_budget_cents = 0 WHERE user_id = ?', [50]);
+        assert.strictEqual(await quota.sync(50), 'set', 'a stored 0 on the site\'s AI sets the smallest cap');
+        assert.deepStrictEqual(calls[1].body, { window: 'day', max_cost_usd: 0.01, workflow_prefix: 'live.viewers.' });
+        await db.run('UPDATE channel_ai_config SET daily_budget_cents = 50000 WHERE user_id = ?', [50]);
+        assert.strictEqual(await quota.sync(50), 'set');
+        assert.strictEqual(calls[2].body.max_cost_usd, 100, 'a stored budget above $100 is capped at $100');
+        assert.ok(calls.every((c) => c.method !== 'DELETE'), 'the site\'s AI never loses its cap');
         assert.strictEqual(await quota.sync('x'), 'none');
         ai.close();
         await new Promise((r) => setTimeout(r, 50));

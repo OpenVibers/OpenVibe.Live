@@ -56,6 +56,7 @@ const FACTS = `(() => {
         const centre = async (s) => JSON.parse(await p.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(s)}).getBoundingClientRect(); return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]); })()`));
         const click = async (s) => { const [x, y] = await centre(s); await mouse('mousePressed', x, y); await mouse('mouseReleased', x, y); await settle(); };
         const drag = async (s, tx, ty, { at = null, drop = true } = {}) => {
+            await settle();   // a handle that still moves is missed by the press (a slow machine, right after a double-click)
             const [x, y] = at || await centre(s);
             await mouse('mousePressed', x, y);
             for (let i = 1; i <= 6; i++) await mouse('mouseMoved', x + (tx - x) * i / 6, y + (ty - y) * i / 6);
@@ -75,7 +76,10 @@ const FACTS = `(() => {
         f = await w.facts();
         assert.strictEqual(f.dock, 'right');
         assert.deepStrictEqual([f.rows, f.columns, f.panel.w], [6, 1, 212], 'one column at its first size');
-        assert.strictEqual(f.rest, '3 anonymous · 1 private');
+        assert.strictEqual(f.rest, '3 anons · 1 private');
+        await w.p.evaluate(`renderChatUsersList(${JSON.stringify({ logged: people, anonCount: 1 })})`);
+        assert.strictEqual((await w.facts()).rest, '1 anon');
+        await w.p.evaluate(`renderChatUsersList(${JSON.stringify({ logged: people, anonCount: 3, hiddenCount: 1 })})`);
         await w.shot('wide-right');
 
         await w.drag('.pg-edge', f.panel.x - 220, 300, { at: [f.panel.x, 300] });
@@ -166,6 +170,17 @@ const FACTS = `(() => {
         assert.strictEqual(f.wide, 390, 'no sideways scroll');
         assert.ok(f.panel.y < f.chat.y && f.chat.h >= 200 && f.input.y > f.chat.y, 'list, chat, message box');
         await phone.shot('narrow-top');
+        // A crowd, opened for the first time: a screenful of names, not one row of them above an empty chat (12-23 recheck:
+        // a fixed 124 px showed 2 of 24 names). A list saved with that old first height opens the same way.
+        const crowd = Array.from({ length: 24 }, (_, i) => ({ username: `p${i}`, display_name: `Person ${i}`, avatar_url: null, role: 'user', presence: null }));
+        const seen = async () => Number(await phone.p.evaluate(`(() => { const b = document.querySelector('.pg-body').getBoundingClientRect(); return [...document.querySelectorAll('.pg-row')].filter((r) => { const q = r.getBoundingClientRect(); return q.top >= b.top - 1 && q.bottom <= b.bottom + 1; }).length; })()`));
+        await phone.p.evaluate(deliver(crowd));
+        assert.ok(await seen() >= 8, `a screenful of names on a phone: ${await seen()}`);
+        assert.ok((await phone.facts()).chat.h >= 200, 'and the chat keeps its room');
+        await phone.p.evaluate(`localStorage.setItem('openvibe_popout_guests', JSON.stringify({ open: true, dock: '', w: 212, h: 124, fw: 232, fh: 300 }))`);
+        await phone.load(); await phone.p.evaluate(deliver(crowd));
+        assert.ok(await seen() >= 8, `the same with the old first height saved: ${await seen()}`);
+        f = await phone.facts();
         await phone.drag('.pg-edge', 195, 690, { at: [195, f.panel.y + f.panel.h] });
         f = await phone.facts();
         assert.ok(f.chat.h >= 200, `the chat keeps ${f.chat.h}px however far the edge is dragged`);

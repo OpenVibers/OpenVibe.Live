@@ -48,7 +48,7 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
     assert.strictEqual(r.chat.top[0].n, 9);
     assert.strictEqual(r.love.follows, 1);
     assert.strictEqual(r.love.tips, 2); assert.strictEqual(r.love.tips_total, 8, 'on-site and PowerChat tips both count');
-    assert.deepStrictEqual(r.love.top_tipper, { username: 'fan1', display_name: 'Fan1', total: 5 });
+    assert.deepStrictEqual(r.love.top_tipper, { user_id: fan, username: 'fan1', display_name: 'Fan1', total: 5 });
     assert.deepStrictEqual(r.takes, [{ title: 'The iron with rizz', text: 'my soldering iron has more rizz than your whole setup', en: null, sec: 1200, vod_id: 77, topic: 'Soldering irons', slug: 'soldering-irons' }], 'the Rundown\'s takes, never a hidden one');
     assert.deepStrictEqual(r.mic, [], 'the Arena\'s mic lines are gone (kept empty for the previous release\'s open tabs)');
     assert.deepStrictEqual(r.health, { count: 1, total_s: 30, longest_s: 30, causes: { restart: 0, network: 1, away: 0, source: 0, transport: 0, unknown: 0 } }, 'the recap carries aggregate interruption health');

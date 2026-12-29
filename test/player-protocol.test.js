@@ -95,4 +95,17 @@ assert.equal(classes.has('has-thumb'), false);
 assert.equal(style.size, 0);
 staleImage.onload();
 assert.equal(style.size, 0);
+// JSMPEG opens the address the server names (the relay's own host), and the page's host only when it names none.
+{
+    const from = source.indexOf('function initJSMPEG(endpoint, stream) {');
+    const opened = [];
+    const box = vm.createContext({ window: { location: { hostname: 'site.example', protocol: 'https:' } }, JSMpeg: {}, playerType: null,
+        document: { getElementById: () => ({}), querySelector: () => null }, getJsmpegBufferProfile: () => ({}), _setPlayerStatus() {}, _pushPlayerDiagnostic() {},
+        startJSMPEG: (url) => opened.push(url) });
+    vm.runInContext(source.slice(from, source.indexOf('\nfunction startJSMPEG(', from)), box, { filename: 'stream-player.js' });
+    box.initJSMPEG({ videoPort: 9712, wsUrl: 'wss://ingest.example:9712' }, { id: 21 });
+    box.initJSMPEG({ videoPort: 9712 }, { id: 21 });
+    assert.deepEqual(opened, ['wss://ingest.example:9712', 'wss://site.example:9712']);
+}
+
 console.log('player-protocol: explicit JSMPEG/WebRTC/RTMP dispatch and unsupported teardown passed');

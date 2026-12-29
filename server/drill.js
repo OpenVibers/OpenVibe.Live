@@ -51,12 +51,17 @@ function isLoopbackHost(host) {
     return LOOPBACK_HOSTS.has(h) || /^127(\.\d{1,3}){3}$/.test(h);
 }
 
-/** The real location of p, following symlinks on the part of it that exists. */
+/** The real location of p, following symlinks, also one whose target does not exist (yet). */
 function realish(p) {
     let head = path.resolve(p);
     const tail = [];
+    let hops = 0;
     for (;;) {
         try { return path.join(fs.realpathSync(head), ...tail.reverse()); } catch { /* not there (yet) */ }
+        // A link whose target is not there yet still leads there: mkdir through it would write in the target's parent.
+        let to = null;
+        try { to = fs.readlinkSync(head); } catch { /* no link */ }
+        if (to !== null && hops++ < 40) { head = path.resolve(path.dirname(head), to); continue; }
         const parent = path.dirname(head);
         if (parent === head) return path.resolve(p);
         tail.push(path.basename(head));

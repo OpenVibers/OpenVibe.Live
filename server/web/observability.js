@@ -18,7 +18,7 @@
  * the whole server.
  */
 const metrics = require('openvibe-shared/metrics');
-const { createReadiness } = require('openvibe-shared/ready');
+const { createReadiness, skip } = require('openvibe-shared/ready');
 const viewerHealth = require('../streaming/viewer-health');
 
 // Long-lived responses whose "duration" is a viewing session, not a request.
@@ -81,7 +81,7 @@ function registerDomainGauges(registry, { liveStreams, wsServers = {}, outboxSta
  *                                   GET <mediaUrl>/healthz, cached 30 s
  *   networkKey()   -> true, or a PEM, when loaded   optional (sign-in: RS256 keys from OpenVibe.Network)
  */
-function createLiveReadiness({ release, bootComplete, dbQuery, sfuReady, mediaUrl, networkKey, drill = false, fetchImpl = globalThis.fetch }) {
+function createLiveReadiness({ release, bootComplete, dbQuery, sfuReady, mediaPlane = null, mediaUrl, networkKey, drill = false, fetchImpl = globalThis.fetch }) {
     return createReadiness({
         service: 'live',
         release: release && release.release,
@@ -89,6 +89,16 @@ function createLiveReadiness({ release, bootComplete, dbQuery, sfuReady, mediaUr
             { name: 'boot', required: true, description: 'boot finished', check: () => (bootComplete() ? true : 'boot not finished') },
             { name: 'db', required: true, description: 'the database answers a query', check: async () => { const row = await dbQuery(); return row ? true : 'no row'; } },
             { name: 'sfu', required: false, description: 'WebRTC SFU (mediasoup worker)', check: () => (sfuReady() ? true : 'mediasoup worker not running') },
+            {
+                // LIVE_MEDIA_PLANE (docs/media-plane.md): attached since when, or why it is away (then new streams run on
+                // Live's own worker: degraded, never down), and how many streams are on each worker.
+                name: 'media_plane', required: false, description: 'the media plane (LIVE_MEDIA_PLANE)',
+                check: () => {
+                    const s = mediaPlane ? mediaPlane() : { switch: 'off' };
+                    if (s.switch === 'off') return skip('switch off', s);
+                    return s.attached ? { ok: true, detail: s } : { ok: false, error: `away: ${s.reason}`, detail: s };
+                },
+            },
             {
                 name: 'media', required: false, cacheMs: 30000, timeoutMs: 2000, description: 'OpenVibe.Media (VODs, clips, thumbnails)',
                 check: async () => {

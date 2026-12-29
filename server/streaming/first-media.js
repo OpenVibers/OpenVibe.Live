@@ -218,30 +218,39 @@ function endRtmpSession(sessionId, streamPath) {
 async function noteJsmpegKey(streamKey) {
     if (!streamKey) return false;
     try {
-        const row = await db.get(`SELECT s.id FROM streams s
-            LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
-            LEFT JOIN users u ON u.id = s.user_id
-            WHERE s.protocol = 'jsmpeg'
-              AND (m.stream_key = ? OR (s.managed_stream_id IS NULL AND u.stream_key = ?))
-            ORDER BY s.id DESC LIMIT 1`, [streamKey, streamKey]);
-        return row ? await note(row.id) : false;
+        const id = await jsmpegStreamIdForKey(streamKey);
+        return id ? await note(id) : false;
     } catch (err) {
         console.warn('[FirstMedia] JSMPEG key not noted:', err && err.message);
         return false;
     }
 }
 
+/** The newest JSMPEG stream of a key (its slot's key, or the account key for a stream on no slot); `live` asks for a live one. */
+async function jsmpegStreamIdForKey(streamKey, { live = false } = {}) {
+    if (!streamKey) return null;
+    const row = await db.get(`SELECT s.id FROM streams s
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        LEFT JOIN users u ON u.id = s.user_id
+        WHERE s.protocol = 'jsmpeg'${live ? ' AND s.is_live = 1' : ''}
+          AND (m.stream_key = ? OR (s.managed_stream_id IS NULL AND u.stream_key = ?))
+        ORDER BY s.id DESC LIMIT 1`, [streamKey, streamKey]);
+    return row ? Number(row.id) : null;
+}
+
 /**
  * One detector per encoder request; it consumes split transport packets without buffering the stream.
  * After real media is found, stop inspecting this request. The next request always gets a fresh detector.
  */
-function jsmpegRequestNotifier(streamKey) {
+function jsmpegRequestNotifier(streamKey, { onMedia = null } = {}) {
     let probe = createJsmpegMediaProbe();
     return (chunk) => {
         if (!probe?.(chunk)) return;
         probe = null;
         noteJsmpegKey(streamKey).catch(() => {});
+        // The relay starts the recording here (recorder.startOnJsmpegMedia): no one has to open the endpoint page.
+        if (onMedia) { try { onMedia(); } catch { /* the media note matters more */ } }
     };
 }
 
-module.exports = { note, watchSfuProducer, watchRtmpSession, endRtmpSession, noteJsmpegKey, jsmpegRequestNotifier, streamIdOfRoom, _noted: noted, _watching: watching };
+module.exports = { note, watchSfuProducer, watchRtmpSession, endRtmpSession, noteJsmpegKey, jsmpegStreamIdForKey, jsmpegRequestNotifier, streamIdOfRoom, _noted: noted, _watching: watching };

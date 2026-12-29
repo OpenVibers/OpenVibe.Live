@@ -29,6 +29,7 @@ assert.ok(pillSrc, 'app-home.js has _livePill');
 const _livePill = new Function('ovNumber', `${pillSrc[0]}; return _livePill;`)((n) => String(n));
 const pill = _livePill({ total_viewer_count: 12 });
 assert.match(pill, /<b class="stream-card-vcount">12<\/b>/, 'the count is what the pill shows');
+assert.match(pill, /fa-user-group/, 'people, not the eye the views badge wears');
 assert.match(pill, /aria-label="Live, 12 watching"/, 'a screen reader hears live and the count');
 assert.ok(!/>Live</.test(pill), 'no word in the corner');
 assert.match(_livePill({ viewer_count: 'x' }), /aria-label="Live, 0 watching"/, 'a missing count reads 0');

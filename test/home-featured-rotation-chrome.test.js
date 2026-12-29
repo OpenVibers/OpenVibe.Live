@@ -52,9 +52,18 @@ window.timeAgo = (ms) => 'Captured at ' + ms;
 window.api = (url, opts) => fetch('/api' + url, { ...opts, cache: 'no-store' }).then(r => r.json());
 HTMLMediaElement.prototype.play = async function () {};
 HTMLMediaElement.prototype.pause = function () {};
-window.flvjs = { isSupported: () => true, createPlayer: () => ({
-    attachMediaElement(){}, load(){}, on(){}, pause(){}, unload(){}, detachMediaElement(){}, destroy(){},
-}) };
+// The relay delivers its first frame on load: the card offers sound only once it has a picture.
+window.flvjs = { isSupported: () => true, createPlayer: () => {
+    let video;
+    return {
+        attachMediaElement(v) { video = v; },
+        load() {
+            Object.defineProperties(video, { readyState: { value: 2 }, videoWidth: { value: 640 }, videoHeight: { value: 360 } });
+            video.dispatchEvent(new Event('loadeddata'));
+        },
+        on(){}, pause(){}, unload(){}, detachMediaElement(){}, destroy(){},
+    };
+} };
 </script><script src="/home-featured.js"></script><script>homeFeatured.boot(true);</script>`));
 app.get('/home-featured.js', (_req, res) => res.type('js').send(fs.readFileSync(path.join(ROOT, 'public/js/home-featured.js'))));
 app.get('/featured.css', (_req, res) => res.type('css').send(fs.readFileSync(path.join(ROOT, 'public/css/features/featured.css'))));
@@ -126,6 +135,7 @@ app.use('/api/home', async (req, _res, next) => {
             await wait(v => assert.equal(v.id, '1'));
             assert.equal(switches(), 0);
             await hover(false);
+            await wait(v => assert.equal(v.sound, 'false', 'the relay has a picture and offers Unmute'));
             await click('.hf-sound');
             await wait(v => assert.equal(v.sound, 'true'));
             await tick(20000);

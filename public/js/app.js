@@ -34,18 +34,24 @@
 // until it answers, whole units. text() for reading, units() for what a person typed, input() for a field's value.
 // A scale learn()t from a balance (Billing's own answer, asked after the boot question) is the current one: the boot
 // answer, arriving after it, changes nothing (12-22 review of #1674: the balance's 2, then a late boot 0, made a typed 5
-// worth 5 units instead of 500), in either order.
+// worth 5 units instead of 500), in either order. known: some answer said the scale. A question that failed is no answer:
+// the whole-units guess stays a guess (a count shown as a price waits for a known scale), and the next ready() asks again.
+// Nor is the server's own guess (known: false, Billing not heard from since Live started) an answer; one from the
+// release before, without the field, counts as it did.
 window.ovVibes = (function () {
     let scale = 0;
     let learned = false;
+    let known = false;
     let asked = null;
     const ask = () => asked || (asked = fetch('/api/payments/vibes-scale').then((r) => (r.ok ? r.json() : null))
-        .then((d) => { if (!learned && d && (d.scale === 0 || d.scale === 2)) scale = d.scale; return scale; }).catch(() => scale));
+        .then((d) => { if (d && (d.scale === 0 || d.scale === 2) && d.known !== false) { if (!learned) scale = d.scale; known = true; } return scale; }).catch(() => scale)
+        .then((s) => { if (!known) asked = null; return s; }));
     return {
         ready: ask,
         get scale() { return scale; },
+        get known() { return known; },
         get step() { return scale === 2 ? '0.01' : '1'; },
-        learn(v) { if (v === 0 || v === 2) { scale = v; learned = true; } },
+        learn(v) { if (v === 0 || v === 2) { scale = v; learned = true; known = true; } },
         text(units) {
             const n = Math.round(Number(units) || 0);
             if (scale !== 2) return n.toLocaleString();
@@ -141,6 +147,7 @@ function channelPath(username, managedStreamIdOrSlug = null) {
     once if the sized copy fails (Media answers 404 for an object it cannot resize). */
 function ovImgW(url, w) {
     const s = String(url || '');
+    if (/^\/api\/rundown\/e\/[1-9]\d{0,11}\/picture$/.test(s)) return `${s}?w=${w}`;
     return /^https:\/\/openvibe\.media\/o\/med_[0-9A-Za-z]+$/.test(s) ? `${s}?w=${w}` : s;
 }
 const OV_IMG_RETRY = 'if(this.dataset.full&&this.src!==this.dataset.full){this.src=this.dataset.full;return}';
@@ -186,6 +193,7 @@ function _cardAiHTML(text, full) {
     // The chevron is a sibling of the clamped text (not inside it) so the 2-line
     // -webkit-line-clamp overflow can't clip it away; it sits at the bottom-right.
     const showToggle = hasMore || display.length > 100;
+    if (typeof _watchAiToggles === 'function') _watchAiToggles();
     return `<div class="card-ai-overview${showToggle ? '' : ' card-ai-static'}" role="button" tabindex="0" onclick="toggleCardAi(event,this)" onkeydown="if(event.key==='Enter'||event.key===' ')toggleCardAi(event,this)"${hasMore ? ` data-full="${esc(long)}"` : ''}>
         <div class="card-ai-clamp"><i class="fa-solid fa-sparkles"></i> <span class="card-ai-text">${esc(display)}</span></div>
         ${showToggle ? '<i class="card-ai-toggle fa-solid fa-chevron-down" aria-label="Toggle overview"></i>' : ''}
@@ -207,39 +215,67 @@ function toggleCardAi(e, el) {
 
 // After layout, drop the expand chevron on overviews that have nothing to expand:
 // no longer full version AND the summary isn't actually truncated by the clamp.
+// Every overview is read first, then written (12-29: each read the clamp right after the one before had dropped its
+// chevron, a layout forced per card); in the Frame's beat (OpenVibeFrame.measure, navbar.js) when the page has it.
 function _refineAiToggle(box) {
     if (!box || box.dataset.aiRefined || box.classList.contains('expanded')) return;
     const clamp = box.querySelector('.card-ai-clamp');
     if (!clamp || clamp.clientHeight === 0) return; // not laid out yet — try again later
-    box.dataset.aiRefined = '1';
-    const hasFull = !!box.dataset.full;
-    const truncated = clamp.scrollHeight > clamp.clientHeight + 1;
-    if (!hasFull && !truncated) {
+    const plain = !box.dataset.full && clamp.scrollHeight <= clamp.clientHeight + 1;
+    return () => {
+        box.dataset.aiRefined = '1';
+        if (!plain) return;
         box.querySelector('.card-ai-toggle')?.remove();
         box.classList.add('card-ai-static');
         box.removeAttribute('role');
         box.removeAttribute('tabindex');
-    }
+    };
 }
 function _scanAiToggles() {
-    document.querySelectorAll('.card-ai-overview:not([data-ai-refined])').forEach(_refineAiToggle);
+    const read = () => { const writes = [...document.querySelectorAll('.card-ai-overview:not([data-ai-refined])')].map(_refineAiToggle); return () => writes.forEach((w) => w && w()); };
+    const F = typeof OpenVibeFrame === 'object' && OpenVibeFrame;
+    if (F && F.measure) F.measure('ov-ai-toggles', read); else read()();
 }
-// Overviews are injected across many render paths — observe the DOM and refine
-// each new one on the next frame (once it's laid out and measurable).
-if (typeof MutationObserver !== 'undefined') {
-    let _aiPending = false;
-    const _aiObserver = new MutationObserver((muts) => {
-        for (const m of muts) {
-            for (const n of m.addedNodes) {
-                if (n.nodeType === 1 && (n.matches?.('.card-ai-overview') || n.querySelector?.('.card-ai-overview'))) {
-                    if (!_aiPending) { _aiPending = true; requestAnimationFrame(() => { _aiPending = false; _scanAiToggles(); }); }
-                    return;
+// Overviews are injected across many render paths — observe the DOM and refine each new one on the next frame (once
+// it's laid out and measurable). An overview comes only from _cardAiHTML, so the page is watched only for a few seconds
+// after one was made (12-28: it looked at every change of the page, the player's clock and bar included, all the time).
+let _aiObserver = null, _aiWatchUntil = 0, _aiWatchTimer = 0;
+let _aiWaitBody = false;
+function _watchAiToggles() {
+    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+    if (!document.body) {
+        // made before the body exists (12-28 review on 3b5678cc): the watch starts once it does, and what was put in
+        // meanwhile is refined then
+        if (!_aiWaitBody) {
+            _aiWaitBody = true;
+            document.addEventListener('DOMContentLoaded', () => { _aiWaitBody = false; _watchAiToggles(); requestAnimationFrame(_scanAiToggles); }, { once: true });
+        }
+        return;
+    }
+    if (!_aiObserver) {
+        let pending = false;
+        _aiObserver = new MutationObserver((muts) => {
+            for (const m of muts) {
+                for (const n of m.addedNodes) {
+                    if (n.nodeType === 1 && (n.matches?.('.card-ai-overview') || n.querySelector?.('.card-ai-overview'))) {
+                        if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; _scanAiToggles(); }); }
+                        return;
+                    }
                 }
             }
-        }
-    });
-    if (document.body) _aiObserver.observe(document.body, { childList: true, subtree: true });
-    else document.addEventListener('DOMContentLoaded', () => _aiObserver.observe(document.body, { childList: true, subtree: true }));
+        });
+    }
+    if (!_aiWatchUntil) _aiObserver.observe(document.body, { childList: true, subtree: true });
+    _aiWatchUntil = Date.now() + 5000;
+    if (_aiWatchTimer) return;
+    const stop = () => {
+        const left = _aiWatchUntil - Date.now();
+        if (left > 0) { _aiWatchTimer = setTimeout(stop, left); return; }
+        _aiWatchTimer = 0; _aiWatchUntil = 0;
+        if (_aiObserver.takeRecords().length) requestAnimationFrame(_scanAiToggles);
+        _aiObserver.disconnect();
+    };
+    _aiWatchTimer = setTimeout(stop, 5000);
 }
 
 // How long a stream slot has been live, from its started_at (SQLite UTC datetime).
@@ -730,12 +766,16 @@ function _ovRaiseToasts() {
         // layer, lets clicks through, and when there is no room it waits under the layer, as before this change.
         const layers = [...document.querySelectorAll('[data-ov-top]:popover-open:not(#toast-container)')];
         t.classList.toggle('ov-toast-through', layers.length > 0);
-        if (layers.length && t.children.length) {
-            const r = layers[layers.length - 1].getBoundingClientRect();
-            const h = t.getBoundingClientRect().height;
-            if (r.top >= h + 16) t.style.top = '8px';
-            else if (innerHeight - r.bottom >= h + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
-            else t.hidePopover();
+        // 12-22: over the dialog's own card they move too, or stay in sight and let taps through.
+        const o = layers[layers.length - 1] || document.querySelector('#modal-overlay:popover-open .modal');
+        if (o && t.children.length) {
+            const r = o.getBoundingClientRect(), b = t.getBoundingClientRect();
+            if (layers.length || (b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top)) {
+                if (r.top >= b.height + 16) t.style.top = '8px';
+                else if (innerHeight - r.bottom >= b.height + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
+                else if (layers.length) t.hidePopover();
+                else t.classList.add('ov-toast-through');
+            }
         }
     } catch { /* no top layer */ }
 }
@@ -855,7 +895,7 @@ function _ovRaiseToasts() {
             if (!open) _ovDialogSeq++;   // its surfaces are closed by the sweep below, its pending claims when they arrive
             ovTopLayer(modal, open);
         }).observe(modal, { attributes: true, attributeFilter: ['class'] });
-        new MutationObserver((records) => {
+        const watch = new MutationObserver((records) => {
             const got = new Set(), stale = new Set(), staleNodes = [];
             for (const r of records) {
                 if (r.type === 'childList') {
@@ -888,6 +928,9 @@ function _ovRaiseToasts() {
                     }
                 } else if (kids.has(r.target)) consider(r.target);
             }
+            // a surface is a child of the body: only its own class, style and hidden are watched, not every change on the
+            // page (12-28: the player's clock and bar woke this once a second)
+            kids.forEach((_, n) => { if (!n._ovTopWatched) { n._ovTopWatched = true; watch.observe(n, { attributes: true, attributeFilter: ['class', 'style', 'hidden'] }); } });
             // one opener, one surface: the claim ends with the batch that brought it (the shared window adds its scrim and
             // its card together), so a second window of the same kind that turns up later is not taken for it
             got.forEach((c) => { c.open = false; });
@@ -895,7 +938,16 @@ function _ovRaiseToasts() {
             // a surface still up whose dialog closed, was replaced or was reopened goes with it (each claim closed once)
             kids.forEach((v, n) => { if (!ovDialogIsCurrent(v.token)) { kids.delete(n); stale.add(v.claim); staleNodes.push(n); } });
             if (stale.size) dismiss(stale, staleNodes);
-        }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+        });
+        watch.observe(document.body, { childList: true });
+        // and the dialog itself: its class (closeModal, an opener that drops .show) and its content (showModal's next
+        // dialog) end the instance its surfaces belong to, so the sweep above runs then too (12-28 review on 3b5678cc:
+        // a Wallet still up when a Donate in flight succeeded and closed the dialog stayed in the top layer)
+        if (modal) {
+            watch.observe(modal, { attributes: true, attributeFilter: ['class'] });
+            const content = document.getElementById('modal-content');
+            if (content) watch.observe(content, { childList: true });
+        }
         document.addEventListener('focusin', (e) => {
             if (!kids.size || !_ovTopOpen()) return;
             const up = upNow();
@@ -996,7 +1048,7 @@ function doLogin() { window.location.href = '/api/auth/sso/login'; }
 function doRegister() { window.location.href = '/api/auth/sso/login'; }
 
 // Session hint: 'account' after a successful sign-in (silent SSO may re-sign you in when the
-// site token lapses), 'guest' after an explicit logout / "browse as guest" (never re-sign in).
+// site token lapses), 'guest' after an explicit logout / "browse as an anon" (never re-sign in).
 function _setSsoHint(v) { try { localStorage.setItem('ov_sso_hint', v); } catch { /* */ } }
 // Peer tabs only need to know that a cookie change committed, not who signed in.
 function _signalLiveSessionChange() {
@@ -1120,11 +1172,15 @@ function switchAccount() {
     _setSsoHint('account');
     location.href = '/api/auth/sso/login?prompt=select_account&next=' + encodeURIComponent(location.pathname + location.search);
 }
-/** "Browse as guest": signed out here only — openvibe.network still remembers you, so "Sign in" is one tap. */
-function browseAsGuest() { logout(); try { toast('Browsing as a guest — Sign in brings you straight back.', 'info'); } catch { /* */ } }
+/** "Browse as an anon": signed out here only — openvibe.network still remembers you, so "Sign in" is one tap. */
+function browseAsGuest() { logout(); try { toast('Browsing as an anon — Sign in brings you straight back.', 'info'); } catch { /* */ } }
 function logout() {
     _setSsoHint('guest');
     try { window.OpenVibeSSO && window.OpenVibeSSO.preventSilent(); } catch { /* */ }
+    // The small player's video in this tab (Shared's mini.js, plan 216) goes too: the navbar's own sign-out forgets it,
+    // but on Live the navbar hands sign-out to this function instead.
+    try { if (window.OpenVibeMini) window.OpenVibeMini.close(); } catch { /* */ }
+    try { sessionStorage.removeItem('ov-mini'); } catch { /* */ }
     // Clear server-side cookies via API
     fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
         .then(res => { if (res.ok) _signalLiveSessionChange(); }).catch(() => {});
@@ -1312,11 +1368,15 @@ function ovViewAttr(kind, id) {
         if (nav && (nav.globalPrivacyControl === true || nav.doNotTrack === '1')) return '';
     } catch { /* */ }
     const n = String(id == null ? '' : id);
+    // A paste is OpenVibe.Community's, named by its slug (its server/views/refs.js), so both sites add to one number.
+    if (kind === 'paste') return /^[\w-]{1,120}$/.test(n) ? ` data-ov-view="community:paste:${n}"` : '';
     if (!/^\d{1,15}$/.test(n)) return '';
     if (kind === 'clip' || kind === 'vod') return ` data-ov-view="media:${kind}:${n}"`;
     if (kind === 'stream') return ` data-ov-view="live:stream:${n}"`;
     return '';
 }
+/** A paste card's ref: only a public paste is counted (a private one is its owner's alone). */
+function pasteViewAttr(p) { return p && (!p.visibility || p.visibility === 'public') ? ovViewAttr('paste', p.slug) : ''; }
 // OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
 // with a [data-ov-view] element. Code that needs it waits for the script (and does nothing before the pin has it).
 function whenOpenVibeViews(fn, tries) {
@@ -1375,6 +1435,7 @@ function teardownRoute(nextPath) {
     if (typeof stopHomeRefresh === 'function') stopHomeRefresh();
     if (typeof stopStreamStatusPoll === 'function') stopStreamStatusPoll();
     clearInterval(uptimeInterval);
+    if (typeof startUptime === 'function') startUptime(null);   // and the clock stops listening for the player's wake
 
     if (window._liveVodPollTimer) {
         clearInterval(window._liveVodPollTimer);
@@ -1398,6 +1459,7 @@ function teardownRoute(nextPath) {
     stop('stopAiViewerActivity');
     stop('stopPlayerStatsPoll');
     stop('stopAgentStreamPage');
+    stop('stopRundownPage');   // a hidden Rundown page is not open: its episode's view clock stops (rundown.js)
     // The broadcast desk's polls only matter while you are on it. Leaving them running elsewhere
     // costs roughly a request a second for the rest of the session.
     const goingToBroadcast = typeof nextPath === 'string' && nextPath.startsWith('/broadcast');
@@ -1622,10 +1684,14 @@ function _pasteHandOver(target) {
     location.replace(signedIn ? `${base}/auth/login?silent=1&next=${encodeURIComponent(target)}` : base + target);
 }
 
+// The address the server answered for the document in this tab (routeFromURL: an unknown address is asked of it once).
+let OV_DOC_PATH = window.location.pathname;
+let OV_DOC_URL = window.location.pathname + window.location.search;
 function routeFromURL() {
     // Remove the server-rendered SEO prerender block once the SPA takes over (it's crawlable
     // content for no-JS scrapers; JS clients render the real interactive page instead).
     try { document.getElementById('seo-prerender')?.remove(); } catch { /* */ }
+    ovTvSync(); // ?tv=1 / ?tv=0 on an in-app move or Back turns TV mode on or off (plan 178)
     setPageTitle(null); // reset to default; per-route loaders set it once content loads
     const path = window.location.pathname;
     const segments = path.split('/').filter(Boolean);
@@ -1663,10 +1729,18 @@ function routeFromURL() {
         // Channels, VODs and clips through OpenVibe.Search (public/js/app-search.js).
         showPage('search');
         whenRouteReady('search', () => loadSearchPage());
+    } else if (segments.length === 2 && segments[0] === 'u' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(segments[1])) {
+        // A person's fixed address (notifications, copied channel links). A full load is sent on by the server
+        // (server/auth/usernames.js); inside the app it is looked up here, so a tap costs no page load and no playing stream.
+        openChannelBySubject(segments[1]);
     } else if ((segments[0] === 'vod' || segments[0] === 'clip') && segments[1]) {
         // Recordings and clips are watched on openvibe.video (the server 301s these paths too).
         const _t = parseFloat(new URLSearchParams(window.location.search).get('t'));
         location.replace(videoHref(segments[0], segments[1], Number.isFinite(_t) && _t > 0 ? _t : null));
+        return;
+    } else if (segments.length === 2 && segments[0] === 'to' && /^[A-Za-z0-9_]{3,24}$/.test(segments[1])) {
+        // /to/<name>: a channel's link for sites that refuse an @ (server/web/page-status.js sends a full load on).
+        navigate(`/@${segments[1]}`, true);
         return;
     } else if (segments[0] === 'dashboard') {
         showPage('dashboard');
@@ -1724,7 +1798,7 @@ function routeFromURL() {
         window.location.replace('/dmca');
         return;
     } else if (segments[0] === 'tos' || segments[0] === 'terms') {
-        window.location.replace('/tos');
+        window.location.replace('/terms');
         return;
     } else if (segments[0] === 'privacy') {
         window.location.replace('/privacy');
@@ -1762,7 +1836,19 @@ function routeFromURL() {
         // Channel page: /@username or /@username/:managedStreamIdOrSlug
         // Backward compat: /@username?stream=sessionId
         const username = normalizeChannelUsername(segments[0]);
-        if (CHANNEL_USERNAME_RE.test(username)) {
+        const here = `${path}${location.search}`;
+        const list = segments.length === 1 && /^(?:videos|clips|clips-taken|pastes)$/.test(new URLSearchParams(location.search).get('section') || '')
+            ? document.querySelector('#page-channel-list > [data-for]') || false : null;
+        if (list && (list.getAttribute('data-for') === here || here === OV_DOC_URL)) {
+            // A channel's videos, clips or pastes: the page the server drew for this address (server/seo/pages.js), its
+            // features those of the address the server accepted (data-for: /@name?section=…), not of the one typed
+            // (/@name/?section=… is the same page and matches the channel page's route).
+            showPage('channel-list', list.getAttribute('data-for'));
+            setPageTitle(list.querySelector('h1')?.textContent);
+        } else if (list !== null && here !== OV_DOC_URL) {
+            // Reached in the app (a link, Back to another one): a page load draws it.
+            OV_DOC_URL = here; location.replace(`${here}${location.hash}`); return;
+        } else if (CHANNEL_USERNAME_RE.test(username)) {
             showPage('channel');
             const managedStreamRef = segments[1] || null;
             const legacyStreamParam = new URLSearchParams(window.location.search).get('stream');
@@ -1771,13 +1857,27 @@ function routeFromURL() {
             showNotFound();
         }
     } else {
-        // No such page. The server answers these paths 404 with this same shell
-        // (server/web/page-status.js), so keep the two lists of routes in step.
+        // No such page here. Reached by an in-app move (a link, Back), the server has not seen this address: ask it
+        // once, as a page load. It knows the pages that moved and the guessed ones (server/web/moved-pages.js: /feed,
+        // /how-it-works, /videos …) and 301s there; anything else comes back as its 404 with this same shell, and this
+        // tab then shows the page below; so does a tab that is broadcasting, in a call or playing the small player, which a
+        // page load would cut off. The server's list of routes is server/web/page-status.js: keep the two in step.
+        if (path !== OV_DOC_PATH && !_ovHoldsMedia()) { OV_DOC_PATH = path; location.replace(`${path}${location.search}${location.hash}`); return; }
         showNotFound();
     }
 }
 
 /** The page for an address no route knows (or a channel nobody has): say so, and offer the way back in. */
+/** /u/usr_… opened inside the app: the channel under its current name, in the same history entry. */
+async function openChannelBySubject(subject) {
+    const at = location.pathname;
+    let name = '', gone = false;
+    try { name = (await api(`/streams/channel/by-subject/${subject}`))?.channel?.username || ''; } catch (e) { gone = !!e && e.status === 404; }
+    if (location.pathname !== at) return;   // they went somewhere else while it was looked up
+    if (normalizeChannelUsername(name)) return navigate(channelPath(name) + location.search + location.hash, true);
+    showNotFound(gone || name ? { title: 'This channel is not here' } : { title: 'Could not open this channel', message: 'The channel did not load. Check your connection and try again.' });
+}
+
 function showNotFound({ title = 'Page not found', message = 'Nothing lives at this address. The link may be mistyped, or what it pointed to was removed or made private.' } = {}) {
     const el = document.getElementById('page-not-found');
     if (el) {
@@ -1807,11 +1907,11 @@ function showNotFound({ title = 'Page not found', message = 'Nothing lives at th
                 if (!u || !u.username || !box.isConnected) return;
                 const href = `/@${u.username}`;
                 const a = document.createElement('a');
-                a.href = href; a.className = 'btn btn-primary'; a.textContent = `@${u.username}'s channel`;
+                a.href = href; a.className = 'btn btn-primary'; a.textContent = `@${u.display_name || u.username}'s channel`;
                 a.addEventListener('click', (e) => handleLinkClick(e, href));
                 links.querySelectorAll('.btn-primary').forEach((b) => b.classList.replace('btn-primary', 'btn-outline'));
                 links.prepend(a);
-                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.username}?`;
+                p.textContent = `Channels live at OpenVibe.Live/@name. Looking for @${u.display_name || u.username}?`;
             }).catch(() => {});
         }
     }
@@ -1857,7 +1957,7 @@ function upgradeNotFound(el, { title, message, bare }) {
     if (bare) {
         asks.push(api(`/auth/user/${encodeURIComponent(bare)}`).then((d) => {
             const u = d && d.user;
-            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.username}'s channel`, meta: 'Channel', icon: 'user' });
+            if (u && u.username) extra.unshift({ href: `/@${u.username}`, title: `@${u.display_name || u.username}'s channel`, meta: 'Channel', icon: 'user' });
         }).catch(() => {}));
     }
     asks.push(api('/streams').then((d) => {
@@ -1876,7 +1976,8 @@ function upgradeNotFound(el, { title, message, bare }) {
 const _PAGE_LABELS = { broadcast: 'Go Live', recap: 'recap' };
 function _pageLabel(page) { return _PAGE_LABELS[page] || String(page).replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase()); }
 
-function showPage(page) {
+/** `route`: the address whose features the page loads, when it is not this one's path (a section page's canonical address). */
+function showPage(page, route = null) {
     const changed = currentPage !== page;
     currentPage = page;
     const el = document.getElementById(`page-${page}`);
@@ -1885,7 +1986,7 @@ function showPage(page) {
     // change only — re-rendering the page you are already on should not restart either.
     // A page move: the page stays hidden until its route's styles and code are in (never unstyled), with a progress
     // bar, a "Loading …" line if it takes a moment, and a fade-in (openvibe-shared web-runtime enter()).
-    if (changed) { if (window.ov && ov.enter && el) ov.enter(el, ov.route(location.pathname), { label: el.dataset.title || _pageLabel(page) }); }
+    if (changed) { if (window.ov && ov.enter && el) ov.enter(el, ov.route(route || location.pathname), { label: el.dataset.title || _pageLabel(page) }); }
     // One event for modules that react to the visible page (voice mini bar, floating chat…), instead
     // of each attaching MutationObservers to every section's class attribute.
     try { document.dispatchEvent(new CustomEvent('ov:page', { detail: { page, changed } })); } catch { /* */ }
@@ -2147,7 +2248,7 @@ async function openAnonChatInsight(anonId) {
     return _openChatInsightModal({
         title: anonId,
         iconClass: 'fa-user-secret',
-        subtitle: 'Anonymous chatter — how they chat today vs. overall, from their public messages.',
+        subtitle: 'Anon chatter — how they chat today vs. overall, from their public messages.',
         fetchUrl: `/chat/ai/anon/${encodeURIComponent(anonId)}`,
     });
 }
@@ -2552,7 +2653,10 @@ function _selSyncAllBtns() {
     document.querySelectorAll('.sel-all-btn[data-sel-container]').forEach(btn => {
         const c = document.getElementById(btn.dataset.selContainer);
         const wraps = c ? [...c.querySelectorAll('.sel-card-wrap[data-sel-type]')] : [];
-        btn.style.display = (window._selCtx.enabled && wraps.length) ? '' : 'none';
+        const on = !!(window._selCtx.enabled && wraps.length);
+        btn.style.display = on ? '' : 'none';
+        // The channel's Manage menu shows only while it has a tool (a class, not :has(): channel-state-classes.test.js).
+        btn.closest('.ch-owner-tools')?.classList.toggle('has-tools', on);
         const allSel = wraps.length && wraps.every(w => window._sel[w.dataset.selType]?.has(w.dataset.selId));
         const span = btn.querySelector('.sel-all-label');
         if (span) span.textContent = allSel ? 'Deselect all' : 'Select all';
@@ -3091,6 +3195,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Covers /popout-chat.html AND the pretty /popout/<user>[/<id>] URLs.
     if (!location.pathname.startsWith('/popout')) {
         routeFromURL();
+        // Back from paying somewhere (?purchase=…, ?sub=…): vibes.js says what came of it.
+        if (/[?&](purchase|sub)=/.test(location.search) && window.ov) ov.load('money').then(() => showCheckoutOutcome()).catch(() => {});
     }
     // Real-user timings and errors, once idle (js/ov-rum.js, server/web/rum.js).
     if (window.ov) (window.requestIdleCallback || setTimeout)(() => ov.loadScript('/js/ov-rum.js'));
@@ -3106,7 +3212,18 @@ document.addEventListener('click', (e) => {
     page.focus({ preventScroll: true }); page.scrollIntoView({ block: 'start' });
 }, true);
 
+// Closing the shared menu, a sheet or a picture takes its own step out of the history, at the same address: the page under it
+// stays as it is. It was drawn anew each time (12-26: closing the menu rebuilt the home and its row of apps stood still).
+const _addressNow = () => location.pathname + location.search + location.hash;
+let _addressSeen = _addressNow();
+for (const name of ['pushState', 'replaceState']) {
+    const step = history[name];
+    history[name] = function () { const out = step.apply(this, arguments); _addressSeen = _addressNow(); return out; };
+}
 window.addEventListener('popstate', () => {
+    const was = _addressSeen;
+    _addressSeen = _addressNow();
+    if (was === _addressSeen) return;
     if (location.pathname.startsWith('/popout')) return; // popout window: no SPA routing
     if (_userLoaded) {
         routeFromURL();
@@ -3115,6 +3232,22 @@ window.addEventListener('popstate', () => {
 });
 
 
+
+// TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off, on the first load and on every
+// in-app move too (routeFromURL calls this), so a ?tv=0 link or Back to one ends it without a reload. Only when it is
+// on does the "tv" feature load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and
+// desktops are unchanged; turning it off removes .ov-tv, which every TV rule and the arrow handler require.
+function ovTvSync() {
+    const tv = new URLSearchParams(location.search).get('tv');
+    let on = tv === '1';
+    try {
+        if (tv === '1') localStorage.setItem('ov_tv', '1'); else if (tv === '0') localStorage.removeItem('ov_tv');
+        else on = localStorage.getItem('ov_tv') === '1';
+    } catch { /* storage off: only this page's ?tv=1 turns it on */ }
+    document.documentElement.classList.toggle('ov-tv', on);
+    if (on && window.ov && ov.load) ov.load('tv').catch(() => { /* in ov.diagnostics() */ });
+}
+ovTvSync();
 
 /* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
    hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
@@ -3130,13 +3263,57 @@ function ovLabelsOf(item) {
     if (item && (item.is_nsfw === true || Number(item.is_nsfw) === 1)) list.push('18+');
     return [...new Set(list)].filter((l) => Object.prototype.hasOwnProperty.call(OV_LABEL_NAMES, l));
 }
-function ovIsMine(item) {
-    try { return !!(currentUser && item && item.username && String(currentUser.username).toLowerCase() === String(item.username).toLowerCase()); } catch { return false; }
+/**
+ * Who posted it, as Live decides it: '@name', lower-cased, or '' without one. Kept in Live's own data-ov-labels-by,
+ * never in Shared's data-ov-labels-owner: Live's navbar runs auth: 'external', so ov-labels.js keeps the name it saw
+ * when it loaded and an owner mark it can read would keep the last person's 18+ things ungated after a sign-out.
+ */
+function ovOwnerMark(user) {
+    const name = user && typeof user.username === 'string' ? user.username.trim().toLowerCase() : '';
+    return name ? `@${name}` : '';
 }
-/** ' data-ov-labels="…"' for a card or player (empty for none, or for the viewer's own). */
+function ovIsMine(item) {
+    try { const me = ovOwnerMark(currentUser); return !!me && me === ovOwnerMark(item); } catch { return false; }
+}
+/**
+ * ' data-ov-labels="…"' for a card or player (empty for none). The full list and the poster's exact @name ride along
+ * (data-ov-labels-all, data-ov-labels-by), so a sign-in, sign-out or switch after the card was drawn re-decides
+ * whose it is (ovSyncLabelOwners); the attribute Shared and the 18+ blur act on is left off for the viewer's own.
+ */
 function ovLabelsAttr(item) {
     const labels = ovLabelsOf(item);
-    return labels.length && !ovIsMine(item) ? ` data-ov-labels="${esc(labels.join(','))}"` : '';
+    if (!labels.length) return '';
+    const all = esc(labels.join(','));
+    const owner = ovOwnerMark(item);
+    return `${ovIsMine(item) ? '' : ` data-ov-labels="${all}"`} data-ov-labels-all="${all}"${owner ? ` data-ov-labels-by="${esc(owner)}"` : ''}`;
+}
+/** Unmarked (the viewer's own, or no labels now): the label and every cover Shared put on it (Show, the 18+ gate) come off. */
+function ovUnmarkLabels(el) {
+    el.removeAttribute('data-ov-labels');
+    el.removeAttribute('data-ov-labels-state');
+    el.removeAttribute('data-ov-gate-opened');
+    if (el.hasAttribute('data-ov-gate')) {
+        // ov-labels.js added 'adult' for the 18+ label; a gate the page set for another reason stays.
+        el.setAttribute('data-ov-gate', String(el.getAttribute('data-ov-gate')).split(',').map((k) => k.trim()).filter((k) => k && k !== 'adult').join(','));
+        if (window.OVGate && typeof window.OVGate.apply === 'function') window.OVGate.apply(el);
+    }
+    const media = el.querySelector('[data-ov-labels-media]') || el;
+    media.classList.remove('ov-labels-cover', 'ov-gate-wait');
+    const gate = media.querySelector(':scope > .ov-labels-gate');
+    if (gate) gate.remove();
+}
+/** After the account changes: mark again what is no longer the viewer's own, release what now is. */
+function ovSyncLabelOwners(scope) {
+    const base = scope && scope.querySelectorAll ? scope : document;
+    const me = ovOwnerMark(currentUser);
+    for (const el of base.querySelectorAll('[data-ov-labels-all]')) {
+        const mine = !!me && el.getAttribute('data-ov-labels-by') === me;
+        if (mine) { if (el.hasAttribute('data-ov-labels')) ovUnmarkLabels(el); continue; }
+        if (el.hasAttribute('data-ov-labels')) continue;
+        el.setAttribute('data-ov-labels', el.getAttribute('data-ov-labels-all'));
+        if (el.hasAttribute('data-ov-labels-opened')) el.setAttribute('data-ov-gate-opened', '');
+    }
+    if (window.OVLabels && typeof window.OVLabels.apply === 'function') window.OVLabels.apply(base);
 }
 /** The chips, in words; 18+ in the warning colour. */
 function ovLabelChips(item) {
@@ -3147,10 +3324,16 @@ function ovLabelChips(item) {
 /** Mark (or unmark) an element already on the page, such as the channel's player. */
 function ovMarkLabels(el, item, { opened = false } = {}) {
     if (!el) return;
-    const labels = ovIsMine(item) ? [] : ovLabelsOf(item);
-    if (labels.length) el.setAttribute('data-ov-labels', labels.join(','));
-    else { el.removeAttribute('data-ov-labels'); el.removeAttribute('data-ov-labels-state'); }
+    const labels = ovLabelsOf(item);
+    const owner = ovOwnerMark(item);
+    if (labels.length) el.setAttribute('data-ov-labels-all', labels.join(',')); else el.removeAttribute('data-ov-labels-all');
+    if (labels.length && owner) el.setAttribute('data-ov-labels-by', owner); else el.removeAttribute('data-ov-labels-by');
     // The thing's own page (the channel's player): hide covers it rather than emptying the page (openvibe-shared 4.94.0).
     el.toggleAttribute('data-ov-labels-opened', Boolean(opened && labels.length));
+    if (labels.length && !ovIsMine(item)) el.setAttribute('data-ov-labels', labels.join(','));
+    else if (el.hasAttribute('data-ov-labels')) ovUnmarkLabels(el);
+    else el.removeAttribute('data-ov-labels-state');
     if (window.OVLabels && typeof window.OVLabels.apply === 'function') window.OVLabels.apply(el);
 }
+// A sign-in after the page was drawn (a silent one, a refreshed token), a sign-out or a switch: whose is it now.
+window.addEventListener('openvibe-auth-changed', () => { try { ovSyncLabelOwners(); } catch { /* labels are a courtesy */ } });

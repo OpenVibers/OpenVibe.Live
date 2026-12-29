@@ -151,7 +151,7 @@ async function answer(stream, request, ev, settings, deps) {
     } catch { /* no context */ }
     const user = [
         `Stream title: ${String(stream.title || '').slice(0, 200) || '(none)'}`,
-        `Category: ${String(stream.category || stream.ai_category || '').slice(0, 80) || '(none)'}`,
+        `Category: ${String(require('../streaming/category').shownCategory(stream).category || '').slice(0, 80) || '(none)'}`,
         recent ? `What the streamer said in the last few minutes: ${recent}` : '',
         `The streamer asked you: ${request}`,
         'Write your answer.',

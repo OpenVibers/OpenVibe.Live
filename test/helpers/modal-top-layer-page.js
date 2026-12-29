@@ -56,6 +56,7 @@ var api = async (url, opts) => {
         return { balance: window.__balance || 0, scale: window.__balanceScale === undefined ? 2 : window.__balanceScale };
     }
     if (url.startsWith('/powerchat/donate-link') && window.__holdLink) return new Promise((ok) => { window.__releaseLink = () => ok({}); });
+    if (url === '/payments/config') return { payments: { open: true } };   // closed: payments-closed-chrome.test.js
     if (url === '/funds/donate') { (window.__sent = window.__sent || []).push(opts.body.amount); return {}; }
     return url.startsWith('/funds/goals') ? { goals: [] } : {};
 };

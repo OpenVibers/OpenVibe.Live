@@ -38,12 +38,9 @@
     
     <!-- Icons & Preconnect -->
     <link rel="canonical" href="https://openvibe.live/">
-    <link rel="icon" type="image/svg+xml" data-ov-icon="live" href="/assets/logo.svg">
-    <link rel="manifest" href="/manifest.webmanifest">
+    <!--ov:brand-->
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="mobile-web-app-capable" content="yes">
-    <link rel="apple-touch-icon" href="/assets/logo-192.png">
-    <link rel="apple-touch-icon" href="/assets/logo-192.png">
 
     <!-- The look before first paint (ov-theme-boot): MUST stay ABOVE the stylesheets. server/web/assets.js puts
          openvibe-shared's look-boot here: it paints the look this browser last painted on Live, or the one a link from
@@ -72,6 +69,26 @@
                 document.documentElement.classList.add('rs-lite');
             }
         } catch (_) { /* */ }
+    })();
+    // The home below its first screen is folded until it comes near: public/js/home-fold.js says how and why.
+    (function () {
+        try {
+            var nav = performance.getEntriesByType('navigation')[0], el = document.documentElement;
+            if (location.pathname !== '/' || location.hash || (nav && nav.type !== 'navigate') || !window.IntersectionObserver || !window.ResizeObserver) return;
+            var kept = {}, css = '', k;
+            try { kept = JSON.parse(localStorage.getItem('ov_home_fold') || '{}')[innerWidth] || {}; } catch (_) { /* none kept */ }
+            for (k in kept) if (/^[a-z]{2,12}$/.test(k) && kept[k] >= 0 && kept[k] < 30000) css += 'html[data-home-fold] #page-home [data-fold="' + k + '"]:not([data-open]){min-height:' + Math.round(kept[k]) + 'px}';
+            var style = document.createElement('style');
+            style.id = 'ov-home-fold';
+            style.textContent = '@media screen{html[data-home-fold] #page-home [data-fold]:not([data-open])>*{display:none!important}' +
+                'html[data-home-fold] #page-home [data-fold]:not([data-open]){min-height:600px}' +
+                'html[data-home-fold] #page-home [data-fold=openvibe]:not([data-open]){min-height:2400px}' +
+                'html[data-home-fold] #page-home [data-fold],html[data-home-fold] #page-home .home-section-lazy{content-visibility:visible}' + css + '}';
+            document.head.appendChild(style);
+            el.setAttribute('data-home-fold', '');
+            // home-fold.js is deferred, so it has run by now: if it has not, nothing stays folded.
+            document.addEventListener('DOMContentLoaded', function () { if (!window.OVHomeFold) el.removeAttribute('data-home-fold'); });
+        } catch (_) { document.documentElement.removeAttribute('data-home-fold'); }
     })();
     </script>
 
@@ -187,6 +204,8 @@
 
     <!-- ── CHANNEL PAGE (/:username) ─────────────────────── -->
     <section id="page-channel" class="page" data-fragment="channel"><!--ov:fragment:channel--><div class="ov-route-skel" aria-hidden="true"><span></span><span></span><span></span></div><!--/ov:fragment--></section>
+    <!-- A channel's videos, clips or pastes (/@name?section=): drawn by the server (server/seo/pages.js) -->
+    <section id="page-channel-list" class="page"></section>
 
     <!-- ── AN AGENT'S STREAM (/@person/agents/<id>) ──────── -->
     <section id="page-agent-stream" class="page" data-fragment="agent-stream"><!--ov:fragment:agent-stream--><div class="ov-route-skel" aria-hidden="true"><span></span><span></span><span></span></div><!--/ov:fragment--></section>
@@ -465,7 +484,7 @@
             <button class="vc-mini-btn" id="vc-mini-size" onclick="vcDockCycleSize()" title="Smaller pictures"><i class="fa-solid fa-down-left-and-up-right-to-center"></i></button>
             <button class="vc-mini-btn" id="vc-mini-settings" onclick="vcToggleDockSettings()" title="Call settings: microphone, camera, speaker" aria-label="Call settings" aria-expanded="false"><i class="fa-solid fa-gear"></i></button>
             <button class="vc-mini-btn" id="vc-mini-full" onclick="vcOpenFullCall()" title="Open the whole call" aria-label="Open the whole call" aria-pressed="false"><i class="fa-solid fa-up-right-and-down-left-from-center"></i></button>
-            <button class="vc-mini-btn vc-mini-leave" onclick="vcLeave()" title="Disconnect"><i class="fa-solid fa-phone-slash"></i></button>
+            <button class="vc-mini-btn vc-mini-leave" id="vc-mini-leave" onclick="vcLeave()" title="Leave the call" aria-label="Leave the call"><i class="fa-solid fa-phone-slash"></i></button>
         </div>
     </div>
 </div>

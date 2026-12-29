@@ -116,6 +116,15 @@
             // cosmetic, but suppressing this leaves the viewer on a dead player.
             try { window.dispatchEvent(new CustomEvent('openvibe:stream-live', { detail: d })); } catch (_) {}
         });
+        // M7-PIP (12-20): forward the feed's other events to the page the same way, ids only, no toast.
+        // stream-pip.js listens: a picture-in-picture source ended, or a slot's PiP list changed on Go Live,
+        // and re-reads its list at once instead of waiting for its poll.
+        ['stream-ended', 'pips-changed'].forEach(function (name) {
+            es.addEventListener(name, function (e) {
+                var d; try { d = JSON.parse(e.data); } catch (_) { return; }
+                try { window.dispatchEvent(new CustomEvent('openvibe:' + name, { detail: d })); } catch (_) {}
+            });
+        });
         // EventSource auto-reconnects on error; nothing to do.
     }
 

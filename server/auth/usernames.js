@@ -9,7 +9,8 @@ const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const display = (canonical, preferred) => typeof preferred === 'string' && NAME_RE.test(preferred)
     && preferred.toLowerCase() === canonical.toLowerCase() ? preferred : canonical;
 
-function invalidate() {
+/** Evict every cached channel page and discovery file after an availability, name or ban change. */
+function invalidateChannels() {
     require('../seo/pages').invalidateChannels();
     require('../seo/discovery').invalidateChannels();
 }
@@ -30,7 +31,7 @@ async function syncUsername(userId, newName, displayName) {
         }
         await db.run('UPDATE users SET username = ?, display_name = ? WHERE id = ?', [name, shown, user.id]);
         if (rename) await db.run("UPDATE linked_accounts SET service_username = ? WHERE user_id = ? AND service = 'network'", [name, user.id]);
-        tx.afterCommit(invalidate);
+        tx.afterCommit(invalidateChannels);
         return true;
     });
 }
@@ -194,6 +195,16 @@ async function profileTarget({ subject, name, allowLocal }) {
     return { username, userId: row.id, subject: sid };
 }
 
+// The guard's reads (Network's resolver, at most 1.5 s, then the linked account in the database) get GUARD_WAIT_MS in
+// all; past it the page is the guard's 503 at once, not a request held while the database stalls (plan 79 OPS-06).
+// A late answer is dropped: it sets no identity and sends no redirect.
+const GUARD_WAIT_MS = 3000;
+function guardWithin(read) {
+    let timer;
+    const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('Channel lookup timed out')), GUARD_WAIT_MS); });
+    return Promise.race([read(), late]).finally(() => clearTimeout(timer));
+}
+
 /** Resolve before SEO or SPA caches. Saved profile URLs stay guarded on rollback;
  * only unrelated stream/agent subpaths retain the staged handle lookup.
  */
@@ -213,8 +224,8 @@ async function channelGuard(req, res, next) {
     try {
         if (!durable && pins.length > 1) return missing();
         const allowLocal = !durable && !pins.length && !subpath && preReuseOnly();
-        const target = subpath ? await channelTarget(m[1])
-            : await profileTarget({ subject: durable ? durable[1] : pins[0], name: m?.[1], allowLocal });
+        const target = await guardWithin(() => subpath ? channelTarget(m[1])
+            : profileTarget({ subject: durable ? durable[1] : pins[0], name: m?.[1], allowLocal }));
         if (!target) return missing();
         if (target === LOCAL_PAGE) {
             req.liveLocalProfile = true; // normal SEO and SPA path; never set liveIdentity
@@ -240,4 +251,4 @@ function redirect(req, res, username, suffix = '') {
     return res.redirect(302, `/@${username}${suffix}${q >= 0 ? req.originalUrl.slice(q) : ''}`);
 }
 
-module.exports = { display, bySubject, activeUser, syncUsername, channelTarget, channelGuard, networkRecord, redirect, NAME_RE };
+module.exports = { display, bySubject, activeUser, syncUsername, channelTarget, channelGuard, networkRecord, redirect, invalidateChannels, NAME_RE };

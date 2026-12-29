@@ -8,7 +8,7 @@
  *   equipped(subject)            { slot → alias } of what they wear (and `_badge`: a worn community badge's media id),
  *                                cached 30 s (chat and calls read it per message)
  *   equippedMany(subjects)       Map(subject → { slot → alias }), 100 people per read (OpenVibe.Chat's decor lookups)
- *   grant / revoke / equip       the writes, acting for the person with Live's own token
+ *   grant / revoke / equip       the writes (equipAlias: by alias, so a free voice needs no instance first), acting for the person with Live's own token
  *
  * The token is Live's client-credentials token for audience openvibe.inventory (Network's grants to `live`:
  * inventory.item.read, .list, .grant, .consume, inventory.equip.manage). A service acting for a person sends
@@ -28,6 +28,7 @@ const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 let tokens = null;
 let catalogHit = null;
 const equippedCache = new Map();   // subject → { at, value }
+const equippedVersions = new Map(); // subject → forget() generation (a late read cannot repopulate it)
 const subjects = new Map();        // Live user id → subject
 let lastLog = null;
 
@@ -116,7 +117,8 @@ async function owned(subject) {
 }
 
 /** One equipped set as Inventory answers it → { slot → alias } of its live.* items, kept for 30 s. */
-function remember(subject, slots, byId) {
+const versionOf = (subject) => equippedVersions.get(subject) || 0;
+function remember(subject, slots, byId, version = versionOf(subject)) {
     const value = {};
     for (const [key, v] of Object.entries(slots || {})) {
         const [kind, slot] = key.split(':');
@@ -126,8 +128,10 @@ function remember(subject, slots, byId) {
         const alias = byId.get(v.definition_id);
         if (alias) value[slot] = alias;
     }
-    equippedCache.set(subject, { at: Date.now(), value });
-    if (equippedCache.size > 5000) equippedCache.delete(equippedCache.keys().next().value);
+    if (version === versionOf(subject)) {
+        equippedCache.set(subject, { at: Date.now(), value });
+        if (equippedCache.size > 5000) equippedCache.delete(equippedCache.keys().next().value);
+    }
     return value;
 }
 const fresh = (subject) => { const hit = equippedCache.get(subject); return hit && Date.now() - hit.at < EQUIPPED_TTL_MS ? hit.value : null; };
@@ -136,9 +140,10 @@ const fresh = (subject) => { const hit = equippedCache.get(subject); return hit 
 async function equipped(subject) {
     const hit = fresh(subject);
     if (hit) return hit;
+    const version = versionOf(subject);
     const { byId } = await catalog();
     const r = await call('GET', `/people/${encodeURIComponent(subject)}/equipped`);
-    return remember(subject, r.slots, byId);
+    return remember(subject, r.slots, byId, version);
 }
 
 /** Map(subject → { slot → alias }) for many people: the cached ones as they are, the rest 100 per read. */
@@ -151,16 +156,22 @@ async function equippedMany(list) {
         if (hit) out.set(s, hit); else missing.push(s);
     }
     if (!missing.length) return out;
+    const versions = new Map(missing.map((s) => [s, versionOf(s)]));
     const { byId } = await catalog();
     for (let i = 0; i < missing.length; i += BATCH) {
         const chunk = missing.slice(i, i + BATCH);
         const r = await call('GET', `/equipped?subjects=${chunk.map(encodeURIComponent).join(',')}`);
-        for (const set of r.equipped || []) if (chunk.includes(set.subject)) out.set(set.subject, remember(set.subject, set.slots, byId));
+        for (const set of r.equipped || []) if (chunk.includes(set.subject)) out.set(set.subject, remember(set.subject, set.slots, byId, versions.get(set.subject)));
     }
     return out;
 }
 
-const forget = (subject) => equippedCache.delete(subject);
+/** Drop the cached set and make any read already in flight unable to cache its older answer. */
+function forget(subject) {
+    equippedCache.delete(subject);
+    equippedVersions.set(subject, versionOf(subject) + 1);
+    if (equippedVersions.size > 5000) equippedVersions.delete(equippedVersions.keys().next().value);
+}
 
 /** Give an item; `expiresAt` makes it a lease (Inventory migration 0010: a membership's looks end with it). */
 async function grant(subject, alias, key, { expiresAt = null, reason = 'given on OpenVibe.Live' } = {}) {
@@ -181,7 +192,20 @@ async function equip(subject, kind, slot, instanceId) {
     return r;
 }
 
-/** Tests only. */
-function reset() { tokens = null; catalogHit = null; equippedCache.clear(); subjects.clear(); lastLog = null; }
+/**
+ * Wear an item without knowing the instance (inventory.equip-request@1's definition_id): Inventory finds the person's own, or gives
+ * them a free one (the free voices). An Inventory without that form answers as if nothing were owned.
+ */
+async function equipAlias(subject, kind, slot, alias) {
+    forget(subject);
+    const d = (await catalog()).byAlias.get(alias);
+    if (!d) throw Object.assign(new Error('Inventory does not know this item'), { status: 404, code: 'inventory.no_definition' });
+    const r = await call('PUT', '/me/equipped', { subject, body: { kind, slot, definition_id: d.id } });
+    forget(subject);
+    return r;
+}
 
-module.exports = { catalog, subjectOf, owned, equipped, equippedMany, grant, revoke, equip, forget, reset, InventoryUnavailable, AUDIENCE };
+/** Tests only. */
+function reset() { tokens = null; catalogHit = null; equippedCache.clear(); equippedVersions.clear(); subjects.clear(); lastLog = null; }
+
+module.exports = { catalog, subjectOf, owned, equipped, equippedMany, grant, revoke, equip, equipAlias, forget, reset, InventoryUnavailable, AUDIENCE };

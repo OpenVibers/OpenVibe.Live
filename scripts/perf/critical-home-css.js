@@ -32,14 +32,35 @@ const WIDTHS = [[412, 900, true], [820, 1180, true], [1366, 900, false], [1920, 
 const SERVER_DRAWN = { 'features/home.css': [
     '.empty-state .ovg-firstlive', '.empty-state .ovg-firstlive i', '.empty-state .ovg-firstlive > i:first-of-type', '.empty-state .ovg-firstlive > span', '.empty-state .ovg-firstlive-go',
     // A sampled batch cannot exercise both the authored and generated copy, or every motion preference.
+    '#page-home .hero #hero-tagline-generated .hero-activity[data-compact]',
     '.hero-tagline > [hidden]', '.hero-tagline .is-standby', '.hero-say:not(.is-ai) .hero-say-ai',
     '.hero-slogan-timer[aria-hidden="true"]', '.hero-copy-pause[hidden]', 'html[data-ov-motion="off"] .hero-copy-pause',
     '.hero-copy-controls:has([aria-hidden="true"].hero-slogan-timer):has(.hero-copy-pause[hidden])',
+    // With a ready batch the server draws the AI mark, the countdown and Pause (server/seo/pages.js _homeHero). Without
+    // these, Pause painted as the browser's grey button until the full home.css came (12-22, the recheck of #1699).
+    '.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-copy-pause:is(:hover, :focus-visible)',
+    // The Shipped card's kept place (12-23, Ask 23): empty until shipped.js fills it, hidden when the feed fails or has
+    // nothing. A run with the feed up sees neither, and without them a feed that failed before the full home.css came
+    // took the place away (1280 px: the stats rose 68 px, then fell back).
+    '.hero-latest:empty', '#page-home .hero .hero-latest:empty', '#page-home .hero .hero-latest[hidden]',
+    // The server-drawn stat tiles' number and label box is display: contents at the measured widths, so it has no box to see.
+    // The board's own rule must come too: it outranks the strip's 1024-1279 px flex row, which without it set the number
+    // and label side by side until the full home.css stacked them (12-22, the review of #1802).
+    '.hero-stat-strip .hero-stat-meta', '#hero-stats .hsd .hero-stat-meta',
+    // "Right now" draws its quiet panel only while nobody is live, and keeps the other layer invisible (home-hero-copy.js `now`):
+    // a run while someone streams, or while nobody does, sees one of the two.
+    ...['.hsd-now-stack', '.hsd-now-stack > *', '.hsd-now-stack > [inert]', '.hsd-now[data-quiet] .hsd-pulse', '.hsd-now[data-quiet] .hsd-pulse::after',
+        '.hsd-quiet', '.hsd-q-lead', '.hsd-q-lead b', '.hsd-q-last', '.hsd-q-last:hover', '.hsd-q-last:focus-visible', '.hsd-q-next:focus-visible',
+        '.hsd-q-who', '.hsd-q-who .hsd-q-em', '.hsd-q-title', '.hsd-q-when', '.hsd-q-watch', '.hsd-q-next', '.hsd-q-next span', '.hsd-q-next .hsd-q-em', '.hsd-q-next:hover .hsd-q-em']
+        .map((s) => `#hero-stats ${s}`),
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
     '.hero-apps',
     // Only the generated headline has it, and a run may see the authored one.
     '.hero-rotate',
+    // The headline's measuring copies (app-home.js _measureHeroCopy) are there for a moment between two frames: unstyled
+    // until the full home.css came, they sat in the flow and the room kept for the headline was measured wrong.
+    '.hero .hero-ruler',
     '#page-home .hero-stats.is-swapping',
     'html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home',
     'html[data-ov-contrast=more] #page-home',

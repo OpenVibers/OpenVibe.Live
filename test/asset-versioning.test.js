@@ -3,7 +3,7 @@
  *
  * Builds a throwaway release layout — base/releases/{old,new}/public — points the module at the new
  * release, and checks the three promises the module makes:
- *   1. documents name each asset by the hash of its current bytes, with no manual counters;
+ *   1. documents name each asset by the hash of its current bytes (and the form they are served in), with no manual counters;
  *   2. only a matching hash is served immutable; a stale or legacy ?v= is no-cache;
  *   3. a hash from the previous release is served from that release, so HTML rendered before a
  *      deploy never runs JS from after it.
@@ -28,8 +28,8 @@ for (const name of ['old', 'new']) {
 fs.writeFileSync(path.join(rel('old'), 'js', 'app.js'), 'console.log("old");');
 fs.writeFileSync(path.join(rel('new'), 'js', 'app.js'), 'console.log("new");');
 fs.writeFileSync(path.join(rel('new'), 'css', 'style.css'), 'body{color:red}');
-fs.writeFileSync(path.join(rel('old'), 'js', 'app-channel.js'), 'function channelProof() { return 1 + 2; }');
-fs.writeFileSync(path.join(rel('new'), 'js', 'app-channel.js'), 'function channelProof() { return 3 + 4; }');
+fs.writeFileSync(path.join(rel('old'), 'js', 'app-channel.js'), 'function channelProof() { return 3; }');
+fs.writeFileSync(path.join(rel('new'), 'js', 'app-channel.js'), '// a note for us\nfunction channelProof(someLongName) { return someLongName + 4; }');
 fs.writeFileSync(path.join(rel('new'), 'css', 'features', 'channel.css'), '.channel-proof { color: red; }');
 fs.writeFileSync(path.join(rel('new'), 'index.html'),
     '<link rel="stylesheet" href="/css/style.css?v=216"><script src="/js/app.js" defer></script>' +
@@ -41,9 +41,10 @@ fs.utimesSync(path.join(base, 'releases', 'old'), past, past);
 process.env.OV_PUBLIC_DIR = rel('new');
 const assets = require('../server/web/assets');
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 12);
-const OLD = sha('console.log("old");');
-const NEW = sha('console.log("new");');
-const CSS = sha('body{color:red}');
+const named = (s, urlPath = '/js/app.js') => assets._hashBytes(Buffer.from(s), urlPath);
+const OLD = named('console.log("old");');
+const NEW = named('console.log("new");');
+const CSS = named('body{color:red}', '/css/style.css');
 
 let failures = 0;
 async function check(name, fn) {
@@ -52,8 +53,12 @@ async function check(name, fn) {
 }
 
 (async () => {
-    await check('hashOf is the sha256 prefix of the current bytes', () => {
+    await check('hashOf names the current bytes and the small form they go out in; Shared files keep their plain hash', () => {
         assert.strictEqual(assets.hashOf('/js/app.js'), NEW);
+        assert.match(NEW, /^[0-9a-f]{12}$/);
+        assert.notStrictEqual(NEW, sha('console.log("new");'), 'an address that was cached with the raw file is not used again');
+        assert.strictEqual(named('x', '/shared/navbar.js'), sha('x'), 'Shared loads its own siblings by the plain hash');
+        assert.strictEqual(named('x', '/js/vendor/hls-1.7.4.min.js'), sha('x'));
         assert.strictEqual(assets.hashOf('/js/nope.js'), null);
     });
 
@@ -89,7 +94,7 @@ async function check(name, fn) {
         await new Promise((r) => setTimeout(r, 2100));
         const after = assets.document('index.html');
         assert.notStrictEqual(after.version, before);
-        assert.ok(after.html.includes(`/css/style.css?v=${sha('body{color:blue}')}`));
+        assert.ok(after.html.includes(`/css/style.css?v=${named('body{color:blue}', '/css/style.css')}`));
         assert.notStrictEqual(assets.clientRelease(), releaseBefore, 'any changed asset is a new client release');
         assert.ok(after.html.includes(`"release":"${assets.clientRelease()}"`), 'and the shell carries it');
     });
@@ -111,14 +116,14 @@ async function check(name, fn) {
 
     await check('current hash → immutable at the browser and the CDN', async () => {
         const r = await get(`/js/app.js?v=${NEW}`);
-        assert.strictEqual(r.body, 'console.log("new");');
+        assert.strictEqual(r.body.trim(), 'console.log("new");');
         assert.match(r.headers['cache-control'], /immutable/);
         assert.match(r.headers['cdn-cache-control'], /immutable/);
     });
 
     await check('previous release hash → the previous bytes, immutable', async () => {
         const r = await get(`/js/app.js?v=${OLD}`);
-        assert.strictEqual(r.body, 'console.log("old");');
+        assert.strictEqual(r.body.trim(), 'console.log("old");');
         assert.match(r.headers['cache-control'], /immutable/);
         assert.strictEqual(r.headers['x-ov-asset'], 'previous-release');
     });
@@ -126,25 +131,62 @@ async function check(name, fn) {
     await check('legacy counter or unknown hash → current bytes, never cacheable at the edge', async () => {
         for (const v of ['184', 'deadbeef0000', '']) {
             const r = await get(`/js/app.js${v ? '?v=' + v : ''}`);
-            assert.strictEqual(r.body, 'console.log("new");');
+            assert.strictEqual(r.body.trim(), 'console.log("new");');
             assert.strictEqual(r.headers['cache-control'], 'no-cache');
             assert.strictEqual(r.headers['cdn-cache-control'], 'no-store');
         }
     });
 
-    await check('channel JS and CSS are minified before hashing, including prior release bytes', async () => {
-        const jsHash = assets.hashOf('/js/app-channel.js');
-        const current = await get(`/js/app-channel.js?v=${jsHash}`);
-        assert.ok(current.body.length < fs.readFileSync(path.join(rel('new'), 'js', 'app-channel.js')).length);
-        assert.strictEqual(sha(current.body), jsHash, 'the URL hashes the served bytes');
-        assert.match(current.headers['cache-control'], /immutable/);
-        const cssHash = assets.hashOf('/css/features/channel.css');
-        const css = await get(`/css/features/channel.css?v=${cssHash}`);
-        assert.strictEqual(sha(css.body), cssHash);
-        const oldHash = sha(require('esbuild').transformSync(fs.readFileSync(path.join(rel('old'), 'js', 'app-channel.js'), 'utf8'), { loader: 'js', minify: true, target: 'es2020', legalComments: 'inline' }).code);
-        const old = await get(`/js/app-channel.js?v=${oldHash}`);
-        assert.strictEqual(sha(old.body), oldHash);
-        assert.strictEqual(old.headers['x-ov-asset'], 'previous-release');
+    // 2026-12-23: only three files were served small; the home page's others went out with every comment and indent.
+    await check('every script and stylesheet goes out small: no comments, page functions keep their names', async () => {
+        const js = '/js/app-channel.js', css = '/css/features/channel.css';
+        const now = await get(`${js}?v=${assets.hashOf(js)}`);
+        assert.ok(now.body.length < fs.statSync(path.join(rel('new'), js)).size, 'smaller than the file');
+        assert.ok(!/a note for us/.test(now.body), 'comments stay here');
+        assert.match(now.body, /function channelProof\(/, 'a function an onclick= names keeps its name');
+        assert.match(now.headers['content-type'], /javascript/);
+        assert.match(now.headers['cache-control'], /immutable/);
+        const look = await get(`${css}?v=${assets.hashOf(css)}`);
+        assert.strictEqual(look.body.trim(), '.channel-proof{color:red}');
+        assert.match(look.headers['content-type'], /text\/css/);
+        const bare = await get(js);
+        assert.strictEqual(bare.body, now.body, 'asked for without a hash: the same bytes');
+        assert.strictEqual(bare.headers['cache-control'], 'no-cache');
+    });
+
+    await check('a page open across the deploy gets its own release, by the new kind of hash and by the plain one it was rendered with', async () => {
+        const old = fs.readFileSync(path.join(rel('old'), 'js', 'app-channel.js'));
+        for (const v of [named(old, '/js/app-channel.js'), sha(old)]) {
+            const r = await get(`/js/app-channel.js?v=${v}`);
+            assert.match(r.body, /return 3/, v);
+            assert.strictEqual(r.headers['x-ov-asset'], 'previous-release');
+            assert.match(r.headers['cache-control'], /immutable/);
+        }
+    });
+
+    await check('a file the minifier cannot read goes out as it is; a pinned library is never touched', async () => {
+        const broken = 'function ( {';
+        fs.writeFileSync(path.join(rel('new'), 'js', 'broken.js'), broken);
+        const warn = console.warn; const said = []; console.warn = (m) => said.push(m);
+        const r = await get('/js/broken.js');
+        console.warn = warn;
+        assert.deepStrictEqual([r.status, r.body], [200, broken]);
+        assert.match(said.join(), /\/js\/broken\.js goes out as it is/);
+        assert.deepStrictEqual(['/js/vendor/hls-1.7.4.min.js', '/js/x.min.js', '/fragments/home.html', '/js/app.js', '/shared/navbar.css'].map(assets.servedSmall), [false, false, false, true, true]);
+    });
+
+    await check('an answer that may be kept for a year is only ever for the bytes its address names, and a file that cannot be read is never kept', async () => {
+        const fake = () => { const h = {}; const res = { get: (k) => h[k], setHeader: (k, v) => { h[k] = v; }, type: () => res, send: (b) => { res.body = b; return res; } }; assets.setImmutable(res); return { res, h }; };
+        const file = path.join(rel('new'), 'js', 'app.js');
+        const right = fake();
+        await assets.sendSmall(right.res, assert.fail, file, '/js/app.js', NEW);
+        assert.match(right.h['Cache-Control'], /immutable/);
+        const switched = fake();   // the release changed between the check of ?v= and the read
+        await assets.sendSmall(switched.res, assert.fail, file, '/js/app.js', OLD);
+        assert.deepStrictEqual([switched.h['Cache-Control'], switched.h['CDN-Cache-Control']], ['no-cache', 'no-store']);
+        const gone = fake(); let passed = 0;
+        await assets.sendSmall(gone.res, () => { passed++; }, file + '.gone', '/js/app.js', NEW);
+        assert.deepStrictEqual([passed, gone.h['Cache-Control'], gone.h['CDN-Cache-Control']], [1, 'no-cache', 'no-store']);
     });
 
     await check('the public static mount never serves index.html for "/" (it would skip rendering)', () => {

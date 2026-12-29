@@ -72,7 +72,7 @@ function renderPasteCard(p) {
     const nsfwBlur = p.is_nsfw ? ' paste-card-nsfw-blur' : '';
 
     const _cardInner = `
-        <a class="paste-card${nsfwBlur}" href="${escapeHtml(pasteHref(p.slug))}">
+        <a class="paste-card${nsfwBlur}" href="${escapeHtml(pasteHref(p.slug))}"${pasteViewAttr(p)}>
             ${thumb}
             <div class="paste-card-info">
                 <div class="paste-card-title">${pinBadge}${nsfwBadge}${escapeHtml(p.title)}${burnBadge}</div>
@@ -533,7 +533,7 @@ async function loadPasteComments(slug, pasteId, pasteOwnerId) {
 
 function renderPasteComment(c) {
     const isAnon = !c.user_id;
-    const name = isAnon ? (c.anon_name || 'Anonymous') : (c.display_name || c.username || 'Unknown');
+    const name = isAnon ? (c.anon_name || 'Anon') : (c.display_name || c.username || 'Unknown');
     const initial = name[0].toUpperCase();
     const color = isAnon ? '#666' : (c.profile_color || '#8b5cf6');
     const edited = c.updated_at && c.updated_at !== c.created_at;

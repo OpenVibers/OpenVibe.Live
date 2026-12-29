@@ -11,7 +11,7 @@
  * GET    /api/funds/goals/:userId  - Get user's donation goals
  */
 const express = require('express');
-const { requireAuth, requireAdmin } = require('../auth/auth');
+const { requireAuth, requireAdmin, optionalAuth } = require('../auth/auth');
 const { requireOwner } = require('../auth/permissions');
 const openvibeBucks = require('./vibes');
 const db = require('../db/database');
@@ -177,9 +177,23 @@ router.get('/history', requireAuth, async (req, res) => {
 });
 
 // ── Stream Donation Leaderboard ──────────────────────────────
-router.get('/leaderboard/:streamId', async (req, res) => {
-    const leaderboard = await openvibeBucks.getLeaderboard(req.params.streamId);
-    res.json({ leaderboard });
+// Who tipped is the stream's to tell: an unlisted stream's board opens as its page does (stream-gate.js), to its streamer,
+// staff, or a read that names its slot (?slot=<name>), never to its number alone. No such stream, or one closed to this
+// reader, is the same 404; a gate that cannot be read is a 503, never the board.
+router.get('/leaderboard/:streamId', optionalAuth, async (req, res) => {
+    const { unlistedStreamClosed, STREAM_GATE_SQL } = require('../streaming/stream-gate');
+    const id = /^\d+$/.test(String(req.params.streamId)) ? Number(req.params.streamId) : NaN;
+    const stream = Number.isSafeInteger(id) ? await db.get(STREAM_GATE_SQL, [id]).then((r) => r || null, () => undefined) : null;
+    if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    if (!stream || unlistedStreamClosed(req, stream)) return res.set('Cache-Control', 'no-store').status(404).json({ error: 'Stream not found' });
+    try {
+        const leaderboard = await openvibeBucks.getLeaderboard(id);
+        // An unlisted or agent stream's board is for this reader only: no shared cache keeps it.
+        if (stream.unlisted || stream.agent_hidden || stream.kept_unlisted) res.set('Cache-Control', 'private, no-store');
+        res.json({ leaderboard });
+    } catch {
+        res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    }
 });
 
 // ── Manage own goals (dashboard) — all goals incl. completed ──
@@ -222,13 +236,7 @@ router.put('/goals/:id', requireAuth, async (req, res) => {
 router.delete('/goals/:id', requireAuth, async (req, res) => {
     try {
         const g = await openvibeBucks.deleteGoal(parseInt(req.params.id, 10), req.user.id);
-        if (g && g.image_url && /^\/data\/offline\//.test(g.image_url)) {
-            try {
-                const fs = require('fs'); const path = require('path');
-                const p = path.join(require('../paths').dir('OFFLINE_SCREEN_PATH', 'offline'), path.basename(g.image_url));
-                if (fs.existsSync(p)) fs.unlinkSync(p);
-            } catch { /* orphan is harmless */ }
-        }
+        await openvibeBucks.removeGoalMedia(g);
         res.json({ goals: (await openvibeBucks.getManageGoals(req.user.id)).map(publicGoal) });
     } catch (err) {
         res.status(400).json({ error: err.message });

@@ -48,8 +48,8 @@ assert.match(bc, /body\.bc-studio-on \.ovnav-appbar \{ display: none !important;
 assert.match(bc, /html:has\(body\.bc-studio-on\) \{ --ovnav-appbar-h: 0px; \}/);
 assert.match(bc, /body\.bc-studio-on #bc-chat-messages \.chat-conn-note \{ display: none !important; \}/);
 const chat = read('public/js/chat.js');
-assert.match(chat, /else if \(style === 'conn'\) el\.classList\.add\('chat-conn-note'\);/);
-assert.strictEqual((chat.match(/Chatting as \$\{esc\(msg\.username\)\}[^`]*`, 'conn'\)/g) || []).length, 3, 'every "Chatting as" notice is a connection note');
+assert.match(chat, /else if \(style === 'conn'\) \{[^}]*?el\.classList\.add\('chat-conn-note'\);/);
+assert.strictEqual((chat.match(/Chatting as \$\{esc\(msg\.display_name \|\| msg\.displayName \|\| msg\.username\)\}[^`]*`, 'conn'\)/g) || []).length, 3, 'every "Chatting as" notice is a connection note');
 assert.match(chat, /Connected to chat', 'conn'\)/);
 
 console.log('channel: a phone watching a live stream gets a watch screen (no app bar, chat docked), and the studio is full screen');

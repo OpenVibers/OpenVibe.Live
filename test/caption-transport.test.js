@@ -64,10 +64,13 @@ assert.strictEqual(sockets.B.sent.length, 1, 'forwarded cue on B socket only');
 assert.strictEqual(sockets.B.sent[0].type, 'caption-cue-out');
 assert.strictEqual(sockets.B.sent[0].cue.text, 'browser words');
 assert.strictEqual(sockets.A.sent.length, 1, 'A socket untouched by B forward');
+assert.ok(!('lang' in sockets.B.sent[0].cue), 'a cue with no language sends none');
+assert.strictEqual(sendCue('B', { text: 'hola a todos', engine: 'webspeech', t0_ms: 0, t1_ms: 800, lang: 'es-mx' }), true);
+assert.strictEqual(sockets.B.sent[1].cue.lang, 'es-mx', 'a browser cue carries its language to the server (plan 67)');
 
 assert.strictEqual(typeof tA.sendStop, 'function', 'transport can fence the server queue');
 assert.strictEqual(tA.sendStop(), true, 'stop rides the stream own socket');
 assert.deepStrictEqual(sockets.A.sent[sockets.A.sent.length - 1], { type: 'caption-segment-stop' }, 'stop message shape');
-assert.strictEqual(sockets.B.sent.length, 1, 'the other stream socket stays silent');
+assert.strictEqual(sockets.B.sent.length, 2, 'the other stream socket stays silent');
 
 console.log('caption-transport: per-stream cue dispatch isolation, unsubscribe, own-socket segments + forwards');

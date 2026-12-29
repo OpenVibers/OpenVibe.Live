@@ -14,6 +14,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const config = require('../config');
 const { allocateRtpPair } = require('../streaming/rtp-ports');
+const { SDP_ARG } = require('../media-plane/client');
 const db = require('../db/database');
 
 const FLV_PORT = (config.rtmp?.port || 1935) + 8000;
@@ -38,9 +39,23 @@ function runFfmpeg(args, killMs) {
     });
 }
 
-async function captureRtmp(stream, seconds) {
+// A one-shot chunk may be asked for by work that can be revoked while it waits (an AI viewers' look: Pause, Stop,
+// Kill, consent; Stream Memory switched off). Its gate { beforeCapture, signal } is asked after every await and right
+// before a decode starts or an SFU consumer or OpenRestream tap is opened (12-21, review of #1612 on e5386dfa); an
+// aborted signal closes it as well.
+async function mayCapture(gate) {
+    if (!gate) return true;
+    if (gate.signal?.aborted) return false;
+    try { if (typeof gate.beforeCapture === 'function' && await gate.beforeCapture() !== true) return false; }
+    catch { return false; }
+    return !gate.signal?.aborted;
+}
+
+async function captureRtmp(stream, seconds, gate = null) {
+    if (!await mayCapture(gate)) return null;
     const streamKey = await resolveStreamKey(stream);
     if (!streamKey) return null;
+    if (!await mayCapture(gate)) return null;
     const out = tmpWav(stream.id);
     const url = `http://127.0.0.1:${FLV_PORT}/live/${streamKey}.flv`;
     const ok = await runFfmpeg([
@@ -52,7 +67,7 @@ async function captureRtmp(stream, seconds) {
         '-vn', '-ac', '1', '-ar', '16000',
         '-f', 'wav', out,
     ], (seconds + 10) * 1000);
-    if (ok && fs.existsSync(out) && fs.statSync(out).size > 1024) return out;
+    if (ok && await mayCapture(gate) && fs.existsSync(out) && fs.statSync(out).size > 1024) return out;
     try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
     return null;
 }
@@ -69,7 +84,7 @@ function formatFmtp(params) {
 // the SDP ffmpeg needs to decode it. Shared by the one-shot chunk grab and the continuous
 // capture, so there is exactly one copy of the SDP construction.
 // Returns { sdpPath, cleanup } or null.
-async function _prepareWebrtcSource(stream) {
+async function _prepareWebrtcSource(stream, gate = null, { plane = false } = {}) {
     let webrtcSFU;
     try { webrtcSFU = require('../streaming/webrtc-sfu'); } catch { return null; }
     const roomId = `stream-${stream.id}`;
@@ -87,9 +102,12 @@ async function _prepareWebrtcSource(stream) {
     try { ({ rtpPort, rtcpPort } = await allocateRtpPair(26300)); }
     catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: ${e.message}`); return null; }
 
+    if (!await mayCapture(gate)) return null;
     let consumer;
     try {
-        consumer = await webrtcSFU.createPlainConsumer(roomId, audioProducer.id, '127.0.0.1', rtpPort, rtcpPort);
+        // On a media plane that runs the capture, the transport says whose it is, for the next Live (adoptPlaneCaptures).
+        consumer = await webrtcSFU.createPlainConsumer(roomId, audioProducer.id, '127.0.0.1', rtpPort, rtcpPort,
+            plane ? { appData: { capture: { streamId: stream.id, kind: 'speech' } } } : undefined);
     } catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: plain consumer failed:`, e.message); return null; }
 
     const pt = consumer.payloadType;
@@ -129,6 +147,7 @@ async function _prepareWebrtcSource(stream) {
         try { fs.existsSync(sdpPath) && fs.unlinkSync(sdpPath); } catch {}
     };
 
+    if (plane) return { sdp: sdpContent, cleanup, producerId: audioProducer.id, transportId: consumer.transportId };
     try { fs.writeFileSync(sdpPath, sdpContent, 'utf8'); }
     catch { cleanup(); return null; }
     return { sdpPath, cleanup, producerId: audioProducer.id };
@@ -139,7 +158,7 @@ async function _prepareWebrtcSource(stream) {
 // AI moments and no Rundown). WebRTC: a tap (OpenRestream POST /api/v1/sessions/:id/taps) sends the audio as RTP to a
 // port here; RTMP: OpenRestream's own HTTP-FLV playback. Answers null when OpenRestream does not hold the stream, and
 // { inputArgs: null } when it does but has nothing to give yet (the caller then tries again later, not Live's paths).
-async function _prepareOpenreSource(stream) {
+async function _prepareOpenreSource(stream, gate = null) {
     let mirror;
     try { mirror = require('../openre/mirror'); } catch { return null; }
     const session = await mirror.sessionForStream(stream.id).catch(() => null);
@@ -155,6 +174,7 @@ async function _prepareOpenreSource(stream) {
     }
     let rtpPort;
     try { ({ rtpPort } = await allocateRtpPair(26300)); } catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: ${e.message}`); return none; }
+    if (!await mayCapture(gate)) return none;
     let tap;
     try {
         const r = await client.request('POST', `/api/v1/sessions/${session.session_id}/taps`, { body: { audio_port: rtpPort } });
@@ -189,15 +209,18 @@ const SDP_INPUT_ARGS = [
 // recogniser struggles with. loudnorm brought a real 60s clip from -31.1dB to -26.2dB.
 const LOUDNORM = 'loudnorm=I=-16:TP=-1.5:LRA=11';
 
-async function captureWebrtc(stream, seconds) {
-    const ext = await _prepareOpenreSource(stream).catch(() => null);
+async function captureWebrtc(stream, seconds, gate = null) {
+    if (!await mayCapture(gate)) return null;
+    const ext = await _prepareOpenreSource(stream, gate).catch(() => null);
+    if (!await mayCapture(gate)) { try { if (ext && ext.cleanup) ext.cleanup(); } catch { /* */ } return null; }
     let src = ext;
     if (!ext) {
-        const sfu = await _prepareWebrtcSource(stream);
+        const sfu = await _prepareWebrtcSource(stream, gate);
         src = sfu ? { inputArgs: [...SDP_INPUT_ARGS, '-i', sfu.sdpPath], cleanup: sfu.cleanup } : null;
     }
     if (!src || !src.inputArgs) return null;
     const { cleanup } = src;
+    if (!await mayCapture(gate)) { try { cleanup(); } catch { /* */ } return null; }
     const out = tmpWav(stream.id);
 
     const ok = await runFfmpeg([
@@ -208,6 +231,10 @@ async function captureWebrtc(stream, seconds) {
     ], (seconds + 12) * 1000);
 
     cleanup();
+    if (ok && !await mayCapture(gate)) {
+        try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
+        return null;
+    }
     const size = (ok && fs.existsSync(out)) ? fs.statSync(out).size : 0;
     if (size > 8000) { // >~0.25s of 16k mono; smaller = effectively empty
         // Size proves nothing: WAV is uncompressed, so 12s of pure SILENCE is the same
@@ -236,20 +263,25 @@ async function captureWebrtc(stream, seconds) {
  * Picks the ingest path from the stream protocol, with a fallback.
  * @returns {Promise<string|null>} wav path (caller unlinks) or null.
  */
-async function captureAudioChunk(stream, seconds = 12) {
+async function captureAudioChunk(stream, seconds = 12, gate = null) {
     if (!stream) return null;
+    if (!await mayCapture(gate)) return null;
     const proto = String(stream.protocol || '').toLowerCase();
     try {
         // An OpenRestream stream (either protocol) is heard through OpenRestream (_prepareOpenreSource).
-        if (await require('../openre/mirror').ownsStream(stream.id).catch(() => false)) return await captureWebrtc(stream, seconds);
+        if (await require('../openre/mirror').ownsStream(stream.id).catch(() => false)) {
+            if (!await mayCapture(gate)) return null;
+            return await captureWebrtc(stream, seconds, gate);
+        }
         if (proto === 'rtmp') {
-            return await captureRtmp(stream, seconds);
+            return await captureRtmp(stream, seconds, gate);
         }
         // webrtc/whip (and jsmpeg, which also flows through the SFU room) → try SFU first
-        const viaSfu = await captureWebrtc(stream, seconds);
+        const viaSfu = await captureWebrtc(stream, seconds, gate);
         if (viaSfu) return viaSfu;
+        if (!await mayCapture(gate)) return null;
         // Fallback: some setups still expose an FLV mirror
-        return await captureRtmp(stream, seconds);
+        return await captureRtmp(stream, seconds, gate);
     } catch (err) {
         console.warn(`[AI-Hear] audio capture failed for stream ${stream.id}:`, err.message);
         return null;
@@ -366,15 +398,19 @@ async function startContinuousCapture(stream) {
     let inputArgs = null;
     let cleanup = () => {};
     let producerId = null;
+    // A media plane that says `capture` runs this ffmpeg itself, so it outlives a Live restart (docs/media-plane.md).
+    const onPlane = _planeCaptures(`stream-${stream.id}`);
     const ext = await _prepareOpenreSource(stream).catch(() => null);
-    const src = ext ? null : await _prepareWebrtcSource(stream).catch(() => null);
+    const src = ext ? null : await _prepareWebrtcSource(stream, null, { plane: onPlane }).catch(() => null);
+    // The plane's capture of this stream was taken back while this one was being prepared (a boot's first tick).
+    if (_capturing.has(stream.id)) { try { (ext || src || { cleanup() {} }).cleanup(); } catch { /* */ } return true; }
     if (ext) {
         // OpenRestream's stream: its tap or FLV, or nothing yet (the caller's next pass tries again).
         if (!ext.inputArgs) return false;
         inputArgs = ext.inputArgs;
         cleanup = ext.cleanup;
     } else if (src) {
-        inputArgs = [...SDP_INPUT_ARGS, '-i', src.sdpPath];
+        inputArgs = [...SDP_INPUT_ARGS, '-i', src.sdp ? SDP_ARG : src.sdpPath];
         cleanup = src.cleanup;
         producerId = src.producerId;
     } else {
@@ -394,37 +430,90 @@ async function startContinuousCapture(stream) {
         path.join(dir, 'seg-%06d.wav'),
     ];
 
+    const startedAt = Date.now();
+    noteRun(stream.id, firstIndex, require('../streaming/stream-history').streamSeconds(stream, startedAt));
     let ff;
-    try { ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args], { stdio: ['ignore', 'ignore', 'pipe'] }); }
-    catch { cleanup(); return false; }
+    try {
+        ff = src && src.sdp
+            ? require('../streaming/webrtc-sfu').worker.spawn({ program: 'ffmpeg', args: ['-hide_banner', '-loglevel', 'error', ...args], sdp: src.sdp,
+                appData: { capture: { streamId: stream.id, kind: 'speech', transportId: src.transportId, producerId, firstIndex, startedAt, runs: _runs.get(stream.id) || [] } } })
+            : spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch { cleanup(); return false; }
 
-    const entry = { ff, dir, cleanup, startedAt: Date.now(), producerId, firstIndex };
+    const entry = { ff, dir, cleanup, startedAt, producerId, firstIndex, plane: !!(src && src.sdp) };
     _capturing.set(stream.id, entry);
     _startedHere.add(stream.id);
-    noteRun(stream.id, firstIndex, require('../streaming/stream-history').streamSeconds(stream, entry.startedAt));
+    _follow(stream.id, entry);
+    if (!retry) console.log(`[AI-Hear] stream ${stream.id}: continuous capture started (${SEGMENT_SEC}s segments to ${dir}${entry.plane ? ', in the media plane' : ''})`);
+    return true;
+}
+
+/** An ffmpeg that ends by itself while its stream is live is tried again after a growing pause. */
+function _follow(streamId, entry) {
+    const { ff, cleanup } = entry;
     let lastErr = '';
     ff.stderr.on('data', (d) => { const lines = String(d).trim().split('\n'); lastErr = (lines[lines.length - 1] || lastErr).slice(0, 200); });
     let exited = false;
     const onExit = (code) => {
         if (exited) return;
         exited = true;
-        const mine = _capturing.get(stream.id) === entry;
-        if (mine) _capturing.delete(stream.id);
+        const mine = _capturing.get(streamId) === entry;
+        if (mine) _capturing.delete(streamId);
         try { cleanup(); } catch { /* */ }
         if (!mine || entry.stopped) return;
+        // The media plane died with it (docs/media-plane.md): not its own failure, so the next tick starts it again at once,
+        // on Live's own worker.
+        if (ff.lost) { _retry.delete(streamId); return; }
         // ffmpeg ended by itself while the stream is live: pause before the next try when it did not last.
         const ran = Date.now() - entry.startedAt;
-        const prev = _retry.get(stream.id);
-        if (ran >= SHORT_RUN_MS) { _retry.delete(stream.id); return; }
+        const prev = _retry.get(streamId);
+        if (ran >= SHORT_RUN_MS) { _retry.delete(streamId); return; }
         const delayMs = prev ? Math.min(RETRY_MAX_MS, prev.delayMs * 2) : RETRY_MIN_MS;
         const reason = lastErr || (typeof code === 'number' ? `exit ${code}` : String(code || 'ended'));
-        _retry.set(stream.id, { at: Date.now() + delayMs, delayMs, fails: (prev ? prev.fails : 0) + 1, reason });
-        if (!prev || prev.reason !== reason) console.warn(`[AI-Hear] stream ${stream.id}: capture ended after ${Math.round(ran / 1000)}s (${reason}); retrying in ${Math.round(delayMs / 1000)}s, then less often`);
+        _retry.set(streamId, { at: Date.now() + delayMs, delayMs, fails: (prev ? prev.fails : 0) + 1, reason });
+        if (!prev || prev.reason !== reason) console.warn(`[AI-Hear] stream ${streamId}: capture ended after ${Math.round(ran / 1000)}s (${reason}); retrying in ${Math.round(delayMs / 1000)}s, then less often`);
     };
     ff.on('close', onExit);
     ff.on('error', (e) => onExit(e && e.message));
-    if (!retry) console.log(`[AI-Hear] stream ${stream.id}: continuous capture started (${SEGMENT_SEC}s segments to ${dir})`);
-    return true;
+}
+
+function _planeCaptures(roomId) {
+    let sfu;
+    try { sfu = require('../streaming/webrtc-sfu'); } catch { return false; }
+    return typeof sfu.planeCan === 'function' && sfu.planeCan('capture', roomId) && typeof sfu.worker.spawn === 'function';
+}
+
+/**
+ * The next Live, attached to a media plane (webrtc-sfu.js _adoptPlane): each speech capture the plane still runs is
+ * this process's again, numbering on where it is, so no segment is dropped as a previous run's and no second ffmpeg
+ * starts. One that ended meanwhile is closed, and the next tick starts another that numbers on. A tagged plain
+ * transport no capture reads is closed, and so is a capture whose transport is gone.
+ */
+function adoptPlaneCaptures(processes = [], plains = new Map()) {
+    const read = new Set(), taken = new Set();
+    for (const proc of processes) {
+        const tag = proc.appData.capture || {};
+        const id = Number(tag.streamId), plain = plains.get(tag.transportId);
+        const had = _capturing.get(id);
+        if (had && had.plane && had.ff.closed) _capturing.delete(id);   // the plane's connection dropped: this one replaces it
+        _startedHere.add(id);
+        for (const r of Array.isArray(tag.runs) ? tag.runs : []) noteRun(id, Number(r.firstIndex) || 0, r.baseSec);
+        if (proc.state === 'ended' || !plain || !plain.consumer || _capturing.has(id)) { proc.close(); continue; }
+        read.add(tag.transportId);
+        taken.add(id);
+        const sfu = require('../streaming/webrtc-sfu');
+        const entry = { ff: proc, dir: spoolDir(id), cleanup: () => sfu.closePlainConsumer(plain.roomId, tag.transportId),
+            startedAt: Number(tag.startedAt) || Date.now(), producerId: tag.producerId || null, firstIndex: Number(tag.firstIndex) || 0, plane: true };
+        _capturing.set(id, entry);
+        _follow(id, entry);
+        proc.release();   // watched now: an end heard during the adoption reaches _follow's listeners (client.js)
+        _watchProducers();
+        console.log(`[AI-Hear] stream ${id}: the media plane's capture goes on (ffmpeg ${proc.pid})`);
+    }
+    for (const [id, e] of [..._capturing]) if (e.plane && e.ff.closed && !taken.has(id)) _capturing.delete(id);   // the plane lost it
+    for (const [tid, plain] of plains) {
+        if (!read.has(tid)) require('../streaming/webrtc-sfu').closePlainConsumer(plain.roomId, tid);
+    }
 }
 
 function stopContinuousCapture(streamId, { quiet = false } = {}) {
@@ -438,9 +527,13 @@ function stopContinuousCapture(streamId, { quiet = false } = {}) {
     return true;
 }
 
+/** Live's shutdown: every capture stops, except the ones a media plane runs, which the next Live takes back. */
 function stopAllCaptures() {
     let n = 0;
-    for (const id of [..._capturing.keys()]) { if (stopContinuousCapture(id)) n++; }
+    for (const [id, entry] of [..._capturing]) {
+        if (entry.plane && !entry.ff.closed) { entry.stopped = true; _capturing.delete(id); continue; }
+        if (stopContinuousCapture(id)) n++;
+    }
     return n;
 }
 
@@ -499,6 +592,16 @@ function spooledStreamIds() {
     } catch { return []; }
 }
 
+/**
+ * Does this stream still have audio waiting for the transcriber (a live capture, or the tail drained after it ended)?
+ * Until it is drained its timeline's speech is not complete. Reads the directory only: unlike pendingSegments it never
+ * drops a segment. A directory that cannot be read for another reason than being gone counts as waiting.
+ */
+function hasPendingAudio(streamId) {
+    try { return fs.readdirSync(spoolDir(streamId)).some((n) => /^seg-\d{6}\.wav$/.test(n)); }
+    catch (err) { return !(err && err.code === 'ENOENT'); }
+}
+
 /** Remove a stream's whole spool directory (call when the stream ends). */
 function purgeSpool(streamId) {
     _startedHere.delete(streamId);
@@ -511,6 +614,6 @@ function purgeSpool(streamId) {
 module.exports = {
     captureAudioChunk,
     startContinuousCapture, stopContinuousCapture, stopAllCaptures, isCapturing,
-    pendingSegments, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
-    SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource,
+    pendingSegments, hasPendingAudio, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
+    SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource, adoptPlaneCaptures,
 };

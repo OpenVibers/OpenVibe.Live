@@ -11,8 +11,9 @@
  *                 consumers pointed at 127.0.0.1:<ports Media allocated (12000-12199)>
  *   Browser MediaRecorder chunks → chunk sessions proxied to Media's chunks endpoints
  *                 (driven by server/media-proxy/vods.js; session state tracked here)
- *   JSMPEG      → not supported by Media API v1 (no mpeg-ts push ingest).
- *                 TODO(contract): jsmpeg recording is skipped until Media grows an ingest for it.
+ *   JSMPEG      → media.createVod() + media.ingestMpegts({ url, audio_url? }): Media pulls the relay's loopback
+ *                 `GET http://127.0.0.1:<port>/<key>/` (jsmpeg-relay.js) and encodes H.264/AAC. Started at the first
+ *                 coded media the relay sees (startOnJsmpegMedia), not when someone opens the endpoint page.
  *
  * On stream end: ingestRtpStop / finalizeVod. Media probes, thumbnails, and fires the
  * vod.ready outcome (see server/media-proxy/outcomes.js).
@@ -40,7 +41,7 @@ class StreamRecorder {
         /**
          * streamId → {
          *   vodId, protocol, mode, clipsOnly, startedAt, part, baseTitle,
-         *   type: 'rtmp' | 'rtp' | 'chunks' | 'external',   (external: another service records it, e.g. OpenRestream)
+         *   type: 'rtmp' | 'mpegts' | 'rtp' | 'chunks' | 'external',   (external: another service records it, e.g. OpenRestream)
          *   webrtcState?: { roomId, videoTransportId, audioTransportId },
          *   _cancel?: boolean
          * }
@@ -56,6 +57,8 @@ class StreamRecorder {
         this._diskRetryTimers = new Map();
         // streamId → the part a roll is waiting to start (it found nothing to record yet): the next start takes its number.
         this._pendingParts = new Map();
+        this._jsmpegStarts = new Set();   // stream keys whose first-media start is settling
+        this._mpegtsMissingUntil = 0;     // a Media without /ingest/mpegts is asked again after this (no VOD shell a minute)
     }
 
     _title(stream, opts = {}) {
@@ -282,6 +285,12 @@ class StreamRecorder {
     }
 
     async startRecording(streamId, protocol, endpoint = {}, opts = {}) {
+        // A media plane from before step 2 carries no PlainRTP (docs/media-plane.md): no Media VOD is made that could get nothing.
+        // Only a stream on the plane: on Live's own worker (the plane away when it began) it records as with the switch off.
+        if (protocol !== 'rtmp' && protocol !== 'jsmpeg' && this._onMediaPlane() && this._planeCannotRecord(`stream-${streamId}`)) {
+            console.warn(`[VOD] Stream ${streamId} is not recorded by the server: the media plane attached carries no recorder`);
+            return;
+        }
         const stillWanted = opts.stillWanted || (() => true);
         if (!stillWanted() || this.activeRecordings.has(streamId) || this._startClaims.has(streamId)) return;
         // All callers (produce, reconcile, WHIP/RTMP, disk retry) claim the same slot before either await.
@@ -308,13 +317,6 @@ class StreamRecorder {
         // There is no await between handing off the claim and installing the active recording below.
         const pending = this._pendingParts.get(streamId);
         if (pending && opts.part == null) opts = { mode: pending.mode, baseTitle: pending.baseTitle, ...opts, part: pending.part, why: pending.why };
-        if (protocol === 'jsmpeg') {
-            // TODO(contract): Media API v1 has no mpeg-ts/jsmpeg ingest — jsmpeg streams
-            // are not server-recorded after the media split.
-            console.warn(`[VOD] jsmpeg recording not supported by OpenVibe.Media — skipping stream ${streamId}`);
-            return;
-        }
-
         const mode = opts.mode || 'vod';
         const rec = {
             vodId: null,
@@ -326,15 +328,15 @@ class StreamRecorder {
             part: opts.part || 1,
             why: opts.why || null,
             baseTitle: opts.baseTitle || stream.title || 'Stream Recording',
-            type: protocol === 'rtmp' ? 'rtmp' : 'rtp',
+            type: protocol === 'rtmp' ? 'rtmp' : protocol === 'jsmpeg' ? 'mpegts' : 'rtp',
             webrtcState: null,
             _cancel: false,
         };
         this.activeRecordings.set(streamId, rec);
 
-        const run = protocol === 'rtmp'
-            ? this._startRtmpRecording(streamId, stream, rec, endpoint, opts)
-            : this._startRtpRecording(streamId, stream, rec);
+        const run = protocol === 'rtmp' ? this._startRtmpRecording(streamId, stream, rec, endpoint, opts)
+            : protocol === 'jsmpeg' ? this._startMpegtsRecording(streamId, stream, rec, endpoint, opts)
+                : this._startRtpRecording(streamId, stream, rec);
 
         run.catch((err) => {
             console.error(`[VOD] Recording start failed for stream ${streamId} (${protocol}):`, err.message);
@@ -369,6 +371,11 @@ class StreamRecorder {
     /** How often a starting recording re-checks whether a producer has started sending. */
     static get MEDIA_POLL_MS() { return envPositiveMs(process.env.VOD_MEDIA_POLL_MS, 150); }
     static get KEYFRAME_SEC() { const v = process.env.VOD_KEYFRAME_SEC; const n = Number(v); return v != null && v !== '' && Number.isFinite(n) && n >= 0 ? n : 4; }
+    /** After a JSMPEG publisher's first media, how long to wait for sound on the audio port before the recording starts. */
+    static get JSMPEG_SETTLE_MS() { return envPositiveMs(process.env.VOD_JSMPEG_SETTLE_MS, 1500); }
+    static get MPEGTS_MISSING_RETRY_MS() { return 10 * 60 * 1000; }
+    /** After Media accepts an MPEG-TS ingest, how long to wait for its pull to learn where the VOD's time 0 is. */
+    static get MPEGTS_PULL_WAIT_MS() { return 2000; }
     static get DISK_RETRY_DELAY_MS() { return 5 * 60 * 1000; }
     static get DISK_RETRY_MAX() { return 12; } // ≈ 1 h of a still-live stream
 
@@ -411,7 +418,7 @@ class StreamRecorder {
             (rec.type === 'rtmp' || rec.type === 'rtp') &&
             await utcTimeline.readPolicy(streamId).catch(() => null);
         const requestTimeline = policy && Number(policy.user_id) === Number(stream.user_id);
-        const visibility = requestTimeline ? policy.visibility : await db.resolveStreamVodVisibility(stream);
+        let visibility = requestTimeline ? policy.visibility : await db.resolveStreamVodVisibility(stream);
         const { id } = await media.createVod({
             title: this._title(stream, opts),
             stream_id: streamId,
@@ -431,6 +438,18 @@ class StreamRecorder {
             },
         });
         rec.vodId = id;
+        // Asked again once Media answered (the timeline branch too): an agent stream made private while its VOD was
+        // being made records private (plan 319). A narrowing Media refused is written down for the agent sweep, which
+        // tries it again even after the stream ended or the process restarted.
+        if (visibility !== 'private' && stream.managed_stream_id
+            && await db.resolveStreamVodVisibility(stream) === 'private') {
+            visibility = 'private';
+            await media.updateVod(id, { visibility }).catch(async (err) => {
+                console.warn(`[VOD] stream ${streamId}: vod ${id} not made private yet:`, err.message);
+                await require('../agent-streams/recording-privacy').queue(stream.managed_stream_id, id)
+                    .catch((e) => console.warn(`[VOD] stream ${streamId}: vod ${id} narrowing not written down:`, e.message));
+            });
+        }
         // Remember what the recording was created with: a missing mirror row must not let a private-at-creation
         // recording look public to later readers (the AI viewer memory fold, Rundown episode audiences). Seed only:
         // a later part never overwrites the audience the stream's recording already has.
@@ -450,6 +469,44 @@ class StreamRecorder {
         if (rec._cancel) return; // The old part is already being finalized; do not announce it as started.
         this._partStarted(stream, rec);
         console.log(`[VOD] Media RTMP ingest started: stream ${streamId} to vod ${rec.vodId} (${rec.mode})`);
+    }
+
+    /**
+     * JSMPEG: Media pulls the relay's MPEG-TS from 127.0.0.1 (the URLs hold the stream key: never log them). A Media
+     * without the route (404) is one clear line and no ghost VOD.
+     */
+    async _startMpegtsRecording(streamId, stream, rec, endpoint, opts = {}) {
+        if (!endpoint.streamKey) throw new Error('JSMPEG recording needs a stream key');
+        const sources = require('./jsmpeg-relay').recordingSources(endpoint.streamKey);
+        if (!sources) {
+            console.warn(`[VOD] No JSMPEG publisher is sending for stream ${streamId}: recording not started`);
+            return this._abort(streamId, rec);
+        }
+        if (Date.now() < this._mpegtsMissingUntil) return this._abort(streamId, rec);   // said once already
+        await this._createVod(streamId, stream, rec, rec);
+        if (rec._cancel || (opts.stillWanted && !opts.stillWanted())) return this._abort(streamId, rec);
+        const askedAt = Date.now();
+        try {
+            await media.ingestMpegts(rec.vodId, sources);
+        } catch (err) {
+            if (err?.status !== 404) throw err;
+            this._mpegtsMissingUntil = Date.now() + StreamRecorder.MPEGTS_MISSING_RETRY_MS;
+            console.error(`[VOD] OpenVibe.Media has no MPEG-TS ingest (404 on /ingest/mpegts): JSMPEG stream ${streamId} is not recorded; asking again in ${StreamRecorder.MPEGTS_MISSING_RETRY_MS / 60000} min`);
+            return this._abort(streamId, rec);
+        }
+        // The VOD's time 0 is where the relay's bytes for Media start (the kept head of the publisher's request, or when
+        // Media's pull came): wait up to 2 s for that pull, which mostly comes just after the 202.
+        const relay = require('./jsmpeg-relay');
+        let from = relay.readerStartedAt(endpoint.streamKey, sources.url, askedAt);
+        for (let i = 0; from == null && !rec._cancel && i < StreamRecorder.MPEGTS_PULL_WAIT_MS / 100; i++) {
+            await new Promise((resolve) => { const t = setTimeout(resolve, 100); if (t.unref) t.unref(); });
+            from = relay.readerStartedAt(endpoint.streamKey, sources.url, askedAt);
+        }
+        if (rec._cancel) return;
+        rec.mediaStartedAt = from ?? (sources.from && Date.now() - sources.from <= relay.HEAD_MS ? sources.from : Date.now());
+        this._partStarted(stream, rec);
+        console.log(`[VOD] Media MPEG-TS ingest started: stream ${streamId} to vod ${rec.vodId} (${sources.audioUrl ? 'picture and sound ports' : 'one port'}, ${rec.mode})`);
+        this._tellBroadcaster(streamId, { type: 'recording-status', state: 'recording' });
     }
 
     /**
@@ -588,6 +645,11 @@ class StreamRecorder {
         const { videoPort, audioPort } = await media.ingestRtpStart(rec.vodId, { video: video || undefined, audio: audio || undefined });
 
         const webrtcState = { roomId, videoTransportId: null, audioTransportId: null };
+        // On a media plane each plain transport carries the recording, so the next Live takes it back (adoptPlaneRecordings).
+        const carry = (kind, producer, every = 0) => (!this._onMediaPlane() ? {} : { appData: { recording: {
+            streamId, vodId: rec.vodId, part: rec.part, mode: rec.mode, why: rec.why, baseTitle: rec.baseTitle,
+            protocol: rec.protocol, startedAt: rec.startedAt, audioOnly: !!rec.audioOnly, kind, producerId: producer.id, keyframeEverySec: every,
+        } } });
         let oldPauseAttempted = false;
         let cutoverAt;
         try {
@@ -597,7 +659,7 @@ class StreamRecorder {
             if (videoProducer && videoPort) {
                 const videoConsumer = await webrtcSFU.createPlainConsumer(
                     roomId, videoProducer.id, '127.0.0.1', videoPort, videoPort + 1,
-                    { keyframeEverySec: StreamRecorder.KEYFRAME_SEC, paused: true }
+                    { keyframeEverySec: StreamRecorder.KEYFRAME_SEC, paused: true, ...carry('video', videoProducer, StreamRecorder.KEYFRAME_SEC) }
                 );
                 webrtcState.videoTransportId = videoConsumer.transportId;
                 if (video.payloadType !== videoConsumer.payloadType) {
@@ -607,7 +669,7 @@ class StreamRecorder {
             if (audio && audioPort) {
                 if (!sourcesCurrent()) throw new Error('recording sources changed during video wiring');
                 const audioConsumer = await webrtcSFU.createPlainConsumer(
-                    roomId, audioProducer.id, '127.0.0.1', audioPort, audioPort + 1, { paused: true }
+                    roomId, audioProducer.id, '127.0.0.1', audioPort, audioPort + 1, { paused: true, ...carry('audio', audioProducer) }
                 );
                 webrtcState.audioTransportId = audioConsumer.transportId;
             }
@@ -636,6 +698,12 @@ class StreamRecorder {
             this.activeRecordings.set(streamId, rec);
         }
         rec.mediaStartedAt = cutoverAt;
+        if (this._onMediaPlane()) {
+            for (const id of [webrtcState.videoTransportId, webrtcState.audioTransportId].filter(Boolean)) {
+                webrtcSFU.tagPlainTransport(roomId, id, { mediaStartedAt: cutoverAt })
+                    .catch((e) => console.warn(`[VOD] stream ${streamId}: start time not written to the media plane: ${e.message}`));
+            }
+        }
         rec.sources = { video: videoProducer, audio: audioProducer };
         rec.webrtcState = webrtcState;
         this._partStarted(stream, rec);
@@ -702,6 +770,110 @@ class StreamRecorder {
         return rec;
     }
 
+    /**
+     * Is LIVE_MEDIA_PLANE on (docs/media-plane.md)? Its client is already loaded by webrtc-sfu.js, so off this is main's
+     * path exactly; a client that cannot load counts as off, as an OpenRestream lookup that fails counts as "not elsewhere".
+     */
+    _onMediaPlane() {
+        try { return require('../media-plane/client').enabled(); } catch { return false; }
+    }
+
+    /** A stream on the plane attached now, which is from before step 2 (asked only with the switch on). */
+    _planeCannotRecord(roomId) {
+        const sfu = require('./webrtc-sfu');
+        return !!sfu.worker?.attached && !sfu.onLocal?.(roomId) && !this._planeRecords(roomId);
+    }
+
+    /** Does the media plane attached now carry plain RTP (step 2), so a WebRTC recording lives in it? */
+    _planeRecords(roomId) {
+        try {
+            const sfu = require('./webrtc-sfu'), worker = sfu.worker;
+            return !!(worker && worker.attached && Array.isArray(worker.can) && worker.can.includes('plain')) && !sfu.onLocal?.(roomId);
+        } catch { return false; }
+    }
+
+    /**
+     * After Live (re)attaches to a media plane (webrtc-sfu.js _adoptPlane): the recordings the plane still sends to
+     * Media are this process's again, in the same VOD and part, so the replay has no seam and the reconcile finds the
+     * stream recording (no second VOD). Per stream the newest part still sending is kept. A part that never began
+     * sending (Live stopped in the middle of its start) is dropped, as a failed start is; any other part, or one whose
+     * stream is no longer live, is finished.
+     * @param {Array<{ roomId, transport, consumer, streamId, vodId, part, mode, kind, mediaStartedAt }>} carried
+     */
+    async adoptPlaneRecordings(carried = []) {
+        const { readOnce, askAgain } = require('../media-plane/ask-again');
+        const parts = new Map();
+        for (const c of carried) {
+            if (!c.vodId || !Number(c.streamId)) { try { c.transport.close(); } catch { /* gone */ } continue; }
+            let p = parts.get(c.vodId);
+            if (!p) {
+                p = { streamId: Number(c.streamId), began: !!c.mediaStartedAt, sending: false, rec: {
+                    vodId: c.vodId, protocol: c.protocol || 'webrtc', endpoint: {}, mode: c.mode || 'vod', clipsOnly: c.mode === 'clips',
+                    startedAt: Number(c.startedAt) || Date.now(), part: Number(c.part) || 1, why: c.why || null, baseTitle: c.baseTitle || null,
+                    type: 'rtp', webrtcState: { roomId: c.roomId, videoTransportId: null, audioTransportId: null }, _cancel: false,
+                    mediaStartedAt: Number(c.mediaStartedAt) || null, audioOnly: !!c.audioOnly, audioSettled: true,
+                    videoProducerId: null, audioProducerId: null, sources: { video: null, audio: null },
+                } };
+                parts.set(c.vodId, p);
+            }
+            const kind = c.kind === 'audio' ? 'audio' : 'video';
+            p.rec.webrtcState[`${kind}TransportId`] = c.transport.id;
+            const consumer = c.consumer;
+            if (!consumer || consumer.closed || consumer.paused) continue;
+            p.sending = p.began = true;
+            p.rec[`${kind}ProducerId`] = consumer.producerId;
+            const entry = require('./webrtc-sfu').rooms.get(c.roomId)?.producers.get(consumer.producerId);
+            p.rec.sources[kind] = { id: consumer.producerId, peerId: entry?.peerId, transportId: entry?.transportId, state: 'sending' };
+            // Without its evidence a carried source never read as healthy: the producer watch took a healthy recording
+            // for one that lost its track, and a second track on the same transport started a needless part.
+            require('./webrtc-sfu').adoptSourceEvidence(c.roomId, p.rec.sources[kind]);
+        }
+        const keep = new Map();   // streamId → the part that goes on
+        for (const p of parts.values()) {
+            const best = keep.get(p.streamId);
+            const at = (x) => x.rec.mediaStartedAt || x.rec.startedAt;
+            if (p.sending && (!best || at(p) > at(best))) keep.set(p.streamId, p);
+        }
+        for (const p of parts.values()) {
+            const { streamId, rec } = p;
+            const had = this.activeRecordings.get(streamId);
+            if (had && had.vodId === rec.vodId) {   // attached again, same process: the sources as the plane has them now
+                had.webrtcState = rec.webrtcState;
+                had.sources = rec.sources;
+                continue;
+            }
+            const read = () => db.getStreamById(streamId);
+            const answer = keep.get(streamId) === p && !had ? await readOnce(read) : { value: null };
+            // A failed read is no answer: the part that sends goes on as the stream's recording (no second VOD, the Clip
+            // button works), and is finished only if the database, asked again, says the stream ended meanwhile.
+            const unsure = 'error' in answer, stream = answer.value;
+            // A recording this process started meanwhile (the read above yields) is the newer one: it wins.
+            if ((unsure || (stream && Number(stream.is_live) === 1)) && !this.activeRecordings.has(streamId)) {
+                if (!rec.mediaStartedAt) rec.mediaStartedAt = rec.startedAt;
+                this.activeRecordings.set(streamId, rec);
+                this._installProducerWatch();
+                this._watchForSending(streamId, rec);
+                console.log(`[VOD] Recording of stream ${streamId} carried on by the media plane (vod ${rec.vodId}, part ${rec.part})`);
+                if (unsure) {
+                    const current = () => this.activeRecordings.get(streamId) === rec;
+                    askAgain(read, { label: `[VOD] Recording of stream ${streamId}`, firstError: answer.error, stillAsking: current })
+                        .then((again) => {
+                            if (!again || !current() || Number(again.value?.is_live) === 1) return;
+                            console.log(`[VOD] Stream ${streamId} ended while Live was away: its recording is finished (vod ${rec.vodId})`);
+                            this.stopRecording(streamId);
+                        })
+                        .catch((err) => console.warn(`[VOD] Stream ${streamId}: attach check failed:`, err && err.message));
+                }
+            } else if (p.began) {
+                this._finishPart(streamId, rec);
+            } else {
+                this._closePlainConsumers(rec.webrtcState);
+                await media.ingestRtpStop(rec.vodId).catch(() => {});
+                await this._abort(streamId, rec);
+            }
+        }
+    }
+
     /** Does another service record this stream (OpenRestream owns its ingest)? */
     async _recordedElsewhere(streamId) {
         try { return await require('../openre/mirror').ownsStream(streamId); } catch { return false; }
@@ -764,6 +936,55 @@ class StreamRecorder {
             if (this._produceStarts.get(streamId) === claim) this._produceStarts.delete(streamId);
         }
     }
+    /**
+     * The JSMPEG relay saw the first picture or sound of a publisher request (first-media.jsmpegRequestNotifier): record
+     * the key's live stream from now, in its slot's recording mode. Before, only opening the endpoint page started it.
+     * Waits JSMPEG_SETTLE_MS first, so sound sent to the audio port alongside the picture is in the recording. Never rejects.
+     * Every answer about the mode goes to the relay (recordingObserved), which keeps bytes for the recording only while
+     * it is on; the mode is asked again after the wait, so turning recording off meanwhile starts nothing.
+     */
+    async startOnJsmpegMedia(streamKey) {
+        if (!streamKey || this._jsmpegStarts.has(streamKey)) return;
+        this._jsmpegStarts.add(streamKey);
+        try {
+            const relay = require('./jsmpeg-relay');
+            const id = await require('./first-media').jsmpegStreamIdForKey(streamKey, { live: true });
+            if (!id || this.activeRecordings.has(id) || this._startClaims.has(id)) return;
+            const modeNow = async () => {
+                const askedAt = Date.now();
+                const stream = await db.getStreamById(id);
+                const mode = !stream || Number(stream.is_live) !== 1 || stream.protocol !== 'jsmpeg' ? null : await db.resolveStreamRecordingMode(stream);
+                relay.recordingObserved(streamKey, mode != null && mode !== 'none', askedAt);
+                return mode;
+            };
+            if ((await modeNow() || 'none') === 'none') return;
+            await new Promise((resolve) => { const t = setTimeout(resolve, StreamRecorder.JSMPEG_SETTLE_MS); if (t.unref) t.unref(); });
+            if (this.activeRecordings.has(id)) return;
+            const mode = await modeNow();
+            if (!mode || mode === 'none' || this.activeRecordings.has(id)) return;
+            await this.startRecording(id, 'jsmpeg', { streamKey }, { mode, stillWanted: () => !!relay.recordingSources(streamKey) });
+        } catch (e) {
+            console.warn('[VOD] JSMPEG start on first media failed:', e.message);
+        } finally {
+            this._jsmpegStarts.delete(streamKey);
+        }
+    }
+
+    /**
+     * Whether the key's live JSMPEG stream records now (its recording mode is not 'none'): the relay asks at each
+     * publisher request, before reading its first byte. False when there is no such stream or it cannot be read.
+     */
+    async jsmpegRecordingWanted(streamKey) {
+        try {
+            const id = await require('./first-media').jsmpegStreamIdForKey(streamKey, { live: true });
+            const stream = id ? await db.getStreamById(id) : null;
+            if (!stream || Number(stream.is_live) !== 1 || stream.protocol !== 'jsmpeg') return false;
+            return await db.resolveStreamRecordingMode(stream) !== 'none';
+        } catch {
+            return false;
+        }
+    }
+
     isFinalizingStream(streamId) { return !this.activeRecordings.has(streamId) && this._finalizing.has(streamId); }
 
     /**
@@ -781,6 +1002,11 @@ class StreamRecorder {
         this._stopWatching(rec);
         rec._cancel = true;
         this.activeRecordings.delete(streamId);
+        this._finishPart(streamId, rec, stoppedAt);
+    }
+
+    /** A part that is no longer the stream's recording: its consumers close, and Media finishes it (or drops a clips-only one). */
+    _finishPart(streamId, rec, stoppedAt = Date.now()) {
         let finalizing = this._finalizing.get(streamId);
         if (!finalizing) this._finalizing.set(streamId, finalizing = new Set());
         finalizing.add(rec);
@@ -788,7 +1014,11 @@ class StreamRecorder {
             this._closePlainConsumers(rec.webrtcState);
             if (!rec.vodId) return;
             if (rec.type === 'external') return;   // its owner finalizes it; verified history is imported separately
-            if (rec.mediaStartedAt && !rec.clipsOnly) require('./stream-history').partEnded(streamId, rec.vodId, stoppedAt).catch(() => {});
+            if (rec.mediaStartedAt && !rec.clipsOnly) {
+                require('./stream-history').partEnded(streamId, rec.vodId, stoppedAt).catch(() => {});
+                // The part's stills become the recording's hover pictures in Media (off unless LIVE_STILLS_TO_MEDIA=1; never waited on).
+                try { require('./stills-to-media').partEnded(streamId, rec.vodId, { endedAt: stoppedAt }); } catch { /* never breaks the stop */ }
+            }
             if (rec.type === 'rtp') {
                 await media.ingestRtpStop(rec.vodId).catch((e) => console.warn(`[VOD] rtp stop failed (vod ${rec.vodId}):`, e.message));
             } else if (rec.type === 'chunks') {
@@ -825,8 +1055,22 @@ class StreamRecorder {
     }
 
     /**
+     * Does this stream still have a source to record? The room keeps its state for the resume
+     * grace, but with the producer gone there is no media: a new part would only fail after the
+     * wait and leave the owner another empty part (production, 12-18: stream 3445 healed at
+     * 08:52, 08:53 and 08:55, every attempt ending in "recording not started").
+     */
+    _hasLiveProducer(streamId) {
+        try {
+            const sfu = require('./webrtc-sfu');
+            if (typeof sfu.hasProducers !== 'function') return true;
+            return !!sfu.hasProducers('stream-' + streamId);
+        } catch { return true; }
+    }
+
+    /**
      * Heal recordings for live streams that should be recording but aren't (server
-     * restart / Media restart). RTMP re-points Media at the still-connected publisher;
+     * restart / Media restart). RTMP and JSMPEG re-point Media at the still-connected publisher;
      * WebRTC re-creates PlainRTP consumers via a fresh rtp ingest.
      */
     async reconcileLiveRecordings() {
@@ -839,6 +1083,7 @@ class StreamRecorder {
             if (this.isActivelyRecording(sid) || this._produceStarts.has(sid)) continue;
 
             let mode = 'none';
+            const modeAskedAt = Date.now();
             try { mode = await db.resolveStreamRecordingMode(stream); } catch { /* */ }
             if (mode === 'none') continue;
             if (now - (this._healAttempts.get(sid) || 0) < 60000) continue;
@@ -846,6 +1091,10 @@ class StreamRecorder {
             const proto = stream.protocol;
             if (await this._recordedElsewhere(sid)) continue;
             if (WEBRTC_PROTOCOLS.has(proto)) {
+                // A part needs media. The RTMP branch below checks that its publisher is still
+                // there; the WebRTC branch must check the same, or a stream whose broadcaster is
+                // gone grows a new (empty) part on every heal.
+                if (!this._hasLiveProducer(sid)) continue;
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing recording for live ${proto} stream ${sid} (mode: ${mode})`);
                 try { await this.startRecording(sid, proto, {}, { mode }); }
@@ -869,6 +1118,16 @@ class StreamRecorder {
                 console.log(`[VOD] Auto-healing RTMP recording for live stream ${sid} (mode: ${mode})`);
                 try { await this.startRecording(sid, 'rtmp', { streamKey }, { mode, stillWanted }); }
                 catch (e) { console.warn(`[VOD] heal failed for stream ${sid}:`, e.message); }
+            } else if (proto === 'jsmpeg') {
+                const relay = require('./jsmpeg-relay');
+                let streamKey = stream.managed_stream_key;
+                if (!streamKey) { try { streamKey = (await db.getUserById(stream.user_id))?.stream_key; } catch { /* */ } }
+                if (!streamKey || !relay.recordingSources(streamKey)) continue;   // no publisher sending right now
+                relay.recordingObserved(streamKey, true, modeAskedAt);
+                this._healAttempts.set(sid, now);
+                console.log(`[VOD] Auto-healing JSMPEG recording for live stream ${sid} (mode: ${mode})`);
+                try { await this.startRecording(sid, 'jsmpeg', { streamKey }, { mode, stillWanted: () => !!relay.recordingSources(streamKey) }); }
+                catch (e) { console.warn(`[VOD] heal failed for stream ${sid}:`, e.message); }
             }
         }
 
@@ -889,7 +1148,7 @@ class StreamRecorder {
     async checkActiveRecordings({ now = Date.now(), minAgeMs = 30000 } = {}) {
         const resumed = [];
         for (const [sid, rec] of Array.from(this.activeRecordings)) {
-            if (!rec || !rec.vodId || rec._cancel || (rec.type !== 'rtmp' && rec.type !== 'rtp')) continue;
+            if (!rec || !rec.vodId || rec._cancel || (rec.type !== 'rtmp' && rec.type !== 'mpegts' && rec.type !== 'rtp')) continue;
             if (now - (Number(rec.startedAt) || now) < minAgeMs) continue;
             let status = null;
             try { status = await media.ingestStatus(rec.vodId); } catch { continue; }
@@ -898,6 +1157,9 @@ class StreamRecorder {
             console.warn(`[VOD] Media is no longer recording stream ${sid} (vod ${rec.vodId}${status.row_recording ? ', left recording by a restart' : ''}): finishing that part and resuming in a new one`);
             this._closePlainConsumers(rec.webrtcState);
             this.activeRecordings.delete(sid);
+            if (rec.mediaStartedAt && !rec.clipsOnly) {
+                try { require('./stills-to-media').partEnded(sid, rec.vodId); } catch { /* never breaks the heal */ }
+            }
             if (status.row_recording) media.finalizeVod(rec.vodId).catch(() => { /* Media's own sweep finalizes it */ });
             this._healAttempts.delete(sid);
             resumed.push(sid);
@@ -906,12 +1168,19 @@ class StreamRecorder {
         return resumed;
     }
 
-    /** Called by the Media webhook when a vod finishes/fails so state can't go stale. */
-    onVodSettled(vodId) {
+    /**
+     * Called by the Media webhook when a vod finishes/fails so state can't go stale. A part Media finished while it was
+     * still active here ends here (the twin of checkActiveRecordings, whichever notices first): a ready one hands its
+     * stills over the same way, before the next part's first still deletes them.
+     */
+    onVodSettled(vodId, { ready = false } = {}) {
         for (const [sid, rec] of this.activeRecordings) {
             if (rec.vodId === vodId) {
                 this._closePlainConsumers(rec.webrtcState);
                 this.activeRecordings.delete(sid);
+                if (ready && rec.type !== 'external' && rec.mediaStartedAt && !rec.clipsOnly) {
+                    try { require('./stills-to-media').partEnded(sid, rec.vodId); } catch { /* never breaks the event */ }
+                }
                 break;
             }
         }
@@ -920,7 +1189,14 @@ class StreamRecorder {
     stopAll() {
         this._startClaims.clear();
         this._produceStarts.clear();
-        for (const [streamId] of this.activeRecordings) {
+        const plane = this._onMediaPlane();
+        for (const [streamId, rec] of this.activeRecordings) {
+            // A media plane goes on sending this part to Media while Live restarts; the next Live takes it back.
+            if (plane && rec.type === 'rtp' && rec.webrtcState && this._planeRecords(rec.webrtcState.roomId) && rec.mediaStartedAt && !rec._rolling) {
+                this._stopWatching(rec);
+                this.activeRecordings.delete(streamId);
+                continue;
+            }
             this.stopRecording(streamId);
         }
     }

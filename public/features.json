@@ -7,15 +7,17 @@
     },
     "chatUI": {
       "deps": ["chatAiMark"],
-      "_comment": "The chat UI: the socket, the messages, the panels. Only the pages that have chat ask for it (the routes below name it); the part of chat every page needs is public/js/chat-core.js. A channel page (/@, /stream/) loads it on the channel's first initChat (a stub), after the channel has drawn: 673 KB of chat compiled before the first picture made a phone's largest paint wait (12-15); its stylesheets are the channel's, so the panel is styled from the first paint.",
+      "_comment": "The chat UI: the socket, the messages, the panels. Only the pages that have chat ask for it (the routes below name it); the part of chat every page needs is public/js/chat-core.js. A channel page (/@, /stream/) loads it on the channel's first initChat (a stub), after the channel has drawn: 673 KB of chat compiled before the first picture made a phone's largest paint wait (12-15); its stylesheets are the channel's, so the panel is styled from the first paint. The shared box's look (/shared/ov-composer.css) is here too: the runtime runs the scripts only once their stylesheets have loaded, so the box is styled when composer.js mounts it (Ask 23, 12-23: added by ov-composer.js itself, it came after the mount and the box showed bare native buttons, twice its height, for about a second). A channel page, which runs chat later (soon), prefetches it with chat's scripts, so it is in the cache when chat starts.",
       "css": [
         "/css/chat-shared.css",
-        "/css/i18n-star.css"
+        "/css/i18n-star.css",
+        "/shared/ov-composer.css"
       ],
       "js": [
         "/js/chat-shared.js",
         "/shared/ov-composer.js",
         "/js/composer.js",
+        "/js/deploy-news.js",
         "/js/chat.js"
       ],
       "stubs": [
@@ -60,8 +62,9 @@
         "/shared/kit-web.js",
         "/js/ov-rail.js",
         "/js/ov-live-realtime.js",
-        "/js/card-preview.js",
+        "/js/card-preview-live.js",
         "/js/home-hero-copy.js",
+        "/js/home-fold.js",
         "/js/app-home.js",
         "/js/ov-odometer.js",
         "/js/ov-density.js",
@@ -83,7 +86,7 @@
       ]
     },
     "homeFeedGlimpse": {
-      "js": ["/shared/ov-home.js"]
+      "js": ["/shared/ov-home.js", "/js/home-feed-layout.js"]
     },
     "feeds": {
       "css": [
@@ -91,6 +94,7 @@
       ],
       "js": [
         "/shared/kit-web.js",
+        "/js/card-preview-live.js",
         "/js/content-feed.js"
       ]
     },
@@ -125,7 +129,10 @@
         "/js/ov-mini-player.js",
         "/js/ov-playback-life.js",
         "/js/dvr-time.js",
+        "/shared/ov-stream-player.js",
         "/js/stream-player.js",
+        "/js/stream-offers.js",
+        "/js/clip-editor.js",
         "/js/dvr-markers.js",
         "/shared/ov-float.js",
         "/js/stream-pip.js"
@@ -193,7 +200,7 @@
         "/js/channel-socials.js",
         "/js/channel-chat-resize.js",
         "/js/channel-support.js",
-        "/js/card-preview.js",
+        "/js/card-preview-live.js",
         "/shared/ov-tabs.js",
         "/js/app-channel.js",
         "/js/viewer-deck.js",
@@ -205,6 +212,7 @@
       "stubs": [
         "editAboutFromTab",
         "loadMoreChannelAgents",
+        "setChannelClipMode",
         "switchChannelTab",
         "toggleChannelChat",
         "toggleMobileChat"
@@ -237,6 +245,15 @@
         "vcDockCycleSize",
         "vcOpenFullCall",
         "vcToggleDockSettings"
+      ]
+    },
+    "chatWindow": {
+      "css": [
+        "/css/features/chat-window.css"
+      ],
+      "js": [
+        "/shared/ov-chat-embed.js",
+        "/js/chat-window.js"
       ]
     },
     "chatpage": {
@@ -282,6 +299,23 @@
         "/js/home-tour.js"
       ]
     },
+    "homeRest": {
+      "js": ["/js/home-rest.js"]
+    },
+    "tv": {
+      "css": [
+        "/css/tv.css"
+      ],
+      "js": [
+        "/js/tv-nav.js",
+        "/js/tv-handoff.js"
+      ]
+    },
+    "tv-qr": {
+      "js": [
+        "/shared/ov-qr.js"
+      ]
+    },
     "guide": {
       "css": [
         "/css/ov-guide.css",
@@ -289,6 +323,7 @@
       ],
       "js": [
         "/js/ov-guide.js",
+        "/js/restream-link-proof.js",
         "/js/guides-live.js"
       ],
       "stubs": [
@@ -340,7 +375,8 @@
       "css": [
         "/shared/kit.css",
         "/css/features/broadcast.css",
-        "/css/broadcast.css"
+        "/css/broadcast.css",
+        "/css/features/page-there.css"
       ],
       "deps": [
         "money",
@@ -356,7 +392,7 @@
         "/js/broadcast-media-setup.js",
         "/shared/ov-capture.js",
         "/js/broadcast-devices.js",
-        "/js/call.js", "/js/restream-issue.js", "/js/broadcast-workspace.js", "/js/broadcast-events.js",
+        "/js/call.js", "/js/restream-issue.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
         "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",
@@ -377,6 +413,9 @@
       ]
     },
     "money": {
+      "css": [
+        "/css/features/money.css"
+      ],
       "js": [
         "/js/vibes.js",
         "/js/opencoins.js"
@@ -420,6 +459,7 @@
         "onOfflineTypeChange",
         "openDashObsOverlay",
         "regenerateDashStreamKey",
+        "removeAiClipsAlreadyMade",
         "saveAiDerivationSetting",
         "saveRecordingVisibility",
         "saveBotEmbedSetting",
@@ -451,11 +491,20 @@
         "/shared/kit.css"
       ],
       "js": [
+        "/shared/kit.js",
         "/js/recap.js"
       ]
     },
     "updates": {
       "fragment": "updates"
+    },
+    "channelList": {
+      "css": [
+        "/css/features/channel-list.css"
+      ],
+      "js": [
+        "/js/channel-list.js"
+      ]
     },
     "glossary": {
       "fragment": "glossary",
@@ -639,7 +688,13 @@
       ]
     },
     {
-      "path": "^/@",
+      "path": "^/@[A-Za-z0-9_]+\\?(?:[^#]*&)?section=(?:videos|clips|clips-taken|pastes)(?:[&#]|$)",
+      "features": [
+        "channelList"
+      ]
+    },
+    {
+      "path": "^/@(?![A-Za-z0-9_]+\\?(?:[^#]*&)?section=(?:videos|clips|clips-taken|pastes)(?:[&#]|$))",
       "features": [
         "channel"
       ],

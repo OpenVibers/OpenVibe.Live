@@ -19,41 +19,28 @@
  * category-3 clip is blocked even when it is not AI-made. People's own clips stay theirs otherwise.
  */
 const media = require('../media-client');
+// The rule itself lives in one reviewed place, openvibe-shared/text-policy, whose `live` profile is this file's rule as
+// it stood at bfd75d01 (word for word). Change it there, as a policy decision, never here.
+const policy = require('openvibe-shared/text-policy');
+const live = policy.profile('live');
 
 // What a scene shows, not what someone talks about in passing: sex acts and pornography. Nudity and body words
 // are not in it (a nude body is not a sex act).
-const EXPLICIT = /\b(?:sexual(?:ly)?\s+(?:acts?|activity|intercourse)|sex\s+acts?|having\s+sex|(?:pornographic|sexually\s+explicit|explicit\s+adult)\s+(?:content|material|footage|scenes?|imagery|videos?|acts?)|adult\s+(?:films?|videos?)|porn(?:o|ography|ographic)?|masturbat\w*|intercourse|oral\s+sex|penetrat\w*)\b/i;
+const EXPLICIT = live.SEX;
 
 // The hard line that nudity being art never moves: a child and a bare body in the same text. Not a judgement of the
 // words alone ("kids in swimsuits at the beach" is not this); a child together with nudity or genitals is treated as
 // sexual content involving a minor, so the moment is never picked and the clip is quarantined for the operator.
-const MINOR = /\b(?:child(?:ren)?|kids?|minors?|teen(?:age(?:rs?)?|s)?|toddlers?|bab(?:y|ies)|infants?|boys?|girls?|underage)\b/i;
-const NUDE = /\b(?:naked|nude|nudity|undress(?:ed|ing)?|topless|bottomless|genital(?:s|ia)?|penis(?:es)?|vaginas?|vulvas?|breasts?|nipples?)\b/i;
-const minorNude = (t) => MINOR.test(t) && NUDE.test(t);
+const MINOR = live.MINOR;
+const NUDE = live.NUDE;
 
-const CATEGORIES = Object.freeze(['fine', 'sex_acts', 'minor_sexual']);
-const PLAIN = Object.freeze({
-    fine: 'Fine — OK to show, including nudity',
-    sex_acts: 'Sex acts or porn — never public; kept for its owner',
-    minor_sexual: 'Sexual content involving a minor — always blocked and reported to the operator',
-});
-const ACTION = Object.freeze({ fine: 'allow', sex_acts: 'hide', minor_sexual: 'quarantine_and_report' });
+const { CATEGORIES, PLAIN, ACTION } = policy;
 
-/** Sort one or more AI texts into exactly one category. */
-function classifyText(...texts) {
-    const all = texts.filter((t) => t != null).map(String).join('\n').trim();
-    if (!all) return { category: 'fine', reason: 'there is no text to judge' };
-    if (minorNude(all)) return { category: 'minor_sexual', reason: 'the text puts a child together with nudity' };
-    if (EXPLICIT.test(all)) return { category: 'sex_acts', reason: 'the text describes sex acts or pornography' };
-    if (MINOR.test(all)) return { category: 'fine', reason: 'a child is mentioned without nudity or a sex act' };
-    if (NUDE.test(all)) return { category: 'fine', reason: 'the text describes nudity, which is allowed' };
-    return { category: 'fine', reason: 'the text describes neither sex acts nor a child with nudity' };
-}
+/** Sort one or more AI texts into exactly one category: `fine`, `sex_acts` or `minor_sexual`. */
+const classifyText = live.classifyText;
 
 /** True when any of the texts is sex_acts or minor_sexual. Kept for every caller that only needs the gate. */
-function isExplicit(...texts) {
-    return classifyText(...texts).category !== 'fine';
-}
+const isExplicit = live.isExplicit;
 
 /**
  * After a clip's AI overview is stored: a clip whose overview is sex_acts or minor_sexual is made private and

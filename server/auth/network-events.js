@@ -10,6 +10,7 @@
  *   token_valid_after  the person's older tokens are refused (./revocations.js)
  *   updated            the person's profile, role and ban (./subject-projection.js, WS-B task 2)
  *   follow.created/.deleted  Live's follows table as a projection of Network's graph (../social/network-follows.js)
+ *   ai_training.changed  the person's "Use my public posts for AI training" switch (./ai-training.js; their pages)
  *   account.export_requested / account.deleted  the person's export part goes to Network, or their Live rows are
  *                      erased and the erasure confirmed (./account-data.js, ADR-033), once per export or deletion
  *
@@ -34,6 +35,11 @@ function secret() { return process.env.LIVE_EVENTS_SECRET || process.env.MEDIA_E
 async function apply(ev) {
     if (!ev || !EVENT_ID_RE.test(String(ev.event_id || ''))) return 'ignored:envelope';
     if (ev.event_type === 'network.account.export_requested' || ev.event_type === 'network.account.deleted') return ev.source === 'network' ? await require('./account-data').apply(ev) : 'ignored:source';
+    if (ev.event_type === 'network.ai_training.changed') {
+        if (ev.source !== 'network') return 'ignored:source';
+        const out = require('./ai-training').onEvent(ev);
+        return out === 'applied' ? 'updated' : out === 'stale' ? 'stale' : out === 'off' ? 'ignored:off' : 'ignored:payload';
+    }
     const follow = ev.event_type === 'network.follow.created' || ev.event_type === 'network.follow.deleted';
     if (ev.event_type !== 'network.user.token_valid_after' && ev.event_type !== 'network.user.updated' && !follow) return 'ignored:type';
     if (ev.source !== 'network') return 'ignored:source';

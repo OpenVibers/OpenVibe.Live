@@ -52,4 +52,7 @@ function publicOk(text) {
     return !RULES.some((re) => re.test(s));
 }
 
-module.exports = { publicOk, NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT, HANDLE_EXPLICIT };
+const activityContract = require('../../public/js/home-hero-copy');
+const cleanActivities = (input) => activityContract.cleanActivities(input, publicOk);
+
+module.exports = { publicOk, cleanActivities, NO_FREE, MINOR_SKIN, CRUDE, MASH, TEST_ACCOUNT, PROBE_ACCOUNT, HANDLE_EXPLICIT };

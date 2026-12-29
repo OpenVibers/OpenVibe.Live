@@ -58,6 +58,10 @@ const PLATFORMS = {
     },
 };
 
+// Asked for only when the person switches on keeping a field there (server/profiles-elsewhere): a link made without
+// them keeps restreaming as before. Twitch: title and category (Modify Channel Information), description (Update User).
+const EXTRA_SCOPES = { twitch: ['channel:manage:broadcast', 'user:edit'], youtube: [], kick: ['channel:write'] };
+
 function isValidPlatform(p) {
     return Object.prototype.hasOwnProperty.call(PLATFORMS, p);
 }
@@ -112,7 +116,7 @@ function verifyState(token) {
  * Returns { url, stateToken } — stateToken must be stored in a short-lived
  * signed cookie and validated on callback.
  */
-async function buildAuthorize(platform, { userId, managedStreamId }) {
+async function buildAuthorize(platform, { userId, managedStreamId, extraScopes = [] }) {
     const p = PLATFORMS[platform];
     const cfg = await getClientConfig(platform);
     if (!cfg.configured) throw new Error(`${p.name} OAuth is not configured (missing client id/secret in admin settings)`);
@@ -124,7 +128,7 @@ async function buildAuthorize(platform, { userId, managedStreamId }) {
         client_id: cfg.clientId,
         redirect_uri: cfg.redirectUri,
         response_type: 'code',
-        scope: p.scopes.join(' '),
+        scope: [...new Set([...p.scopes, ...extraScopes.filter(x => (EXTRA_SCOPES[platform] || []).includes(x))])].join(' '),
         state: nonce,
     });
     if (p.extraAuthParams) for (const [k, v] of Object.entries(p.extraAuthParams)) params.set(k, v);
@@ -212,6 +216,20 @@ function apiError(url, status, statusText, json, text) {
 
 async function getJson(url, headers) {
     const res = await fetch(url, { headers: { 'Accept': 'application/json', ...headers } });
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : {}; } catch { /* */ }
+    if (!res.ok) throw apiError(url, res.status, res.statusText, json, text);
+    return json || {};
+}
+
+/** A JSON write (PATCH, PUT) with the same errors as getJson. */
+async function sendJson(method, url, headers, body) {
+    const res = await fetch(url, {
+        method,
+        headers: { 'Accept': 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
     const text = await res.text();
     let json = null;
     try { json = text ? JSON.parse(text) : {}; } catch { /* */ }
@@ -626,6 +644,7 @@ async function youtubeGoLive(token, title, connection) {
 
 module.exports = {
     PLATFORMS,
+    EXTRA_SCOPES,
     isValidPlatform,
     getClientConfig,
     redirectUri,
@@ -641,4 +660,7 @@ module.exports = {
     resolveIngestForConnection,
     ytQuotaNote,
     ytQuotaPressure,
+    YT_QUOTA_HARD,
+    getJson,
+    sendJson,
 };

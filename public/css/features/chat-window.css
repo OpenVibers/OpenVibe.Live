@@ -1,0 +1,33 @@
+/* The floating Global Chat window when OpenVibe.Chat is in it (public/js/chat-window.js): the chat has its own title, so
+   the window's bar is only something to hold it by, and the two buttons. */
+.floating-chat-widget.is-chat-app { width: 400px; height: min(620px, calc(100vh - 120px)); border-radius: 16px; }
+.floating-chat-widget.is-chat-app .fcw-header { position: relative; min-height: 28px; padding: 0 6px 0 14px; background: transparent; border-bottom: 0; }
+.floating-chat-widget.is-chat-ready .fcw-header > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.floating-chat-widget.is-chat-ready .fcw-header::before { content: ''; position: absolute; left: 50%; top: 50%; width: 40px; height: 4px; margin: -2px 0 0 -20px; border-radius: 999px; background: var(--border, rgba(127, 127, 127, 0.35)); transition: background 0.2s, width 0.2s, margin 0.2s; }
+.floating-chat-widget.is-chat-ready .fcw-header:hover::before { width: 56px; margin-left: -28px; background: var(--text-muted, #888); }
+.floating-chat-widget.is-chat-app .fcw-header-btns { margin-left: auto; }
+.floating-chat-widget.is-chat-app .fcw-body > :not(.fcw-app) { display: none; }
+.floating-chat-widget.is-chat-app .fcw-app { flex: 1; min-height: 0; display: flex; }
+/* While the window is moved or resized the frame must not take the mouse. */
+.floating-chat-widget.is-moving .fcw-app { pointer-events: none; }
+html:not([data-ov-motion="off"]) .floating-chat-widget.is-chat-app { animation: fcw-open 0.28s cubic-bezier(0.2, 1, 0.3, 1); transform-origin: 100% 100%; }
+@keyframes fcw-open { from { opacity: 0; transform: translateY(calc(14px * var(--ov-move, 1))) scale(calc(1 - 0.03 * var(--ov-move, 1))); } }
+@media (max-width: 600px) {
+    .floating-chat-widget.is-chat-app { inset: auto 0 0 0 !important; width: 100% !important; max-width: none; height: min(78dvh, 640px) !important; max-height: none; border-radius: 18px 18px 0 0; }
+    .floating-chat-widget.is-chat-app .fcw-header { min-height: 44px; }
+    .floating-chat-widget.is-chat-app .fcw-header-btns button { min-width: 44px; min-height: 44px; }
+    .floating-chat-widget.is-chat-app .fcw-resize-handle { display: none; }
+}
+/* A phone held sideways, or any low screen (the owner, 12-28: "This interface is terrible on mobile."): the window was 200 px high
+   and half under the navbar. It stands beside the page now, over everything, its whole height for the chat; what closes it
+   hangs on its edge and takes none of it. */
+@media (max-height: 500px) and (min-width: 601px) {
+    .floating-chat-widget.is-chat-app { inset: 0 0 auto auto !important; width: min(440px, 54vw) !important; max-width: none; min-height: 0; height: var(--fcw-vh, 100dvh) !important; max-height: none; z-index: 10030;
+        padding-right: env(safe-area-inset-right, 0px); border-width: 0 0 0 1px; border-radius: 16px 0 0 16px; overflow: visible; transform-origin: 100% 50%; }
+    .floating-chat-widget.is-chat-app .fcw-body { border-radius: 15px 0 0 15px; overflow: hidden; }
+    .floating-chat-widget.is-chat-app .fcw-header { position: absolute; left: -47px; top: 8px; width: 47px; min-height: 48px; padding: 1px; justify-content: center; cursor: default;
+        border: 1px solid var(--border, #333); border-right: 0; border-radius: 14px 0 0 14px; background: var(--bg-primary, #0f0f1a); }
+    .floating-chat-widget.is-chat-app .fcw-header::before, .floating-chat-widget.is-chat-app .fcw-header > span, .floating-chat-widget.is-chat-app .fcw-header-btns button:not(:last-child), .floating-chat-widget.is-chat-app .fcw-resize-handle { display: none; }
+    .floating-chat-widget.is-chat-app .fcw-header-btns { margin: 0; }
+    .floating-chat-widget.is-chat-app .fcw-header-btns button { min-width: 44px; min-height: 44px; }
+}

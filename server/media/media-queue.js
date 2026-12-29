@@ -16,6 +16,18 @@ async function assertFetchableUrl(url) {
     }
 }
 
+// A failure report's text without a trailing "Refunded." (any case, any whitespace round it). Linear in the text's
+// length: the text comes from a channel manager's request body (up to 1 MiB), and a backtracking pattern such as
+// /\s*Refunded\.\s*$/ takes quadratic time on a long run of spaces, holding the event loop for everyone.
+const REFUNDED_SUFFIX = 'refunded.';
+function withoutRefundedSuffix(message) {
+    let text = String(message || '').trimEnd();
+    if (text.length >= REFUNDED_SUFFIX.length && text.slice(-REFUNDED_SUFFIX.length).toLowerCase() === REFUNDED_SUFFIX) {
+        text = text.slice(0, -REFUNDED_SUFFIX.length).trimEnd();
+    }
+    return text || 'Playback failed';
+}
+
 const DEFAULTS = {
     enabled: 1,
     request_cost: 25,
@@ -38,6 +50,9 @@ const DEFAULTS = {
     allow_live: 0,
     download_mode: 'stream',  // 'stream' = extract URL, 'download' = download file to disk
 };
+
+// The error an OpenCoins charge with no answer leaves on its request (addRequest, reconcileCharges); refund() reads it.
+const OPENCOINS_UNCONFIRMED = 'The OpenCoins charge could not be confirmed';
 
 const DIRECT_AUDIO_EXT = /\.(mp3|wav|ogg|m4a|aac|flac)(\?.*)?$/i;
 const DIRECT_VIDEO_EXT = /\.(mp4|webm|ogv|mov|m4v)(\?.*)?$/i;
@@ -201,13 +216,19 @@ class MediaQueue {
      * 'charging' row left by a crash). The viewer was told it failed, so the request stays failed
      * and the coins must end where they started: charge again with the same key (a replay if the
      * first one landed, a new debit if it did not), then refund it (`live:media_refund:<id>`, also
-     * keyed). A 409 on the re-charge means nothing was ever taken. Anything still unanswered waits
-     * for the next run.
+     * keyed). A 409 on the re-charge means nothing was ever taken: the row keeps charge_state
+     * 'never_charged', so a later Refund gives nothing back. Anything still unanswered, or an account with no
+     * linked wallet to ask, waits for the next run.
      */
     async reconcileCharges({ olderThanMs = 60_000, limit = 50 } = {}) {
         const cutoff = new Date(Date.now() - olderThanMs).toISOString().replace('T', ' ').slice(0, 19);
         const rows = await db.all(`SELECT * FROM media_requests WHERE charge_state IN ('unknown', 'charging') AND currency = 'opencoins'
                              AND requested_at <= ? ORDER BY id LIMIT ?`, [cutoff, limit]);
+        // A Vibes or channel-points charge still 'charging' after ten minutes was cut off (a restart mid-charge): it is
+        // marked 'unknown', as when Billing does not answer, so it stops holding its video's place in the queue (0097).
+        const stale = new Date(Date.now() - Math.max(olderThanMs, 10 * 60_000)).toISOString().replace('T', ' ').slice(0, 19);
+        await db.run(`UPDATE media_requests SET charge_state = 'unknown', last_error = COALESCE(last_error, 'The charge could not be confirmed')
+                       WHERE charge_state = 'charging' AND currency <> 'opencoins' AND requested_at <= ?`, [stale]);
         const wallet = require('../monetization/wallet-client');
         let settled = 0;
         for (const r of rows) {
@@ -216,15 +237,19 @@ class MediaQueue {
                 let charged = true;
                 try {
                     const out = await wallet.debit(r.user_id, r.cost, label, `live:media_req:${r.id}`);
-                    if (!out) charged = false;   // unlinked: nothing can have been taken
+                    // No wallet to ask (the account was unlinked since the first debit, or the link could not be
+                    // read) does not show that nothing was taken: like a refund with no wallet, it waits for the next run.
+                    if (!out) throw new Error('the re-charge found no linked OpenCoins wallet');
                 } catch (e) {
                     if (e && e.status === 409) charged = false;
                     else throw e;
                 }
                 if (charged) {
-                    await wallet.credit(r.user_id, r.cost, `Refund: ${r.title || 'media request'}`, `live:media_refund:${r.id}`);
+                    // A refund the wallet did not make (the account unlinked meanwhile) waits for the next run.
+                    const credited = await wallet.credit(r.user_id, r.cost, `Refund: ${r.title || 'media request'}`, `live:media_refund:${r.id}`);
+                    if (!credited) throw new Error('the refund found no linked OpenCoins wallet');
                 }
-                await db.updateMediaRequest(r.id, { charge_state: null, refunded: charged ? 1 : 0, status: 'failed', last_error: r.last_error || 'The OpenCoins charge could not be confirmed' });
+                await db.updateMediaRequest(r.id, { charge_state: charged ? null : 'never_charged', refunded: charged ? 1 : 0, status: 'failed', last_error: r.last_error || OPENCOINS_UNCONFIRMED });
                 settled++;
             } catch (e) {
                 console.warn(`[MediaQueue] charge of request ${r.id} still unsettled: ${e.message}`);
@@ -238,7 +263,7 @@ class MediaQueue {
      * Uses yt-dlp for metadata (title, duration, thumbnail) when available.
      * Enforces duration limits and per-minute pricing.
      */
-    async addRequest({ streamerId, streamId, userId, username, input }) {
+    async addRequest({ streamerId, streamId, userId, username, input, apiToken = false }) {
         const settings = await this.getSettings(streamerId);
         if (!settings.enabled) throw new Error('Media requests are disabled for this channel');
 
@@ -277,6 +302,15 @@ class MediaQueue {
         if (unpriceable) throw new Error(unpriceable);
         // A free channel stores cost 0, so the queue does not display a price nobody paid.
         const cost = currency === 'free' ? 0 : this.calculateCost(settings, normalized.duration_seconds);
+        // Vibes and OpenCoins are money: an hbt_ API token (a bot's) never pays them (money-authority TOKEN_REFUSED).
+        // Refused before the request row is written, so nothing is charged or queued. Channel points are Live's own count.
+        if (apiToken && cost > 0 && (currency === 'vibes' || currency === 'opencoins')) {
+            const refused = require('../monetization/money-authority').TOKEN_REFUSED;
+            const e = new Error(refused.error);
+            e.status = 403;
+            e.code = refused.code;
+            throw e;
+        }
 
         // A paid request is written first, out of the queue (status 'failed', charge_state
         // 'charging'), so its charge is keyed by its id; it joins the queue once paid.
@@ -299,6 +333,8 @@ class MediaQueue {
             status: paid ? 'failed' : 'pending',
             charge_state: paid ? 'charging' : null,
         });
+        // The same video sent twice at once: both passed the check above, the database keeps one. Nothing is charged.
+        if (!result || !result.changes || !result.lastInsertRowid) throw new Error('That media is already in the queue');
         const requestId = Number(result.lastInsertRowid);
         let billingCharge = null;
         if (paid) {
@@ -387,16 +423,16 @@ class MediaQueue {
         return true;
     }
 
-    /** Turn a yt-dlp wall of text into one line a viewer can act on. */
+    /** Turn a yt-dlp wall of text into one line a viewer can act on. failRequest adds "Refunded." once the money is back. */
     _viewerFacingError(message) {
         const m = String(message || '').toLowerCase();
-        if (m.includes('yt-dlp is not available')) return 'The server cannot play media right now. Refunded.';
-        if (m.includes('bot')) return 'YouTube blocked this video on the server (sign-in check). Refunded.';
-        if (m.includes('private')) return 'That video is private. Refunded.';
-        if (m.includes('members-only')) return 'That video is members-only. Refunded.';
-        if (m.includes('age')) return 'That video is age-restricted. Refunded.';
-        if (m.includes('unavailable') || m.includes('not available')) return 'That video is unavailable. Refunded.';
-        return 'That media could not be played. Refunded.';
+        if (m.includes('yt-dlp is not available')) return 'The server cannot play media right now.';
+        if (m.includes('bot')) return 'YouTube blocked this video on the server (sign-in check).';
+        if (m.includes('private')) return 'That video is private.';
+        if (m.includes('members-only')) return 'That video is members-only.';
+        if (m.includes('age')) return 'That video is age-restricted.';
+        if (m.includes('unavailable') || m.includes('not available')) return 'That video is unavailable.';
+        return 'That media could not be played.';
     }
 
     /**
@@ -503,19 +539,10 @@ class MediaQueue {
     }
 
     async startNext(streamerId) {
-        const active = await db.getActiveMediaRequestByStreamer(streamerId);
-        if (active) return active;
-
-        const next = await db.getNextPendingMediaRequest(streamerId);
-        if (!next) return null;
-
-        await db.updateMediaRequest(next.id, {
-            status: 'playing',
-            started_at: new Date().toISOString(),
-        });
-        await db.renormalizePendingMediaRequestPositions(streamerId);
-
-        const request = await db.getMediaRequestById(next.id);
+        // The check and the start are one locked step (db.claimNextMediaRequest): of two starts at once, one starts a
+        // request and the other answers with that same request, so the channel never has two playing.
+        const { request, started } = await db.claimNextMediaRequest(streamerId);
+        if (!started) return request;
 
         // Ensure stream URL is extracted before playing
         if (!request.stream_url || request.download_status !== 'ready') {
@@ -535,13 +562,9 @@ class MediaQueue {
         const active = await db.getActiveMediaRequestByStreamer(streamerId);
         if (!active) return null;
 
-        await db.updateMediaRequest(active.id, {
-            status,
-            ended_at: new Date().toISOString(),
-            playback_position: 0,
-        });
-
-        const ended = await db.getMediaRequestById(active.id);
+        // Only while it still plays: a skip or a second advance that ended it meanwhile keeps its label and end time.
+        const ended = await db.finishPlayingMediaRequest(active.id, status, new Date().toISOString());
+        if (!ended) return null;
         await db.renormalizePendingMediaRequestPositions(streamerId);
         this.broadcastQueueUpdate(streamerId);
         return ended;
@@ -553,23 +576,22 @@ class MediaQueue {
     }
 
     async skip(streamerId, requestId) {
-        const request = await db.getMediaRequestByStreamerAndId(streamerId, requestId);
-        if (!request) throw new Error('Request not found');
-
-        const nextStatus = request.status === 'playing' ? 'skipped' : 'removed';
-        await db.updateMediaRequest(request.id, {
-            status: nextStatus,
-            ended_at: new Date().toISOString(),
-            playback_position: 0,
-        });
+        // Only a queued or playing request leaves the queue, decided in the write itself. One that already ended keeps
+        // its status and end time, also when another skip or an advance ended it between our read and our write.
+        const ended = await db.endOpenMediaRequest(streamerId, requestId, new Date().toISOString());
+        if (!ended) {
+            const request = await db.getMediaRequestByStreamerAndId(streamerId, requestId);
+            if (!request) throw new Error('Request not found');
+            return request;
+        }
         await db.renormalizePendingMediaRequestPositions(streamerId);
         this.broadcastQueueUpdate(streamerId);
-        return await db.getMediaRequestById(request.id);
+        return ended;
     }
 
     /**
      * Refund coins for a failed or skipped request.
-     * Returns the refunded amount, or 0 if already refunded.
+     * Returns the refunded amount, or 0 if already refunded or nothing was taken for it.
      */
     async refund(requestId) {
         const request = await db.getMediaRequestById(requestId);
@@ -579,6 +601,20 @@ class MediaQueue {
         const amount = request.cost || 0;
         const currency = this.currencyOf({ currency: request.currency });
         if (amount <= 0 || request.currency === 'free') return 0;
+        // Only a charge that is known to have landed is given back. Vibes: Billing's charge on record decides
+        // (billing-actions.refundMedia). Channel points: the keyed spend in the points log. OpenCoins: a charge
+        // still running or unanswered ('charging', 'unknown') is reconcileCharges()'s to settle, and one it found
+        // never taken ('never_charged') has nothing to give back.
+        if (currency === 'points') {
+            // A request with no charge_state was paid: since the keyed log (09-23) only a spend on record clears it,
+            // and before it the row was written after the spend, with no log row. A charge_state needs the log row.
+            if (request.charge_state && !await db.get('SELECT 1 AS taken FROM channel_points_log WHERE idempotency_key = ?', [`live:media_req:${request.id}`])) return 0;
+        } else if (currency === 'opencoins') {
+            if (request.charge_state) return 0;
+            // A release before 'never_charged' settled such a charge as charge_state NULL, refunded 0, with the error
+            // addRequest and the reconciler write: that request never joined the queue, and nothing was taken for it.
+            if (request.status === 'failed' && request.last_error === OPENCOINS_UNCONFIRMED) return 0;
+        }
 
         // Give back what was actually taken. `currency` is the one recorded on the request
         // at charge time, not the channel's current setting.
@@ -600,35 +636,49 @@ class MediaQueue {
                     return n;
                 });
             } else {
-                // Idempotent per request id, so a double-refund is a no-op server-side.
-                require('../monetization/wallet-client')
-                    .credit(request.user_id, amount, label, `live:media_refund:${request.id}`)
-                    .catch((e) => console.warn('[MediaQueue] wallet refund failed:', e.message));
+                // Keyed by the request id, so a retry after a failed or lost answer credits once.
+                // No answer, a refusal or an unlinked account (null) is not a refund: the row stays
+                // unrefunded and the streamer's Refund works again once the wallet answers.
+                const credited = await require('../monetization/wallet-client')
+                    .credit(request.user_id, amount, label, `live:media_refund:${request.id}`);
+                if (!credited) {
+                    console.warn(`[MediaQueue] refund of request ${request.id} not made: no linked OpenCoins wallet`);
+                    return 0;
+                }
             }
         } catch (e) {
             console.warn('[MediaQueue] refund failed:', e.message);
             return 0;
         }
-        await db.updateMediaRequest(requestId, { refunded: 1 });
-
-        return amount;
+        // Two refunds at once both credit the one key (one effect); only the one that marks the row reports the amount.
+        const marked = await db.run('UPDATE media_requests SET refunded = 1 WHERE id = ? AND COALESCE(refunded, 0) = 0', [requestId]);
+        return marked && Number(marked.changes) === 1 ? amount : 0;
     }
 
     /**
-     * Mark a request as failed and auto-refund the user.
+     * Mark a request as failed and auto-refund the user. Its error text says "Refunded." only when the money is back:
+     * this refund gave something back, or an earlier one already had. A refund that did not happen (wallet down,
+     * money writes frozen, nothing was paid) leaves the text without it, and the streamer's Refund still open.
      */
     async failRequest(requestId, errorMessage) {
         const request = await db.getMediaRequestById(requestId);
         if (!request) return null;
 
-        await db.updateMediaRequest(requestId, {
-            status: 'failed',
-            ended_at: new Date().toISOString(),
-            last_error: errorMessage || 'Playback failed',
-        });
+        // The caller's text never decides it: a "Refunded." it carries is dropped and added back only after a refund.
+        const text = withoutRefundedSuffix(errorMessage);
+        // Only while it is still queued or playing, decided in the write: a late report for a request that already
+        // played, was skipped or was removed keeps its status, and is not refunded.
+        const failed = await db.failOpenMediaRequest(requestId, text, new Date().toISOString());
+        if (!failed) return await db.getMediaRequestById(requestId);
 
-        // Auto-refund on failure (a Promise when OpenVibe.Billing refunds it)
-        Promise.resolve(this.refund(requestId)).catch((e) => console.warn('[MediaQueue] refund failed:', e.message));
+        // Auto-refund on failure, waited for (OpenVibe.Billing or the wallet answers first).
+        const refunded = await Promise.resolve(this.refund(requestId)).catch((e) => {
+            console.warn('[MediaQueue] refund failed:', e.message);
+            return 0;
+        });
+        if (Number(refunded) > 0 || Number(failed.refunded) === 1) {
+            await db.updateMediaRequest(requestId, { last_error: `${text} Refunded.` });
+        }
 
         await db.renormalizePendingMediaRequestPositions(request.streamer_id);
         this.broadcastQueueUpdate(request.streamer_id);

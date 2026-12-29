@@ -2,7 +2,7 @@
 // A stream's first frame (12-16, the owner on an ended "went live" card in the feed: "so it doesnt look empty, add earliest
 // thumbnail available from that stream itself, have it update if empty at first"):
 //   - the first live thumbnail a stream gets (2 KB or more) is kept apart, once; a later one never replaces it;
-//   - /api/thumbnails/first-<id>.jpg serves it, cached a day;
+//   - /api/thumbnails/first-<id>.jpg serves it, cached ten minutes;
 //   - without one: the stream's frame now, else its recording's picture, else a 404 nobody caches (the card shows the site's
 //     art and asks again);
 //   - kept frames go after 30 days.
@@ -44,6 +44,8 @@ console.log = () => {};
     lookups.publicVodsForStreams = async (ids) => new Map(ids.filter((id) => id === 46).map((id) => [id, { id: 9, thumbnail_url: '/t/vod-9.jpg' }]));
     const auth = require('../server/auth/auth');
     auth.optionalAuth = (req, res, next) => next();
+    // These streams have no rows; each reads as a public one (who may see a picture: thumbnail-visibility.test.js).
+    require('../server/db/database').getStreamPictureGate = async (id) => ({ id, user_id: 1, unlisted: false, slot_kind: 'normal', agent_visibility: null });
     const express = require('express');
     const app = express();
     app.use('/api/thumbnails', require('../server/media-proxy/thumbnails'));
@@ -54,7 +56,7 @@ console.log = () => {};
         const kept = await get('/api/thumbnails/first-42.jpg');
         assert.strictEqual(kept.status, 200);
         assert.strictEqual(kept.headers.get('content-type'), 'image/jpeg');
-        assert.match(kept.headers.get('cache-control'), /max-age=86400/, 'a first frame never changes: cached a day');
+        assert.match(kept.headers.get('cache-control'), /max-age=600\b/, 'cached for minutes: it goes when the recording is deleted');
         assert.strictEqual(Buffer.from(await kept.arrayBuffer()).length, 5004);
         const live = await get('/api/thumbnails/first-43.jpg');
         assert.deepStrictEqual([live.status, live.headers.get('location')], [302, '/api/thumbnails/stream-43-9.jpg'], 'none kept, still live: its frame now');

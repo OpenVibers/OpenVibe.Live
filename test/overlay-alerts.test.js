@@ -180,11 +180,14 @@ console.warn = () => {};
     sent.length = 0;
     const billing = require('../server/monetization/billing-client');
     billing.subjectFor = async () => 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1';
-    billing.request = async () => ({ transaction: { id: 'txn_sub_1' }, subscription: { id: 'sub_1', current_period_end: null } });
+    billing.request = async () => ({ transaction: { id: 'txn_sub_1', metadata: { cost_bits: 500 } }, subscription: { id: 'sub_1', current_period_end: null } });
     billing.api.entitlement = async () => null;
+    billing.api.tiers = async () => ({ tiers: [], default_price_cents: 500 });   // the price is confirmed before a purchase
+    billing.api.rates = async () => ({ bits_per_usd: 100 });                     // and the Vibes it takes
     const billingActions = require('../server/monetization/billing-actions');
     const subscription = await billingActions.subscribe({ user: await db.getUserById(2), headers: {} }, { streamer: await db.getUserById(3), provider: 'bucks' });
     assert.strictEqual(subscription.status, 200, JSON.stringify(subscription.body));
+    assert.ok(!subscription.body.debit_mismatch, 'the debit took the Vibes the price was confirmed at');
     const subFrame = sent.find((s) => s.frame.kind === 'sub');
     assert.ok(subFrame, 'a subscription is announced');
     assert.deepStrictEqual(subFrame.target, { kind: 'channel', id: 3 }, 'in the subscribed channel’s room');
@@ -218,6 +221,21 @@ console.warn = () => {};
         assert.strictEqual(r.status, 200, `${kind}: ${JSON.stringify(r.json)}`);
         assert.strictEqual(alerts().length, 1, `${kind} is announced`);
         assert.strictEqual(alerts()[0].frame.kind, kind);
+    }
+
+    // Chat refused the moment or could not be reached: nothing shows on the overlay, so nothing counts it as sent.
+    {
+        overlayRoutes._reset();
+        const takes = delivery.event;
+        delivery.event = async (target, frame, opts) => { sent.push({ target, frame, key: opts && opts.key }); return null; };
+        sent.length = 0;
+        const lost = await overlay.emit({ streamerId: 3, kind: 'tip', who: { name: 'Ann' }, amount: { value: 5, unit: 'vibes' }, text: null, naturalKey: 'chat-said-no' });
+        assert.strictEqual(sent.length, 1, 'Chat was asked');
+        assert.strictEqual(lost, null, 'a moment Chat did not take is no frame sent');
+        const unsent = await call('/api/overlay/test-alert', { kind: 'follow' }, 3);
+        assert.strictEqual(unsent.status, 503, `the test button says it could not be sent: ${JSON.stringify(unsent.json)}`);
+        assert.ok(!(unsent.json && unsent.json.ok), 'and never ok');
+        delivery.event = takes;
     }
 
     // And it is rate-limited: a test button, not a firehose.

@@ -42,7 +42,7 @@
             <i class="fa-solid fa-book-open"></i> What is OpenVibe?
         </a>
         <span class="hero-philosophy-sep" aria-hidden="true">&bull;</span>
-        <span class="hero-legal"><a href="/tos" class="hero-philosophy-link" onclick="return handleLinkClick(event, '/tos')">Terms</a>
+        <span class="hero-legal"><a href="/terms" class="hero-philosophy-link" onclick="return handleLinkClick(event, '/terms')">Terms</a>
         <span aria-hidden="true">&bull;</span>
         <a href="/privacy" class="hero-philosophy-link" onclick="return handleLinkClick(event, '/privacy')">Privacy</a>
         <span aria-hidden="true">&bull;</span>
@@ -64,11 +64,11 @@
     </div>
     <!-- Featured live stream (public/js/home-featured.js): filled only when someone is live. It sits under the Live Now
          header (the owner, 12-11: "header should go above feature"), so the section is named before its first stream. -->
-    <div class="home-featured" id="home-featured" hidden></div>
+    <div class="home-featured" id="home-featured" data-fold="featured" hidden></div>
     <!-- Topics live now (app-home.js _homeTopicsSync): the live streams' categories and tags as filters over the
          grid below; filled and shown only when two streams or more are live with two topics or more. -->
-    <div class="home-topics" data-ovk-scroll id="home-topics" role="group" aria-label="Filter live streams by topic" hidden></div>
-    <div class="stream-grid" id="stream-grid-live">
+    <div class="home-topics" data-ovk-scroll id="home-topics" data-fold="topics" role="group" aria-label="Filter live streams by topic" hidden></div>
+    <div class="stream-grid" id="stream-grid-live" data-fold="live">
         <div class="ovsk ovsk-card" aria-hidden="true"><div class="ovsk-thumb"></div><div class="ovsk-meta"><div class="ovsk-bar ovsk-av"></div><div class="ovsk-lines"><div class="ovsk-bar" style="height:11px;width:72%"></div><div class="ovsk-bar" style="height:9px;width:45%"></div></div></div></div>
         <div class="ovsk ovsk-card" aria-hidden="true"><div class="ovsk-thumb"></div><div class="ovsk-meta"><div class="ovsk-bar ovsk-av"></div><div class="ovsk-lines"><div class="ovsk-bar" style="height:11px;width:72%"></div><div class="ovsk-bar" style="height:9px;width:45%"></div></div></div></div>
         <div class="ovsk ovsk-card" aria-hidden="true"><div class="ovsk-thumb"></div><div class="ovsk-meta"><div class="ovsk-bar ovsk-av"></div><div class="ovsk-lines"><div class="ovsk-bar" style="height:11px;width:72%"></div><div class="ovsk-bar" style="height:9px;width:45%"></div></div></div></div>
@@ -97,7 +97,7 @@
     </div>
 
     <!-- The same Feed as the menu (plan §V.1), loaded as this glimpse comes near. -->
-    <section class="home-feed-glimpse" id="home-feed-glimpse" aria-labelledby="home-feed-glimpse-h">
+    <section class="home-feed-glimpse" id="home-feed-glimpse" data-fold="feed" aria-labelledby="home-feed-glimpse-h">
         <div class="section-header" style="--sc:#38bdf8">
             <h2 id="home-feed-glimpse-h"><i class="fa-solid fa-bolt"></i> On OpenVibe now<small class="section-kicker">the feed</small></h2>
         </div>
@@ -107,7 +107,7 @@
     <!-- Below Live Now, every part of the home is stacked on every screen: For you, Catch up (the videos, clips and
          pastes), OpenVibe. No tabs (the owner, 2026-11-13: "get rid of these tabs … I want … how it was back"; the
          same as 10-31 and 11-07: never hide content behind tabs). Everything is in the page for readers and crawlers. -->
-    <section class="home-part" data-part="foryou" aria-label="For you">
+    <section class="home-part" data-part="foryou" data-fold="foryou" aria-label="For you">
     <!-- Around OpenVibe: the digest, the star spotlight and the pulse, every one shown on every screen (the owner,
          2026-10-31: "don't reduce size by removing features"). -->
     <div class="home-around" id="home-around">
@@ -143,7 +143,7 @@
     </div>
     </div><!-- /home-around -->
     </section>
-    <section class="home-part" data-part="catchup" aria-label="Catch up">
+    <section class="home-part" data-part="catchup" data-fold="catchup" aria-label="Catch up">
 
     <!-- What people made, above the introduction to the site (roadmap 32.7: the home leads with live
          content and creators): channels that were just on, their recordings, the clips people took
@@ -203,7 +203,7 @@
     </div>
     </div><!-- /home-catchup -->
     </section>
-    <section class="home-part" data-part="openvibe" aria-label="OpenVibe">
+    <section class="home-part" data-part="openvibe" data-fold="openvibe" aria-label="OpenVibe">
 
     <!-- New here?: the restream tour and the About banner, one after the other on every screen (2026-11-07: the
          tab row that showed one at a time on a phone is gone; the owner's rule is never to hide content behind
@@ -386,7 +386,7 @@
 
 </div>
 
-<div class="container">
+<div class="container" data-fold="updates">
     <!-- OpenVibe.Live Changelog -->
     <div class="section-header" style="--sc:#94a3b8;margin-top:32px;">
         <h2><i class="fa-solid fa-code-commit"></i> Recent Changes<small class="section-kicker">built in the open</small></h2>
@@ -403,3 +403,16 @@
     <button type="button" id="home-changelog-toggle" class="home-load-more home-changelog-toggle" onclick="toggleHomeChangelog()" aria-expanded="false" aria-controls="home-changelog-wrapper"><i class="fa-solid fa-chevron-down" aria-hidden="true"></i><span>Show all recent changes</span></button>
 
 </div>
+<!-- The blocks on the first screen are never folded (public/js/home-fold.js): opened here, once, before the first paint, one at
+     a time in order (one that opens shorter than its place brings the next one up). Run as the page is read, not in a
+     frame callback: asking for frames while the page is still coming painted the hero in pieces. -->
+<script>(function () {
+    var el = document.documentElement;
+    if (!el.hasAttribute('data-home-fold')) return;
+    for (var n = 0; n < 12; n++) {
+        var bs = document.querySelectorAll('#page-home [data-fold]:not([data-open])'), hit = null, i, r;
+        for (i = 0; i < bs.length && !hit; i++) { r = bs[i].getBoundingClientRect(); if (r.height && r.top < innerHeight && r.bottom > 0) hit = bs[i]; }
+        if (!hit) break;
+        hit.setAttribute('data-open', '');
+    }
+})();</script>

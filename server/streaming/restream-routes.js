@@ -13,6 +13,8 @@ const { requireAuth } = require('../auth/auth');
 const restreamManager = require('./restream-manager');
 const restreamIssues = require('./restream-issues');
 const restreamPlaces = require('./restream-places');
+const billingActions = require('../monetization/billing-actions');
+const money = require('../monetization/money-authority');
 const chatRelayService = require('../integrations/chat-relay-service');
 
 const router = express.Router();
@@ -93,6 +95,13 @@ function sanitizeDest(d) {
         quality_preset: d.quality_preset || 'auto',
         channel_url: d.channel_url || '',
         chat_relay: !!d.chat_relay,
+        keep_title: Number(d.keep_title) === 1,
+        page_error: d.page_error || null,
+        // "Your Twitch page" on the card (public/js/page-there.js): a linked account, with LIVE_PAGES_ELSEWHERE on.
+        page_there: process.env.LIVE_PAGES_ELSEWHERE === '1' && d.connection_id != null && ['twitch', 'youtube', 'kick'].includes(d.platform),
+        // The permission a Link again asks for, when the site's answer was that one is missing.
+        page_relink_scope: Number(d.keep_title) === 1 && /needs one more permission/.test(d.page_error || '')
+            ? (require('../profiles-elsewhere').sites[d.platform]?.fields().name.scope || null) : null,
         transport: /^srt:\/\//i.test(String(d.server_url || '')) ? 'srt' : 'rtmp',
         srt_latency_ms: d.srt_latency_ms || null,
         srt_passphrase: undefined,                       // never leaves the server
@@ -209,11 +218,43 @@ router.get('/destinations', requireAuth, async (req, res) => {
 router.get('/places', requireAuth, async (req, res) => {
     try {
         const allowance = await restreamPlaces.allowanceOf(req.user.id, Date.now(), { take: false });
-        res.json({ ...allowance, text: restreamPlaces.say(allowance) });
+        const more = await restreamPlaces.offerFor(req.user.id, allowance, { trace: req.headers });
+        res.json({ ...allowance, more, text: restreamPlaces.say(allowance) });
     } catch (err) {
         console.error('[Restream] places error:', err.message);
         res.status(500).json({ error: 'Failed to read your restream places' });
     }
+});
+
+// ── POST /places/buy — more places at the offer the person saw; POST /places/stop — no renewal ───
+// Billing sells them (its restream places plan, off until the owner prices it) and charges only that offer: a changed
+// price answers 409 and charges nothing. The places count in the limit once Billing grants them.
+const placesError = (res, err) => {
+    if (billingActions.sendError(res, err, { insufficientStatus: 402, insufficient: 'Not enough Vibes for more places. Nothing was charged.' })) return;
+    // Not Billing's answer: it may have come after Billing acted (Live's journal), so it never says nothing was charged.
+    console.error('[Restream] places purchase error:', err.message);
+    res.status(500).json({ error: 'Your places could not be changed right now. Check your places and your Vibes before trying again.' });
+};
+// Billing has acted: the answer is ok whatever Live's summary does (a retry would only replay the purchase).
+const placesAnswer = async (req, res, out) => {
+    const plan = (out && out.plan) || null;
+    let summary;
+    try {
+        const allowance = await restreamPlaces.allowanceOf(req.user.id, Date.now(), { take: false });
+        summary = { ...allowance, more: await restreamPlaces.offerFor(req.user.id, allowance, { trace: req.headers }), text: restreamPlaces.say(allowance) };
+    } catch (err) {
+        console.error('[Restream] places summary error:', err.message);
+        summary = { text: 'Done. Reload the page to see your places.' };
+    }
+    res.json({ ok: true, plan, ...summary });
+};
+router.post('/places/buy', requireAuth, money.guardWrite, async (req, res) => {
+    const offer = restreamPlaces.offerFromBody(req.body && req.body.offer);
+    if (!offer) return res.status(400).json({ error: 'Show the price again, then buy.', code: 'invalid_offer' });
+    try { await placesAnswer(req, res, await restreamPlaces.buy(req, offer)); } catch (err) { placesError(res, err); }
+});
+router.post('/places/stop', requireAuth, money.guardWrite, async (req, res) => {
+    try { await placesAnswer(req, res, await restreamPlaces.stop(req)); } catch (err) { placesError(res, err); }
 });
 
 // ── POST /destinations — create a new restream destination ───
@@ -252,9 +293,11 @@ router.post('/destinations', requireAuth, async (req, res) => {
         // 3 and 2; what a slot had on launch day is kept until 2027-03-08 (server/streaming/restream-places.js).
         const allowance = await restreamPlaces.allowanceOf(req.user.id);
         if (existing.length >= allowance.limit) {
+            // Billing's quote, with the button on Go live to buy it (restream-places.js offerFor).
+            const more = await restreamPlaces.offerFor(req.user.id, allowance, { trace: req.headers });
             return res.status(402).json({
-                error: `${restreamPlaces.say(allowance)} This stream already sends to ${existing.length}. More places for $5 a month are coming; a membership includes 5.`,
-                code: 'restream.places', places: allowance,
+                error: `${restreamPlaces.say(allowance)} This stream already sends to ${existing.length}.${more && more.text ? ` ${more.text}` : ''}`,
+                code: 'restream.places', places: { ...allowance, more },
             });
         }
 
@@ -342,6 +385,21 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         if (req.body.powerchat_relay !== undefined) updates.powerchat_relay = req.body.powerchat_relay ? 1 : 0;
         if (req.body.powerchat_count_views !== undefined) updates.powerchat_count_views = req.body.powerchat_count_views ? 1 : 0;
 
+        // The title saved on OpenVibe kept there too (server/profiles-elsewhere): only a destination linked to an account.
+        // A link made without the scope it needs keeps restreaming; the answer says how to give it (relink_url).
+        let relinkUrl = null;
+        if (req.body.keep_title !== undefined) {
+            const on = req.body.keep_title ? 1 : 0;
+            if (on && (!['twitch', 'youtube', 'kick'].includes(dest.platform) || dest.connection_id == null)) {
+                return res.status(400).json({ error: 'Keeping the title needs a Twitch, YouTube or Kick account linked to this destination.' });
+            }
+            updates.keep_title = on;
+            const scope = on ? require('../profiles-elsewhere').sites[dest.platform].fields().name.scope : null;
+            if (scope && !require('../profiles-elsewhere/linked').hasScope(await db.getPlatformConnectionById(dest.connection_id), scope)) {
+                relinkUrl = `/api/restream/oauth/${dest.platform}/start?managed_stream_id=${dest.managed_stream_id || ''}&scope=${encodeURIComponent(scope)}`;
+            }
+        }
+
         // Managed stream ID (slot assignment)
         if (req.body.managed_stream_id !== undefined) {
             if (req.body.managed_stream_id) {
@@ -356,7 +414,19 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
             }
         }
 
+        if (updates.keep_title !== undefined) {
+            const site = require('../profiles-elsewhere').sites[dest.platform];
+            await db.setRestreamDestinationPageError(dest.id, relinkUrl ? `${site.label} needs one more permission to change your title. Link ${site.label} again to give it.` : null);
+        }
         const updated = await db.updateRestreamDestination(dest.id, updates);
+        const changed = (key) => updates[key] !== undefined && updates[key] !== dest[key];
+        const relayRetargeted = changed('channel_url') || changed('managed_stream_id');
+        const relayDisabled = changed('chat_relay') && updates.chat_relay === 0;
+        if (updates.enabled === 0 || relayDisabled || relayRetargeted) chatRelayService.stopForDestination(dest.id);
+        if (updates.enabled === 0 || relayRetargeted || changed('server_url') || changed('stream_key')
+            || (dest.platform === 'kick' && relayDisabled)) {
+            restreamManager.clearDestinationViewerCount(dest.id);
+        }
 
         // Fixing a broken destination (new stream key, or re-enabling it) is the streamer's signal
         // that it should work now — lift any failure cooldown so it retries on the next go-live.
@@ -378,13 +448,13 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         // If chat_relay or channel_url changed, sync relay bridges for live streams
-        if (updates.chat_relay !== undefined || updates.channel_url !== undefined || updates.enabled !== undefined) {
-            try { chatRelayService.syncForUser(req.user.id); } catch (err) {
+        if (updates.chat_relay !== undefined || relayRetargeted || updates.enabled !== undefined) {
+            chatRelayService.syncForUser(req.user.id).catch((err) => {
                 console.warn('[ChatRelay] Sync after update failed:', err.message);
-            }
+            });
         }
 
-        res.json({ destination: sanitizeDest(updated) });
+        res.json({ destination: sanitizeDest(updated), ...(relinkUrl ? { relink_url: relinkUrl } : {}) });
     } catch (err) {
         console.error('[Restream] Update destination error:', err.message);
         res.status(500).json({ error: err.message || 'Failed to update destination' });
@@ -408,6 +478,7 @@ router.delete('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         await db.deleteRestreamDestination(dest.id);
+        restreamManager.clearDestinationViewerCount(dest.id);
         res.json({ ok: true });
     } catch (err) {
         console.error('[Restream] Delete destination error:', err.message);
@@ -417,6 +488,9 @@ router.delete('/destinations/:id', requireAuth, async (req, res) => {
 
 // ── POST /destinations/:id/start — start restream ────────────
 router.post('/destinations/:id/start', requireAuth, async (req, res) => {
+    // Taken as the request arrives: a Stop of this destination or the End of its stream while the lines below are
+    // still reading the database cancels this start (startRestream refuses a stale ticket).
+    const ticket = restreamManager.startTicket();
     try {
         const dest = await db.getRestreamDestinationById(parseInt(req.params.id));
         if (!dest || dest.user_id !== req.user.id) {
@@ -463,12 +537,16 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
             protocol: stream.protocol,
             streamKey,
             forceIgnoreCooldown: true,
-        });
+        }, { ticket });
 
-        res.json({ ok: true, status: session?.status || 'starting' });
+        // The attempt this Start made (or joined) and the point at which it took effect: the page shows no status
+        // read before it and no older attempt of this destination.
+        res.json({ ok: true, status: session?.status || 'starting', attempt: session?.attempt || null, ...restreamManager.statusSample() });
     } catch (err) {
         console.error('[Restream] Start restream error:', err.message);
         res.status(500).json({ error: 'Could not start the restream. Try again or check the destination settings.' });
+    } finally {
+        restreamManager.releaseTicket(ticket);
     }
 });
 
@@ -486,7 +564,8 @@ router.post('/destinations/:id/stop', requireAuth, async (req, res) => {
             restreamManager.stopRestream(stream.id, dest.id);
         }
 
-        res.json({ ok: true });
+        // The point at which the Stop took effect: a status read before it would put the stopped run back on screen.
+        res.json({ ok: true, ...restreamManager.statusSample() });
     } catch (err) {
         console.error('[Restream] Stop restream error:', err.message);
         res.status(500).json({ error: err.message || 'Failed to stop restream' });
@@ -499,13 +578,19 @@ router.get('/status', requireAuth, async (req, res) => {
         const liveStreams = await db.getLiveStreamsByUserId(req.user.id) || [];
         const allStatuses = {};
         const robotstreamer = {};
+        // Each live stream's slot, so a destination's row shows only its own slot's attempt (never one borrowed from
+        // a second slot or an unbound older row), and the server's clock, so retry countdowns use the same clock.
+        const slots = {};
+        // Everything below is read without a pause, so this one sample orders the whole answer.
+        const sample = restreamManager.statusSample();
         for (const stream of liveStreams) {
             allStatuses[stream.id] = restreamManager.getStreamStatus(stream.id);
+            slots[stream.id] = stream.managed_stream_id || null;
             // Server-side RobotStreamer passthrough state for the same streams (null = no session).
             try { robotstreamer[stream.id] = require('../integrations/rs-passthrough-relay').status(stream.id); } catch { robotstreamer[stream.id] = null; }
         }
         res.set('Cache-Control', 'no-store');
-        res.json({ statuses: allStatuses, robotstreamer });
+        res.json({ statuses: allStatuses, robotstreamer, slots, serverTime: Date.now(), ...sample });
     } catch (err) {
         console.error('[Restream] Status error:', err.message);
         res.status(500).json({ error: 'Failed to get restream status' });
@@ -648,10 +733,17 @@ router.get('/oauth/status', requireAuth, async (req, res) => {
                 username: conn ? conn.platform_username : null,
                 channel_url: conn ? conn.channel_url : null,
                 live_status: conn ? (conn.live_status || null) : null,
+                // Raised by each successful sign-in only: the sheet shows "signed in at …" when it goes up, never for a
+                // link that was already saved (public/js/restream-link-proof.js).
+                generation: conn && conn.generation != null ? Number(conn.generation) : null,
+                // A link removed and made again is a new row whose generation starts again at 1: the row tells them apart.
+                connection_id: conn ? Number(conn.id) : null,
                 live_message: conn && conn.live_status === 'not_enabled' ? platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE : null,
             };
         })));
-        res.json({ platforms });
+        // Whom this answer is for (the caller): a page whose account changed while it was on its way never takes it
+        // as the new account's starting point.
+        res.json({ user_id: req.user.id, platforms });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load OAuth status' });
     }
@@ -663,7 +755,12 @@ router.get('/oauth/:platform/start', requireAuth, async (req, res) => {
     if (!OAUTH_PLATFORMS.includes(platform)) return res.status(400).send('Unknown platform');
     try {
         const managedStreamId = req.query.managed_stream_id ? parseInt(req.query.managed_stream_id, 10) : null;
-        const { url, stateToken } = await platformOAuth.buildAuthorize(platform, { userId: req.user.id, managedStreamId });
+        // ?scope= asks for one of EXTRA_SCOPES (a field switched on); a link again keeps the extra ones already given.
+        const extra = platformOAuth.EXTRA_SCOPES[platform] || [];
+        const had = await db.getPlatformConnection(req.user.id, platform);
+        const extraScopes = extra.filter(x => String(req.query.scope || '').split(/[\s,]+/).includes(x)
+            || require('../profiles-elsewhere/linked').hasScope(had, x));
+        const { url, stateToken } = await platformOAuth.buildAuthorize(platform, { userId: req.user.id, managedStreamId, extraScopes });
         res.cookie(OAUTH_STATE_COOKIE, stateToken, oauthCookieOpts());
         res.redirect(url);
     } catch (err) {
@@ -775,6 +872,8 @@ router.get('/oauth/:platform/callback', async (req, res) => {
                 }
                 if (existing) {
                     await db.updateRestreamDestination(existing.id, destFields);
+                    // A link again may carry the permission Keep title asked for: the next title says how it went.
+                    await db.setRestreamDestinationPageError(existing.id, null);
                 } else {
                     await db.createRestreamDestination(userId, {
                         managed_stream_id: managedStreamId,
@@ -793,6 +892,10 @@ router.get('/oauth/:platform/callback', async (req, res) => {
             linked: true,
             platform,
             username: info.platform_username,
+            // Proof that this sign-in came back: the generation it wrote, and when.
+            generation: conn && conn.generation != null ? Number(conn.generation) : null,
+            connection_id: conn ? Number(conn.id) : null,
+            linked_at: new Date().toISOString(),
             needsManualKey: info.needsManualKey,
             live_status: liveStatus,
             ...(liveStatus === 'not_enabled' ? { notice: platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE } : {}),

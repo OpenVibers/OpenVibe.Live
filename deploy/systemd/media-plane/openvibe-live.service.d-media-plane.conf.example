@@ -1,0 +1,12 @@
+# An example, not installed by any deploy (docs/media-plane.md, "Setting it up on the server").
+# Copy to /etc/systemd/system/openvibe-live.service.d/media-plane.conf, beside socket.conf.
+#
+# Wants=, not Requires= or PartOf=: stopping either unit never stops the other. Live starts without
+# the plane (it asks again every 2 s) and the plane outlives every Live restart.
+[Unit]
+Wants=openvibe-live-media.service
+After=openvibe-live-media.service
+
+[Service]
+# Live reaches the plane's socket (ProtectSystem=strict leaves /run read-only otherwise).
+ReadWritePaths=/run/openvibe-live-media

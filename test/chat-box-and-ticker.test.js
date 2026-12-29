@@ -20,7 +20,19 @@ assert.ok(/t\.closest\('\.ovc-t-emote'\)/.test(read('public/js/emotes.js')), 'a 
 assert.ok(/t\.closest\('\.ovc-t-gif'\) \|\| t\.closest\('\.ovc-tray-i'\)/.test(read('public/js/gif-picker.js')), 'and on the sheet\'s GIF');
 
 const chat = read('public/js/chat.js');
-assert.ok(/const ovc = area\.querySelector\('form\.ovc-v2'\)\?\.__ovc;\n\s*if \(ovc && typeof ovc\.reply === 'function'\) \{\n\s*ovc\.reply\(\{ name: replyData\.username/.test(chat), 'a reply is said inside the shared box');
+// Exercise the shared box itself: source spelling alone cannot show which label a person sees.
+const {document} = require('linkedom').parseHTML('<div class="chat-input-area"><form class="ovc-v2"></form></div><div class="fcw-input-area"><form class="ovc-v2"></form></div>');
+const forms = [...document.querySelectorAll('form')], seen = [];
+forms.forEach((f,i) => {f.__ovc = {reply(v){seen.push([i,v.name,v.text]);f.classList.add('is-replying');},clearBar(){f.classList.remove('is-replying');}};});
+const pick = name => {const i=chat.indexOf('function '+name+'('); assert.notEqual(i,-1); return chat.slice(i,chat.indexOf('\n}',i)+2);};
+const harness=require('node:vm').createContext({document,_spoilFree:String,getChatEl:()=>({}),chatPersonLabel:d=>d.display_name});
+require('node:vm').runInContext('let _chatEditing=false,_chatReplyTo=null;'+['setChatReply','clearChatReply'].map(pick).join('\n'),harness);
+harness.setChatReply({id:7,display_name:'Shown Name',username:'handle',message:'reply text'});
+assert.deepEqual(seen,[[0,'Shown Name','reply text']]);
+harness.setChatReply({ref:{kind:'event',id:'chat:8',title:'Topic'}},{closest:()=>true});
+assert.deepEqual(seen[1],[1,'↪ Topic','']);
+assert.equal(forms[0].classList.contains('is-replying'),false);
+harness.clearChatReply();assert.equal(forms[1].classList.contains('is-replying'),false);
 assert.ok(/f\.__ovc\.clearBar\(\)/.test(chat), 'and cleared there');
 
 const page = read('public/js/app-chatpage.js');

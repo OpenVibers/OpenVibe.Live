@@ -87,6 +87,9 @@ function makeCtx(extra) {
     const r1 = [{ transcript: 'hello there everyone' }]; r1.isFinal = true;
     rec.onresult({ resultIndex: 0, results: [r0, r1] });
     assert.deepEqual(cues.map((c) => [c.text, c.final, c.engine]), [['hello there', false, 'webspeech'], ['hello there everyone', true, 'webspeech']], 'interim and final cues');
+    // requested-vs-confirmed-language (plan 67 review): the recogniser was asked for en-GB, but its
+    // results do not say what it heard, so the label is unknown rather than the language asked for.
+    assert.ok(cues.every((c) => !('lang' in c)), 'browser-voice cues carry no unconfirmed language (asked en-GB, results say none)');
     assert.strictEqual(ws2.stats().cues, 2, 'the session counts cues');
     ws2.stop();
     assert.strictEqual(rec.stopped, true, 'stop reaches the recogniser');
@@ -155,8 +158,49 @@ function makeCtx(extra) {
     assert.strictEqual(devCues.length, 5, `five 100 ms segments recognised (${devCues.length})`);
     assert.deepEqual(modelCalls.map((c) => c[1]), [0, 100, 200, 300, 400], 'segments reach the model in order with their stamps');
     assert.ok(devCues.every((c) => c.engine === 'ondevice' && c.final && typeof c.engineMs === 'number'), 'cues carry the engine and measured latency');
+    assert.ok(devCues.every((c) => !('lang' in c)), 'a model result with no language leaves lang off (unknown), not the default asked for');
     assert.strictEqual(typeof dev.stats().lastLatencyMs, 'number', 'stats expose the last recognition latency');
     dev.stop();
+
+    // requested-vs-confirmed-language (plan 67 review): an on-device cue says the language the
+    // model's result reports, not the one it was asked for; a missing or junk report is unknown.
+    {
+        const reports = [{ language: 'en' }, { language: 'pt-BR' }, {}, { language: 'en-US-x' }, { language: 7 }];
+        const asked = [];
+        const procs2 = [];
+        class FakeAC2 extends FakeAC { createScriptProcessor() { const p = { connect() {}, disconnect() {} }; procs2.push(p); return p; } }
+        const got = [];
+        let allIn;
+        const done = new Promise((resolve) => { allIn = resolve; });
+        const dev2 = api.createSession({
+            engineId: 'ondevice', caps: { webgpu: true, wasm: false, speechRecognition: false, audioContext: true, mediaStream: true },
+            stream: { getAudioTracks: () => [{}] }, AudioContextCtor: FakeAC2, lang: 'es',
+            modelUrl: 'https://cdn.test/model.onnx', segmentMs: 100,
+            loadModel: async () => ({ transcribe: async (pcm16, meta) => { asked.push(meta.lang); return { text: `w${asked.length}`, ...reports[asked.length - 1] }; } }),
+            onCue: (c) => { got.push(c); if (got.length === reports.length) allIn(); },
+        });
+        await dev2.start();
+        procs2[0].onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(8000).fill(0.25) } });   // 5 segments of 100 ms
+        await done;
+        assert.deepEqual(asked, ['es', 'es', 'es', 'es', 'es'], 'the model was asked for Spanish each time');
+        assert.deepEqual(got.map((c) => ('lang' in c ? c.lang : 'unknown')), ['en', 'pt-br', 'unknown', 'unknown', 'unknown'],
+            'each cue says the language the result reports (English heard though Spanish asked), else unknown');
+        dev2.stop();
+    }
+
+    // captionLang (plan 67): a reported language, checked before it rides a cue.
+    assert.strictEqual(api.captionLang('pt-BR'), 'pt-br', 'a region tag is kept, lower-cased');
+    assert.strictEqual(api.captionLang(' fr '), 'fr', 'a bare language is kept');
+    assert.strictEqual(api.captionLang('zh-Hant-TW'), 'zh', 'a longer tag keeps its language');
+    for (const junk of ['', 'x', 'english', 'en_US', 'en-"><b', null, 42]) assert.strictEqual(api.captionLang(junk), null, `junk is no language (${junk})`);
+    // valid-full-tag-before-shortening (plan 67 review): only a tag that is well-formed as a whole is
+    // shortened to its language; a malformed one is unreported, never turned into a normalized label.
+    for (const [tag, want] of [['sr-Latn-RS', 'sr'], ['de-CH-1996', 'de'], ['en-US-x-twain', 'en'], ['zh-yue-HK', 'zh'], ['en-u-ca-gregory', 'en']]) {
+        assert.strictEqual(api.captionLang(tag), want, `a valid long tag keeps its language (${tag})`);
+    }
+    for (const bad of ['en-US-x', 'en--us', 'en-US-', 'en-zzzzzzzzzzzz', 'zh-hant-tw-x', 'en-us-us', 'en-12', 'en-Latn-Latn', 'en-a', 'en-' + 'abcde-'.repeat(12) + 'us']) {
+        assert.strictEqual(api.captionLang(bad), null, `a malformed tag is unreported, not shortened (${bad})`);
+    }
 
     // A session whose engineId is forced but unavailable refuses with the engine's reason.
     const forced = api.createSession({ engineId: 'ondevice', caps: bareCaps, onCue: () => {} });
@@ -191,10 +235,18 @@ function makeCtx(extra) {
         assert.strictEqual(srvCues.length, 1, 'the server cue reached the session');
         assert.deepEqual([srvCues[0].text, srvCues[0].engine, srvCues[0].engineMs], ['from the server', 'server', 42], 'cue shape with measured latency');
         assert.strictEqual(srv.stats().lastLatencyMs, 42, 'stats carry the server latency');
+        assert.ok(!('lang' in srvCues[0]), 'a server cue with no language says none');
+        // Plan 67 (AI-MEDIA-01): the language the server decoded in (#1711) reaches the studio, checked.
+        for (const cb of [...listeners]) cb({ text: 'hola a todos', t0_ms: 900, t1_ms: 1800, lang: 'ES' });
+        for (const cb of [...listeners]) cb({ text: 'olá', t0_ms: 1800, t1_ms: 2400, lang: 'pt-BR' });
+        for (const junk of ['english', 'en_US', 'en-"><b', 'zh-hant-tw', 7]) for (const cb of [...listeners]) cb({ text: 'x', t0_ms: 0, t1_ms: 1, lang: junk });
+        assert.deepEqual(srvCues.slice(1).map((c) => ('lang' in c ? c.lang : 'unknown')), ['es', 'pt-br', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown'],
+            'a server cue keeps a plain language tag, lower-cased, and drops a junk one');
+        const beforeStop = srvCues.length;
         srv.stop();
         assert.strictEqual(stops, 1, 'stop fences the server queue (05:06)');
         for (const cb of [...listeners]) cb({ text: 'late', t0_ms: 0, t1_ms: 1 });
-        assert.strictEqual(srvCues.length, 1, 'unsubscribed after stop');
+        assert.strictEqual(srvCues.length, beforeStop, 'unsubscribed after stop');
     }
 
     console.log('live-captions: pcm16, segmenter stamps, honest availability, choice rules, Web Speech opt-in gate + cues, on-device order + latency');

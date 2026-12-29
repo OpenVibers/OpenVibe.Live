@@ -20,7 +20,11 @@
  *                             amount (not a test) advances the channel's donation goal (goal-update,
  *                             "Goal reached" line and sound, monetization/goal-announce.js)
  *   tts                       a `tts` line in the channel, which Chat reads aloud
- *   media_request             into the media queue at cost 0 — Billing charged it, Tips holds the record
+ *   media_request             into the media queue at cost 0 — Billing charged it, Tips holds the record. The
+ *                             requester is the supporter's Live account (supporter.subject, a usr_… id or a
+ *                             SubjectRef); none, the channel's requests (or live-stream requests) off, the supporter
+ *                             at the channel's per-viewer limit, or the video already queued or playing on the
+ *                             channel answers 422 and queues nothing
  */
 const express = require('express');
 const db = require('../db/database');
@@ -67,9 +71,11 @@ async function release(key) {
     await db.getDb().prepare("DELETE FROM tips_deliveries WHERE idempotency_key = ? AND state = 'pending'").run(key);
 }
 
+/** The Live user id for a Network subject: a usr_… id, or a SubjectRef { type: 'user', id } as Tips sends the supporter. */
 async function channelUserId(subject) {
-    if (!SUBJECT_RE.test(String(subject || ''))) return null;
-    const row = await db.getDb().prepare("SELECT user_id FROM linked_accounts WHERE service = 'network' AND subject_id = ? ORDER BY id DESC LIMIT 1").get(subject);
+    const id = subject && typeof subject === 'object' ? subject.id : subject;
+    if (!SUBJECT_RE.test(String(id || ''))) return null;
+    const row = await db.getDb().prepare("SELECT user_id FROM linked_accounts WHERE service = 'network' AND subject_id = ? ORDER BY id DESC LIMIT 1").get(id);
     return row ? row.user_id : null;
 }
 
@@ -162,19 +168,30 @@ router.post('/deliveries', guard('live.tips_delivery.write'), express.json({ lim
         if (b.effect === 'media_request') {
             const mq = require('../media/media-queue');
             const settings = await mq.getSettings(userId);
+            // The channel's own rules hold for a paid tip too, as in addRequest: requests off, live streams off.
+            if (!settings.enabled) return res.status(422).json({ error: 'Media requests are disabled for this channel' });
             const normalized = await mq.normalizeInput(String((b.media && b.media.url) || ''), settings);
             const max = Number(settings.max_duration_seconds) || 600;
             if (Number.isFinite(normalized.duration_seconds) && normalized.duration_seconds > max) return res.status(422).json({ error: `longer than ${max} seconds` });
-            // Paid through OpenVibe.Billing and recorded by OpenVibe.Tips: Live charges nothing here.
-            const r = await db.run(`INSERT INTO media_requests
-                (streamer_id, stream_id, user_id, username, input, canonical_url, embed_url, provider,
-                 title, thumbnail_url, duration_seconds, cost, queue_position, currency, status, charge_state)
-                VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'free', 'pending', NULL) RETURNING id`, [
-                userId, streamId || null, name, String(b.media.url), normalized.canonical_url,
-                normalized.embed_url || null, normalized.provider, normalized.title,
-                normalized.thumbnail_url || null, normalized.duration_seconds ?? null,
-                (await db.getMediaRequestMaxQueuePosition(userId)) + 1,
-            ]);
+            if (normalized.isLive && !settings.allow_live) return res.status(422).json({ error: 'Live stream requests are disabled for this channel' });
+            // The requester is the supporter's own Live account, found by their Network subject like the tip history's.
+            const requesterId = await channelUserId(b.supporter && b.supporter.subject);
+            if (!requesterId) return res.status(422).json({ error: 'the supporter has no Live account to request media with' });
+            // The per-viewer limit counts the supporter's requests, paid with a tip or not.
+            const mine = await db.countPendingMediaRequestsForUser(userId, requesterId);
+            if (mine >= Number(settings.max_per_user || 3)) return res.status(422).json({ error: `You already have ${mine} active request(s) in queue` });
+            // The channel already has this video queued or playing: it is not queued twice (also when two arrive at once,
+            // below: migration 0097 keeps one).
+            const already = 'That media is already in the queue';
+            if (await db.findActiveMediaRequestByCanonicalUrl(userId, normalized.canonical_url)) return res.status(422).json({ error: already });
+            // Paid through OpenVibe.Billing and recorded by OpenVibe.Tips: Live charges nothing here (cost 0, 'free').
+            const r = await db.createMediaRequest({
+                streamer_id: userId, stream_id: streamId || null, user_id: requesterId, username: name, input: String(b.media.url),
+                canonical_url: normalized.canonical_url, embed_url: normalized.embed_url, provider: normalized.provider, title: normalized.title,
+                thumbnail_url: normalized.thumbnail_url, duration_seconds: normalized.duration_seconds, cost: 0,
+                queue_position: (await db.getMediaRequestMaxQueuePosition(userId)) + 1, currency: 'free', status: 'pending', charge_state: null,
+            });
+            if (!r || !r.changes || !r.lastInsertRowid) return res.status(422).json({ error: already });
             await mq.broadcastQueueUpdate(userId);
             return res.json(await remember(key, { ok: true, ref: { media_request_id: Number(r.lastInsertRowid) } }));
         }

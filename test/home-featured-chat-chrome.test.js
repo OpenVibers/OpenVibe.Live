@@ -325,6 +325,24 @@ const SEED = `(async () => {
             // The restored drill has no external network: CORS/CSP/player console noise from Network/Events/Media is
             // expected; there must be no uncaught exception in the page's own scripts.
             assert.deepStrictEqual(p.state.errors.filter((e) => e.source === 'exception'), [], `${width}: no uncaught page exceptions`);
+            // 12-22 (the owner, on a phone: "tapping them on mobile doesn't have a tooltip, so you can't really figure out what
+            // they even mean"): the count says what it counts, and a tap opens where people watch without opening the stream.
+            const count = await p.evaluate(`(() => {
+                const b = document.querySelector('.hf-viewers'), r = b.getBoundingClientRect();
+                b.scrollIntoView({ block: 'center' });
+                const at = b.getBoundingClientRect(), hit = document.elementFromPoint(at.left + at.width / 2, at.bottom + 7);
+                return { text: b.textContent.trim(), icon: b.querySelector('[data-ov-icon]').dataset.ovIcon, eyes: document.querySelectorAll('.hf-top [data-ov-icon="eye"], .hf-top .fa-eye').length, reach: hit === b, height: r.height };
+            })()`);
+            assert.match(count.text, /^\d+ watching$/, `${width}: the number says what it counts`);
+            assert.deepStrictEqual([count.icon, count.eyes, count.reach], ['members', 0, true], `${width}: people, no second eye, and a finger just below the pill still hits it (${JSON.stringify(count)})`);
+            await p.evaluate("document.querySelector('.hf-viewers').click()");
+            await h.eventually(async () => {
+                const panel = await p.evaluate(`(() => { const o = document.querySelector('.ovp'); if (!o) return null; const r = o.getBoundingClientRect(); return { text: o.textContent, inside: r.left >= 0 && r.right <= innerWidth + 1, open: document.querySelector('.hf-viewers').getAttribute('aria-expanded') }; })()`);
+                assert.ok(panel && /Watching now/.test(panel.text) && /On OpenVibe/.test(panel.text) && !/null/.test(panel.text) && panel.inside && panel.open === 'true', `${width}: the tap explains the count (${JSON.stringify(panel)})`);
+            }, { timeout: 8000 });
+            assert.strictEqual(await p.evaluate('location.pathname'), '/', `${width}: the tap did not open the stream`);
+            await p.evaluate("document.querySelector('.hf-viewers').click()");
+            assert.strictEqual(await p.evaluate("document.querySelectorAll('.ovp').length"), 0, `${width}: a second tap closes it`);
             await p.evaluate('document.querySelector(".hf-livechat").click()');
             await h.eventually(async () => assert.strictEqual(await p.evaluate('location.pathname'), NEW_PATH), { timeout: 8000 });
             console.log(`home-featured-chat-chrome: ${width}px real pinned rename, same nodes/focus, Chrome accessible label, and new channel navigation`);

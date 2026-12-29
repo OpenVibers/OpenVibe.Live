@@ -3,7 +3,7 @@
  * ov-odometer.js draws each digit as a strip of 0-9 that rolls. Those strips were plain text, so a screen reader read a
  * counter of 1,234 as four runs of "0 1 2 3 4 5 6 7 8 9", and copying it pasted the same (11-09: found by the overlap
  * sweep flagging the hero's counters). Now the number itself sits in a visually hidden span that follows every update,
- * and the strips and cells are aria-hidden.
+ * and the strips and cells are aria-hidden. At rest (12-29) a number is only its text, and the strips exist while it rolls.
  *
  *   node test/odometer-a11y.test.js
  */
@@ -37,15 +37,19 @@ function spoken(el) {
 const el = document.getElementById('n');
 window.OVNum.mount(el, 1234);
 assert.strictEqual(spoken(el), '1,234', 'a screen reader hears the number, not the strips');
+assert.strictEqual(el.children.length, 0, 'at rest the number is its text (12-29: the strips are built for a roll only)');
+
+window.OVNum.set(el, 1300);       // same shape: the strips are built and roll
+assert.strictEqual(spoken(el), '1,300', 'the hidden value follows a roll');
 assert.strictEqual(el.querySelectorAll('.ovnum-digit[aria-hidden="true"]').length, 4, 'every rolling digit is hidden from it');
 assert.strictEqual(el.querySelectorAll('.ovnum-cell[aria-hidden="true"]').length, 1, 'and the comma cell');
 assert.strictEqual(el.querySelectorAll('.ovnum-sr').length, 1, 'one hidden copy of the value');
-
-window.OVNum.set(el, 1300);       // same shape: the cells are reused and roll
-assert.strictEqual(spoken(el), '1,300', 'the hidden value follows a roll');
-window.OVNum.set(el, 98765);      // a new shape: rebuilt
-assert.strictEqual(spoken(el), '98,765', 'and a rebuild');
-assert.strictEqual(el.querySelectorAll('.ovnum-sr').length, 1, 'still one copy after a rebuild');
+window.OVNum.set(el, 98765);      // a new shape: nothing to roll from, so text
+assert.strictEqual(spoken(el), '98,765', 'and a jump');
+assert.strictEqual(el.querySelectorAll('.ovnum-sr').length, 0, 'which is plain text again');
+window.OVNum.set(el, 98766);
+assert.strictEqual(el.querySelectorAll('.ovnum-sr').length, 1, 'still one copy in the next roll');
+assert.strictEqual(spoken(el), '98,766');
 
 const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'ov-odometer.js'), 'utf8');
 assert.ok(/\.ovnum-sr\{position:absolute;width:1px;height:1px;[^}]*clip-path:inset\(50%\)/.test(src), 'the copy is visually hidden, not display:none');

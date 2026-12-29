@@ -211,11 +211,21 @@ const chatStub = http.createServer((req, res) => {
         await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(sid)]);
         assert.strictEqual((await get('/api/home/featured')).body.now, null, 'a private Rundown episode is not public');
         await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(sid)]);
+        // No share row yet (its registration failed): the streamer's default audience decides, as on every Rundown page.
+        await db.run("INSERT INTO rundown_prefs (user_id, default_audience, updated_at) VALUES (?, 'private', ov_now())", [streamerId]);
+        assert.strictEqual((await get('/api/home/featured')).body.now, null, 'no share row and an Only me default: not public');
+        await db.run('DELETE FROM rundown_prefs WHERE user_id = ?', [streamerId]);
+        assert.deepStrictEqual((await get('/api/home/featured')).body.now, { kind: 'topic', text: 'Robot arms' }, 'no default chosen: Everyone');
         await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE id = ?", [topicId]);
         assert.strictEqual((await get('/api/home/featured')).body.now, null, 'a hidden topic is not public');
 
         // 18+ streams stay in the featured pick; the card carries the label and Shared's gate.
         await db.run("UPDATE rundown_topics SET status = 'live' WHERE id = ?", [topicId]);
+        // An episode staff hid keeps its takes from before that rule 'live': the Now line asks what the Rundown keeps.
+        await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Pulled', ov_now(), 'hidden')", [sid, streamerId]);
+        assert.strictEqual((await get('/api/home/featured')).body.now, null, 'an episode staff hid is not public');
+        await db.run('DELETE FROM rundown_episodes WHERE stream_id = ?', [sid]);
+        assert.deepStrictEqual((await get('/api/home/featured')).body.now, { kind: 'topic', text: 'Robot arms' }, 'shown again once it is not hidden');
         await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ?', [sid]);
         const f3 = await get('/api/home/featured');
         assert.strictEqual(f3.body.stream.id, sid, 'an 18+ stream is still featured');

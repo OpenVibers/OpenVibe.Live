@@ -734,7 +734,7 @@ button{font:inherit}
       </div>
       <div class="info">
         <div class="title">${esc(s.title||"Untitled stream")}</div>
-        <div class="meta">${esc("@" + (s.username||s.display_name||"OpenVibe.Live"))}</div>
+        <div class="meta">${esc("@" + (s.display_name||s.username||"OpenVibe.Live"))}</div>
       </div>
     </a>`;
   }
@@ -890,6 +890,7 @@ button{font:inherit}
     // Auto-scroll only if the viewer is already near the bottom (don't yank them up mid-read).
     const nearBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 60;
     const el=document.createElement("div");
+    if(m.id!=null)el.dataset.id=String(m.id);
     if(m.type==="system"){
       el.className="msg system";
       el.textContent=m.message||"System";
@@ -897,7 +898,7 @@ button{font:inherit}
       el.className="msg";
       const plat=String(m.source_platform||"").toLowerCase();
       const isRelay=!!m.source_platform;
-      const isAnon=!!m.anon_id && !m.user_id;
+      const isAnon=OpenVibeChat.isGuestLine(m);
       const kind=isRelay?"relay":(isAnon?"anon":"user");
       const uname=String(m.core_username||m.username||"").replace(/^@/,"");
       // Strip any "[Platform]" prefix from relay display names — the FA badge shows the platform.
@@ -999,6 +1000,7 @@ button{font:inherit}
       try{
         const m=JSON.parse(e.data);
         if(m.type==="chat")addMsg(m);
+        else if(m.type==="delete-messages"&&Array.isArray(m.ids)){const gone=new Set(m.ids.map(String));messages.querySelectorAll("[data-id]").forEach(x=>{if(gone.has(x.dataset.id))x.remove();});}
         // (footer now shows unique chatters from the log, updated in trackChatter)
       }catch{}
     };

@@ -18,7 +18,7 @@
      • resize it: the handle on its inner corner (a mouse), two fingers (a phone), or a double
        tap for small or large; the size and corner are remembered on this device;
      • a tap shows its controls (always shown under a mouse hover): sound, the channel's chat,
-       back to the channel, close. The chat opens the channel's own chat (/popout/<name>)
+       back to the channel, close. The chat opens OpenVibe.Chat's embeddable room for the channel
        beside it, or as a sheet above the app bar on a phone, while the picture keeps playing.
 
    Rules:
@@ -106,6 +106,10 @@
 .ov-mp-chat-h .ov-mp-b{background:transparent;color:inherit;width:30px;height:30px}
 .ov-mp-chat-h .ov-mp-b:hover{background:rgba(127,127,127,.18)}
 .ov-mp-chat iframe{flex:1;width:100%;border:0;background:transparent}
+.ov-mp-chat-embed{flex:1;min-height:0;display:flex;flex-direction:column}
+.ov-mp-chat-embed .ov-chat-embed{flex:1;min-height:0}
+.ov-mp-chat-fallback{margin:0;padding:16px;color:var(--text-secondary,#9fb0c8);font:400 14px/1.5 system-ui,sans-serif}
+.ov-mp-chat-fallback a{color:var(--accent,#60a5fa)}
 `;
         (document.head || document.documentElement).appendChild(st.styleEl);
     }
@@ -257,11 +261,107 @@
     }
 
     // ── The channel's chat beside the picture (a sheet above the app bar on a phone) ──
+    // The room is OpenVibe.Chat's embeddable channel page (M8-PIPCHAT), signed in silently with the token
+    // this site already holds — never Live's /popout page in a frame (the same room the portable overlay
+    // opens on other sites; one room, every surface).
+    const chatBase = () => String(window.OpenVibeChatBase || 'https://openvibe.chat').replace(/\/+$/, '');
+    const chatToken = () => { try { return typeof getStoredAuthToken === 'function' ? getStoredAuthToken() : null; } catch { return null; } };
+    const CHAT_TIMEOUT_MS = 12000;
+    const installedChatEmbed = () => (typeof window.OpenVibeChatEmbed?.mount === 'function' ? window.OpenVibeChatEmbed : null);
+    let chatEmbedLoading = null, chatEmbedRetries = 0;
+    function loadChatEmbed() {
+        const installed = installedChatEmbed();
+        if (installed) return Promise.resolve(installed);
+        if (!chatEmbedLoading) chatEmbedLoading = new Promise((ok) => {
+            const sc = document.createElement('script');
+            let finished = false;
+            const end = (api) => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timer);
+                sc.onload = sc.onerror = null;
+                if (!api) sc.remove();
+                ok(api);
+            };
+            const timer = setTimeout(() => end(null), CHAT_TIMEOUT_MS);
+            sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-chat-embed.js') : '/shared/ov-chat-embed.js';
+            // A removed script can still be downloading; an identical retry would join that request.
+            if (chatEmbedRetries) {
+                const retry = new URL(sc.src);
+                retry.searchParams.set('mp_retry', chatEmbedRetries);
+                sc.src = retry.href;
+            }
+            sc.onload = () => end(installedChatEmbed());
+            sc.onerror = () => end(null);
+            try { document.head.appendChild(sc); } catch { end(null); }
+        }).then((api) => {
+            if (!api) { chatEmbedLoading = null; chatEmbedRetries++; }
+            return api;
+        });
+        return chatEmbedLoading;
+    }
+    function chatFallback(holder) {
+        holder.textContent = '';
+        const p = document.createElement('p'); p.className = 'ov-mp-chat-fallback';
+        p.appendChild(document.createTextNode('Chat could not load here. '));
+        const a = document.createElement('a');
+        a.href = `${chatBase()}/channel/${encodeURIComponent(st.user)}`;
+        a.target = '_blank'; a.rel = 'noopener';
+        a.textContent = 'Open the channel chat';
+        p.appendChild(a);
+        holder.appendChild(p);
+    }
+    function closeChannelChat() {
+        const opening = st.chatEmbed;
+        st.chatEmbed = null;
+        if (!opening) return;
+        clearTimeout(opening.timer);
+        try { opening.handle?.destroy(); } catch { /* already gone */ }
+    }
+    async function openChannelChat(holder, guest = false) {
+        closeChannelChat();
+        const opening = st.chatEmbed = { handle: null, timer: 0 };
+        const current = () => st.chatEmbed === opening && st.chat?.querySelector('.ov-mp-chat-embed') === holder;
+        const fail = () => {
+            if (!current()) return;
+            closeChannelChat();
+            chatFallback(holder);
+        };
+        try {
+            const api = await loadChatEmbed();
+            if (!current()) return;
+            if (!api) { fail(); return; }
+            const base = chatBase();
+            const path = `/channel/${encodeURIComponent(st.user)}`;
+            opening.timer = setTimeout(fail, CHAT_TIMEOUT_MS);
+            // A browser that keeps no sign-in in the frame gets the room read-only as a guest: Shared opens it again
+            // through Chat's bootstrap with no token (keepRoom). A room only counts after its frame's own bootstrap
+            // (Shared's 12-23 rule), so the guest room is never set on the frame directly.
+            opening.handle = api.mount(holder, {
+                base, path, shell: 'channel', title: `${st.title} chat`, keepRoom: true,
+                token: guest ? () => null : chatToken,
+                onReady: () => { if (current()) clearTimeout(opening.timer); },
+                onSignin: () => {
+                    if (!current()) return;
+                    const b = document.getElementById('openvibe-login-btn');
+                    if (b && typeof b.click === 'function') b.click();
+                    else if (typeof doLogin === 'function') doLogin();
+                },
+                onFallback: fail,
+            });
+            if (!opening.handle?.frame) { fail(); return; }
+        } catch { fail(); }
+    }
+    window.addEventListener('openvibe-auth-changed', (event) => {
+        const holder = st.chat?.querySelector('.ov-mp-chat-embed');
+        if (holder) openChannelChat(holder, event.detail?.user === null);
+    });
     function toggleChat(force) {
         const open = force != null ? force : !st.chat;
         const btn = st.box && st.box.querySelector('[data-mp="chat"]');
         if (!open) {
             const c = st.chat; st.chat = null;
+            closeChannelChat();
             if (btn) btn.setAttribute('aria-pressed', 'false');
             if (c) { c.classList.remove('is-open'); setTimeout(() => c.remove(), reduced() ? 0 : 260); }
             if (c && st.box) settle(st.corner, st.w);      // back to its corner from above the sheet
@@ -276,13 +376,12 @@
         const x = document.createElement('button'); x.type = 'button'; x.className = 'ov-mp-b'; x.setAttribute('aria-label', 'Close the chat'); x.innerHTML = ICON.close;
         x.addEventListener('click', () => toggleChat(false));
         h.append(t, x);
-        const f = document.createElement('iframe');
-        f.title = `${st.title}'s chat`;
-        f.src = `/popout/${encodeURIComponent(st.user)}`;
-        f.loading = 'eager';
-        c.append(h, f);
+        const holder = document.createElement('div');
+        holder.className = 'ov-mp-chat-embed';
+        c.append(h, holder);
         document.body.appendChild(c);
         st.chat = c;
+        openChannelChat(holder);
         if (btn) btn.setAttribute('aria-pressed', 'true');
         placeChat();
         requestAnimationFrame(() => requestAnimationFrame(() => c.classList.add('is-open')));

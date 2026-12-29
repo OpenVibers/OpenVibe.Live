@@ -62,6 +62,8 @@ const VOICE_CATALOG = {
     warlord:        { name: 'WarLord',           emoji: '⚔️', engine: 'espeak-ng', rarity: 'rare',      tier: 3, params: { voice: 'en+m7',         pitch: 10,  speed: 110 } },
     degenking:      { name: 'DegenKing',         emoji: '👑', engine: 'espeak-ng', rarity: 'rare',      tier: 3, params: { voice: 'en+m5',         pitch: 75,  speed: 195 } },
     fisherman:      { name: 'OldManSea',         emoji: '🎣', engine: 'espeak-ng', rarity: 'rare',      tier: 3, params: { voice: 'en+m4',         pitch: 30,  speed: 95  } },
+    // A Live skill-mastery voice (vs_mine_dwarf_lord): deep and slow. Chat's entry, word for word.
+    vs_mine_dwarf_lord: { name: 'DwarfLord',      emoji: '⛏️', engine: 'espeak-ng', rarity: 'legendary', tier: 5, params: { voice: 'en+m7',         pitch: 5,   speed: 120 } },
     coinlord:       { name: 'CoinLord',          emoji: '💰', engine: 'espeak-ng', rarity: 'rare',      tier: 3, params: { voice: 'en+m6',         pitch: 40,  speed: 150 } },
 
     // ── Google Cloud TTS voices ───────────────────────────────
@@ -91,6 +93,10 @@ const VOICE_CATALOG = {
     // Journey
     gc_journey_sage:    { name: 'JourneySage',       emoji: '🗺️', engine: 'google-cloud', rarity: 'mythic', tier: 6, cloudVoice: { name: 'en-US-Journey-D',  gender: 'MALE',   locale: 'en-US' } },
     gc_journey_oracle:  { name: 'JourneyOracle',     emoji: '🗺️', engine: 'google-cloud', rarity: 'mythic', tier: 6, cloudVoice: { name: 'en-US-Journey-F',  gender: 'FEMALE', locale: 'en-US' } },
+    // One of a kind (2026-10-22): the Vegas Announcer, a deep, unhurried Neural2 voice. Chat's entry, word for word.
+    voice_vegas:        { name: 'VegasAnnouncer',    emoji: '🎙️', engine: 'google-cloud', rarity: 'mythic', tier: 6, cloudVoice: { name: 'en-US-Neural2-J',  gender: 'MALE',   locale: 'en-US', pitch: -4.0, speakingRate: 0.9 } },
+    // One of a kind (2026-10-23): the Bass Boss, the deepest Neural2 voice there is (pitch -8). Chat's entry, word for word.
+    voice_twofat:       { name: 'BassBoss',          emoji: '🎛️', engine: 'google-cloud', rarity: 'mythic', tier: 6, cloudVoice: { name: 'en-US-Neural2-D',  gender: 'MALE',   locale: 'en-US', pitch: -8.0, speakingRate: 1.0 } },
     gc_journey_whisper: { name: 'JourneyWhisper',    emoji: '🗺️', engine: 'google-cloud', rarity: 'mythic', tier: 6, cloudVoice: { name: 'en-US-Journey-O',  gender: 'FEMALE', locale: 'en-US' } },
 
     // ── Amazon Polly voices ───────────────────────────────────
@@ -319,10 +325,12 @@ function synthesizeGoogleCloud(text, voiceDef) {
         if (!sa && !apiKey) return reject(new Error('Google Cloud TTS not configured'));
 
         const cv = voiceDef.cloudVoice;
+        // A voice's own pitch and rate (voice_twofat's -8, voice_vegas's -4 at 0.9) go to Google, as Chat sends them;
+        // without them the one-of-a-kind voices sound like the plain Neural2 voice they are built on.
         const requestBody = JSON.stringify({
             input: { text },
             voice: { languageCode: cv.locale, name: cv.name, ssmlGender: cv.gender },
-            audioConfig: { audioEncoding: 'MP3', speakingRate: 1.0, pitch: 0.0 },
+            audioConfig: { audioEncoding: 'MP3', speakingRate: cv.speakingRate != null ? cv.speakingRate : 1.0, pitch: cv.pitch != null ? cv.pitch : 0.0 },
         });
 
         let headers = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(requestBody) };

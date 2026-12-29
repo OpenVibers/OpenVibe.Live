@@ -123,5 +123,10 @@ const mint = (opts) => checkout.mintCheckoutLink('alex', 'pcsub:42', { purpose: 
     assert.strictEqual(api.calls.at(-1).query.item_name, '500 Vibes');
     assert.strictEqual(api.calls.at(-1).query.purpose, 'vibes');
 
+    // ── a direct subscription's receiving account (Billing requires it): the connected streamer's own username ──
+    assert.strictEqual(await checkout.directAccount(1), 'alex');
+    assert.strictEqual(await checkout.directAccount(2), null, 'no checkout:attribute grant, no direct route');
+    assert.strictEqual(await checkout.directAccount(99), null);
+
     console.log('✅ powerchat checkout-intent tests passed');
 })().catch((e) => { console.error('❌', e); process.exit(1); });
