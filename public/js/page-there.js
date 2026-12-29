@@ -62,12 +62,15 @@
         list.dataset.none = problems.length ? '' : '1';
         if (!problems.length) list.append(el('li', { class: 'pt-fine', text: 'Nothing wrong. RobotStreamer takes this.' }));
     }
+    // Answers can come back out of order: only the newest question's counts. ticket('name') → is this one still the newest?
+    const asked = {};
+    const ticket = (what) => { const n = (asked[what] = (asked[what] || 0) + 1); return () => asked[what] === n; };
     const descChanged = debounce(async () => {
         const ta = $('#pt-desc');
         if (!ta || !st.page) return;
-        const text = ta.value;
+        const text = ta.value, newest = ticket('description');
         const problems = await check('description', text);
-        if (!st || ta.value !== text) return;
+        if (!st || !newest() || ta.value !== text) return;
         st.descProblems = problems;
         showProblems($('#pt-desc-problems'), problems, (p) => lineOf(text, p.at));
         drawPreview();
@@ -76,8 +79,9 @@
     const nameChanged = debounce(async () => {
         const inp = $('#pt-name');
         if (!inp || !st.page) return;
-        const problems = await check('name', inp.value);
-        if (!st) return;
+        const text = inp.value, newest = ticket('name');
+        const problems = await check('name', text);
+        if (!st || !newest() || inp.value !== text) return;
         st.nameProblems = problems;
         $('#pt-name-problem').textContent = problems.length ? problems[0].words : '';
         sync();
@@ -97,12 +101,14 @@
         const ok = el('button', { type: 'button', class: 'ovk-btn ovk-btn--primary', disabled: true, text: 'Put it in' });
         const recheck = debounce(async () => {
             let fine = true;
+            const newest = ticket('part');
             for (const { input, kind, optional, line } of inputs) {
                 const v = input.value.trim();
                 if (!v) { line.textContent = ''; if (!optional) fine = false; continue; }
                 // A picture is checked as RobotStreamer would take it: on i.imgur.com, ending in .gif, .png or .jpg.
                 const value = kind === 'pic' ? `<img src=${v}>` : kind === 'url' ? `<a href=${v}>` : v;
                 const problems = await check('description', value);
+                if (!newest()) return;
                 line.textContent = problems.length ? problems[0].words : '';
                 if (problems.length) fine = false;
             }
@@ -154,8 +160,9 @@
     }
     const rowsChanged = debounce(async () => {
         if (!st || !st.page) return;
+        const newest = ticket('panels');
         const problems = await check('panels', st.rows);
-        if (!st) return;
+        if (!st || !newest()) return;
         st.rowProblems = problems;
         showProblems($('#pt-rows-problems'), problems, (p) => (p.at.button ? `Row ${p.at.row}, button ${p.at.button}` : `Row ${p.at.row || ''}`).trim());
         sync();

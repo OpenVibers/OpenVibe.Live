@@ -64,7 +64,8 @@ const server = http.createServer((req, res) => {
         const json = body ? JSON.parse(body) : {};
         const send = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
         if (req.method === 'GET' && url.pathname === API) return send(200, { site: 'RobotStreamer', fields: rs.fields(), page, versions });
-        if (req.method === 'POST' && url.pathname === `${API}/check`) return send(200, { problems: rs.check(json.field, json.value) });
+        // A name of 200 letters is answered late: after the answer to what was typed next.
+        if (req.method === 'POST' && url.pathname === `${API}/check`) return setTimeout(() => send(200, { problems: rs.check(json.field, json.value) }), json.field === 'name' && String(json.value).length >= 200 ? 900 : 0);
         if (req.method === 'PUT' && url.pathname === API) {
             puts.push(json);
             for (const [k, v] of Object.entries(json)) { const p = rs.check(k, v); if (p.length) return send(400, { error: p[0].words, problems: p }); }
@@ -195,6 +196,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             await h.eventually(async () => { assert.ok(puts.at(-1).panels); }, { timeout: 4000, every: 50 });
             assert.deepStrictEqual(puts.at(-1).panels, [{ from: 0, label: 'Drive', buttons: [{ from: [0, 0], label: 'Fwd', command: 'f', price: 0, style: { bg: '2a6dd9', text: 'ffffff' } }] }],
                 'the screen sends what it shows and where each button came from; the server keeps the sound');
+            // Two questions at once: the first answer comes last, and is about a name that is not there any more.
+            const name = (v) => p.evaluate(`(() => { const i = document.querySelector('#pt-name'); i.value = ${JSON.stringify(v)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+            const said = () => p.evaluate(`document.querySelector('#pt-name-problem').textContent`);
+            await name('N'.repeat(200)); await new Promise((r) => setTimeout(r, 400));
+            await name('Rover'); await new Promise((r) => setTimeout(r, 1300));
+            assert.strictEqual(await said(), '', 'a late answer about an older name is not shown');
+            await name('N'.repeat(200)); await h.eventually(async () => assert.ok(await said(), 'the name is too long'), { timeout: 4000, every: 50 });
             console.log(`page-there-chrome ${at}: frame ${f.frameW}, no sideways scroll, 44 px targets, nothing moved while typing`);
             await context.dispose();
         }
