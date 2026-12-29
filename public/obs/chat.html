@@ -812,10 +812,13 @@ body.no-shadow .msg { text-shadow: none; }
             if (!resp.ok) return;
             const data = await resp.json();
             const messages = data.messages || data || [];
-            // Render in chronological order (API returns newest first)
-            const sorted = [...messages].reverse();
-            for (const msg of sorted) {
-                addMessage(msg, true);
+            // Oldest first, whichever way they came. A stored row says what it is in message_type; only a message that arrives
+            // live has a type, and addMessage goes by it: without one every older line was dropped and the overlay began empty.
+            const rows = messages.filter((m) => m && !m.is_deleted && !m.is_filtered && !m.archive_removed_at)
+                .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+            for (const msg of rows) {
+                if (msg.message_type === 'system') continue;   // "is live", "joined": news then, not now
+                addMessage({ ...msg, type: 'chat' }, true);
             }
         } catch { /* ignore */ }
     }
