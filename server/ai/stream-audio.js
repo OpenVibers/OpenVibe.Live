@@ -435,7 +435,7 @@ async function startContinuousCapture(stream) {
     let ff;
     try {
         ff = src && src.sdp
-            ? require('../streaming/webrtc-sfu').worker.spawn({ bin: 'ffmpeg', args: ['-hide_banner', '-loglevel', 'error', ...args], sdp: src.sdp,
+            ? require('../streaming/webrtc-sfu').worker.spawn({ program: 'ffmpeg', args: ['-hide_banner', '-loglevel', 'error', ...args], sdp: src.sdp,
                 appData: { capture: { streamId: stream.id, kind: 'speech', transportId: src.transportId, producerId, firstIndex, startedAt, runs: _runs.get(stream.id) || [] } } })
             : spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
     } catch { cleanup(); return false; }
@@ -503,6 +503,7 @@ function adoptPlaneCaptures(processes = [], plains = new Map()) {
             startedAt: Number(tag.startedAt) || Date.now(), producerId: tag.producerId || null, firstIndex: Number(tag.firstIndex) || 0, plane: true };
         _capturing.set(id, entry);
         _follow(id, entry);
+        proc.release();   // watched now: an end heard during the adoption reaches _follow's listeners (client.js)
         _watchProducers();
         console.log(`[AI-Hear] stream ${id}: the media plane's capture goes on (ffmpeg ${proc.pid})`);
     }

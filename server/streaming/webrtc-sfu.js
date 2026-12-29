@@ -114,16 +114,18 @@ class WebRTCSFU extends EventEmitter {
 
     /**
      * Rooms from what the plane holds. WHIP and WHEP connections, the recorder's plain transports, the restreams'
-     * (with their FFmpeg) and the site's player's and the browser studio's (held for their pages) outlive a Live; the
-     * rest closed with it.
+     * (with their FFmpeg), the site's player's and the browser studio's (held for their pages) and the RobotStreamer
+     * passthroughs outlive a Live; the rest closed with it.
      */
     async _adoptPlane(objects) {
         this.rooms.clear();
         this._dropHeld();
-        const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [];
+        const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [], relays = [];
         const captures = new Map(), captureRuns = [], stills = [];
         for (const o of objects) {
-            if (o._t === 'process') {
+            if (o._t === 'relay') {
+                relays.push(o);   // its plain consumers are the relay's own in the plane, not in this list
+            } else if (o._t === 'process') {
                 (o.appData.capture ? captureRuns : processes).push(o);
             } else if (o._t === 'router') {
                 if (!o.appData.roomId) { o.close(); continue; }
@@ -177,6 +179,7 @@ class WebRTCSFU extends EventEmitter {
         require('./whep-handler').adoptPlaneSessions(this.rooms);
         await require('./recorder').adoptPlaneRecordings(recordings);
         await require('./restream-manager').adoptPlaneRestreams(processes, restreams);
+        await require('../integrations/rs-passthrough-relay').adoptPlaneRelays(relays);
     }
 
     /**
