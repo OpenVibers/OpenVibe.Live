@@ -422,8 +422,11 @@ function renderRoute(html, urlPath) {
         out = out.replace('<body>', '<body class="ov-nav-overlay">');
         // The overlay must have its final height when the navigation mounts over the hero.
         const navStyles = [['navbar.css', ' id="openvibe-navbar-styles"'], ['ov-mark.css', ' id="ov-mark-css"']];
+        // The first paint waits for the whole hero (12-29): painted while the page was still being read, the hero grew
+        // under the reader in two or three steps (layout shift 0.27 at 1280 px, 4x slower), more often once the home's
+        // lower part is folded and the first paint comes sooner. #live-count is the first element after the hero.
         out = out.replace('</head>', navStyles.map(([file, id]) =>
-            `<link rel="stylesheet"${id} href="${versioned('/shared/' + file)}">`).join('\n') + '\n</head>');
+            `<link rel="stylesheet"${id} href="${versioned('/shared/' + file)}">`).join('\n') + '\n<link rel="expect" href="#live-count" blocking="render">\n</head>');
     }
     if (lateTags) out = out.replace('</head>', `    ${lateTags}\n</head>`);
     // The route's page markup, inline: a direct visit renders without a second round trip, and

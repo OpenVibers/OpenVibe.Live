@@ -43,7 +43,10 @@ async function homeList(entries, { ok = true } = {}) {
         fetch: async (url) => { asked = url; return { ok, status: ok ? 200 : 503, json }; },
     };
     vm.createContext(ctx);
-    vm.runInContext(`${rule ? rule[0] : ''}${fn[0]};globalThis.run = loadHomeChangelog;globalThis.rule = typeof HOME_BUMP_TITLE === 'undefined' ? null : HOME_BUMP_TITLE;`, ctx);
+    // Where the list is, is open here: the real helper, which answers at once without home-fold.js.
+    const opened = /function _homeOpened\([^\n]*\n/.exec(src);
+    assert.ok(opened, 'app-home.js has _homeOpened');
+    vm.runInContext(`${rule ? rule[0] : ''}${opened[0]}${fn[0]};globalThis.run = loadHomeChangelog;globalThis.rule = typeof HOME_BUMP_TITLE === 'undefined' ? null : HOME_BUMP_TITLE;`, ctx);
     await ctx.run();
     return { drawn, html: container.innerHTML, asked, rule: ctx.rule };
 }

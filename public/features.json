@@ -64,6 +64,7 @@
         "/js/ov-live-realtime.js",
         "/js/card-preview-live.js",
         "/js/home-hero-copy.js",
+        "/js/home-fold.js",
         "/js/app-home.js",
         "/js/ov-odometer.js",
         "/js/ov-density.js",
