@@ -4056,6 +4056,7 @@ let _aboutIsOwner = false;    // is the viewer the streamer?
 let _aboutCanEdit = false;    // can the viewer edit (streamer, or an allowed mod)?
 let _aboutEditMode = false;
 let _aboutDirty = false;      // has anything changed since entering edit mode?
+let _aboutSaved = null;       // bio, panels and AI overview choice as visitors see them, kept while the editor is open
 let _aboutSession = 0;        // bumps whenever the editor opens or closes: late answers from an older session change nothing
 let _aboutRevision = 0;       // bumps on every change: a save's answer only closes the editor for the revision it sent
 const _aboutPanelUploads = new WeakMap(); // panel → its latest picture request; an older one that lands later is dropped
@@ -4094,6 +4095,7 @@ function _renderChannelAbout(ch, data = null) {
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
     _aboutDirty = false;
+    _aboutSaved = null;
     _aboutSession++;
     _renderAboutView();
 }
@@ -4728,11 +4730,15 @@ function editAboutFromTab() {
 }
 function toggleAboutEdit() {
     if (!_aboutCanEdit) return;
-    _aboutEditMode = !_aboutEditMode;
+    // Closing the editor with the pencil is Cancel: it puts back the About the editor opened with.
+    if (_aboutEditMode) { cancelAboutEdit(); return; }
+    // Each panel is copied: the inputs change panels in place.
+    _aboutSaved = { bio: _aboutBio, panels: _aboutPanels.map(p => ({ ...p })), aiPref: _aboutAiPref };
+    _aboutEditMode = true;
     // Changes count from the moment the editor opens; a redraw while editing keeps them (and the Save button).
     _aboutDirty = false;
     _aboutSession++;
-    if (_aboutEditMode) _renderAboutEdit(); else _renderAboutView();
+    _renderAboutEdit();
 }
 function _renderAboutEdit() {
     const host = document.getElementById('ch-about-content');
@@ -4846,7 +4852,21 @@ function addAboutPanel(type) {
     _markAboutDirty();
 }
 function removeAboutPanel(i) { _aboutPanels.splice(i, 1); _renderAboutEdit(); _markAboutDirty(); }
-function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; _aboutSession++; if (window.ChannelSocials) ChannelSocials.reset(); _renderAboutView(); }
+// Leaving the editor without saving puts back the About it opened with (or the one a save since stored): the page
+// shows what visitors see, and opening the editor again starts from it. An editor holding just that About keeps its
+// panels as they are (the same objects), so the session alone decides which late pictures are dropped.
+function cancelAboutEdit() {
+    const kept = _aboutSaved;
+    if (kept && JSON.stringify([_aboutBio, _aboutPanels, _aboutAiPref]) !== JSON.stringify([kept.bio, kept.panels, kept.aiPref])) {
+        _aboutBio = kept.bio;
+        _aboutPanels = kept.panels.map(p => ({ ...p }));
+        _aboutAiPref = kept.aiPref;
+    }
+    _aboutSaved = null;
+    _aboutEditMode = false; _aboutDirty = false; _aboutSession++;
+    if (window.ChannelSocials) ChannelSocials.reset();
+    _renderAboutView();
+}
 // Remove image is the panel's newest picture choice: a picture still going up for it is dropped when it lands.
 function _removeAboutPanelImage(i) {
     const panel = _aboutPanels[i];
@@ -4924,6 +4944,14 @@ async function _sendAboutSave(job) {
         const sameEditor = _aboutEditMode && session === _aboutSession && _aboutCh === ch;
         // Changed after Save was pressed: those changes are not in this answer, so the editor stays open with Save.
         const newer = sameEditor && revision !== _aboutRevision;
+        // This channel's About is now what was sent. An editor that is open keeps its own edits, and Cancel there puts
+        // back the stored About. With no editor open (Cancel was pressed while the save was on its way) the view
+        // shows it. Another channel's page, or a reloaded About, is left alone.
+        if (_aboutCh === ch) {
+            const stored = { bio, panels: JSON.parse(job.panels).map(_normalizeAboutPanel), aiPref: job.pref };
+            if (_aboutEditMode) _aboutSaved = stored;
+            else { _aboutBio = stored.bio; _aboutPanels = stored.panels; _aboutAiPref = stored.aiPref; _aboutSaved = null; _renderAboutView(); }
+        }
         if (saved && Array.isArray(saved.social_links) && _aboutCh === ch) {
             _aboutSocials = saved.social_links;
             if (_aboutCh) { _aboutCh.social_links = saved.social_links; if (saved.social_links_editor) _aboutCh.social_links_editor = saved.social_links_editor; }
@@ -4942,6 +4970,7 @@ async function _sendAboutSave(job) {
         if (sameEditor) {
             _aboutEditMode = false;
             _aboutDirty = false;
+            _aboutSaved = null;
             _aboutSession++;
             _renderAboutView();
         }

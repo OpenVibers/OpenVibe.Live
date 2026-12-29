@@ -243,6 +243,7 @@ let server;
     popup.closed = true;
     for (let i = 0; i < 4 && poll; i++) { await poll(); await flush(); }
     assert.match(line.textContent || line.innerHTML, /closed before it finished/, 'the sheet says so, where the person looks');
+    assert.ok(!toasts.some((t) => /Signed in/.test(t.msg)), 'and claims no sign-in: ' + JSON.stringify(toasts));
     const late = await startAndCallback(951);
     send(late);
     await flush();

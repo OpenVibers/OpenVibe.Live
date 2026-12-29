@@ -388,6 +388,8 @@ effectsRouter.post('/ban', async (req, res) => {
     if (b.action === 'unban') {
         const userId = int(b.user_id);
         if (!userId) return fail(res, 400, 'user_id required');
+        // Lifting a site-wide ban is the owner's alone (2026-11-13), from chat as from the staff console.
+        if (!streamId && !permissions.isOwner(actor)) return fail(res, 403, 'Only the owner can lift a site-wide ban.');
         if (streamId) await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id = ?', [userId, streamId]);
         else await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
         return res.json({ ok: true });

@@ -7499,10 +7499,10 @@ function _openGlobalFeed() {
     const wsUrl = `${protocol}://${host}:${port}/ws/chat?${params.toString()}`;
     const ws = new WebSocket(wsUrl);
     _globalFeedWs = ws;
-    _globalFeedReconnectDelay = 3000;
 
     ws.onopen = () => {
         if (_globalFeedWs !== ws) return;
+        _globalFeedReconnectDelay = 3000; // back to the first step only once a socket opened
         ws.send(JSON.stringify({ type: 'join', token: token || undefined }));
         console.log('[CrossFeed] Global feed connected');
     };
@@ -7515,18 +7515,20 @@ function _openGlobalFeed() {
         } catch { /* ignore */ }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (e) => {
         if (_globalFeedWs !== ws) return;
         _globalFeedWs = null;
-        // Auto-reconnect if still desired
+        if (e && e.code === 4029) _globalFeedReconnectDelay = _GLOBAL_FEED_RECONNECT_MAX; // per-address cap: back off
+        // Auto-reconnect if still desired, spread like the main socket so viewers do not all retry at once
         const wantFeed = chatStreamId && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream);
         if (wantFeed) {
+            const delay = _globalFeedReconnectDelay * (0.75 + Math.random() * 0.5);
             _globalFeedReconnectTimer = setTimeout(() => {
                 _globalFeedReconnectTimer = null;
                 if (chatStreamId && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream)) {
                     _openGlobalFeed();
                 }
-            }, _globalFeedReconnectDelay);
+            }, delay);
             _globalFeedReconnectDelay = Math.min(_globalFeedReconnectDelay * 1.5, _GLOBAL_FEED_RECONNECT_MAX);
         }
     };

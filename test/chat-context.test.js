@@ -620,7 +620,10 @@ const waitFor = async (pred, what, ms = 3000) => {
         assert.strictEqual((await ban({ action: 'unban', actor_user_id: mod, moderation_stream_id: streamId, stream_id: null, user_id: viewer })).status, 403, 'a channel mod cannot lift a site-wide ban');
         assert.strictEqual((await ban({ action: 'unban', actor_user_id: mod, moderation_stream_id: streamId, stream_id: streamId, user_id: viewer })).status, 200);
         assert.ok(await db.get('SELECT 1 FROM bans WHERE user_id = ? AND stream_id IS NULL', [viewer]), 'the channel unban left the site-wide row');
-        assert.strictEqual((await ban({ action: 'unban', actor_user_id: admin, stream_id: null, user_id: viewer })).status, 200);
+        // Lifting a site-wide ban is the owner's alone: global staff below the owner are refused and the row stays.
+        assert.strictEqual((await ban({ action: 'unban', actor_user_id: admin, stream_id: null, user_id: viewer })).status, 403, 'an admin who is not the owner cannot lift a site-wide ban from chat');
+        assert.ok(await db.get('SELECT 1 FROM bans WHERE user_id = ? AND stream_id IS NULL', [viewer]), 'the refused unban left the site-wide row');
+        assert.strictEqual((await ban({ action: 'unban', actor_user_id: owner, stream_id: null, user_id: viewer })).status, 200);
         assert.ok(!await db.get('SELECT 1 FROM bans WHERE user_id = ?', [viewer]));
 
         // 7. TTS settings: admins; credentials only the owner.
