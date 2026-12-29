@@ -37,7 +37,8 @@
     }
     function visitorSubject(subject, files, announcedSubjects, depth = 0) {
         const raw = String(subject || '').trim(), title = clean(raw);
-        if (!title || title === '…' || onlyWorkshopFiles(files) || isBumpTitle(raw) || isBumpTitle(title) || WORKSHOP.test(title) || INTERNAL.test(title) || SWITCHED_OFF.test(title)) return null;
+        // A title that is a command's flag ("--help", a slip of 12-29) says nothing to anybody.
+        if (!title || title === '…' || /^--?[a-z]/i.test(title) || onlyWorkshopFiles(files) || isBumpTitle(raw) || isBumpTitle(title) || WORKSHOP.test(title) || INTERNAL.test(title) || SWITCHED_OFF.test(title)) return null;
         // A revert of an unannounced workshop change is not news. A supplied history can establish
         // that even an otherwise visitor-relevant target was never announced; without it do not
         // guess that a real visitor change never happened.
