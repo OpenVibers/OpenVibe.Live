@@ -413,7 +413,8 @@ app.use(helmet({
             // i.ytimg.com / i.vimeocdn.com carry media-request thumbnails. Without them
             // every queued item renders as a broken image, which is what the media
             // request tab was doing for every YouTube link.
-            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
+            // https://i.imgur.com: the preview of your RobotStreamer page (public/js/page-there.js), whose pictures must be there.
+            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://i.imgur.com", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
             // https://cloudflareinsights.com is where Cloudflare Web Analytics' beacon (script-src static.cloudflareinsights.com) reports.
             // https://openvibe.chat: the channel chat's feed card asks Chat which feed a slot shows (public/js/chat.js).
             connectSrc: ["'self'", "wss:", "https://openvibe.design/api/v1/overlays/lint", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
@@ -718,6 +719,9 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
     // never the entire package, each with its own Content-Type.
     // The tab icons Shared serves by itself (server/web/shared-favicon.js), before the file list below.
     require('./web/shared-favicon').register(app);
+    // The app icons and manifest Shared builds (/shared/icons, /shared/manifest), and the old brand addresses that now
+    // answer Shared's bytes (server/web/brand-family.js): before the file list below and before the public/ files.
+    require('./web/brand-family').register(app);
     app.use('/shared', (req, res, next) => {
         const fileName = path.basename(req.path);
         const type = sharedFiles.typeOf(fileName);
@@ -839,11 +843,9 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js). They leave with their
-// recording (media-proxy/hidden-streams.js), so no cache may keep one for a month: five minutes, then it asks again.
-app.use('/data/ai-moments', require('./media-proxy/hidden-streams').pictureGate, express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
-    maxAge: '5m', index: false, dotfiles: 'deny',
-}));
+// AI moment frames are eligible only while their exact thumbnail is published, and a stream's frames leave with its
+// recording (media-proxy/hidden-streams.js). Every answer is private, no-store: no cache keeps one after it goes.
+app.use('/data/ai-moments', require('./ai/moment-frames').createRoutes({ db, media: require('./media-client') }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
 // media.vod.* / media.clip.* / media.storage.* (MEDIA_EVENTS_SECRET), applied once per outcome
@@ -925,6 +927,8 @@ app.use('/api/me/elements', require('./elements/routes').ownerRouter);   // the 
 app.use('/api/bench-stream', require('./bench-stream/routes'));
 // Channel ↔ OpenVibe.Bot robot binding (LIVE_BOT_EMBED, off by default: the route answers 404).
 app.use('/api/streams', require('./bot/routes'));
+// Your page on other sites (LIVE_PAGES_ELSEWHERE, off by default: the routes answer 404).
+app.use('/api/streams', require('./profiles-elsewhere/routes'));
 // Agent streams (Agent Streams S1): /api/streams/agent/* — the resource, its tickets, the curtain, the frames. Mounted
 // before the slot/stream router so its paths are never read as a stream id.
 app.use('/api/streams/agent', require('./agent-streams/routes'));
@@ -1333,6 +1337,7 @@ app.get(['/popout', '/popout/*', '/popout-chat', '/popout-chat/*'], (req, res) =
 /**
  * The "Continue" button on the ban page: the site owner chose to let the banned person back in.
  * Lifts the account ban and every network ban attached to them, clears the sticky cookie.
+ * Only the banned person lifts it (banContinueSubjectId), and it answers ok only when nothing bans this visitor after.
  */
 function signBannedUid(id) {
     const mac = require('crypto').createHmac('sha256', String(config.jwt && config.jwt.secret || '')).update(`ban:${id}`).digest('base64url');
@@ -1349,23 +1354,27 @@ function verifyBannedUidCookie(value) {
 // (readIpBan). The middleware lets /banned through on an unverified ban, so here an unknown ban or user answers "try
 // again" (503): it never counts as "no ban", which let Continue clear the sticky cookie, and a stalled or failing
 // database no longer holds the page.
+/**
+ * Whose ban Continue lifts: only the banned person's own, or nobody. The signed-in account when it is banned or the
+ * network ban is in its name; otherwise the browser that was signed in as the banned account when it saw the ban page
+ * (the signed ov_banned_uid cookie). A network ban alone does not say who is pressing, so it names nobody: a signed-out
+ * banned person signs in first, and the page offers that.
+ */
+function banContinueSubjectId(user, ipBan, cookies) {
+    if (user && (user.is_banned || (ipBan && ipBan.user_id != null && Number(ipBan.user_id) === Number(user.id)))) return user.id;
+    return verifyBannedUidCookie(cookies && cookies.ov_banned_uid);
+}
 app.post('/banned/continue', async (req, res) => {
     const [user, ipBan] = await Promise.all([readBanPageUser(req), readIpBan(req.ip)]);
     if (user === BAN_UNKNOWN || ipBan === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
-    let subjectId = null;
-    if (user && user.is_banned) subjectId = user.id;
-    else if (ipBan && ipBan.user_id) subjectId = ipBan.user_id;
-    else {
-        // A browser that was signed in as the banned account when it saw the ban page carries a
-        // signed id. It used to be the display name in plain text, looked up as a username, so
-        // anyone could lift any account's ban by sending a made-up cookie.
-        subjectId = verifyBannedUidCookie(req.cookies && req.cookies.ov_banned_uid);
-    }
+    const subjectId = banContinueSubjectId(user, ipBan, req.cookies);
     const subject = subjectId ? await readWithinBanWait(() => db.getUserById(subjectId)) : null;
     // Whose ban it is could not be read: the cookies stay, so "Try again" lifts it (never "lifted" with nothing lifted).
     if (subject === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
     const clearBanCookies = () => { res.clearCookie('ov_banned'); res.clearCookie('ov_banned_name'); res.clearCookie('ov_banned_uid'); };
     if (!subject) {
+        // A ban on this network that is not this visitor's stays, and the page says so instead of "the ban is lifted".
+        if (ipBan && !isBanExemptAdminUser(user)) return refuseStandingBan(res, { signIn: !user && ipBan.user_id != null });
         // Nothing to lift for this visitor (stray cookie) — just let them through.
         clearBanCookies();
         return res.json({ ok: true, name: null, lifted: 0 });
@@ -1380,8 +1389,22 @@ app.post('/banned/continue', async (req, res) => {
         return res.status(500).json({ ok: false, error: 'Could not lift the ban right now' });
     }
     clearBanCookies();
-    res.json({ ok: true, name: subject.display_name || subject.username, lifted: lifted.length });
+    const name = subject.display_name || subject.username;
+    // Another ban on this network (someone else's, or the network's own) still stands: their account is free, the page
+    // says the network is not.
+    const after = await readIpBan(req.ip);
+    if (after === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
+    if (after && !isBanExemptAdminUser(user)) return refuseStandingBan(res, { name, lifted: lifted.length });
+    res.json({ ok: true, name, lifted: lifted.length });
 });
+/** Continue's answer when a network ban stays for this visitor: not ok, so the page never plays "the ban is lifted". */
+function refuseStandingBan(res, { signIn = false, name = null, lifted = 0 } = {}) {
+    const error = signIn ? 'Sign in first. Continue lifts only your own ban.'
+        : name ? 'Your ban is lifted, but this network stays blocked. Only OpenVibe.Live staff can lift that.'
+            : 'This network stays blocked. Only OpenVibe.Live staff can lift that.';
+    res.status(403).set('Cache-Control', 'no-store');
+    return res.json({ ok: false, stays: true, signIn, name, lifted, error });
+}
 
 app.get('/banned', async (req, res) => {
     const [user, ipBan] = await Promise.all([readBanPageUser(req), readIpBan(req.ip)]);

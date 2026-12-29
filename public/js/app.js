@@ -34,18 +34,24 @@
 // until it answers, whole units. text() for reading, units() for what a person typed, input() for a field's value.
 // A scale learn()t from a balance (Billing's own answer, asked after the boot question) is the current one: the boot
 // answer, arriving after it, changes nothing (12-22 review of #1674: the balance's 2, then a late boot 0, made a typed 5
-// worth 5 units instead of 500), in either order.
+// worth 5 units instead of 500), in either order. known: some answer said the scale. A question that failed is no answer:
+// the whole-units guess stays a guess (a count shown as a price waits for a known scale), and the next ready() asks again.
+// Nor is the server's own guess (known: false, Billing not heard from since Live started) an answer; one from the
+// release before, without the field, counts as it did.
 window.ovVibes = (function () {
     let scale = 0;
     let learned = false;
+    let known = false;
     let asked = null;
     const ask = () => asked || (asked = fetch('/api/payments/vibes-scale').then((r) => (r.ok ? r.json() : null))
-        .then((d) => { if (!learned && d && (d.scale === 0 || d.scale === 2)) scale = d.scale; return scale; }).catch(() => scale));
+        .then((d) => { if (d && (d.scale === 0 || d.scale === 2) && d.known !== false) { if (!learned) scale = d.scale; known = true; } return scale; }).catch(() => scale)
+        .then((s) => { if (!known) asked = null; return s; }));
     return {
         ready: ask,
         get scale() { return scale; },
+        get known() { return known; },
         get step() { return scale === 2 ? '0.01' : '1'; },
-        learn(v) { if (v === 0 || v === 2) { scale = v; learned = true; } },
+        learn(v) { if (v === 0 || v === 2) { scale = v; learned = true; known = true; } },
         text(units) {
             const n = Math.round(Number(units) || 0);
             if (scale !== 2) return n.toLocaleString();
@@ -187,6 +193,7 @@ function _cardAiHTML(text, full) {
     // The chevron is a sibling of the clamped text (not inside it) so the 2-line
     // -webkit-line-clamp overflow can't clip it away; it sits at the bottom-right.
     const showToggle = hasMore || display.length > 100;
+    if (typeof _watchAiToggles === 'function') _watchAiToggles();
     return `<div class="card-ai-overview${showToggle ? '' : ' card-ai-static'}" role="button" tabindex="0" onclick="toggleCardAi(event,this)" onkeydown="if(event.key==='Enter'||event.key===' ')toggleCardAi(event,this)"${hasMore ? ` data-full="${esc(long)}"` : ''}>
         <div class="card-ai-clamp"><i class="fa-solid fa-sparkles"></i> <span class="card-ai-text">${esc(display)}</span></div>
         ${showToggle ? '<i class="card-ai-toggle fa-solid fa-chevron-down" aria-label="Toggle overview"></i>' : ''}
@@ -225,22 +232,46 @@ function _refineAiToggle(box) {
 function _scanAiToggles() {
     document.querySelectorAll('.card-ai-overview:not([data-ai-refined])').forEach(_refineAiToggle);
 }
-// Overviews are injected across many render paths — observe the DOM and refine
-// each new one on the next frame (once it's laid out and measurable).
-if (typeof MutationObserver !== 'undefined') {
-    let _aiPending = false;
-    const _aiObserver = new MutationObserver((muts) => {
-        for (const m of muts) {
-            for (const n of m.addedNodes) {
-                if (n.nodeType === 1 && (n.matches?.('.card-ai-overview') || n.querySelector?.('.card-ai-overview'))) {
-                    if (!_aiPending) { _aiPending = true; requestAnimationFrame(() => { _aiPending = false; _scanAiToggles(); }); }
-                    return;
+// Overviews are injected across many render paths — observe the DOM and refine each new one on the next frame (once
+// it's laid out and measurable). An overview comes only from _cardAiHTML, so the page is watched only for a few seconds
+// after one was made (12-28: it looked at every change of the page, the player's clock and bar included, all the time).
+let _aiObserver = null, _aiWatchUntil = 0, _aiWatchTimer = 0;
+let _aiWaitBody = false;
+function _watchAiToggles() {
+    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+    if (!document.body) {
+        // made before the body exists (12-28 review on 3b5678cc): the watch starts once it does, and what was put in
+        // meanwhile is refined then
+        if (!_aiWaitBody) {
+            _aiWaitBody = true;
+            document.addEventListener('DOMContentLoaded', () => { _aiWaitBody = false; _watchAiToggles(); requestAnimationFrame(_scanAiToggles); }, { once: true });
+        }
+        return;
+    }
+    if (!_aiObserver) {
+        let pending = false;
+        _aiObserver = new MutationObserver((muts) => {
+            for (const m of muts) {
+                for (const n of m.addedNodes) {
+                    if (n.nodeType === 1 && (n.matches?.('.card-ai-overview') || n.querySelector?.('.card-ai-overview'))) {
+                        if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; _scanAiToggles(); }); }
+                        return;
+                    }
                 }
             }
-        }
-    });
-    if (document.body) _aiObserver.observe(document.body, { childList: true, subtree: true });
-    else document.addEventListener('DOMContentLoaded', () => _aiObserver.observe(document.body, { childList: true, subtree: true }));
+        });
+    }
+    if (!_aiWatchUntil) _aiObserver.observe(document.body, { childList: true, subtree: true });
+    _aiWatchUntil = Date.now() + 5000;
+    if (_aiWatchTimer) return;
+    const stop = () => {
+        const left = _aiWatchUntil - Date.now();
+        if (left > 0) { _aiWatchTimer = setTimeout(stop, left); return; }
+        _aiWatchTimer = 0; _aiWatchUntil = 0;
+        if (_aiObserver.takeRecords().length) requestAnimationFrame(_scanAiToggles);
+        _aiObserver.disconnect();
+    };
+    _aiWatchTimer = setTimeout(stop, 5000);
 }
 
 // How long a stream slot has been live, from its started_at (SQLite UTC datetime).
@@ -860,7 +891,7 @@ function _ovRaiseToasts() {
             if (!open) _ovDialogSeq++;   // its surfaces are closed by the sweep below, its pending claims when they arrive
             ovTopLayer(modal, open);
         }).observe(modal, { attributes: true, attributeFilter: ['class'] });
-        new MutationObserver((records) => {
+        const watch = new MutationObserver((records) => {
             const got = new Set(), stale = new Set(), staleNodes = [];
             for (const r of records) {
                 if (r.type === 'childList') {
@@ -893,6 +924,9 @@ function _ovRaiseToasts() {
                     }
                 } else if (kids.has(r.target)) consider(r.target);
             }
+            // a surface is a child of the body: only its own class, style and hidden are watched, not every change on the
+            // page (12-28: the player's clock and bar woke this once a second)
+            kids.forEach((_, n) => { if (!n._ovTopWatched) { n._ovTopWatched = true; watch.observe(n, { attributes: true, attributeFilter: ['class', 'style', 'hidden'] }); } });
             // one opener, one surface: the claim ends with the batch that brought it (the shared window adds its scrim and
             // its card together), so a second window of the same kind that turns up later is not taken for it
             got.forEach((c) => { c.open = false; });
@@ -900,7 +934,16 @@ function _ovRaiseToasts() {
             // a surface still up whose dialog closed, was replaced or was reopened goes with it (each claim closed once)
             kids.forEach((v, n) => { if (!ovDialogIsCurrent(v.token)) { kids.delete(n); stale.add(v.claim); staleNodes.push(n); } });
             if (stale.size) dismiss(stale, staleNodes);
-        }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+        });
+        watch.observe(document.body, { childList: true });
+        // and the dialog itself: its class (closeModal, an opener that drops .show) and its content (showModal's next
+        // dialog) end the instance its surfaces belong to, so the sweep above runs then too (12-28 review on 3b5678cc:
+        // a Wallet still up when a Donate in flight succeeded and closed the dialog stayed in the top layer)
+        if (modal) {
+            watch.observe(modal, { attributes: true, attributeFilter: ['class'] });
+            const content = document.getElementById('modal-content');
+            if (content) watch.observe(content, { childList: true });
+        }
         document.addEventListener('focusin', (e) => {
             if (!kids.size || !_ovTopOpen()) return;
             const up = upNow();
@@ -1388,6 +1431,7 @@ function teardownRoute(nextPath) {
     if (typeof stopHomeRefresh === 'function') stopHomeRefresh();
     if (typeof stopStreamStatusPoll === 'function') stopStreamStatusPoll();
     clearInterval(uptimeInterval);
+    if (typeof startUptime === 'function') startUptime(null);   // and the clock stops listening for the player's wake
 
     if (window._liveVodPollTimer) {
         clearInterval(window._liveVodPollTimer);
@@ -1638,6 +1682,7 @@ function _pasteHandOver(target) {
 
 // The address the server answered for the document in this tab (routeFromURL: an unknown address is asked of it once).
 let OV_DOC_PATH = window.location.pathname;
+let OV_DOC_URL = window.location.pathname + window.location.search;
 function routeFromURL() {
     // Remove the server-rendered SEO prerender block once the SPA takes over (it's crawlable
     // content for no-JS scrapers; JS clients render the real interactive page instead).
@@ -1688,6 +1733,10 @@ function routeFromURL() {
         // Recordings and clips are watched on openvibe.video (the server 301s these paths too).
         const _t = parseFloat(new URLSearchParams(window.location.search).get('t'));
         location.replace(videoHref(segments[0], segments[1], Number.isFinite(_t) && _t > 0 ? _t : null));
+        return;
+    } else if (segments.length === 2 && segments[0] === 'to' && /^[A-Za-z0-9_]{3,24}$/.test(segments[1])) {
+        // /to/<name>: a channel's link for sites that refuse an @ (server/web/page-status.js sends a full load on).
+        navigate(`/@${segments[1]}`, true);
         return;
     } else if (segments[0] === 'dashboard') {
         showPage('dashboard');
@@ -1783,7 +1832,19 @@ function routeFromURL() {
         // Channel page: /@username or /@username/:managedStreamIdOrSlug
         // Backward compat: /@username?stream=sessionId
         const username = normalizeChannelUsername(segments[0]);
-        if (CHANNEL_USERNAME_RE.test(username)) {
+        const here = `${path}${location.search}`;
+        const list = segments.length === 1 && /^(?:videos|clips|clips-taken|pastes)$/.test(new URLSearchParams(location.search).get('section') || '')
+            ? document.querySelector('#page-channel-list > [data-for]') || false : null;
+        if (list && (list.getAttribute('data-for') === here || here === OV_DOC_URL)) {
+            // A channel's videos, clips or pastes: the page the server drew for this address (server/seo/pages.js), its
+            // features those of the address the server accepted (data-for: /@name?section=…), not of the one typed
+            // (/@name/?section=… is the same page and matches the channel page's route).
+            showPage('channel-list', list.getAttribute('data-for'));
+            setPageTitle(list.querySelector('h1')?.textContent);
+        } else if (list !== null && here !== OV_DOC_URL) {
+            // Reached in the app (a link, Back to another one): a page load draws it.
+            OV_DOC_URL = here; location.replace(`${here}${location.hash}`); return;
+        } else if (CHANNEL_USERNAME_RE.test(username)) {
             showPage('channel');
             const managedStreamRef = segments[1] || null;
             const legacyStreamParam = new URLSearchParams(window.location.search).get('stream');
@@ -1911,7 +1972,8 @@ function upgradeNotFound(el, { title, message, bare }) {
 const _PAGE_LABELS = { broadcast: 'Go Live', recap: 'recap' };
 function _pageLabel(page) { return _PAGE_LABELS[page] || String(page).replace(/-/g, ' ').replace(/^./, (c) => c.toUpperCase()); }
 
-function showPage(page) {
+/** `route`: the address whose features the page loads, when it is not this one's path (a section page's canonical address). */
+function showPage(page, route = null) {
     const changed = currentPage !== page;
     currentPage = page;
     const el = document.getElementById(`page-${page}`);
@@ -1920,7 +1982,7 @@ function showPage(page) {
     // change only — re-rendering the page you are already on should not restart either.
     // A page move: the page stays hidden until its route's styles and code are in (never unstyled), with a progress
     // bar, a "Loading …" line if it takes a moment, and a fade-in (openvibe-shared web-runtime enter()).
-    if (changed) { if (window.ov && ov.enter && el) ov.enter(el, ov.route(location.pathname), { label: el.dataset.title || _pageLabel(page) }); }
+    if (changed) { if (window.ov && ov.enter && el) ov.enter(el, ov.route(route || location.pathname), { label: el.dataset.title || _pageLabel(page) }); }
     // One event for modules that react to the visible page (voice mini bar, floating chat…), instead
     // of each attaching MutationObservers to every section's class attribute.
     try { document.dispatchEvent(new CustomEvent('ov:page', { detail: { page, changed } })); } catch { /* */ }

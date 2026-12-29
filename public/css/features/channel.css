@@ -200,6 +200,14 @@
     transform: scale(1.02);
     pointer-events: none;
 }
+/* A loader nobody sees holds still (12-28): one fading out under the picture, or the player off the screen
+   (.is-offscreen, stream-player.js). It goes on from the same pose when it is seen again. */
+:is(.video-placeholder.is-exiting, .video-container.is-offscreen .video-placeholder),
+:is(.video-placeholder.is-exiting, .video-container.is-offscreen .video-placeholder)::before,
+:is(.video-placeholder.is-exiting, .video-container.is-offscreen .video-placeholder)::after,
+:is(.video-placeholder.is-exiting, .video-container.is-offscreen .video-placeholder) *,
+:is(.video-placeholder.is-exiting, .video-container.is-offscreen .video-placeholder) *::before,
+:is(.video-placeholder.is-exiting, .video-container.is-offscreen .video-placeholder) *::after { animation-play-state: paused; }
 
 .video-placeholder[data-phase="signal"] {
     --loader-a: #8b5cf6;
@@ -598,6 +606,15 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview-thumb.is-empty { display: grid; place-items: center; background: color-mix(in srgb, var(--text-primary, #e6edf7) 8%, transparent); color: var(--text-muted, #7386a3); }
 /* No picture near the pointer: the time shows alone, without an empty box. */
 .dvr-preview.no-pic .dvr-preview-thumb { display: none; }
+/* A finger drag on a short player (a phone's 16:9 player is ~220 px): the card above the finger is smaller, and where
+   even that does not fit the time shows alone (stream-player.js _dvrPreviewPaint). */
+.dvr-preview.is-small { width: 128px; margin-left: -64px; }
+.dvr-preview.is-small .dvr-preview-thumb { height: 72px; }
+.dvr-preview.is-small .dvr-preview-t { padding: 4px 8px 5px; }
+/* Its two lines stay one line each, whatever the font or the words ("−1:01:35 behind live", a marker's label): a
+   wrapped line made the card too tall for the player, and the picture went. */
+.dvr-preview.is-small .dvr-preview-t b, .dvr-preview.is-small .dvr-preview-t span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dvr-preview.is-tight .dvr-preview-thumb { display: none; }
 .dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
 .dvr-preview-thumb:not(.is-empty) svg { display: none; }
 .dvr-preview-t { padding: 6px 10px 8px; font-size: .78125rem; line-height: 1.35; }
@@ -1773,6 +1790,24 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
        own 58 px, which won over this one, so the corner kept the upright phone's size), and its number stands whole, 3 px
        from both edges of the screen. */
     #page-channel .mobile-chat-toggle.ch-fab .mobile-chat-badge { top: -7px; right: -7px; min-width: 20px; height: 20px; padding: 0 5px; border-width: 2px; font-size: .72rem; }
+    /* Open, the chat stands beside the picture, not over its right half, and the messages get the height (12-29, after the owner's
+       "This interface is terrible on mobile.": head, goals and two rows of buttons left them 53 of 321 px). The coins, tip and
+       subscribe buttons are back when the phone is turned, and under the picture. */
+    @media (max-width: 1180px) and (orientation: landscape) {
+        body.mobile-chat-visible #page-channel .video-container,
+        body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+    }
+    #page-channel .stream-layout > .chat-sidebar { border-radius: 0; }
+    #page-channel .chat-sidebar .chat-header { min-height: 0; padding-block: 0; }
+    #page-channel .chat-sidebar .chat-header-actions > button { min-height: 40px; }
+    #page-channel .chat-sidebar .chat-header-actions > .mobile-chat-close { display: grid; place-items: center; width: 44px; height: 40px; padding: 0; line-height: 1; }
+    #page-channel .chat-sidebar .ch-goal-widget:is(.cgw-multi, :not(.cgw-multi)):not(.cgw-expanded) { padding: 3px 8px; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) :is(.cgw-viewport, .cgw-goal) { height: 24px; max-height: 24px; -webkit-mask-image: none; mask-image: none; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-goal * { font-size: .75rem; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-body { min-height: 0; padding-block: 0; align-items: center; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-more,
+    #page-channel .chat-sidebar .chat-tools-row { display: none; }
+    #page-channel .chat-sidebar .chat-input-area { padding-block: 4px; }
 }
 
 /* The next scheduled stream, from OpenVibe.Today (offline header). */
@@ -1908,6 +1943,11 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg {
         width: fit-content; max-width: 100%; margin: 2px 0; padding: 3px 9px; border-radius: 12px; background: rgba(0, 0, 0, .42);
     }
+    /* The picture's gutter of the rows (style.css .chat-rows), inside each shade. */
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg[data-author] { padding-left: 34px; }
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg > .chat-avatar-wrap { left: 8px; }
+    html.chat-hide-avatars #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg[data-author],
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg.is-cont { padding-left: 9px; }
     /* A card takes the line's width (it measures its own width, so fit-content left it 30 px wide with its words at 0 px,
        12-16), keeps its own shape and padding, and a darker backing over the picture. */
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg.chat-ev { width: min(100%, 340px); padding: 3px 5px 3px 4px; border-radius: 999px; background: rgba(0, 0, 0, .55); }
@@ -1992,16 +2032,6 @@ html:is(.ovnav-hidden, .openvibe-navbar.ovnav-hide) #page-channel .ch-tabs-wrap 
 /* The end-of-rail "loading more" placeholder (role=status) shimmers only once it loads: before that it sat off screen in
    every rail repainting each frame (2026-11-20, an idle channel page). */
 #page-channel .ch-rail-skeleton[role="status"]:not(.is-loading) { animation: none; }
-.ch-list-page { background: var(--bg-primary); color: var(--text-primary); }
-.ch-list-content { max-width: 960px; margin: 0 auto; padding: clamp(20px, 4vw, 48px); }
-.ch-list-content > p:first-child a { color: var(--accent); text-decoration: none; }
-.ch-list-content h1 { margin: 12px 0 24px; }
-.ch-list-content ol { display: grid; gap: 10px; padding: 0; list-style: none; }
-.ch-list-content li { padding: 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card); }
-.ch-list-content li a { display: block; color: var(--text-primary); font-weight: 700; }
-.ch-list-content li time { display: block; margin-top: 5px; color: var(--text-muted); font-size: .82rem; }
-.ch-list-content .pagination { display: flex; align-items: center; gap: 14px; margin-top: 24px; }
-.ch-list-content .pagination a { color: var(--accent); }
 #page-channel .ch-tab-panel > .ch-panel-hint:first-of-type { margin-top: -4px; }
 #page-channel .ch-fold > summary { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 6px 14px; cursor: pointer; list-style: none;
     border: 1px solid var(--border); border-radius: 12px; background: color-mix(in srgb, var(--text-primary) 3%, transparent); }
@@ -2205,9 +2235,13 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .dvr-live-btn { width: auto !important; height: 44px !important; min-height: 44px !important; padding: 0 11px 0 9px !important; gap: 7px;
     background: var(--live-red, #e5484d) !important; font-size: .75rem !important; letter-spacing: .08em; box-shadow: 0 2px 10px rgba(229, 72, 77, .35); }
 /* The LIVE dot breathes with a ring on ::after that scales and fades (the compositor runs it); a box-shadow pulse
-   repainted the page every frame (12-02). */
+   repainted the page every frame (12-02). It breathes while someone is at the player (a pointer over it, a touch that
+   showed the bar, a key in it: style.css) and rests on the dot, its first pose, when the bar fades (12-28: it breathed
+   without end under a bar nobody saw). */
 .video-controls .dvr-live-btn .live-dot { position: relative; width: 7px; height: 7px; background: #fff; box-shadow: none; animation: none; }
-.video-controls .dvr-live-btn .live-dot::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: rgba(255, 255, 255, .55); animation: vc-live-breathe 1.8s ease-in-out infinite; }
+.video-controls .dvr-live-btn .live-dot::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: rgba(255, 255, 255, .55); transition: transform .3s, opacity .3s; }
+.video-container:hover .video-controls .dvr-live-btn:not(.dvr-behind) .live-dot::after,
+.video-overlay[style*="opacity: 1"] .video-controls .dvr-live-btn:not(.dvr-behind) .live-dot::after { animation: vc-live-breathe 1.8s ease-in-out infinite; }
 .video-controls .dvr-live-btn.dvr-behind .live-dot::after { content: none; animation: none; }
 .video-controls .dvr-live-btn.dvr-behind { background: rgba(255, 255, 255, .16) !important; box-shadow: none; }
 @keyframes vc-live-breathe { 0%, 100% { transform: scale(1); opacity: .55; } 50% { transform: scale(2.2); opacity: 0; } }
@@ -2274,10 +2308,10 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
    room above the bar. */
 .ch-bot-overlay-slot.is-stage-game { bottom: 0; }
 .ch-bot-overlay-slot iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: auto; }
-/* The browser's "Tap for sound" layer (z-index 20) covers the picture, and so the robot's controls: the first press on
-   the horn, the lights or a stick only turned the sound on, and every time the stream restarted (the robot
-   reconnecting) the layer came back (the owner, 2026-12-03: "the honking doesnt work and led lights dont change …
-   sometimes it does sometimes it doesnt"). Over a robot the layer takes no press of its own, so a press on a control
+/* The browser's "Tap for sound" layer (z-index 4, after the slot: over it, under the bar) covers the picture, and so the
+   robot's controls: the first press on the horn, the lights or a stick only turned the sound on, and every time the
+   stream restarted (the robot reconnecting) the layer came back (the owner, 2026-12-03: "the honking doesnt work and
+   led lights dont change … sometimes it does sometimes it doesnt"). Over a robot the layer takes no press of its own, so a press on a control
    reaches the frame; a press anywhere on the picture still turns the sound on (stream-player.js listens on the whole
    page) and the pill stays a button. */
 #page-channel.ch-bot-overlay .unmute-overlay { pointer-events: none; }
@@ -2902,6 +2936,21 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 #ch-bot-section.ch-bot-offline-folded > #ch-bot-container, #ch-bot-section.ch-bot-offline-folded > .ch-bot-head { display: none !important; }
 @media (max-width: 768px) and (orientation: portrait) {
     #page-channel.ch-is-live.ch-bot-presence-row .stream-layout:not(.has-vertical-video) #ch-bot-section.ch-bot-offline-folded:not([hidden]) { display: block !important; flex: none; margin: 0; }
+}
+/* Offline and folded: one line in the channel's menu instead (app-channel.js presenceUI). */
+#page-channel .stream-layout #ch-bot-section.ch-bot-away.ch-bot-away:not([hidden]) { display: none !important; }
+
+/* A phone's live channel: the room goes to the chat (the owner, 2026-12-28, the rows between picture and messages
+   circled: "waste of space"; 135 of 720 px were left for messages). With no robot to drive, the sheet's head is one
+   40 px row, its three icons without their words, the grip on its top edge; the goals' arrow sits on their faded end
+   instead of under it; who you chat as stands in the box you write in. */
+@media (max-width: 768px) and (orientation: portrait) {
+    #page-channel.ch-is-live:not(.ch-has-bot) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar .chat-header { min-height: 40px; padding-top: 0; padding-bottom: 0; }
+    #page-channel.ch-is-live:not(.ch-has-bot) .chat-sidebar .chat-header .chat-settings-btn { min-width: 44px; min-height: 40px; padding: 4px; }
+    #page-channel.ch-is-live:not(.ch-has-bot) .chat-sidebar .chat-header .ch-act-l { display: none; }
+    #page-channel.ch-is-live .chat-sidebar .ch-goal-widget.cgw-multi:not(.cgw-expanded) { padding-bottom: 0; }
+    #page-channel.ch-is-live .chat-sidebar .ch-goal-widget.cgw-multi:not(.cgw-expanded) .cgw-more { left: 50%; right: auto; width: 88px; margin-left: -44px; height: 22px; align-items: flex-end; }
+    #page-channel.ch-is-live .chat-sidebar .chat-messages > .chat-conn-note { display: none; }
 }
 
 /* Under the stream: use the actual content column, not the viewport (chat may take 400 px of it). */

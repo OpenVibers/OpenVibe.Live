@@ -189,7 +189,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(b.includes('I stream woodworking.'));
         for (let id = 100; id < 112; id++) assert.ok(b.includes(`https://openvibe.video/v/${id}"`), `VOD ${id} listed (on OpenVibe.Video)`);
         assert.ok(!b.includes('/v/112"'), 'page 1 holds 12 videos');
-        assert.ok(b.includes('Build night 100</a> — 1:00:00 · '), 'an hour-long video reads 1:00:00');
+        // The length and the day are a machine-readable <time> around the words the page shows (12-27).
+        assert.ok(/Build night 100<\/a> — <time datetime="[^"]+">1:00:00 · /.test(b), 'an hour-long video reads 1:00:00, in a time element');
         assert.ok(!b.includes('SECRET VOD'), 'no private VOD');
         assert.ok(b.includes('<a rel="next" href="https://openvibe.live/@alice?page=2">Older videos</a>'), 'next page link');
         assert.ok(b.includes('Page 1 of 3'));
@@ -214,10 +215,11 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await check('full lists are server-rendered, paginated and self-canonical', async () => {
         const first = (await get('/@alice?section=videos')).body;
         assert.deepStrictEqual(canonicalsOf(first), ['https://openvibe.live/@alice?section=videos']);
-        assert.ok(first.includes('<main class="ch-list-content">'));
+        // A page of the site: drawn in the shell's own section for it, shown from the first paint.
+        assert.ok(first.includes('<section id="page-channel-list" class="page active"><div class="content-container ch-list-content" data-for="/@alice?section=videos">'));
         assert.ok(first.includes('Build night 100'));
         assert.ok(first.includes('rel="next"'));
-        assert.ok(!first.includes('id="app"'));
+        assert.ok(first.includes('id="app"'));
         const second = (await get('/@alice?section=videos&page=2')).body;
         assert.deepStrictEqual(canonicalsOf(second), ['https://openvibe.live/@alice?section=videos&amp;page=2']);
         assert.ok(second.includes('rel="prev"'));

@@ -1454,6 +1454,7 @@ router.get('/', optionalAuth, async (req, res) => {
                 ai_viewer_count: counts.ai,
                 ai_counted: counts.ai === 0 || counts.total === counts.native + counts.external + counts.ai,
                 total_viewer_count: counts.total,
+                viewer_count_complete: counts.complete,
                 viewer_counts: { native: counts.native, external: counts.external, ai: counts.ai, total: counts.total },
                 ...(stageLive ? { stage_live: stageLive } : {}),
             });
@@ -1504,6 +1505,20 @@ router.get('/following', requireAuth, async (req, res) => {
     } catch (err) {
         console.error('[Streams] Following error:', err.message);
         res.status(500).json({ error: 'Failed to read the channels you follow' });
+    }
+});
+
+// Which of these ended streams may still be shown to everybody: { shown, hidden, unknown } (media-proxy/hidden-streams.js).
+// OpenVibe.Network's feed asks for its cards ("Alex went live", "4 people watched Alex live"), so they leave with a
+// recording that was deleted or is not public any more (the owner, 12-28: "These should prolly clear from feed when vod is
+// deleted"). It says no more than /replay/<id> does: whether there is something to watch.
+router.get('/shown', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const ids = String(req.query.ids || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!ids.length || ids.length > 100 || !ids.every((x) => /^\d{1,12}$/.test(x))) return res.status(400).json({ error: 'ids: 1 to 100 stream numbers, separated by commas' });
+    try { res.json(await require('../media-proxy/hidden-streams').sort(ids.map(Number))); } catch (err) {
+        console.warn('[Streams] which streams are shown:', err.message);
+        res.status(503).json({ error: 'Try again' });
     }
 });
 
@@ -2454,6 +2469,11 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
                 }
             } catch { /* non-critical */ }
         }
+        // And to Twitch, YouTube and Kick where the slot switched it on, each on its own (server/profiles-elsewhere):
+        // the owner's own edit only (by), never staff's, whom the page editor does not let change it there either.
+        if (hasOwn(req.body, 'title') && fields.title) {
+            require('../profiles-elsewhere').keepTitle(updated, fields.title, { by: req.user.id }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
+        }
 
         res.json({ managed_stream: updated });
     } catch (err) {
@@ -3184,7 +3204,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
                 streamKey: null,
                 streamKeyHint: ingest.stream_key_hint || 'Press Regenerate to get your OpenRe.Stream stream key',
                 keyManagedBy: 'openre',
-                ...(stream.protocol === 'rtmp' ? { flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv` } : {}),
+                ...(stream.protocol === 'rtmp' ? { flvUrl: streamOffers.flvPath(stream) } : {}),
             };
             return res.json({ endpoint, stream_key: null });
         }
@@ -3227,7 +3247,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
             endpoint = {
                 rtmpUrl: `rtmp://${rtmpHost}${rtmpPortSuffix}/live`,
                 streamKey: msKey,
-                flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv`,
+                flvUrl: streamOffers.flvPath(stream),
             };
         }
 
@@ -3513,11 +3533,14 @@ router.post('/channel/:username/follow', requireAuth, async (req, res) => {
 // ── RTMP FLV Proxy ───────────────────────────────────────────
 // Proxies HTTP-FLV from the internal NMS server so the browser fetches
 // from the same HTTPS origin, avoiding CSP / mixed-content issues.
-router.get('/rtmp-proxy/:streamId.flv', async (req, res) => {
+// The picture of a stream read by its number asks what every such read asks (stream-gate.js unlistedStreamClosed): a
+// named unlisted slot's opens with its name (?slot=, which offers.flvPath puts in the link), and a private agent stream's
+// or a deleted hidden slot's to its streamer and staff only.
+router.get('/rtmp-proxy/:streamId.flv', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.streamId);
-        if (!stream || !stream.is_live || stream.protocol !== 'rtmp') {
-            return res.status(404).end();
+        if (!stream || !stream.is_live || stream.protocol !== 'rtmp' || unlistedStreamClosed(req, stream)) {
+            return res.set('Cache-Control', 'no-store').status(404).end();
         }
         let url;
         const mirrored = await openreMirror.sessionForStream(stream.id);

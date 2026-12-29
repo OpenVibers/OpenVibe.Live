@@ -353,6 +353,7 @@ async function revokeCosmetic(userId, itemId) {
 }
 
 // ── Equip a cosmetic ─────────────────────────────────────────
+const NOT_OWNED = 'You don\'t own this cosmetic';
 async function equipCosmetic(userId, itemId, { isAdmin = false } = {}) {
     const cosmetic = COSMETICS[itemId];
     if (!cosmetic) return { error: 'Unknown cosmetic' };
@@ -370,14 +371,14 @@ async function equipCosmetic(userId, itemId, { isAdmin = false } = {}) {
                 inventory.forget(subject);
             } catch (err) { return writeError(err); }
         } else {
-            return { error: 'You don\'t own this cosmetic' };
+            return { error: NOT_OWNED };
         }
     }
     const slot = CATEGORY_SLOT[cosmetic.category];
     try {
         const subject = await inventory.subjectOf(userId);
         const held = subject ? (await inventory.owned(subject)).get(itemId) : null;
-        if (!held) return { error: 'You don\'t own this cosmetic' };
+        if (!held) return { error: NOT_OWNED };
         await inventory.equip(subject, KIND[cosmetic.category], slot, held.instance_id);
         return { success: true, slot, item: cosmetic };
     } catch (err) { return writeError(err); }
@@ -390,6 +391,37 @@ async function unequipSlot(userId, slot) {
         const subject = await inventory.subjectOf(userId);
         if (subject) await inventory.equip(subject, KIND[slot], slot, null);
         return { success: true, slot };
+    } catch (err) { return writeError(err); }
+}
+
+/**
+ * The chat settings' "Your voice" (one thin route, PUT /api/cosmetics/voice: the browser cannot reach Inventory, Live's
+ * connect-src does not name it). null: a voice picked for the person's name (the slot cleared). A voice they own is
+ * worn by its instance; any other goes by alias, so Inventory can give a free one. { notReady } when Inventory cannot
+ * take an alias yet: the page links to the inventory instead.
+ */
+async function chooseVoice(userId, alias) {
+    if (alias == null) return unequipSlot(userId, 'voice');
+    try {
+        const known = COSMETICS[alias] ? COSMETICS[alias].category === 'voice' : (await inventory.catalog()).byAlias.get(alias)?.kind === KIND.voice;
+        if (!known) return { error: 'Unknown voice' };
+        // One they own, or one their membership includes (a lease): the shop's own equip.
+        if (COSMETICS[alias]) {
+            const r = await equipCosmetic(userId, alias);
+            if (r.success) return { success: true, slot: 'voice', voice: alias };
+            if (r.error !== NOT_OWNED) return r;
+        }
+        const subject = await inventory.subjectOf(userId);
+        if (!subject) return { error: 'This account has no OpenVibe subject yet; sign in again' };
+        const held = COSMETICS[alias] ? null : (await inventory.owned(subject)).get(alias);
+        if (held) await inventory.equip(subject, KIND.voice, 'voice', held.instance_id);
+        else {
+            try { await inventory.equipAlias(subject, KIND.voice, 'voice', alias); } catch (err) {
+                if (err.status === 404 || err.status === 400 || (err.status === 409 && err.code === 'inventory.not_owned')) return { notReady: true };
+                throw err;
+            }
+        }
+        return { success: true, slot: 'voice', voice: alias };
     } catch (err) { return writeError(err); }
 }
 
@@ -435,6 +467,7 @@ module.exports = {
     revokeCosmetic,
     equipCosmetic,
     unequipSlot,
+    chooseVoice,
     getFullInventory,
     earnable,
 };

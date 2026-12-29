@@ -165,6 +165,7 @@ async function noteVodVisibility(streamId, mediaVisibility, members = null, { re
     const list = audience === 'people'
         ? (Array.isArray(members) ? members : []).map((m) => ({ id: String(m && m.id ? m.id : m) })).filter((m) => m.id)
         : [];
+    const before = audience === 'public' ? await vodAudience(id) : null;
     // Only a re-check's own complete answer is signed (overtakenSince): every other write overtakes a re-check.
     wrote(id, fromRecheck ? `recheck:${answerSig(audience, list)}` : null);
     await db.run(`INSERT INTO rundown_visibility (stream_id, vod_audience, vod_members, updated_at) VALUES (?, ?, ?::jsonb, ov_now())
@@ -172,7 +173,20 @@ async function noteVodVisibility(streamId, mediaVisibility, members = null, { re
             updated_at = excluded.updated_at`, [id, audience, JSON.stringify(list)]);
     // The Rundown pages rendered for anonymous readers follow at once: none keeps a now-private take's words.
     require('./read').forgetRenderedPages();
+    if (before && before !== 'public') openedLater(id);
     return audience;
+}
+
+/**
+ * The recording became Everyone after its stream was written up (the owner, 12-28: "if they publicize it … the rundown
+ * works and stuff … like if they do it after the fact"): what the desk passed over while it was not is taken up, and the
+ * episode is announced as a fresh one is (desk.opened). Once the change is committed; never holds up the change itself.
+ */
+function openedLater(streamId) {
+    const go = () => { require('./desk').opened(streamId).catch((e) => console.warn(`[Rundown] stream ${streamId} is public now, but it was not taken up:`, e.message)); };
+    let handle = null;
+    try { handle = db.getDb(); } catch { handle = null; }
+    if (handle && typeof handle.inTransaction === 'function' && handle.inTransaction()) handle.afterCommit(go); else go();
 }
 
 /**

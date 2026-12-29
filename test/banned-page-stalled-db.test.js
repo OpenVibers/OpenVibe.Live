@@ -133,6 +133,9 @@ async function run() {
         // ban still on record (nothing left to say whose it was).
         const bannedUser = { id: 77, username: 'banned77', display_name: 'Banned', is_banned: 1, role: 'user' };
         const onIpBan = () => Promise.resolve({ id: 9, ip_address: '127.0.0.1', reason: 'x', user_id: 77, stream_id: null });
+        // The browser that saw the ban page signed in as account 77 (Continue lifts only the banned person's own ban).
+        const secret = String(require('../server/config').jwt.secret || '');
+        const ownCookies = { ...sticky, ov_banned_uid: `77.${require('crypto').createHmac('sha256', secret).update('ban:77').digest('base64url')}` };
         for (const [label, setup, status] of [
             ['the lift fails', () => { db.getUserById = async () => ({ ...bannedUser }); db.forgiveBan = async () => { throw new Error('write failed'); }; }, 500],
             ['the subject read fails', () => { db.getUserById = async () => { throw new Error('connection refused'); }; }, 503],
@@ -140,7 +143,7 @@ async function run() {
         ]) {
             db.getIpBan = onIpBan;
             setup();
-            const cont = await timed(continueApp, 'POST', '/banned/continue', { cookies: sticky });
+            const cont = await timed(continueApp, 'POST', '/banned/continue', { cookies: ownCookies });
             assert.equal(cont.status, status, `POST /banned/continue (${label}): got ${cont.status} ${cont.text}`);
             assert.equal(JSON.parse(cont.text).ok, false, `POST /banned/continue (${label}) is not ok`);
             assert.deepEqual(cont.cleared, [], `POST /banned/continue (${label}) keeps the ban cookies`);
@@ -150,8 +153,8 @@ async function run() {
         // And a lift that works still clears them and answers ok.
         db.getIpBan = onIpBan;
         db.getUserById = async () => ({ ...bannedUser });
-        db.forgiveBan = async () => [{ ip_address: '127.0.0.1' }];
-        const lifted = await timed(continueApp, 'POST', '/banned/continue', { cookies: sticky });
+        db.forgiveBan = async () => { db.getIpBan = realGetIpBan; return [{ ip_address: '127.0.0.1' }]; };
+        const lifted = await timed(continueApp, 'POST', '/banned/continue', { cookies: ownCookies });
         assert.equal(lifted.status, 200, `a lift that works answers ok (got ${lifted.status} ${lifted.text})`);
         assert.equal(JSON.parse(lifted.text).ok, true);
         assert.ok(lifted.cleared.includes('ov_banned'), 'a lift that works clears the ban cookie');

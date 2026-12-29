@@ -150,9 +150,14 @@ async function gather(streamId) {
         .slice(0, 5);
     const busiest = curve.length ? curve.reduce((best, p) => (Number(p.c) > Number(best.c) ? p : best), curve[0]) : null;
 
-    // The Rundown's best takes on this broadcast (server/rundown), each with its quote when it has one.
+    // The Rundown's best takes on this broadcast (server/rundown), each with its quote when it has one. Only takes the
+    // Rundown still keeps (KEPT: no opt-out, no episode staff hid). The report is read by whom the last part's episode
+    // lets in, so that part's takes follow it; a take of an earlier part only when everyone may see it (TAKE_SHOWN), as
+    // that part's own episode may be narrower. A topic staff hid is not named.
+    const { KEPT, TAKE_SHOWN } = require('../rundown/read');
     const takes = await safe(async () => (await db.all(`SELECT s.title, s.quotes_json, s.start_sec, s.vod_id, s.stream_id, t.title AS topic, t.slug FROM rundown_segments s
-        LEFT JOIN rundown_topics t ON t.id = s.topic_id WHERE s.stream_id IN (${inSql(ids)}) AND s.status = 'live' ORDER BY s.score DESC, s.start_sec ASC LIMIT 4`, ids)).map((s) => {
+        LEFT JOIN rundown_topics t ON t.id = s.topic_id AND t.status = 'live' WHERE s.stream_id IN (${inSql(ids)}) AND s.status = 'live' AND ${KEPT('s')}
+        AND (s.stream_id = ? OR ${TAKE_SHOWN('s')}) ORDER BY s.score DESC, s.start_sec ASC LIMIT 4`, [...ids, Number(stream.id)])).map((s) => {
         let q = null; try { q = JSON.parse(s.quotes_json || '[]')[0] || null; } catch { q = null; }
         const skew = Number(deltaByStream.get(Number(s.stream_id)) || 0);
         return { title: s.title, text: q ? q.text : null, en: q ? q.en || null : null, sec: (q ? Number(q.sec) || 0 : Number(s.start_sec) || 0) + skew, vod_id: s.vod_id || null, topic: s.topic || null, slug: s.slug || null };

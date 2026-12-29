@@ -620,7 +620,10 @@ const waitFor = async (pred, what, ms = 3000) => {
         assert.strictEqual((await ban({ action: 'unban', actor_user_id: mod, moderation_stream_id: streamId, stream_id: null, user_id: viewer })).status, 403, 'a channel mod cannot lift a site-wide ban');
         assert.strictEqual((await ban({ action: 'unban', actor_user_id: mod, moderation_stream_id: streamId, stream_id: streamId, user_id: viewer })).status, 200);
         assert.ok(await db.get('SELECT 1 FROM bans WHERE user_id = ? AND stream_id IS NULL', [viewer]), 'the channel unban left the site-wide row');
-        assert.strictEqual((await ban({ action: 'unban', actor_user_id: admin, stream_id: null, user_id: viewer })).status, 200);
+        // Lifting a site-wide ban is the owner's alone: global staff below the owner are refused and the row stays.
+        assert.strictEqual((await ban({ action: 'unban', actor_user_id: admin, stream_id: null, user_id: viewer })).status, 403, 'an admin who is not the owner cannot lift a site-wide ban from chat');
+        assert.ok(await db.get('SELECT 1 FROM bans WHERE user_id = ? AND stream_id IS NULL', [viewer]), 'the refused unban left the site-wide row');
+        assert.strictEqual((await ban({ action: 'unban', actor_user_id: owner, stream_id: null, user_id: viewer })).status, 200);
         assert.ok(!await db.get('SELECT 1 FROM bans WHERE user_id = ?', [viewer]));
 
         // 7. TTS settings: admins; credentials only the owner.
@@ -1221,10 +1224,11 @@ const waitFor = async (pred, what, ms = 3000) => {
             // The AI context passes `user:<user_id>`, never the username: a row keyed by the numeric id
             // suppresses the welcome flag, where the old `user:<username>` key would have missed it.
             // Its peek is synchronous, so each case warms Chat's answer first.
-            await d2.run("INSERT INTO chat_messages (user_id, username, message, message_type, channel_user_id, timestamp) VALUES (?, 'viewer', 'hi there', 'chat', ?, ?)", [viewer, streamer, sqlNow()]);
-            await chatReads.channelMessages(streamer, 40);
+            await d2.run("INSERT INTO chat_messages (stream_id, user_id, username, message, message_type, channel_user_id, timestamp) VALUES (?, ?, 'viewer', 'hi there', 'chat', ?, ?)", [streamId, viewer, streamer, sqlNow()]);
             const context = require('../server/ai/context');
             const ctxStream = await db.getStreamById(streamId);
+            // The context reads this broadcast's page (keyed by its stream ids and start), not the channel-wide one.
+            await chatReads.channelMessages(streamer, 40, { stream: ctxStream });
             const greet = { remember_viewers: true, greet_first_timers: true, max_open_threads: 3, hear_enabled: false };
             await d2.run('INSERT INTO stream_first_chats (chatter_key, channel_user_id) VALUES (?, ?)', [`user:${viewer}`, streamer]);
             chatReads.invalidate('fc:');

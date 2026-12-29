@@ -814,19 +814,13 @@ body.theme-light .stream-card.is-live::before { opacity: .35; }
    - The scrim is tinted with the theme's accent so it belongs to the page, but its base stays
      dark: white numerals over a photo need a dark backing whatever palette the reader picked. */
 .stream-card-thumb { container-type: inline-size; }
-/* A card's moving preview (card-preview.js, ask 355): the video sits on the picture and fades in once it plays; the
-   badges after it in the markup stay on top. The line along the bottom is how far the six seconds have played. */
-.stream-card-thumb > video.card-preview { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .25s ease; pointer-events: none; }
-.stream-card.is-previewing .stream-card-thumb > video.card-preview { opacity: 1; }
-.stream-card-thumb > .card-preview-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--accent, #3b82f6); transform-origin: 0 50%; transform: scaleX(var(--p, 0)); opacity: 0; transition: opacity .25s ease; pointer-events: none; }
-.stream-card.is-previewing .stream-card-thumb > .card-preview-bar { opacity: .9; }
+/* A card's moving preview is openvibe-shared's ov-card-preview.js and .css (ask 57; card-preview-live.js marks the cards):
+   it is drawn in the card's picture, right after the image, so the badges after it in the markup stay on top. */
 /* A live channel's stage game over its picture (app-home.js _stageLive): Bot's live tape player, see-through, above the
    picture and the moving preview, under the badges; never a tap target. Light, as Bot's page is: a frame whose colour
    scheme differs from its document's is painted solid. */
 .stream-card-thumb > .stream-card-stage { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; z-index: 1; background: transparent; color-scheme: light; pointer-events: none; }
-.stream-card.is-previewing .stream-card-thumb > img { filter: none; }
-html[data-ov-motion=off] .stream-card-thumb > video.card-preview, html[data-ov-motion=off] .stream-card-thumb > .card-preview-bar { display: none; }
-@media (prefers-reduced-motion: reduce) { .stream-card-thumb > video.card-preview, .stream-card-thumb > .card-preview-bar { transition: none; } }
+.stream-card.ovcp-playing .stream-card-thumb > img { filter: none; }
 
 .stream-card-viewers,
 .stream-card-duration {
@@ -2033,6 +2027,8 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .video-container.always-show-controls .video-overlay { opacity: 1; }
 /* Keyboard focus inside the bar (Tab to Fullscreen, Jump to live, …) shows it, as a hover does; a mouse press's focus does not. */
 .video-container .video-overlay:has(:focus-visible), .video-container:fullscreen .video-overlay:has(:focus-visible) { opacity: 1; }
+/* and the LIVE dot breathes with it (features/channel.css: only while someone is at the player) */
+.video-container .video-overlay:has(:focus-visible) .dvr-live-btn:not(.dvr-behind) .live-dot::after { animation: vc-live-breathe 1.8s ease-in-out infinite; }
 
 /* ── Custom Themed Player Controls ──────────────────────────── */
 .video-controls {
@@ -2112,8 +2108,11 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 /* Viewers and uptime: plain stats on the bar, not coloured pills (owner, 2026-10-20: "this gui should be improved"). */
 .viewer-badge i, .uptime-badge i { color: rgba(255,255,255,0.65); }
 /* Muted by the browser's autoplay rule: the stream stays in view, a pill says so, and a tap anywhere on it brings the sound
-   in (stream-player.js showUnmuteOverlay; the same look as the shared player's "Tap for sound"). */
-.unmute-overlay { position: absolute; inset: 0; z-index: 20; cursor: pointer; background: transparent; -webkit-tap-highlight-color: transparent; }
+   in (stream-player.js showUnmuteOverlay; the same look as the shared player's "Tap for sound"). It lies under the player's
+   bar (.video-overlay, z-index 10) and its panels: over them, the first press on the seek bar, pause, quality or full
+   screen only turned the sound on, and nobody could hover the bar for a picture (12-28). A press on the bar still turns
+   the sound on too (stream-player.js listens on the whole page). */
+.unmute-overlay { position: absolute; inset: 0; z-index: 4; cursor: pointer; background: transparent; -webkit-tap-highlight-color: transparent; }
 .unmute-pill { position: absolute; left: 12px; top: 12px; display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px 8px 11px; border-radius: 999px; background: rgba(0,0,0,0.66); color: #fff; font: 650 13px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); box-shadow: 0 4px 18px rgba(0,0,0,0.35); animation: unmute-pop var(--ov-dur-3, .3s) var(--ov-ease-out, ease-out) both; }
 .unmute-overlay:hover .unmute-pill, .unmute-overlay:focus-visible .unmute-pill { background: var(--accent-strong, var(--accent, #3b82f6)); color: var(--on-accent-strong, #fff); }
 /* Muted by the person's own choice (stream-player.js showMutedHint): the same pill as a button, for six seconds. */
@@ -9953,8 +9952,41 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
 .ov-conn-pill[data-state="offline"] .ov-conn-dot { background: var(--danger); }
 .ov-conn-pill[data-state="connected"] .ov-conn-dot { background: var(--success); }
 @keyframes ovConnPulse { 50% { transform: scale(0.55); opacity: 0.5; } }
-.chat-conn-status { font-style: italic; opacity: 0.85; }
+.chat-conn-status, .chat-stale-note { font-style: italic; opacity: 0.85; }
 .chat-conn-status[data-state="connected"] { color: var(--success-text, var(--success)); }
+/* One status line at the end (12-28): while a late read's dated line is there, it says it; the connection line waits. */
+.chat-stale-note ~ .chat-conn-status, .chat-conn-status:has(~ .chat-stale-note) { display: none; }
+/* A stream restarted, ended or went live: a hair line with a few words, at most 24 px (chat.js addChatDivider). */
+.chat-msg.system.chat-divider { display: flex; align-items: center; gap: 8px; min-height: 0; height: 20px; margin: 2px 0; padding: 0 2px; font-style: normal; font-size: 0.7rem; line-height: 1; color: var(--text-muted); white-space: nowrap; }
+.chat-divider::before, .chat-divider::after { content: ''; flex: 1 1 0; min-width: 12px; border-top: 1px solid var(--border); }
+.chat-divider > span { flex: none; max-width: 80%; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── Chat rows that are easy to tell apart (12-28, the owner: "the way the popout chat displays messages is
+   confusing"). One class for the popout and the channel page (.chat-rows on the list): the picture sits in a gutter,
+   so a wrapped line stays under the name and never under the clock or the picture; the clock goes to the right of
+   the first line; the lines of one person within 3 minutes stand together, the next ones only their words (.is-cont,
+   chat.js _chatRowsPass), the clock on hover; a little more air between people than within one. ── */
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap) { padding-left: 28px; }
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap) > .chat-avatar-wrap { position: absolute; left: 2px; margin: 0; }
+html.chat-hide-avatars .chat-rows > .chat-msg:has(> .chat-avatar-wrap) { padding-left: 2px; }
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap) > .chat-time-inline { float: right; margin: 0 2px 0 8px; line-height: inherit; }
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap):not(.is-cont) { margin-top: 6px; }
+/* An emote with a size of its own can be four lines high: the name stays beside the picture, at its top. */
+.chat-rows > .chat-msg .chat-emote[style*='height'] { vertical-align: top; }
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap):first-child { margin-top: 0; }
+.chat-rows > .chat-msg.is-cont { margin-top: -2px; }
+/* All that stands before the name (picture, badges, hat, tags) is said once, on the first line; the clock has its own place. */
+.chat-rows > .chat-msg.is-cont > :has(~ :is(.chat-user, .chat-particle-wrap)):not(.chat-time-inline),
+.chat-rows > .chat-msg.is-cont > :is(.chat-avatar-wrap, .chat-badge, .chat-ai-badge, .chat-hat, .ov-hat, .chat-ws-badge),
+.chat-rows > .chat-msg.is-cont > .chat-particle-wrap > :not(.chat-user) { display: none; }   /* a name with particles stands in a wrap */
+.chat-rows > .chat-msg.is-cont .chat-sep { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* The name is still there for a screen reader, and as a see-through target over the gutter: a click or a right click
+   where the picture would be opens the person's menu, as on the first line. */
+.chat-rows > .chat-msg.is-cont .chat-user { position: absolute; top: 0; bottom: 0; left: 0; width: 28px; overflow: hidden; white-space: nowrap; opacity: 0; }
+.chat-rows > .chat-msg.is-cont > .chat-time-inline { float: none; position: absolute; top: 2px; right: 2px; margin: 0; visibility: hidden; }
+.chat-rows > .chat-msg.is-cont:is(:hover, :focus-within, .is-acting) > .chat-time-inline { visibility: visible; }
+/* RobotStreamer's own mark (Shared brands.js); its two letters until that has loaded. */
+.chat-relay-badge[data-relay="robotstreamer"] i:not([data-ovg])::before { content: 'RS'; font: 700 0.5rem/1 inherit; font-style: normal; letter-spacing: -0.02em; }
 html[data-ov-motion=off] .ov-conn-pill{transform: translate3d(-50%, 0, 0)}
 
 body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transform: scale(.85); transition: opacity var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s); }
@@ -9969,6 +10001,17 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
     background: var(--glass); border-bottom: 1px solid color-mix(in srgb, var(--text-primary, #fff) 6%, transparent);
     backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
     --ovnav-h: var(--navbar-h);
+}
+/* The server bar carries Shared's sticky first-paint style. Live already reserves navbar-h
+   in the page/hero layout, so that printed bar must be fixed too. The no-JS bar is a
+   separate visible fallback and stays in the normal flow. */
+#navbar-mount > .openvibe-navbar.navbar[data-ov-hydrate] {
+    position: fixed; top: 0; left: 0; right: 0; height: var(--navbar-h);
+}
+/* A real noscript nav must occupy its own space, not the home's negative-margin overlay.
+   With scripting on, noscript's contents are text rather than a nav element. */
+body.ov-nav-overlay > #navbar-mount:has(> noscript nav) {
+    height: auto; margin-bottom: 0 !important;
 }
 /* At the very top of any page (.ovnav-top from the shared navbar) the bar has no background, as on every other site, and
    the frosted bar comes back as you scroll (the owner, 2026-10-28: the effect "doesn't work on mobile"). Over the home
@@ -10085,7 +10128,8 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 .chat-msg.chat-event-compact:is(.chat-ev--rundown,.chat-ev--vod) .chat-ev-sub { grid-column:2; grid-row:1; }
 /* The time stands at the right edge, so nothing is left for its dot to separate. */
 .chat-msg.chat-event-compact .chat-ev-what + .chat-ev-meta::before { content:none; }
-.chat-msg.chat-event-compact .chat-ev-pic { width:82px; max-width:30%; flex:none; }
+/* No max-width in %: the picture is a grid column of its own, so 30% of that column was 25 px (12-28). */
+.chat-msg.chat-event-compact .chat-ev-pic { width:82px; flex:none; }
 .chat-msg.chat-event-compact .chat-ev-line { flex-wrap:nowrap; }
 .chat-msg.chat-event-compact .chat-ev-line b { flex:0 1 auto; }
 .chat-msg.chat-event-compact .chat-ev-body { min-width:0; }

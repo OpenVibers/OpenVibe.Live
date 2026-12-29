@@ -249,6 +249,8 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const no = async () => null, empty = async () => [], zero = async () => 0;
     const db = {
         all: empty, getSetting: no, getChannelAiConfig: async () => config, getStreamById: async () => stream, updateAiViewerCount: no,
+        // The engine's publication proof (CURRENT_ANNOUNCE + media publication): the fixture's stream is the published broadcast.
+        getCurrentPublishedBroadcast: async (id) => String(id) === String(stream.id) ? stream : null,
         getStreamerOverview: no, getState: no, getChannelByUserId: no, getRecentClosedAiViewerThreads: empty,
         getOpenAiViewerThreads: empty, closeAllAiViewerThreads: no, closeStaleAiViewerThreads: no, closeAiViewerThread: no,
         touchChannelAiBot: no, touchAiViewerThread: no, createAiViewerThread: no, isActiveSubscriber: no, isFollowing: no,
@@ -346,7 +348,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const permitted = new Set([
         'server/ai/viewers/engine.js', 'server/ai/viewers/director.js', 'server/ai/viewers/mention.js',
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
-        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
+        'server/ai/viewers/moments.js', 'server/ai/viewers/highlights.js', 'server/ai/viewers/highlights-live.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/viewers/style-guide.js', 'server/ai/sound-captions.js', 'server/ai/clip-score.js', 'server/ai/viewers/local-only.js', 'server/ai/viewers/refusal.js',
         'server/ai/viewers/scene-moments.js',
         // Past streams read an episode's own audience SQL from it; at load it needs only the mocked database.
@@ -354,7 +356,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
         'server/streaming/category.js',
         'server/ai/viewers/highlights.js',
     ]);
-    const sandbox = vm.createContext({ ...clock.globals, URL,
+    const sandbox = vm.createContext({ ...clock.globals, URL, AbortController,
         fetch: async () => { denied.push('fetch'); throw new Error('Replay forbids outbound fetch'); },
         console: { log() {}, warn(...args) { warnings.push(args.join(' ')); } },
     });

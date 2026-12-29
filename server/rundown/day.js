@@ -157,10 +157,14 @@ async function summary(date, takes) {
     const visible = new Set(takes.map((t) => t.id));
     const cites = (s) => s && Array.isArray(s.take_ids) && s.take_ids.length > 0 && s.take_ids.every((id) => visible.has(Number(id)));
     const fits = cached && Array.isArray(cached.sentences) && cached.sentences.every(cites);
+    // A day that is over is written once, and again when a take it never read is among its first ones now: its recording was
+    // made public after the fact (12-28).
+    const read = new Set(fits ? summaryTakeIds(cached) || [] : []);
+    const settled = ended && takes.slice(0, 30).every((t) => read.has(Number(t.id)));
     // An empty answer (the writer cited nothing, or the call failed) is kept for the hour too, so the AI is not asked
     // again on every page view; unlike a ready one it is asked again after that hour even once the day is over.
     const fresh = cached && Date.now() - Number(cached.generated_at) < HOUR_MS;
-    const kept = fits && (cached.sentences.length ? (ended || fresh) : fresh);
+    const kept = fits && (cached.sentences.length ? (settled || fresh) : fresh);
     if (kept && summaryTakeIds(cached) && await sourcesPublic(summaryTakeIds(cached))) return cached;
     return await writeOnce(key, () => write(date, takes, key));
 }

@@ -88,6 +88,48 @@ function helper(answer) {
         assert.match(obs, /vibesScale === 2 \? \(n \/ 100\)\.toLocaleString\(undefined, \{ minimumFractionDigits: 2, maximumFractionDigits: 2 \}\)/, 'a tip of 500 units reads 5.00 Vibes on the stream');
     });
 
+    // 12-27 review of #2042: Billing away when Live first asks its rates. The route then answers the 0 it starts with, a
+    // 200 cached five minutes, and the page took it as the scale: the Subscribe button read "(500 Vibes)" beside a wallet
+    // that says 5.00. The real route, the real vibes-scale.js and the real window.ovVibes.
+    await check('the server\'s own guess is no scale: no count by it, not cached, and the next question gets Billing\'s answer', async () => {
+        process.env.NODE_ENV = 'test';
+        const billing = require('../server/monetization/billing-client');
+        const vs = require('../server/monetization/vibes-scale');
+        const layer = require('../server/monetization/payments-routes').stack.find((l) => l.route && l.route.path === '/vibes-scale');
+        const ask = async () => {
+            const res = { headers: {}, set(k, v) { this.headers[k.toLowerCase()] = v; return this; }, json(b) { this.body = b; return this; } };
+            await layer.route.stack[0].handle({}, res);
+            return res;
+        };
+        const { rates } = billing.api;
+        try {
+            billing.api.rates = async () => { throw new billing.BillingCallError('unknown', { status: 504, detail: 'timed out' }); };
+            vs._state.at = 0;
+            const guess = await ask();
+            assert.deepStrictEqual([guess.body, guess.headers['cache-control']], [{ scale: 0, known: false }, 'no-store'], 'a guess says so, and no cache keeps it');
+            const page = helper(() => Promise.resolve({ ok: true, json: () => guess.body }));
+            await page.v.ready();
+            assert.deepStrictEqual([page.v.known, page.v.scale], [false, 0], 'the page counts no Vibes by a guess');
+            billing.api.rates = async () => ({ vibes_scale: 2 });
+            vs._state.at = 0;
+            const said = await ask();
+            assert.deepStrictEqual([said.body, said.headers['cache-control']], [{ scale: 2, known: true }, 'public, max-age=300']);
+            let answer = guess.body;
+            const again = helper(() => Promise.resolve({ ok: true, json: () => answer }));
+            await again.v.ready();
+            answer = said.body;
+            await again.v.ready();
+            assert.deepStrictEqual([again.v.known, again.v.text(500), again.asked.length], [true, '5.00', 2], 'asked again, then known');
+            billing.api.rates = async () => { throw new billing.BillingCallError('unavailable', { status: 503, detail: 'away' }); };
+            vs._state.at = 0;
+            assert.deepStrictEqual((await ask()).body, { scale: 2, known: true }, 'once Billing has said it, its last answer stands');
+        } finally { billing.api.rates = rates; vs._state.at = 0; vs._state.value = 0; vs._state.known = false; }
+        // The release before answered without the field: it counts as it did.
+        const old = helper(() => Promise.resolve({ ok: true, json: () => ({ scale: 2 }) }));
+        await old.v.ready();
+        assert.deepStrictEqual([old.v.known, old.v.scale], [true, 2]);
+    });
+
     if (failed) { console.log(`\n${failed} failed`); process.exit(1); }
     console.log('\nall passed');
 })();

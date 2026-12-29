@@ -285,7 +285,7 @@ function _syncHeroCopy(view) {
         }
         if (stopped || track.values.length < 2) continue;
         const timer = track.timer = setInterval(function rotateHeroCopy() {
-            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden) return;
+            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden || _heroResting()) return;
             track.index = (track.index + 1) % track.values.length;
             const change = () => track.show(track.values[track.index]);
             track.animation?.cancel();
@@ -971,6 +971,9 @@ function _heroBindInteractions(wrap) {
     window.addEventListener('scroll', _heroTipHide, { passive: true });
 }
 // ── Hero floating thumbnail collage ─────────────────────────────
+// While nobody is there the hero rests (home-rest.js attachHeroRest): no headline turns, no card swaps, no new background
+// frame. The turn or fade under way finishes; the next one waits for someone to come back.
+const _heroResting = () => !!document.querySelector('#page-home .hero[data-fx-rest]');
 const _HERO_BADGE = { live: 'LIVE', vod: 'VOD', clip: 'CLIP', paste: 'PASTE', moment: 'AI MOMENT' };
 let _heroCollageTimer = null;
 function _heroFloatContent(item) {
@@ -1013,17 +1016,25 @@ function _heroCollagePositions(n, width) {
 // through the day's ~5 frames. Prefers the AI "moment" frames; falls back to any thumbnail.
 let _heroBgTimer = null;
 let _heroBgActive = 0;
+let _heroBgVersion = 0;
+let _heroBgFromApi = null;
 function renderHeroBackground(media, moments) {
     const wrap = document.getElementById('hero-bg');
     if (!wrap) return;
     const layers = wrap.querySelectorAll('.hero-bg-layer');
     if (layers.length < 2) return;
+    const version = ++_heroBgVersion;
+    _heroBgFromApi = wrap;
     let frames = (moments || []).filter(m => m && m.thumbnail).map(m => m.thumbnail);
     if (!frames.length) frames = (media || []).filter(m => m && m.kind === 'moment' && m.thumbnail).map(m => m.thumbnail);
     if (!frames.length) frames = (media || []).filter(m => m && m.thumbnail && m.kind !== 'paste').map(m => m.thumbnail);
     frames = [...new Set(frames)];
     if (_heroBgTimer) { clearInterval(_heroBgTimer); _heroBgTimer = null; }
-    if (!frames.length) { wrap.style.display = 'none'; return; }
+    if (!frames.length) {
+        wrap.style.display = 'none';
+        for (const layer of layers) { layer.style.backgroundImage = ''; layer.classList.remove('active'); }
+        return;
+    }
     wrap.style.display = '';
     _heroBgActive = 0;
     // Unless the server painted this frame (seo/pages.js): set it and restart the Ken Burns drift.
@@ -1032,15 +1043,17 @@ function renderHeroBackground(media, moments) {
         layers[0].classList.remove('active'); void layers[0].offsetWidth; layers[0].classList.add('active');
     } else layers[0].classList.add('active');
     layers[1].classList.remove('active');
+    layers[1].style.backgroundImage = '';
     if (frames.length < 2 || (window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off') && frames.length < 2)) return;
     let idx = 0;
     _heroBgTimer = setInterval(() => {
-        if (document.hidden) return;
+        if (document.hidden || _heroResting()) return;
         idx = (idx + 1) % frames.length;
         const next = (_heroBgActive + 1) % 2;
         const el = layers[next];
         const pre = new Image();
         pre.onload = () => {
+            if (version !== _heroBgVersion) return;
             // The veil is part of the frame's own background rather than a filter or an overlay element: either of those
             // becomes a second full-hero layer on top of an animating one. Its colour is the theme's (--hero-veil, style.css).
             el.style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[idx]}")`;
@@ -1089,7 +1102,7 @@ function renderHeroCollage(media) {
         // away or the tab is in the background, so it waits.
         if (document.hidden) return;
         const heroEl = document.querySelector('#page-home .hero');
-        if (heroEl && heroEl.hasAttribute('data-fx-viewport') && !heroEl.classList.contains('fx-live')) return;
+        if (heroEl && ((heroEl.hasAttribute('data-fx-viewport') && !heroEl.classList.contains('fx-live')) || heroEl.hasAttribute('data-fx-rest'))) return;
         if (!document.getElementById('page-home')?.classList.contains('active')) return;
         const card = cards[Math.floor(Math.random() * cards.length)];
         const item = media[ptr % media.length]; ptr++;
@@ -1208,6 +1221,13 @@ async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
+    // Preserve a new document's verified first paint, not an old SPA visit's frame.
+    if (_heroBgFromApi && document.getElementById('hero-bg') === _heroBgFromApi) {
+        renderHeroBackground([], []);
+        _heroBackgroundKey = '';
+    }
+    // Nor its AI frames in the collage, until (and unless) this visit's answer checks them again.
+    _withholdHeroCollageMoments();
     const view = _heroSloganView = {
         page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null,
         chatCounts: {}, chatCountOutages: [], recentMessages: undefined,
@@ -1219,16 +1239,17 @@ async function loadHeroData() {
     view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
     startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
-    // The cached collage can paint immediately. Stats from an earlier visit must
+    // Ordinary cached tiles can paint at once; saved AI frames wait for a fresh answer. Stats from an earlier visit must
     // not override this page's confirmed counts or turn unavailable into a number.
     const request = ++view.statsRequest;
     const ask = ++_heroAsked;   // this request's place among the hero's (_renderHeroData)
     let receivedStats = false;
     try {
         await apiSWR('/home/hero?chat=fresh', (data, cached, at) => {
-            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments }, at);
+            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media }, at, undefined, true);
         }, {
             ttl: 15 * 60 * 1000,
+            isCurrent: () => _heroSlogansCurrent(view),
             // The cached collage is compatible with earlier responses.
             cachePath: '/home/hero',
             // Even a byte-identical fresh response confirms the current counts.
@@ -1307,18 +1328,37 @@ function _momentsDue(t, list, at, retire, renew) {
         t[1] = setTimeout(() => document.querySelector('#page-home.active') && renew(), left - 60_000);
     }
 }
-function _renderHeroData(data, at = Date.now(), ask) {
+/** The collage's key: the same pictures are the same collage, whatever their remaining time says. */
+function _heroKey(media, moments) {
+    try { return JSON.stringify([media, moments], (k, v) => (k === 'expires_in' ? undefined : v)); } catch { return String(Date.now()); }
+}
+// The background's own key: a kept copy draws the collage but leaves the background (the server's checked first frame).
+// _heroShown: the collage's pictures as drawn.
+let _heroBackgroundKey = '', _heroShown = [];
+/**
+ * A new visit takes the AI frames out of the collage drawn on an earlier one, until (and unless) its answer has them,
+ * and the earlier answer's deadline timers go with them (a retire would draw its other moments again).
+ */
+function _withholdHeroCollageMoments() {
+    if (_heroShown.some((m) => m?.kind === 'moment') || _heroDue.length) _renderHeroData({ media: _heroShown }, undefined, undefined, true);
+}
+/**
+ * The hero's pictures from an answer received at `at`. `cached`: last visit's copy, which draws no AI moment at all (a
+ * selected frame can be retired before its deadline, Live#1659) and leaves the background as it is; the fresh answer
+ * draws them, each only until its expires_in (_liveMoments).
+ */
+function _renderHeroData(data, at = Date.now(), ask, cached = false) {
     if (data && data.stats) renderHeroStats(data.stats);
-    if (data && data.media) {
+    if (data && Array.isArray(data.media)) {
         if (ask < _heroDrawn) return;
         if (ask) _heroDrawn = ask;
-        const moments = _liveMoments(data.moments, at);
-        const media = data.media.filter((m) => m?.kind !== 'moment' || _liveMoments([m], at)[0]);
-        // The same pictures are the same collage, whatever their remaining time says.
-        let key = '';
-        try { key = JSON.stringify([media, moments], (k, v) => (k === 'expires_in' ? undefined : v)); } catch { key = String(Date.now()); }
+        const moments = cached ? [] : _liveMoments(data.moments, at);
+        const media = data.media.filter((m) => m?.kind !== 'moment' || (!cached && _liveMoments([m], at)[0]));
+        const key = _heroKey(media, moments);
         const drawn = document.querySelector('#hero-collage > *');   // a rebuilt page has an empty collage: draw it
-        if (key !== _heroMediaKey || !drawn) { _heroMediaKey = key; renderHeroBackground(media, moments); renderHeroCollage(media); }
+        const redraw = key !== _heroMediaKey || !drawn;
+        if (!cached && (redraw || key !== _heroBackgroundKey)) { _heroBackgroundKey = key; renderHeroBackground(media, moments); }
+        if (redraw) { _heroMediaKey = key; _heroShown = media; renderHeroCollage(media); }
         // A moment leaves the page at its deadline, and the hero is asked again a minute before it (_heroRenewMoments).
         _momentsDue(_heroDue, [...moments, ...media], at,
             () => _renderHeroData({ ...data, stats: null }, at), () => _heroRenewMoments());
@@ -2051,19 +2091,17 @@ function loadHomeFeedGlimpse() {
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
 let _homePulseRequest = 0;
 async function loadHomePulse() {
-    // 12-21 review: an older reply could land after a newer one and put back a name the newer one withheld, and a failed
-    // request after the kept copy expired left the last visit's credit up. Only the latest request may draw, and until it
-    // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
-    // A kept copy is drawn with the time it was received, so a pick past its expires_in is not drawn from it.
+    // 12-21/22 reviews: only the latest request draws. Until it answers, or if it fails, the picks keep their nodes but show
+    // no picture or name; a kept copy draws no pick. It is drawn with the time it was received (its activity's timers).
     const request = ++_homePulseRequest;
     const latest = () => request === _homePulseRequest;
     const row = document.getElementById('home-moments-row');
     homeMomentsWithhold(row);
     try {
         await apiSWR('/home/pulse', (pulse, cached, at) => {
-            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) }, at);
+            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: [] }, at);
         }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
-    } catch { /* keep the cached activity; the picks stay without a name */ }
+    } catch { /* the picks stay withheld */ }
 }
 function _renderHomePulse(p, at = Date.now()) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
@@ -2333,10 +2371,12 @@ function _renderHomePulse(p, at = Date.now()) {
         // after asking the pulse again a minute before it (loadHomePulse: only its latest answer draws, and names).
         const ms = _liveMoments(p.moments, at).filter(m => m.thumbnail);
         const drawnBy = _homePulseRequest;
-        // A newer request still waiting at the deadline: the picks stay without a name until it answers (homeMomentsWithhold).
-        _momentsDue(_pulseDue, ms, at, () => _renderHomePulse(drawnBy === _homePulseRequest ? p : { ...p, moments: (p.moments || []).map((m) => ({ ...m, username: null, display_name: null })) }, at), loadHomePulse);
+        // A newer request still waiting at the deadline: the picks left stay withheld (no picture, no name) until it
+        // answers (homeMomentsWithhold).
+        _momentsDue(_pulseDue, ms, at, () => _renderHomePulse(_pulseAtDeadline(p, drawnBy), at), loadHomePulse);
         homeMomentsPicks(momentsRow, ms);
-        momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail)') || ms.length ? '' : 'none';
+        if (p._withheld) homeMomentsWithhold(momentsRow);
+        momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail):not([hidden])') || ms.length ? '' : 'none';
         // Hidden scrollbar, snap, arrows, position bar (public/js/ov-rail.js). Idempotent.
         if (window.OVRail) OVRail.attach(momentsRow, { label: 'AI Moments' });
     }
@@ -2406,28 +2446,44 @@ function homeMomentWho(card, who) {
 /**
  * The AI's picks at the head of the row. The pulse is drawn twice (kept copy, then fresh) and again on every warm visit:
  * the same picks keep the row, the feed cards it has loaded since and the focus, but each pick's credit follows the
- * fresh answer (12-21 review: a rename, an owner newly known, or an owner no longer known, kept the old line).
+ * fresh answer (12-21 review: a rename, an owner newly known, or an owner no longer known, kept the old line). The same
+ * pick has the same picture too.
  */
 function homeMomentsPicks(row, ms) {
-    const picks = ms.map((m) => m.href).join('|');
+    const picks = JSON.stringify(ms.map((m) => [m.href, m.thumbnail]));
     if (row.dataset.picks !== picks || !row.childElementCount) {
         row.dataset.picks = picks;
         row.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
         homeMomentsStart(row, ms);
         return;
     }
-    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    const cards = _homeMomentPickCards(row);
     ms.forEach((m, i) => {
         const card = cards[i];
-        if (card && card.getAttribute('href') === m.href) homeMomentWho(card, m.display_name || m.username || '');
+        if (card && card.getAttribute('href') === m.href) {
+            card.hidden = false;
+            homeMomentWho(card, m.display_name || m.username || '');
+        }
     });
 }
-/** The AI picks keep their cards, nodes and focus, but lose their credit line until a fresh answer names them again. */
+function _homeMomentPickCards(row) {
+    let picks;
+    try { picks = JSON.parse(row.dataset.picks || '[]'); } catch { picks = []; }
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    return Array.isArray(picks) ? picks.map(([href], i) => (cards[i]?.getAttribute('href') === href ? cards[i] : null)) : [];
+}
+/**
+ * The pulse to draw again at a pick's deadline (_momentsDue): the same answer while it is still the latest request's;
+ * else, a newer request still out, its picks without a name and withheld (_renderHomePulse: no picture either).
+ */
+function _pulseAtDeadline(p, drawnBy) {
+    if (drawnBy === _homePulseRequest) return p;
+    return { ...p, moments: (p.moments || []).map((m) => ({ ...m, username: null, display_name: null })), _withheld: true };
+}
+/** The AI picks keep their nodes (and focus) but show no picture or name until a fresh answer has them again. */
 function homeMomentsWithhold(row) {
     if (!row || !row.dataset.picks) return;
-    const hrefs = row.dataset.picks.split('|');
-    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
-    hrefs.forEach((href, i) => { if (cards[i] && cards[i].getAttribute('href') === href) homeMomentWho(cards[i], ''); });
+    for (const card of _homeMomentPickCards(row)) if (card) { homeMomentWho(card, ''); card.hidden = true; }
 }
 /** A feed item as a moment card's fields, or null (no picture, or already shown). */
 function _homeMomentFromFeed(i) {
@@ -3042,7 +3098,7 @@ function streamCardHTML(s, isLive) {
     const liveBg = isLive && !s.is_nsfw ? _liveBg(thumb) : '';
     return `
         <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
-            <div class="stream-card-thumb" style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
+            <div class="stream-card-thumb" data-ov-preview-box style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
                 ${isLive && !s.is_nsfw ? _stageLive(s) : ''}
                 ${isLive ? _livePill(s) : ''}

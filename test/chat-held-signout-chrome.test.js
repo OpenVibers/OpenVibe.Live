@@ -125,6 +125,36 @@ let browser;
             await p.close();
         }
 
+        // 1b. An admin may keep such lines out of their own chat (chat settings); a viewer and a streamer have no such row.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base, { maxMs: 5000 });
+            await p.evaluate(signedIn);
+            await p.evaluate(`(() => { const box = document.getElementById('global-chat-messages'); box.classList.add('chat-rows');
+                for (const m of ${JSON.stringify([row(520, 'first of three', { user_id: 9 }), row(521, HELD, { user_id: 9, held: { why: 'word' } }), row(522, 'third of three', { user_id: 9 })])}) { const el = buildChatMessageEl(m); box.appendChild(el); }
+                _chatRowsPass(box); window.__shown = () => [...box.querySelectorAll('.chat-msg')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => [e.dataset.msgId, e.classList.contains('is-cont')]);
+                const panel = document.createElement('div'); panel.className = 'chat-settings-panel'; panel.innerHTML = buildSettingsPanelHTML(); document.body.appendChild(panel); syncSettingsPanelUI(); return true; })()`);
+            const sw = "document.querySelector('[data-setting=\"showHeldMessages\"]')";
+            assert.deepStrictEqual(await p.evaluate(`[${sw}.closest('label').hidden, ${sw}.checked]`), [false, true], 'an admin has the switch, on');
+            assert.deepStrictEqual((await p.evaluate('__shown()')).map((x) => x[0]), ['520', '521', '522']);
+            await p.evaluate(`${sw}.click(); true`);
+            assert.deepStrictEqual(await p.evaluate('__shown()'), [['520', false], ['522', true]], 'off: the red line is gone at once, and the two around it stand together');
+            await p.evaluate(`${sw}.click(); true`);
+            assert.deepStrictEqual((await p.evaluate('__shown()')).map((x) => x[0]), ['520', '521', '522'], 'on again: it is back');
+            await p.evaluate(`${sw}.click(); currentUser = { ...currentUser, role: 'streamer' }; applyChatSettings(); true`);
+            assert.deepStrictEqual([(await p.evaluate('__shown()')).length, await p.evaluate(`${sw}.closest('label').getClientRects().length`)], [3, 0], 'without the rank the switch is not on the screen and hides nothing');
+            // The chat over a fullscreen picture is what viewers see: the line comes there once somebody lets it through.
+            await p.evaluate(`_chatScreenLine(${JSON.stringify(row(530, HELD, { held: { why: 'word' } }))}); _chatScreenLine(${JSON.stringify(row(531, PLAIN))}); true`);
+            const screen = '_fullscreenChatRecent.filter((e) => e.id).map((e) => Number(e.id))';
+            assert.deepStrictEqual(await p.evaluate(screen), [531]);
+            await p.evaluate("handleChatMessage({ type: 'chat_held', ids: [530], why: null }); true");
+            assert.deepStrictEqual(await p.evaluate(screen), [531, 530], 'let through: on the picture too');
+            await p.evaluate("handleChatMessage({ type: 'delete-messages', ids: [531] }); true");
+            assert.deepStrictEqual(await p.evaluate(screen), [530], 'taken away: gone from it');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
         // 2. The admin's history read answers after they signed out.
         {
             const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
@@ -215,6 +245,32 @@ let browser;
             await waitFor(p, settled + ' && ' + has('#global-chat-messages .chat-msg', MINE), 'the Global page is the guest\'s again');
             assert.ok(!await p.evaluate(has('body', OWN)), 'and does not come back');
             assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg', PLAIN)), 'everyone\'s lines are there');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
+        // 6a. The floating window gets its copy of the Global page's history in an idle moment, after the page drew it.
+        //     Signed out before that moment came, the writer's rows (their held line among them) are not put in the
+        //     guest's floating list. (Idle moments are held here, to come when the test chooses: on a busy machine they
+        //     came after the sign-out, and step 6 saw the line come back in the floating list.)
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base + '?as=writer', { maxMs: 5000 });
+            await p.evaluate('window.__idle = []; window.requestIdleCallback = (fn) => { window.__idle.push(fn); return window.__idle.length; }; true');
+            const idleNow = "window.__idle.splice(0).forEach((fn) => fn({ didTimeout: false, timeRemaining: () => 50 }))";
+            await p.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg', OWN)), 'the writer sees their own line');
+            assert.ok(!await p.evaluate(has('#fcw-messages .chat-msg', OWN)), 'the floating list waits for an idle moment');
+            await p.evaluate(`${idleNow}; true`);
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', OWN)), 'which gives it the writer\'s rows while they are here');
+            await p.evaluate('hydrateActiveChatHistory(null, { clear: true }).then(() => true)');
+            assert.ok(await p.evaluate('window.__idle.length > 0'), 'the next read\'s copy waits for an idle moment too');
+            assert.ok(!await p.evaluate(`(() => { ${signOut}; ${idleNow}; return ${has('body', OWN)}; })()`),
+                'signed out before the idle moment: the writer\'s held line is not copied into the guest\'s floating list');
+            await waitFor(p, settled + ' && ' + has('#global-chat-messages .chat-msg', MINE), 'the Global page is the guest\'s again');
+            await p.evaluate(`${idleNow}; true`);
+            assert.ok(!await p.evaluate(has('body', OWN)), 'and the guest\'s own copy does not bring it back');
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', MINE)), 'the guest\'s floating list has their rows');
             assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
             await p.close();
         }

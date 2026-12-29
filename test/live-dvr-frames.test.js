@@ -68,7 +68,19 @@ const note = (sid, vod, at, src) => frames.noteThumbnail(sid, src, { vodId: vod,
         assert.deepStrictEqual(idx.frames.recent.map((r) => r.at_ms), [1000, 31000, 61000]);
         assert.deepStrictEqual(idx.ranges, [{ from_ms: 0, to_ms: 90000 }], 'ranges span the active part alone');
         assert.deepStrictEqual(idx.gaps, []);
-        assert.strictEqual(idx.frames.max_distance_ms, frames.config.maxDistanceMs);
+        // The reach follows the stills' real spacing (30 s here): a little more than half of it.
+        assert.strictEqual(idx.frames.spacing_ms, 30000, 'the index names the stills\' spacing');
+        assert.strictEqual(idx.frames.max_distance_ms, 30000, 'every moment between two stills is within reach of one');
+        // Stills every 30 s with one gap of 50 s: the middle of that gap keeps its picture; stills 80 s apart reach further.
+        assert.ok(frames.reachMs(frames.stillSpacingMs([0, 30000, 60000, 90000, 140000, 170000, 200000])) >= 25000, 'one wider gap keeps its pictures');
+        assert.strictEqual(frames.reachMs(80000), 48000, 'wide spacing: more than half of it');
+        const S = frames.stillSpacingMs;
+        assert.strictEqual(S([]), frames.config.spacingMs, 'no gap yet: the usual spacing');
+        assert.strictEqual(S([5000]), frames.config.spacingMs, 'one still: the usual spacing');
+        assert.strictEqual(S([0, 38000, 80000, 118000, 163000]), 45000, 'jitter (gaps of 38 to 45 s): the wider gaps are covered');
+        assert.strictEqual(S([0, 40000, 80000, 120000, 720000, 760000, 800000]), 40000, 'one long pause does not stretch it');
+        assert.strictEqual(S([0, 1000, 2000]), frames.config.minSpacingMs, 'at least 5 s');
+        assert.strictEqual(S([0, 600000]), frames.config.maxSpacingMs, 'at most 2 min');
         for (const r of idx.frames.recent) assert.ok(frames.framePath(41, 100, path.basename(r.url)), 'every recent tile is served');
         // The bar resolves each picture against the frames URL live-info hands it
         // (media-proxy/vods.js: absolute, no trailing slash), as _dvrAbsolutizeFrames does.

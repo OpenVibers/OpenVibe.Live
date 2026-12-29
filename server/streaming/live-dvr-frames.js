@@ -37,7 +37,10 @@ const config = {
     sheetCols: 4,
     sheetRows: 3,          // 12 tiles per sheet ≈ 6 min at the 30 s cadence
     maxSheetsPerPart: 48,  // ≈ 5 h of stream; older sheets fall off the front
-    maxDistanceMs: 30000,  // thumbnail cadence is ~30 s: nothing nearer exists
+    maxDistanceMs: 30000,  // the reach before a part has two stills (pending, or one still)
+    spacingMs: 40000,      // the stills' spacing until a part has two (seen ~40 s on openvibe.live, 12-28)
+    minSpacingMs: 5000,
+    maxSpacingMs: 120000,
     retentionMs: 60 * 60 * 1000,   // part files die some time after the stream ends
     maxTotalBytes: 256 * 1024 * 1024,
     recentAdvertised: 8,   // un-sheeted tiles named individually near the live edge
@@ -142,6 +145,17 @@ function sheetSize() {
     return Math.max(2, config.sheetCols * config.sheetRows);
 }
 
+/** One sprite sheet (JPEG) of tiles on disk, left to right, top to bottom. */
+async function composeSheet(sharp, pdir, batch) {
+    const cols = config.sheetCols;
+    const composed = await Promise.all(batch.map((t, i) => sharp(path.join(pdir, t.file))
+        .resize(config.tileW, config.tileH, { fit: 'cover' }).toBuffer()
+        .then((b) => ({ input: b, left: (i % cols) * config.tileW, top: Math.floor(i / cols) * config.tileH }))));
+    return sharp({
+        create: { width: cols * config.tileW, height: Math.ceil(batch.length / cols) * config.tileH, channels: 3, background: '#000' },
+    }).composite(composed).jpeg({ quality: 72 }).toBuffer();
+}
+
 /**
  * File one fresh thumbnail still as a 160 px tile of the stream's active
  * recording part. Resolves to { atMs } or null (nothing recorded, drill mode,
@@ -191,16 +205,7 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
             const batch = state.recent.slice(0, size);
             const n = state.sheets.length ? state.sheets[state.sheets.length - 1].n + 1 : 0;
             let sheet = null;
-            try {
-                const tiles = await Promise.all(batch.map((t) => sharp(path.join(pdir, t.file)).toBuffer()));
-                const cols = config.sheetCols;
-                const composed = await Promise.all(tiles.map((input, i) => sharp(input)
-                    .resize(config.tileW, config.tileH, { fit: 'cover' }).toBuffer()
-                    .then((b) => ({ input: b, left: (i % cols) * config.tileW, top: Math.floor(i / cols) * config.tileH }))));
-                sheet = await sharp({
-                    create: { width: cols * config.tileW, height: Math.ceil(tiles.length / cols) * config.tileH, channels: 3, background: '#000' },
-                }).composite(composed).jpeg({ quality: 72 }).toBuffer();
-            } catch { break; }
+            try { sheet = await composeSheet(sharp, pdir, batch); } catch { break; }
             if (!sheet || !sheet.length) break;
             const name = `sheet-${n}.jpg`;
             const tmp = path.join(pdir, `.${name}.tmp`);
@@ -223,6 +228,48 @@ async function noteThumbnail(streamId, srcPath, opts = {}) {
         }
         capAfterWrite();
         return { atMs };
+    });
+}
+
+/**
+ * A finished part's pictures as bytes, for the hand-over to Media
+ * (stills-to-media.js): every sheet with its layout, and the tiles not yet
+ * pressed pressed into a last, shorter sheet in memory (nothing is written).
+ * Runs after the stream's pending note, so a new part's first note, which
+ * deletes this part's files, comes after it. Resolves to
+ * { partStartMs, sheets: [{ bytes, cols, rows, tile_w, tile_h, tiles }] } or
+ * null (no pictures, drill mode, a sheet unreadable or the tail not pressed).
+ */
+function partSheets(streamId, vodId) {
+    const sid = validId(streamId);
+    if (sid == null || drill.enabled || !validVod(vodId)) return Promise.resolve(null);
+    return chained(sid, async () => {
+        const state = readPart(sid, vodId);
+        if (!state) return null;
+        const cols = config.sheetCols;
+        // rows from the highest tile index on the sheet (a tile left out keeps its place).
+        const entry = (bytes, tiles) => ({
+            bytes, cols, rows: Math.floor(Math.max(...tiles.map((t) => t.index)) / cols) + 1,
+            tile_w: config.tileW, tile_h: config.tileH, tiles: tiles.map((t) => ({ index: t.index, at_ms: t.at_ms })),
+        });
+        const sheets = [];
+        for (const sh of state.sheets) {
+            // A sheet that cannot be read, or a tail that cannot be pressed, is not "none": a part with a
+            // hole is not handed over at all (Media then makes pictures of the whole recording itself).
+            let bytes;
+            try { bytes = fs.readFileSync(path.join(state.dir, sh.file)); } catch { return null; }
+            const tiles = sh.tiles.filter((t) => t.index >= 0 && t.index < sheetSize());
+            if (!bytes.length || !tiles.length) return null;
+            sheets.push(entry(bytes, tiles));
+        }
+        const rest = state.recent.slice(0, sheetSize());
+        if (rest.length) {
+            let bytes;
+            try { bytes = await composeSheet(require('sharp'), state.dir, rest); } catch { return null; }
+            if (!bytes || !bytes.length) return null;
+            sheets.push(entry(bytes, rest.map((t, i) => ({ index: i, at_ms: t.atMs }))));
+        }
+        return sheets.length ? { partStartMs: state.partStartMs, sheets } : null;
     });
 }
 
@@ -266,16 +313,40 @@ function indexFor(streamId, vodId, opts = {}) {
     }));
     const recent = state.recent.slice(-config.recentAdvertised).map((t) => ({ at_ms: t.atMs, url: frameUrl(sid, state.vodId, t.file) }));
     const status = (sheets.length || recent.length) ? 'ready' : 'pending';
+    // The reach follows the stills' real spacing (reachMs), so every moment between two stills has a picture (a fixed
+    // 30 s left a hole around the middle of a wider gap). spacing_ms lets the bar's live end take the
+    // newest still up to one and a half spacings back (stream-player.js _dvrFramesCell).
+    const ats = state.sheets.flatMap((sh) => sh.tiles.map((t) => t.at_ms)).concat(state.recent.map((t) => t.atMs));
+    const spacing = stillSpacingMs(ats);
     return {
         frames: {
             status,
-            max_distance_ms: config.maxDistanceMs,
+            max_distance_ms: reachMs(spacing),
+            spacing_ms: spacing,
             sheets: status === 'ready' ? sheets : [],
             recent: status === 'ready' ? recent : [],
         },
         ranges: status === 'ready' ? [{ from_ms: 0, to_ms: to }] : [],
         gaps: [],
     };
+}
+
+/** How far a still reaches: a little more than half the spacing, and never less than the fixed reach (one wider gap among close stills keeps its pictures). */
+function reachMs(spacing) { return Math.max(config.maxDistanceMs, Math.ceil(spacing * 0.6)); }
+
+/**
+ * How far apart the part's stills really are: most of the last dozen gaps
+ * (their 75th percentile, so a little jitter in the thumbnail's ~30-45 s
+ * cadence is covered), within 5 s..2 min. The default until there are two.
+ */
+function stillSpacingMs(atList) {
+    const ats = [...new Set(atList.filter(Number.isFinite))].sort((a, b) => a - b);
+    const gaps = [];
+    for (let i = 1; i < ats.length; i++) gaps.push(ats[i] - ats[i - 1]);
+    if (!gaps.length) return config.spacingMs;
+    const last = gaps.slice(-12).sort((a, b) => a - b);
+    const p75 = last[Math.min(last.length - 1, Math.floor(last.length * 0.75))];
+    return Math.max(config.minSpacingMs, Math.min(config.maxSpacingMs, p75));
 }
 
 /** The absolute path of a picture file of the active part, or null. */
@@ -496,10 +567,13 @@ async function checkAccess(req, streamId, deps = {}) {
 function reset() { locks.clear(); capTally.bytes = null; capTally.at = 0; }
 
 module.exports = {
+    stillSpacingMs,
+    reachMs,
     config,
     dir,
     noteThumbnail,
     indexFor,
+    partSheets,
     framePath,
     enforceTotalCap,
     sweep,

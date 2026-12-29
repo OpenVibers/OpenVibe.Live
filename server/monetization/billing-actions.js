@@ -51,6 +51,13 @@ function idOf(x) { return x && typeof x.id === 'string' && x.id.trim() ? x.id : 
 // found again, so it is no receipt: `{}`, `[]` and an empty body leave the action "unknown", and the same key brings the real one.
 const MAKES = { '/transfers': 'transaction', '/recycle': 'transaction', '/cashouts': 'cashout', '/intents': 'intent', '/subscriptions': 'subscription' };
 
+// The tries of each key on their way to Billing in this process (Live is one process, as onePerPair says), and whether
+// Billing answered one of them. Two requests of one key at once (an API caller, a resent request): Billing stores a
+// key's answer before it replies, so a twin it refused, or one that never reached it, says nothing about the other,
+// which may charge. Such an outcome is not written over the pending row while the other is on its way, nor once
+// Billing answered the other: that one writes what happened, and if it cannot, the row stays pending for the owner.
+const _sending = new Map();   // idempotency key -> { tries, answered }
+
 /**
  * Journal + call. Returns { out, replayed }. A key already done returns its stored answer without
  * calling Billing; a key already used with another body is refused; anything else is (re)sent.
@@ -71,26 +78,48 @@ async function perform({ action, method = 'POST', path, body, key, liveUserId = 
             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(action, key, liveUserId, liveRef, method, path, requestJson);
     }
     const id = (await d.prepare('SELECT id FROM billing_actions WHERE idempotency_key = ?').get(key)).id;
-    await d.prepare('UPDATE billing_actions SET attempts = attempts + 1, updated_at = ov_now() WHERE id = ?').run(id);
+    // On its way to Billing: pending until Billing's answer is written down. A refused or failed try of the same key charged
+    // nothing; this one may, so a restart while it waits, or a journal that cannot be written after it, leaves an action the
+    // owner can resolve, never "charged nothing". Unknown stays unknown; done (a twin request of this key finished meanwhile) stays done.
+    // Counted on its way before the row says so: a twin that ends meanwhile sees this one.
+    const sending = _sending.get(key) || { tries: 0, answered: false };
+    sending.tries++;
+    _sending.set(key, sending);
+    const leave = () => { if (--sending.tries === 0 && _sending.get(key) === sending) _sending.delete(key); };
+    try {
+        await d.prepare(`UPDATE billing_actions SET attempts = attempts + 1, status = CASE WHEN status IN ('unknown', 'done') THEN status ELSE 'pending' END,
+            updated_at = ov_now() WHERE id = ?`).run(id);
+    } catch (err) { leave(); throw err; }
     let answered = false;
     try {
         const out = await billing.request(method, path, { body, idempotencyKey: key, trace, assertion });
         answered = true;
+        sending.answered = true;
         const made = method === 'POST' ? MAKES[path] : null;
         if (made && !idOf(out && out[made])) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unread', detail: `${path}: the answer names no ${made}` });
         await d.prepare(`UPDATE billing_actions SET status = 'done', http_status = 200, billing_ref = ?, response_json = ?, error = NULL, updated_at = ov_now() WHERE id = ?`)
             .run(refOf(out), JSON.stringify(out), id);
         return { out, replayed: !!out._replayed, actionId: id };
     } catch (err) {
-        // A try that never reached Billing says nothing about an earlier one whose outcome is unknown: that stays unknown.
-        // So is one Billing took and whose receipt could not be written here: it may well have charged the person.
-        const missed = answered || (row && row.status === 'unknown') ? 'unknown' : 'failed';
+        // A try that never reached Billing says nothing about an earlier one whose outcome is unknown, or one sent and never
+        // answered (pending): that stays unknown. So is one Billing took and whose receipt could not be written here: it may
+        // well have charged the person.
+        const missed = answered || (row && ['unknown', 'pending'].includes(row.status)) ? 'unknown' : 'failed';
         const status = err instanceof BillingCallError ? ({ unknown: 'unknown', refused: 'refused' }[err.kind] || missed) : missed;
-        await d.prepare('UPDATE billing_actions SET status = ?, http_status = ?, error = ?, updated_at = ov_now() WHERE id = ?')
-            .run(status, err.status || null, `${err.code || err.kind || 'error'}: ${String(err.detail || err.message).slice(0, 300)}`, id);
+        const twin = ['refused', 'failed'].includes(status) && (sending.tries > 1 || sending.answered);
+        if (twin) console.warn(`[Billing] ${action} ${key}: ${status}, but another request of this key is on its way or was answered; that one writes the outcome`);
+        else try {
+            await d.prepare("UPDATE billing_actions SET status = ?, http_status = ?, error = ?, updated_at = ov_now() WHERE id = ? AND status <> 'done'")
+                .run(status, err.status || null, `${err.code || err.kind || 'error'}: ${String(err.detail || err.message).slice(0, 300)}`, id);
+        } catch (journalErr) {
+            // The journal cannot be written either: the row stays pending, as it was marked before the send.
+            console.warn(`[Billing] ${action} ${key}: could not write its outcome (${journalErr.message}); left pending, resolve from /api/admin/money`);
+        }
         if (status === 'unknown') console.warn(`[Billing] ${action} ${key}: outcome unknown (${err.detail || err.message}); resolve from /api/admin/money`);
         if (answered && !(err instanceof BillingCallError)) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unsaved', detail: 'the payment was taken but could not be written down here' });
         throw err;
+    } finally {
+        leave();
     }
 }
 
@@ -863,6 +892,6 @@ module.exports = {
     checkout, paypalReturn, subscribe, mySubscriptions, channelState, cancelSubscription,
     isSubscriberCached, refreshEntitlement, invalidateEntitlement, adminStatus, resolveAction,
     entitlementOf,
-    _reset() { _ent.clear(); _entInflight.clear(); _vip = null; },
+    _reset() { _ent.clear(); _entInflight.clear(); _vip = null; _sending.clear(); },
     _onSubscribeQueued(fn) { _onSubscribeQueued = fn || null; },
 };

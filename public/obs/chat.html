@@ -215,6 +215,9 @@ body.no-shadow .msg { text-shadow: none; }
     username = username.trim();
     const lookupUsername = username.toLowerCase();
     const isGlobalOverlay = pathParts[0] === 'overlay' && pathParts[1] === 'chat' && !slotParam;
+    // /overlay/chat/<name> follows the channel's own room, every slot of it: what a moderator takes away there leaves the
+    // overlay, and what they let through comes to it.
+    let inChannelRoom = false;
     if (!username) {
         document.getElementById('chat-container').innerHTML =
             '<div class="msg system">No username specified. Use /overlay/chat/yourusername</div>';
@@ -566,9 +569,9 @@ body.no-shadow .msg { text-shadow: none; }
             return;
         }
         if (msg.type === 'chat' && isGlobalOverlay) {
-            if (!msg.stream_channel || msg.stream_channel.toLowerCase() !== lookupUsername) {
-                return;
-            }
+            // A line of the channel's own room names no channel; one that names another is not for this overlay.
+            if (msg.stream_channel && msg.stream_channel.toLowerCase() !== lookupUsername) return;
+            if (!msg.stream_channel && !inChannelRoom) return;
         }
         if (msg.type === 'system') {
             const el = document.createElement('div');
@@ -588,6 +591,11 @@ body.no-shadow .msg { text-shadow: none; }
 
         const el = document.createElement('div');
         el.className = 'msg';
+        // What takes a line away later names it by its id, or by its time and stream (leaveScreen).
+        if (msg.id != null) el.dataset.id = String(msg.id);
+        el.dataset.at = String(Date.parse(msg.timestamp) || Date.now());
+        el.dataset.stream = String(msg.source_stream_id || msg.stream_id || '');
+        if (msg.id != null) container.querySelectorAll('.msg[data-id]').forEach((old) => { if (old.dataset.id === el.dataset.id) old.remove(); });
 
         // Platform badge (icon)
         let platformBadge = '';
@@ -658,6 +666,20 @@ body.no-shadow .msg { text-shadow: none; }
         if (!applyConfirmedDecor(el)) decorateName(el);
     }
 
+    /** Lines somebody took away (deleted, cleared, purged) leave the screen at once. True when the frame was one of these. */
+    function leaveScreen(msg) {
+        const drop = (match) => container.querySelectorAll('.msg:not(.system)').forEach((el) => { if (match(el)) el.remove(); });
+        if (msg.type === 'delete-messages' || (msg.type === 'chat_held' && msg.why)) {
+            const ids = new Set((Array.isArray(msg.ids) ? msg.ids : []).map(String));
+            drop((el) => el.dataset.id && ids.has(el.dataset.id));
+        } else if (msg.type === 'clear') drop(() => true);
+        else if (msg.type === 'purge') {
+            const from = Date.parse(msg.from), to = Date.parse(msg.to), stream = String(msg.streamId || msg.stream_id || '');
+            if (from <= to) drop((el) => Number(el.dataset.at) >= from && Number(el.dataset.at) <= to && (!stream || el.dataset.stream === stream));
+        } else return msg.type === 'chat_held';
+        return true;
+    }
+
     function appendMessage(el) {
         container.appendChild(el);
 
@@ -699,6 +721,7 @@ body.no-shadow .msg { text-shadow: none; }
             if (isGlobalOverlay) {
                 setStatus('Channel found — loading chat...');
                 streamId = null;
+                inChannelRoom = Number(channelUserId) > 0;
                 return true;
             }
 
@@ -759,7 +782,7 @@ body.no-shadow .msg { text-shadow: none; }
 
         ws.onopen = () => {
             reconnectDelay = RECONNECT_BASE;
-            ws.send(JSON.stringify({ type: 'join', streamId }));
+            ws.send(JSON.stringify({ type: 'join', streamId, ...(inChannelRoom ? { channelUserId } : {}) }));
             setStatus('Connected');
             if (!_openvibeConnectedShown) { _openvibeConnectedShown = true; _showConnected('Connected to OpenVibe.Live chat successfully'); }
         };
@@ -768,7 +791,7 @@ body.no-shadow .msg { text-shadow: none; }
             try {
                 const msg = JSON.parse(e.data);
                 if (msg.type === 'decor-updated') applyDecorUpdate(msg);
-                else addMessage(msg);
+                else if (!leaveScreen(msg)) addMessage(msg);
             } catch { /* ignore */ }
         };
 
@@ -791,6 +814,7 @@ body.no-shadow .msg { text-shadow: none; }
             // Re-resolve in case stream changed
             const ok = await resolveStream();
             if (ok) {
+                if (inChannelRoom && !began) await begin();   // the channel did not answer when the overlay opened
                 connectChat();
             } else {
                 // Channel offline — keep polling
@@ -804,7 +828,7 @@ body.no-shadow .msg { text-shadow: none; }
     // ── Load chat history ──────────────────────────────────────
     async function loadHistory() {
         const url = isGlobalOverlay
-            ? `/api/chat/global/history?username=${encodeURIComponent(lookupUsername)}&limit=${maxMsgs}`
+            ? inChannelRoom ? `/api/chat/channel/${channelUserId}/history?limit=${maxMsgs}` : `/api/chat/global/history?username=${encodeURIComponent(lookupUsername)}&limit=${maxMsgs}`
             : `/api/chat/${streamId}/history?limit=30`;
         if (!isGlobalOverlay && !streamId) return;
         try {
@@ -812,12 +836,24 @@ body.no-shadow .msg { text-shadow: none; }
             if (!resp.ok) return;
             const data = await resp.json();
             const messages = data.messages || data || [];
-            // Render in chronological order (API returns newest first)
-            const sorted = [...messages].reverse();
-            for (const msg of sorted) {
-                addMessage(msg, true);
+            // Oldest first, whichever way they came. A stored row says what it is in message_type; only a message that arrives
+            // live has a type, and addMessage goes by it: without one every older line was dropped and the overlay began empty.
+            const rows = messages.filter((m) => m && !m.is_deleted && !m.is_filtered && !m.archive_removed_at)
+                .sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+            for (const msg of rows) {
+                if (msg.message_type === 'system') continue;   // "is live", "joined": news then, not now
+                addMessage({ ...msg, type: 'chat' }, true);
             }
         } catch { /* ignore */ }
+    }
+
+    /** The emotes (and again every few minutes) and the last lines, once. */
+    let began = false;
+    async function begin() {
+        began = true;
+        await loadEmotes();
+        await loadHistory();
+        setInterval(loadEmotes, EMOTE_LOAD_INTERVAL);
     }
 
     // ── Bootstrap ──────────────────────────────────────────────
@@ -840,12 +876,8 @@ body.no-shadow .msg { text-shadow: none; }
         document.addEventListener('DOMContentLoaded', decorateOnReady);
         const ok = await resolveStream();
         if (ok) {
-            await loadEmotes();
-            await loadHistory();
+            await begin();
             connectChat();
-
-            // Periodic emote refresh
-            setInterval(loadEmotes, EMOTE_LOAD_INTERVAL);
         } else {
             // Poll until stream comes online
             scheduleReconnect();

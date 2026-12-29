@@ -34,9 +34,13 @@ router.get('/config', async (req, res) => {
 // ── The Vibes scale (one currency, D13) ─────────────────────
 // 2 at par (from 2026-12-11), when 100 units read 1.00 Vibes; 0 before. Billing decides (its public rates, vibes_scale);
 // Live asks at most every five minutes and keeps the last answer when Billing is away (0 until it first answers).
+// known: false while Billing has not answered since Live started. That 0 is a guess, so a page names no count by it
+// (500 units would read "500 Vibes" beside a wallet's 5.00), and nothing keeps it: the page's next question gets the answer.
 const vibesScale = require('./vibes-scale');
 router.get('/vibes-scale', async (_req, res) => {
-    res.set('Cache-Control', 'public, max-age=300').json({ scale: await vibesScale.current() });
+    const scale = await vibesScale.current();
+    const known = vibesScale.known();
+    res.set('Cache-Control', known ? 'public, max-age=300' : 'no-store').json({ scale, known });
 });
 
 // While Billing takes no payments (payments.js closed()), every request that would take money gets its words, not "that way

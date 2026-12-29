@@ -29,6 +29,7 @@ const env = vm.createContext({
     chatSettings: { showAllStreamsInStream: true },
     getChatEl: () => ({ messages }),
     renderChatStreamHops: () => {},
+    _chatScreenDrop: () => {},
     currentStreamData: { username: 'fixture' },
     CSS: { escape: String },
     setTimeout(fn) { scheduled.push(fn); return scheduled.length; },

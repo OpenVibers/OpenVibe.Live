@@ -1792,6 +1792,14 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 #page-home .home-feed-glimpse .ovfd-card > .ovfd-media {
     width: 100%; min-height: 136px; margin: 0; border-radius: 12px;
 }
+/* Several streams as one picture: Shared keeps it low in the long feed; a tile here has the room for a whole one. */
+#page-home .home-feed-glimpse .ovfd-card > .ovfd-lives-hero { aspect-ratio: 16 / 9; }
+/* One column has no row to line up with: the room for a site's counter line stays only where there is one. */
+@media (max-width: 699px) { #page-home .home-feed-glimpse .ovfd-card > .ovfd-head:not(:has(.ovfd-line)) { min-height: 0; } }
+@media (min-width: 700px) {
+    /* A taller neighbour makes the row: the picture takes what is left, so no tile is half empty. */
+    #page-home .home-feed-glimpse .ovfd-card > .ovfd-media { flex: 1 0 auto; }
+}
 #page-home .home-feed-glimpse .ovfd-group.is-deals { gap: 5px; }
 #page-home .home-feed-glimpse .ovfd-group.is-deals:not(.is-coupons) {
     --home-fg-deal-tracks: repeat(var(--home-fg-deal-rows, 4), minmax(62px, 1fr));

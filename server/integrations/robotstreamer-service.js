@@ -4,7 +4,13 @@ const crypto = require('crypto');
 const WebSocket = require('ws');
 
 const db = require('../db/database');
+const { viewerCount, isCurrent, latestMeasurement } = require('../streaming/viewer-measurement');
 const chatReads = require('../chat/chat-reads');
+const viewerCredentialKey = crypto.randomBytes(32);
+const viewerCredential = (token) => typeof token === 'string' && token
+    ? crypto.createHmac('sha256', viewerCredentialKey).update(token).digest('hex') : null;
+const viewerSlot = (userId, slotId) => `${userId}:${slotId || 0}`;
+const sameRobot = (row, token, robotId) => !!row && row.token === token && String(row.robot_id) === String(robotId);
 const delivery = require('../chat/chat-delivery');
 const { authenticateWs, wsTokenAllows } = require('../auth/auth');
 
@@ -70,6 +76,7 @@ class RobotStreamerService {
         this._activePublish = new Map();
         /** @type {Map<string, { count: number, fetchedAt: number }>} `userId:slotId` → cached RS viewer count */
         this._rsViewerCounts = new Map();
+        this._rsViewerReads = new Map();
         this.publishProxy = new WebSocket.Server({ noServer: true, maxPayload: 512 * 1024, perMessageDeflate: false });
         this.publishProxy.on('connection', (ws, req, ctx) => this._handlePublishConnection(ws, req, ctx));
         // A restore drill (LIVE_DRILL) polls nothing: it has no bridges and makes no outbound calls.
@@ -80,10 +87,10 @@ class RobotStreamerService {
     _extractRobotViewers(pageData, robotId) {
         for (const owner of pageData?.robots || []) {
             for (const r of owner?.robots || []) {
-                if (String(r.robot_id) === String(robotId)) return Number(r.viewers || 0);
+                if (String(r.robot_id) === String(robotId)) return r.viewers;
             }
         }
-        return 0;
+        return null;
     }
 
     /**
@@ -96,89 +103,61 @@ class RobotStreamerService {
         // Single-flight: bridges are polled one after another with a 15s timeout each, so three slow
         // ones outlasted the 45s period and runs stacked up.
         this._rsViewerPollTimer = require('../utils/jobs').every('rs-viewer-counts', 45000, async () => {
-            for (const [, bridge] of this.chatBridges) {
+            for (const [streamId, bridge] of this.chatBridges) {
                 if (bridge.stopped || !bridge.token || !bridge.robotId) continue;
+                const slot = bridge.managedStreamId || null;
+                const read = this.beginViewerRead(bridge.userId, slot, streamId);
+                const ownsReading = () => read.current() && this.chatBridges.get(streamId) === bridge && !bridge.stopped;
+                const config = () => this.getIntegrationForStream({ id: streamId, user_id: bridge.userId, managed_stream_id: slot });
                 try {
+                    const before = await config();
+                    if (!ownsReading() || !before?.enabled || !sameRobot(before, bridge.token, bridge.robotId)) continue;
+                    const sampledAt = Date.now();
                     const pageData = await this.robotPageLoad(bridge.token, bridge.robotId);
+                    const after = await config();
+                    if (!ownsReading() || !after?.enabled || !sameRobot(after, bridge.token, bridge.robotId)) continue;
                     const viewers = this._extractRobotViewers(pageData, bridge.robotId);
-                    this.setRsViewerCount(bridge.userId, viewers, bridge.managedStreamId || null);
+                    this.setRsViewerCount(bridge.userId, viewers, slot,
+                        { streamId, sampledAt, count: viewers, token: bridge.token, robotId: bridge.robotId });
                 } catch { /* transient — keep the last cached value */ }
+                finally { read.close(); }
             }
         }, { jitterMs: 5000 });
     }
 
     /**
-     * Sync a OpenVibe.Live stream title to the RobotStreamer robot's name. Best-effort and
-     * non-blocking: fetches the account's current settings, changes only the target robot's
-     * robot_name, and echoes everything else back to /v2/set_user_settings (RS's save takes
-     * the whole account payload + robots-as-objects; omitting a robot would delete it).
+     * Sync a OpenVibe.Live stream title to the RobotStreamer robot's name. Best-effort and non-blocking: through
+     * server/profiles-elsewhere (read the whole account, change only this robot's robot_name, write everything back,
+     * read again), one write at a time per account. True when the robot has the title, also when it had it already.
      */
     async syncRobotName(integration, newTitle) {
+        const title = String(newTitle || '').trim();
+        if (!integration?.token || !integration?.robot_id || !title) return false;
         try {
-            const token = integration?.token;
-            const robotId = integration?.robot_id;
-            // owner_name may be blank if the integration was set up by pasting a token —
-            // fall back to the user_name embedded in the JWT.
-            const userName = integration?.owner_name || this.decodeToken(token)?.user_name;
-            const title = String(newTitle || '').trim();
-            if (!token || !robotId || !userName || !title) return false;
-
-            const settings = await this._rsApiPost('/v1/get_user_settings', { user_name: userName, token });
-            if (!settings || (settings.status && settings.status !== 'ok' && settings.status !== true)) return false;
-
-            const robots = (settings.robots || [])
-                .map(r => (typeof r === 'string' ? safeJsonParse(r, null) : r))
-                .filter(Boolean);
-            if (!robots.some(r => String(r.robot_id) === String(robotId))) return false;   // robot not on this account
-
-            const sendRobots = robots.map(r => ({
-                robot_id: r.robot_id,
-                robot_name: String(r.robot_id) === String(robotId) ? title : r.robot_name,
-                robot_desc: r.robot_desc || '',
-                tts_price: r.tts_price != null ? r.tts_price : '0',
-                pip_camera_id: r.pip_camera_id || '',
-                control_filter: r.control_filter || 'all',
-                control_enabled: r.control_enabled != null ? r.control_enabled : 'true',
-                panels: (typeof r.panels === 'string' ? safeJsonParse(r.panels, r.panels) : r.panels) || [],
-                robot_delete: false,
-            }));
-
-            // Build the EXACT body /v2/set_user_settings expects. get_user_settings uses
-            // DIFFERENT field names for some values (chat_filter_type → filter_type_chat,
-            // chat_filter_enabled → filter_enable), so spreading it verbatim breaks the save.
-            const body = {
-                user_name: userName,
-                token,
-                email: settings.email || '',
-                avatar: settings.avatar || '',
-                over18: !!settings.over18,
-                nsfw_broadcaster: !!settings.nsfw_broadcaster,
-                stream_key: settings.stream_key || '',
-                filter_type_chat: settings.chat_filter_type || 'all',
-                filter_enable: !!settings.chat_filter_enabled,
-                chat_ip_throttling: !!settings.chat_ip_throttling,
-                record_streams: settings.record_streams !== false,
-                clip_streams: settings.clip_streams !== false,
-                chat_filter_words: Array.isArray(settings.chat_filter_words) ? settings.chat_filter_words : [''],
-                chat_limit: String(settings.chat_limit || '500'),
-                subscription_icon: settings.subscription_icon || '',
-                viewer_tags_enabled: settings.viewer_tags_enabled !== false,
-                robots: sendRobots,
-            };
-
-            const res = await this._rsApiPost('/v2/set_user_settings', body);
-            // RS returns status:true on save even when a non-blocking field warning (e.g. an
-            // empty stream_key) is present in the error array. A title error would name field
-            // "robot_name". Treat status:true as success unless the error array flags robots.
-            const errs = Array.isArray(res?.error) ? res.error : [];
-            const robotErr = errs.some(e => /robot|name/i.test(e?.field || '') || /robot|name/i.test(e?.error || ''));
-            const ok = !!res && (res.status === true || res.status === 'ok') && !robotErr;
-            if (!ok) console.warn('[RS] Title sync not confirmed:', JSON.stringify(res?.error || res?.status_readable || res || ''));
-            return ok;
+            await require('../profiles-elsewhere').mirrorTitle('robotstreamer', integration, title);
+            return true;
         } catch (err) {
-            console.warn('[RS] Title sync failed:', err.message);
+            console.warn('[RS] Title sync not confirmed:', err.message);
             return false;
         }
+    }
+
+    // A saved change invalidates reads already awaiting a provider, even if the same robot
+    // is saved again before an earlier read returns.
+    beginViewerRead(userId, slotId, streamId = null) {
+        const key = viewerSlot(userId, slotId);
+        let pending = this._rsViewerReads.get(key);
+        if (!pending) this._rsViewerReads.set(key, pending = new Set());
+        const read = { streamId };
+        pending.add(read);
+        return {
+            setStream: (id) => { read.streamId = id; },
+            current: () => this._rsViewerReads.get(key) === pending && pending.has(read),
+            close: () => {
+                pending.delete(read);
+                if (!pending.size && this._rsViewerReads.get(key) === pending) this._rsViewerReads.delete(key);
+            },
+        };
     }
 
     /**
@@ -186,8 +165,53 @@ class RobotStreamerService {
      * Called from the validate endpoint when the broadcaster polls. Keyed per slot so
      * a channel's two RS robots (one per slot) don't share a single count.
      */
-    setRsViewerCount(userId, count, managedStreamId = null) {
-        this._rsViewerCounts.set(`${userId}:${managedStreamId || 0}`, { count: Number(count) || 0, fetchedAt: Date.now() });
+    setRsViewerCount(userId, count, managedStreamId = null, sample) {
+        const key = `${userId}:${managedStreamId || 0}`;
+        const cached = this._rsViewerCounts.get(key);
+        // Older completions must not change the displayed number independently of its evidence.
+        if (sample && latestMeasurement(cached?.measurement, sample) !== sample) return;
+        if (!sample && cached?.measurement && Date.now() - cached.measurement.sampledAt <= 120000) return;
+        const measurement = sample && {
+            streamId: sample.streamId, sampledAt: sample.sampledAt, count: sample.count,
+            robotId: sample.robotId, credential: viewerCredential(sample.token),
+        };
+        this._rsViewerCounts.set(key, { count: Number(count) || 0, fetchedAt: Date.now(), measurement });
+    }
+
+    async readRsViewerCount(stream) {
+        const key = viewerSlot(stream.user_id, stream.managed_stream_id);
+        const cached = this._rsViewerCounts.get(key);
+        const count = this.getRsViewerCount(stream.user_id, stream.managed_stream_id);
+        if (!cached?.measurement) return { count, complete: false };
+        const current = await this.getIntegrationForStream(stream);
+        const entry = this._rsViewerCounts.get(key);
+        const measurement = entry?.measurement;
+        const matches = !!current?.enabled && !!measurement?.credential && measurement.robotId != null
+            && viewerCredential(current.token) === measurement.credential
+            && String(current.robot_id) === String(measurement.robotId);
+        if (!matches || Date.now() - entry.fetchedAt > 120000) return { count: 0, complete: false };
+        // A newer reading may have arrived during the config read. Return its number and proof together.
+        return { count: entry.count, complete: isCurrent(measurement, stream, 120000) && viewerCount(measurement.count) === entry.count };
+    }
+
+    async hasRsViewerMeasurement(stream) {
+        return (await this.readRsViewerCount(stream)).complete;
+    }
+
+    clearRsViewerCount(userId, managedStreamId) {
+        const key = viewerSlot(userId, managedStreamId);
+        this._rsViewerCounts.delete(key);
+        this._rsViewerReads.delete(key);
+    }
+
+    clearStreamViewerCount(streamId) {
+        for (const [key, entry] of this._rsViewerCounts) {
+            if (Number(entry.measurement?.streamId) === Number(streamId)) this._rsViewerCounts.delete(key);
+        }
+        for (const [key, pending] of this._rsViewerReads) {
+            for (const read of pending) if (Number(read.streamId) === Number(streamId)) pending.delete(read);
+            if (!pending.size) this._rsViewerReads.delete(key);
+        }
     }
 
     /**
@@ -205,7 +229,12 @@ class RobotStreamerService {
      */
     hasRsViewerCount(userId, managedStreamId = null) {
         const cached = this._rsViewerCounts.get(`${userId}:${managedStreamId || 0}`);
-        return !!cached && Date.now() - cached.fetchedAt <= 120000;
+        if (!cached) return false;
+        if (Date.now() - cached.fetchedAt > 120000) {
+            this._rsViewerCounts.delete(viewerSlot(userId, managedStreamId));
+            return false;
+        }
+        return true;
     }
 
     sanitizeIntegration(row, extras = {}) {
@@ -542,6 +571,8 @@ class RobotStreamerService {
             },
             availableRobots: listing.robots.includes(listed) ? listing.robots : [...listing.robots.slice(0, 99), listed],
             robotListAvailable: listing.robot_list_available,
+            // The selected robot's count as this page read reported it, kept with the reading as its proof.
+            measuredViewers: this._extractRobotViewers(pageData, robotId),
         };
     }
 
@@ -586,6 +617,9 @@ class RobotStreamerService {
         }
 
         const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
+        if (!row?.enabled || !!existing?.enabled !== !!row.enabled || existing?.token !== row.token || String(existing?.robot_id) !== String(row.robot_id)) {
+            this.clearRsViewerCount(userId, slotId);
+        }
         return {
             row,
             validated: needsValidation,
@@ -656,10 +690,14 @@ class RobotStreamerService {
             console.warn(`[RS] Passthrough relay unavailable — RobotStreamer video restream disabled for stream ${stream.id} (chat mirror still active). Install werift or unset RS_PASSTHROUGH=0.`);
         }
 
+        // Presses on the robot's buttons, when its owner turned them on (rs-presses.js; off by default, never in a drill).
+        require('./rs-presses').start(stream, integration).catch((err) => console.warn(`[RS] Button presses for stream ${stream.id}:`, err.message));
+
         if (integration.mirror_chat === 0) return null;
 
         const existingBridge = this.chatBridges.get(stream.id);
-        if (existingBridge) return existingBridge;
+        if (existingBridge?.token === integration.token && existingBridge.robotId === String(integration.robot_id)) return existingBridge;
+        if (existingBridge) this.stopChatBridge(stream.id);
 
         if (!integration.chat_url) {
             try {
@@ -670,6 +708,7 @@ class RobotStreamerService {
             }
         }
 
+        if (!integration?.enabled || integration.mirror_chat === 0 || !integration.token || !integration.robot_id || !integration.chat_url) return null;
         const bridge = {
             streamId: stream.id,
             userId: stream.user_id,
@@ -832,7 +871,9 @@ class RobotStreamerService {
     }
 
     stopForStream(streamId) {
+        this.clearStreamViewerCount(streamId);
         this.stopChatBridge(streamId);
+        require('./rs-presses').stop(streamId);
         try { require('./rs-passthrough-relay').stop(streamId); } catch { /* ignore */ }
     }
 
@@ -912,6 +953,7 @@ class RobotStreamerService {
             try { existing.upstream?.close(1000); } catch {}
             try { existing.ws?.close(1000); } catch {}
             this._activePublish.delete(streamId);
+            this.clearStreamViewerCount(streamId);
         }
 
         // Track this connection
@@ -971,6 +1013,7 @@ class RobotStreamerService {
             // Clean up tracking — only if we're still the active session for this stream
             if (this._activePublish.get(streamId) === publishEntry) {
                 this._activePublish.delete(streamId);
+                if (!this.chatBridges.has(streamId)) this.clearStreamViewerCount(streamId);
             }
         });
 

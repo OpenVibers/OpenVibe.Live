@@ -812,6 +812,20 @@ async function uploadThumbnail(kind, id, buffer, { contentType = 'image/jpeg' } 
     return await request('POST', `/thumbnails/${kind}/${id}`, { body: form, timeoutMs: 30000 });
 }
 
+/**
+ * Hand a finished recording part's seek-bar sheets to Media as that VOD's `sprite`
+ * (server/streaming/stills-to-media.js): POST /vods/:id/sprite, multipart, a `layout`
+ * JSON field ({ version, tile_w, tile_h, duration_ms, sheets: [{ cols, rows, tiles:
+ * [{ index, at_ms }] }] }, the frames index's own shape) and one `sheet` image per entry
+ * of layout.sheets, in the same order. As Live's own app, with its service credentials.
+ */
+async function uploadVodSprite(vodId, { layout, sheets }, opts = {}) {
+    const form = new FormData();
+    form.append('layout', JSON.stringify(layout));
+    sheets.forEach((bytes, i) => form.append('sheet', new Blob([bytes], { type: 'image/jpeg' }), `sheet-${i}.jpg`));
+    return await request('POST', `/vods/${encodeURIComponent(vodId)}/sprite`, { body: form, timeoutMs: 30000, ...opts });
+}
+
 // ── Public URL builders (MEDIA_PUBLIC_URL) ───────────────────────────────────
 
 function vodPlaybackUrl(id) { return `${MEDIA_PUBLIC_URL}/v/${id}`; }
@@ -953,7 +967,7 @@ module.exports = {
     createClip, getClip, listClips, updateClip, deleteClip, recutClip, trimClip, getJob, createJob, getObjectV2, objectBytes,
     // files + thumbnails
     uploadFile, getFileMeta, deleteFile, getObject, listObjects,
-    uploadThumbnail, generateThumbnail,
+    uploadThumbnail, generateThumbnail, uploadVodSprite,
     // URL builders
     vodPlaybackUrl, vodDvrPlaylistUrl, vodTimelineUrl, clipUrl, pasteScreenshotUrl, thumbUrl, fileUrl, publicUrl, setPlaybackUrls,
 };

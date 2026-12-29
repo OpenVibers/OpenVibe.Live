@@ -5,8 +5,9 @@
  * and survives a reload: pending cuts are kept in localStorage (ov_clip_jobs, 30 minutes at most) and
  * the next page that loads this reattaches to them.
  *
- *   OVClipJobs.follow(clipId, jobId, { onReady(clip, { account }), onFailed(message), onRetry(job) }, kind?, account?, { pending }?)
- *   OVClipJobs.resume({ onReady, onFailed, onRetry }, byKind?)   follow what an earlier page left pending
+ *   OVClipJobs.follow(clipId, jobId, { onReady(clip, { account }), onFailed(message, clip), onRetry(job), onKept(message, clip),
+ *                     onDeleted(clipId) }, kind?, account?, { pending }?)
+ *   OVClipJobs.resume({ onReady, onFailed, onRetry, onKept, onDeleted }, byKind?)   follow what an earlier page left pending
  *   OVClipJobs.pending()                                  [{ clipId, jobId, kind, account, at }]
  *   OVClipJobs.drop(clipId)                               a clip deleted on this page: its cuts are no longer followed
  *
@@ -17,6 +18,11 @@
  * `pending` is a clip Media waits to make until the recording's parts it covers are prepared (POST /api/vods/clips
  * answered 202 { pending: true, job_id }): that can take hours, not minutes. It is kept and followed for 6 hours, polled
  * when Media says it looks again (the job's run_after, every 5 to 60 s), and its waits are not retries to announce.
+ *
+ * What is said comes from the server's `outcome` (GET /api/clips/:id/job), never from the job alone: onReady only once
+ * the clip itself is ready, onKept when the cut failed but the clip still plays (an instant clip, or the cut it had
+ * before a trim), onFailed when it does not (clip.will_retry: Media tries it again later), onDeleted when the server
+ * says the clip was deleted. Any other answer, a succeeded job over a clip not ready yet included, is asked again.
  */
 (function () {
     'use strict';
@@ -73,13 +79,18 @@
             if (!followed[jobId] || other()) return;
             if (Date.now() - started > (pending ? PENDING_MAX_AGE_MS : MAX_AGE_MS)) { forget(jobId); return; }
             fetch('/api/clips/' + encodeURIComponent(clipId) + '/job?job=' + encodeURIComponent(jobId), { headers: headers(), credentials: 'same-origin' })
-                .then(function (r) { return r.status === 404 || r.status === 403 ? { gone: true } : (r.ok ? r.json() : null); })
+                .then(function (r) {
+                    if (r.status === 404) return r.json().catch(function () { return null; }).then(function (b) { return { gone: true, deleted: !!(b && b.code === 'clip_deleted') }; });
+                    return r.status === 403 ? { gone: true } : (r.ok ? r.json() : null);
+                })
                 .then(function (d) {
                     if (!followed[jobId] || other()) return;   // dropped, or the account changed, while this poll ran
-                    if (d && d.gone) { forget(jobId); return; }
-                    var job = d && d.job;
-                    if (job && job.status === 'succeeded') { forget(jobId); if (h.onReady) h.onReady(d.clip || { id: clipId }, { account: account }); return; }
-                    if (job && (job.status === 'failed' || job.status === 'cancelled')) { forget(jobId); if (h.onFailed) h.onFailed(job.error || 'The clip could not be cut'); return; }
+                    if (d && d.gone) { forget(jobId); if (d.deleted && h.onDeleted) h.onDeleted(clipId); return; }
+                    var job = d && d.job, clip = (d && d.clip) || { id: clipId }, outcome = d && d.outcome;
+                    var why = (job && job.error) || 'The clip could not be cut';
+                    if (outcome === 'ready') { forget(jobId); if (h.onReady) h.onReady(clip, { account: account }); return; }
+                    if (outcome === 'plays') { forget(jobId); if (h.onKept) h.onKept(why, clip); return; }
+                    if (outcome === 'failed') { forget(jobId); if (h.onFailed) h.onFailed(clip.will_retry ? why + '. It will be tried again later' : why, clip); return; }
                     // A failed attempt waits for its retry (the server backs off): say so once per attempt.
                     if (!pending && job && job.status === 'queued' && job.attempts > retried) { retried = job.attempts; if (h.onRetry) h.onRetry(job); }
                     tries++;
