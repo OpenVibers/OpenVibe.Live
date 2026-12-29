@@ -28,7 +28,9 @@ const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers
     assert.match(bySlug.body, /data-ov-popout="\{&quot;username&quot;:&quot;alex&quot;,&quot;slotId&quot;:265,&quot;slotRef&quot;:&quot;adeept&quot;,&quot;label&quot;:&quot;@alex\/adeept&quot;\}"/, 'the slot by its slug');
     assert.match(bySlug.body, /<title>Adeept · OpenVibe Live<\/title>/);
     const scripts = [...bySlug.body.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
-    assert.deepStrictEqual(scripts, ['/js/dvr-time.js', '/js/stream-player.js', '/js/stream-popout.js'], 'the bar\'s time model, the player and the popout, no chat and no page script');
+    // The person's own colours before the first paint: theme-first.js, first of all (openvibe-shared 4.576.0, server/web/theme-paint.js).
+    const pair = require('../server/web/theme-paint').urls();
+    assert.deepStrictEqual(scripts, [...(pair ? [pair.js] : []), '/js/dvr-time.js', '/js/stream-player.js', '/js/stream-popout.js'], 'the colours, the bar\'s time model, the player and the popout, no chat and no page script');
     assert.ok(/id="pv-vol" type="range"/.test(bySlug.body) && bySlug.body.includes('id="pv-mute"'), 'a volume and a mute');
     assert.match(bySlug.headers['Content-Security-Policy'], /frame-ancestors \*/, 'any page may frame it');
     assert.ok(!/muted autoplay/.test(bySlug.body), 'sound on by default (a browser source plays it)');

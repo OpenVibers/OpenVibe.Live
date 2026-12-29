@@ -53,6 +53,8 @@ function lowercaseAddress(pathname, search = '') {
 
 /** The shared page with Live's look-boot placed before its first stylesheet (right after the charset). */
 function withLookBoot(html) {
+    const themePaint = require('./theme-paint');
+    if (themePaint.urls()) return themePaint.apply(html, true);
     const at = '<meta charset="utf-8">';
     return typeof html === 'string' && html.includes(at) ? html.replace(at, at + lookBoot.tag()) : html;
 }

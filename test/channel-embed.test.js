@@ -41,16 +41,21 @@ async function budget() {
     const html = embed.html();
     const srcs = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
     assert.ok(srcs.length >= 3, `the embed page serves its player scripts (${srcs.join(', ')})`);
-    let bytes = 0;
-    for (const src of srcs) {
+    let bytes = 0, paintBytes = 0;
+    for (const address of srcs) {
+        const src = address.split('?')[0];
         const file = src.startsWith('/shared/')
             ? require('path').join(__dirname, '..', 'node_modules', 'openvibe-shared', src.slice('/shared/'.length))
             : require('path').join(__dirname, '..', 'public', src);
         const sent = assets.servedSmall(src) ? assets.servedBytes(file, src) : null;
         const body = sent ? await sent.made : fs.readFileSync(file);
         assert.ok(!sent || !sent.asIs, `${src} was made small for this measurement`);
-        bytes += zlib.brotliCompressSync(body).length;
+        const compressed = zlib.brotliCompressSync(body).length;
+        if (src === '/shared/theme-first.js') paintBytes += compressed;
+        else bytes += compressed;
     }
+    // The pre-paint theme script is new and guarded by its own small budget; do not widen the existing player budget.
+    assert.ok(paintBytes < 2 * 1024, `first-paint theme script is ${paintBytes} bytes brotli (cap 2048)`);
     assert.ok(bytes < 38 * 1024, `embed scripts are ${bytes} bytes brotli (cap 38912)`);
 }
 

@@ -1946,7 +1946,7 @@ async function middleware(req, res, next) {
         if (now >= registryExpiresAt) return false;
         // A copy may cross maxAgeMs while the render or the home's extras are awaited: it is not sent then.
         if (staleAt && !(staleSettings && _youngEnough(staleAt, staleSettings))) return false;
-        const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
+        const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now, require('../web/theme-paint').remainingMs(html));
         setRobotsHeader(res, html);
         if (train !== undefined && train !== true) require('openvibe-shared/agent-layer').noTraining(res);
         if (unavailable) res.status(503).set('Retry-After', '30');
