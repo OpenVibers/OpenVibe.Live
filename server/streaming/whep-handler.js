@@ -278,9 +278,11 @@ async function handleWhepPost(req, res) {
 
         const resource = resourceId();
         const peerId = `whep-${resource}`;
+        const record = { streamId: Number(live.id), agentId: agent.public_id, managedStreamId: agent.managed_stream_id, createdAt: Date.now(), resourceId: resource };
         let transportInfo;
         try {
-            transportInfo = await webrtcSFU.createTransport(roomId, peerId, { iceConsentTimeout: 0 });
+            // The session rides on the transport, so a media plane hands it to the next Live (docs/media-plane.md).
+            transportInfo = await webrtcSFU.createTransport(roomId, peerId, { iceConsentTimeout: 0, appData: { whep: record } });
         } catch (err) {
             console.warn('[WHEP] transport create failed:', err.message);
             return sendWhepError(res, 502, 'transport_creation_failed', 'WHEP transport creation failed');
@@ -288,25 +290,9 @@ async function handleWhepPost(req, res) {
         const transport = webrtcSFU.rooms.get(roomId)?.transports.get(`${peerId}-${transportInfo.id}`);
         if (!transport) return sendWhepError(res, 502, 'transport_creation_failed', 'WHEP transport creation failed');
 
-        const session = {
-            streamId: Number(live.id),
-            agentId: agent.public_id,
-            managedStreamId: agent.managed_stream_id,
-            peerId,
-            transportId: transportInfo.id,
-            consumerIds: [],
-            createdAt: Date.now(),
-            resourceId: resource,
-        };
+        const session = { ...record, peerId, transportId: transportInfo.id, consumerIds: [] };
         sessions.set(resource, session);
-
-        // A viewer that goes away must not linger as a viewer: the transport closing ends its session.
-        transport.on('dtlsstatechange', (state) => {
-            if (state === 'closed' || state === 'failed') cleanupWhepSession(resource).catch(() => {});
-        });
-        transport.on('icestatechange', (state) => {
-            if (state === 'failed') cleanupWhepSession(resource).catch(() => {});
-        });
+        watchWhepTransport(resource, transport);
 
         try {
             await webrtcSFU.connectTransport(roomId, peerId, transportInfo.id, whip._extractDtlsParameters(offerSdp));
@@ -356,6 +342,32 @@ async function handleWhepPost(req, res) {
         console.error('[WHEP] POST error:', err.message || err);
         sendWhepError(res, 500, 'internal_server_error', 'WHEP negotiation failed');
     }
+}
+
+/** A viewer that goes away must not linger as a viewer: the transport closing ends its session. */
+function watchWhepTransport(resource, transport) {
+    transport.on('dtlsstatechange', (state) => {
+        if (state === 'closed' || state === 'failed') cleanupWhepSession(resource).catch(() => {});
+    });
+    transport.on('icestatechange', (state) => {
+        if (state === 'failed') cleanupWhepSession(resource).catch(() => {});
+    });
+}
+
+/** After Live (re)attaches to a media plane: the WHEP viewers it still carries are sessions again; the rest are gone. */
+function adoptPlaneSessions(rooms) {
+    const carried = new Set();
+    for (const room of rooms.values()) {
+        for (const transport of room.transports.values()) {
+            const record = transport.appData && transport.appData.whep;
+            if (!record || !record.resourceId) continue;
+            const consumerIds = [...room.consumers].filter(([, e]) => e.transportId === transport.id).map(([id]) => id);
+            sessions.set(record.resourceId, { ...record, peerId: transport.appData.peerId, transportId: transport.id, consumerIds });
+            carried.add(record.resourceId);
+            watchWhepTransport(record.resourceId, transport);
+        }
+    }
+    for (const resource of [...sessions.keys()]) if (!carried.has(resource)) sessions.delete(resource);
 }
 
 /** PATCH /whep/agent/:id/:resourceId — trickle for a session this endpoint opened. */
@@ -429,6 +441,7 @@ module.exports = {
     WHEP_CORS_HEADERS,
     sessions,
     cleanupWhepSession,
+    adoptPlaneSessions,
     countForStream,
     closeAllForStream,
     available: !!sdpTransform,

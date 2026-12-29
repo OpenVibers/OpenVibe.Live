@@ -285,6 +285,11 @@ class StreamRecorder {
     }
 
     async startRecording(streamId, protocol, endpoint = {}, opts = {}) {
+        // The media plane carries no PlainRTP yet (docs/media-plane.md, step 2): no Media VOD is made that could get nothing.
+        if (protocol !== 'rtmp' && protocol !== 'jsmpeg' && require('../media-plane/client').enabled()) {
+            console.warn(`[VOD] Stream ${streamId} is not recorded by the server: the media plane has no recorder yet`);
+            return;
+        }
         const stillWanted = opts.stillWanted || (() => true);
         if (!stillWanted() || this.activeRecordings.has(streamId) || this._startClaims.has(streamId)) return;
         // All callers (produce, reconcile, WHIP/RTMP, disk retry) claim the same slot before either await.
