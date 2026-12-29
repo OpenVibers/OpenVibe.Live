@@ -164,15 +164,56 @@ const ADAPTERS = {
         // '31 items' and 'on openvibe' could be compact cards that go next to their username … just show their avatar
         // there"): each item's own art from Media, its rarity for the frame, its name and kind for the tooltip; the
         // counts as chips; the rest of the inventory one tile away.
-        const showcase = (Array.isArray(p.showcase) ? p.showcase : []).slice(0, 8);
+        const showcase = Array.isArray(p.showcase) ? p.showcase : [];
+        // What they wear first, then the rest of what they own (12-20, the owner: "show more, decor
+        // included"): Network's collection carries owned items the showcase does not (unequipped decor);
+        // dedupe by instance, falling back to definition for older profile responses without instance_id.
+        // Dedupe by instance when IDs exist (review #1624 (1)): distinct owned copies of one design
+        // (same definition, different instance) all show, and repeated rows of one instance collapse
+        // to the first. Rows without instance_id (older profile responses) dedupe by definition.
+        const takenInst = new Set(); const takenDef = new Set();
+        const take = (s) => {
+            if (s.instance_id) { if (takenInst.has(s.instance_id)) return false; takenInst.add(s.instance_id); return true; }
+            if (s.definition_id) { if (takenDef.has(s.definition_id)) return false; takenDef.add(s.definition_id); return true; }
+            return true;
+        };
+        const worn = showcase.filter(take);
+        const extra = (Array.isArray(p.collection) ? p.collection : []).filter(take);
         const art = (s) => (s.art && /^med_[A-Za-z0-9]+$/.test(String(s.art.media_id || '')) ? `https://openvibe.media/o/${s.art.media_id}` : null);
-        const tiles = showcase.map((s) => ({
+        // Emoji art is cut on grapheme boundaries, never inside a ZWJ/skin-tone/flag sequence: a whole
+        // admitted glyph such as 👩🏽‍❤️‍💋‍👩🏾 survives even though it is more than 8 code points. Keep up
+        // to 8 graphemes and 64 code points, always keeping each grapheme whole.
+        const emojiArt = (s) => {
+            const raw = s && s.art && s.art.emoji;
+            if (raw == null) return null;
+            const text = String(raw);
+            if (!text) return null;
+            let graphemes = null;
+            try {
+                if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+                    graphemes = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), (part) => part.segment);
+                }
+            } catch { graphemes = null; }
+            if (!graphemes) graphemes = [...text];
+            const out = [];
+            let points = 0;
+            for (const g of graphemes) {
+                const n = [...g].length;
+                if (out.length >= 8 || points + n > 64) break;
+                out.push(g);
+                points += n;
+            }
+            return out.length ? out.join('') : null;
+        };
+        const tileOf = (s) => ({
             name: clip(String(s.name || 'Item'), 60),
             rarity: RARITY[s.rarity] ? s.rarity : 'common',
             kind: clip(String(s.kind_name || ''), 40),
             image: art(s),
+            emoji: emojiArt(s),
             url: httpsOnly(s.url),
-        }));
+        });
+        const tiles = [...worn.map(tileOf), ...extra.map(tileOf)].slice(0, 24);
         const rest = n === null ? 0 : Math.max(0, n - tiles.length);
         return {
             title,
@@ -180,7 +221,7 @@ const ADAPTERS = {
             image: httpsOnly(p.avatar_url),
             chips: [items, since ? `since ${String(p.member_since).slice(0, 4)}` : null].filter(Boolean),
             tiles,
-            more: rest > 0 ? { count: rest, url: httpsOnly(p.inventory_url) || null } : null,
+            more: rest > 0 ? { count: rest, plus: !!(p.items && p.items.more), url: httpsOnly(p.inventory_url) || null } : null,
             items: [],
         };
     },
@@ -193,7 +234,11 @@ const ADAPTERS = {
 /** A preview for one cleaned link (server/social/links.js cleanLink). Never throws: failures give { error }. */
 async function preview(l) {
     const key = l.url;
-    const hit = cache.get(key);
+    // OpenVibe profile previews are never cached (review #1624 (2)): Network's route is no-store
+    // because visibility can flip at any moment — a newly private profile's inventory must stop
+    // showing at once, not after ten cached minutes.
+    const cacheable = l.kind !== 'openvibe';
+    const hit = cacheable ? cache.get(key) : null;
     if (hit && Date.now() - hit.at < hit.ttl) return hit.value;
     let value;
     try {
@@ -201,12 +246,12 @@ async function preview(l) {
         const needsHandle = ['bluesky', 'github', 'twitch', 'kick', 'mastodon', 'x', 'openvibe'].includes(l.kind);
         value = needsHandle && !l.handle ? await openGraph(l.url) : await fn(l);
         value = { kind: l.kind, url: l.url, items: [], ...value };
-        remember(key, value, TTL);
+        if (cacheable) remember(key, value, TTL);
     } catch (err) {
         // Platform APIs refuse sometimes: fall back to the page's own metadata, else a bare link.
-        try { value = { kind: l.kind, url: l.url, items: [], ...(await openGraph(l.url)) }; remember(key, value, TTL); } catch {
+        try { value = { kind: l.kind, url: l.url, items: [], ...(await openGraph(l.url)) }; if (cacheable) remember(key, value, TTL); } catch {
             value = { kind: l.kind, url: l.url, items: [], error: err instanceof egress.EgressDenied ? 'not allowed' : 'unavailable' };
-            remember(key, value, ERROR_TTL);
+            if (cacheable) remember(key, value, ERROR_TTL);
         }
     }
     return value;
@@ -217,4 +262,75 @@ function remember(key, value, ttl) {
     cache.set(key, { at: Date.now(), ttl, value });
 }
 
-module.exports = { preview, openGraph, ADAPTERS, _cache: cache, forPage };
+
+/**
+ * The Kick card's picture when Kick itself has none (M3-1220-A): Kick answers a restream it has not snapshotted with
+ * `livestream.thumbnail: null`, so a card can say LIVE with only the bio. The fallback is the live frame of the
+ * OpenVibe stream PROVEN to be outputting to this very Kick channel right now, never just any live stream of theirs.
+ *
+ * `rows` is one read (routes.js KICK_COVER_SQL): each live stream of the owner joined to each enabled Kick destination
+ * of that stream's own slot (a destination of another slot, or of no slot when the stream has one, never joins).
+ * `sessions` is the restream manager's map, read after that read with no await in between (review round 3, 12-21),
+ * so a stop, an edit or a reassignment that landed while the database answered is seen. A row proves output only when
+ *   1. the manager's CURRENT session for exactly that stream and destination (`<stream id>:<destination id>`) is
+ *      live-acked, and its snapshot - the output actually running - is that destination as the row stands now:
+ *      same owner, same channel, same server and key (an edited, re-keyed or reassigned destination proves nothing
+ *      until its session restarts on the new row), and the channel is this card's channel;
+ *   2. the stream passes the gate the live cards use: owner not banned, channel not force-nsfw, stream and slot not
+ *      nsfw, no chosen 18+/nudity label (suggestions never gate), an agent stream only when public and uncurtained,
+ *      and anyone may see its pictures: not unlisted, not an agent slot's without a public agent row;
+ *   3. its picture is its own local live capture. The URL carries `?live=1`, which the thumbnail route answers only
+ *      with the stream's current live frame while it is live: never a recording's or the owner's picture
+ *      (media-proxy/thumbnails.js), so an ended stream's cover goes away instead of turning into an archive.
+ * OpenRestream's per-destination viewer rows name a platform, never the channel or destination they feed (its
+ * GET /streams/:id/destination-viewers answers {platform, viewers, at}), so they prove nothing here and are not read.
+ * Anything missing or malformed gives null, and the card still renders live without a picture.
+ */
+function kickUrlKey(u) {
+    try {
+        const x = new URL(String(u || ''));
+        return `${x.protocol.toLowerCase()}//${x.host.toLowerCase()}${x.pathname.replace(/\/+$/, '')}`;
+    } catch { return ''; }
+}
+function sensitiveChosen(raw) {
+    try {
+        const { labelsOf } = require('../labels');
+        const chosen = labelsOf({ content_labels: raw }).labels;
+        return chosen.includes('18+') || chosen.includes('nudity');
+    } catch { return false; }
+}
+const same = (a, b) => a != null && b != null && String(a) === String(b);
+const keyDigest = (k) => (k ? require('crypto').createHash('sha256').update(String(k), 'utf8').digest('hex') : null);
+function kickFallbackThumbnail({ url, rows, sessions } = {}) {
+    const want = kickUrlKey(url);
+    if (!want || !sessions || typeof sessions.get !== 'function') return null;
+    for (const r of rows || []) {
+        if (!r || !Number(r.is_live) || r.dest_id == null) continue;
+        // Rule 1: the current, live-acked session of this stream to this destination, running this row as it is now.
+        if (!Number(r.dest_enabled) || String(r.dest_platform || '').toLowerCase() !== 'kick' || !same(r.dest_user_id, r.user_id)) continue;
+        if (kickUrlKey(r.dest_channel_url) !== want) continue;
+        const sess = sessions.get(`${Number(r.id)}:${Number(r.dest_id)}`);
+        if (!sess || sess.status !== 'live' || !same(sess.streamId, r.id) || !same(sess.destId, r.dest_id)) continue;
+        const snap = sess.destination;
+        if (!snap || String(snap.platform || '').toLowerCase() !== 'kick' || !same(snap.id, r.dest_id) || !same(snap.user_id, r.user_id)) continue;
+        if (kickUrlKey(snap.channel_url) !== want || !same(snap.server_url, r.dest_server_url) || !same(keyDigest(snap.stream_key), r.dest_key_sha256)) continue;
+        // Rule 2: bans, channel force-nsfw, nsfw stream/slot, chosen 18+/nudity, agent visibility.
+        if (Number(r.owner_banned) || Number(r.channel_force_nsfw)) continue;
+        if (Number(r.is_nsfw) || Number(r.managed_nsfw)) continue;
+        if (r.agent_visibility != null && (r.agent_visibility !== 'public' || Number(r.agent_curtain_up))) continue;
+        // Who may see its pictures (media-proxy/thumbnails.js pictureAccess): this card is public, so an unlisted stream
+        // (its slot's switch, or kept when the slot went) and an agent slot's stream without a public agent row (no row
+        // reads as private) show no cover, not even to their streamer, and their number never reaches the page.
+        if (r.unlisted == null || Number(r.unlisted)) continue;
+        if (r.slot_kind === 'agent' && r.agent_visibility !== 'public') continue;
+        if (sensitiveChosen(r.content_labels) || sensitiveChosen(r.managed_labels)) continue;
+        // Rule 3: its own local live capture only.
+        const thumb = String(r.thumbnail_url || '');
+        const tm = /^\/api\/thumbnails\/stream-(\d+)-\d+\.jpg$/.exec(thumb);
+        if (!tm || Number(tm[1]) !== Number(r.id)) continue;
+        return `${thumb}?live=1`;
+    }
+    return null;
+}
+
+module.exports = { preview, openGraph, ADAPTERS, _cache: cache, forPage, kickFallbackThumbnail, kickUrlKey };

@@ -32,7 +32,7 @@ const waitFor = async (fn, ms = 4000) => { const until = Date.now() + ms; for (;
 const { fixture } = require('./helpers/jsmpeg-first-media-fixtures');
 
 // ── A Media that behaves like the real one: it creates VODs, pulls the ingest URL, and finalizes on request ──
-const media = { vods: new Map(), next: 700, mpegts: true, pulls: [] };
+const media = { vods: new Map(), next: 700, mpegts: true, pulls: [], pullDelayMs: 0 };
 const fakeMedia = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -57,14 +57,16 @@ const fakeMedia = http.createServer((req, res) => {
                 const pull = { url, bytes: 0, status: 0, ended: false, type: '' };
                 vod.pulls.push(pull);
                 media.pulls.push(pull);
-                pull.req = http.get(url, (r) => {
-                    pull.status = r.statusCode;
-                    pull.type = r.headers['content-type'];
-                    r.on('data', (c) => { pull.bytes += c.length; });
-                    r.on('end', () => { pull.ended = true; });
-                    r.on('error', () => {});
-                });
-                pull.req.on('error', () => { pull.ended = true; });
+                setTimeout(() => {
+                    pull.req = http.get(url, (r) => {
+                        pull.status = r.statusCode;
+                        pull.type = r.headers['content-type'];
+                        r.on('data', (c) => { pull.bytes += c.length; });
+                        r.on('end', () => { pull.ended = true; });
+                        r.on('error', () => {});
+                    });
+                    pull.req.on('error', () => { pull.ended = true; });
+                }, media.pullDelayMs);
             }
             return send(202, { ok: true });
         }
@@ -114,7 +116,7 @@ const openChannel = async (relay, key) => {
     const db = require('../server/db/database');
     await db.initDb();
     const relay = require('../server/streaming/jsmpeg-relay');
-    const { JSMPEGRelay, isLocalReader, MAX_READER_BUFFER } = relay;
+    const { JSMPEGRelay, isLocalReader, MAX_READER_BUFFER, HEAD_MS, HEAD_BYTES } = relay;
     const recorder = require('../server/streaming/recorder');
     recorder._producerWatch = () => {};   // no SFU in this test
     recorder._tellBroadcaster = () => {};
@@ -151,7 +153,148 @@ const openChannel = async (relay, key) => {
         const soundKey = fixtureKey('sound');
         const soundPorts = await openChannel(tap, soundKey);
         await post(soundPorts.audio, soundKey, [fixture('audio')]);
-        assert.deepStrictEqual(tap.recordingSources(soundKey), { url: `http://127.0.0.1:${soundPorts.audio}/${soundKey}/`, audioUrl: null }, 'sound alone records as sound');
+        const soundSrc = tap.recordingSources(soundKey);
+        assert.deepStrictEqual({ ...soundSrc, from: null }, { url: `http://127.0.0.1:${soundPorts.audio}/${soundKey}/`, audioUrl: null, from: null }, 'sound alone records as sound');
+        assert.strictEqual(soundSrc.from, null, 'a publisher request that ended keeps no head');
+
+        // The recording comes ~2 s after the first byte: the start of the publisher's request is kept for it, so the VOD
+        // starts with the stream, and readerStartedAt gives its time 0. (Recording is on for this key.)
+        tap.recordingWantedFor = async () => true;
+        const headKey = fixtureKey('head');
+        const headPorts = await openChannel(tap, headKey);
+        const open = http.request({ host: '127.0.0.1', port: headPorts.video, path: `/${headKey}/640/480/`, method: 'POST', agent: false });
+        open.on('error', () => {});
+        const first = [fixture('mixed'), fixture('mixed'), fixture('mixed')];
+        const headBytes = first.reduce((n, c) => n + c.length, 0);
+        for (const c of first) open.write(c);
+        const headCh = tap.channels.get(headKey);
+        assert.ok(await waitFor(() => headCh.heads.video?.bytes === headBytes), 'the head holds what was sent');
+        const headSrc = tap.recordingSources(headKey);
+        assert.strictEqual(headSrc.from, headCh.heads.video.at, 'a reader coming now starts at the first byte');
+        const since = Date.now();
+        assert.strictEqual(tap.readerStartedAt(headKey, headSrc.url, since), null, 'no reader came yet');
+        const early = await get(headPorts.video, `/${headKey}/`);
+        assert.ok(await waitFor(() => early.bytes === headBytes), 'a reader that comes late gets the request from its first byte');
+        assert.strictEqual(tap.readerStartedAt(headKey, headSrc.url, since), headSrc.from, "its time 0 is the head's first byte");
+        open.write(fixture('mixed'));
+        assert.ok(await waitFor(() => early.bytes === headBytes + fixture('mixed').length), 'then the live bytes, none twice');
+        headCh.heads.video.at -= HEAD_MS + 1;   // the clock moved on past the head
+        assert.strictEqual(tap.recordingSources(headKey).from, null, 'an old head is not offered');
+        const sinceLate = Date.now();
+        const late = await get(headPorts.video, `/${headKey}/`);
+        await sleep(100);
+        assert.strictEqual(late.bytes, 0, 'a reader after HEAD_MS gets only what comes next');
+        assert.ok(tap.readerStartedAt(headKey, headSrc.url, sinceLate) >= sinceLate, 'and its time 0 is when it came');
+        headCh.heads.video.at += HEAD_MS + 1;
+        open.write(Buffer.alloc(HEAD_BYTES, 0x47));
+        assert.ok(await waitFor(() => headCh.heads.video === null), 'a head past HEAD_BYTES is dropped, not grown');
+        open.end();
+        tap.destroyChannel(headKey);
+
+        // Recording off when the publisher's request starts: nothing of it is kept, so a recording turned on later
+        // never gets what came before. On, and the head keeps from then; off again, and it is emptied.
+        tap.recordingWantedFor = async () => false;
+        const offKey = fixtureKey('off');
+        const offPorts = await openChannel(tap, offKey);
+        const offPub = http.request({ host: '127.0.0.1', port: offPorts.video, path: `/${offKey}/640/480/`, method: 'POST', agent: false });
+        offPub.on('error', () => {});
+        const offCh = tap.channels.get(offKey);
+        let offRead = 0;
+        tap.registerDataTap(offKey, (kind, c) => { if (kind === 'video') offRead += c.length; });
+        const one = fixture('mixed');
+        for (let i = 0; i < 3; i++) offPub.write(one);
+        assert.ok(await waitFor(() => offRead === 3 * one.length), 'the relay read what was sent');
+        assert.strictEqual(offCh.heads.video.bytes, 0, 'nothing is kept while recording is off');
+        assert.strictEqual(tap.recordingSources(offKey).from, null, 'no head is offered');
+        const offReader = await get(offPorts.video, `/${offKey}/`);
+        offPub.write(one);
+        assert.ok(await waitFor(() => offRead === 4 * one.length && offReader.bytes === one.length), 'a reader gets only what comes after it');
+        offReader.res.destroy();
+        const onAsked = Date.now();
+        tap.recordingObserved(offKey, true, onAsked);
+        offPub.write(one);
+        offPub.write(one);
+        assert.ok(await waitFor(() => offCh.heads.video.bytes === 2 * one.length), 'once recording is on, the head keeps from then');
+        tap.recordingObserved(offKey, false, onAsked - 1);
+        assert.strictEqual(offCh.heads.video.bytes, 2 * one.length, 'an older answer that comes late changes nothing');
+        tap.recordingObserved(offKey, false);
+        assert.ok(offCh.heads.video.bytes === 0 && offCh.heads.video.chunks.length === 0 && !offCh.keep.from, 'off again: the head is emptied');
+        offPub.write(one);
+        assert.ok(await waitFor(() => offRead === 7 * one.length) && offCh.heads.video.bytes === 0, 'and keeps nothing more');
+        offPub.end();
+        tap.destroyChannel(offKey);
+
+        // Picture on the video port, sound from a second publisher on the audio port that started 1 s later. Media's
+        // ffmpeg starts each port's bytes at 0 on its own, so both pulls must start at the same moment (as two live
+        // readers do), else the VOD's sound plays 1 s early. The clock moves on instead of a wait.
+        tap.recordingWantedFor = async () => true;
+        const realNow = Date.now;
+        let skew = 0;
+        Date.now = () => realNow() + skew;
+        try {
+            const syncKey = fixtureKey('sync');
+            const syncPorts = await openChannel(tap, syncKey);
+            const syncCh = tap.channels.get(syncKey);
+            const pub = (port) => {
+                const r = http.request({ host: '127.0.0.1', port, path: `/${syncKey}/640/480/`, method: 'POST', agent: false });
+                r.on('error', () => {});
+                return r;
+            };
+            const pic = pub(syncPorts.video);
+            const frame = fixture('mixed');
+            for (let i = 0; i < 3; i++) pic.write(frame);
+            assert.ok(await waitFor(() => syncCh.heads.video?.bytes === 3 * frame.length), 'the picture is kept');
+            skew += 1000;
+            const snd = pub(syncPorts.audio);
+            const beep = fixture('audio');
+            snd.write(beep);
+            assert.ok(await waitFor(() => syncCh.heads.audio?.bytes === beep.length), 'the sound is kept');
+            pic.write(frame);
+            assert.ok(await waitFor(() => syncCh.heads.video.bytes === 4 * frame.length));
+            skew += 500;
+            const syncSrc = tap.recordingSources(syncKey);
+            assert.ok(syncSrc.audioUrl, 'both ports are pulled');
+            const syncSince = Date.now();
+            const vPull = await get(syncPorts.video, `/${syncKey}/`);
+            const aPull = await get(syncPorts.audio, `/${syncKey}/`);
+            assert.ok(await waitFor(() => aPull.bytes === beep.length), 'the sound pull gets its whole head');
+            assert.ok(await waitFor(() => vPull.bytes >= frame.length));
+            assert.strictEqual(vPull.bytes, frame.length, 'the picture pull starts when the sound started, not 1 s before it');
+            const vFrom = tap.readerStartedAt(syncKey, syncSrc.url, syncSince);
+            const aFrom = tap.readerStartedAt(syncKey, syncSrc.audioUrl, syncSince);
+            assert.ok(vFrom >= aFrom && vFrom - aFrom < 500, `both pulls start at the same moment (picture ${vFrom - aFrom} ms after the sound)`);
+            assert.strictEqual(syncSrc.from, vFrom, 'recordingSources offers that start');
+            vPull.res.destroy();
+            aPull.res.destroy();
+            snd.end();
+
+            // A sound request older than HEAD_MS keeps no head: its pull starts now, so the picture's does too.
+            const sndHead = syncCh.heads.audio;
+            const late = pub(syncPorts.audio);
+            late.write(beep);
+            assert.ok(await waitFor(() => syncCh.heads.audio && syncCh.heads.audio !== sndHead && syncCh.heads.audio.bytes === beep.length));
+            skew += HEAD_MS + 1;
+            late.write(beep);
+            assert.ok(await waitFor(() => syncCh.heads.audio === null), 'the old sound head is dropped');
+            const pic2 = pub(syncPorts.video);
+            pic2.write(frame);
+            assert.ok(await waitFor(() => syncCh.heads.video?.bytes === frame.length), 'a new picture request is kept');
+            const lateSrc = tap.recordingSources(syncKey);
+            assert.strictEqual(lateSrc.from, null, 'no head is offered while the sound has none');
+            const sinceSync = Date.now();
+            const vLate = await get(syncPorts.video, `/${syncKey}/`);
+            assert.ok(await waitFor(() => syncCh.readers.video.size === 1));
+            assert.ok(tap.readerStartedAt(syncKey, lateSrc.url, sinceSync) >= sinceSync, "the picture pull's time 0 is when it came");
+            pic2.write(frame);
+            assert.ok(await waitFor(() => vLate.bytes >= frame.length));
+            assert.strictEqual(vLate.bytes, frame.length, 'the picture pull gets only what comes after it, as the sound pull does');
+            vLate.res.destroy();
+            pic.end(); pic2.end(); late.end();
+            tap.destroyChannel(syncKey);
+        } finally {
+            Date.now = realNow;
+        }
+        console.log('✅ picture and sound kept on two ports start at the same moment');
 
         // A reader that stops reading is dropped at 8 MB; the publisher and a reader that keeps up are not.
         const slow = net.connect(ports.video, '127.0.0.1');
@@ -201,7 +344,7 @@ const openChannel = async (relay, key) => {
         `INSERT INTO streams (user_id, managed_stream_id, title, protocol, is_live, viewer_count, started_at, created_at)
          VALUES (?, ?, 'jsmpeg rec', 'jsmpeg', 1, 0, ov_now(), ov_now()) RETURNING id`, [uid, ms])).lastInsertRowid);
     const modes = new Map();
-    db.resolveStreamRecordingMode = async (stream) => modes.get(Number(stream.id)) || 'vod';
+    db.resolveStreamRecordingMode = async (stream) => { const m = modes.get(Number(stream.id)); return (typeof m === 'function' ? m() : m) || 'vod'; };
     const uid = await mkUser('jsrec');
     const vodFor = (sid) => [...media.vods.values()].find((v) => v.body.stream_id === sid);
 
@@ -211,6 +354,7 @@ const openChannel = async (relay, key) => {
     const portsA = await openChannel(relay, keyA);
     const feed = (port, key, n) => post(port, key, Array.from({ length: n }, () => fixture('mixed')), 30);
     const pubA = feed(portsA.video, keyA, 120);
+    const fedA = 120 * fixture('mixed').length;
     assert.ok(await waitFor(() => recorder.getActiveRecording(a)?.mediaStartedAt), 'recording started from first media');
     const recA = recorder.getActiveRecording(a);
     assert.strictEqual(recA.type, 'mpegts');
@@ -221,6 +365,9 @@ const openChannel = async (relay, key) => {
     assert.ok(await waitFor(() => vodA.pulls[0].bytes > 0), 'Media receives the stream');
     assert.strictEqual(vodA.pulls[0].type, 'video/mp2t');
     assert.strictEqual(media.vods.size, 1, 'one VOD for many publisher chunks');
+    const pullA = await waitFor(() => relay.channels.get(keyA).attached.video);
+    assert.ok(pullA.from < pullA.at, "Media's pull got the stream from before it came");
+    assert.strictEqual(recA.mediaStartedAt, pullA.from, "the VOD's time 0 is the first byte Media got, not when the ingest answered");
 
     // A Media restart ends its ingest: the status check finishes that part and the heal starts the next one.
     vodA.status = 'finalized';
@@ -232,6 +379,7 @@ const openChannel = async (relay, key) => {
 
     // Ending the stream as DELETE /api/streams/:id does: stop (finalize), then the channel goes and its readers end.
     await pubA;
+    assert.ok(await waitFor(() => vodA.pulls[0].bytes === fedA), 'Media got every byte from the first, not only those after the recording started');
     recorder.stopRecording(a);
     relay.destroyChannel(keyA);
     assert.ok(await waitFor(() => vodA2.status === 'finalized'), 'ending the stream finalizes the VOD');
@@ -259,6 +407,61 @@ const openChannel = async (relay, key) => {
     assert.ok(!recorder.getActiveRecording(c) && !vodFor(c), 'mode none records nothing');
     relay.destroyChannel(keyC);
 
+    // f) VOD and clips off when the picture starts, VOD on a moment later, then sound arrives on the audio port: the
+    //    sound's request starts the recording, and Media gets only picture bytes read after recording was turned on.
+    const keyF = fixtureKey('slot-f');
+    const f = await liveStream(uid, await slot(uid, 'jsf', keyF));
+    modes.set(f, 'none');
+    const portsF = await openChannel(relay, keyF);
+    let readF = 0;
+    relay.registerDataTap(keyF, (kind, c) => { if (kind === 'video') readF += c.length; });
+    const pubF = feed(portsF.video, keyF, 60);
+    const fedF = 60 * fixture('mixed').length;
+    assert.ok(await waitFor(() => readF >= 10 * fixture('mixed').length && !recorder._jsmpegStarts.has(keyF)), 'the picture is sent and its start declined');
+    assert.ok(!recorder.getActiveRecording(f) && !vodFor(f), 'recording off: nothing started');
+    assert.strictEqual(relay.channels.get(keyF).heads.video.bytes, 0, 'and nothing of the picture is kept');
+    modes.set(f, 'vod');
+    const readBeforeOn = readF;
+    const pubFa = post(portsF.audio, keyF, Array.from({ length: 40 }, () => fixture('audio')), 30);
+    assert.ok(await waitFor(() => recorder.getActiveRecording(f)?.mediaStartedAt), 'the sound starts the recording');
+    const vodF = vodFor(f);
+    assert.strictEqual(vodF.ingest.url, `http://127.0.0.1:${portsF.video}/${keyF}/`);
+    await Promise.all([pubF, pubFa]);
+    recorder.stopRecording(f);
+    relay.destroyChannel(keyF);
+    assert.ok(await waitFor(() => vodF.pulls.length && vodF.pulls.every((p) => p.ended)), "Media's pulls end");
+    assert.strictEqual(readF, fedF);
+    assert.ok(vodF.pulls[0].bytes > 0, 'Media gets the picture');
+    assert.ok(vodF.pulls[0].bytes <= fedF - readBeforeOn, `the replay holds no picture from before recording was on (${vodF.pulls[0].bytes} of ${fedF - readBeforeOn} bytes after)`);
+
+    // g) Recording on at the first media and off before the settle wait ends: nothing is recorded or kept.
+    const keyG = fixtureKey('slot-g');
+    const g = await liveStream(uid, await slot(uid, 'jsg', keyG));
+    let askedG = 0;
+    modes.set(g, () => (++askedG <= 2 ? 'vod' : 'none'));   // the request's own question, the first media, then after the wait
+    const portsG = await openChannel(relay, keyG);
+    const pubG = feed(portsG.video, keyG, 20);
+    assert.ok(await waitFor(() => askedG >= 3 && !recorder._jsmpegStarts.has(keyG)), 'the mode is asked again after the wait');
+    assert.ok(!recorder.getActiveRecording(g) && !vodFor(g), 'turned off meanwhile: nothing is recorded');
+    assert.ok(relay.channels.get(keyG).heads.video.bytes === 0 && !relay.channels.get(keyG).keep.from, 'and nothing is kept');
+    await pubG;
+    relay.destroyChannel(keyG);
+
+    // e) The stream ends while the recorder waits for Media's pull to learn time 0: the part is not announced.
+    media.pullDelayMs = 800;
+    const keyE = fixtureKey('slot-e');
+    const e = await liveStream(uid, await slot(uid, 'jse', keyE));
+    const portsE = await openChannel(relay, keyE);
+    const pubE = feed(portsE.video, keyE, 40);
+    assert.ok(await waitFor(() => vodFor(e)?.ingest), 'Media was asked to pull');
+    recorder.stopRecording(e);
+    await sleep(1200);
+    assert.ok(!logged.some((l) => l.includes(`ingest started: stream ${e} `)), 'a stopped part is not announced as started');
+    assert.ok(!recorder.getActiveRecording(e) && await waitFor(() => vodFor(e).status === 'finalized'), 'it is finalized');
+    await pubE;
+    relay.destroyChannel(keyE);
+    media.pullDelayMs = 0;
+
     // d) A Media without the route yet: one clear line, and no ghost VOD.
     media.mpegts = false;
     const keyD = fixtureKey('slot-d');
@@ -279,7 +482,7 @@ const openChannel = async (relay, key) => {
     relay.destroyChannel(keyD);
 
     // The stream keys are in the pull URLs and never in a log line.
-    for (const key of [keyA, keyB, keyC, keyD]) assert.ok(!logged.some((l) => l.includes(key)), 'no log line holds a stream key');
+    for (const key of [keyA, keyB, keyC, keyD, keyE, keyF, keyG]) assert.ok(!logged.some((l) => l.includes(key)), 'no log line holds a stream key');
 
     relay.closeAll();
     fakeMedia.close();

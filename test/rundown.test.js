@@ -120,7 +120,13 @@ assert.ok(fridge && fridge.takes === 1 && fridge.streamers === 1 && fridge.kind 
 console.log('✅ desk: game lines out, verified quotes, invented accusations dropped, whole-name mentions, topics');
 
 // ── The desk: the episode, announced once ──
-await desk.tick();
+// Global chat gets only an episode everyone may read: its recording is asked of Media, fresh, right before.
+const mediaClient = require('../server/media-client');
+const realGetVod = mediaClient.getVod;
+const vodAsks = [];
+mediaClient.getVod = async (id, opts) => { vodAsks.push([Number(id), !!(opts && opts.headers && opts.headers['x-ov-fresh-read'])]); return { visibility: 'public' }; };
+try { await desk.tick(); } finally { mediaClient.getVod = realGetVod; }
+assert.deepStrictEqual(vodAsks, [[900 + s1, true]], 'the recording is asked of Media once, fresh, before the announcement');
 const ep = await db.get('SELECT * FROM rundown_episodes WHERE stream_id = ?', [s1]);
 assert.ok(ep, 'the ended stream became an episode');
 assert.strictEqual(ep.title, 'The Fridge Files');

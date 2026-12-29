@@ -195,7 +195,12 @@ async function buildBillingPurchaseLink(intent) {
     return { url: link.url, mode: 'site', minted: link.minted, expiresAt: link.expiresAt };
 }
 
-async function buildBillingSubscribeLink(intent, streamerUserId) {
+/**
+ * The checkout link of a subscription intent. A direct one is hosted on the account the intent names (`account`, sent to
+ * Billing as receiving_account): Billing grants a direct subscription only for a tip to that account, so when the
+ * streamer's connected account is another one by now (reconnected while the intent was made) there is no link.
+ */
+async function buildBillingSubscribeLink(intent, streamerUserId, { account = null } = {}) {
     if (!intent || !intent.checkout_ref) return null;
     const streamer = await db.getUserById(streamerUserId);
     const who = streamer ? (streamer.display_name || streamer.username) : 'channel';
@@ -206,6 +211,7 @@ async function buildBillingSubscribeLink(intent, streamerUserId) {
     if (intent.route === 'direct') {
         const direct = await _checkoutConn(streamerUserId);
         if (!direct) return null;
+        if (account && String(direct.powerchat_username || '').trim().toLowerCase() !== account) return null;
         const link = await mintCheckoutLink(direct.powerchat_username, intent.checkout_ref, opts);
         return { url: link.url, mode: 'direct', minted: link.minted, expiresAt: link.expiresAt };
     }
@@ -213,6 +219,13 @@ async function buildBillingSubscribeLink(intent, streamerUserId) {
     if (!site) return null;
     const link = await mintCheckoutLink(site.username, intent.checkout_ref, opts);
     return { url: link.url, mode: 'site', feeCents: intent.fee_cents || 0, minted: link.minted, expiresAt: link.expiresAt };
+}
+
+/** The streamer's own PowerChat username a direct subscription is paid to (Billing's receiving_account), or null. */
+async function directAccount(streamerUserId) {
+    const conn = await _checkoutConn(streamerUserId);
+    const name = conn ? String(conn.powerchat_username || '').trim().toLowerCase() : '';
+    return /^[a-z0-9_.-]{1,64}$/.test(name) ? name : null;
 }
 
 /** Which PowerChat subscription routes a streamer currently supports (for the UI). */
@@ -249,7 +262,7 @@ async function buildDonateLink(streamerUserId, donorUserId, { goalId = null } = 
 }
 
 module.exports = {
-    isAvailable, getSiteAccount, tipLinkFor, mintCheckoutLink, checkoutIntentSupport, subscribeRoutes,
+    isAvailable, getSiteAccount, tipLinkFor, mintCheckoutLink, checkoutIntentSupport, subscribeRoutes, directAccount,
     _test: { resetIntentSupport: () => _intentSupport.clear() },
     buildDonateLink, buildBillingPurchaseLink, buildBillingSubscribeLink,
 };

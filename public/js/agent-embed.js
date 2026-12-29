@@ -106,7 +106,7 @@
         if (stream.state === 'live' && data.live_stream_id && video) {
             still.hidden = true;
             stateEl.hidden = false;
-            player = AgentPlayer.create({ streamId: data.live_stream_id, viewTicket: ticket, video, state: stateEl, curtain, viewers });
+            player = AgentPlayer.create({ streamId: data.live_stream_id, viewTicket: () => ticket, video, state: stateEl, curtain, viewers });
         } else {
             if (video) video.hidden = true;
             if (stream.last_frame_url) {

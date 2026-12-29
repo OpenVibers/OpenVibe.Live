@@ -22,9 +22,8 @@
             const card = el('div', 'glossary-term');
             const dt = el('dt');
             const a = el('a', null, String(t.label));
+            // Every term is a Live page: open it in this tab, so Back returns here.
             a.href = String(t.url);
-            a.target = '_blank';
-            a.rel = 'noopener';
             dt.appendChild(a);
             card.appendChild(dt);
             card.appendChild(el('dd', null, String(t.summary || FALLBACK_DEFINITION)));
@@ -50,7 +49,11 @@
         } catch {
             // A failed visit must stay retryable from the SPA (no reload needed).
             host.replaceChildren();
-            host.appendChild(el('p', 'glossary-empty', 'The glossary could not be loaded right now. Read the network terms on openvibe.network.'));
+            host.appendChild(el('p', 'glossary-empty', 'The glossary could not load.'));
+            const retry = el('button', 'btn btn-outline glossary-retry', 'Try again');
+            retry.type = 'button';
+            retry.onclick = () => loadGlossaryPage();
+            host.appendChild(retry);
         } finally {
             delete host.dataset.loading;
         }

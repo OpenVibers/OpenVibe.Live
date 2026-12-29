@@ -5,6 +5,7 @@
  */
 'use strict';
 const db = require('../../db/database');
+const localOnly = require('./local-only');
 
 function botColor(bot) {
     try { return (JSON.parse(bot.persona_json || '{}').color) || bot.avatar_color || '#8a8aff'; } catch { return bot.avatar_color || '#8a8aff'; }
@@ -43,7 +44,8 @@ async function post(worker, bot, message, { threadId = null, replyToId = null } 
     const streamId = worker.streamId;
     const persona = botPersona(bot);
     const color = botColor(bot);
-    const ttsOn = worker.settings.tts_enabled !== false && persona.tts !== false;
+    // Chat's voice and PowerChat are servers: with "Nothing leaves this computer" on, neither gets the line (local-only.js).
+    const ttsOn = worker.settings.tts_enabled !== false && persona.tts !== false && await localOnly.allowsNow(worker.userId, 'voice');
     const delivery = require('../../chat/chat-delivery');
     // Chat persists, broadcasts, mirrors to global and reads it aloud in one call; the real id
     // arrives later. Live keeps no chat table, so there is no local id to return.
@@ -53,22 +55,36 @@ async function post(worker, bot, message, { threadId = null, replyToId = null } 
         metadata: { bot: 1, bot_id: bot.id, source: bot.source, thread_id: threadId || undefined },
         mirror: true, frame: { role: 'user', profile_color: color, is_ai: true, filtered: false },
         tts: ttsOn ? { identity_key: `aibot:${bot.username.toLowerCase()}` } : undefined,
-    }), async (id) => await forwardToPowerChat(worker, bot, message, id));
+    }, ttsOn ? { prepare: async (body) => await speakStill(worker, body) } : {}), async (id) => await forwardToPowerChat(worker, bot, message, id));
     try { await db.touchChannelAiBot(bot.id); } catch { /* */ }
     return null;
+}
+
+// Chat retries a line it could not take (5xx, unreachable) for minutes with the same key: each attempt asks the switch
+// again right before it leaves, and one sent after "Nothing leaves this computer" went on carries no voice.
+async function speakStill(worker, body) {
+    if (!body || !body.tts || await localOnly.allowsNow(worker.userId, 'voice')) return body;
+    const { tts, ...rest } = body;
+    return rest;
 }
 
 async function forwardToPowerChat(worker, bot, message, id) {
     const streamId = worker.streamId;
     if (worker.settings.powerchat_forward !== false) {
         try {
+            // Read now, and again right before the POST leaves (after the relay and connection lookups and on every
+            // retry): the switch turned on while they waited keeps the line off PowerChat.
+            const guard = () => localOnly.allowsNow(worker.userId, 'powerchat');
+            if (!await guard()) return;
             const pc = require('../../integrations/powerchat-platform');
             if (worker.userId && await pc.channelRelayEnabled(worker.userId, streamId)) {
+                if (!await guard()) return;
                 await pc.forwardChat(worker.userId, {
+                    guard,
                     chatterName: bot.username,
                     externalChatterId: `ai:${bot.username.toLowerCase()}`,
                     message,
-                    messageId: id ? `ov-${id}` : undefined,
+                    messageId: pc.chatMessageId(id),
                     avatarFallback: '🤖',
                 });
             }

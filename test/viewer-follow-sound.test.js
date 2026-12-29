@@ -58,7 +58,14 @@ console.warn = () => {};
     // and a producer added in the room checks the viewers.
     const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'streaming', 'broadcast-server.js'), 'utf8');
     assert.match(src, /activeConsumerIds\.length > 0 && this\._viewerOnStaleProducers\(client\)\) \{[\s\S]{0,400}this\._cleanupSfuViewerTransport\(client\);\s*\} else if \(activeConsumerIds\.length > 0\)/);
-    assert.match(src, /const chosen = \['video', 'audio'\]\.map\(\(kind\) => \{[\s\S]{0,800}producers: chosen\.map/);
+    // One producer per kind, the current one, chosen by the selection the playback offers share (offers.js).
+    assert.match(src, /const chosen = selectPlaybackProducers\(webrtcSFU, roomId, liveProducers\);[\s\S]{0,400}producers: chosen\.map/);
+    const { selectPlaybackProducers } = require('../server/streaming/offers');
+    const live = [{ id: 'v-old', kind: 'video' }, { id: 'a-old', kind: 'audio' }, { id: 'v-new', kind: 'video' }, { id: 'a-new', kind: 'audio' }];
+    assert.deepStrictEqual(selectPlaybackProducers(sfu, 'stream-9', live).map((p) => p.id), ['v-new', 'a-new'],
+        'a viewer is given the current producer of each kind, never also the one a reconnect left behind');
+    assert.deepStrictEqual(selectPlaybackProducers(sfu, 'stream-9', live.filter((p) => p.id !== 'v-new')).map((p) => p.id), ['v-old', 'a-new'],
+        'a current producer that is not live falls back to a live one of that kind');
     assert.match(src, /webrtcSFU\.on\('producer-added'[\s\S]{0,700}this\._moveViewersToCurrent\(streamId\)/);
 
     // ── 2. Sound on with the first touch ──

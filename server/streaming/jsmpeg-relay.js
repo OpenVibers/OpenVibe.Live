@@ -10,6 +10,12 @@
  * Recording: OpenVibe.Media's ffmpeg pulls `GET /<streamKey>/` on the video (and, when sound arrives there, the audio)
  * port from 127.0.0.1 and gets what the publisher sends as `video/mp2t` (recorder.js, Media's /ingest/mpegts). Only a
  * loopback socket that no proxy forwarded may read; a reader that falls 8 MB behind is dropped, never the publisher.
+ * The recording starts some 2 s after the first byte (the settle wait, the VOD shell, Media's GET), so the relay keeps
+ * the first HEAD_MS of each publisher request and a reader that comes within that time gets it first: the VOD then
+ * starts with the stream, not 2 s into it, and readerStartedAt() tells the recorder where its time 0 is.
+ * Only bytes read while recording was on are kept: each publisher request asks before its first byte is read, the
+ * recorder tells the relay what it finds (recordingObserved), and an answer of "off" empties both heads. A streamer who
+ * turns VOD on mid-stream gets a replay from then, never the footage from before.
  */
 const http = require('http');
 const WebSocket = require('ws');
@@ -19,6 +25,9 @@ const MAX_READER_BUFFER = 8 * 1024 * 1024;
 const MAX_READERS = 4;   // per port: a recording and its next part overlap for a moment, nothing needs more
 // A port counts as live for a new recording while its publisher sent within this long.
 const SOURCE_LIVE_MS = 5000;
+// The start of each publisher request kept for a recording reader: this long, at most this many bytes (then none).
+const HEAD_MS = 10000;
+const HEAD_BYTES = 4 * 1024 * 1024;
 // In production nginx ends TLS on the public address for exactly these ports (9710-9789) and passes them to 127.0.0.1.
 const BASE_PORT = 9710;
 const PORT_PAIRS = 40;
@@ -46,16 +55,21 @@ function matchesStreamPath(url, streamKey) {
  * ingested by OpenRestream publishes JSMPEG to OpenRestream, never to Live's relay.
  */
 async function refusedByOpenre(streamKey) {
+    // Without OpenRestream configured the authority refuses nothing (authority.js): nothing to look up.
+    if (!require('../openre/openre-client').enabled()) return false;
     try {
         const db = require('../db/database');
         const user = await db.getUserByStreamKey(streamKey);
         const managedStream = user ? null : await db.getManagedStreamByStreamKey(streamKey);
         if (!user && !managedStream) return false;
-        if (!await require('../openre/authority').refusesLiveIngest({ managedStream, user, protocol: 'jsmpeg' })) return false;
+        if (!await require('../openre/authority').refusesLiveIngest({ managedStream, user, protocol: 'jsmpeg', failClosed: true })) return false;
         console.log(`[JSMPEG] Rejected: ${managedStream ? `slot ${managedStream.id}` : `personal key of ${user.username}`} is ingested by OpenRestream`);
         return true;
     } catch {
-        return false;
+        // A lookup that fails cannot say the slot is Live's: refused, so an OpenRestream slot is never ingested twice.
+        // The publisher's ffmpeg is told 404 and its next request asks again.
+        console.warn('[JSMPEG] Rejected: the ingest authority could not be read');
+        return true;
     }
 }
 
@@ -85,6 +99,8 @@ class JSMPEGRelay {
         this.host = host;
         this.nextPair = 0;   // goes round, so an ended stream's viewers do not land on the next stream at once
         this._opening = new Map();   // streamKey → Promise of its channel
+        // Whether the key's live stream records now; asked at each publisher request before its first byte is read.
+        this.recordingWantedFor = (streamKey) => require('./recorder').jsmpegRecordingWanted(streamKey);
     }
 
     /**
@@ -137,6 +153,33 @@ class JSMPEGRelay {
         // Recording readers (Media's ffmpeg) per port, and when each port's publisher last sent anything.
         const readers = { video: new Set(), audio: new Set() };
         const lastData = { video: 0, audio: 0 };
+        // The start of the current publisher request per port ({ at, chunks, bytes }), and the newest reader's start.
+        const heads = { video: null, audio: null };
+        const attached = { video: null, audio: null };
+        // keep.from: since when recording is known to be on (0: not known, nothing is kept); keep.askedAt: when the
+        // answer applied last was asked, so an older answer that arrives later never undoes a newer one.
+        const keep = { from: 0, askedAt: 0 };
+        const observe = (on, askedAt = Date.now()) => {
+            if (askedAt < keep.askedAt) return;
+            keep.askedAt = askedAt;
+            if (on) { keep.from = keep.from || Date.now(); return; }
+            keep.from = 0;
+            for (const head of [heads.video, heads.audio]) if (head) Object.assign(head, { at: 0, chunks: [], times: [], bytes: 0 });
+        };
+        const sending = (kind, now) => lastData[kind] > 0 && now - lastData[kind] <= SOURCE_LIVE_MS;
+        const freshHead = (kind, now) => (heads[kind]?.at && now - heads[kind].at <= HEAD_MS ? heads[kind] : null);
+        // What a recording reader of `kind` that comes `now` gets first, and when its bytes start. Media's ffmpeg starts
+        // each port's bytes at 0 on its own, so while the other port sends too (sound from a second publisher) both
+        // readers start at the same moment, as two live readers do: the later of the two heads' starts, or now when the
+        // other port keeps no head. Otherwise a sound publisher that started 1 s after the picture plays 1 s early.
+        const replay = (kind, now = Date.now()) => {
+            const own = freshHead(kind, now);
+            if (!own) return { chunks: [], from: now };
+            const other = kind === 'video' ? 'audio' : 'video';
+            const start = sending(other, now) ? Math.max(own.at, freshHead(other, now)?.at ?? now) : own.at;
+            const i = own.times.findIndex((t) => t >= start);
+            return i < 0 ? { chunks: [], from: now } : { chunks: own.chunks.slice(i), from: own.times[i] };
+        };
         const masked = () => require('../utils/redact').maskKey(streamKey);
 
         const makeServer = (kind, wss) => http.createServer(async (req, res) => {
@@ -145,19 +188,39 @@ class JSMPEGRelay {
                 && readers[kind].size < MAX_READERS) {
                 res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
                 res.flushHeaders();
+                const now = Date.now();
+                const { chunks, from } = replay(kind, now);
+                for (const chunk of chunks) res.write(chunk);
+                attached[kind] = { at: now, from };
                 readers[kind].add(res);
                 res.on('close', () => readers[kind].delete(res));
                 return;
             }
             // FFmpeg sends MPEG1 video / MP2 audio via HTTP POST
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
+                // Asked before the first byte is read (nothing reads the body until the 'data' handler below).
+                const askedAt = Date.now();
+                let wanted = false;
+                try { wanted = !!await this.recordingWantedFor(streamKey); } catch { /* not known: keep nothing */ }
+                observe(wanted, askedAt);
                 // Only coded media proves the stream started. Keep each request's partial packets separate.
                 const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey, {
                     onMedia: () => { void require('./recorder').startOnJsmpegMedia(streamKey); },
                 });
+                const head = { at: 0, chunks: [], times: [], bytes: 0 };
+                heads[kind] = head;
+                req.on('close', () => { if (heads[kind] === head) heads[kind] = null; });
                 req.on('data', (chunk) => {
                     lastData[kind] = Date.now();
                     noteMedia(chunk);
+                    if (heads[kind] === head && keep.from) {
+                        if (!head.at) head.at = lastData[kind];
+                        if (lastData[kind] - head.at <= HEAD_MS && head.bytes + chunk.length <= HEAD_BYTES) {
+                            head.chunks.push(chunk);
+                            head.times.push(lastData[kind]);
+                            head.bytes += chunk.length;
+                        } else heads[kind] = null;
+                    }
                     // Broadcast to WebSocket viewers
                     if (wss.clients.size > 0) {
                         wss.clients.forEach(client => {
@@ -220,7 +283,7 @@ class JSMPEGRelay {
         return {
             videoWss, audioWss, videoServer, audioServer,
             videoPort, audioPort,
-            dataTaps, readers, lastData,
+            dataTaps, readers, lastData, heads, attached, keep, observe, replay,
         };
     }
 
@@ -251,15 +314,40 @@ class JSMPEGRelay {
      * What Media should pull to record this key: `{ url, audioUrl }` (127.0.0.1 URLs holding the key: never log them),
      * or null while no publisher has sent within SOURCE_LIVE_MS. Publishers mostly mux sound into the video port; some
      * send sound alone to the audio port, which is passed only when it is live too. Sound alone records as sound alone.
+     * `from` is when the bytes a reader of `url` gets would start if it came now (the first kept byte it would be
+     * given, both ports from the same moment), or null: then they start when it comes.
      */
     recordingSources(streamKey, { now = Date.now(), liveMs = SOURCE_LIVE_MS } = {}) {
         const ch = this.channels.get(streamKey);
         if (!ch) return null;
         const live = (kind) => ch.lastData[kind] > 0 && now - ch.lastData[kind] <= liveMs;
         const url = (server, port) => `http://127.0.0.1:${server.address()?.port || port}/${encodeURIComponent(streamKey)}/`;
+        const from = (kind) => { const r = ch.replay(kind, now); return r.chunks.length ? r.from : null; };
         const audio = live('audio') ? url(ch.audioServer, ch.audioPort) : null;
-        if (live('video')) return { url: url(ch.videoServer, ch.videoPort), audioUrl: audio };
-        return audio ? { url: audio, audioUrl: null } : null;
+        if (live('video')) return { url: url(ch.videoServer, ch.videoPort), audioUrl: audio, from: from('video') };
+        return audio ? { url: audio, audioUrl: null, from: from('audio') } : null;
+    }
+
+    /**
+     * When the bytes of the newest reader of `url` (from recordingSources) start, if it came at or after `since`:
+     * the first byte of the head it was given, or the moment it came. Null when no such reader came yet.
+     */
+    readerStartedAt(streamKey, url, since = 0) {
+        const ch = this.channels.get(streamKey);
+        if (!ch) return null;
+        let port = 0;
+        try { port = Number(new URL(url).port); } catch { return null; }
+        const kind = port === (ch.audioServer.address()?.port || ch.audioPort) ? 'audio' : 'video';
+        const a = ch.attached[kind];
+        return a && a.at >= since ? a.from : null;
+    }
+
+    /**
+     * What the recorder found about recording this key, asked at `askedAt`: on, and the heads keep bytes from now
+     * (or from the earlier moment it was already known on); off, and both heads are emptied and keep nothing.
+     */
+    recordingObserved(streamKey, on, askedAt = Date.now()) {
+        this.channels.get(streamKey)?.observe(!!on, askedAt);
     }
 
     /**
@@ -318,4 +406,6 @@ class JSMPEGRelay {
 module.exports = new JSMPEGRelay();
 module.exports.JSMPEGRelay = JSMPEGRelay;
 module.exports.MAX_READER_BUFFER = MAX_READER_BUFFER;
+module.exports.HEAD_MS = HEAD_MS;
+module.exports.HEAD_BYTES = HEAD_BYTES;
 module.exports.isLocalReader = isLocalReader;

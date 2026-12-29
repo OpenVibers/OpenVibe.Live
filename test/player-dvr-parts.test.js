@@ -61,7 +61,7 @@ const ctx = {
     switchToDVR: (t, part = null) => calls.push([Math.round(t * 10) / 10, part ? part.vodId : 'rec']),
 };
 vm.createContext(ctx);
-vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrNudge', '_dvrForward', '_dvrPartEnded', '_dvrObjectElapsedMs', '_dvrGapAt', '_dvrGapPaint', 'updateDVRUI'].map(extract).join('\n'), ctx);
+vm.runInContext(['_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrLandable', '_dvrSpan', '_dvrBarTime', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar', '_dvrArmLanding', '_dvrCancelLanding', '_dvrNudge', '_dvrForward', '_dvrPartEnded', '_dvrObjectElapsedMs', '_dvrGapAt', '_dvrGapPaint', 'updateDVRUI'].map(extract).join('\n'), ctx);
 vm.runInContext(src.slice(src.indexOf('const _DVR_GAP_WORDS'), src.indexOf('\n', src.indexOf('const _DVR_GAP_WORDS')) + 1), ctx);
 
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, a + ' is not ' + b);
@@ -411,6 +411,20 @@ assert.deepStrictEqual(calls.pop(), [0, 6030], 'a click there goes on to the nex
     assert.strictEqual(video.srcObject, freshLive);
     assert.equal(els['dvr-progress-fill'].style.width, '100%');
     assert.equal(els['dvr-time-display'].hidden, true);
+
+    // A genuine reset (review of #1623): the display edge's tracker lives on dvrState, and a new DVR session (another
+    // stream, within a minute of the last one's edge) must start from its own clock. Before destroyDVR cleared it, the
+    // old stream's edge was carried over and slewed in 1 s a poll: the bar stood ~39 s short of stream B's live edge for
+    // minutes, so its right end said "Live edge" while a click there landed 39 s behind.
+    vm.runInContext(extract('destroyDVR'), ctx);
+    els['dvr-time-display'].style = {};
+    set({ active: true, isLive: false, streamId: 'A', epoch: 3, duration: 600, seekable: true, hlsUrl: 'https://media.test/v/8001/dvr.m3u8', vodFile: null, earlier: [], activeAt: 0, playingPart: null, recorded: 300, serverNow: 600, serverNowAt: Date.now() });
+    near(vm.runInContext('_dvrSpan().total', ctx), 600, 0.5);
+    vm.runInContext('destroyDVR(); Object.assign(dvrState, { epoch: dvrState.epoch + 1, streamId: "B", active: true, isLive: false, seekable: true, hlsUrl: "https://media.test/v/8002/dvr.m3u8", activeAt: 0, recorded: 300, serverNow: 640, serverNowAt: Date.now() });', ctx);
+    near(vm.runInContext('_dvrSpan().total', ctx), 640, 0.5);
+    video.currentTime = 160;
+    ctx.updateDVRUI();
+    near(parseFloat(els['dvr-progress-fill'].style.width), 25, 0.1);
 
     console.log('player dvr parts: ok');
 })().catch((e) => { console.error(e); process.exit(1); });

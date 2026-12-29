@@ -20,7 +20,7 @@ const BASE = String(opt('--base', 'https://openvibe.live')).replace(/\/+$/, '');
 const SETTLE = Number(opt('--settle', 9000));
 // The public routes people land on from search, links and the home page (signed out).
 // (VOD and clip pages are OpenVibe.Video's: /vod/<id> and /clip/<id> 301 there.)
-const ROUTES = ['/', '/content', '/vods', '/clips', '/moments', '/rundown', '/chat', '/search?q=game', '/@iZoR_One', '/pastes', '/docs'];
+const ROUTES = ['/', '/content', '/vods', '/clips', '/moments', '/rundown', '/chat', '/search?q=game', '/@iZoR_One', '/@iZoR_One?section=videos', '/pastes', '/docs'];
 const WIDTHS = [[412, 900, true], [1366, 900, false]];
 
 async function coverage(url, [width, height, mobile]) {

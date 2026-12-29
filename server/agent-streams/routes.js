@@ -172,11 +172,33 @@ router.post('/', auth.publisher, async (req, res) => {
  * Whether this request may see this stream: the owner, a valid view ticket, the unlisted link's secret, a public
  * stream, or the sharing system's answer for a private one. The same rule the page's GET /:id applies.
  */
+/**
+ * Who let this ticket's holder in: the owner, or the ticket it renews (an embed's owner-minted chain stays the owner's),
+ * else the link or the sharing system. A guest's ticket stops when the link is rotated or the visibility changes.
+ */
+function viewVia(row, isOwner, previous) {
+    if (isOwner) return 'owner';
+    if (previous && ['owner', 'link', 'share'].includes(previous.via)) return previous.via;
+    return row.visibility === 'unlisted' ? 'link' : 'share';
+}
+
+/**
+ * The person a view ticket is minted for. A guest's renewal continues its chain's person: the embed reads and renews a
+ * ticket minted for a person on the share with no cookies, and the sharing system is asked about that person
+ * (tickets.issueView), whose taking off then ends the whole chain (tickets.expireEndedShares). Otherwise the caller.
+ */
+async function viewSubject(req, isOwner, previous) {
+    if (!isOwner && previous && previous.via === 'share' && previous.subject) return previous.subject;
+    return req.viewer ? await auth.viewerSubject(req.viewer) : null;
+}
+
+// Who may clip a private or unlisted stream: its owner only (service.clipClosedTo; POST /api/vods/clips asks the same).
+const clipClosedTo = (row, viewer) => service.clipClosedTo(row, viewer);
+
 async function watchable(req, row) {
-    if (req.viewer && Number(req.viewer.id) === Number(row.user_id)) return true;
-    if (typeof req.query.vt === 'string' && await tickets.findViewById(req.query.vt, row.managed_stream_id)) return true;
-    return await service.mayView(row, {
+    return await service.mayWatch(row, {
         viewer: req.viewer,
+        ticket: typeof req.query.vt === 'string' ? req.query.vt : null,
         secret: (req.body && typeof req.body.k === 'string') ? req.body.k : (typeof req.query.k === 'string' ? req.query.k : null),
     });
 }
@@ -354,17 +376,23 @@ router.get('/:id', auth.viewer, async (req, res) => {
         const isOwner = !!(req.viewer && Number(req.viewer.id) === Number(row.user_id));
         const secret = typeof req.query.k === 'string' ? req.query.k : null;
         const presented = typeof req.query.vt === 'string' ? await tickets.findViewById(req.query.vt, row.managed_stream_id) : null;
-        const allowed = isOwner || presented || await service.mayView(row, { viewer: req.viewer, secret });
+        // The same rule as the session's number (service.mayWatch; the ticket was looked up above for its chain).
+        const allowed = !!presented || await service.mayWatch(row, { viewer: req.viewer, secret });
         if (!allowed) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
 
         const stream = service.publicView(row);
         if (isOwner && row.visibility === 'unlisted' && row.unlisted_secret) stream.page_url = `${stream.page_url}?k=${encodeURIComponent(row.unlisted_secret)}`;
+        // A ticket presented here continues its chain: the same origin (an owner-minted embed ticket stays the owner's)
+        // and the same four-hour ceiling, never a fresh one.
         const view = (isOwner || row.visibility !== 'public')
             ? await tickets.issueView(row.managed_stream_id, {
-                subject: req.viewer ? await auth.viewerSubject(req.viewer) : null,
-                via: isOwner ? 'owner' : (row.visibility === 'unlisted' ? 'link' : 'share'),
+                subject: await viewSubject(req, isOwner, presented),
+                via: viewVia(row, isOwner, presented),
+                renewsUntil: presented && !isOwner ? presented.renews_until : null,
+                stream: row,
             })
             : null;
+        if (!isOwner && row.visibility !== 'public' && !view) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
         const moderation = await channelModeration(row.channel_id);
         const isMod = !isOwner && !!(req.viewer && moderation.moderator_ids.includes(Number(req.viewer.id)));
         let parties = null;
@@ -378,6 +406,7 @@ router.get('/:id', auth.viewer, async (req, res) => {
             live_stream_id: row.live_session_id ? Number(row.live_session_id) : null,
             can_manage: isOwner,
             can_moderate: isOwner || isMod,
+            can_clip: !clipClosedTo(row, req.viewer),
             paused: !!Number(row.paused),
             paused_by: row.paused_by || null,
             paused_by_role: row.paused_by_role || null,
@@ -813,12 +842,15 @@ router.get('/:id/chapters', auth.viewer, async (req, res) => {
 
 // One tap: a failed step, or the final passed one, becomes a clip through Media's own clip tools. Only a signed-in
 // viewer who may watch the recording can ask, and the window comes from the step (five seconds before, fifteen after).
+// A stream its owner keeps private or unlisted is clipped by its owner only, as every clip of it in media-proxy/vods.js:
+// Media keeps a clip with its maker at any visibility, so a guest's clip would outlast the share or the link taken back.
 router.post('/:id/clips', auth.viewer, async (req, res) => {
     try {
         const row = await load(req, res);
         if (!row) return;
         if (!req.viewer) return fail(res, 401, 'authentication_required', 'Sign in to clip a step');
         if (!await watchable(req, row)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
+        if (clipClosedTo(row, req.viewer)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
         if (!row.vod_id) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const window = await steps.clipWindow(row, req.body && req.body.step_id);
         const step = window.step;
@@ -830,12 +862,25 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
             if (later) return fail(res, 409, 'not_final', 'Only the final passed step can be clipped');
         }
         const media = require('../media-client');
+        // Media makes a clip public when it is sent no visibility: never more visible than the stream or its recording.
+        const publication = require('../ai/clip-publication');
+        const vodVisibility = await publication.vodVisibility({ id: row.vod_id });
+        // Asked after Media answered, right before the send: the stream may have been made private meanwhile, and a
+        // public stream's clip takes the owner's clip default as every other clip of the stream does.
+        const wanted = await require('../db/database').resolveStreamClipVisibility({ user_id: row.user_id, managed_stream_id: row.managed_stream_id });
+        const visibility = publication.visibilityFor({ vodVisibility, wanted });
+        // The owner may have made the stream private while the step or the recording was read (Media can be slow):
+        // ask again after the last read, right before Media is asked for the clip.
+        const now = await service.getByManagedStreamId(row.managed_stream_id);
+        if (!now || clipClosedTo(now, req.viewer)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
+        if (String(now.vod_id || '') !== String(row.vod_id)) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const made = await media.createClip({
             vod_id: row.vod_id,
             start_s: window.start_s,
             end_s: window.end_s,
             title: String(step.title).slice(0, 120),
             user_id: req.viewer.id,
+            visibility,
         }).catch((err) => { throw Object.assign(new Error(err.message || 'Media refused the clip'), { status: 502, code: 'clip_failed' }); });
         res.status(201).json({ clip: made });
     } catch (err) {
@@ -861,10 +906,12 @@ router.post('/:id/view-ticket', auth.viewer, async (req, res) => {
             if (!allowed) return fail(res, 403, 'view_not_allowed', 'This stream is not shared with you');
         }
         const view = await tickets.issueView(row.managed_stream_id, {
-            subject: req.viewer ? await auth.viewerSubject(req.viewer) : null,
-            via: isOwner ? 'owner' : (row.visibility === 'unlisted' ? 'link' : 'share'),
+            subject: await viewSubject(req, isOwner, previous),
+            via: viewVia(row, isOwner, previous),
             renewsUntil: previous ? previous.renews_until : null,
+            stream: row,
         });
+        if (!view) return fail(res, 403, 'view_not_allowed', 'This stream is not shared with you');
         res.json(view);
     } catch (err) {
         console.error('[AgentStream] view ticket failed:', err.message);
@@ -996,7 +1043,11 @@ router.get('/:id/lines', auth.viewer, async (req, res) => {
         const row = await load(req, res);
         if (!row) return;
         if (!await watchable(req, row)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
-        const lines = await voice.linesAfter(row.managed_stream_id, req.query.after, 50);
+        // A page that has just opened asks without `after`: it gets the newest lines, so its caption starts now.
+        const after = req.query.after;
+        const lines = after === undefined || after === ''
+            ? await voice.newestLines(row.managed_stream_id, 50)
+            : await voice.linesAfter(row.managed_stream_id, after, 50);
         res.set('Cache-Control', 'no-store');
         res.json({ lines, voice: voice.voiceState(row) });
     } catch (err) {

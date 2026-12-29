@@ -36,7 +36,7 @@ assert.ok(panel.indexOf('id="gl-test-btn"') > panel.indexOf('id="bc-ws-golive-bt
 // preview holds it; never twice, and the label comes back when the camera cannot open.
 assert.ok(/perm\.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT\.pending/.test(block), 'it turns the camera on itself, once');
 assert.ok(block.includes("_glTestLabel('Turning on the camera…')"), 'and says so');
-assert.ok(/if \(_glT\.pending\) \{ _glT\.pending = false; _glTestLabel\('Preview'\); \}/.test(block), 'a camera that never opens gives the button back (Preview since 12-15)');
+assert.ok(/if \(_glT\.ask === ask && _glT\.pending\) \{ _glT\.pending = false; _glTestLabel\('Preview'\); \}/.test(block), 'a camera that never opens gives the button back (Preview since 12-15; at once when it failed, golive-turn-on-fails)');
 const opened = ws.slice(ws.indexOf('_glPv.stream = stream;'), ws.indexOf('_glPv.stream = stream;') + 400);
 assert.ok(opened.includes("if (_glT.pending) { const what = _glT.pending; _glT.pending = false; setTimeout(what === 'preview' ? _glPreviewOpen : _glTestPrivately, 400); }"), 'the Preview (or the old test) opens when the card has the camera');
 

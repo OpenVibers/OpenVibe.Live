@@ -22,11 +22,13 @@ const palettes = Object.fromEntries(BUILTIN_THEMES.filter(t => ['vibe', 'cloud']
 const ui = [
     '<section class="hero"><div class="hero-content"><div class="hero-stats"><div class="hero-stat-strip">',
     ...[42, 64, 31].map((n, i) => '<div class="hero-stat hero-stat--clickable" role="button" tabindex="0"><i>◈</i><div class="hero-stat-meta"><span class="hero-stat-num">' + n + '</span><span class="hero-stat-label">' + ['Watching', 'Following', 'Clips'][i] + '</span></div></div>'),
+    // The page's own order (public/fragments/home.html): the featured card sits above the Feed glimpse, so taller
+    // feed cards never push it out of view (it polls its chat only while on screen).
     '</div></div></div></section><div class="container">',
+    '<div class="home-featured" id="home-featured" hidden></div>',
     '<section class="home-feed-glimpse" id="home-feed-glimpse" aria-label="Feed"><div id="home-feed-glimpse-list" class="home-feed-glimpse-list is-ready">',
     '<div class="home-fg-list"><a class="home-fg-card" href="#legacy"><strong class="home-fg-title">A Live update</strong><span class="home-fg-text">The earlier Live feed card stays readable.</span></a></div>',
     '<div id="shared-glimpse"></div></div></section>',
-    '<div class="home-featured" id="home-featured" hidden></div>',
     '<aside class="ovfd-post" id="unrelated">A Shared card outside the Home feed</aside></div>',
 ].join('');
 
@@ -185,17 +187,31 @@ function samples(featuredTheme) {
                     }
                     console.log('home glass ' + JSON.stringify({ before, width, theme, measured }));
                     if (!before && width === 390 && theme === 'light') {
-                        await page.evaluate("document.documentElement.dataset.ovMotion='off';document.querySelector('.hero-stats').classList.add('is-swapping')");
+                        await page.evaluate("document.querySelector('.hero-stats').classList.add('is-swapping')");
                         const swapping = await read(page);
                         assert.equal(swapping.stat.filter, 'none', 'there is no active filter while the stat board changes height');
                         assert.notEqual(swapping.chat.filter, 'none', 'no unrelated style changes outside the board');
-                        await page.evaluate("document.documentElement.dataset.ovWindow='solid'");
-                        const solid = await read(page);
-                        for (const key of ['stat','legacy','shared','chat']) {
-                            assert.equal(solid[key].filter, 'none');
-                            assert.equal(solid[key].image, 'none');
-                            assert.doesNotMatch(solid[key].background, /\/\s*0\.6|rgba/);
-                        }
+                        // Calm and Off motion ask for solid surfaces too (openvibe-shared 4.504, ov-home.css), not only the window style.
+                        // All four Home surfaces, blur and see-through alike. Polled: the board's tile may still be
+                        // fading to solid from the swap above, at full motion.
+                        await page.evaluate("document.documentElement.dataset.ovMotion='off'");
+                        await h.eventually(async () => {
+                            const still = await read(page);
+                            for (const key of ['stat', 'legacy', 'shared', 'chat']) {
+                                assert.equal(still[key].filter, 'none', key + ' has no blur under Off motion');
+                                assert.doesNotMatch(still[key].background, /\/\s*0\.\d|rgba/, key + ' is solid under Off motion: ' + still[key].background);
+                            }
+                        }, { timeout: 5000 });
+                        await page.evaluate("delete document.documentElement.dataset.ovMotion;document.documentElement.dataset.ovWindow='solid'");
+                        // With motion back on the surfaces fade to solid, so this waits for the end of the fade.
+                        await h.eventually(async () => {
+                            const solid = await read(page);
+                            for (const key of ['stat','legacy','shared','chat']) {
+                                assert.equal(solid[key].filter, 'none');
+                                assert.equal(solid[key].image, 'none');
+                                assert.doesNotMatch(solid[key].background, /\/\s*0\.\d|rgba/);
+                            }
+                        }, { timeout: 5000 });
                         await page.goto(baseUrl + '&core=1', { maxMs: 8000 });
                         await h.eventually(async () => {
                             const core = await read(page); assert.ok(hasAll(core), 'waiting for first-paint glass fixture: ' + JSON.stringify(core));

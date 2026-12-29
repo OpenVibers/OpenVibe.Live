@@ -5,18 +5,22 @@
  *   network.account.export_requested  Live pushes its part of the person's export to Network
  *                                     (POST /internal/account-exports/:id/parts, network.account.export.contribute):
  *                                     the Live profile and, per table, the rows about the person (secrets, stream keys
- *                                     and tokens never). A person with no Live account sends an empty part, so the
- *                                     export does not wait for Live.
+ *                                     and tokens never). A person with no Live account (never linked, or the link
+ *                                     already gone) sends only the rows that name their subject (BY_SUBJECT), an
+ *                                     empty part when there are none, so the export does not wait for Live.
  *   network.account.deleted           Live erases the person's rows in one transaction, then confirms with counts
  *                                     (POST /internal/account-deletions/:id/confirmations, network.account.deletion.confirm).
  *
  * The tables come from the schema itself: every foreign key to users says what the person owns (ON DELETE CASCADE:
  * the row goes, and with a stream or channel go the rows inside it) and what is shared (SET NULL: the row stays
  * without them, such as their chat lines, canvas tiles and themes). A user_id column without a foreign key is owned.
+ * Rows that name the person by Network subject only (BY_SUBJECT: schedule reminders) are exported, within their listed
+ * columns, and erased by every subject the person goes by here (subjectsOf).
  * Kept, as ADR-012 and ADR-033 say:
  *   - money and ledgers (payment orders, subscriptions, transactions, coin and channel-point logs), with the donation
  *     message cleared while Live is the ledger;
- *   - moderation records (bans, moderation actions), and staff bookkeeping.
+ *   - moderation records (bans, moderation actions), and staff bookkeeping;
+ *   - the channel's push record for OpenVibe.Search (search_doc_pushes), so the channel's removal is still sent.
  * The user row stays as a tombstone (username released, email, password and profile cleared, deleted_at), so the
  * kept rows point at nobody.
  *
@@ -36,8 +40,10 @@ const FROZEN = new Set(['vods', 'clips', 'pastes', 'paste_likes', 'paste_comment
 // Money history is OpenVibe.Billing's (Live's own ledger went in migration 0016): what stays here is points and
 // moderation records.
 // transcript_flags (flagged speech, migration 0043) is a moderation record, kept like bans.
+// search_doc_pushes (the channel's revision in OpenVibe.Search, no profile in it) stays so that
+// server/events/search-documents.js still finds the channel and sends Search its removal, once.
 const RETAIN = new Set(['coin_transactions', 'channel_points_log', 'bans', 'transcript_flags',
-    'token_revocations', 'verification_keys', 'subject_merges', 'account_data_events']);
+    'token_revocations', 'verification_keys', 'subject_merges', 'account_data_events', 'search_doc_pushes']);
 // Rows the schema keeps without the person (SET NULL) that are theirs to erase all the same: sign-in IPs.
 const OVERRIDE_DELETE = new Set(['ip_log.user_id']);
 // Copies of the person's name kept beside a person column: cleared wherever the row stays.
@@ -49,6 +55,40 @@ const ROW_LIMIT = 2000;
 const PART_BUDGET = 18 * 1024 * 1024;
 // OpenVibe.Chat owns these and erases them itself (roadmap T3); Live must not touch them (dropped in N+2/N+3).
 const CHAT_TABLES = new Set(['channel_moderators', 'channel_moderation_settings', 'user_tags', 'chat_ai_summaries', 'chat_timeline_events']);
+
+// Rows that name the person by Network subject (usr_…) instead of a Live user id: no foreign key to users, so the scan
+// below cannot see them. Export and erase find them by one owner rule: the subjects of the event (with its aliases)
+// and every Network subject linked to the person's Live users (subjectsOf). `columns` is a hard ceiling on the export:
+// a listed column the installed schema lacks is left out, and when none is left the file is left out and named in the
+// part's truncated list, never widened to the whole row. A table not made yet is skipped.
+const BY_SUBJECT = Object.freeze([
+    // A follower's opt-in to an agent stream schedule's reminder (migration 0034).
+    Object.freeze({ table: 'agent_schedule_reminders', subject: 'subject_id', columns: Object.freeze(['schedule_id', 'created_at']) }),
+]);
+// What test/account-data.test.js tells openvibe-sdk's uncovered(), beside the code it is about (plan W3-RIGHTS-01).
+// Tables left out as a whole, table → why:
+const EXEMPT = Object.freeze({
+    hidden_relay_users: 'a moderation record of a relay account hidden from a channel, kept for accountability',
+    config_snapshots: 'the configuration journal: created_by/activated_by are actor refs, not an account row',
+    // The sharing system's rows name people by canonical subject (jsonb), erased by subject in the same deletion.
+    shares: 'sharing: the person\'s own shares, erased by subject (eraseSharing)',
+    share_members: 'sharing: membership by subject, erased by subject (eraseSharing)',
+    share_access_requests: 'sharing: access requests by subject, erased by subject (eraseSharing)',
+    share_transfers: 'sharing: offers by subject, erased by subject (eraseSharing)',
+    agent_view_tickets: 'agent streams: view tickets carry the viewer\'s subject; the rows go with the stream (managed_streams cascade)',
+    agent_sandbox_workers: 'agent streams: the sandbox worker registry names the person it works for; the row goes when the worker stops (it is not an account row)',
+    subject_projection: 'a copy of the person\'s Network profile (Network exports the original); erased by subject in the same deletion',
+});
+// A kept table that is not a ledger, table → why (the rest of RETAIN are ledgers the law keeps).
+const RETAIN_WHY = Object.freeze({
+    search_doc_pushes: 'kept so the channel\'s removal is still sent to OpenVibe.Search (server/events/search-documents.js); no profile in it',
+});
+// One person-shaped column beside the user_id the erase goes by, not a second owner, 'table.column' → why (openvibe-sdk
+// takes these in `exempt`). The rest of the table stays guarded.
+const EXEMPT_COLUMNS = Object.freeze({
+    'linked_accounts.subject_id': 'the Network subject of the row\'s own user_id: deletion finds the user by it (liveUserOf) and deletes the row by user_id',
+    'robotstreamer_integrations.owner_id': 'RobotStreamer\'s own id for the robot owner (from its token), not an OpenVibe person; the row goes by user_id',
+});
 
 const q = (name) => `"${String(name).replace(/"/g, '""')}"`;
 
@@ -99,6 +139,69 @@ async function personColumns(d) {
     return out;
 }
 
+/**
+ * The coverage this module gives, for openvibe-sdk's uncovered() → { tables, taskKeyed, exempt }, passed as it is.
+ * Live's own export and erase handle every table, so each `tables` entry is { table, handles: [...] }: the person
+ * columns that code finds a person's rows by, read from the same scan (openvibe-sdk 0.252 refuses a bare name), so a
+ * table with a second person column nobody handles is not covered by its name. Live declares no task children.
+ * `exempt` holds the whole tables and the single columns ('table.column') left out, each with its reason.
+ */
+async function coverage(d) {
+    const handles = new Map();   // table → the owner columns export and erase go by
+    const add = (t, c) => { if (!handles.has(t)) handles.set(t, []); if (!handles.get(t).includes(c)) handles.get(t).push(c); };
+    for (const [t, list] of await personColumns(d)) {
+        if (CHAT_TABLES.has(t)) continue;   // Chat's: exempted below, never touched here
+        for (const c of list) add(t, c.col);
+    }
+    for (const e of BY_SUBJECT) add(e.table, e.subject);
+    const tables = [...handles].map(([table, cols]) => ({ table, handles: cols }));
+    const exempt = { ...EXEMPT };
+    for (const t of FROZEN) exempt[t] = 'a frozen table Media or Community owns and erases itself';
+    for (const t of RETAIN) exempt[t] = RETAIN_WHY[t] || 'a ledger the law keeps: points, moderation or an audit trail';
+    for (const t of CHAT_TABLES) exempt[t] = 'Chat owns and erases it';
+    Object.assign(exempt, EXEMPT_COLUMNS);
+    return { tables, taskKeyed: [], exempt };
+}
+
+/** Every Network subject the person goes by here: the given ones and those linked to their Live users. */
+async function subjectsOf(d, userIds, subjects = []) {
+    const out = new Set(subjects.filter((s) => SUBJECT_RE.test(String(s || ''))));
+    for (const id of userIds) {
+        for (const r of await d.prepare("SELECT subject_id FROM linked_accounts WHERE service = 'network' AND user_id = ?").all(id)) {
+            if (SUBJECT_RE.test(String(r.subject_id || ''))) out.add(r.subject_id);
+        }
+    }
+    return [...out];
+}
+
+/** The rows of BY_SUBJECT for these subjects → [{ name, content | null, cut }]; content null: the ceiling left nothing. */
+async function subjectFiles(d, subjects) {
+    const out = [];
+    if (!subjects.length) return out;
+    for (const e of BY_SUBJECT) {
+        const have = await columnNames(d, e.table);
+        if (!have.length) continue;   // not made yet
+        const keep = e.columns.filter((c) => have.includes(c));
+        if (!have.includes(e.subject) || !keep.length) { out.push({ name: `${e.table}.json`, content: null, cut: true }); continue; }
+        const rows = await d.prepare(`SELECT ${keep.map(q).join(', ')} FROM ${q(e.table)} WHERE ${q(e.subject)} IN (${subjects.map(() => '?').join(', ')})
+            ORDER BY ${keep.map(q).join(', ')} LIMIT ${ROW_LIMIT + 1}`).all(...subjects);
+        if (rows.length) out.push({ name: `${e.table}.json`, content: rows.slice(0, ROW_LIMIT), cut: rows.length > ROW_LIMIT });
+    }
+    return out;
+}
+
+/** Erase the rows of BY_SUBJECT for these subjects → { table: count }. eraseUsers runs it inside its transaction. */
+async function eraseBySubject(d, subjects) {
+    const erased = {};
+    if (!subjects.length) return erased;
+    for (const e of BY_SUBJECT) {
+        if (!(await columnNames(d, e.table)).includes(e.subject)) continue;
+        const r = await d.prepare(`DELETE FROM ${q(e.table)} WHERE ${q(e.subject)} IN (${subjects.map(() => '?').join(', ')})`).run(...subjects);
+        if (r.changes) erased[e.table] = r.changes;
+    }
+    return erased;
+}
+
 const liveUserOf = async (d, subject) => {
     const r = await d.prepare("SELECT user_id FROM linked_accounts WHERE service = 'network' AND subject_id = ? ORDER BY id LIMIT 1").get(subject);
     return r ? r.user_id : null;
@@ -106,41 +209,67 @@ const liveUserOf = async (d, subject) => {
 
 // ── Export ─────────────────────────────────────────────────────
 
-/** Live's part for one person → network.account-export-part@1 (without the subject). */
-async function exportPart(d, userId) {
-    if (!userId) return { files: [], note: 'No Live account.' };
+// Rows a moderator is on (bans.banned_by, approved_ips.approved_by) also hold the other person's address. Those columns
+// go to the person the row is about (its user_id) and to nobody else: approved_ips has no user_id, so never.
+// (ip_log reaches a person only by its user_id, so it already holds only their own addresses.)
+const ADDRESS_COLS = new Map([['bans', ['ip_address', 'anon_id']], ['approved_ips', ['ip_address']]]);
+function ownAddressOnly(table, row, userId) {
+    const cols = ADDRESS_COLS.get(table);
+    if (!cols || (row.user_id != null && String(row.user_id) === String(userId))) return row;
+    const out = { ...row };
+    for (const c of cols) delete out[c];
+    return out;
+}
+
+/** Live's part for one person → network.account-export-part@1 (without the subject). `subjects`: their Network
+ *  subjects, for the rows that name them by subject (BY_SUBJECT), beside those linked to their Live account. Without
+ *  a Live account (never linked, or the link already gone) the part still carries those rows: they name the subject. */
+async function exportPart(d, userId, { subjects = [] } = {}) {
+    const own = await subjectFiles(d, await subjectsOf(d, userId ? [userId] : [], subjects));
+    if (!userId && !own.length) return { files: [], note: 'No Live account.' };
     const files = [];
     const truncated = [];
     let bytes = 0;
-    const user = await d.prepare('SELECT * FROM users WHERE id = ?').get(userId) || {};
-    const profile = {};
-    for (const [k, v] of Object.entries(user)) if (!SECRET_COL.test(k)) profile[k] = v;
-    files.push({ name: 'profile.json', content: profile });
-    bytes += JSON.stringify(profile).length;
     const other = {};
-    for (const [t, cols] of await personColumns(d)) {
-        if (CHAT_TABLES.has(t)) continue;   // Chat's rows: Chat contributes them to the chat part of the export
-        const keep = (await columnNames(d, t)).filter((c) => !SECRET_COL.test(c));
-        if (!keep.length) continue;
-        const where = cols.map((c) => `${q(c.col)} = ?`).join(' OR ');
-        const rows = await d.prepare(`SELECT ${keep.map(q).join(', ')} FROM ${q(t)} WHERE ${where} ORDER BY ctid DESC LIMIT ${ROW_LIMIT + 1}`).all(...cols.map(() => userId));
-        if (!rows.length) continue;
-        const content = rows.slice(0, ROW_LIMIT);
-        const size = JSON.stringify(content).length;
-        if (bytes + size > PART_BUDGET) { truncated.push(`${t}.json`); continue; }
+    if (userId) {
+        const user = await d.prepare('SELECT * FROM users WHERE id = ?').get(userId) || {};
+        const profile = {};
+        for (const [k, v] of Object.entries(user)) if (!SECRET_COL.test(k)) profile[k] = v;
+        files.push({ name: 'profile.json', content: profile });
+        bytes += JSON.stringify(profile).length;
+        for (const [t, cols] of await personColumns(d)) {
+            if (CHAT_TABLES.has(t)) continue;   // Chat's rows: Chat contributes them to the chat part of the export
+            const keep = (await columnNames(d, t)).filter((c) => !SECRET_COL.test(c));
+            if (!keep.length) continue;
+            const where = cols.map((c) => `${q(c.col)} = ?`).join(' OR ');
+            const rows = await d.prepare(`SELECT ${keep.map(q).join(', ')} FROM ${q(t)} WHERE ${where} ORDER BY ctid DESC LIMIT ${ROW_LIMIT + 1}`).all(...cols.map(() => userId));
+            if (!rows.length) continue;
+            const content = rows.slice(0, ROW_LIMIT).map((r) => ownAddressOnly(t, r, userId));
+            const size = JSON.stringify(content).length;
+            if (bytes + size > PART_BUDGET) { truncated.push(`${t}.json`); continue; }
+            bytes += size;
+            if (rows.length > ROW_LIMIT) truncated.push(`${t}.json`);
+            // At most 64 files per part: the first 60 tables get their own, the rest share other.json.
+            if (files.length < 60) files.push({ name: `${t}.json`.replace(/[^a-z0-9_.-]/g, '_'), content });
+            else other[t] = content;
+        }
+    }
+    for (const f of own) {
+        if (f.content === null) { truncated.push(f.name); continue; }   // the ceiling left no column: left out, never whole
+        const size = JSON.stringify(f.content).length;
+        if (bytes + size > PART_BUDGET) { truncated.push(f.name); continue; }
         bytes += size;
-        if (rows.length > ROW_LIMIT) truncated.push(`${t}.json`);
-        // At most 64 files per part: the first 60 tables get their own, the rest share other.json.
-        if (files.length < 60) files.push({ name: `${t}.json`.replace(/[^a-z0-9_.-]/g, '_'), content });
-        else other[t] = content;
+        if (f.cut) truncated.push(f.name);
+        if (files.length < 60) files.push({ name: f.name, content: f.content });
+        else other[f.name.replace(/\.json$/, '')] = f.content;
     }
     if (Object.keys(other).length) files.push({ name: 'other.json', content: other });
+    if (!userId) return { files, truncated, note: 'No Live account: only the rows that name your OpenVibe account.' };
     return { files, truncated, note: 'Recordings and clips are in the media part, pastes and comments in the community part, chat history in the chat part.' };
 }
 
 // ── Deletion ───────────────────────────────────────────────────
 
-/** Erase Live's rows of these Live users in one transaction → { erased, retained }. */
 /**
  * The person's rows in the sharing system (openvibe-sdk/share; Live owns the share_* tables). Those rows name people by
  * canonical subject in jsonb, which the user_id scan above cannot see, so they are erased here by subject: their
@@ -166,14 +295,61 @@ async function eraseSharing(d, subjects) {
     return n;
 }
 
-async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
+/**
+ * The handles a person held, each with when (ms, NaN = open): their username now and every earlier one in
+ * username_history. Read first in their erase, before its scan clears that history, and it holds their user row until
+ * the erase commits, so a report being written now either waits for the erase or is written before it and found.
+ */
+async function heldHandles(d, uid) {
+    const user = await d.prepare('SELECT username FROM users WHERE id = ? FOR UPDATE').get(uid);
+    const history = await d.prepare('SELECT old_username, changed_at FROM username_history WHERE user_id = ? ORDER BY changed_at, id').all(uid);
+    const ts = (s) => (s ? Date.parse(String(s).replace(' ', 'T') + (String(s).endsWith('Z') ? '' : 'Z')) : NaN);
+    const out = [];
+    let from = NaN;
+    for (const h of history || []) {
+        const to = ts(h.changed_at);
+        if (h.old_username) out.push({ handle: String(h.old_username), from, to });
+        from = to;
+    }
+    if (user && user.username) out.push({ handle: String(user.username), from, to: NaN });
+    return out;
+}
+
+/**
+ * Take one person out of the after-show reports that name them (server/recap/recap.js forgetPerson): the stored JSON
+ * is the streamer's row, so the scan above leaves it. `handles`: heldHandles, read before the scan. → reports changed.
+ */
+async function forgetInRecaps(d, uid, handles) {
+    if (!(await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'stream_recaps'").get())) return 0;
+    const like = (x) => `%${String(x).toLowerCase().replace(/[\\%_]/g, (c) => '\\' + c)}%`;
+    const pats = [like(`"user_id":${Number(uid)}`), ...[...new Set(handles.map((h) => h.handle))].map((h) => like(`"username":${JSON.stringify(h)}`))];
+    const rows = await d.prepare(`SELECT stream_id, json, created_at FROM stream_recaps WHERE ${pats.map(() => "lower(json) LIKE ? ESCAPE '\\'").join(' OR ')}`).all(...pats);
+    const { forgetPerson } = require('../recap/recap');
+    let n = 0;
+    for (const row of rows) {
+        let r;
+        try { r = JSON.parse(row.json); } catch { continue; }
+        if (!forgetPerson(r, { userId: uid, handles, madeAt: row.created_at })) continue;
+        await d.prepare('UPDATE stream_recaps SET json = ? WHERE stream_id = ?').run(JSON.stringify(r), row.stream_id);
+        n++;
+    }
+    return n;
+}
+
+/**
+ * Erase Live's rows of these Live users, and the BY_SUBJECT rows of `subjects`, in one transaction → { erased, retained }.
+ * One transaction because the subjects come from the linked accounts this erase removes: erased apart, a failure in
+ * between would leave a redelivery that can no longer find them.
+ */
+async function eraseUsers(d, userIds, { now = new Date().toISOString(), subjects = [] } = {}) {
     const erased = {};
     const retained = {};
     const bump = (o, k, n) => { if (n) o[k] = (o[k] || 0) + n; };
     const cols = await personColumns(d);
     const usersCols = await columnNames(d, 'users');
-    await d.tx(async () => {
+    await d.tx(async (tx) => {
         for (const uid of userIds) {
+            const handles = await heldHandles(d, uid);
             for (const [t, list] of cols) {
                 const where = list.map((c) => `${q(c.col)} = ?`).join(' OR ');
                 if (RETAIN.has(t)) { bump(retained, t, (await d.prepare(`SELECT COUNT(*) AS n FROM ${q(t)} WHERE ${where}`).get(...list.map(() => uid))).n); continue; }
@@ -190,13 +366,23 @@ async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
                     bump(erased, t, r.changes);
                 }
             }
+            // Other streamers' after-show reports that name them (top chatter, top tipper): by id, or in a report from
+            // before the ids were kept by a handle they held when it was made, before the tombstone frees it.
+            bump(erased, 'stream_recap_mentions', await forgetInRecaps(d, uid, handles));
             // The tombstone: the kept rows point at nobody; the username is free again.
             const set = { username: `deleted-${uid}`, email: null, password_hash: null, display_name: null, avatar_url: null, bio: null, stream_key: null,
                 profile_color: null, theme_id: null, avatar_paste_id: null, ban_reason: null, deleted_at: now };
             const keys = Object.keys(set).filter((k) => usersCols.includes(k));
-            await d.prepare(`UPDATE users SET ${keys.map((k) => `${q(k)} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => set[k]), uid);
+            // updated_at: the search scan (server/events/search-documents.js) sees the change within minutes.
+            const touch = usersCols.includes('updated_at') ? ', updated_at = ov_now()' : '';
+            await d.prepare(`UPDATE users SET ${keys.map((k) => `${q(k)} = ?`).join(', ')}${touch} WHERE id = ?`).run(...keys.map((k) => set[k]), uid);
             bump(erased, 'accounts', 1);
         }
+        // After the linked accounts went: a reminder set at the same moment either waited for them and is refused, or
+        // was committed first and goes here (schedules.remind locks the subject's link).
+        for (const [t, c] of Object.entries(await eraseBySubject(d, subjects))) bump(erased, t, c);
+        // The tombstone withdraws the person's channel and any warm public page or sitemap naming them.
+        if (userIds.length) tx.afterCommit(() => require('./usernames').invalidateChannels());
     });
     return { erased, retained };
 }
@@ -226,7 +412,7 @@ async function apply(ev, { send = networkCall } = {}) {
         if (!EXPORT_RE.test(String(p.export_id || '')) || !SUBJECT_RE.test(String(p.subject || ''))) return 'ignored:payload';
         const seen = await d.prepare('SELECT sent_at FROM account_data_events WHERE id = ?').get(p.export_id);
         if (seen && seen.sent_at) return 'unchanged';
-        const part = await exportPart(d, await liveUserOf(d, p.subject));
+        const part = await exportPart(d, await liveUserOf(d, p.subject), { subjects: [p.subject] });
         const res = await send(`/internal/account-exports/${p.export_id}/parts`, { subject: p.subject, ...part });
         if (!res) throw new Error('Network unreachable');
         const outcome = res.ok ? 'exported' : (res.status === 409 || res.status === 404 ? 'closed' : null);
@@ -245,7 +431,9 @@ async function apply(ev, { send = networkCall } = {}) {
         if (!rec) {
             const ids = [...new Set((await Promise.all(subjects.map(async (s) => await liveUserOf(d, s)))).filter(Boolean))];
             for (const id of [...ids]) for (const m of (await hasColumn(d, 'users', 'merged_into') ? await d.prepare('SELECT id FROM users WHERE merged_into = ?').all(id) : [])) if (!ids.includes(m.id)) ids.push(m.id);
-            const counts = await eraseUsers(d, ids);
+            // Read before the erase, which takes the linked accounts with it.
+            const linked = await subjectsOf(d, ids, subjects);
+            const counts = await eraseUsers(d, ids, { subjects: linked });
             const sharing = await eraseSharing(d, subjects);
             if (sharing) counts.erased.shares = (counts.erased.shares || 0) + sharing;
             if (await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'subject_projection'").get()) {
@@ -269,4 +457,4 @@ async function apply(ev, { send = networkCall } = {}) {
 
 async function hasColumn(d, table, col) { return (await columnNames(d, table)).includes(col); }
 
-module.exports = { apply, exportPart, eraseUsers, eraseSharing, personColumns, FROZEN, RETAIN };
+module.exports = { apply, exportPart, eraseUsers, eraseSharing, eraseBySubject, personColumns, coverage, FROZEN, RETAIN, BY_SUBJECT };

@@ -39,7 +39,8 @@ function fixture() {
     sessionStorage.setItem('ov_label_prefs', JSON.stringify({
         at: Date.now(), subject: 'viewer', prefs: { language: 'show', spoilers: 'blur', graphic: 'hide' },
     }));
-    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '"' : '';
+    // window.previousRelease: a tab still on the last release's app.js (no data-ov-labels-all) loads this file after a deploy.
+    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '"' + (window.previousRelease ? '' : ' data-ov-labels-all="' + s.label + '"') : '';
     window.api = async url => {
         if (url.includes('/chat')) return { available: true, messages: [] };
         if (url.includes('?not=') && window.nextRequest) return window.nextRequest;
@@ -69,11 +70,17 @@ function fixture() {
             });
         },
     };
+    // The relay: `relay.decode()` is a decoded video frame, `relay.source.socket.readyState = 3` a closed socket.
     window.JSMpeg = { Player: class {
-        constructor(_url, opts) { window.output = this.audioOut = opts.audio && { volume: 1 }; }
+        constructor(url, opts) {
+            Object.assign(this, { url, opts, source: { socket: { readyState: 1 } } });
+            window.output = this.audioOut = opts.audio && { volume: 1 };
+            window.relay = this;
+        }
+        decode() { this.opts.onVideoDecode?.({}, 0); }
         play() {}
         pause() {}
-        destroy() {}
+        destroy() { this.destroyed = true; }
     } };
     const proto = HTMLMediaElement.prototype;
     proto.play = async function () {};
@@ -106,6 +113,8 @@ app.get('/flv-asked', (req, res) => {
     flvWaiters.add(check);
     check();
 });
+// JSMpeg's script request never answers either (a case deletes the page's fake JSMpeg to reach it).
+app.get('/js/jsmpeg.min.js', () => {});
 app.get('/featured.css', (_req, res) => res.sendFile(path.resolve(__dirname, '../public/css/features/featured.css')));
 for (const file of ['ov-labels.js', 'ov-labels.css']) {
     app.get('/' + file, (_req, res) => res.sendFile(path.join(path.dirname(require.resolve('openvibe-shared')), file)));
@@ -130,14 +139,14 @@ async function exercise() {
     const check = (condition, message) => { if (!condition) throw new Error(message); };
     const settle = () => scheduler.yield(); // pending promises and label observers run before the next task
     const playlist = 'https://preview.invalid/live.m3u8';
-    const mount = async (preview = playlist, label = '', native = false, protocol = 'webrtc') => {
+    const mount = async (preview = playlist, label = '', native = false, protocol = 'webrtc', endpoint = { videoPort: 9710, flvUrl: '/api/streams/rtmp-proxy/1.flv' }) => {
         if (sound() === 'Mute') one('.hf-sound').click();
         homeFeatured.stop();
         localStorage.removeItem('ov_home_featured_off');
         window.nextRequest = null;
         window.nativeHls = native;
         Object.defineProperty(document, 'hidden', { configurable: true, value: false });
-        window.stream = { id: 1, username: 'fixture', title: 'Live', protocol, endpoint: { videoPort: 9710, flvUrl: '/api/streams/rtmp-proxy/1.flv' }, preview_url: preview, label };
+        window.stream = { id: 1, username: 'fixture', title: 'Live', protocol, endpoint, preview_url: preview, label };
         homeFeatured.boot(true);
         await settle();
         OVLabels.apply();
@@ -181,12 +190,164 @@ async function exercise() {
             await playable();
         });
     }
-    await run('relay sound', async () => {
-        await mount(null, '', false, 'jsmpeg');
-        check(one('.hf-media canvas') && sound() === 'Unmute' && window.output?.volume === 0, 'relay starts muted');
+    // 12-22 (plan 68): the JSMPEG relay waits for its first decoded frame, and a closed or silent socket falls back to stills.
+    const canvas = () => one('.hf-media canvas');
+    const relayStill = () => check(one('.hf-frame') && !canvas() && !sound(), 'expected still frames with no relay canvas or sound control');
+    const relayPending = () => check(canvas() && getComputedStyle(canvas()).visibility === 'hidden' && !sound(), 'expected a hidden relay canvas with no sound control');
+    const relayPlays = async () => {
+        relay.decode();
+        await settle();
+        check(canvas() && getComputedStyle(canvas()).visibility === 'visible' && !one('.hf-frame'), 'the first frame shows the canvas and drops the still');
+        check(sound() === 'Unmute' && window.output?.volume === 0, 'relay starts muted');
         one('.hf-sound').click();
         check(sound() === 'Mute' && window.output.volume === 1, 'relay Unmute enables audio');
+    };
+    const ticks = async (n, each = () => {}) => {
+        for (let i = 0; i < n; i++) { each(); fire(2000); await settle(); }
+    };
+    await run('relay sound', async () => {
+        await mount(null, '', false, 'jsmpeg');
+        relayPending();
+        check(relay.opts.reconnectInterval === 0, 'JSMpeg does not reopen the socket behind our back');
+        await relayPlays();
     });
+    for (const cause of ['no picture', 'closed socket']) {
+        await run('relay ' + cause + ' before a frame falls back and retries', async () => {
+            await mount(null, '', false, 'jsmpeg');
+            const first = relay;
+            if (cause === 'closed socket') {
+                first.source.socket.readyState = 3;
+                await ticks(1);
+            } else {
+                await ticks(4);
+                relayPending();
+                await ticks(1);
+            }
+            check(first.destroyed, 'the failed relay is released');
+            relayStill();
+            fire(4000);
+            await settle();
+            check(relay !== first && one('.hf-frame'), 'the relay is tried again over the still');
+            relayPending();
+            await relayPlays();
+        });
+        await run('relay ' + cause + ' while playing falls back and retries', async () => {
+            await mount(null, '', false, 'jsmpeg');
+            await relayPlays();
+            const first = relay;
+            await ticks(8, () => first.decode()); // a relay that keeps sending keeps playing
+            check(canvas() && !first.destroyed && sound() === 'Mute', 'a relay that sends frames keeps playing');
+            if (cause === 'closed socket') {
+                first.source.socket.readyState = 3;
+                await ticks(1);
+            } else {
+                await ticks(4);
+                check(canvas() && !first.destroyed, 'under 10 s without a frame is not a failure');
+                await ticks(1);
+            }
+            check(first.destroyed, 'the failed relay is released');
+            relayStill();
+            fire(4000);
+            await settle();
+            check(relay !== first, 'the relay is tried again');
+            await relayPlays();
+        });
+    }
+    // 12-23 (#1754 review): the player script's load is inside the start's 10 s, and its failure is retried over the still.
+    await run('relay script that never arrives falls back and retries', async () => {
+        const fake = window.JSMpeg;
+        delete window.JSMpeg;
+        try {
+            await mount(null, '', false, 'jsmpeg');
+            check(!canvas() && !sound(), 'no relay before its script');
+            fire(10000);
+            await settle();
+            relayStill();
+            window.JSMpeg = fake;
+            fire(4000);
+            await settle();
+            relayPending();
+            await relayPlays();
+        } finally { window.JSMpeg = fake; }
+    });
+    // 12-23 (#1754 review): an endpoint that names no relay (no channel for the stream) is no relay: port 9710 is another's.
+    for (const preview of [null, playlist]) {
+        await run('relay endpoint without a port ' + (preview ? 'plays the preview' : 'shows stills'), async () => {
+            window.relay = null;
+            await mount(preview, '', false, 'jsmpeg', { videoPort: null });
+            check(!window.relay && !canvas(), 'no relay opened on a guessed port');
+            if (preview) await playable();
+            else still();
+        });
+    }
+    // 12-23 (#1754 review): the poll's endpoint is the stream's relay now (a channel made after the card loaded, or made
+    // again on other ports); a retry of the address the card first got opens a dead port or another stream's.
+    for (const from of [null, 9710]) {
+        await run('relay endpoint ' + (from ? 'moved' : 'appeared') + ' on the poll', async () => {
+            await mount(null, '', false, 'jsmpeg', { videoPort: from });
+            const first = window.relay;
+            if (from) await relayPlays();
+            else still();
+            stream.endpoint = { videoPort: 9714, wsUrl: 'ws://relay.invalid:9714' };
+            fire(30000);
+            await settle();
+            check(window.relay !== first && relay.url === 'ws://relay.invalid:9714', 'the relay is opened where the stream is now');
+            check(!first || first.destroyed, 'the old relay is released');
+            relayPending();
+            await relayPlays();
+            fire(30000);
+            await settle();
+            check(canvas() && !relay.destroyed && sound() === 'Mute', 'an unchanged endpoint keeps playing');
+        });
+    }
+    await run('relay paused out of view is not timed out', async () => {
+        await mount(null, '', false, 'jsmpeg');
+        await relayPlays();
+        const first = relay;
+        intersect(false);
+        await settle();
+        await ticks(8);
+        intersect(true);
+        await settle();
+        await ticks(4);
+        check(relay === first && !first.destroyed && canvas() && sound() === 'Mute', 'paused time does not count');
+    });
+    for (const cause of ['Next', 'Hide', 'page exit', 'hidden tab', 'offscreen']) {
+        await run('pending relay ' + cause, async () => {
+            await mount(null, '', false, 'jsmpeg');
+            const pending = relay;
+            if (cause === 'Next') {
+                window.nextRequest = new Promise(() => {});
+                one('.hf-next').click();
+            }
+            if (cause === 'Hide') one('.hf-hide').click();
+            if (cause === 'page exit') document.dispatchEvent(new CustomEvent('ov:page', { detail: { page: 'watch' } }));
+            if (cause === 'hidden tab') {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            if (cause === 'offscreen') intersect(false);
+            await settle();
+            check(pending.destroyed && !canvas(), 'cancel and release the pending relay immediately');
+            pending.decode();
+            await settle();
+            await ticks(5);
+            fire(4000);
+            await settle();
+            check(!canvas() && !sound() && relay === pending, 'a late frame or tick revived a cancelled relay');
+            if (cause === 'hidden tab') {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            if (cause === 'offscreen') intersect(true);
+            if (['hidden tab', 'offscreen'].includes(cause)) {
+                await settle();
+                check(relay !== pending, 'a fresh relay when back in view');
+                relayPending();
+                await relayPlays();
+            }
+        });
+    }
     await run('late playlist and withdrawal', async () => {
         await mount(null);
         still();
@@ -212,6 +373,17 @@ async function exercise() {
         one('.ov-labels-gate').click();
         await settle();
         await playable();
+    });
+    await run('previous release app.js: Show starts the player', async () => {
+        window.previousRelease = true;
+        try {
+            await mount(playlist, 'spoilers');
+            check(one('.hf').getAttribute('data-ov-labels-state') === 'blur', 'Shared blurs it');
+            still();
+            one('.ov-labels-gate').click();
+            await settle();
+            await playable();
+        } finally { window.previousRelease = false; }
     });
     for (const native of [false, true]) {
         const protocol = native ? 'native HLS' : 'hls.js';
@@ -366,6 +538,36 @@ async function exercise() {
         await settle();
         await playable();
     });
+    // 12-22 recheck of #1717: a player paused while the card was away (scrolled off, a hidden tab) resumes at the live
+    // edge, not as far behind live as the pause lasted (flv.js and HLS kept the old position for good).
+    for (const kind of ['FLV', 'hls.js', 'native HLS']) {
+        for (const cause of ['offscreen', 'hidden tab']) {
+            await run(kind + ' resume after ' + cause + ' goes to the live edge', async () => {
+                if (kind === 'FLV') await mount(null, '', false, 'rtmp');
+                else await mount(playlist, '', kind === 'native HLS');
+                const v = video();
+                await frame(v);
+                let at = 10;
+                const ranges = { length: 1, start: () => 0, end: () => 60 };
+                Object.defineProperties(v, {
+                    currentTime: { configurable: true, get: () => at, set: (t) => { at = t; } },
+                    buffered: { configurable: true, value: ranges },
+                    seekable: { configurable: true, value: ranges },
+                });
+                const away = (gone) => {
+                    if (cause === 'offscreen') { intersect(!gone); return; }
+                    Object.defineProperty(document, 'hidden', { configurable: true, value: gone });
+                    document.dispatchEvent(new Event('visibilitychange'));
+                };
+                away(true);
+                await settle();
+                away(false);
+                await settle();
+                check(video() === v && sound() === 'Unmute', 'the same player resumes');
+                check(at > 50 && at < 60, 'resumed ' + (60 - at) + ' s behind live');
+            });
+        }
+    }
     for (const cause of ['Next', 'Hide', 'page exit', 'hidden tab', 'offscreen']) {
         await run('FLV pending ' + cause, async () => {
             await mount(null, '', false, 'rtmp');
@@ -643,7 +845,7 @@ async function exercise() {
             }
         }
         assert.equal(failures.length, 0, [...new Set(failures.map(f => f.slice(f.indexOf(' ') + 1)))].join('\n'));
-        console.log('home-featured-playback-chrome: label, sound, first-frame, fallback, retry, still and cancellation matrix (HLS and FLV) at 390/1280 in Paper/Vibe');
+        console.log('home-featured-playback-chrome: label, sound, first-frame, fallback, retry, still and cancellation matrix (HLS, FLV and JSMPEG relay) at 390/1280 in Paper/Vibe');
     } finally {
         await browser?.close();
         server.closeAllConnections();

@@ -471,6 +471,17 @@
     transition: color var(--ov-dur-2, 0.15s), border-color var(--ov-dur-2, 0.15s);
 }
 .chat-friendly-toggle:hover { color: var(--text-secondary); border-color: color-mix(in srgb, var(--accent, #8b5cf6) 50%, transparent); }
+/* A message automod holds back: only who moderates the room has it on their page (chat.js _chatMarkHeld). */
+.chat-msg.chat-msg-held { background: color-mix(in srgb, var(--danger, #ef4444) 14%, transparent); box-shadow: inset 3px 0 0 var(--danger, #ef4444); border-radius: 8px; padding: 5px 8px 5px 11px; }
+html.chat-hide-held .chat-msg.chat-msg-held { display: none; }
+.chat-settings-panel [data-admin-only][hidden] { display: none !important; }   /* .csp-row's flex wins over [hidden] otherwise */
+.chat-msg.chat-msg-held:hover { background: color-mix(in srgb, var(--danger, #ef4444) 19%, transparent); }
+.chat-held-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 4px 0 2px; font-size: 0.78rem; line-height: 1.3; color: color-mix(in srgb, var(--danger, #ef4444) 55%, var(--text-primary)); }
+.chat-held-bar span { margin-right: auto; }
+.chat-held-bar button { min-height: 28px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--danger, #ef4444) 45%, transparent); border-radius: 999px; background: none; color: var(--text-primary); font: inherit; cursor: pointer; }
+.chat-held-bar button:hover { background: color-mix(in srgb, var(--danger, #ef4444) 20%, transparent); }
+.chat-held-bar button:disabled { opacity: 0.5; cursor: default; }
+@media (pointer: coarse) { .chat-held-bar button { min-height: 44px; padding: 0 14px; } }
 .chat-friendly-show { color: var(--accent-light, #a78bfa); font-weight: 600; }
 
 /* Settings: friendly chat row with an info toggle. */
@@ -479,6 +490,20 @@
 .csp-info-btn { background: none; border: 0; padding: 2px 4px; color: var(--text-muted); cursor: pointer; font-size: 0.85rem; }
 .csp-info-btn:hover, .csp-info-btn[aria-expanded="true"] { color: var(--accent-light, #a78bfa); }
 .csp-info-text { margin: 2px 0 8px; padding: 8px 10px; border-radius: 8px; font-size: .75rem; line-height: 1.45; color: var(--text-secondary); background: color-mix(in srgb, var(--accent, #8b5cf6) 9%, transparent); }
+
+/* Settings: "Your voice" (chat.js _voiceRow): the voice's name, a sample, Change; the picker is the library's. */
+.csp-voice { display: flex; flex-direction: column; gap: 2px; padding: 4px 0 8px; color: var(--text-secondary); }
+.csp-voice-label { font-weight: 600; color: var(--text-primary); }
+.csp-voice-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.csp-voice-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.csp-voice-muted { color: var(--text-muted); }
+.csp-voice-play { flex-shrink: 0; display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 50%; background: var(--bg-input); color: var(--text-primary); cursor: pointer; }
+.csp-voice-play:hover { border-color: var(--accent); }
+.csp-voice-act.csp-voice-act { flex-shrink: 0; min-height: 32px; display: inline-flex; align-items: center; padding: 0 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-input); color: var(--text-primary); text-decoration: none; cursor: pointer; }
+.csp-voice-act.csp-voice-act:hover { border-color: var(--accent); }
+.csp-voice-note { margin: 0; font-size: .75rem; color: var(--text-muted); }
+.csp-voice-note:empty { display: none; }
+@media (pointer: coarse) { .csp-voice-play { width: 44px; height: 44px; } .csp-voice-act.csp-voice-act { min-height: 44px; padding: 0 14px; } }
 
 /* Spoilers (||text|| or /spoiler): hidden until clicked; emotes and links inside stay hidden too. */
 .chat-spoiler {

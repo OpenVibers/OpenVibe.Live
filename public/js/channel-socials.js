@@ -107,7 +107,8 @@
             if (card.dataset.loaded) return;
             card.dataset.loaded = '1';
             const i = card.dataset.i;
-            fetch(`/api/social/preview/${encodeURIComponent(username)}/${i}`, { headers: { Accept: 'application/json' } })
+            card._ovPreview = `/api/social/preview/${encodeURIComponent(username)}/${i}`;
+            fetch(card._ovPreview, { headers: { Accept: 'application/json' } })
                 .then((r) => (r.ok ? r.json() : null)).then((p) => fill(card, links[i], p)).catch(() => {});
         };
         const all = host.querySelectorAll('.ch-social-card');
@@ -118,18 +119,131 @@
         } else all.forEach(load);
     }
 
+    // Compact About links use the very same public previews and original server link indices.
+    // Never use the OpenVibe profile link as an elsewhere card, never fetch a hidden/removed profile.
+    function compact(host, shelf, links, username, since) {
+        if (!host || !shelf) return;
+        host._ovIo?.disconnect();
+        host.replaceChildren(); shelf.replaceChildren(); host.hidden = shelf.hidden = true;
+        const el = (tag, cls, text) => {
+            const n = document.createElement(tag);
+            if (cls) n.className = cls;
+            if (text != null) n.textContent = String(text);
+            return n;
+        };
+        const url = value => {
+            try { const u = new URL(value); return /^(https?):$/.test(u.protocol) ? u.href : null; } catch { return null; }
+        };
+        const seen = new Set(), pending = [];
+        const row = el('div','ch-elsewhere-row');
+        let own = null;
+        for (const [i, link] of (links || []).entries()) {
+            const href = url(link.url);
+            if (!href) continue;
+            if (link.kind === 'openvibe') { if (!own) own = { i, link, href }; continue; }
+            const key = href.replace(/\/$/, '');
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const a = el('a','ch-elsewhere-link');
+            a.href = href; a.target = '_blank'; a.rel = 'noopener me'; a.title = link.name + ' · ' + label(link);
+            const icon = el('i', link.icon || 'fa-solid fa-link'); icon.setAttribute('aria-hidden','true');
+            icon.style.color = link.color || '';
+            const title = el('span','ch-elsewhere-name', `${link.name || 'Link'} · ${label(link)}`);
+            const metric = el('span','ch-elsewhere-count'); metric.hidden = true;
+            a.append(icon, title, metric); row.append(a);
+            pending.push({ i, node: a, fill: p => {
+                // Provider previews may include prose. Only an explicit positive count gets a compact metric.
+                const match = String(p.subtitle || '').split(' · ').map(x => /^(\d[\d,]*)(?:\+)?\s+(followers?|subscribers?|posts?|repositories|videos?)$/i.exec(x.trim())).find(x => x && Number(x[1].replace(/,/g,'')) > 0);
+                if (match) { metric.textContent = match[0]; metric.hidden = false; }
+            } });
+        }
+        if (row.children.length) { host.hidden = false; host.append(el('h3','ch-socials-head ch-sub-h','Where else'), row); }
+        if (own) {
+            // Reserve no blank block while the collection is unknown. The hidden trigger is the existing About area.
+            const target = host.hidden ? shelf.parentElement : host;
+            pending.push({ i: own.i, node: target, fill: p => {
+                const chips = Array.isArray(p.chips) ? p.chips : [];
+                const member = chips.find(x => /^since \d{4}$/.test(String(x)));
+                if (member && since) since.textContent = 'On OpenVibe ' + member;
+                const count = chips.find(x => /^\d[\d,]*\+? items?$/.test(String(x)) && Number(String(x).replace(/[^\d]/g,'')) > 0);
+                const rarity = { common:0, uncommon:1, rare:2, epic:3, legendary:4 };
+                const tiles = (Array.isArray(p.tiles) ? p.tiles : []).filter(t => t && t.name).slice().sort((a,b) => (rarity[b.rarity] || 0) - (rarity[a.rarity] || 0)).slice(0,12);
+                if (!count && !tiles.length) return;
+                const heading = el('h3','ch-socials-head ch-sub-h','What they collected');
+                const strip = el('div','ch-collection-strip');
+                for (const t of tiles) {
+                    const tip = [t.name, [t.rarity, t.kind].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
+                    const a = el('a','ch-social-tile'); a.href = url(t.url) || own.href; a.target='_blank'; a.rel='noopener';
+                    a.dataset.rarity = Object.hasOwn(rarity, t.rarity) ? t.rarity : 'common'; a.title=tip; a.dataset.ovTip=tip; a.setAttribute('aria-label',tip);
+                    if (url(t.image)) {
+                        const img=el('img'); img.alt=''; img.loading='lazy';
+                        img.src = /^https:\/\/openvibe\.media\/o\//.test(t.image) ? t.image + '?w=96&fmt=webp' : t.image;
+                        a.append(img);
+                    } else a.append(el('span','ch-social-tile-emoji',t.emoji || '◇'));
+                    strip.append(a);
+                }
+                const all=el('a','ch-collection-all ch-ib',count || 'Collection');
+                all.href=url(p.more && p.more.url)||own.href; all.target='_blank'; all.rel='noopener'; all.title='Their whole collection';
+                shelf.replaceChildren(heading,strip,all); shelf.hidden=false;
+            }});
+        }
+        const byNode = new Map();
+        for (const p of pending) {
+            if (!p.node) continue;
+            const entries = byNode.get(p.node) || []; entries.push(p); byNode.set(p.node,entries);
+        }
+        const load = node => {
+            for (const p of byNode.get(node) || []) {
+                // Existing preview endpoint checks that the visible link still belongs to this channel.
+                fetch(`/api/social/preview/${encodeURIComponent(username)}/${p.i}`, { headers:{Accept:'application/json'} })
+                    .then(r=>r.ok?r.json():null).then(data=>{ if (data && !data.error && !data.disabled && host.isConnected) p.fill(data); }).catch(()=>{});
+            }
+            byNode.delete(node);
+        };
+        if ('IntersectionObserver' in window) {
+            const io=host._ovIo=new IntersectionObserver(entries=>{ for (const e of entries) if(e.isIntersecting){io.unobserve(e.target);load(e.target);} },{rootMargin:'300px'});
+            for (const node of byNode.keys()) io.observe(node);
+        } else for (const node of byNode.keys()) load(node);
+    }
+
+    // A live card whose cover is missing, or failed to load, asks for its preview again while it stays on the page (review,
+    // 12-21): a restream Kick has not snapshotted gets OpenVibe's own live frame once the restream is up. 30 s (the
+    // preview's cache for such a card), then longer, at most every 5 minutes; nothing while the tab is hidden.
+    const RECOVER_MS = [30000, 60000, 120000, 300000];
+    function recover(card, link) {
+        if (card._ovRecover || !card._ovPreview) return;
+        const n = card._ovRecoverN || 0;
+        card._ovRecover = setTimeout(function ovRecoverCover() {
+            card._ovRecover = null;
+            if (!card.isConnected) return;
+            if (document.hidden) { recover(card, link); return; }
+            card._ovRecoverN = n + 1;
+            fetch(card._ovPreview, { headers: { Accept: 'application/json' }, cache: 'no-cache' })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((p) => { if (!card.isConnected) return; if (p) fill(card, link, p); else recover(card, link); })
+                .catch(() => { if (card.isConnected) recover(card, link); });
+        }, RECOVER_MS[Math.min(n, RECOVER_MS.length - 1)]);
+    }
+
     function fill(card, link, p) {
         if (!p || p.error || p.disabled) return;
         const body = card.querySelector('.ch-social-body');
         const bits = [];
-        if (p.live && p.live.live) {
-            card.querySelector('.ch-social-live').hidden = false;
-            card.classList.add('is-live');
-            if (p.live.thumbnail) bits.push(`<a class="ch-social-livethumb" href="${escH(link.url)}" target="_blank" rel="noopener"><img src="${escH(p.live.thumbnail)}" alt="" loading="lazy">${p.live.viewers != null ? `<span><i class="fa-solid fa-eye"></i> ${escH(Number(p.live.viewers).toLocaleString())}</span>` : ''}</a>`);
+        const live = !!(p.live && p.live.live);
+        // The LIVE badge follows the latest answer: a card that asked again may hear the stream ended.
+        const badge = card.querySelector('.ch-social-live');
+        if (badge) badge.hidden = !live;
+        card.classList.toggle('is-live', live);
+        // The viewer count stands on its own line when there is no cover, so a missing or failed picture never takes
+        // the count with it (review, 12-21); over a cover it sits in the picture's corner.
+        const count = live && p.live.viewers != null ? `<span class="ch-social-livecount"><i class="fa-solid fa-eye" aria-hidden="true"></i> ${escH(Number(p.live.viewers).toLocaleString())}</span>` : '';
+        if (live) {
+            if (p.live.thumbnail) bits.push(`<a class="ch-social-livethumb" href="${escH(link.url)}" target="_blank" rel="noopener"><img src="${escH(p.live.thumbnail)}" alt="" loading="lazy">${count}</a>`);
+            else if (count) bits.push(`<p class="ch-social-livemeta">${count}</p>`);
             if (p.live.title) bits.push(`<p class="ch-social-livetitle">${escH(p.live.title)}</p>`);
         }
         // OpenVibe's card (12-15): the person's picture takes the icon's place, the counts sit by their name as chips, and
-        // what they wear is an inventory grid; no line under the header that only says it again.
+        // their inventory is a grid; no line under the header that only says it again.
         if (link.kind === 'openvibe' && (p.image || (p.chips || []).length || (p.tiles || []).length)) {
             const ico = card.querySelector('.ch-social-ico');
             if (ico && p.image) { ico.classList.add('has-face'); ico.innerHTML = `<img src="${escH(p.image)}" alt="" loading="lazy">`; }
@@ -137,11 +251,11 @@
             if (id && (p.chips || []).length && !id.querySelector('.ch-social-chips')) id.insertAdjacentHTML('beforeend', `<span class="ch-social-chips">${p.chips.map((c) => `<span>${escH(c)}</span>`).join('')}</span>`);
             const tiles = (p.tiles || []).map((t) => {
                 const tip = `${t.name}${t.kind ? ` · ${t.rarity.charAt(0).toUpperCase() + t.rarity.slice(1)} ${t.kind.toLowerCase()}` : ''}`;
-                const pic = t.image ? `<img src="${escH(/^https:\/\/openvibe\.media\/o\//.test(t.image) ? `${t.image}?w=96&fmt=webp` : t.image)}" alt="" loading="lazy">` : `<i class="fa-solid fa-gem" aria-hidden="true"></i>`;
+                const pic = t.image ? `<img src="${escH(/^https:\/\/openvibe\.media\/o\//.test(t.image) ? `${t.image}?w=96&fmt=webp` : t.image)}" alt="" loading="lazy">` : (t.emoji ? `<span class="ch-social-tile-emoji" aria-hidden="true">${escH(t.emoji)}</span>` : `<i class="fa-solid fa-gem" aria-hidden="true"></i>`);
                 return `<a class="ch-social-tile" data-rarity="${escH(t.rarity)}" href="${escH(t.url || link.url)}" target="_blank" rel="noopener" title="${escH(tip)}" aria-label="${escH(tip)}" data-ov-tip="${escH(tip)}">${pic}</a>`;
             });
-            if (p.more && p.more.count) tiles.push(`<a class="ch-social-tile is-more" href="${escH(p.more.url || link.url)}" target="_blank" rel="noopener" title="Their whole inventory">+${escH(String(p.more.count))}</a>`);
-            if (tiles.length) bits.push(`<div class="ch-social-tiles" role="list" aria-label="What they wear">${tiles.join('')}</div>`);
+            if (p.more && p.more.count) tiles.push(`<a class="ch-social-tile is-more" href="${escH(p.more.url || link.url)}" target="_blank" rel="noopener" title="Their whole inventory">+${escH(String(p.more.count))}${p.more.plus ? '+' : ''}</a>`);
+            if (tiles.length) bits.push(`<div class="ch-social-tiles" role="list" aria-label="Their inventory">${tiles.join('')}</div>`);
         } else if ((p.title && p.title.trim().toLowerCase() !== String(link.name || '').trim().toLowerCase() && p.title.trim().replace(/^@/, '').toLowerCase() !== String(link.handle || '').replace(/^@/, '').toLowerCase()) || p.subtitle) {
             bits.push(`<div class="ch-social-meta">${p.image && !(p.live && p.live.live) ? `<img class="ch-social-avatar" src="${escH(p.image)}" alt="" loading="lazy">` : ''}<div>${p.title ? `<b>${escH(p.title)}</b>` : ''}${p.subtitle ? `<small>${escH(p.subtitle)}</small>` : ''}</div></div>`);
         }
@@ -150,6 +264,19 @@
         }
         if (p.embed) bits.push(`<button type="button" class="btn btn-sm btn-outline ch-social-embed-btn"><i class="fa-brands fa-x-twitter"></i> Show recent posts</button>`);
         body.innerHTML = bits.join('');
+        // A live cover that does not load (an ended stream's frame answers 404, never an archive picture) must not sit
+        // on screen as a broken image: the picture goes, the count takes its own line, LIVE and the title stay, and the
+        // card asks again for a cover (review, 12-20 and 12-21).
+        const liveImg = body.querySelector('.ch-social-livethumb img');
+        if (liveImg) {
+            liveImg.addEventListener('load', () => { card._ovRecoverN = 0; }, { once: true });
+            liveImg.addEventListener('error', () => {
+                const tile = liveImg.closest('.ch-social-livethumb');
+                if (!tile || !tile.isConnected) return;
+                if (count) { const line = document.createElement('p'); line.className = 'ch-social-livemeta'; line.innerHTML = count; tile.replaceWith(line); } else tile.remove();
+                recover(card, link);
+            }, { once: true });
+        } else if (live) recover(card, link);
         const btn = body.querySelector('.ch-social-embed-btn');
         if (btn) btn.addEventListener('click', () => {
             const f = document.createElement('iframe');
@@ -228,5 +355,5 @@
     }
     function reset() { _state = null; }
 
-    window.ChannelSocials = { pills, cards, editor, payload, reset };
+    window.ChannelSocials = { pills, cards, compact, editor, payload, reset };
 })();

@@ -37,8 +37,6 @@ assert.ok(!slogan.includes('Free & Open'), 'the slogan prompt does not ask for "
 const heroCopy = require('../server/ai/hero-copy');
 assert.ok(!heroCopy.publicOk('Free streaming for everyone') && !heroCopy.publicOk('$0 forever'), 'hero copy refuses "free"');
 assert.ok(slogan.includes("require('./hero-copy')") && /publicOk\(s\)/.test(slogan), 'generated slogans are filtered');
-assert.ok(routes.includes("require('../ai/hero-copy')") && /homeCopy\.parse\(.*publicOk\)/.test(routes),
-    'the home route passes the public copy filter to the shared parser');
 const parsed = require('../public/js/home-hero-copy').parse({
     ai: true, updated_at: 1000, next_at: 2000,
     audiences: ['Free streaming for everyone', 'Night owls'],

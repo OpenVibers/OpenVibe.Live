@@ -106,14 +106,18 @@ function verifySnapshot(raw, objectId, publicBase = media.MEDIA_PUBLIC_URL) {
 async function readPolicy(id) {
     const row = await db.get(`SELECT s.id, s.user_id, s.protocol, s.managed_stream_id,
                c.vod_recording_enabled, c.force_vod_recording_disabled, c.default_vod_visibility,
-               m.id AS slot_id, m.slot_vod_recording_enabled, m.default_vod_visibility AS slot_visibility
+               m.id AS slot_id, m.slot_vod_recording_enabled, m.default_vod_visibility AS slot_visibility,
+               m.kind AS slot_kind, a.visibility AS agent_visibility
         FROM streams s JOIN channels c ON c.user_id = s.user_id
         LEFT JOIN managed_streams m ON m.id = s.managed_stream_id AND m.user_id = s.user_id
+        LEFT JOIN agent_streams a ON a.managed_stream_id = m.id
         WHERE s.id = ?`, [id]);
     if (!row || !INPUTS.has(row.protocol) || Number(row.vod_recording_enabled) !== 1 ||
         row.force_vod_recording_disabled == null || Number(row.force_vod_recording_disabled) !== 0 ||
         (row.managed_stream_id != null && (!row.slot_id || Number(row.slot_vod_recording_enabled) !== 1))) return null;
-    const visibility = row.slot_visibility ?? row.default_vod_visibility;
+    // An agent stream that is not public records private, as db.resolveStreamVodVisibility decides (plan 319).
+    const visibility = row.slot_kind === 'agent' && row.agent_visibility !== 'public' ? 'private'
+        : row.slot_visibility ?? row.default_vod_visibility;
     return VISIBILITY.has(visibility) ? { user_id: row.user_id, stream_id: id, visibility } : null;
 }
 

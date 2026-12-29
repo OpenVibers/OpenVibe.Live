@@ -9,8 +9,12 @@
 // here: /vod/:id, /clip/:id and /p/:slug 301 to OpenVibe.Video and OpenVibe.Community (mounted before this).
 // The docs (/docs/<name>.md) are their own Markdown files, served by server/docs/routes.js sendTwin.
 const pages = require('./seo/pages');
+const { setRobotsHeader } = require('./web/robots-header');
 
 const HANDED_OVER_RE = /^\/(?:vod|clip|p)\//;
+// A page whose one read hung or failed (pages._pageMeta's `unavailable`, OPS-06) has no twin yet: its twin is a 503 to
+// ask again soon, never a 200 "could not load" kept 300 s, and never the "Not found" that drops it from an index.
+const UNAVAILABLE = Symbol('twin unavailable');
 
 function createAgentPages(parseQuery = require('express')().get('query parser fn')) {
     async function renderPublicPage(path, { query } = {}) {
@@ -26,8 +30,11 @@ function createAgentPages(parseQuery = require('express')().get('query parser fn
         const page = pages._pageParam(p, params);
         const meta = await pages._pageMeta(p, { page, query: rundown ? params : null });
         if (!meta) return null;
-        const html = pages.render(meta, p);
-        return html ? { html, title: meta.title, updated: null } : null;
+        if (meta.unavailable) throw Object.assign(new Error('page read unavailable'), { [UNAVAILABLE]: { meta, path: p } });
+        // A channel or stream report whose owner said no to AI training: the twin says ai-train=no (as its page does).
+        const train = pages._train(meta);
+        const html = pages.render(train === undefined ? meta : { ...meta, train }, p);
+        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train }) } : null;
     }
 
     return { renderPublicPage };
@@ -38,22 +45,49 @@ function mount(app) {
     app.use((req, res, next) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') return next();
         const url = new URL(req.url, 'https://agent.invalid');
-        if (!/^\/rundown\/*(?:\.md)?$/.test(url.pathname)) return next();
+        if (!/^\/rundown(?:\.md|\/[^]*)?$/.test(url.pathname)) return next();
         url.searchParams.delete('format');
-        if (pages._pageParam('/rundown', parseQuery(url.searchParams.toString())) === 1) {
-            // Shared sets max-age immediately before ending both named and negotiated responses.
-            // Apply Live's first-page policy when headers go out, including HEAD and 304.
-            const writeHead = res.writeHead;
-            res.writeHead = function (...args) {
-                this.setHeader('Cache-Control', 'no-store');
-                return writeHead.apply(this, args);
-            };
-        }
+        const first = /^\/rundown\/*(?:\.md)?$/.test(url.pathname) && pages._pageParam('/rundown', parseQuery(url.searchParams.toString())) === 1;
+        // Shared sets max-age immediately before ending both named and negotiated responses.
+        // Apply Live's policy when headers go out, including HEAD and 304: the first page is never kept, and no
+        // Rundown twin is kept by a shared cache (Shared names a twin public): a hide, an opt-out or a stricter
+        // audience withdraws its words at once, and only this server can follow that (as server/seo/pages.js).
+        const writeHead = res.writeHead;
+        res.writeHead = function (...args) {
+            if (first) this.setHeader('Cache-Control', 'no-store');
+            else {
+                const cc = String(this.getHeader('Cache-Control') || '');
+                if (/\bpublic\b/i.test(cc)) this.setHeader('Cache-Control', cc.replace(/\bpublic\b/i, 'private'));
+            }
+            return writeHead.apply(this, args);
+        };
         next();
     });
     require('openvibe-shared/agent-layer').mount(app, {
         descriptor: require('./agent-descriptor'),
         render: createAgentPages(parseQuery).renderPublicPage,
+    });
+    // A page whose read did not answer reaches here through the agent layer's next(error), its twin and a HEAD of the
+    // page alike: a channel whose account the database did not answer in time (pages.ChannelAccountTimeout), or a
+    // Rundown or after-show page whose one read hung or failed (UNAVAILABLE). Each gets a 503, not a 500, and one
+    // Markdown answer for every twin.
+    app.use((err, req, res, next) => {
+        const channel = err instanceof pages.ChannelAccountTimeout;
+        if (!err || !(channel || err[UNAVAILABLE]) || res.headersSent) return next(err);
+        const url = new URL(req.originalUrl || req.url, 'https://agent.invalid');
+        const twin = url.pathname.endsWith('.md') || url.searchParams.get('format') === 'markdown' || req.accepts(['html', 'text/markdown']) === 'text/markdown';
+        if (channel && !twin) return pages.sendChannelUnavailable(req, res, req.path).catch(next);
+        res.status(503).set({ 'Retry-After': '30', 'Cache-Control': 'no-store', Vary: 'Accept' });
+        // The layer renders the HTML page too when the SEO middleware passed it on (every HEAD does): that one stays the
+        // HTML page, with the headers its GET has (text/html, X-Robots-Tag), not a Markdown answer.
+        const html = twin || channel ? null : pages.render(err[UNAVAILABLE].meta, err[UNAVAILABLE].path);
+        if (html) {
+            setRobotsHeader(res, html);
+            res.set('Content-Type', 'text/html; charset=utf-8');
+            return res.end(req.method === 'HEAD' ? undefined : html);
+        }
+        res.set('Content-Type', 'text/markdown; charset=utf-8');
+        return res.end(req.method === 'HEAD' ? undefined : '# Try again in a moment\n\nThis page could not be loaded just now.\n');
     });
 }
 

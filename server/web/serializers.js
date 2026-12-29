@@ -18,6 +18,8 @@ const { isMessage: isAiViewerMessage } = require('openvibe-shared/chat-ai-mark')
 const ALWAYS_SECRET = [
     'stream_key', 'managed_stream_key', 'password_hash', 'token', 'access_token', 'refresh_token',
     'api_token', 'byo_key', 'token_valid_after', 'key_hash', 'secret', 'webhook_secret',
+    // When a slot's key was last set: in public it would point at the slots still holding a key exposed until 2026-09-17.
+    'stream_key_set_at',
 ];
 
 function omit(row, keys) {

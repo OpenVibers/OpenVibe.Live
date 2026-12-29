@@ -51,8 +51,11 @@ async function routeCases() {
     let upstream = { available: true, messages: lines };
     let reads = 0;
     db.getStreamById = async () => { if (stream instanceof Error) throw stream; return stream; };
+    let unlistedNow = false;
     db.getChannelByUserId = async () => channel;
-    chat.recent = async () => { reads++; return upstream; };
+    db.isStreamUnlisted = async () => unlistedNow;
+    let onRead = null;
+    chat.recent = async () => { reads++; if (onRead) onRead(); return upstream; };
     const router = require('../server/home/routes');
     const mounted = router.stack.find((layer) => layer.route?.path === '/featured/chat' && layer.route.methods.get);
     const handler = mounted.route.stack.at(-1).handle;
@@ -75,6 +78,19 @@ async function routeCases() {
     stream = null;
     assert.deepStrictEqual(await request(), { stream_id: 9, live: false, messages: [] });
     assert.equal(reads, 2);
+    // An unlisted live stream, asked for by its number with no sign-in: offline, and Chat's history is never read.
+    upstream = { available: true, messages: lines };
+    stream = { id: 9, user_id: 8, is_live: 1, is_nsfw: 0, unlisted: true };
+    assert.deepStrictEqual(await request(), { stream_id: 9, live: false, messages: [] }, 'an unlisted stream reads as offline');
+    assert.equal(reads, 2, 'an unlisted stream never reaches Chat');
+    // Made unlisted while Chat was answering: the lines Chat sent are not passed on.
+    stream = { id: 9, user_id: 8, is_live: 1, is_nsfw: 0, unlisted: false };
+    onRead = () => { unlistedNow = true; };
+    assert.deepStrictEqual(await request(), { stream_id: 9, live: false, messages: [] }, 'made unlisted during the read');
+    // A listed live stream still gets its preview lines.
+    onRead = null; unlistedNow = false;
+    assert.deepStrictEqual(await request(), response({ messages: lines }), 'a listed stream keeps its preview');
+    assert.equal(reads, 4);
 }
 
 function contrast(a, b) {

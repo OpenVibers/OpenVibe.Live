@@ -128,8 +128,11 @@ Restreams to Twitch, YouTube and the like get the screen only. Choose **Drawn in
 camera into the picture as before, so restreams show it too.
 
 API: `GET`/`PUT /api/streams/managed/:id/pips` (`{ pips: [{ source_msid, x, y, w, muted }] }`, fractions of the
-player), `GET /api/streams/pip-sources?username=` (a streamer's slots), and `GET /api/streams/:id/pips` (a live
-stream's PIPs now). The stream objects carry `pip_overlays`.
+player), `GET /api/streams/pip-sources?username=` (a streamer's slots; another streamer's unlisted slots are not
+among them, cannot be picked by number, and one picked before it was unlisted no longer shows), and
+`GET /api/streams/:id/pips` (a live stream's PIPs now; for a named unlisted slot's stream, like `/:id/health`,
+`/:id/history`, `GET /api/streams/:id` and `/channel/:username/resolve/:ref`, only by `?slot=<its name>`, or for its
+streamer and staff). The stream objects carry `pip_overlays`.
 
 ### Viewer counts across platforms
 A live stream's viewers are counted wherever it goes out (`server/streaming/viewer-places.js`): OpenVibe itself (the
@@ -156,6 +159,18 @@ The broadcast page includes an embedded chat sidebar with:
   stays under 30% of its target bitrate for about 18 seconds, a warning and a lower beep, once until it recovers
 - Automatic reconnection with exponential backoff (3s → 30s max)
 - Connection status indicator (protocol name when connected, status when not)
+
+**One page holds a stream.** A stream open in two studio pages (you left the browser and came back in another tab, or
+opened the studio on a second device) is sent by one of them: the newest thing you did decides which. Go live, Resume
+and Continue here take the stream over, and the other page stops: it lets go of its camera and microphone (on an
+iPhone only one page can hold them), says "Your stream goes on in another window" and offers Continue here, which takes
+it back with a fresh camera. The stream itself goes on and its viewers see no cut. A page that only reconnects by
+itself (after the background, a lost network) never takes the stream from a page that is still there: the server
+refuses it with close code 4011 (4010 tells a page that another page pressed in), and it stops the same way; if the
+other page is gone (closed, or silent past the 30 s ping), it takes the stream back as before. The same page connecting
+again (a network change) replaces itself. Should two pages still take the stream from each other more than 4 times in
+30 s, the server keeps the page last pressed in and logs one line. On a media plane (docs/media-plane.md) the send
+transport's key stays with the page it was given to.
 
 ### RTMP Preview
 When using RTMP, the page shows your stream's live thumbnail (`/api/thumbnails/stream-<id>-live.jpg`),

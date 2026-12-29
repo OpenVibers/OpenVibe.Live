@@ -29,6 +29,9 @@
 //   (9) "one column" means the page around the card too: at 1180x540 Audio and OBS had the folds in a second column;
 //  (10) the camera turned off again goes back to one column; and two controls: a phone held upright (390x844) and a
 //       desktop window (1280x800) keep their layouts, the upright phone's bar coming back after the keyboard too.
+// 12-22 recheck:
+//  (11) a Stream health card, the Active Streams tabs or a guest's sign-in card at the top: Streamer setup covers none of
+//       them (it was laid over their top right corner) and takes its press.
 //   node test/studio-landscape-chrome.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -73,7 +76,7 @@ function lift(name) {
     return workspace.slice(m.index, end);
 }
 const lifted = ['_GL_SOURCES', '_WS_BROWSER_MODES', '_glSourceOf', '_glSourceHTML', '_glAppPickHTML', '_glMethodIcon', '_wsMethodLabel',
-    '_wsRenderSidebar', '_glPreviewHTML', '_glPreviewSync', '_glPreviewFit', '_GL_TYPING_FIELD', '_glKeyboardSync', '_glPreviewFitWatch'].map(lift).join('\n');
+    '_wsRenderSidebar', '_glPreviewHTML', '_glPreviewSync', '_glPreviewFit', '_glPreviewSize', '_glPreviewLift', '_GL_TYPING_FIELD', '_glKeyboardSync', '_glPreviewFitWatch'].map(lift).join('\n');
 
 // The studio's card around those parts, as _wsRenderPanel draws it (the device rows, the Go Live bar, the folds).
 const studio = `
@@ -416,6 +419,35 @@ const between = (m, t) => assert.ok(m.pvHidden ? m.preview.h < 48 : m.preview.t 
                 }
             }
             await p.evaluate("OVStreamHealthEvents.renderSummary(document.getElementById('bc-stream-health'), null)");
+
+            // (11) 12-22 recheck: Streamer setup is laid over the slot row only. A Stream health card (after any stream), the
+            // Active Streams and My Streams tabs (a stream live) or a guest's sign-in card at the top: it covered their top
+            // right corner (the My Streams tab, the health card's head). It takes its own row above them, and its press.
+            const overlap = (a, b) => a && b && b.w > 0 && a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b;
+            const box = (s) => `(() => { const e = document.querySelector(${JSON.stringify(s)}); if (!e) return null; const b = e.getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom, w: b.width }; })()`;
+            for (const [label, on, what, off] of [
+                ['a Stream health card', "OVStreamHealthEvents.renderSummary(document.getElementById('bc-stream-health'), { has_data: true, lines: ['Sent 1080p at 30 fps the whole time'], tip: 'Wi-Fi holds a steadier picture.' })",
+                    '#bc-stream-health .bc-health-card', "OVStreamHealthEvents.renderSummary(document.getElementById('bc-stream-health'), null)"],
+                ['the Active Streams tabs', "document.getElementById('bc-top-tabs').style.display = 'flex'; document.querySelector('.bc-top-tab[data-bctab=\"active\"]').style.display = ''",
+                    '#bc-top-tabs', "document.getElementById('bc-top-tabs').style.display = 'none'"],
+                ['a guest', "document.getElementById('bc-signin-gate').hidden = false; document.getElementById('bc-stream-manager').classList.add('bc-guest')",
+                    '#bc-signin-gate', "document.getElementById('bc-signin-gate').hidden = true; document.getElementById('bc-stream-manager').classList.remove('bc-guest')"],
+            ]) {
+                const t = `${tag} with ${label}`;
+                await p.evaluate(`slots(['Walking around town']); window._glCameraAllowed = true; card('browser', 'camera'); ${on}; toTop()`);
+                await frames(p);
+                const setup = await p.evaluate(box('#bc-stream-manager > h1 .glw-open-btn'));
+                const top = await p.evaluate(box(what));
+                assert.ok(setup && setup.w > 0 && top && top.w > 0, `${t}: both are on screen`);
+                assert.ok(!overlap(setup, top), `${t}: Streamer setup covers nothing (${Math.round(setup.t)}-${Math.round(setup.b)} over ${Math.round(top.t)}-${Math.round(top.b)})`);
+                assert.deepStrictEqual(await press(p, '#bc-stream-manager > h1 .glw-open-btn'), ['setup'], `${t}: Streamer setup takes its press`);
+                if (label !== 'a guest') between(await p.evaluate(measure), t);
+                await p.evaluate(`${off}; toTop()`);
+                await frames(p);
+                const back = await p.evaluate(measure);
+                assert.ok(back.h1pos === 'absolute', `${t} gone: Streamer setup is back over the slot row`);
+                fitted(back, `${t} gone`);
+            }
 
             // (3) Audio before and after the microphone is allowed, and an OBS slot: one column, the bar stays
             await p.evaluate("window._glCameraAllowed = false; card('browser', 'mic_only'); toTop()");

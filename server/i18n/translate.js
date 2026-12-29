@@ -292,6 +292,9 @@ async function translateMany(texts, { to = 'en', context = 'chat', froms = null,
     const key = _batchKey(to, context, perLineFallback, need);
     let job = _batchInflight.get(key);
     if (!job) {
+        // A batch the model answered, even with "nothing to translate", is not a failure: only one that got no
+        // answer at all (model down, refused, shed) pauses the language.
+        let answered = false;
         const run = async () => {
             const results = new Map();
             // One model call per group whose joined text stays under the translate() input cap (1200 chars).
@@ -309,15 +312,20 @@ async function translateMany(texts, { to = 'en', context = 'chat', froms = null,
                 let lines = [];
                 try { lines = await translateLines(g.map((n) => n.t), { from, to, context, perLineFallback }); } catch { lines = []; }
                 for (const [k, n] of g.entries()) {
-                    if (!lines[k]) continue;
+                    if (!lines[k]) {
+                        // The model's "nothing to translate" (cached as '') is an answer: { same: true }, no cooldown.
+                        if (await cached(n.t, n.from, to) === '') { answered = true; results.set(`${n.from}\u0000${n.t}`, { from: n.from, same: true }); }
+                        continue;
+                    }
                     await remember(n.t, n.from, to, lines[k]);
                     results.set(`${n.from}\u0000${n.t}`, { from: n.from, text: lines[k] });
                 }
+                if (!answered && await cached(g.map((n) => n.t.replace(/\s*\n\s*/g, ' ')).join('\n'), from, to) === '') answered = true;
             }
             return results;
         };
         job = run().then((results) => {
-            _noteBatchFailure(cooldown, results.size === 0);
+            _noteBatchFailure(cooldown, results.size === 0 && !answered);
             return results;
         }).catch(() => {
             _noteBatchFailure(cooldown, true);
@@ -330,7 +338,7 @@ async function translateMany(texts, { to = 'en', context = 'chat', froms = null,
     const results = await job;
     for (const n of need) {
         const got = results.get(`${n.from}\u0000${n.t}`);
-        if (got) out[n.i] = { from: n.from, text: got.text };
+        if (got) out[n.i] = got.same ? { same: true, from: n.from } : { from: n.from, text: got.text };
     }
     return out;
 }

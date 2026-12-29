@@ -147,7 +147,12 @@ function topicFilters(st, { users, prefix, viewer }) {
     const where = ["t.status = 'live'", VISIBLE('s')];
     const params = { viewer: viewer == null ? null : Number(viewer) };
     if (st.q) {
-        where.push("(t.search_tsv @@ websearch_to_tsquery('english', @q) OR s.user_id = ANY(@prefix))");
+        // The topic's search words hold its headline and summary (migration 0031): while its page is not shown
+        // (read.js PAGE_SHOWN: written from a take that is hidden, kept out or not Everyone since), the words searched
+        // are its name alone. The text is chosen before the match, so no query (a negated word, "-word", included)
+        // finds a topic, or leaves one out, by the words of a page nobody may read.
+        where.push(`((CASE WHEN ${read.PAGE_SHOWN('t')} THEN t.search_tsv ELSE to_tsvector('english', coalesce(t.title, '')) END) @@ websearch_to_tsquery('english', @q)
+            OR s.user_id = ANY(@prefix))`);
         params.q = st.q;
         params.prefix = prefix;
     }
@@ -177,7 +182,7 @@ async function results(st, { users, topicId, prefix, viewer }) {
         WHERE ${ef.where} ORDER BY ${epOrder} LIMIT @epLimit OFFSET @epOffset`, { ...ef.params, epLimit: MAX_EPISODES, epOffset: (st.page - 1) * MAX_EPISODES });
 
     const topOrder = st.sort === 'takes' || st.sort === 'reacted' ? 'takes DESC, last_seen_at DESC' : 'last_seen_at DESC';
-    const topRows = await db.all(`SELECT t.id, t.slug, t.title, t.kind, t.headline, t.summary, t.first_seen_at, t.last_seen_at,
+    const topRows = await db.all(`SELECT t.id, t.slug, t.title, t.kind, ${read.PAGE_COLS('t')}, t.first_seen_at, t.last_seen_at,
             COUNT(s.id) AS takes, COUNT(DISTINCT s.user_id) AS streamers, array_agg(DISTINCT s.user_id) AS users
         FROM rundown_topics t JOIN rundown_segments s ON s.topic_id = t.id AND s.status = 'live' ${AUDIENCE_JOINS('s')}
         WHERE ${topf.where} GROUP BY t.id ORDER BY ${topOrder} LIMIT ${MAX_TOPICS}`, topf.params);
@@ -219,9 +224,15 @@ async function dailyStats(st, { users, topicId, prefix, viewer }) {
     return { takes: shape(takes), topics: shape(topics), episodes: shape(episodes) };
 }
 
-/** The topics whose names are closest to what was searched: the way out of an empty search. */
+/**
+ * The topics whose names are closest to what was searched: the way out of an empty search. Picked from the topics a
+ * take everyone may see is on (the same rule as read.topics), each with the count of those takes only.
+ */
 async function closestTopics(st, { topicId }) {
-    const rows = await db.all("SELECT slug, title, kind, takes FROM rundown_topics WHERE status = 'live' ORDER BY last_seen_at DESC LIMIT 200");
+    const rows = await db.all(`SELECT t.slug, t.title, t.kind, COUNT(s.id) AS takes
+        FROM rundown_topics t JOIN rundown_segments s ON s.topic_id = t.id AND s.status = 'live' ${AUDIENCE_JOINS('s')}
+        WHERE t.status = 'live' AND ${VISIBLE('s')}
+        GROUP BY t.id ORDER BY t.last_seen_at DESC LIMIT 200`, { viewer: null });
     const words = new Set(String(st.q || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2));
     const scored = rows.map((r) => {
         const title = String(r.title || '').toLowerCase();

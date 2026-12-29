@@ -242,7 +242,7 @@ console.log('OK I: geometry persists, hide is recoverable, audio defaults to mut
 {
     const pip = read('public/js/stream-pip.js');
     assert.ok(/const pips = Array\.isArray\(stream\.pip_overlays\) \? stream\.pip_overlays/.test(pip), 'every PIP, the N-1 single one as a fallback');
-    assert.ok(/fetch\(`\/api\/streams\/\$\{encodeURIComponent\(h\.streamId\)\}\/pips`/.test(pip) && /setInterval\(poll, POLL_MS\)/.test(pip), 'asks again every 30 s');
+    assert.ok(/fetch\(`\/api\/streams\/\$\{encodeURIComponent\(h\.streamId\)\}\/pips\$\{h\.ref \? `\?slot=\$\{encodeURIComponent\(h\.ref\)\}` : ''\}`/.test(pip) && /setInterval\(poll, POLL_MS\)/.test(pip), 'asks again every 30 s');
     assert.ok(/if \(pip\?\.live && pip\.stream_id\) continue;[\s\S]*?if \(pip && o\.popBusy\) \{ o\.pip = pip; continue; \}\s+close\(o, true\);\s+host\.overlays\.delete\(key\);/.test(pip),
         'a removed PIP goes; only the managed slot of a currently popped-out PIP can wait for a restart');
     assert.ok(/if \(o\.pip\.protocol === 'rtmp'\) await connectFlv\(o, videoEl, session\);/.test(pip), 'an RTMP source plays its FLV');

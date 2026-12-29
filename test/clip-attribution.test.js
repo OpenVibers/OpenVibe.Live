@@ -9,6 +9,8 @@
  *     Moments (?auto_generated=1), each labelled;
  *   - the channel page lists people's clips (by and of the streamer) apart from its AI clips, which
  *     come back as their own labelled list with a total; "Clips Taken" asks for people's clips;
+ *   - an AI clip whose source recording is now private, shared or deleted leaves the channel page's AI list for
+ *     everyone but the streamer (server/media-proxy/recording-shown.js, as /moments decides it);
  *   - (the clip page and its attribution line are OpenVibe.Video's since the handover,
  *     server/web/video-handover.js).
  *
@@ -28,13 +30,15 @@ console.error = () => {};
 
 // ── OpenVibe.Media stand-in. `honour` = whether it applies auto_generated (an old Media did not). ──
 const CLIPS = [
-    { id: 1, user_id: 3, channel_user_id: 3, title: 'AI: chat lost it', visibility: 'public', is_public: true, status: 'ready', auto_generated: true },
-    { id: 2, user_id: 3, channel_user_id: 3, title: 'AI: the lights went out', visibility: 'public', is_public: true, status: 'ready', auto_generated: true },
+    { id: 1, user_id: 3, channel_user_id: 3, vod_id: 11, title: 'AI: chat lost it', visibility: 'public', is_public: true, status: 'ready', auto_generated: true },
+    { id: 2, user_id: 3, channel_user_id: 3, vod_id: 12, title: 'AI: the lights went out', visibility: 'public', is_public: true, status: 'ready', auto_generated: true },
     { id: 3, user_id: 4, channel_user_id: 3, title: 'Bob clipped Alice', visibility: 'public', is_public: true, status: 'ready', auto_generated: false },
     { id: 4, user_id: 3, channel_user_id: 4, title: 'Alice clipped Bob', visibility: 'public', is_public: true, status: 'ready', auto_generated: false },
 ];
 const asked = [];
 let honour = true;
+// The recordings the AI clips were cut from, as Media has them now (missing: deleted).
+const VODS = { 11: { visibility: 'public' }, 12: { visibility: 'public' } };
 
 const ids = (rows) => (rows || []).map((c) => c.id).sort();
 
@@ -79,6 +83,11 @@ async function check(name, fn) {
     media.listVods = async () => ({ vods: [], total: 0 });
     media.request = async () => { throw new media.MediaApiError('stubbed', 0, null); };
     media.getClip = async () => { throw new media.MediaApiError('not found', 404, null); };
+    media.getVod = async (id) => {
+        if (!VODS[id]) throw new media.MediaApiError('not found', 404, null);
+        return { id: Number(id), user_id: 3, status: 'ready', is_public: VODS[id].visibility === 'public', ...VODS[id] };
+    };
+    const shownNow = require('../server/media-proxy/recording-shown');
     const pastesClient = require('../server/pastes-client');
     pastesClient.request = async () => ({ pastes: [], total: 0 });
     pastesClient.listPastes = async () => ({ pastes: [], total: 0 });
@@ -156,6 +165,35 @@ async function check(name, fn) {
         assert.deepStrictEqual(ids(loose.json.clips), [4]);
         assert.deepStrictEqual(ids(loose.json.clipsOfStreams), [3]);
         assert.deepStrictEqual(ids(loose.json.aiClips), [1, 2]);
+    });
+
+    await check('an AI clip follows its recording: private, shared or deleted, strangers no longer see it; the streamer still does', async () => {
+        for (const [word, now] of [['private', { visibility: 'private' }], ['shared with people', { visibility: 'public', audience: 'people' }], ['deleted', null]]) {
+            if (now) VODS[12] = now; else delete VODS[12];
+            shownNow._reset();
+            const stranger = await call('/api/streams/channel/alice');
+            assert.deepStrictEqual(ids(stranger.json.aiClips), [1], `recording ${word}: its AI clip is not listed`);
+            assert.ok(!JSON.stringify(stranger.json).includes('the lights went out'), `recording ${word}: its title is nowhere`);
+            const owner = await call('/api/streams/channel/alice', 3);
+            assert.deepStrictEqual(ids(owner.json.aiClips), [1, 2], 'the streamer still sees both');
+        }
+        VODS[12] = { visibility: 'public' };
+        shownNow._reset();
+        assert.deepStrictEqual(ids((await call('/api/streams/channel/alice')).json.aiClips), [1, 2], 'public again: back');
+    });
+
+    await check('Media that cannot answer about the recordings lists no AI clip, and the page still answers in time', async () => {
+        const realGetVod = media.getVod;
+        media.getVod = () => new Promise(() => {});   // hangs
+        shownNow._reset();
+        const t0 = Date.now();
+        const r = await call('/api/streams/channel/alice');
+        assert.strictEqual(r.status, 200);
+        assert.deepStrictEqual(ids(r.json.aiClips), []);
+        assert.deepStrictEqual(ids(r.json.clipsOfStreams), [3], "people's clips are still there");
+        assert.ok(Date.now() - t0 < 2500, `answered in ${Date.now() - t0} ms`);
+        media.getVod = realGetVod;
+        shownNow._reset();
     });
 
     await check('"Clips Taken" asks for the clips a person took', async () => {

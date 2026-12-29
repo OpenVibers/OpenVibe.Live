@@ -26,25 +26,37 @@ assert.match(embed.LOADER_CSS, /\.player-loader-steps[^{]*\.player-loader-kicker
 const clientSource = fs.readFileSync(require('path').join(__dirname, '../public/js/channel-embed.js'), 'utf8');
 assert.match(clientSource, /if \(!stream\)/, 'offline channels render an offline state');
 assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate');
-// Budget what the route ACTUALLY serves eagerly (04:08): every script tag in the embed
-// page, resolved to its file -- a future eager tag cannot slip past a hand-kept list.
-// The DVR bar's wall-clock/share/seek code added to the player and dvr-time.js takes the
-// shared embed scripts past the old 60 KB line (measured 65,084 bytes brotli by this scan);
-// keep main's tight 65 KiB ceiling so unrelated growth fails (07:41).
-// 12-22: the TURN over TLS fallback in the player adds 327 bytes (main alone 66,535, this head
-// merged with main 66,865), so the ceiling moves one KiB to 66 KiB and stays tight.
+// The shared player's row (LIVE_SHARED_PLAYER, off by default and never on in an embed) is its own file, fetched only with
+// the switch on: inside stream-player.js it put the embed 260 bytes over the cap below (PR #2120).
 {
+    const player = fs.readFileSync(require('path').join(__dirname, '../public/js/stream-player.js'), 'utf8');
+    assert.ok(!/OVPlayer\.create|function _spSharedPresses/.test(player), 'the shared row is not in the embed\'s player script');
+    assert.match(player, /loadExternalScriptOnce\(src\)/, 'the player fetches the shared row only when it is asked for');
+}
+// Budget what the route ACTUALLY serves eagerly (04:08): every script tag in the embed page, resolved to its file (a future
+// eager tag cannot slip past a hand-kept list) and measured as a visitor gets it: server/web/assets.js sends scripts small
+// since 2026-12-23. The files themselves were 67,677 bytes that night; what is sent was 37,510 (cap 38 KiB: it stays tight).
+async function budget() {
+    const assets = require('../server/web/assets');
     const html = embed.html();
     const srcs = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
     assert.ok(srcs.length >= 3, `the embed page serves its player scripts (${srcs.join(', ')})`);
-    let bytes = 0;
-    for (const src of srcs) {
+    let bytes = 0, paintBytes = 0;
+    for (const address of srcs) {
+        const src = address.split('?')[0];
         const file = src.startsWith('/shared/')
             ? require('path').join(__dirname, '..', 'node_modules', 'openvibe-shared', src.slice('/shared/'.length))
             : require('path').join(__dirname, '..', 'public', src);
-        bytes += zlib.brotliCompressSync(fs.readFileSync(file)).length;
+        const sent = assets.servedSmall(src) ? assets.servedBytes(file, src) : null;
+        const body = sent ? await sent.made : fs.readFileSync(file);
+        assert.ok(!sent || !sent.asIs, `${src} was made small for this measurement`);
+        const compressed = zlib.brotliCompressSync(body).length;
+        if (src === '/shared/theme-first.js') paintBytes += compressed;
+        else bytes += compressed;
     }
-    assert.ok(bytes < 66 * 1024, `embed scripts are ${bytes} bytes brotli (cap 67584)`);
+    // The pre-paint theme script is new and guarded by its own small budget; do not widen the existing player budget.
+    assert.ok(paintBytes < 2 * 1024, `first-paint theme script is ${paintBytes} bytes brotli (cap 2048)`);
+    assert.ok(bytes < 38 * 1024, `embed scripts are ${bytes} bytes brotli (cap 38912)`);
 }
 
 let onMessage;
@@ -60,6 +72,7 @@ assert.strictEqual(video.muted, true, 'untrusted origin cannot control playback'
 onMessage({ origin: 'https://openvibe.live', source: context.parent, data: { type: 'ov-embed', cmd: 'unmute' } });
 assert.strictEqual(video.muted, false, 'allowlisted parent can control playback');
 (async () => {
+    await budget();
     const dbPath = require.resolve('../server/db/database');
     const egressPath = require.resolve('../server/net/egress');
     const oldDbModule = require.cache[dbPath];

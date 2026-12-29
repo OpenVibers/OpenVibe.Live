@@ -42,11 +42,15 @@ const addUser = async (id, username, display, extra = '') => await db.getDb().pr
 const media = require('../server/media-client');
 const missing = () => new media.MediaApiError('not found', 404, { error: 'not found' });
 let slow = 0;
+let clipHook = null;
 const day = (n) => new Date(Date.UTC(2026, 8, 1 + n)).toISOString().replace('T', ' ').slice(0, 19);
 // Alice has 30 public VODs (100–129, newest first) and one private one.
 const VODS = [];
 for (let i = 0; i < 30; i++) VODS.push({ id: 100 + i, user_id: 3, title: `Build night ${100 + i}`, visibility: 'public', is_public: true, status: 'ready', duration_seconds: 3600 + i, created_at: day(30 - i) });
 VODS.push({ id: 199, user_id: 3, title: 'SECRET VOD', visibility: 'private', is_public: false, status: 'ready', duration_seconds: 60, created_at: day(40) });
+// A stale Media username and a deleted account are never discovery channels; the Live id and account win.
+VODS.push({ id: 150, user_id: 3, username: 'alice-old', title: 'Older recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(0) });
+VODS.push({ id: 151, user_id: 9, title: 'Deleted account recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(0) });
 const CLIPS = [
     { id: 200, user_id: 4, channel_user_id: 3, vod_id: 100, title: 'Bob clipped the saw', visibility: 'public', is_public: true, status: 'ready', auto_generated: false, start_time: 61.2, end_time: 81.2, duration_seconds: 20 },
     { id: 201, user_id: 3, channel_user_id: 3, vod_id: 100, title: 'Chat lost it', visibility: 'public', is_public: true, status: 'ready', auto_generated: true, start_time: 125, end_time: 150, duration_seconds: 25 },
@@ -62,6 +66,7 @@ media.listVods = async (q = {}) => {
 };
 media.listClips = async (q = {}) => {
     if (slow) await new Promise((r) => setTimeout(r, slow));
+    if (clipHook) await clipHook(q);
     const rows = CLIPS.filter((c) => c.is_public
         && (q.user_id == null || String(c.user_id) === String(q.user_id))
         && (q.channel_user_id == null || String(c.channel_user_id) === String(q.channel_user_id))
@@ -136,6 +141,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await addUser(3, 'alice', 'Alice', 'I stream woodworking.');
     await addUser(4, 'bob', 'Bob');
     await addUser(5, 'finditfixit', 'finditfixit', 'likes vintage video games');   // an account with no channel row
+    await addUser(9, 'deleted-9', 'Deleted account');
+    await db.run('UPDATE users SET deleted_at = ov_now() WHERE id = 9');
     await db.ensureChannel(3);
     base = `http://127.0.0.1:${server.address().port}`;
     quiet('Server-rendered pages');
@@ -182,7 +189,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(b.includes('I stream woodworking.'));
         for (let id = 100; id < 112; id++) assert.ok(b.includes(`https://openvibe.video/v/${id}"`), `VOD ${id} listed (on OpenVibe.Video)`);
         assert.ok(!b.includes('/v/112"'), 'page 1 holds 12 videos');
-        assert.ok(b.includes('Build night 100</a> — 1:00:00 · '), 'an hour-long video reads 1:00:00');
+        // The length and the day are a machine-readable <time> around the words the page shows (12-27).
+        assert.ok(/Build night 100<\/a> — <time datetime="[^"]+">1:00:00 · /.test(b), 'an hour-long video reads 1:00:00, in a time element');
         assert.ok(!b.includes('SECRET VOD'), 'no private VOD');
         assert.ok(b.includes('<a rel="next" href="https://openvibe.live/@alice?page=2">Older videos</a>'), 'next page link');
         assert.ok(b.includes('Page 1 of 3'));
@@ -207,10 +215,11 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await check('full lists are server-rendered, paginated and self-canonical', async () => {
         const first = (await get('/@alice?section=videos')).body;
         assert.deepStrictEqual(canonicalsOf(first), ['https://openvibe.live/@alice?section=videos']);
-        assert.ok(first.includes('<main class="ch-list-content">'));
+        // A page of the site: drawn in the shell's own section for it, shown from the first paint.
+        assert.ok(first.includes('<section id="page-channel-list" class="page active"><div class="content-container ch-list-content" data-for="/@alice?section=videos">'));
         assert.ok(first.includes('Build night 100'));
         assert.ok(first.includes('rel="next"'));
-        assert.ok(!first.includes('id="app"'));
+        assert.ok(first.includes('id="app"'));
         const second = (await get('/@alice?section=videos&page=2')).body;
         assert.deepStrictEqual(canonicalsOf(second), ['https://openvibe.live/@alice?section=videos&amp;page=2']);
         assert.ok(second.includes('rel="prev"'));
@@ -291,12 +300,14 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     });
 
     await check('the legal pages name themselves canonical and carry share tags', () => {
-        for (const name of ['tos', 'privacy', 'dmca']) {
-            const html = fs.readFileSync(path.join(__dirname, '..', 'public', `${name}.html`), 'utf8');
-            assert.ok(html.includes(`<link rel="canonical" href="https://openvibe.live/${name}">`), name);
-            assert.ok(html.includes(`<meta property="og:url" content="https://openvibe.live/${name}">`), name);
-            assert.ok(/<meta property="og:title" content="[^"]+">/.test(html) && html.includes('<meta property="og:image" content="https://openvibe.live/shared/social/live.jpg">'), name);
-            assert.ok(!/for the OpenVibe\b/.test(html.slice(0, html.indexOf('</head>'))), `${name}: "for the OpenVibe" reads wrong`);
+        // Since 12-24 they are openvibe-shared's (server/web/legal-pages.js); test/legal-pages.test.js reads them over HTTP.
+        const { SITE, withLookBoot } = require('../server/web/legal-pages'), legal = require('openvibe-shared/legal');
+        for (const kind of ['terms', 'privacy', 'dmca']) {
+            const html = withLookBoot(legal.page(kind, SITE)), head = html.slice(0, html.indexOf('</head>'));
+            assert.ok(head.includes(`<link rel="canonical" href="https://openvibe.live/${kind}">`), `${kind}: canonical`);
+            assert.ok(head.includes(`<meta property="og:url" content="https://openvibe.live/${kind}">`), `${kind}: og:url`);
+            assert.ok(/<meta property="og:title" content="[^"]+">/.test(head) && /<meta property="og:image" content="https:\/\/[^"]+">/.test(head), `${kind}: title and picture`);
+            assert.ok(!/for the OpenVibe\b/.test(head), `${kind}: "for the OpenVibe" reads wrong`);
         }
     });
 
@@ -322,6 +333,12 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(head(html).includes('<link rel="modulepreload" href="/js/vendor/mediasoup-client-3.18.7.min.js">'), 'a live WebRTC channel preloads its player');
         assert.ok(!head(html).includes('hls-1.7.4'), 'and not the HLS one');
         assert.match((await get('/sitemap.xml')).body, /<video:live>yes<\/video:live>/);
+        // An unlisted slot (migration 0078) is on no list: the sitemap reads the listed streams only.
+        const hiddenSlot = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, unlisted, created_at, updated_at) VALUES (6, 'quiet', 'Quiet', 'webrtc', 'seo-ssr-unlisted-key', true, ov_now(), ov_now()) RETURNING id")).lastInsertRowid);
+        await db.run('UPDATE streams SET managed_stream_id = ? WHERE user_id = 6 AND is_live = 1', [hiddenSlot]);
+        assert.ok(!(await get('/sitemap.xml')).body.includes('<video:live>'), 'an unlisted live stream is absent from the sitemap');
+        await db.run('UPDATE streams SET managed_stream_id = NULL WHERE user_id = 6');
+        await db.run('DELETE FROM managed_streams WHERE id = ?', [hiddenSlot]);
         await db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE user_id = 6');
         const ended = (await get('/@carol')).body;
         assert.ok(!ldOf(ended).some((n) => n['@type'] === 'VideoObject'), 'ended stream is absent even when the live page was cached');
@@ -373,20 +390,42 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         }
     });
 
-    await check('the home page paints its first hero frame with the HTML (preloaded, on the first layer)', async () => {
+    await check('the home page paints its first hero frame with the HTML, read when the page is sent (never cached with it)', async () => {
         const pages = require('../server/seo/pages');
         const frame = 'https://openvibe.media/o/med_01HEROFRAME';
-        await db.setState('home_hero_moments', JSON.stringify({ moments: [{ vodId: 100, offset: 5, title: 'x', thumbnail: frame }] }));
-        const meta = await pages._pageMeta('/');
-        assert.strictEqual(meta.heroImage, frame);
-        const html = pages.render(meta, '/');
-        assert.ok(head(html).includes(`<link rel="preload" as="image" href="${frame}" fetchpriority="high">`), 'preloaded in the head');
-        assert.ok(html.includes(`<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`), 'the first layer shows it');
+        // Only a recording Media confirms public gives the page its first frame (server/home/routes.js heroShownMoments).
+        const media = require('../server/media-client');
+        const authority = media.rundownSourceAuthority;
+        const owner = Number((await db.run("INSERT INTO users (username, password_hash) VALUES ('hero-frame-owner', 'x') RETURNING id")).lastInsertRowid);
+        const stream = Number((await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid);
+        await db.run("INSERT INTO stream_history (stream_id, vod_id, kind, at_sec, end_sec) VALUES (?, 100, 'part', 0, 10)", [stream]);
+        let audience = 'public';
+        media.rundownSourceAuthority = async (streamId, vodId) => (streamId === stream && vodId === 100 ? { exists: true, visibility: audience } : null);
+        const moment = { vodId: 100, offset: 5, title: 'x', thumbnail: frame, userId: owner, freshUntil: Date.now() + 10 * 60_000 };
+        const layer = `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`;
+        await db.setState('home_hero_moments', JSON.stringify({ moments: [moment] }));
+        assert.ok(!('heroImage' in await pages._pageMeta('/')), 'the cached page never carries the frame');
+        let home = (await get('/')).body;
+        assert.ok(head(home).includes(`<link rel="preload" as="image" href="${frame}" fetchpriority="high">`), 'preloaded in the head');
+        assert.ok(home.includes(layer), 'the first layer shows it');
+        // The page is kept now; the owner makes the recording private: the next page sent has no frame.
+        audience = 'private';
+        home = (await get('/')).body;
+        assert.ok(!home.includes('rel="preload" as="image"') && !home.includes('hero-bg-layer active'), 'a recording made private is not the first frame');
+        audience = 'public';
+        assert.ok((await get('/')).body.includes(layer), 'public again: painted again');
+        // The job removes the moment (or its deadline passes): the next page sent has no frame.
+        await db.setState('home_hero_moments', JSON.stringify({ moments: [] }));
+        home = (await get('/')).body;
+        assert.ok(!home.includes('rel="preload" as="image"') && !home.includes('hero-bg-layer active'), 'a removed moment is not painted from the kept page');
+        await db.setState('home_hero_moments', JSON.stringify({ moments: [{ ...moment, freshUntil: Date.now() - 1 }] }));
+        assert.ok(!(await get('/')).body.includes('hero-bg-layer active'), 'nor one past its deadline');
         // A thumbnail that is not a plain https URL is never written into the page.
-        await db.setState('home_hero_moments', JSON.stringify({ moments: [{ vodId: 100, thumbnail: 'https://x.test/a")%3Bbackground:url("//evil' }] }));
-        assert.strictEqual((await pages._pageMeta('/')).heroImage, null);
+        await db.setState('home_hero_moments', JSON.stringify({ moments: [{ ...moment, thumbnail: 'https://x.test/a")%3Bbackground:url("//evil' }] }));
+        assert.strictEqual(await pages._homeHeroImage(), null);
         await db.setState('home_hero_moments', '{}');
-        assert.ok(!pages.render(await pages._pageMeta('/'), '/').includes('rel="preload" as="image"'), 'no frame, no preload');
+        assert.ok(!(await get('/')).body.includes('rel="preload" as="image"'), 'no frame, no preload');
+        media.rundownSourceAuthority = authority;
     });
 
     await check('no other shell page claims the home page as canonical; a slot names its channel', async () => {
@@ -441,6 +480,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(xml.includes('<loc>https://openvibe.live/@alice</loc>'), 'the channel with videos');
         assert.ok(!xml.includes('<loc>https://openvibe.live/vod/100</loc>'), 'recordings are listed by OpenVibe.Video, their canonical home');
         assert.ok(!xml.includes('/vod/199<'), 'no private VOD');
+        assert.ok(!xml.includes('@alice-old<'), 'a stale Media username is not listed; the Live account names the channel');
+        assert.ok(!xml.includes('@deleted-9<') && !xml.includes('/@deleted-9'), 'a deleted account is withdrawn from discovery');
         // An honest lastmod everywhere it can be known: list pages and channels their newest item, the rest the
         // release's commit time once server/index.js has set it.
         const newestVod = day(30).slice(0, 10);
@@ -450,6 +491,94 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         const withRelease = await seo.buildSitemap();
         assert.ok(withRelease.includes('<loc>https://openvibe.live/chat</loc><lastmod>2026-10-01</lastmod>'), 'a static page: the release\'s commit time');
         seo.setReleasedAt(null);
+    });
+
+    await check('cold/warm availability and both sitemap rebuild orders keep current available channels', async () => {
+        const discovery = require('../server/seo/discovery');
+        const handles = require('../server/auth/usernames');
+        const accountData = require('../server/auth/account-data');
+        const loc = (name) => `<loc>https://openvibe.live/@${name}</loc>`;
+
+        // Warm page and sitemap caches, then delete an account through the account-data lifecycle: its channel
+        // page and sitemap entry are withdrawn at once rather than surviving their caches.
+        await addUser(10, 'tempuser', 'Temp User');
+        VODS.push({ id: 160, user_id: 10, title: 'Temporary recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(0) });
+        discovery.invalidateChannels();
+        assert.ok(bodyOf((await get('/@tempuser')).body).includes('Temp User'), 'channel page warmed before deletion');
+        assert.ok((await get('/sitemap.xml')).body.includes(loc('tempuser')), 'sitemap warmed before deletion');
+        await accountData.eraseUsers(db.getDb(), [10]);
+        assert.strictEqual((await get('/@tempuser')).status, 404, 'deleted account page is withdrawn from the warm cache');
+        const deletedXml = (await get('/sitemap.xml')).body;
+        assert.ok(!deletedXml.includes('@tempuser') && !deletedXml.includes('@deleted-10'), 'deleted account is withdrawn from the warm sitemap');
+
+        // A direct availability change still cannot be served from a warm sitemap, and the revalidation also
+        // withdraws the matching cached channel page.
+        await addUser(12, 'bannedlater', 'Banned Later');
+        VODS.push({ id: 162, user_id: 12, title: 'Banned later recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(1) });
+        discovery.invalidateChannels();
+        assert.ok(bodyOf((await get('/@bannedlater')).body).includes('Banned Later'));
+        assert.ok((await get('/sitemap.xml')).body.includes(loc('bannedlater')));
+        await db.run('UPDATE users SET is_banned = 1 WHERE id = 12');
+        const afterBan = (await get('/sitemap.xml')).body;
+        assert.ok(!afterBan.includes(loc('bannedlater')), 'banned account is withdrawn from the warm sitemap');
+        const bannedPage = (await get('/@bannedlater')).body;
+        assert.ok(bannedPage.includes('This account is suspended.'), 'the cached indexable channel page is invalidated after the availability check');
+        assert.deepStrictEqual(robotsOf(bannedPage), ['noindex,follow']);
+
+        // Ordinary renames while two sitemap builds overlap: the build that started first must not replace the
+        // newer canonical channel, whichever build finishes first, in its response or in the cache.
+        await addUser(11, 'racer', 'Racer');
+        VODS.push({ id: 161, user_id: 11, title: 'Race recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(1) });
+        discovery.invalidateChannels();
+        assert.ok((await get('/sitemap.xml')).body.includes(loc('racer')), 'racer listed before the rename races');
+
+        let blockOnce = true;
+        let reachFirst;
+        let releaseFirst;
+        const reached = new Promise((r) => { reachFirst = r; });
+        const released = new Promise((r) => { releaseFirst = r; });
+        clipHook = async () => {
+            if (!blockOnce) return;
+            blockOnce = false;
+            reachFirst();
+            await released;
+        };
+        const openGate = () => releaseFirst();
+
+        discovery.invalidateChannels();
+        const olderResponse = get('/sitemap.xml');
+        await reached;
+        await handles.syncUsername(11, 'racernewname');
+        const newerBody = (await get('/sitemap.xml')).body;
+        assert.ok(newerBody.includes(loc('racernewname')) && !newerBody.includes(loc('racer')), 'newer rebuild names the renamed channel');
+        openGate();
+        const olderBody = (await olderResponse).body;
+        assert.ok(olderBody.includes(loc('racernewname')) && !olderBody.includes(loc('racer')), 'older response is settled with the latest canonical URL');
+        const afterLateOlder = (await get('/sitemap.xml')).body;
+        assert.ok(afterLateOlder.includes(loc('racernewname')) && !afterLateOlder.includes(loc('racer')), 'late older build does not replace the cache');
+
+        // The same two renames with the older build released before a newer request: its response and the cache
+        // still rebuild to the latest canonical URL.
+        blockOnce = true;
+        let reachSecond, releaseSecond;
+        const secondReached = new Promise((r) => { reachSecond = r; });
+        const secondReleased = new Promise((r) => { releaseSecond = r; });
+        clipHook = async () => {
+            if (!blockOnce) return;
+            blockOnce = false;
+            reachSecond();
+            await secondReleased;
+        };
+        await handles.syncUsername(11, 'racertwo');
+        const olderFirst = get('/sitemap.xml');
+        await secondReached;
+        await handles.syncUsername(11, 'racerthree');
+        releaseSecond();
+        const olderFirstBody = (await olderFirst).body;
+        assert.ok(olderFirstBody.includes(loc('racerthree')) && !olderFirstBody.includes(loc('racertwo')), 'older build finishing first is refreshed before answering');
+        const settledBody = (await get('/sitemap.xml')).body;
+        assert.ok(settledBody.includes(loc('racerthree')) && !settledBody.includes(loc('racertwo')), 'cache settles on the latest canonical URL');
+        clipHook = null;
     });
 
     await check('server/index.js sends the fallback shell through seo.shellHtml', () => {

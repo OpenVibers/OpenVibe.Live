@@ -43,7 +43,12 @@ const stub = http.createServer((req, res) => {
     const outboxRows = async () => (await raw.prepare('SELECT event_id, envelope FROM event_outbox ORDER BY id').all()).map(r => (typeof r.envelope === 'string' ? JSON.parse(r.envelope) : r.envelope)).filter(e => e.event_type === releaseEvents.EVENT_TYPE);
 
     // The envelope is a valid event-envelope@1.
-    const head = (await new Promise(r => require('child_process').execFile('git', ['rev-parse', 'HEAD'], { cwd: path.join(__dirname, '..') }, (e, o) => r(String(o).trim()))));
+    // A repository of its own whose head is a real change: this checkout's head may be a library bump, which is not
+    // announced (test/deploy-notice-news.test.js).
+    const repo = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ov-release-'));
+    const g = (...a) => require('child_process').execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: repo, encoding: 'utf8' }).trim();
+    g('init', '-q'); g('commit', '-q', '--allow-empty', '-m', 'A real change (#1)');
+    const head = g('rev-parse', 'HEAD');
     assert.match(head, /^[0-9a-f]{40}$/);
     const sample = releaseEvents.envelopeFor({ head, previous: null, commits: [{ hash: head, short: head.slice(0, 7), subject: 'x', date: '2026-09-23T00:00:00Z' }] });
     const full = { ...sample, event_id: 'evt_01JAB2C3D4E5F6G7H8J9K0MNPQ', version: 1, source: 'live', timestamp: new Date().toISOString() };
@@ -54,7 +59,7 @@ const stub = http.createServer((req, res) => {
 
     // Events off: Chat has no other way to hear about a deploy (its ingress has no deploy endpoint),
     // so nothing is announced or recorded — the next boot tries again.
-    let r = await dn.announce({ db, log: quiet });
+    let r = await dn.announce({ db, log: quiet, dir: repo });
     assert.strictEqual(r.announced, 0);
     assert.strictEqual(r.event_id, null);
     assert.ok(!await db.getSetting(dn.SETTING), 'not recorded as announced');
@@ -63,7 +68,7 @@ const stub = http.createServer((req, res) => {
     const outbox = streamEvents.init({ eventsUrl: base, clientSecret: 's3cret', intervalMs: 50 });
     assert.ok(outbox);
     await db.setSetting(dn.SETTING, '');
-    r = await dn.announce({ db, log: quiet });
+    r = await dn.announce({ db, log: quiet, dir: repo });
     assert.ok(r.announced >= 1);
     assert.match(r.event_id, /^evt_[0-9A-HJKMNP-TV-Z]{26}$/);
     let rows = await outboxRows();
@@ -81,7 +86,7 @@ const stub = http.createServer((req, res) => {
     assert.strictEqual(sent.event_type, 'live.release.deployed');
 
     // A restart with no new code: no notice, no event.
-    r = await dn.announce({ db, log: quiet });
+    r = await dn.announce({ db, log: quiet, dir: repo });
     assert.strictEqual(r.announced, 0);
     assert.strictEqual((await outboxRows()).length, 1);
 
@@ -89,14 +94,14 @@ const stub = http.createServer((req, res) => {
     // announces again — never an announcement without its event.
     await db.setSetting(dn.SETTING, '');
     await globalThis.__ovLiveDdl('ALTER TABLE event_outbox ADD CONSTRAINT outbox_boom CHECK (false) NOT VALID');
-    r = await dn.announce({ db, log: quiet });
+    r = await dn.announce({ db, log: quiet, dir: repo });
     await globalThis.__ovLiveDdl('ALTER TABLE event_outbox DROP CONSTRAINT outbox_boom');
     assert.strictEqual(r.announced, 0);
     assert.strictEqual(await db.getSetting(dn.SETTING), '');
     assert.strictEqual((await outboxRows()).length, 1);
 
     // With Events on: Chat learns the deploy from the event alone (C-84).
-    r = await dn.announce({ db, log: quiet });
+    r = await dn.announce({ db, log: quiet, dir: repo });
     assert.ok(r.announced >= 1);
     assert.strictEqual(await db.getSetting(dn.SETTING), head);
     rows = await outboxRows();
@@ -108,7 +113,7 @@ const stub = http.createServer((req, res) => {
     streamEvents._reset();
     process.env.EVENTS_PUBLISH = 'off';
     await db.setSetting(dn.SETTING, '');
-    r = await dn.announce({ db, log: quiet });
+    r = await dn.announce({ db, log: quiet, dir: repo });
     delete process.env.EVENTS_PUBLISH;
     assert.strictEqual(r.announced, 0);
     assert.strictEqual(await db.getSetting(dn.SETTING), '', 'not recorded as announced');
@@ -116,6 +121,7 @@ const stub = http.createServer((req, res) => {
 
     streamEvents._reset();
     stub.close();
+    fs.rmSync(repo, { recursive: true, force: true });
     console.log('release events: live.release.deployed queued with the announcement, published; Chat gets it from the event; without Events it stays unannounced — all checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

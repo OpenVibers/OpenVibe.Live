@@ -134,7 +134,7 @@ channelRouter.get('/:name/elements', optionalAuth, wrap(async (req, res) => {
     if (!channel) return res.status(404).json({ error: 'Channel not found', code: 'channel.not_found' });
     res.set('Cache-Control', 'no-store');
     const enabled = !!Number(channel.deck_enabled);
-    const live = (await db.getLiveStreamsByUserId(channel.user_id) || [])[0] || null;
+    const live = (await db.getChannelLiveStreams(channel.user_id, { slot: req.query.slot }))[0] || null;
     const deck = enabled ? await store.deck(channel.user_id) : [];
     const hints = await deckHints(channel, req.user || null, deck, live);
     res.json({

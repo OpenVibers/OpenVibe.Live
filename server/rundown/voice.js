@@ -4,8 +4,8 @@
  * per-identity auto voice chat already gives them (same `user:<username>` key OpenVibe.Chat uses).
  *
  * Every (voice, text) pair is synthesized ONCE and kept on disk (`data/tts-cache/<hash>.<ext>`),
- * served with a week-long HTTP cache — repeat clicks cost nothing, and a changed voice simply
- * hashes to a new file. Cloud engines are metered into ai_usage (kind 'tts'); a daily cap and a
+ * served with an ETag the browser checks on each play — repeat clicks cost nothing, and a changed voice
+ * (another one equipped, or a voice's own pitch, rate or engine changed) simply hashes to a new file. Cloud engines are metered into ai_usage (kind 'tts'); a daily cap and a
  * per-IP limit keep the endpoint from becoming a free TTS API.
  */
 'use strict';
@@ -30,14 +30,27 @@ let _synthOverride = null;   // tests
 function ensureDir() { try { fs.mkdirSync(CACHE_DIR, { recursive: true }); } catch { /* */ } }
 function cleanText(text) { return String(text || '').replace(/\s+/g, ' ').replace(/[<>]/g, '').trim().slice(0, MAX_TEXT); }
 
+/**
+ * What a catalog voice is made of, as the engine uses it (engine, espeak params, Google voice with its pitch and rate,
+ * Polly voice): part of the cache key, so a voice whose sound changes hashes to new files and a clip made the old way
+ * is never served again.
+ */
+function voiceDefSig(voiceId) {
+    const def = tts().VOICE_CATALOG && tts().VOICE_CATALOG[voiceId];
+    if (!def) return 'none';
+    const cv = def.cloudVoice ? { ...def.cloudVoice, pitch: def.cloudVoice.pitch != null ? def.cloudVoice.pitch : 0, speakingRate: def.cloudVoice.speakingRate != null ? def.cloudVoice.speakingRate : 1 } : null;
+    const shape = { engine: def.engine, params: def.params || null, cloudVoice: cv, pollyVoice: def.pollyVoice || null, browserVoice: def.browserVoice || null };
+    return crypto.createHash('sha256').update(JSON.stringify(shape)).digest('hex').slice(0, 12);
+}
+
 /** How this person sounds in chat: equipped cosmetic voice, else the derived auto voice. */
 async function voiceFor(user) {
-    if (!user) return { kind: 'announcer', voiceId: await ANNOUNCER_VOICE(), sig: `announcer:${await ANNOUNCER_VOICE()}` };
+    if (!user) { const id = await ANNOUNCER_VOICE(); return { kind: 'announcer', voiceId: id, sig: `announcer:${id}:${voiceDefSig(id)}` }; }
     try {
         const cosmetics = require('../monetization/cosmetics');
         const prof = await cosmetics.getCosmeticProfile(user.id);
         const itemId = prof && prof.voiceFX && prof.voiceFX.itemId;
-        if (itemId && tts().VOICE_CATALOG && tts().VOICE_CATALOG[itemId]) return { kind: 'equipped', voiceId: itemId, sig: `equipped:${itemId}` };
+        if (itemId && tts().VOICE_CATALOG && tts().VOICE_CATALOG[itemId]) return { kind: 'equipped', voiceId: itemId, sig: `equipped:${itemId}:${voiceDefSig(itemId)}` };
     } catch { /* cosmetics optional */ }
     const key = `user:${String(user.username).toLowerCase()}`;
     let params = null;
@@ -71,13 +84,15 @@ async function speak({ user = null, text }) {
     const voice = await voiceFor(user);
     const key = cacheKey(voice.sig, clean);
     const hit = cachedFile(key);
-    if (hit) { try { fs.utimesSync(hit.path, new Date(), new Date()); } catch { /* */ } return { ...hit, cached: true, voice: voice.sig }; }
+    if (hit) { try { fs.utimesSync(hit.path, new Date(), new Date()); } catch { /* */ } return { ...hit, cached: true, voice: voice.sig, etag: key }; }
     if (await todayCount() >= await DAILY_MAX()) throw new Error('The announcer is hoarse — daily voice budget reached, try tomorrow');
     const started = Date.now();
     const out = await synth(voice, clean, user?.username);
     if (!out || !out.audio) throw new Error('Voice engine unavailable');
     const ext = /wav/i.test(out.mimeType || '') ? 'wav' : 'mp3';
-    const file = path.join(CACHE_DIR, `${key}.${ext}`);
+    // A stand-in voice (the engine refused or is not set up, so Gary spoke) is not this voice: it is kept under its own
+    // name, never under the voice's key, so the next request asks the engine again instead of serving Gary for good.
+    const file = path.join(CACHE_DIR, `${out.fallback ? cacheKey(`fallback:${voice.sig}`, clean) : key}.${ext}`);
     const tmp = `${file}.tmp`;
     fs.writeFileSync(tmp, Buffer.from(out.audio, 'base64'));
     fs.renameSync(tmp, file);
@@ -85,7 +100,7 @@ async function speak({ user = null, text }) {
     const cloud = /google/.test(engine) ? 'google' : /polly|aws|amazon/.test(engine) ? 'polly' : null;
     try { await db.recordAiUsage({ kind: 'tts', model: `${engine || 'espeak'}:${out.voiceId || voice.voiceId || 'auto'}`, input_tokens: clean.length, output_tokens: 0, cost_usd: cloud ? clean.length * CLOUD_COST_PER_CHAR[cloud] : 0, owner_user_id: user?.id || null, source: 'arena', role: 'tts', provider: engine || 'espeak', latency_ms: Date.now() - started }); } catch { /* */ }
     purge();
-    return { path: file, mimeType: ext === 'wav' ? 'audio/wav' : 'audio/mpeg', cached: false, voice: voice.sig, engine };
+    return { path: file, mimeType: ext === 'wav' ? 'audio/wav' : 'audio/mpeg', cached: false, voice: voice.sig, engine, fallback: !!out.fallback, etag: out.fallback ? null : key };
 }
 
 let _lastPurge = 0;

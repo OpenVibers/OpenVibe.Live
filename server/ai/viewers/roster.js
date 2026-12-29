@@ -139,7 +139,7 @@ async function createCloneBot(streamerId, src, persist = db.createChannelAiBot) 
             const r = await viewerRun('live.viewers.clone', {
                 name: String(src.displayName || src.ref || 'viewer').slice(0, 120), overview: String(overview).slice(0, 2000), memory: String(memory).slice(0, 2000),
                 samples: samples.map(x => String(x).slice(0, 400)).slice(0, 24),
-            }, { provider: st.useShared ? null : (await budget.byoProvider(st.cfg) || { none: true }), ownerUserId: streamerId, kind: 'ai_viewers', role: 'chat' });
+            }, { provider: st.useShared ? null : (await budget.byoProvider(st.cfg) || { none: true }), ownerUserId: streamerId, kind: 'ai_viewers', role: 'chat', carries: [] });
             if (r && r.output && r.output.text && r.output.text.trim()) identity = r.output.text.trim();
         }
     } catch { /* fall back to overview */ }

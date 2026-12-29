@@ -85,6 +85,45 @@ const SES = 'ses_01J0000000000000000000000B';
     assert.strictEqual(off.outcome, 'not_mirrored', 'switched off on OpenRestream: not shown on Live');
     console.log('  ✓ the bound slot\'s session goes live on the channel through the mirror; switched off, it does not');
 
+    // Like the real inbox, keep the original transaction open while applying a
+    // started/ended event. Assert that the existing waiting row and mirror row
+    // are mutated inside the lifecycle lock (which is acquired before row locks).
+    const older = Number((await db.createStream({ user_id: 801, managed_stream_id: slot.id, protocol: 'rtmp', title: 'Older' })).lastInsertRowid);
+    const waiting = Number((await db.createStream({ user_id: 801, managed_stream_id: slot.id, protocol: 'rtmp', title: 'Waiting' })).lastInsertRowid);
+    const attach = 'ses_01J0000000000000000000000E';
+    const started = { ...event, subject: { ...event.subject, id: attach }, payload: { ...event.payload, session_id: attach, protocol: 'rtmp' } };
+    const mutations = [];
+    const realLock = db.withBroadcastLifecycle, realRun = db.run;
+    let held = 0;
+    db.withBroadcastLifecycle = (userId, fn) => realLock(userId, async () => {
+        assert.equal(userId, 801, 'lock is keyed to the actual waiting row owner');
+        held++;
+        try { return await fn(); } finally { held--; }
+    });
+    db.run = (sql, params) => {
+        if (/^UPDATE streams SET started_at|^INSERT INTO openre_sessions/.test(sql)) {
+            assert.equal(held, 1, sql);
+            assert.equal(d.inTransaction(), true, 'the outer transaction still owns the row lock');
+            mutations.push(sql.startsWith('UPDATE') ? 'waiting row' : 'mirror row');
+        }
+        return realRun(sql, params);
+    };
+    try {
+        const attached = await d.tx(() => mirror.apply(started));
+        assert.equal(attached.outcome, 'attached');
+        assert.equal(Number((await mirror.sessionForStream(waiting)).stream_id), waiting);
+        assert.equal((await db.getStreamById(older)).is_live, 0, 'the older duplicate is retired');
+        const ended = await d.tx(() => mirror.apply({ ...started, event_type: 'openre.session.ended',
+            subject: { ...started.subject, revision: 2 }, payload: { ...started.payload, ended_at: new Date().toISOString() } }));
+        assert.equal(ended.outcome, 'ended');
+        assert.equal((await db.getStreamById(waiting)).is_live, 0);
+        assert.deepEqual(mutations, ['waiting row', 'mirror row', 'mirror row']);
+    } finally {
+        db.withBroadcastLifecycle = realLock;
+        db.run = realRun;
+    }
+    console.log('  ✓ the OpenRestream inbox takes the lifecycle lock before waiting-row attach and end');
+
     console.log('openre bind: all checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

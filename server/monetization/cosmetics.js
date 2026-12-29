@@ -39,6 +39,7 @@ const includes = (member, cosmetic) => Boolean(member && cosmetic && !cosmetic.e
 
 const KIND = { name_effect: 'live.name_effect', particle: 'live.particle', hat: 'live.hat', voice: 'live.voice' };
 /** An Inventory outage in a read: nothing, never an error in chat. */
+const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;   // a Network subject id, as inventory.subjectOf accepts
 const quietly = async (fn, fallback) => { try { return await fn(); } catch (err) { if (!(err instanceof inventory.InventoryUnavailable)) console.warn(`[Cosmetics] ${err.message}`); return fallback; } };
 /** An Inventory refusal or outage in a write: the error the routes already show. */
 const writeError = (err) => ({ error: err instanceof inventory.InventoryUnavailable ? 'Cosmetics are briefly unavailable; try again in a moment' : (err.message || 'Refused') });
@@ -201,11 +202,14 @@ async function getUnlocked(userId) {
 }
 
 // ── Get equipped cosmetics for a user ────────────────────────
-async function getEquipped(userId) {
-    return await quietly(async () => {
+async function getEquipped(userId, { strict = false } = {}) {
+    try {
         const subject = await inventory.subjectOf(userId);
         return subject ? await inventory.equipped(subject) : {};
-    }, {});
+    } catch (err) {
+        if (!(err instanceof inventory.InventoryUnavailable)) console.warn(`[Cosmetics] ${err.message}`);
+        return strict ? null : {};
+    }
 }
 
 /**
@@ -256,7 +260,11 @@ function profileOf(equipped, defs = null) {
     const px = item('particle');
     if (px) result.particleFX = { itemId: equipped.particle, cssClass: px.cssClass, chars: px.chars };
     const hat = item('hat');
-    if (hat) result.hatFX = { itemId: equipped.hat, hatChar: hat.hatChar, cssClass: hat.hatChar, animated: hat.animated };
+    if (hat) {
+        const hatDef = defs && defs.get(equipped.hat);
+        const hatArt = hatDef && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hatDef.art?.media_id || '')) ? hatDef.art.media_id : null;
+        result.hatFX = { itemId: equipped.hat, hatChar: hat.hatChar, cssClass: hat.hatChar, animated: hat.animated, ...(hatArt ? { mediaId: hatArt } : {}) };
+    }
     // A community badge from the Workshop (network.badge): its reviewed image on OpenVibe.Media, before the name.
     if (/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(equipped._badge || ''))) result.badgeFX = { mediaId: equipped._badge };
     const voice = item('voice');
@@ -268,20 +276,33 @@ function profileOf(equipped, defs = null) {
 const definitions = async () => await quietly(async () => (await inventory.catalog()).byAlias, null);
 
 // ── Get full cosmetic profile (for chat messages) ────────────
-async function getCosmeticProfile(userId) {
-    return profileOf(await getEquipped(userId), await definitions());
+// strict: null when Inventory could not be read (an outage is not a verified empty profile), for announcements.
+async function getCosmeticProfile(userId, { strict = false } = {}) {
+    const equipped = await getEquipped(userId, { strict });
+    if (equipped == null) return null;
+    if (!strict) return profileOf(equipped, await definitions());
+    try {
+        const defs = (await inventory.catalog()).byAlias;
+        return profileOf(equipped, defs);
+    } catch (err) {
+        if (!(err instanceof inventory.InventoryUnavailable)) console.warn(`[Cosmetics] ${err.message}`);
+        return null;
+    }
 }
 
 /**
  * Many people's chat profiles at once (OpenVibe.Chat's decor lookups, up to 500 ids): { userId → profile }. One
  * Inventory read per 100 people instead of one per person, so a full chat history stays inside Live's read budget.
+ * `subjects` (Map of user id → subject, identity.subjectsOf) is the caller's one read of them; without it each id is
+ * looked up here.
  */
-async function getCosmeticProfiles(userIds) {
+async function getCosmeticProfiles(userIds, { subjects: known = null } = {}) {
     const out = {};
     for (const id of userIds) out[id] = {};
     await quietly(async () => {
         const subjects = new Map();
-        for (const id of userIds) { const s = await inventory.subjectOf(id); if (s) subjects.set(id, s); }
+        if (known) { for (const id of userIds) { const s = known.get(Number(id)); if (SUBJECT_RE.test(String(s || ''))) subjects.set(id, s); } }
+        else for (const id of userIds) { const s = await inventory.subjectOf(id); if (s) subjects.set(id, s); }
         const sets = await inventory.equippedMany([...new Set(subjects.values())]);
         const defs = await definitions();
         for (const [id, s] of subjects) out[id] = profileOf(sets.get(s) || {}, defs);
@@ -332,6 +353,7 @@ async function revokeCosmetic(userId, itemId) {
 }
 
 // ── Equip a cosmetic ─────────────────────────────────────────
+const NOT_OWNED = 'You don\'t own this cosmetic';
 async function equipCosmetic(userId, itemId, { isAdmin = false } = {}) {
     const cosmetic = COSMETICS[itemId];
     if (!cosmetic) return { error: 'Unknown cosmetic' };
@@ -349,14 +371,14 @@ async function equipCosmetic(userId, itemId, { isAdmin = false } = {}) {
                 inventory.forget(subject);
             } catch (err) { return writeError(err); }
         } else {
-            return { error: 'You don\'t own this cosmetic' };
+            return { error: NOT_OWNED };
         }
     }
     const slot = CATEGORY_SLOT[cosmetic.category];
     try {
         const subject = await inventory.subjectOf(userId);
         const held = subject ? (await inventory.owned(subject)).get(itemId) : null;
-        if (!held) return { error: 'You don\'t own this cosmetic' };
+        if (!held) return { error: NOT_OWNED };
         await inventory.equip(subject, KIND[cosmetic.category], slot, held.instance_id);
         return { success: true, slot, item: cosmetic };
     } catch (err) { return writeError(err); }
@@ -369,6 +391,37 @@ async function unequipSlot(userId, slot) {
         const subject = await inventory.subjectOf(userId);
         if (subject) await inventory.equip(subject, KIND[slot], slot, null);
         return { success: true, slot };
+    } catch (err) { return writeError(err); }
+}
+
+/**
+ * The chat settings' "Your voice" (one thin route, PUT /api/cosmetics/voice: the browser cannot reach Inventory, Live's
+ * connect-src does not name it). null: a voice picked for the person's name (the slot cleared). A voice they own is
+ * worn by its instance; any other goes by alias, so Inventory can give a free one. { notReady } when Inventory cannot
+ * take an alias yet: the page links to the inventory instead.
+ */
+async function chooseVoice(userId, alias) {
+    if (alias == null) return unequipSlot(userId, 'voice');
+    try {
+        const known = COSMETICS[alias] ? COSMETICS[alias].category === 'voice' : (await inventory.catalog()).byAlias.get(alias)?.kind === KIND.voice;
+        if (!known) return { error: 'Unknown voice' };
+        // One they own, or one their membership includes (a lease): the shop's own equip.
+        if (COSMETICS[alias]) {
+            const r = await equipCosmetic(userId, alias);
+            if (r.success) return { success: true, slot: 'voice', voice: alias };
+            if (r.error !== NOT_OWNED) return r;
+        }
+        const subject = await inventory.subjectOf(userId);
+        if (!subject) return { error: 'This account has no OpenVibe subject yet; sign in again' };
+        const held = COSMETICS[alias] ? null : (await inventory.owned(subject)).get(alias);
+        if (held) await inventory.equip(subject, KIND.voice, 'voice', held.instance_id);
+        else {
+            try { await inventory.equipAlias(subject, KIND.voice, 'voice', alias); } catch (err) {
+                if (err.status === 404 || err.status === 400 || (err.status === 409 && err.code === 'inventory.not_owned')) return { notReady: true };
+                throw err;
+            }
+        }
+        return { success: true, slot: 'voice', voice: alias };
     } catch (err) { return writeError(err); }
 }
 
@@ -414,6 +467,7 @@ module.exports = {
     revokeCosmetic,
     equipCosmetic,
     unequipSlot,
+    chooseVoice,
     getFullInventory,
     earnable,
 };

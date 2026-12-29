@@ -53,7 +53,7 @@ const SUBJ = `usr_${'01JAA'.padEnd(26, '0')}`;
     status = new Error('ECONNREFUSED');
     assert.strictEqual(await na.summaryFor(7, 30, { fetchImpl }), null);
     const routes = fs.readFileSync(path.join(__dirname, '..', 'server', 'streaming', 'analytics-routes.js'), 'utf8');
-    assert.strictEqual((routes.match(/network-analytics'\)\.summaryFor\(channel\.user_id, days\)\) \|\| await db\.getChannelAnalyticsSummary/g) || []).length, 2, 'both channel analytics routes');
+    assert.strictEqual((routes.match(/network-analytics'\)\.summaryFor\(channel\.user_id, days(, \{ listedOnly \})?\)\)\s*\|\| await db\.getChannelAnalyticsSummary\(channel\.user_id, days/g) || []).length, 2, 'both channel analytics routes');
     console.log('network analytics: all checks passed');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

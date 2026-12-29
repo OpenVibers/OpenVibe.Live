@@ -7,7 +7,8 @@
  * thumbnail wins whenever it has one; this only fills a hole, so a recording made from a live stream never shows the
  * grey placeholder when a real frame of that stream exists.
  *
- * Called from the vod.ready outcome (server/media-proxy/outcomes.js), after the recording's row is committed.
+ * Called from the vod.ready outcome (server/media-proxy/outcomes.js), after the recording's row is committed. Never for
+ * an unlisted or non-public agent stream's frame (db.picturePublic).
  */
 'use strict';
 const fs = require('fs');
@@ -38,9 +39,14 @@ async function adoptForVod(vodId, data = {}) {
     if (Number(vod.audio_only)) return { adopted: false, reason: 'audio_only' };
     const streamId = Number(vod.stream_id || data.stream_id || data.streamId);
     if (!Number.isSafeInteger(streamId) || streamId <= 0) return { adopted: false, reason: 'no_stream' };
-    let stream = null;
-    try { stream = await db.getStreamById(streamId); } catch { /* no row */ }
-    const file = livePictureFile(stream && stream.thumbnail_url);
+    // Only a stream anyone may find gives its frame away (db.picturePublic): an unlisted or non-public agent stream's
+    // last frame would show a private screen as the recording's picture, which Media serves to anybody. Read after
+    // Media's answer, right before the upload; a lookup that fails gives nothing.
+    let stream;
+    try { stream = await db.getStreamPictureGate(streamId); } catch { return { adopted: false, reason: 'lookup_failed' }; }
+    if (!stream) return { adopted: false, reason: 'no_live_picture' };
+    if (!db.picturePublic(stream)) return { adopted: false, reason: 'not_public' };
+    const file = livePictureFile(stream.thumbnail_url);
     if (!file) return { adopted: false, reason: 'no_live_picture' };
     try {
         const out = await media.uploadThumbnail('vod', id, fs.readFileSync(file));

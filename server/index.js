@@ -413,10 +413,11 @@ app.use(helmet({
             // i.ytimg.com / i.vimeocdn.com carry media-request thumbnails. Without them
             // every queued item renders as a broken image, which is what the media
             // request tab was doing for every YouTube link.
-            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google or GitHub, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
+            // https://i.imgur.com: the preview of your RobotStreamer page (public/js/page-there.js), whose pictures must be there.
+            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://i.imgur.com", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
             // https://cloudflareinsights.com is where Cloudflare Web Analytics' beacon (script-src static.cloudflareinsights.com) reports.
             // https://openvibe.chat: the channel chat's feed card asks Chat which feed a slot shows (public/js/chat.js).
-            connectSrc: ["'self'", "wss:", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
+            connectSrc: ["'self'", "wss:", "https://openvibe.design/api/v1/overlays/lint", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
             // VODs/clips play from openvibe.media (the /api proxies 302 there), which may
             // itself redirect to presigned B2/R2 object-store URLs or, for a B2 copy, to its
             // origin shield edge.openvibe.media — all must be allowed or the browser blocks
@@ -579,16 +580,24 @@ app.use('/api/vods/clips', uploadLimiter);
 // ── Ban page + owner exemption ───────────────────────────────
 const escBanHtml = (t) => String(t ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const DEFAULT_BAN_REASON = 'Repeated disrespect toward the owner of this site. Permanent.';
-/** Resolve the signed-in user for an HTTP request (token cookie / Bearer / API token), cached per request. */
+// Ban enforcement runs on every request, including side-effect-free GET/HEAD reads (e.g. Media's transcript alias):
+// the identity is resolved read-only, so it never creates/links an account or touches an API token's last_used_at.
+/** The signed-in user for an HTTP request (token cookie / Bearer / API token), null for none; throws when it could not be read. */
+async function readRequestUser(req) {
+    const { extractToken, verifyToken, resolveNetworkUserReadOnly, authenticateApiTokenReadOnly } = require('./auth/auth');
+    const token = extractToken(req);
+    if (!token) return null;
+    const apiUser = await authenticateApiTokenReadOnly(token);
+    if (apiUser) return apiUser;
+    const decoded = await verifyToken(token);
+    return decoded ? await resolveNetworkUserReadOnly(decoded) : null;
+}
+/** Resolve the signed-in user for an HTTP request, cached per request; a read that fails counts as signed out. */
 async function banRequestUser(req) {
     if (req._ovBanUser !== undefined) return req._ovBanUser;
-    let user = null;
-    try {
-        const { extractToken, verifyToken, resolveNetworkUser, authenticateApiToken } = require('./auth/auth');
-        const token = extractToken(req);
-        if (token) user = await authenticateApiToken(token) || (async () => { const d = await verifyToken(token); return d ? await resolveNetworkUser(d) : null; })();
-    } catch { user = null; }
-    req._ovBanUser = user || null;
+    // The session read used to sit outside this try (an un-awaited promise), so a failing database rejected the caller.
+    // A failed read is not cached: the ban page reads it again and answers "try again" instead of "signed out".
+    try { req._ovBanUser = await readRequestUser(req) || null; } catch { return null; }
     return req._ovBanUser;
 }
 /** Admins (the site owner) pass IP / network bans — they may live on the same network as a banned person. */
@@ -620,18 +629,30 @@ const BAN_CHECK_WAIT_MS = 900;
 const BAN_UNKNOWN = Symbol('ban unknown');
 /** The network ban row, null for none, or BAN_UNKNOWN when the read failed or took longer than BAN_CHECK_WAIT_MS. */
 function readIpBan(ip) {
+    return readWithinBanWait(() => db.getIpBan(ip, null));
+}
+/** read()'s answer, null for none, or BAN_UNKNOWN when it failed or took longer than BAN_CHECK_WAIT_MS. */
+function readWithinBanWait(read) {
     let timer = null;
     const timeout = new Promise((resolve) => { timer = setTimeout(resolve, BAN_CHECK_WAIT_MS, BAN_UNKNOWN); timer.unref(); });
-    const read = Promise.resolve().then(() => db.getIpBan(ip, null)).then((ban) => ban || null, () => BAN_UNKNOWN);
-    return Promise.race([read, timeout]).finally(() => clearTimeout(timer));
+    const answer = Promise.resolve().then(read).then((value) => value || null, () => BAN_UNKNOWN);
+    return Promise.race([answer, timeout]).finally(() => clearTimeout(timer));
+}
+/** The ban page's signed-in user: the row, null for signed out, or BAN_UNKNOWN when it could not be read in time. */
+async function readBanPageUser(req) {
+    if (req._ovBanUser !== undefined) return req._ovBanUser;
+    const user = await readWithinBanWait(() => readRequestUser(req));
+    if (user !== BAN_UNKNOWN) req._ovBanUser = user;
+    return user;
 }
 let banUnknownWarnedAt = 0;
-function refuseUnverifiedBan(req, res) {
+function refuseUnverifiedBan(req, res, { json = false } = {}) {
     if (Date.now() - banUnknownWarnedAt > 60000) {
         banUnknownWarnedAt = Date.now();
         console.warn('[Ban] network ban check could not be verified (database slow or failing): refusing requests with 503');
     }
     res.status(503).set({ 'Cache-Control': 'no-store', 'Retry-After': '5' });
+    if (json) return res.json({ ok: false, error: 'Temporarily unavailable. Please try again.' });
     if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) return res.json({ error: 'Temporarily unavailable' });
     return res.type('text/plain').send('OpenVibe.Live is unavailable for a moment. Please try again shortly.');
 }
@@ -698,6 +719,10 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
     // never the entire package, each with its own Content-Type.
     // The tab icons Shared serves by itself (server/web/shared-favicon.js), before the file list below.
     require('./web/shared-favicon').register(app);
+    // The app icons and manifest Shared builds (/shared/icons, /shared/manifest), and the old brand addresses that now
+    // answer Shared's bytes (server/web/brand-family.js): before the file list below and before the public/ files.
+    require('./web/brand-family').register(app);
+    require('./web/theme-paint').register(app);
     app.use('/shared', (req, res, next) => {
         const fileName = path.basename(req.path);
         const type = sharedFiles.typeOf(fileName);
@@ -712,6 +737,10 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
         res.setHeader('Cache-Control', cache.assetHeaders(req.originalUrl, { hashed }));
         if (hashed) res.setHeader('CDN-Cache-Control', cache.IMMUTABLE);
         res.setHeader('Content-Type', type);
+        const urlPath = '/shared/' + fileName;
+        if (assets.servedSmall(urlPath)) {
+            return assets.sendSmall(res, () => res.status(503).type('text/plain').send('Unavailable'), filePath, urlPath, hashed ? req.query.v : null);
+        }
         res.sendFile(filePath, (err) => {
             // A listed file that cannot be read is this server's fault, and passing: never a cacheable answer
             // (its headers above said immutable; Cloudflare kept a 404 navbar through a deploy on 2026-10-17).
@@ -762,6 +791,11 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
+// Moved and guessed pages: /how-it-works, /how-openvibe-works, /feed → OpenVibe.Network; /videos, /recordings → /content.
+require('./web/moved-pages').register(app);
+// Terms, Privacy and DMCA from openvibe-shared/legal (profile streaming); the old addresses of Live's own pages 301 to
+// /terms, /privacy and /dmca. Before the standalone .html pages, the static files and the SPA fallback.
+require('./web/legal-pages').register(app);
 app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
@@ -810,10 +844,9 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js)
-app.use('/data/ai-moments', express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
-    maxAge: '30d', immutable: true, index: false, dotfiles: 'deny',
-}));
+// AI moment frames are eligible only while their exact thumbnail is published, and a stream's frames leave with its
+// recording (media-proxy/hidden-streams.js). Every answer is private, no-store: no cache keeps one after it goes.
+app.use('/data/ai-moments', require('./ai/moment-frames').createRoutes({ db, media: require('./media-client') }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
 // media.vod.* / media.clip.* / media.storage.* (MEDIA_EVENTS_SECRET), applied once per outcome
@@ -834,16 +867,11 @@ app.post('/internal/openre-events', require('./openre/mirror').webhookHandler);
 
 // Internal (server-to-server) routes — allow openvibe.network to call into this service
 // Summary numbers for the Network's navigation service (ordering sites by real use).
-// A service token with live.analytics.read (loopback only); returns totals, never rows.
+// A service token with live.analytics.read (loopback only); totals and opt-in aggregate daily counts, never raw events.
 // The window's totals from the daily rollups, one computation per window per 10 minutes (./analytics/summary-cache).
-const { createSummaryCache, rollupSummary } = require('./analytics/summary-cache');
-const analyticsSummary = createSummaryCache(async (days) => ({ summary: await rollupSummary(db.getDb(), { days }) }));
-app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), async (req, res) => {
-    try {
-        const days = Math.min(parseInt(req.query.days, 10) || 7, 90);
-        res.json({ ok: true, summary: await analyticsSummary(days) });
-    } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
-});
+const { createSummaryCache, rollupSummary, createSummaryHandler } = require('./analytics/summary-cache');
+const analyticsSummary = createSummaryCache((days) => rollupSummary(db.getDb(), { days, daily: true }));
+app.get('/internal/analytics-summary', require('./net/service-guard').guard('live.analytics.read'), createSummaryHandler(analyticsSummary));
 
 // OpenVibe.Chat reads Live data and asks for side effects here, with Network service tokens
 // (server/chat/live-context-routes.js); mounted before the X-Internal-Key routes below.
@@ -894,10 +922,14 @@ app.use('/api/auth', authRoutes);
 // The signed-in person's picture-in-picture layout, in their Network account (server/me/routes.js); 404 until the
 // pinned contracts carry live.layout, so the browser's own copy keeps working.
 app.use('/api/me', require('./me/routes').createLayoutRouter());
+// The Overlays tab's cards, arranged by the person and kept in their Network account (LIVE_ARRANGE_OVERLAYS, off: 404).
+app.use('/api/me/arrange', require('./me/arrange').createArrangeRouter());
 app.use('/api/me/elements', require('./elements/routes').ownerRouter);   // the streamer's element library (Elements, stage 1)
 app.use('/api/bench-stream', require('./bench-stream/routes'));
 // Channel ↔ OpenVibe.Bot robot binding (LIVE_BOT_EMBED, off by default: the route answers 404).
 app.use('/api/streams', require('./bot/routes'));
+// Your page on other sites (LIVE_PAGES_ELSEWHERE, off by default: the routes answer 404).
+app.use('/api/streams', require('./profiles-elsewhere/routes'));
 // Agent streams (Agent Streams S1): /api/streams/agent/* — the resource, its tickets, the curtain, the frames. Mounted
 // before the slot/stream router so its paths are never read as a stream id.
 app.use('/api/streams/agent', require('./agent-streams/routes'));
@@ -934,6 +966,10 @@ function shareRouterFor(req, res, next) {
         }) || null;
     }
     if (!_shareRouter) return next();
+    // A Rundown episode's audience changed: its kept anonymous pages go once the change is committed.
+    require('./rundown/sharing').watchShareWrite(req, res);
+    // An agent stream's share taken back: that person's view tickets stop once the change is committed.
+    require('./agent-streams/sharing').watchShareWrite(req, res);
     return _shareRouter(req, res, next);
 }
 app.use(shareRouterFor);
@@ -951,6 +987,7 @@ const searchMedia = require('./events/search-media-documents');
 app.use('/api/vods', searchMedia.afterChange('vod'), vodRoutes);
 app.use('/api/clips', searchMedia.afterChange('clip'), clipRoutes);
 app.use('/api/v1/views', require('./media-proxy/view-counts').createViewCounts());
+app.use('/api/v1/views', require('./report-views/card').createViewsCard());   // the dashboard's share card (off: LIVE_DASHBOARD_SHARE_CARD)
 app.use('/api/chat-ai', require('./ai/chat-ai-routes'));
 app.use('/api/rundown', require('./rundown/routes'));        // what streamers talked about, written up (docs/rundown.md)
 app.use('/api/today', require('./today/routes').createTodayRoutes());   // a channel's schedule, read from OpenVibe.Today
@@ -964,11 +1001,26 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
 app.use('/api/comments', commentRoutes);
+// Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
+require('./streaming/capabilities').mountAdminCapabilities(app, {
+    config,
+    contracts: require('openvibe-contracts'),
+    requireAuth,
+    requireAdmin: permissions.requireAdmin,
+    readRuntime: () => ({
+        drill: drill.enabled,
+        sfu: webrtcSFU.ready === true && !!webrtcSFU.worker,
+        broadcast: !!broadcastServer.wss,
+        whip: whipHandler.available === true,
+        rtmp: rtmpServer.hasIngestListener(),
+    }),
+});
 app.use('/api/admin/openre', require('./openre/routes'));
 // The Rundown's episode pictures: owner-only settings before the general admin router (which also serves /api/admin).
 app.use('/api/admin/rundown', require('./rundown/admin').router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/mod', require('./admin/mod-routes'));
+app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter());
 app.use('/api/robotstreamer', robotStreamerRoutes);
 app.use('/api/restream', restreamRoutes);
 // Stream thumbnails are public pictures other OpenVibe sites show (the network's front door lists who is live), so
@@ -1075,6 +1127,7 @@ const readiness = observability.createLiveReadiness({
     bootComplete: () => _bootComplete,
     dbQuery: async () => await db.get('SELECT 1 AS ok'),
     sfuReady: () => webrtcSFU.ready === true && !!webrtcSFU.worker,
+    mediaPlane: () => webrtcSFU.mediaPlaneStatus(),
     // A drill asks no other service anything, Media's health included.
     mediaUrl: drill.enabled ? null : mediaClient.MEDIA_URL,
     networkKey: () => require('./auth/auth').networkKeysLoaded(),
@@ -1237,20 +1290,6 @@ app.get(/^\/replay\/(\d{1,12})\/?$/, require('./streaming/replay-link').handler)
 // (drama stories, beefs, the ears) is gone, so it lands on the Rundown.
 app.get(/^\/arena(?:\/.*)?$/, (req, res) => res.redirect(301, require('./rundown/routes').arenaRedirect(req.path)));
 
-// ── Legal Pages ───────────────────────────────────────────────
-app.get('/dmca', (req, res) => {
-    sendDocument(res, 'dmca.html');
-});
-app.get('/tos', (req, res) => {
-    sendDocument(res, 'tos.html');
-});
-app.get('/terms', (req, res) => {
-    res.redirect(302, '/tos');
-});
-app.get('/privacy', (req, res) => {
-    sendDocument(res, 'privacy.html');
-});
-
 // ── WHIP Endpoint (WebRTC-HTTP Ingestion Protocol) ───────────
 // OBS and other WHIP-compatible encoders send WebRTC media via HTTP POST.
 // Body is raw SDP (application/sdp), auth via Bearer token.
@@ -1300,6 +1339,7 @@ app.get(['/popout', '/popout/*', '/popout-chat', '/popout-chat/*'], (req, res) =
 /**
  * The "Continue" button on the ban page: the site owner chose to let the banned person back in.
  * Lifts the account ban and every network ban attached to them, clears the sticky cookie.
+ * Only the banned person lifts it (banContinueSubjectId), and it answers ok only when nothing bans this visitor after.
  */
 function signBannedUid(id) {
     const mac = require('crypto').createHmac('sha256', String(config.jwt && config.jwt.secret || '')).update(`ban:${id}`).digest('base64url');
@@ -1312,22 +1352,33 @@ function verifyBannedUidCookie(value) {
     const a = Buffer.from(m[2]), b = Buffer.from(expected);
     return a.length === b.length && require('crypto').timingSafeEqual(a, b) ? Number(m[1]) : null;
 }
+// Both ban-page routes read the network ban and the signed-in user with the same time limit as every other request
+// (readIpBan). The middleware lets /banned through on an unverified ban, so here an unknown ban or user answers "try
+// again" (503): it never counts as "no ban", which let Continue clear the sticky cookie, and a stalled or failing
+// database no longer holds the page.
+/**
+ * Whose ban Continue lifts: only the banned person's own, or nobody. The signed-in account when it is banned or the
+ * network ban is in its name; otherwise the browser that was signed in as the banned account when it saw the ban page
+ * (the signed ov_banned_uid cookie). A network ban alone does not say who is pressing, so it names nobody: a signed-out
+ * banned person signs in first, and the page offers that.
+ */
+function banContinueSubjectId(user, ipBan, cookies) {
+    if (user && (user.is_banned || (ipBan && ipBan.user_id != null && Number(ipBan.user_id) === Number(user.id)))) return user.id;
+    return verifyBannedUidCookie(cookies && cookies.ov_banned_uid);
+}
 app.post('/banned/continue', async (req, res) => {
-    const user = await banRequestUser(req);
-    const ipBan = await (async () => { try { return await db.getIpBan(req.ip, null); } catch { return null; } })();
-    let subject = null;
-    if (user && user.is_banned) subject = await db.getUserById(user.id);
-    else if (ipBan && ipBan.user_id) subject = await db.getUserById(ipBan.user_id);
-    else {
-        // A browser that was signed in as the banned account when it saw the ban page carries a
-        // signed id. It used to be the display name in plain text, looked up as a username, so
-        // anyone could lift any account's ban by sending a made-up cookie.
-        const uid = verifyBannedUidCookie(req.cookies && req.cookies.ov_banned_uid);
-        if (uid) subject = await db.getUserById(uid) || null;
-    }
-    res.clearCookie('ov_banned'); res.clearCookie('ov_banned_name'); res.clearCookie('ov_banned_uid');
+    const [user, ipBan] = await Promise.all([readBanPageUser(req), readIpBan(req.ip)]);
+    if (user === BAN_UNKNOWN || ipBan === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
+    const subjectId = banContinueSubjectId(user, ipBan, req.cookies);
+    const subject = subjectId ? await readWithinBanWait(() => db.getUserById(subjectId)) : null;
+    // Whose ban it is could not be read: the cookies stay, so "Try again" lifts it (never "lifted" with nothing lifted).
+    if (subject === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
+    const clearBanCookies = () => { res.clearCookie('ov_banned'); res.clearCookie('ov_banned_name'); res.clearCookie('ov_banned_uid'); };
     if (!subject) {
+        // A ban on this network that is not this visitor's stays, and the page says so instead of "the ban is lifted".
+        if (ipBan && !isBanExemptAdminUser(user)) return refuseStandingBan(res, { signIn: !user && ipBan.user_id != null });
         // Nothing to lift for this visitor (stray cookie) — just let them through.
+        clearBanCookies();
         return res.json({ ok: true, name: null, lifted: 0 });
     }
     let lifted = [];
@@ -1339,12 +1390,27 @@ app.post('/banned/continue', async (req, res) => {
         console.error('[Ban] continue failed:', e.message);
         return res.status(500).json({ ok: false, error: 'Could not lift the ban right now' });
     }
-    res.json({ ok: true, name: subject.display_name || subject.username, lifted: lifted.length });
+    clearBanCookies();
+    const name = subject.display_name || subject.username;
+    // Another ban on this network (someone else's, or the network's own) still stands: their account is free, the page
+    // says the network is not.
+    const after = await readIpBan(req.ip);
+    if (after === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
+    if (after && !isBanExemptAdminUser(user)) return refuseStandingBan(res, { name, lifted: lifted.length });
+    res.json({ ok: true, name, lifted: lifted.length });
 });
+/** Continue's answer when a network ban stays for this visitor: not ok, so the page never plays "the ban is lifted". */
+function refuseStandingBan(res, { signIn = false, name = null, lifted = 0 } = {}) {
+    const error = signIn ? 'Sign in first. Continue lifts only your own ban.'
+        : name ? 'Your ban is lifted, but this network stays blocked. Only OpenVibe.Live staff can lift that.'
+            : 'This network stays blocked. Only OpenVibe.Live staff can lift that.';
+    res.status(403).set('Cache-Control', 'no-store');
+    return res.json({ ok: false, stays: true, signIn, name, lifted, error });
+}
 
 app.get('/banned', async (req, res) => {
-    const user = await banRequestUser(req);
-    const ipBan = await (async () => { try { return await db.getIpBan(req.ip, null); } catch { return null; } })();
+    const [user, ipBan] = await Promise.all([readBanPageUser(req), readIpBan(req.ip)]);
+    if (user === BAN_UNKNOWN || ipBan === BAN_UNKNOWN) return refuseUnverifiedBan(req, res);
     if (user && !user.is_banned && (!ipBan || isBanExemptAdminUser(user))) { res.clearCookie('ov_banned'); res.clearCookie('ov_banned_name'); return res.redirect('/'); }
     // Make the ban stick to this browser: from now on every visit — signed in or not — lands here.
     const isSecure = String(config.baseUrl || '').startsWith('https');
@@ -1822,6 +1888,9 @@ async function start() {
 
             // Also clean up old live-stream thumbnails (>1 hour)
             liveThumbs.cleanupOldThumbnails();
+            // And the DVR hover pictures kept from them (per-part caps and
+            // post-stream retention live in live-dvr-frames.js; off in drills).
+            require('./streaming/live-dvr-frames').sweep().catch((e) => console.warn('[DVR frames] sweep:', e.message));
 
             // Live pictures are their own 5 s timer below (server/streaming/live-thumb-cadence.js): a first
             // picture within 15 s of go-live and a fresh one about every 30 s while someone is watching. This
@@ -1851,6 +1920,9 @@ async function start() {
         return sync.backfillSubjects();
     },
         { initialDelayMs: 3 * 60 * 1000, jitterMs: 60 * 1000 });
+
+    // Who said no to AI training, read once for everybody right after a start (server/auth/ai-training.js warm).
+    require('./utils/jobs').every('ai-training-warm', 6 * 60 * 60 * 1000, () => require('./auth/ai-training').warm(), { initialDelayMs: 500, jitterMs: 0 });
 
     // 8b2. Raw analytics retention (ADR-021): events older than 30 days go, bot events older than 7, in bounded
     // batches; hourly/daily rollups stay. Nightly, first run a few minutes after boot.

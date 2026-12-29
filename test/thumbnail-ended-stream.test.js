@@ -24,6 +24,8 @@ console.warn = () => {};
     const db = require('../server/db/database');
     const streams = { 3064: { id: 3064, user_id: 7, is_live: 0 }, 3065: { id: 3065, user_id: 7, is_live: 1 }, 3066: { id: 3066, user_id: 8, is_live: 0 } };
     db.getStreamById = async (id) => streams[id] || null;
+    // Each reads as a public stream (who may see a picture: thumbnail-visibility.test.js).
+    db.getStreamPictureGate = async (id) => ({ id, user_id: 7, unlisted: false, slot_kind: 'normal', agent_visibility: null });
     db.getUserById = async (id) => (id === 7 ? { id: 7, avatar_url: 'https://openvibe.network/avatars/7.png' } : { id, avatar_url: null });
     const auth = require('../server/auth/auth');
     auth.optionalAuth = (req, res, next) => next();

@@ -132,6 +132,7 @@ const server = http.createServer((req, res) => {
         return res.end(js[url.pathname]);
     }
     res.setHeader('Content-Type', 'text/html');
+    if (/^\/shared\/theme-(season\.css|first\.js)$/.test(url.pathname)) { req.url = req.url.replace(/^\/shared/, ''); return require('openvibe-shared/serve').handler()(req, res, () => { res.statusCode = 404; res.end(); }); }   // as Live serves them (server/web/theme-paint.js)
     res.end(page(themes.find(({ id }) => id === url.searchParams.get('theme')) || themes[0]));
 });
 const ev = (p, expr) => p.evaluate(expr);

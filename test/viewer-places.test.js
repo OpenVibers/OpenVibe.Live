@@ -62,7 +62,7 @@ assert.match(routes, /ls\.total_viewer_count = ls\.viewer_places\.total;/);
 // ── The broadcaster: one poll of the channel's answer, merged over its streams ──
 const bc = read('public/js/broadcast.js');
 assert.ok(!/_pollRestreamViewerCounts|_startRsViewerPoll|integration\/validate', \{ method: 'POST', body: \{ robot_input: rs\.robotId/.test(bc), 'the old destination-list and RobotStreamer polls are gone');
-assert.match(bc, /api\(`\/streams\/channel\/\$\{encodeURIComponent\(currentUser\.username\)\}\?pollOnly=1`\)/);
+assert.match(bc, /api\(`\/streams\/channel\/\$\{encodeURIComponent\(currentUser\.username\)\}\?pollOnly=1&mine=1`\)/);
 const fnSrc = (src, name) => {
     const m = new RegExp(`\\n((?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\})\\n`).exec(src);
     assert.ok(m, `${name}() is there`);

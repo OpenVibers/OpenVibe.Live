@@ -20,11 +20,17 @@
  *   /dashboard/… /broadcast/… /chat/… /rundown/…        any depth: these pages route sub-paths themselves (/arena/… redirects)
  *   /@user  /@user/<slot>                               a user that exists; a renamed one's old name
  *                                                       answers 302 → /@current (never a bare /name)
+ *   /to/user                                            302 → /@user for a user that exists (a renamed one's old name:
+ *                                                       → /@current), else 404: other sites refuse an @ in a link
+ *                                                       (RobotStreamer's description, docs/restreaming.md#your-page-there)
  *   /vod/:id  /clip/:id                                 a numeric id 301s to OpenVibe.Video before this runs
  *                                                       (server/web/video-handover.js); anything else is
  *                                                       answered here (a 404)
  *   /p/:slug                                            a paste that exists
  *   /recap/:streamId  /stream/:id                       a stream that exists
+ *
+ * Pages that moved to another site (/how-it-works, /feed …) or that people guess (/videos, /recordings → /content) 301
+ * there before this runs (server/web/moved-pages.js).
  *
  * Everything else is 404. Server routes (API, docs, overlays, popouts, legal pages, static files)
  * answer before the fallback and are not affected.
@@ -40,6 +46,7 @@ const access = require('../media-proxy/access');
 
 const OK = 200;
 const NOT_FOUND = 404;
+const UNAVAILABLE = 503;   // a channel whose account the database did not answer (in time): "Try again", never a held page
 
 // Pages that exist only at their exact path.
 const EXACT = new Set(['content', 'moments', 'vods', 'clips', 'pastes', 'updates', 'documentation', 'glossary', 'settings', 'admin', 'themes', 'search']);
@@ -149,9 +156,13 @@ async function pasteStatus(req, slug) {
 async function channelStatus(segment) {
     const m = CHANNEL_RE.exec(segment);
     if (!m) return NOT_FOUND;
-    try {
-        return (await db.getChannelByUsername(m[1]) || await db.getUserByUsername(m[1])) ? OK : NOT_FOUND;
-    } catch { return OK; }
+    // As the /@user page itself (seo/pages.js _channelAccount, plan 79 OPS-06): a database that does not answer within
+    // LOOKUP_DEADLINE_MS, or fails, is a 503 "try again" at once, never a held request.
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, LOOKUP_DEADLINE_MS, UNAVAILABLE); });
+    const read = (async () => (await db.getChannelByUsername(m[1]) || await db.getUserByUsername(m[1])) ? OK : NOT_FOUND)()
+        .catch(() => UNAVAILABLE);
+    return Promise.race([read, late]).finally(() => clearTimeout(timer));
 }
 
 /** /@user/agents/<ags_…>: an agent stream that exists, under its owner's channel. */
@@ -170,7 +181,8 @@ async function streamStatus(id) {
 }
 
 /**
- * 200 or 404 for a GET of `req.path`, which the SPA fallback is about to answer with the shell.
+ * 200 or 404 for a GET of `req.path`, which the SPA fallback is about to answer with the shell (503 for a channel whose
+ * account the database did not answer: the fallback sends the "Try again" page instead).
  * Never rejects.
  */
 async function statusFor(req) {
@@ -195,6 +207,7 @@ async function statusFor(req) {
             case 'p': return await pasteStatus(req, second);
             case 'recap':
             case 'stream': return await streamStatus(second);
+            case 'to': return await channelStatus(`@${second}`);   // spaFallback sends a found one on to /@<name>
             default: return NOT_FOUND;
         }
     } catch (err) {
@@ -216,9 +229,12 @@ function spaFallback(sendShell) {
         }
         let status = await statusFor(req);
         if (res.headersSent) return;
+        if (status === UNAVAILABLE) return require('../seo/pages').sendChannelUnavailable(req, res, req.path).catch(next);
+        const to = /^\/to\/([A-Za-z0-9_]{3,24})\/?$/.exec(req.path);
+        if (to && status === OK) return res.redirect(302, `/@${to[1]}`);
         if (status === NOT_FOUND) {
             // Aliases are temporary and privacy-sensitive; never consult local audit history.
-            const m = /^\/@([A-Za-z0-9_]{3,24})(\/[^/]+)?\/?$/.exec(req.path);
+            const m = to ? [null, to[1], undefined] : /^\/@([A-Za-z0-9_]{3,24})(\/[^/]+)?\/?$/.exec(req.path);
             if (m && !req.liveIdentity && !req.liveLocalProfile) {
                 const handles = require('../auth/usernames');
                 const target = await handles.channelTarget(m[1]).catch(() => null);

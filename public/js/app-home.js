@@ -62,7 +62,8 @@ async function apiSWR(path, onData, { ttl = 120000, onFresh, isCurrent, cachePat
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
     if (cached && (cached.v !== _SWR_SCHEMA || typeof cached.at !== 'number' || !cached.d)) cached = null;
     const fresh = cached && (Date.now() - (cached.at || 0)) < ttl;
-    if (fresh) { try { onData(cached.d, true); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
+    // The third argument is when the kept answer was received, for data that says how long it may be shown (AI moments).
+    if (fresh) { try { onData(cached.d, true, cached.at); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
     try {
         const live = await api(path);
         if (isCurrent && !isCurrent()) return;
@@ -76,27 +77,6 @@ async function apiSWR(path, onData, { ttl = 120000, onFresh, isCurrent, cachePat
         if (fresh) return cached.d;
         throw err;
     }
-}
-
-/**
- * A username outside chat that behaves like a username inside chat.
- *
- * Names on the home page's activity and leaderboard cards were either plain bold text or a bare
- * link to the channel. In chat the same name opens a menu — message them, view the channel, mod
- * actions if you have them — and people reasonably expect that everywhere a name appears. This
- * emits the same data-* contract showChatContextMenu() reads, so one menu serves both.
- *
- * `u` may be an object ({username, display_name, user_id}) or a bare username string.
- */
-function ovUserTag(u, label) {
-    const core = typeof u === 'string' ? u : (u && (u.username || u.core_username)) || '';
-    const name = label || (typeof u === 'string' ? u : (u && (u.display_name || u.username))) || core;
-    if (!core) return esc(name || '');
-    const id = (typeof u === 'object' && u && (u.user_id ?? u.id)) ?? '';
-    return `<span class="ov-user" role="button" tabindex="0" title="${esc(name)} — open menu"`
-        + ` data-username="${esc(name)}" data-core-username="${esc(core)}" data-user-id="${esc(String(id))}"`
-        + ` onclick="ovUserMenu(event)" oncontextmenu="ovUserMenu(event)"`
-        + ` onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();ovUserMenu(event);}">${esc(name)}</span>`;
 }
 
 /**
@@ -158,13 +138,18 @@ function _wholeOnce(img, url) {
 }
 let _heroCopyPaused = false;
 
+// The audience and its activity in a headline line: the page's own, or a measuring copy of it.
+function _heroFillLine(line, phrase) {
+    const act = line.querySelector('.hero-activity');
+    line.querySelector('.hero-rotate').textContent = phrase;
+    act.textContent = OVHomeHeroCopy.activity(_heroSloganView?.activities, phrase);
+    act.toggleAttribute('data-compact', OVHomeHeroCopy.compactActivity(act.textContent));
+}
+
 function _setHeroAudience(copy, phrase) {
     if (!copy.audience.node || !copy.generated || !copy.authored) return;
     // Both versions occupy the same slot from the first paint.
-    copy.audience.node.textContent = phrase;
-    const act = document.getElementById('hero-activity');
-    const acts = _heroSloganView && _heroSloganView.activities;
-    if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+    _heroFillLine(copy.generated, phrase);
     // The words between are drawn anew with every phrase: the line re-centres as a new line, and nothing already on
     // screen moves (Chrome counted the old " for " as a layout shift).
     for (const node of [...copy.generated.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.replaceWith(node.data);
@@ -172,42 +157,125 @@ function _setHeroAudience(copy, phrase) {
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
     copy.generated.hidden = !phrase;
-    _fitHeroHeadline(copy);
+    if (!_fitHeroHeadline(copy)) _measureHeroCopy(copy);
 }
 
-// Shrink the visible line until it sits in two lines at the current column width and theme font. A long or localized
-// line stops at a readable size and wraps on: it's never cut.
+// The line shown takes the size measured for its phrase (null: the authored line); false when that is not measured yet.
 function _fitHeroHeadline(copy) {
-    const line = copy.generated?.hidden ? copy.authored : copy.generated;
-    if (!line?.clientWidth) return;
-    line.style.removeProperty('font-size');
-    line.style.alignSelf = 'center';   // its own height, not its place's
-    const floor = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05;
-    const style = getComputedStyle(line);
-    let size = parseFloat(style.fontSize);
-    while (size > floor && line.offsetHeight > 2.5 * parseFloat(style.lineHeight)) {   // a third line
-        size = Math.max(floor, size - 2);
-        line.style.fontSize = size + 'px';
-    }
-    line.style.removeProperty('align-self');
+    const head = !copy.generated.hidden, line = head ? copy.generated : copy.authored, size = copy.fits?.get(head ? copy.audience.node.textContent : null);
+    if (size == null) return false;
+    line.style.fontSize = size;
+    return true;
 }
 
-// Keep room for the tallest line of the whole batch, so that a rotation never moves what is below. An ordinary batch
-// needs no more than the two lines the styles keep free.
-function _reserveHeroCopy(copy) {
-    const boxes = [[copy.audience, copy.authored?.parentElement], [copy.quip, copy.quip.node]];
-    for (const [track, box] of boxes) {
+// Shrink each line until it sits in two lines at the current column width and theme font (a long or localized line stops
+// at a readable size and wraps on: it's never cut), and keep room for the tallest line of the whole batch, so that a
+// rotation never moves what is below; an ordinary batch needs no more than the two lines the styles keep free.
+// 12-29: the fit set a size and read the height back, 2 px at a time, and the room showed every phrase in turn and read
+// the box: some 90 layouts forced while a phone loaded the home (170 ms at 4x). Now every phrase, at every size the fit
+// can try (2 px apart, from the line's own size down to 1.05rem: 16 cover 2.5rem at a 22 px root), goes at once into a
+// hidden copy of the line's place (.hero-ruler); the Frame's beat reads them all with one layout, then writes the sizes
+// and the room, and the copies go before the frame is drawn. A rotation then only writes the size found for its phrase.
+// `all`: a new width, font or text size, when the room of a batch already shown is measured again.
+function _measureHeroCopy(copy, all) {
+    copy.all ||= all;
+    if (copy.queued) return;
+    copy.queued = 1;
+    queueMicrotask(() => {   // one set of copies for all a task asks
+        const place = copy.authored.parentElement, { audience, quip } = copy, lines = new Map(), now = copy.all;
+        copy.all = copy.queued = 0;
+        copy.rulers?.forEach((r) => r.remove());
+        if (!place.isConnected) return;
+        const ruler = (box, cls) => box.appendChild(Object.assign(document.createElement('div'), { className: cls + ' hero-ruler', inert: true }));
+        const dup = (tape, src) => {
+            const line = tape.appendChild(src.cloneNode(true));
+            for (const n of [line, ...line.querySelectorAll('[id]')]) n.removeAttribute('id');
+            line.removeAttribute('hidden'); line.removeAttribute('style'); line.classList.remove('is-standby');
+            return line;
+        };
+        const heads = ruler(place, 'hero-tagline'), quips = ruler(quip.node?.parentElement || place, '');
+        for (const phrase of new Set([copy.generated.hidden ? null : audience.node.textContent, ...audience.values])) {
+            lines.set(phrase, Array.from({ length: 16 }, (_, k) => {
+                const line = dup(heads, phrase == null ? copy.authored : copy.generated);
+                if (phrase != null) _heroFillLine(line, phrase);
+                line.style.fontSize = `max(1.05rem, 1em - ${2 * k}px)`;
+                return line;
+            }));
+        }
         // A page someone comes back to shows its last batch: its room stays until an answer brings another, or none.
-        if (!box || (!track.values.length && track.kept === track.values)) continue;
-        track.kept = track.values;
-        box.style.removeProperty('min-height');
-        if (!track.values.length) continue;
-        const shown = track.node.textContent;
-        const heights = track.values.map((value) => { track.show(value); return box.getBoundingClientRect().height; });
-        track.show(track.values.includes(shown) ? shown : track.values[track.index]);
-        const tallest = Math.max(...heights);
-        if (tallest > Math.min(...heights) + 1) box.style.minHeight = tallest + 'px';
+        const rooms = [[audience, place], [quip, quip.node]].filter(([t, box]) => box && (t.kept !== t.values || now && t.values.length));
+        if (quip.node) for (const value of quip.values) dup(quips, quip.node).textContent = value;
+        const rulers = copy.rulers = [heads, quips];
+        _heroBeat('ov-hero-copy', () => {
+            if (copy.rulers !== rulers || !place.clientWidth) return () => rulers.forEach((r) => r.remove());
+            const floor = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05 + .01, fits = new Map(), heights = new Map();
+            const free = heads.getBoundingClientRect().height, height = (el) => el.getBoundingClientRect().height;   // the two lines kept free
+            for (const [phrase, sizes] of lines) {
+                let k = 0, size, style;
+                // a third line, at that size
+                while ((size = parseFloat((style = getComputedStyle(sizes[k])).fontSize)) > floor && sizes[k].offsetHeight > 2.5 * parseFloat(style.lineHeight) && k < 15) k++;
+                fits.set(phrase, k ? size + 'px' : '');
+                heights.set(phrase, Math.max(free, height(sizes[k])));
+            }
+            const said = [...quips.children].map(height);
+            return () => {
+                rulers.forEach((r) => r.remove());
+                copy.rulers = null;
+                copy.fits = fits;
+                _fitHeroHeadline(copy);
+                for (const [track, box] of rooms) {
+                    const all = track === quip ? said : track.values.map((v) => heights.get(v));
+                    track.kept = track.values;
+                    box.style.removeProperty('min-height');
+                    if (all.length && Math.max(...all) > Math.min(...all) + 1) box.style.minHeight = Math.max(...all) + 'px';
+                }
+            };
+        });
+    });
+}
+
+// The headline and the line under it turn word by word (12-26, the owner: "make this way more animated/effects in a smooth
+// seamless way"): the old words lift and dissolve, the new ones rise into focus, and a glint runs over them. Both are drawn
+// by copies laid over the line; the line itself holds its words, its place and its name for a screen reader all the while.
+// The words change at once; the copies are laid over the line in the Frame's beat, from the box it reads there (12-29:
+// read here, it laid out a page that had just changed). The line keeps its box while its words change (its room is kept
+// for the tallest), so the old words' copy (taken before the change) and the new ones' sit in the same box.
+function _heroGhost(line, at) {
+    const ghost = line.cloneNode(true), words = [];
+    ghost.removeAttribute('id'); ghost.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+    ghost.classList.add('hero-ghost'); ghost.setAttribute('aria-hidden', 'true'); ghost.inert = true;
+    Object.assign(ghost.style, { left: `${at.left}px`, top: `${at.top}px`, width: `${at.width}px`, height: `${at.height}px` });
+    const walk = document.createTreeWalker(ghost, NodeFilter.SHOW_TEXT), texts = [];
+    while (walk.nextNode()) texts.push(walk.currentNode);
+    for (const text of texts) {
+        text.replaceWith(...text.data.split(/(\s+)/).filter(Boolean).map((part) => {
+            if (!part.trim()) return document.createTextNode(part);
+            const word = document.createElement('span');
+            word.className = 'hero-w'; word.textContent = part; words.push(word);
+            return word;
+        }));
     }
+    return { ghost, words };
+}
+function _heroTurn(line, old, at, { rise, blur, step }) {
+    const was = _heroGhost(old, at), now = _heroGhost(line, at), moves = [], place = line.parentElement;
+    place.append(was.ghost, now.ghost);
+    was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: `translateY(-${rise}em)`, filter: `blur(${blur}px)` }],
+        { duration: 280, delay: i * step * .3, easing: 'cubic-bezier(.4,0,.8,.5)', fill: 'both' })));
+    now.words.forEach((w, i) => {
+        moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)`, filter: `blur(${blur}px)` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
+            { duration: 640, delay: 230 + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
+        moves.push(w.animate([{ backgroundPosition: '100% 0' }, { backgroundPosition: '0% 0' }], { duration: 820, delay: 560 + i * step * 1.3, easing: 'ease-in-out', fill: 'both' }));
+    });
+    const all = 560 + now.words.length * step * 1.3 + 820, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
+    let over = false;
+    const end = () => {
+        if (over) return;
+        over = true;
+        hold.cancel(); moves.forEach((m) => m.cancel()); was.ghost.remove(); now.ghost.remove();
+    };
+    hold.onfinish = end;
+    return { cancel: end };
 }
 
 function _stopHeroCopyTimers(copy) {
@@ -238,26 +306,24 @@ function _syncHeroCopy(view) {
         }
         if (stopped || track.values.length < 2) continue;
         const timer = track.timer = setInterval(function rotateHeroCopy() {
-            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden) return;
+            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden || _heroResting()) return;
             track.index = (track.index + 1) % track.values.length;
-            const actNode = track === copy.audience ? document.getElementById('hero-activity') : null, actWas = actNode?.textContent;
+            track.animation?.cancel();
+            track.animation = null;
+            const head = track === copy.audience, line = head ? copy.generated : track.node;
+            // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
+            // Pause remove both clocks. A headline nobody has in view just changes.
+            const old = !calm && line?.animate && !line.hidden && line.cloneNode(true);
             track.show(track.values[track.index]);
-            // There's no blank frame preceding a word change. Calm rotates half as often
-            // without fades; Off and Pause remove both clocks.
-            if (!calm) {
-                track.animation?.cancel();
-                // 12-19: the audience and its activity roll up into place like a slot; the quip rises a little
-                const roll = track === copy.audience;
-                const frames = roll
-                    ? [{ opacity: .8, transform: 'translateY(.12em)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
-                    : [{ opacity: .8, transform: 'translateY(3px)' }, { opacity: track.opacity, transform: 'none' }];
-                const timing = { duration: roll ? 460 : 380, easing: 'cubic-bezier(.2,.8,.2,1)' };
-                track.animation = track.node.animate?.(frames, timing);
-                if (actNode && actNode.textContent !== actWas) actNode.animate?.(frames, { ...timing, delay: 40 });   // only a new word rolls
-            }
+            if (old) _heroBeat(head ? 'ov-hero-turn' : 'ov-hero-turn-quip', () => {
+                const box = line.getBoundingClientRect();
+                const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
+                    && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
+                return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 }); });
+            });
         }, track.interval * (calm ? 2 : 1));
     }
-    if (copy.tracks.some(t => t.node && t.kept !== t.values)) _reserveHeroCopy(copy);
+    if (copy.authored && copy.tracks.some(t => t.node && t.kept !== t.values)) _measureHeroCopy(copy);
     if (copy.button) {
         copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
@@ -268,23 +334,26 @@ function _syncHeroCopy(view) {
 function _mountHeroCopy(view) {
     const find = id => view.page.querySelector('#' + id);
     const none = [];
-    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: none, kept: none, index: 0 });
-    const audience = track('hero-rotate', 3000, 1);
-    const quip = track('hero-quip', 5000, .92);
+    const track = (id, interval) => ({ node: find(id), interval, values: none, kept: none, index: 0 });
+    const audience = track('hero-rotate', 5200);
+    const quip = track('hero-quip', 6800);
     const copy = view.copy = {
         audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
-    const fit = () => { if (copy.authored) { _fitHeroHeadline(copy); _reserveHeroCopy(copy); } };
+    const fit = () => { if (copy.authored) _measureHeroCopy(copy, 1); };
     if (copy.authored) {
         let width = 0;
         copy.resize = new ResizeObserver(([box]) => {   // a new height is its own doing: only a new width is news
             if (box.contentRect.width === width) return;
+            const first = !width;
             width = box.contentRect.width;
-            fit();
+            if (!first || !copy.fits) fit();   // its first width is the one measured at the start, unless that found none
         });
+        fit();
         copy.resize.observe(copy.authored.parentElement);
-        document.fonts.ready.then(() => { if (_heroSlogansCurrent(view)) fit(); });
+        // Asking for document.fonts.ready brings the page's styles up to date: it is asked in the beat (12-29: 130 ms at 4x).
+        _heroBeat('ov-hero-fonts', () => { document.fonts.ready.then(() => { if (_heroSlogansCurrent(view)) fit(); }); });
     }
     audience.show = phrase => _setHeroAudience(copy, phrase);
     quip.show = phrase => { quip.node.textContent = phrase; };
@@ -408,6 +477,12 @@ function _heroCountUp(el, target) {
     };
     requestAnimationFrame(step);
 }
+/* "Right now": the live numbers, and with nobody live what there is instead (home-hero-copy.js `now`, which the server's
+   first paint draws with too). Without that script, or an answer from before it, the live numbers alone as before. */
+function _heroNowSection(row, spark, quiet) {
+    if (window.OVHomeHeroCopy && OVHomeHeroCopy.now) return OVHomeHeroCopy.now.section(row, spark, quiet || null);
+    return `<section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${row}</div>${spark}</section>`;
+}
 function renderHeroStats(stats) {
     try { _renderHeroStats(stats); }
     catch (err) {
@@ -427,6 +502,8 @@ function _renderHeroStats(stats) {
     // board is built first. A const declared between them is a temporal dead zone, which is how
     // this function came to render an empty board twice today.
     const CC = stats.concurrency || {};
+    // Whether OpenVibe is taking money at all (the server's answer, from Billing). No answer counts as closed.
+    const moneyOpen = stats.paymentsOpen === true;
     const groups = [];
 
     // ── Right now ────────────────────────────────────────────────
@@ -435,7 +512,7 @@ function _renderHeroStats(stats) {
     const now = [
         { key: 'liveNow', metric: 'liveNow', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h), cls: stats.liveNow > 0 ? 'hero-stat--live' : '', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
         { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow) },
-        { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anonymous chatters and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
+        { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anons and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         ...(stats.streamedWeek != null ? [{ key: 'streamedWeek', icon: 'fa-tower-broadcast', num: stats.streamedWeek, label: 'Went live', title: 'People who went live in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.streamedWeek, stats.prevStreamedWeek) }] : []),
     ];
     // Viewers over the last 24 hours (5-minute samples): trends read better than a snapshot. It opens the
@@ -475,9 +552,11 @@ function _renderHeroStats(stats) {
     });
 
     // ── Economy ──────────────────────────────────────────────────
-    // The money four (tips, supporters, Vibes bought, subs) count from the Vibes relaunch. While all four are still
-    // zero they are one chip that says so ("none yet since 17 Oct"), not four bare zeros that read as a dead site; the
-    // first tip brings the four back. Every one of them is still said: nothing is hidden.
+    // While Billing says payments are closed the board carries no money figure: a number that stands at zero, or a
+    // card that asks somebody to tip, would be false while nobody can pay. OpenCoins and channel points stay under
+    // a plain name; the four money numbers come back the day Billing says payments open.
+    // With payments open the money four count from the Vibes relaunch: while all four are zero they are one chip
+    // ("none yet since 17 Oct"), not four bare zeros that read as a dead site. Nothing is hidden.
     const money = [
         { icon: 'fa-hand-holding-dollar', num: stats.vibesTipped, label: 'Vibes tipped', metric: 'vibes', title: 'Vibes tipped to streamers (100 Vibes = $1), on Live, PowerChat and OpenVibe.Tips', recent: R.vibes },
         { recent: R.supporters, icon: 'fa-hand-holding-heart', num: stats.supporters, label: 'Supporters', metric: 'supporters', title: 'People who have tipped a streamer' },
@@ -492,8 +571,8 @@ function _renderHeroStats(stats) {
         html: `<div class="hero-stat hero-stat--fresh" data-tip="${esc(JSON.stringify(freshTip))}"><i class="fa-solid fa-hand-holding-heart"></i><div class="hero-stat-meta"><span class="hero-stat-word">None yet</span><span class="hero-stat-label">Tips and subs${since ? ` · since ${esc(since)}` : ''}</span></div></div>`,
     };
     groups.push({
-        kicker: 'Economy', icon: 'fa-coins', rows: [
-            ...(moneyFresh ? [fresh] : money),
+        kicker: moneyOpen ? 'Economy' : 'Coins and points', icon: 'fa-coins', rows: [
+            ...(moneyOpen ? (moneyFresh ? [fresh] : money) : []),
             // OpenCoins are network-wide; channel points below are per channel. Shown only when the wallet service
             // answered: zeroed chips would read as "nobody has any". (Coins held was coins earned less 50 spent: gone.)
             ...(stats.coinsEarned != null ? [
@@ -503,7 +582,9 @@ function _renderHeroStats(stats) {
             ] : []),
             { icon: 'fa-coins', num: stats.pointsEarned, label: 'Points earned', metric: 'points', title: 'Channel points earned by viewers (watching, chatting, following) — per channel, unlike OpenCoins', recent: R.points },
             { icon: 'fa-gift', num: stats.pointsSpent, label: 'Points spent', metric: 'pointsSpent', title: `Channel points spent on rewards · ${_fmtCount(stats.redemptions || 0)} rewards redeemed`, recent: R.pointsSpent, sub: stats.redemptions ? `${_fmtCount(stats.redemptions)} rewards` : '' },
-            { recent: R.goals, icon: 'fa-bullseye', num: stats.goalsActive, label: 'Goals', title: `Donation goals running now · ${stats.goalsReached || 0} reached so far`, sub: stats.goalsReached ? `${_fmtCount(stats.goalsReached)} reached` : '' },
+            ...(moneyOpen ? [{ recent: R.goals, icon: 'fa-bullseye', num: stats.goalsActive, label: 'Goals', title: `Donation goals running now · ${stats.goalsReached || 0} reached so far`, sub: stats.goalsReached ? `${_fmtCount(stats.goalsReached)} reached` : '' }] : [
+                { icon: 'fa-gift', num: stats.redemptions, label: 'Point rewards redeemed', title: 'Rewards people reached with channel points' },
+            ]),
         ],
     });
 
@@ -595,7 +676,7 @@ function _renderHeroStats(stats) {
         byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
         // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
         // that number exists; never a zero for a number nobody answered (12-20 review).
-        (Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
+        (moneyOpen && Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
             || (stats.coinsEarned != null && byLabel('Coins earned'))
             || (stats.pointsEarned != null && byLabel('Points earned'))
             || null].filter(Boolean);
@@ -604,7 +685,7 @@ function _renderHeroStats(stats) {
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join('')}</div>${spark ? spark.html : ''}</section><section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
+        <div class="hero-stat-strip hsd">${_heroNowSection(['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join(''), spark ? spark.html : '', stats.quiet)}<section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
             <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
             <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
@@ -614,14 +695,16 @@ function _renderHeroStats(stats) {
         <button type="button" class="hero-stat-more" id="hero-stat-more" aria-expanded="${open}" aria-controls="hero-stat-full">
             <span class="hero-stat-more-icon" aria-hidden="true"><i class="fa-solid fa-chart-simple"></i></span><span class="hero-stat-more-text"></span><i class="fa-solid fa-chevron-down hero-stat-more-chev" aria-hidden="true"></i>
         </button>
-        <div class="hero-stat-full" id="hero-stat-full" ${open ? '' : 'hidden'}>
+        <div class="hero-stat-full" id="hero-stat-full" hidden></div>`;
+    // The full board is built the first time it is opened, not with the page: closed, it was 504 elements of the
+    // hero's 2,067 (12-29, 390 px), laid out and restyled on every frame that touched the hero, for a view one tap away.
+    _heroStatFullHTML = `
             ${groups.filter(g => g.rows.length).map(g => `
             <div class="hero-stat-group">
                 <span class="hero-stat-kicker"><i class="fa-solid ${g.icon}"></i>${g.kicker}</span>
                 <div class="hero-stat-row">${g.rows.map(chip).join('')}</div>
             </div>`).join('')}
-            <a class="hero-stat-all-sites" href="https://openvibe.network/stats"><i class="fa-solid fa-chart-column" aria-hidden="true"></i><span>Stats for every OpenVibe site</span><i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a>
-        </div>`;
+            <a class="hero-stat-all-sites" href="https://openvibe.network/stats"><i class="fa-solid fa-chart-column" aria-hidden="true"></i><span>Stats for every OpenVibe site</span><i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a>`;
 
     const btn = wrap.querySelector('#hero-stat-more');
     const full = wrap.querySelector('#hero-stat-full');
@@ -676,6 +759,7 @@ function _renderHeroStats(stats) {
         // several hundred pixels short of where the board actually settles, and the animation
         // finished with a jump. Write the final text first, measure, animate, then count up from
         // zero over the top of it.
+        if (full.hidden) _buildHeroStatFull(full);
         const pending = full.hidden ? [...full.querySelectorAll('.hero-stat-num[data-n]:not([data-counted])')] : [];
         pending.forEach(el => { el.textContent = _heroStatFmt(parseInt(el.dataset.n, 10) || 0); });
         swap();
@@ -686,8 +770,21 @@ function _renderHeroStats(stats) {
         if (window.OVNum) OVNum.mount(el, parseInt(el.dataset.n, 10) || 0);
     });
     _startHeroStatsLive();
-    if (open) full.querySelectorAll('.hero-stat-num[data-n]').forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
     _heroBindInteractions(wrap);
+}
+let _heroStatFullHTML = '';
+/**
+ * The full board, built into its (closed) box on the first open. It shows what the strip shows: the numbers, pills and
+ * stale marks the live poll has written since the board was drawn are written into it as well.
+ */
+function _buildHeroStatFull(full) {
+    if (!full || full.dataset.built) return;
+    full.dataset.built = '1';
+    full.innerHTML = _heroStatFullHTML;
+    const view = _heroSloganView;
+    if (view && view.liveStats) _applyHeroStatsLive(full, view, view.liveStats, true);
+    if (view) _markHeroChatStatsStale(full, view.chatCountOutages || []);
+    _heroBindInteractions(full);
 }
 
 /**
@@ -703,27 +800,143 @@ function _renderHeroStats(stats) {
  * backs off when a request fails so a server having a bad minute does not get hammered.
  */
 let _heroStatsTimer = null, _heroStatsBackoff = 0;
+const HERO_CHAT_COUNT_KEYS = ['weeklyActive', 'chatMessages', 'prevWeeklyActive'];
 function _acceptHeroStatsResult(view, request) {
     if (!_heroSlogansCurrent(view) || request <= view.statsApplied) return false;
     view.statsApplied = request;
     return true;
 }
 
-function _markHeroChatStatsStale(wrap, stale) {
+function _heroStatsObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function _rememberHeroChatStats(view, stats, latest) {
+    const outages = HERO_CHAT_COUNT_KEYS.filter(key => {
+        const value = stats[key];
+        return !Object.hasOwn(stats, key) || (value !== null && !Number.isFinite(value))
+            || (Array.isArray(stats.chatCountOutages) && stats.chatCountOutages.includes(key));
+    });
+    for (const key of HERO_CHAT_COUNT_KEYS) {
+        if (!outages.includes(key) && (latest || !Object.hasOwn(view.chatCounts, key))) {
+            view.chatCounts[key] = stats[key];
+        }
+    }
+    if (!outages.includes('chatMessages') && Object.hasOwn(stats.recent || {}, 'messages')
+        && (latest || view.recentMessages === undefined)) {
+        view.recentMessages = stats.recent.messages;
+    }
+    if (latest) view.chatCountOutages = outages;
+}
+
+function _setHeroStatDelta(wrap, key, html) {
+    wrap.querySelectorAll(`[data-stat="${key}"]`).forEach(chip => {
+        const pill = chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)');
+        if (!html) pill?.remove();
+        else if (!pill) chip.insertAdjacentHTML('beforeend', html);
+        else if (pill.outerHTML !== html) pill.outerHTML = html;
+    });
+}
+
+function _markHeroChatStatsStale(wrap, outages) {
     const suffix = ' — last confirmed count';
     wrap?.querySelectorAll('[data-stat="weeklyActive"], [data-stat="chatMessages"]').forEach(chip => {
         const number = chip.querySelector('.hero-stat-num');
-        const mark = stale && !!number && number.textContent !== '—';
+        const mark = outages.includes(chip.getAttribute('data-stat')) && !!number && number.textContent !== '—';
         if (mark === chip.hasAttribute('data-stat-stale')) return;
         chip.toggleAttribute('data-stat-stale', mark);
         const label = chip.getAttribute('aria-label');
         if (mark) {
+            chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
             chip.insertAdjacentHTML('beforeend', '<span class="hero-stat-delta is-flat hero-stat-stale-note" title="Last confirmed count">Stale</span>');
             if (label) chip.setAttribute('aria-label', label + suffix);
         } else {
             chip.querySelector('.hero-stat-stale-note')?.remove();
             if (label?.endsWith(suffix)) chip.setAttribute('aria-label', label.slice(0, -suffix.length));
         }
+    });
+}
+/**
+ * One live answer written into the board, in place. `late`: `wrap` is the full board, built after answers came: it is
+ * given the last answer, and the chat counts last confirmed even while they are stale (the strip kept them too).
+ */
+function _applyHeroStatsLive(wrap, view, d, late = false) {
+    const counts = { ...d, ...view.chatCounts };
+    const outages = view.chatCountOutages;
+
+    // Deltas move too — refresh them in place rather than rebuilding the chip.
+    const DELTA_FOR = {
+        users: counts.recent?.users, anons: counts.recent?.anons,
+        streamers: counts.recent?.streamers,
+        liveSessions: counts.recent?.sessions,
+        hoursWatched: counts.recent?.hoursWatched,
+    };
+    // Keep the same chip and focus in both views. One unknown window hides the comparison
+    // without hiding a verified count; a later complete pair can restore the pill.
+    const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
+        ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+    _setHeroStatDelta(wrap, 'weeklyActive', comparison);
+    const messageDelta = outages.includes('chatMessages') || !Number.isFinite(counts.chatMessages)
+        ? '' : _heroRecentDeltaHTML(view.recentMessages);
+    _setHeroStatDelta(wrap, 'chatMessages', messageDelta);
+    // The two instantaneous readings are re-rendered whole: their pill is a percentage
+    // against a moving baseline, not a running total, so patching one number isn't enough.
+    const cc = d.concurrency || {};
+    const reBase = [['liveNow', d.liveNow, cc.liveAvg24h, cc.livePeak24h], ['viewersNow', d.viewersAnalyticsNow ?? d.viewersNow, cc.viewersAvg24h, cc.viewersPeak24h, d.viewersNow]];
+    for (const [key, now, avg, peak, shown] of reBase) {
+        wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => {
+            const html = _baselineDeltaHTML(now, avg, peak, '24h', shown);
+            // Replacing the node every ten seconds whether or not it changed was a steady
+            // stream of mutations for every observer watching the board.
+            if (html && el.outerHTML !== html) el.outerHTML = html;
+        });
+    }
+    for (const [key, rec] of Object.entries(DELTA_FOR)) {
+        if (outages.includes(key)) continue;
+        const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
+        if (!html) continue;
+        wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+    }
+    for (const [key, value] of Object.entries(counts)) {
+        if (key === 'recent' || key === 'chatCountOutages') continue;
+        if (outages.includes(key) && !(late && Object.hasOwn(view.chatCounts, key))) continue;
+        wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
+            if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
+                delete el.dataset.n;
+                delete el.dataset.shape;
+                el.classList.remove('ovnum', 'is-up', 'is-down');
+                el.setAttribute('aria-label', 'Unavailable');
+                if (el.textContent !== '—') el.textContent = '—';
+                el.closest('.hero-stat')?.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
+                return;
+            }
+            el.removeAttribute('aria-label');
+            if (Number(el.dataset.n) === Number(value)) return;
+            if (window.OVNum) OVNum.set(el, value); else el.textContent = _heroStatFmt(value);
+            el.dataset.n = String(value);
+        });
+    }
+    _markHeroChatStatsStale(wrap, outages);
+    // Somebody went live, or the last one ended: the panel turns in place, the same height either way. Every answer
+    // is applied: the first with facts builds the quiet layer under a board drawn without it, and one without them
+    // (null, the read unavailable) shows the live numbers rather than keeping an older "Nobody is live".
+    if (!late && window.OVHomeHeroCopy && OVHomeHeroCopy.now) OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet || null);
+    // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
+    // disclosure follow the same poll, not just the first render.
+    const aiNow = Number(d.aiViewersNow) || 0;
+    const aiIncludedNow = d.aiViewersIncludedNow == null ? aiNow : Number(d.aiViewersIncludedNow) || 0;
+    wrap.querySelectorAll('[data-stat="liveNow"], [data-stat="viewersNow"]').forEach(chip => {
+        const n = Number(chip.querySelector('.hero-stat-num')?.dataset.n || 0);
+        chip.classList.toggle('hero-stat--live', n > 0);
+        if (chip.dataset.stat !== 'viewersNow') return;
+        const ai = chip.querySelector('.hero-stat-ai');
+        if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.hidden = !(aiNow > 0); }
+        let tip = null; try { tip = JSON.parse(chip.dataset.tip || 'null'); } catch { tip = null; }
+        if (tip) {
+            tip.title = _homeWatchTitle(aiNow, aiIncludedNow);
+            chip.dataset.tip = JSON.stringify(tip);
+        }
+        chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
     });
 }
 function _startHeroStatsLive() {
@@ -741,88 +954,17 @@ function _startHeroStatsLive() {
         const next = (ms) => { if (_heroStatsTimer === timer) schedule(ms); };
         try {
             const d = await api('/home/stats-live?chat=fresh');
-            if (!d || !Object.hasOwn(d, 'chatMessages')) throw new Error('Missing live stats');
+            if (!_heroStatsObject(d)) throw new Error('Missing live stats');
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
             _heroStatsBackoff = 0;
-            const counts = _heroChatStats(d);
-            view.liveStats = counts;
-            view.statsStale = false;
-            _markHeroChatStatsStale(wrap, false);
-
-            // Deltas move too — refresh them in place rather than rebuilding the chip.
-            const DELTA_FOR = {
-                users: counts.recent?.users, anons: counts.recent?.anons,
-                chatMessages: counts.recent?.messages,
-                streamers: counts.recent?.streamers,
-                liveSessions: counts.recent?.sessions,
-                hoursWatched: counts.recent?.hoursWatched,
-            };
-            // Keep the same chip and focus in both views. One unknown window hides the comparison
-            // without hiding a verified count; a later complete pair can restore the pill.
-            const comparison = _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
-            wrap.querySelectorAll('[data-stat="weeklyActive"]').forEach(chip => {
-                const pill = chip.querySelector('.hero-stat-delta');
-                if (!comparison) pill?.remove();
-                else if (!pill) chip.insertAdjacentHTML('beforeend', comparison);
-                else if (pill.outerHTML !== comparison) pill.outerHTML = comparison;
-            });
-            // The two instantaneous readings are re-rendered whole: their pill is a percentage
-            // against a moving baseline, not a running total, so patching one number isn't enough.
-            const cc = d.concurrency || {};
-            const reBase = [['liveNow', d.liveNow, cc.liveAvg24h, cc.livePeak24h], ['viewersNow', d.viewersAnalyticsNow ?? d.viewersNow, cc.viewersAvg24h, cc.viewersPeak24h, d.viewersNow]];
-            for (const [key, now, avg, peak, shown] of reBase) {
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => {
-                    const html = _baselineDeltaHTML(now, avg, peak, '24h', shown);
-                    // Replacing the node every ten seconds whether or not it changed was a steady
-                    // stream of mutations for every observer watching the board.
-                    if (html && el.outerHTML !== html) el.outerHTML = html;
-                });
-            }
-            for (const [key, rec] of Object.entries(DELTA_FOR)) {
-                const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
-                if (!html) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
-            }
-            for (const [key, value] of Object.entries(counts)) {
-                if (key === 'recent') continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
-                    if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
-                        delete el.dataset.n;
-                        delete el.dataset.shape;
-                        el.classList.remove('ovnum', 'is-up', 'is-down');
-                        el.setAttribute('aria-label', 'Unavailable');
-                        if (el.textContent !== '—') el.textContent = '—';
-                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta')?.remove();
-                        return;
-                    }
-                    el.removeAttribute('aria-label');
-                    if (Number(el.dataset.n) === Number(value)) return;
-                    if (window.OVNum) OVNum.set(el, value); else el.textContent = _heroStatFmt(value);
-                    el.dataset.n = String(value);
-                });
-            }
-            // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
-            // disclosure follow the same poll, not just the first render.
-            const aiNow = Number(d.aiViewersNow) || 0;
-            const aiIncludedNow = d.aiViewersIncludedNow == null ? aiNow : Number(d.aiViewersIncludedNow) || 0;
-            wrap.querySelectorAll('[data-stat="liveNow"], [data-stat="viewersNow"]').forEach(chip => {
-                const n = Number(chip.querySelector('.hero-stat-num')?.dataset.n || 0);
-                chip.classList.toggle('hero-stat--live', n > 0);
-                if (chip.dataset.stat !== 'viewersNow') return;
-                const ai = chip.querySelector('.hero-stat-ai');
-                if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.hidden = !(aiNow > 0); }
-                let tip = null; try { tip = JSON.parse(chip.dataset.tip || 'null'); } catch { tip = null; }
-                if (tip) {
-                    tip.title = _homeWatchTitle(aiNow, aiIncludedNow);
-                    chip.dataset.tip = JSON.stringify(tip);
-                }
-                chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
-            });
+            view.liveStats = d;
+            _rememberHeroChatStats(view, d, true);
+            _applyHeroStatsLive(wrap, view, d);
             next(BASE);
         } catch {
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
-            view.statsStale = true;
-            _markHeroChatStatsStale(wrap, true);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(wrap, view.chatCountOutages);
             _heroStatsBackoff = Math.min(6, _heroStatsBackoff + 1);
             next(BASE * (1 + _heroStatsBackoff));
         }
@@ -881,6 +1023,18 @@ function _heroBindInteractions(wrap) {
     window.addEventListener('scroll', _heroTipHide, { passive: true });
 }
 // ── Hero floating thumbnail collage ─────────────────────────────
+// The Frame's beat (OpenVibeFrame.measure, navbar.js; openvibe-shared docs/bottom.md): `read` only reads and returns what
+// to write, and every part's reads run before any part's writes, once a frame. A page without the Frame reads and writes at once.
+function _heroBeat(key, read) {
+    const F = self.OpenVibeFrame;
+    if (F?.measure) return F.measure(key, read);
+    const write = read();
+    if (write) write();
+}
+
+// While nobody is there the hero rests (home-rest.js attachHeroRest): no headline turns, no card swaps, no new background
+// frame. The turn or fade under way finishes; the next one waits for someone to come back.
+const _heroResting = () => !!document.querySelector('#page-home .hero[data-fx-rest]');
 const _HERO_BADGE = { live: 'LIVE', vod: 'VOD', clip: 'CLIP', paste: 'PASTE', moment: 'AI MOMENT' };
 let _heroCollageTimer = null;
 function _heroFloatContent(item) {
@@ -923,38 +1077,52 @@ function _heroCollagePositions(n, width) {
 // through the day's ~5 frames. Prefers the AI "moment" frames; falls back to any thumbnail.
 let _heroBgTimer = null;
 let _heroBgActive = 0;
+let _heroBgVersion = 0;
+let _heroBgFromApi = null;
 function renderHeroBackground(media, moments) {
     const wrap = document.getElementById('hero-bg');
     if (!wrap) return;
     const layers = wrap.querySelectorAll('.hero-bg-layer');
     if (layers.length < 2) return;
+    const version = ++_heroBgVersion;
+    _heroBgFromApi = wrap;
     let frames = (moments || []).filter(m => m && m.thumbnail).map(m => m.thumbnail);
     if (!frames.length) frames = (media || []).filter(m => m && m.kind === 'moment' && m.thumbnail).map(m => m.thumbnail);
     if (!frames.length) frames = (media || []).filter(m => m && m.thumbnail && m.kind !== 'paste').map(m => m.thumbnail);
     frames = [...new Set(frames)];
     if (_heroBgTimer) { clearInterval(_heroBgTimer); _heroBgTimer = null; }
-    if (!frames.length) { wrap.style.display = 'none'; return; }
+    if (!frames.length) {
+        wrap.style.display = 'none';
+        for (const layer of layers) { layer.style.backgroundImage = ''; layer.classList.remove('active'); }
+        return;
+    }
     wrap.style.display = '';
     _heroBgActive = 0;
     // Unless the server painted this frame (seo/pages.js): set it and restart the Ken Burns drift.
+    // A frame already showing drifts anew: it goes for one frame drawn without it, never by a layout forced here (12-29).
     if (!(layers[0].style.backgroundImage || '').includes(frames[0])) {
         layers[0].style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[0]}")`;
-        layers[0].classList.remove('active'); void layers[0].offsetWidth; layers[0].classList.add('active');
+        if (layers[0].classList.contains('active')) {
+            layers[0].classList.remove('active');
+            requestAnimationFrame(() => requestAnimationFrame(() => { if (version === _heroBgVersion && !_heroBgActive) layers[0].classList.add('active'); }));
+        } else layers[0].classList.add('active');
     } else layers[0].classList.add('active');
     layers[1].classList.remove('active');
+    layers[1].style.backgroundImage = '';
     if (frames.length < 2 || (window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off') && frames.length < 2)) return;
     let idx = 0;
     _heroBgTimer = setInterval(() => {
-        if (document.hidden) return;
+        if (document.hidden || _heroResting()) return;
         idx = (idx + 1) % frames.length;
         const next = (_heroBgActive + 1) % 2;
         const el = layers[next];
         const pre = new Image();
         pre.onload = () => {
+            if (version !== _heroBgVersion) return;
             // The veil is part of the frame's own background rather than a filter or an overlay element: either of those
             // becomes a second full-hero layer on top of an animating one. Its colour is the theme's (--hero-veil, style.css).
             el.style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[idx]}")`;
-            el.classList.remove('active'); void el.offsetWidth; el.classList.add('active');
+            el.classList.add('active');   // it has rested since it last showed: its drift starts anew
             layers[_heroBgActive].classList.remove('active');
             _heroBgActive = next;
         };
@@ -964,11 +1132,15 @@ function renderHeroBackground(media, moments) {
 
 function renderHeroCollage(media) {
     const wrap = document.getElementById('hero-collage');
-    if (!wrap || !Array.isArray(media) || !media.length) return;
+    if (!wrap || !Array.isArray(media)) return;
     if (_heroCollageTimer) { clearInterval(_heroCollageTimer); _heroCollageTimer = null; }
+    // The window's width is read in the Frame's beat (12-29: read here, after the page had changed, it laid the page out).
+    _heroBeat('ov-hero-collage', () => { const w = innerWidth || 1200; return () => _heroCollageDraw(wrap, media, w); });
+}
+function _heroCollageDraw(wrap, media, w) {
     wrap.innerHTML = '';
+    if (!media.length) return;   // nothing left to show (the last moment retired): no card stays from before
     const reduce = window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off');
-    const w = window.innerWidth || 1200;
     const count = Math.min(media.length, w < 640 ? 5 : w < 1024 ? 8 : 12);
     const positions = _heroCollagePositions(count, w);
     const cards = [];
@@ -998,7 +1170,7 @@ function renderHeroCollage(media) {
         // away or the tab is in the background, so it waits.
         if (document.hidden) return;
         const heroEl = document.querySelector('#page-home .hero');
-        if (heroEl && heroEl.hasAttribute('data-fx-viewport') && !heroEl.classList.contains('fx-live')) return;
+        if (heroEl && ((heroEl.hasAttribute('data-fx-viewport') && !heroEl.classList.contains('fx-live')) || heroEl.hasAttribute('data-fx-rest'))) return;
         if (!document.getElementById('page-home')?.classList.contains('active')) return;
         const card = cards[Math.floor(Math.random() * cards.length)];
         const item = media[ptr % media.length]; ptr++;
@@ -1048,6 +1220,8 @@ function _stopHeroSlogans(view) {
     clearTimeout(view.overdue);
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
+    copy.rulers?.forEach((r) => r.remove());
+    copy.rulers = null;
     copy.resize?.disconnect();
     window.removeEventListener('ov:display', copy.display);
     copy.button?.removeEventListener('click', copy.toggle);
@@ -1113,21 +1287,20 @@ function _applyHeroSlogans(view, input) {
     return true;
 }
 
-function _heroChatStats(stats) {
-    return {
-        ...stats,
-        weeklyActive: stats.weeklyActive ?? null,
-        prevWeeklyActive: stats.prevWeeklyActive ?? null,
-        chatMessages: stats.chatMessages ?? null,
-    };
-}
-
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
+    // Preserve a new document's verified first paint, not an old SPA visit's frame.
+    if (_heroBgFromApi && document.getElementById('hero-bg') === _heroBgFromApi) {
+        renderHeroBackground([], []);
+        _heroBackgroundKey = '';
+    }
+    // Nor its AI frames in the collage, until (and unless) this visit's answer checks them again.
+    _withholdHeroCollageMoments();
     const view = _heroSloganView = {
-        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null, statsStale: false,
+        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null,
+        chatCounts: {}, chatCountOutages: [], recentMessages: undefined,
         loading: true, clock: null, retry: null, overdue: null,
     };
     _mountHeroCopy(view);
@@ -1136,35 +1309,49 @@ async function loadHeroData() {
     view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
     startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
-    // The cached collage can paint immediately. Stats from an earlier visit must
+    // Ordinary cached tiles can paint at once; saved AI frames wait for a fresh answer. Stats from an earlier visit must
     // not override this page's confirmed counts or turn unavailable into a number.
     const request = ++view.statsRequest;
+    const ask = ++_heroAsked;   // this request's place among the hero's (_renderHeroData)
     let receivedStats = false;
     try {
-        await apiSWR('/home/hero?chat=fresh', (data, cached) => {
-            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments });
+        await apiSWR('/home/hero?chat=fresh', (data, cached, at) => {
+            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media }, at, undefined, true);
         }, {
             ttl: 15 * 60 * 1000,
+            isCurrent: () => _heroSlogansCurrent(view),
             // The cached collage is compatible with earlier responses.
             cachePath: '/home/hero',
             // Even a byte-identical fresh response confirms the current counts.
             onFresh: (data) => {
                 if (!_heroSlogansCurrent(view)) return;
-                receivedStats = data?.stats != null && Object.hasOwn(data.stats, 'chatMessages');
-                let stats = receivedStats ? _heroChatStats(data.stats) : null;
-                if (stats) {
-                    // Only the full response can build the board. A newer poll still owns its
-                    // live counts and outage state, so overlay those before mounting the board.
-                    if (_acceptHeroStatsResult(view, request)) {
-                        view.liveStats = null;
-                        view.statsStale = false;
-                    } else if (view.liveStats) {
-                        const live = view.liveStats;
-                        stats = { ...stats, ...live, recent: { ...stats.recent, ...live.recent } };
+                receivedStats = _heroStatsObject(data?.stats);
+                let stats = null;
+                if (receivedStats) {
+                    const full = data.stats;
+                    const latest = _acceptHeroStatsResult(view, request);
+                    if (latest) view.liveStats = null;
+                    _rememberHeroChatStats(view, full, latest);
+
+                    // The full response builds the board. A delayed build may fill a field that
+                    // never had a confirmation, even when newer polls reported it as stale.
+                    const live = view.liveStats;
+                    stats = { ...full, ...live, recent: { ...full.recent, ...live?.recent } };
+                    const wrap = page.querySelector('#hero-stats');
+                    for (const key of HERO_CHAT_COUNT_KEYS) {
+                        if (Object.hasOwn(view.chatCounts, key)) {
+                            stats[key] = view.chatCounts[key];
+                        } else {
+                            const number = Number(wrap?.querySelector(`[data-stat="${key}"] .hero-stat-num`)?.dataset.n);
+                            stats[key] = Number.isFinite(number) ? number : null;
+                        }
                     }
+                    const outages = view.chatCountOutages;
+                    if (outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')) stats.prevWeeklyActive = null;
+                    stats.recent.messages = outages.includes('chatMessages') ? null : view.recentMessages;
                 }
-                _renderHeroData({ ...data, stats });
-                if (stats && view.statsStale) _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+                _renderHeroData({ ...data, stats }, undefined, ask);
+                if (stats) _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
                 _applyHeroSlogans(view, data?.slogans);
             },
         });
@@ -1173,8 +1360,8 @@ async function loadHeroData() {
         view.loading = false;
         // A cached collage can make apiSWR resolve even when the fresh request failed.
         if (!receivedStats && _acceptHeroStatsResult(view, request)) {
-            view.statsStale = true;
-            _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
         }
         // Recover the SSR counts through the live stats endpoint, even when the
         // initial hero request failed and no cached stats were rendered.
@@ -1185,14 +1372,71 @@ async function loadHeroData() {
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';
-function _renderHeroData(data) {
-    if (data && data.stats) renderHeroStats(data.stats);
-    if (data && data.media) {
-        let key = '';
-        try { key = JSON.stringify([data.media, data.moments || null]); } catch { key = String(Date.now()); }
-        const drawn = document.querySelector('#hero-collage > *');   // a rebuilt page has an empty collage: draw it
-        if (key !== _heroMediaKey || !drawn) { _heroMediaKey = key; renderHeroBackground(data.media, data.moments); renderHeroCollage(data.media); }
+// Each request whose answer may draw the hero's pictures is numbered when it is sent (_heroAsked); an answer that lands
+// after a later one was drawn (_heroDrawn) does not draw them again: it could put back a moment the later one left out.
+let _heroAsked = 0, _heroDrawn = 0;
+// The two timers of the hero's moments and of the pulse's picks: [retire at the deadline, ask again a minute before].
+const _heroDue = [], _pulseDue = [];
+/**
+ * The AI moments that may still be painted. Each says how long it may be shown (expires_in, ms after the answer that
+ * was received at `at`; server/home/routes.js heroMoments): one past it, or without it (a copy kept from before), is
+ * never painted, from last visit's copy or on a page left open.
+ */
+function _liveMoments(list, at) {
+    return (list || []).filter((m) => m?.expires_in > 0 && at + m.expires_in > Date.now());
+}
+/**
+ * At the first deadline of the moments in `list` (what has no expires_in is not a moment), `retire` draws them again
+ * (that one is left out); a minute before it, the home still open, `renew` asks the server again, so a moment it still
+ * shows stays without a redraw. `t` holds the two timers, replaced each time.
+ */
+function _momentsDue(t, list, at, retire, renew) {
+    t.map(clearTimeout);
+    const left = Math.min(...list.map((m) => m?.expires_in || Infinity)) + at - Date.now();
+    if (left < Infinity) {
+        t[0] = setTimeout(retire, left + 1);
+        t[1] = setTimeout(() => document.querySelector('#page-home.active') && renew(), left - 60_000);
     }
+}
+/** The collage's key: the same pictures are the same collage, whatever their remaining time says. */
+function _heroKey(media, moments) {
+    try { return JSON.stringify([media, moments], (k, v) => (k === 'expires_in' ? undefined : v)); } catch { return String(Date.now()); }
+}
+// The background's own key: a kept copy draws the collage but leaves the background (the server's checked first frame).
+// _heroShown: the collage's pictures as drawn.
+let _heroBackgroundKey = '', _heroShown = [];
+/**
+ * A new visit takes the AI frames out of the collage drawn on an earlier one, until (and unless) its answer has them,
+ * and the earlier answer's deadline timers go with them (a retire would draw its other moments again).
+ */
+function _withholdHeroCollageMoments() {
+    if (_heroShown.some((m) => m?.kind === 'moment') || _heroDue.length) _renderHeroData({ media: _heroShown }, undefined, undefined, true);
+}
+/**
+ * The hero's pictures from an answer received at `at`. `cached`: last visit's copy, which draws no AI moment at all (a
+ * selected frame can be retired before its deadline, Live#1659) and leaves the background as it is; the fresh answer
+ * draws them, each only until its expires_in (_liveMoments).
+ */
+function _renderHeroData(data, at = Date.now(), ask, cached = false) {
+    if (data && data.stats) renderHeroStats(data.stats);
+    if (data && Array.isArray(data.media)) {
+        if (ask < _heroDrawn) return;
+        if (ask) _heroDrawn = ask;
+        const moments = cached ? [] : _liveMoments(data.moments, at);
+        const media = data.media.filter((m) => m?.kind !== 'moment' || (!cached && _liveMoments([m], at)[0]));
+        const key = _heroKey(media, moments);
+        const drawn = document.querySelector('#hero-collage > *');   // a rebuilt page has an empty collage: draw it
+        const redraw = key !== _heroMediaKey || !drawn;
+        if (!cached && (redraw || key !== _heroBackgroundKey)) { _heroBackgroundKey = key; renderHeroBackground(media, moments); }
+        if (redraw) { _heroMediaKey = key; _heroShown = media; renderHeroCollage(media); }
+        // A moment leaves the page at its deadline, and the hero is asked again a minute before it (_heroRenewMoments).
+        _momentsDue(_heroDue, [...moments, ...media], at,
+            () => _renderHeroData({ ...data, stats: null }, at), () => _heroRenewMoments());
+    }
+}
+/** A minute before a hero moment's deadline, the home still open: the hero's pictures asked again (_momentsDue). */
+function _heroRenewMoments(ask = ++_heroAsked) {   // numbered when it is sent
+    api('/home/hero').then((d) => _renderHeroData({ ...d, stats: null }, undefined, ask)).catch(() => {});
 }
 
 // Playful countdown and one bounded recovery loop for the current home view.
@@ -1352,6 +1596,7 @@ async function loadDailyQuest() {
     let data;
     try { data = await api('/home/daily-quest?time_zone=' + encodeURIComponent(zone)); }
     catch { card.hidden = true; return; }
+    await _homeOpened(card);
     const quest = data && data.quest;
     if (!quest || !Array.isArray(quest.steps) || quest.steps.length !== 3) { card.hidden = true; return; }
     const mine = !!data.signed_in;
@@ -1753,9 +1998,14 @@ async function _heroAppsRow() {
     } catch { delete place.dataset.filled; }
 }
 
+/** The home's blocks below the first screen open when they come near (public/js/home-fold.js): what fills one waits for
+ *  it, its data kept as data (the latest call per key). Without home-fold.js every block is open. */
+function _homeLater(el, key, fn) { return typeof OVHomeFold !== 'undefined' ? OVHomeFold.later(el, key, fn) : fn; }
+function _homeOpened(el) { return typeof OVHomeFold !== 'undefined' ? OVHomeFold.opened(el) : Promise.resolve(); }
+
 async function loadHome() {
     _heroAppsRow();
-    initHomeNetwork();    // the OpenVibe network: every site, alive (no tabs: everything shows)
+    _homeLater('home-network', 'network', initHomeNetwork)();    // the OpenVibe network: every site, alive (no tabs: everything shows)
     demoteHomeIntroSections();
     void loadHomeChangelog();
     _initHomeAbout();
@@ -1792,12 +2042,16 @@ async function loadHome() {
             // instead of the biggest staying on top). The server's own order stays for its other readers.
             const streams = (liveData.streams || []).slice().sort((a, b) => (Date.parse(b.started_at) || 0) - (Date.parse(a.started_at) || 0));
             document.getElementById('live-count').textContent = streams.length;
-            const noLiveEl = document.getElementById('no-live-streams');
-            if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
-            renderStreamGrid('stream-grid-live', streams, true);
-            _homeTopicsSync(streams);
-            _homeFeaturedSync(streams.length > 0);
-            if (window.homeFeatured && homeFeatured.markGrid) homeFeatured.markGrid();
+            // The cards, the topics and the featured player (its video) wait for the grid to open; the two hidden
+            // blocks above it open with it.
+            _homeLater('stream-grid-live', 'live', () => {
+                const noLiveEl = document.getElementById('no-live-streams');
+                if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
+                renderStreamGrid('stream-grid-live', streams, true);
+                _homeTopicsSync(streams);
+                _homeFeaturedSync(streams.length > 0);
+                if (window.homeFeatured && homeFeatured.markGrid) homeFeatured.markGrid();
+            })();
         }, { ttl: 20000 });
     } catch (e) {
         console.error('Failed to load live streams', e);
@@ -1834,52 +2088,6 @@ function openHomeFeed() {
     location.href = 'https://openvibe.network/feed';
 }
 
-function _homeFeedMount(feed, glimpse, viewerKey) {
-    const el = document.createElement('div');
-    const entry = { el, viewerKey, until: Infinity, ready: null };
-    entry.ready = new Promise((resolve) => {
-        let observer, timer, ended = false;
-        const finish = (ready) => {
-            if (ended) return;
-            ended = true;
-            observer?.disconnect(); clearTimeout(timer);
-            entry.until = Date.now() + (ready ? HOME_FEED_RECENT_MS : 0);
-            resolve(ready);
-        };
-        const check = () => {
-            if (el.querySelector('.ovfd-glimpse-more')) { finish(true); return; }
-            // Shared leaves its partial page in place when a later page fails. Keep the actual
-            // Shared cards (not copies) and their actions, plus Live's usual way into the full feed.
-            const tail = el.querySelector('.ovfd-more > .ovh-note');
-            if (!tail) return;
-            const cards = el.querySelector('.ovfd-list')?.children.length;
-            if (!cards) { finish(false); return; }
-            const button = document.createElement('button');
-            button.className = 'ovfd-glimpse-more'; button.type = 'button'; button.textContent = 'Open the feed';
-            button.addEventListener('click', openHomeFeed); tail.replaceWith(button);
-            finish(true);
-        };
-        // The pinned Shared feed owns its transport and may finish late. Its one instance only
-        // writes to this private mount. After the deadline that element can never rejoin the page.
-        timer = setTimeout(() => finish(false), HOME_FEED_TIMEOUT_MS);
-        try {
-            if (typeof MutationObserver === 'function') { observer = new MutationObserver(check); observer.observe(el, { childList: true, subtree: true }); }
-            const nav = window.OpenVibeNavbar;
-            feed(el, {
-                glimpse, moreLabel: 'Open the feed', onMore: openHomeFeed, feedMissing: () => finish(false),
-                // The homepage already displays the public counts; the menu owns its preview-view beacons.
-                views: false,
-                get user() { return viewerKey && _homeFeedViewerKey() === viewerKey ? currentUser : null; },
-                get token() { return viewerKey && _homeFeedViewerKey() === viewerKey ? nav?.token?.() : null; },
-                sibling: (file) => nav?.sibling?.(file) || ov.url('/shared/' + file),
-                mountIcons: (box) => window.OpenVibeIcons?.mount?.(box),
-            });
-            check();
-        } catch { finish(false); }
-    });
-    return entry;
-}
-
 function _homeFeedViewerKey() {
     const p = typeof currentUser !== 'undefined' ? currentUser : null;
     return p && !p.is_anon ? String(p.subject_id || p.id || '') : '';
@@ -1898,7 +2106,8 @@ function loadHomeFeedGlimpse() {
     if (state.scope === scope) return;
     state.scope = scope;
     let near = false, serial = 0, ownComments = null;
-    const wide = window.matchMedia('(min-width: 700px)');
+    // As many cards as fill whole rows of home.css's grid: 1 column (3), 2 or 3 columns (6), 4 columns from 1500 px (8).
+    const wide = window.matchMedia('(min-width: 700px)'), widest = window.matchMedia('(min-width: 1500px)');
     const live = () => !scope.disposed && list.isConnected && _homeIsActive();
     const wait = () => {
         section.hidden = false; list.classList.remove('is-ready');
@@ -1906,14 +2115,14 @@ function loadHomeFeedGlimpse() {
     };
     const mount = async () => {
         if (!near || !live()) return;
-        const id = ++serial, glimpse = wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        const id = ++serial, glimpse = widest.matches ? 8 : wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
         let entry = state.sizes.get(glimpse);
         if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
         if (!entry || list.firstElementChild !== entry.el) wait();
         let scriptDeadline;
         try {
             // The menu may already have loaded this exact Shared module; don't ask for it again.
-            if (!window.OpenVibeHome?.glimpse) {
+            if (!window.OpenVibeHome?.glimpse || typeof _homeFeedPlace !== 'function') {
                 await Promise.race([
                     ov.load('homeFeedGlimpse'),
                     new Promise((_, reject) => { scriptDeadline = scope.timeout(() => reject(new Error('Shared feed did not load')), HOME_FEED_TIMEOUT_MS); }),
@@ -1948,33 +2157,33 @@ function loadHomeFeedGlimpse() {
         list.replaceChildren();
     });
     scope.listen(wide, 'change', mount);
+    scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
-    wait();
     const start = () => { if (!near && live()) { near = true; void mount(); } };
-    if (typeof IntersectionObserver !== 'function') { start(); return; }
+    if (typeof IntersectionObserver !== 'function') { wait(); start(); return; }
     const io = scope.observe(new IntersectionObserver((es) => {
         if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); }
     }, { rootMargin: '800px 0px' }));
-    io.observe(section);
+    _homeOpened(section).then(() => { if (!scope.disposed) { wait(); io.observe(section); } });
 }
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
 let _homePulseRequest = 0;
 async function loadHomePulse() {
-    // 12-21 review: an older reply could land after a newer one and put back a name the newer one withheld, and a failed
-    // request after the kept copy expired left the last visit's credit up. Only the latest request may draw, and until it
-    // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
+    // 12-21/22 reviews: only the latest request draws. Until it answers, or if it fails, the picks keep their nodes but show
+    // no picture or name; a kept copy draws no pick. It is drawn with the time it was received (its activity's timers).
     const request = ++_homePulseRequest;
     const latest = () => request === _homePulseRequest;
     const row = document.getElementById('home-moments-row');
     homeMomentsWithhold(row);
+    const draw = _homeLater('home-pulse-section', 'pulse', (p, at) => { if (latest()) _renderHomePulse(p, at); });
     try {
-        await apiSWR('/home/pulse', (pulse, cached) => {
-            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
-        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
-    } catch { /* keep the cached activity; the picks stay without a name */ }
+        await apiSWR('/home/pulse', (pulse, cached, at) => {
+            if (cached && latest() && row?.dataset.picks === undefined) draw({ ...pulse, moments: [] }, at);
+        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => draw(pulse) });
+    } catch { /* the picks stay withheld */ }
 }
-function _renderHomePulse(p) {
+function _renderHomePulse(p, at = Date.now()) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
      *  and the ink that reads on it: white or near-black, whichever keeps 4.5:1 on both ends of the face's gradient (the
      *  colour, and the colour 22 % darker); a colour where neither does is darkened until white does (12-20 review: white
@@ -2020,7 +2229,7 @@ function _renderHomePulse(p) {
         const number = Number(value);
         if (!Number.isFinite(number) || number <= 0) return;
         const card = document.createElement('a');
-        card.className = 'pulse-card pulse-fact-card' + (opts.compact ? ' is-compact' : '');
+        card.className = 'pulse-card pulse-fact-card';
         card.href = href;
         const k = document.createElement('span');
         k.className = 'pulse-kicker';
@@ -2051,9 +2260,31 @@ function _renderHomePulse(p) {
             img.loading = 'lazy';
             // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
             // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
-            img.onerror = () => { if (_wholeOnce(img, avatar)) return; img.remove(); face.classList.remove('has-pic'); face.textContent = initial; _faceTint(face, person); };
+            // 12-22: the face keeps its colour until the picture is really there, shows the initial after a second, and asks
+            // once more after six; clocks run from the request (home-pulse-face-fallback-chrome.test.js says why).
+            const standIn = () => { if (!face.classList.contains('has-pic') && !face.querySelector('b')) { const b = document.createElement('b'); b.textContent = initial; face.prepend(b); } };
+            let late = 0, stuck = 0, started = false, seen = null, loaded = false;
+            const settle = () => { clearTimeout(late); clearTimeout(stuck); if (seen) seen.disconnect(); };
+            const shown = () => { loaded = true; settle(); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
+            const asked = () => {
+                if (started) return;
+                started = true;
+                late = setTimeout(standIn, 1000);
+                stuck = setTimeout(() => { if (img.isConnected && !loaded && !(img.complete && img.naturalWidth)) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
+            };
+            _faceTint(face, person);
+            img.onload = shown;
+            img.onerror = () => {
+                settle();
+                if (_wholeOnce(img, avatar)) { started = false; asked(); return; }
+                img.remove(); face.classList.remove('has-pic'); standIn();
+            };
             face.append(img);
-            face.classList.add('has-pic');
+            if (img.complete && img.naturalWidth) shown();
+            else if (typeof IntersectionObserver === 'function') {
+                seen = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) { seen.disconnect(); asked(); } });
+                seen.observe(img);
+            } else asked();
         } else { face.textContent = initial; _faceTint(face, person); }
         const label = document.createElement('span');
         label.textContent = name;
@@ -2069,7 +2300,9 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, ['viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
+    // A total is the count only when every place reported (viewer-totals.js complete); anything else, the totals read
+    // failing included, is a floor.
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [p.liveNow.viewer_count_complete !== true ? 'at least this many watching' : Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2079,7 +2312,7 @@ function _renderHomePulse(p) {
         const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
         const peak = Number(wrapped.peak_viewers) || 0;
         const ago = typeof timeAgo === 'function' ? timeAgo(wrapped.ended_at) : '';
-        add('JUST WRAPPED', wrapped, sec, ['live', ago ? `ended ${ago}` : '', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
+        add('JUST WRAPPED', wrapped, sec, [ago ? `ended ${ago}` : 'live', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
             '/@' + encodeURIComponent(wrapped.username), { big: h ? `${h} h ${m} m` : `${Math.max(1, m)} min` });
     }
     const day = p.streamsDay;
@@ -2088,7 +2321,15 @@ function _renderHomePulse(p) {
     }
     if (p.chatDay) add('CHAT TODAY', { name: 'Stream chat' }, p.chatDay.messages, `messages from ${plural(Number(p.chatDay.chatters) || 0, 'person', 'people')}`, '/chat', { icon: 'chat' });
     if (p.topStreamer) add('TOP STREAMER THIS WEEK', p.topStreamer, p.topStreamer.hours, 'hours streamed · peak ' + Number(p.topStreamer.peak_viewers || 0) + ' viewers', '/@' + encodeURIComponent(p.topStreamer.username));
-    if (p.busiestChat) add('BUSIEST CHAT', p.busiestChat, p.busiestChat.messages_per_minute, 'messages a minute · ' + p.busiestChat.window, '/@' + encodeURIComponent(p.busiestChat.username));
+    // The last hour's card is the hour's actual count, never a rate rounded to a whole minute (40 messages is not "1 a
+    // minute"); a stored pulse from before `messages` has no count to show for its hour, so it has no card.
+    const chatty = p.busiestChat;
+    if (chatty && chatty.window === 'last hour') {
+        const n = Number(chatty.messages);
+        if (Number.isSafeInteger(n) && n > 0) add('BUSIEST CHAT', chatty, n, `${n === 1 ? 'message' : 'messages'} in the last hour`, '/@' + encodeURIComponent(chatty.username));
+    } else if (chatty && Number(chatty.messages_per_minute) > 0) {
+        add('BUSIEST CHAT', chatty, chatty.messages_per_minute, 'messages a minute · ' + chatty.window, '/@' + encodeURIComponent(chatty.username));
+    }
     if (p.topFan) add('TOP FANS THIS WEEK', p.topFan, p.topFan.points, 'channel points earned', '/@' + encodeURIComponent(p.topFan.username));
     const fresh = p.newChannels;
     if (fresh && fresh.newest && fresh.newest.username) {
@@ -2106,9 +2347,13 @@ function _renderHomePulse(p) {
     }
     // 12-16 (the owner: "maybe add new user stats … and more cool metrics to this"): the week's people and watching,
     // each beside the week before where there is one.
+    // A week is compared with the one before only when both are known: before null (the server could not tell) shows
+    // no comparison, and a known zero before says so instead of a made-up percentage. A pulse without priorsVerified
+    // (a stored or cached one from before it) may carry an unknown as 0, so none of its weeks is compared.
     const versus = (now, before) => {
-        const a = Number(now) || 0, b = Number(before) || 0;
-        if (!b) return '';
+        if (p.priorsVerified !== true || before == null || before === '' || !Number.isFinite(Number(before))) return '';
+        const a = Number(now) || 0, b = Number(before);
+        if (!b) return a > 0 ? 'none last week' : '';
         const pct = Math.round(((a - b) / b) * 100);
         return pct === 0 ? 'same as last week' : `${pct > 0 ? 'up' : 'down'} ${Math.abs(pct)}% on last week`;
     };
@@ -2122,7 +2367,8 @@ function _renderHomePulse(p) {
     const watchedWeek = p.watchedWeek;
     if (watchedWeek && Number(watchedWeek.hours) > 0) {
         add('WATCHED THIS WEEK', { name: 'Viewers' }, Number(watchedWeek.hours),
-            ['hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
+            // Hours the sampler did not fully cover are a floor (watchedWeek.complete), as LIVE NOW's partial total is.
+            [watchedWeek.complete === true ? 'hours of live watched' : 'at least this many hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
             { icon: 'eye', big: new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(Number(watchedWeek.hours)) });
     }
     const peakHour = p.busiestHour;
@@ -2144,7 +2390,7 @@ function _renderHomePulse(p) {
     }
     const days = p.mostDaysLive;
     if (days && days.username && Number(days.days) >= 2) {
-        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7`, compact: true });
+        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7` });
     }
     const rising = p.risingChannel;
     if (rising && rising.username && Number(rising.follows) > 0) {
@@ -2201,9 +2447,16 @@ function _renderHomePulse(p) {
     const momentsRow = document.getElementById('home-moments-row');
     const momentsSection = document.getElementById('home-moments-section');
     if (momentsRow && momentsSection) {
-        const ms = (p.moments || []).filter(m => m.thumbnail);
+        // Only the picks that may still be shown (_liveMoments); the row is drawn again at the first one's deadline,
+        // after asking the pulse again a minute before it (loadHomePulse: only its latest answer draws, and names).
+        const ms = _liveMoments(p.moments, at).filter(m => m.thumbnail);
+        const drawnBy = _homePulseRequest;
+        // A newer request still waiting at the deadline: the picks left stay withheld (no picture, no name) until it
+        // answers (homeMomentsWithhold).
+        _momentsDue(_pulseDue, ms, at, () => _renderHomePulse(_pulseAtDeadline(p, drawnBy), at), loadHomePulse);
         homeMomentsPicks(momentsRow, ms);
-        momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail)') || ms.length ? '' : 'none';
+        if (p._withheld) homeMomentsWithhold(momentsRow);
+        momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail):not([hidden])') || ms.length ? '' : 'none';
         // Hidden scrollbar, snap, arrows, position bar (public/js/ov-rail.js). Idempotent.
         if (window.OVRail) OVRail.attach(momentsRow, { label: 'AI Moments' });
     }
@@ -2273,28 +2526,44 @@ function homeMomentWho(card, who) {
 /**
  * The AI's picks at the head of the row. The pulse is drawn twice (kept copy, then fresh) and again on every warm visit:
  * the same picks keep the row, the feed cards it has loaded since and the focus, but each pick's credit follows the
- * fresh answer (12-21 review: a rename, an owner newly known, or an owner no longer known, kept the old line).
+ * fresh answer (12-21 review: a rename, an owner newly known, or an owner no longer known, kept the old line). The same
+ * pick has the same picture too.
  */
 function homeMomentsPicks(row, ms) {
-    const picks = ms.map((m) => m.href).join('|');
+    const picks = JSON.stringify(ms.map((m) => [m.href, m.thumbnail]));
     if (row.dataset.picks !== picks || !row.childElementCount) {
         row.dataset.picks = picks;
         row.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
         homeMomentsStart(row, ms);
         return;
     }
-    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    const cards = _homeMomentPickCards(row);
     ms.forEach((m, i) => {
         const card = cards[i];
-        if (card && card.getAttribute('href') === m.href) homeMomentWho(card, m.display_name || m.username || '');
+        if (card && card.getAttribute('href') === m.href) {
+            card.hidden = false;
+            homeMomentWho(card, m.display_name || m.username || '');
+        }
     });
 }
-/** The AI picks keep their cards, nodes and focus, but lose their credit line until a fresh answer names them again. */
+function _homeMomentPickCards(row) {
+    let picks;
+    try { picks = JSON.parse(row.dataset.picks || '[]'); } catch { picks = []; }
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    return Array.isArray(picks) ? picks.map(([href], i) => (cards[i]?.getAttribute('href') === href ? cards[i] : null)) : [];
+}
+/**
+ * The pulse to draw again at a pick's deadline (_momentsDue): the same answer while it is still the latest request's;
+ * else, a newer request still out, its picks without a name and withheld (_renderHomePulse: no picture either).
+ */
+function _pulseAtDeadline(p, drawnBy) {
+    if (drawnBy === _homePulseRequest) return p;
+    return { ...p, moments: (p.moments || []).map((m) => ({ ...m, username: null, display_name: null })), _withheld: true };
+}
+/** The AI picks keep their nodes (and focus) but show no picture or name until a fresh answer has them again. */
 function homeMomentsWithhold(row) {
     if (!row || !row.dataset.picks) return;
-    const hrefs = row.dataset.picks.split('|');
-    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
-    hrefs.forEach((href, i) => { if (cards[i] && cards[i].getAttribute('href') === href) homeMomentWho(cards[i], ''); });
+    for (const card of _homeMomentPickCards(row)) if (card) { homeMomentWho(card, ''); card.hidden = true; }
 }
 /** A feed item as a moment card's fields, or null (no picture, or already shown). */
 function _homeMomentFromFeed(i) {
@@ -2382,6 +2651,7 @@ async function loadHomeDigest() {
     let d;
     try { d = await api(`/home/digest${since ? `?since=${encodeURIComponent(since)}` : ''}`); }
     catch { box.innerHTML = ''; box.style.display = 'none'; return; }
+    await _homeOpened(box);
     if (!d || typeof d.html !== 'string') { box.style.display = 'none'; return; }
     box.innerHTML = d.html;
     box.style.display = '';
@@ -2391,6 +2661,7 @@ async function loadHomeRecentOnline(opts) {
     const { offset, limit, append, rail } = homeRailRange('recent', opts, 'stream-grid-recent', 'loadHomeRecentOnline');
     try {
         const recentData = await api(`/streams/recently-online?limit=${limit}&offset=${offset}`);
+        await _homeOpened(rail.grid);
         renderRecentlyOnline('stream-grid-recent', recentData.streamers || [], append);
         if (window.OVDensity) {
             // Recently-online cards are wider than a thumbnail — avatar, name and last-seen line
@@ -2404,16 +2675,10 @@ async function loadHomeRecentOnline(opts) {
     } catch { rail.filling = false; }
 }
 
-const _SG_THUMB_PLACEHOLDER = '<div class="streamer-group-stream-thumb-placeholder"><i class="fa-solid fa-video"></i></div>';
 // openvibe.media thumbnails come sized (Media's /t/:id?w=&fmt=): a 320 px WebP is about a third of the JPEG.
 function _sgThumbSrc(url) {
     if (!url) return null;
     return /^https:\/\/openvibe\.media\/t\/[^?#\s]+$/.test(url) ? `${url}?w=320&fmt=webp` : url;
-}
-// A thumbnail that does not load (a dropped request on a phone, a frame not written yet) becomes the placeholder.
-function _sgThumbFail(img) {
-    const box = img && img.parentNode;
-    if (box) box.innerHTML = _SG_THUMB_PLACEHOLDER;
 }
 
 function renderRecentlyOnline(containerId, streamers, append) {
@@ -2615,7 +2880,7 @@ async function loadHomeTrending() {
             if (window.OVDensity) OVDensity.attach(grid, { key: 'trending', header });
             homeRailArrows(grid);   // a rail with no pager: its arrows here
         };
-        await apiSWR('/content/feed?type=all&sort=top&window=week&limit=24', render, { ttl: 300000 });
+        await apiSWR('/content/feed?type=all&sort=top&window=week&limit=24', _homeLater('home-catchup', 'trending', render), { ttl: 300000 });
     } catch { /* the row stays hidden */ }
 }
 
@@ -2657,7 +2922,7 @@ async function loadHomeRecentVods(opts) {
             homeRailLoaded(rail, offset, vods.length, data.total);
             renderHomePagination('home-recent-vods-pagination', rail);
         };
-        await apiSWR(`/streams/recent-vods?limit=${limit}&offset=${offset}`, render, { ttl: 180000 });
+        await apiSWR(`/streams/recent-vods?limit=${limit}&offset=${offset}`, _homeLater('home-catchup', 'vods', render), { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -2695,8 +2960,9 @@ async function loadHomeClips(opts) {
             homeRailLoaded(rail, offset, clips.length, data.total);
             renderHomePagination('home-clips-pagination', rail);
         };
-        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail).
-        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0`, render, { ttl: 180000 });
+        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail). spread=recording: at
+        // most two clips of one recording in the first eight, the same order on every page (server/media-proxy/clip-spread.js).
+        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0&spread=recording`, _homeLater('home-catchup', 'clips', render), { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -2717,8 +2983,8 @@ async function loadHomePastes(opts) {
                     ? `<div class="home-paste-media"><img src="${esc(ovImgW(p.screenshot_url, 480))}" data-full="${esc(p.screenshot_url)}" alt="${esc(p.title || 'Screenshot paste')}" loading="lazy" onerror="${OV_IMG_RETRY}"><span class="home-paste-type">Image</span></div>`
                     : `<div class="home-paste-media"><div class="home-paste-snippet">${preview || esc(p.title || 'Untitled paste')}</div><div class="home-paste-icon"><i class="fa-solid ${icon}"></i></div><span class="home-paste-type">${p.language && p.language !== 'plaintext' ? esc(p.language) : 'Text'}</span></div>`;
                 return `
-                <a class="home-paste-card" href="${esc(pasteHref(p.slug))}">
-                    ${media}
+                <a class="home-paste-card" href="${esc(pasteHref(p.slug))}"${pasteViewAttr(p)}>
+                    ${media.replace(/<\/div>$/, `${ovViewsBadge(p.views)}</div>`)}
                     <div class="home-paste-body">
                     <div class="home-paste-info">
                         <div class="home-paste-title">${esc(p.title || 'Untitled')}</div>
@@ -2738,7 +3004,7 @@ async function loadHomePastes(opts) {
             homeRailLoaded(rail, offset, data.raw_count || pastes.length, data.total);
             renderHomePagination('home-pastes-pagination', rail);
         };
-        await apiSWR(`/pastes?limit=${limit}&offset=${offset}&origin=user&dedupe=consecutive`, render, { ttl: 180000 });
+        await apiSWR(`/pastes?limit=${limit}&offset=${offset}&origin=user&dedupe=consecutive`, _homeLater('home-catchup', 'pastes', render), { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -2908,7 +3174,7 @@ function streamCardHTML(s, isLive) {
     const liveBg = isLive && !s.is_nsfw ? _liveBg(thumb) : '';
     return `
         <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
-            <div class="stream-card-thumb" style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
+            <div class="stream-card-thumb" data-ov-preview-box style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
                 ${isLive && !s.is_nsfw ? _stageLive(s) : ''}
                 ${isLive ? _livePill(s) : ''}
@@ -3162,6 +3428,10 @@ async function refreshHomeLive() {
     if (!grid) return;
     const countEl = document.getElementById('live-count');
     if (countEl) countEl.textContent = streams.length;
+    // While the grid is folded the newest list waits for it (after the first load's, which draws the cards).
+    _homeLater(grid, 'refresh', _homeLiveApply)(grid, streams);
+}
+function _homeLiveApply(grid, streams) {
     const noLiveEl = document.getElementById('no-live-streams');
     if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
 
@@ -3305,7 +3575,9 @@ function homeRailRange(key, opts, gridId, loaderName) {
     rail.loader = loaderName;
     if (opts && opts.more) return { offset: rail.shown, limit: opts.more, append: true, rail };
     rail.shown = 0;
-    const cols = _homeRailCols(rail.grid);
+    // A folded rail is not measured: two rows of a phone's or a wide screen's usual count, and its density control fills
+    // the last row once it is open.
+    const cols = typeof OVHomeFold !== 'undefined' && !OVHomeFold.isOpen(rail.grid) ? (_narrow ? 2 : 4) : _homeRailCols(rail.grid);
     return { offset: 0, limit: Math.max(4, cols * 2), append: false, rail };
 }
 /** Record what a load brought in, then fill the last row if it is short. */
@@ -3459,21 +3731,29 @@ function renderHomePagination(containerId, rail) {
 }
 
 /** Home "Recent Changes": Live's deployed changes grouped by day, drawn by the shared view. */
+const HOME_BUMP_TITLE = /^(?:openvibe-[a-z][a-z0-9-]* v\d+\.\d+\.\d+[0-9A-Za-z.+-]* \(was [^()]+\)|CI: pin the OpenVibe\.Shared security workflow at [0-9a-f]{7,40})(?: \(#\d+\))?$/;
 async function loadHomeChangelog() {
     const container = document.getElementById('home-changelog');
     if (!container) return;
     const shipped = await loadShipped();
-    if (!shipped) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
+    if (!shipped) { await _homeOpened(container); container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
     shipped.scan(document);   // the hero one-liner
     try {
-        const res = await fetch(`${shipped.API}?service=live&limit=15`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
-        const data = res.ok ? await res.json() : null;
-        const entries = data && Array.isArray(data.entries) ? data.entries : [];
+        const res = await fetch(`${shipped.API}?service=live&limit=40`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
+        if (!res.ok) throw new Error(`changelog ${res.status}`);   // a failed read is "not available", never "no changes"
+        const data = await res.json();
+        await _homeOpened(container);
+        // Library bumps ("openvibe-sdk v0.243.0 (was v0.242.0)") are not news (the owner, 12-24): an entry the feed marks
+        // internal, or whose whole title is a pin bot's (server/chat/deploy-notice.js BUMP_TITLE, the chat line's rule),
+        // is left out. A title that goes on past the bump is a real change; /updates keeps every commit.
+        const bump = (e) => Boolean(e && (e.kind === 'internal' || HOME_BUMP_TITLE.test(String(e.subject || '').trim())));
+        const entries = (data && Array.isArray(data.entries) ? data.entries : []).filter((e) => !bump(e)).slice(0, 15);
         container.textContent = '';
         if (!entries.length) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">No recent changes.</p>'; return; }
         container.classList.add('ov-shipped-log');
         shipped.appendDays(container, entries, false);
     } catch {
+        await _homeOpened(container);
         container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>';
     }
 }
@@ -3503,8 +3783,9 @@ function _starCountdown(ts) {
 }
 async function loadHomeStar() {
     if (!document.getElementById('home-star-section')) return;
-    try { await apiSWR('/home/star', (data) => _renderHomeStar(data), { ttl: 30 * 60 * 1000 }); }
-    catch { _renderHomeStar(null); }
+    const draw = _homeLater('home-star-section', 'star', _renderHomeStar);
+    try { await apiSWR('/home/star', (data) => draw(data), { ttl: 30 * 60 * 1000 }); }
+    catch { draw(null); }
 }
 function _renderHomeStar(data) {
     const sec = document.getElementById('home-star-section');

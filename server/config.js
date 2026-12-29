@@ -202,6 +202,12 @@ function buildConfig(registryValues) {
             announcedIp: mediasoupAnnouncedIp,
             minPort: parseInt(process.env.MEDIASOUP_MIN_PORT || '10000', 10),
             maxPort: parseInt(process.env.MEDIASOUP_MAX_PORT || '10100', 10),
+            // With LIVE_MEDIA_PLANE on, the plane binds the lower half of the range and Live's own worker (while the
+            // plane is away) the upper half, so the two never take each other's ports (docs/media-plane.md).
+            splitPorts() {
+                const mid = Math.floor((this.minPort + this.maxPort) / 2);
+                return { plane: { min: this.minPort, max: mid }, live: { min: mid + 1, max: this.maxPort } };
+            },
             webrtcPort: parseInt(process.env.WEBRTC_PORT || '4443', 10),
             mediaCodecs: [
                 {
@@ -246,6 +252,15 @@ function buildConfig(registryValues) {
         // the cue relay stay OFF unless LIVE_CAPTIONS=1 — a rollout flag, not a default.
         captions: {
             enabled: process.env.LIVE_CAPTIONS === '1',
+        },
+        // Server-rendered public pages (server/seo/pages.js, plan card 79 OPS-06): when a render throws or has not
+        // answered after afterMs, the last copy rendered for a signed-out visitor (at most maxAgeMs old) is sent,
+        // marked stale, instead of the empty app page. OFF unless LIVE_SEO_STALE=1, and off when either bound is not a
+        // usable number of milliseconds (pages.js _staleSettings).
+        seoStale: {
+            enabled: process.env.LIVE_SEO_STALE === '1',
+            afterMs: parseInt(process.env.LIVE_SEO_STALE_AFTER_MS || '3500', 10),
+            maxAgeMs: parseInt(process.env.LIVE_SEO_STALE_MAX_AGE_MS || '3600000', 10),
         },
         robotstreamer: {
             // Raw passthrough relay: forward the source's already-encoded RTP to RobotStreamer

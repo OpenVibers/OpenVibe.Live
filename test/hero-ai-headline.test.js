@@ -34,7 +34,7 @@ const invalid = { slogans: { ...ready.slogans, audiences: [{ bad: true }, '  '],
 const localized = '古いラジオの修理や手作りの望遠鏡で夜空を観ながら仲間と週末の小さな発見を分かち合う人たち';
 const wideAudience = (localized + localized).slice(0, 60);
 const wideQuip = (localized + '。').repeat(4).slice(0, 120);
-const wideActivity = localized.replaceAll('。', '').slice(0, 31);
+const wideActivity = (localized + localized).replaceAll('。', '').slice(0, 60);
 const chatStats = `(() => ['weeklyActive', 'chatMessages'].map(key => {
     const number = document.querySelector('#hero-stats .hero-stat-strip [data-stat="' + key + '"] .hero-stat-num');
     return [number.querySelector('.ovnum-sr')?.textContent ?? number.textContent, number.getAttribute('aria-label')];
@@ -108,8 +108,11 @@ function installFixture(scheme, documentId) {
         },
         delays: () => [...scheduled.values()].map(t => t.delay),
         intervals: () => [...rotations.values()].map(t => t.delay).sort((a, b) => a - b),
-        // Advance both tracks on one clock while leaving real browser animations intact.
-        advance(ms) {
+        // Advance both tracks on one clock while leaving real browser animations intact. The time passes with someone at the
+        // page, so a pointer moves first: left untouched for 8 s of real time the hero rests (home-rest.js) and turns no
+        // headline, and this test takes longer than that. { untouched: true } moves the clock without them.
+        advance(ms, { untouched = false } = {}) {
+            if (!untouched) window.dispatchEvent(new Event('pointermove'));
             const end = elapsed + ms;
             for (;;) {
                 const next = [...rotations.values()].sort((a, b) => a.due - b.due)[0];
@@ -153,7 +156,7 @@ const read = `(() => {
     return { cut, viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
         shimmer: getComputedStyle(h, '::after').content,
         controlsHeight: t.parentElement.getBoundingClientRect().height,
-        text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
+        text: [...h.children].filter((c) => !c.classList.contains('hero-ghost') && c.getClientRects().length).map((c) => c.innerText).join(' ').replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
         apps: n ? [...n.querySelectorAll('.ov-row-name')].map(e => e.textContent.trim()) : [],
         appLinks: n ? [...n.querySelectorAll('a[href]')].map(a => a.href) : [],
         appsFit: n ? n.getBoundingClientRect().left >= -1 && n.getBoundingClientRect().right <= document.documentElement.clientWidth + 1 && document.documentElement.scrollWidth <= document.documentElement.clientWidth : false,
@@ -256,6 +259,8 @@ const read = `(() => {
                 patterns: fullStyles.map(url => ({ urlPattern: srv.base + url + '*' })),
             });
             const expect = async (generated, label, audience = 'copper radio makers') => {
+                // What the next frame draws: the headline's sizes and room are written in the Frame's beat (app-home.js _measureHeroCopy).
+                await page.evaluate('new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))');
                 // Query all static text in this document, including any duplicate copy outside the hero.
                 documentRoot ??= (await page.send('DOM.getDocument', { depth: 0 })).root.backendNodeId;
                 const [found, ax] = await Promise.all([
@@ -329,17 +334,33 @@ const read = `(() => {
             assert.strictEqual(loaded.buttonTop, shown.buttonTop, 'late styles do not move Go Live');
             if (width === 390) assert.ok(loaded.buttonUncovered && loaded.appBarTop !== null && loaded.buttonBottom <= loaded.appBarTop,
                 scheme + ': late styles keep Go Live above the appbar');
-            await page.evaluate('heroFixture.advance(3000)');
+            const turning = await page.evaluate(`(async () => {
+                heroFixture.advance(5200);
+                await new Promise((ok) => requestAnimationFrame(ok));   // the copies are laid over the line in the Frame's beat
+                const copies = [...document.querySelectorAll('.hero-ghost')], line = document.getElementById('hero-tagline-generated');
+                const at = line.getBoundingClientRect(), drawn = copies.map((c) => c.getBoundingClientRect());
+                return { copies: copies.length, words: copies.map((c) => c.querySelectorAll('.hero-w').length), last: copies[1]?.textContent.includes('weekend astronomy clubs'),
+                    quiet: copies.every((c) => c.getAttribute('aria-hidden') === 'true' && c.inert && !c.querySelector('[id]')), line: getComputedStyle(line).opacity,
+                    off: Math.max(...drawn.map((r) => Math.max(Math.abs(r.left - at.left), Math.abs(r.top - at.top)))) };
+            })()`);
+            assert.deepEqual([turning.copies, turning.last, turning.quiet, turning.line], [2, true, true, '0'], 'the old and the new words turn in two copies, unseen by a screen reader, while the line itself is hidden');
+            assert.ok(turning.words.every((n) => n > 3) && turning.off <= 1, 'word by word, exactly over the line: ' + JSON.stringify(turning));
             const rotated = await expect(true, 'a confirmed audience actually rotates, without a blank frame', 'weekend astronomy clubs with handheld telescopes');
             assert.equal(rotated.height, loaded.height, 'the long phrase fits the reserved headline');
+            // The words turn in copies over the line: hidden from a screen reader, in its place, and gone when the turn is over.
+            await h.eventually(async () => assert.equal(await page.evaluate("document.querySelectorAll('.hero-ghost').length"), 0), { timeout: 8000 });
             assert.equal(rotated.buttonTop, loaded.buttonTop, 'rotating the headline preserves the CTA top');
             const mode = motion => page.evaluate('OpenVibeThemeLoader.display.set({motion:' + JSON.stringify(motion) + '}, {local:true, noRepaint:true})');
             await mode('off');
             const off = await expect(true, 'Motion Off during rotation keeps the displayed AI copy', 'weekend astronomy clubs with handheld telescopes');
             assert.deepEqual([off.motion, off.pause, await page.evaluate('heroFixture.intervals()')], ['off', false, []]);
             await mode('reduced');
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [6000], 'Calm rotates at half pace');
-            await page.evaluate('heroFixture.advance(6000)');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [10400], 'Calm rotates at half pace');
+            // While the hero rests (data-fx-rest, nobody there) the turn waits; with someone back the next one swaps.
+            const resting = on => "document.querySelector('#page-home .hero').toggleAttribute('data-fx-rest', " + on + ')';
+            await page.evaluate(resting(true) + "; heroFixture.advance(10400, { untouched: true })");
+            await expect(true, 'a resting hero turns no headline', 'weekend astronomy clubs with handheld telescopes');
+            await page.evaluate(resting(false) + '; heroFixture.advance(10400)');
             await expect(true, 'Calm swaps without animation', 'wooden boat builders');
             assert.equal(await page.evaluate("document.getElementById('hero-rotate').getAnimations().length"), 0);
             // A previous release wrote the full hero response into this cache. It must not reveal
@@ -355,17 +376,17 @@ const read = `(() => {
             await page.evaluate('heroFixture.initial(' + JSON.stringify(overdueWithQuips) + ')');
             await h.eventually(async () => assert.equal(await page.evaluate("!document.getElementById('hero-tagline-generated').hidden"), true), { timeout: 6000 });
             const beforeTimer = await expect(true, 'identical fresh response unlocks the generated audience');
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'full motion starts both text loops');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [5200, 6800], 'full motion starts both text loops');
             // A device that asks for less motion decides for Auto only; a person who chose Full gets Full.
             await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-            for (const [motion, pace] of [['full', [3000, 5000]], ['auto', [6000, 10000]]]) {
+            for (const [motion, pace] of [['full', [5200, 6800]], ['auto', [10400, 13600]]]) {
                 await mode(motion);
                 assert.deepEqual(await page.evaluate('heroFixture.intervals()'), pace, motion + ' on a device that prefers less motion');
             }
             await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: '' }] });
             await mode('full');
             // Activate the visible native button with the keyboard, in the middle of a Full-mode animation.
-            await page.evaluate("heroFixture.advance(5000); document.getElementById('hero-copy-pause').focus()");
+            await page.evaluate("heroFixture.advance(6800); document.getElementById('hero-copy-pause').focus()");
             assert.equal(await page.evaluate('document.activeElement.id'), 'hero-copy-pause');
             await page.send('Input.dispatchKeyEvent', {
                 type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r', windowsVirtualKeyCode: 13,
@@ -375,13 +396,14 @@ const read = `(() => {
             assert.deepEqual([paused.paused, paused.quip, paused.quipVisible, await page.evaluate('heroFixture.intervals()')],
                 ['true', 'Synthetic garden quip two', true, []]);
             assert.equal(await page.evaluate("document.getElementById('hero-quip').getAnimations().length"), 0, 'Pause cancels the effect');
+            assert.equal(await page.evaluate("document.querySelectorAll('.hero-ghost').length"), 0, 'and takes the turning words away');
             await page.evaluate("document.getElementById('hero-copy-pause').click()");
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'resume restarts both clocks');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [5200, 6800], 'resume restarts both clocks');
 
             // The fresh countdown arrives alongside a quip long enough to wrap on the phone.
             await page.evaluate('heroFixture.poll(' + JSON.stringify(future) + ', 60000)');
             await h.eventually(async () => assert.ok(await page.evaluate("document.querySelector('#hero-slogan-timer b[data-clock]') !== null")), { timeout: 6000 });
-            await page.evaluate('heroFixture.advance(5000)');
+            await page.evaluate('heroFixture.advance(6800)');
             const withTimer = await expect(true, 'future-dated batch shows the countdown', 'wooden boat builders');
             assert.equal(withTimer.quip, future.slogans.quips[0], 'the long quip is visible beside the countdown');
             assert.ok(withTimer.timerFits && withTimer.timerHeight > 0, 'the countdown fits at its content height');
@@ -389,7 +411,7 @@ const read = `(() => {
             compare(beforeTimer.buttonTop, noTimer.buttonTop, width + 'px: the first fresh batch and the overdue countdown preserve the CTA top');
             // A batch with a longer line takes the room for it once, when it comes; its rotation moves nothing.
             assert.ok(withTimer.buttonTop >= noTimer.buttonTop && withTimer.buttonTop <= noTimer.buttonTop + 20, width + 'px: room for one more line at most: ' + [withTimer.buttonTop, noTimer.buttonTop]);
-            await page.evaluate('heroFixture.advance(5000)');
+            await page.evaluate('heroFixture.advance(6800)');
             await h.eventually(async () => assert.equal((await page.evaluate(read)).quip, future.slogans.quips[1]), { timeout: 6000 });
             assert.equal((await page.evaluate(read)).buttonTop, withTimer.buttonTop, width + 'px: a short quip after the long one keeps the CTA still');
             await page.evaluate('heroFixture.advance(55000)');   // a whole minute: both lines are back where they were
@@ -412,7 +434,7 @@ const read = `(() => {
 
             // Leave during a real quip animation, then come back to the retained home page.
             const keptQuip = await page.evaluate(`(() => {
-                heroFixture.advance(5000);
+                heroFixture.advance(6800);
                 const quip = document.getElementById('hero-quip').textContent;
                 window.keptHome = document.getElementById('page-home');
                 navigate('/content');
@@ -451,6 +473,7 @@ const read = `(() => {
                     startSloganCountdown(_heroSloganView, nextAt);
                     for (const motion of ['full', 'off']) {
                         await OpenVibeThemeLoader.display.set({ motion }, { local: true, noRepaint: true });
+                        await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));   // as the frame draws it
                         states.push({ timer, motion, state: ${read} });
                     }
                 }
@@ -471,7 +494,7 @@ const read = `(() => {
             }
             // Rotating to the batch's short lines and back moves nothing, and larger text is still whole.
             await mode('full');
-            await page.evaluate('heroFixture.advance(5000)');
+            await page.evaluate('heroFixture.advance(6800)');
             const turned = await page.evaluate(read);
             assert.notEqual(turned.text, wideActivity + ' for ' + wideAudience, 'the batch rotated');
             assert.equal(turned.buttonTop, wideTop, width + 'px ' + scheme + ': a short line keeps the long line\'s room');
@@ -488,12 +511,15 @@ const read = `(() => {
         await db.setSetting('ai_enabled', 'true');
         const revision = Date.now();
         const audiences = ['cedar radio makers', 'fire tower lookouts', 'velvet drum makers', 'coastal field reporters'];
-        await db.setState('home_hero_slogans', JSON.stringify({ updated_at: revision, audiences }));
+        const activities = ["Maker's radio repairs", 'Baker’s café sessions'];
+        await db.setState('home_hero_slogans', JSON.stringify({ updated_at: revision, audiences, activities }));
         await resetPage(390, 844);
         const seededPage = page;
         await openHome('light');
         const seededAudience = await seededPage.evaluate("document.getElementById('hero-rotate').textContent");
         assert.ok(audiences.includes(seededAudience), 'first paint shows the server revision');
+        assert.strictEqual(await seededPage.evaluate("document.getElementById('hero-activity').textContent"),
+            require('../public/js/home-hero-copy').activity(activities, seededAudience), 'first paint keeps the actual saved activity');
         await seededPage.evaluate('heroFixture.initial(' + JSON.stringify({ ...ready, stats: { weeklyActive: null, chatMessages: 0 } }) + ')');
         await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
         assert.deepEqual(await seededPage.evaluate("[document.getElementById('hero-rotate').textContent, _heroSloganView.updatedAt]"), [seededAudience, revision]);

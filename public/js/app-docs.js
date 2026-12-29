@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
-   OpenVibe.Live — Documentation page (/documentation): tab scroller and copy-as-Markdown.
+   OpenVibe.Live — Documentation page (/documentation): tab scroller, section addresses and copy-as-Markdown.
 
    Split out of app.js, which every page used to download and parse. This file loads with its
    route (public/features.json); it runs after app.js and relies on app.js globals.
@@ -103,13 +103,24 @@ function _docsCopy(text, btnId, label) {
     });
 }
 
+// Each section has an address, /documentation#docs-<tab> (plan card 39): the tab bar is links to the sections, so one
+// can be shared, opened in a new tab or linked from another page, and that address opens its section.
+/** The section an address names (#docs-chat → 'chat'), or null when it names none this page has. */
+function docTabFromHash(hash) {
+    const m = /^#docs-([a-z0-9-]+)$/.exec(String(hash || ''));
+    return m && document.querySelector(`.doc-tab-content[data-doc-tab="${m[1]}"]`) ? m[1] : null;
+}
+
 function showDocTab(tabName, btn) {
-    document.querySelectorAll('.doc-tab-content').forEach(el => el.style.display = 'none');
-    document.querySelectorAll('.docs-tab').forEach(el => el.classList.remove('active'));
     const target = document.querySelector(`.doc-tab-content[data-doc-tab="${tabName}"]`);
-    if (target) target.style.display = '';
+    if (!target) return;   // a section the page does not have: the one showing stays
+    document.querySelectorAll('.doc-tab-content').forEach(el => el.style.display = 'none');
+    document.querySelectorAll('.docs-tab').forEach(el => { el.classList.remove('active'); el.removeAttribute('aria-current'); });
+    target.style.display = '';
+    btn = btn || document.querySelector(`.docs-tab[href="#docs-${tabName}"]`);
     if (btn) {
         btn.classList.add('active');
+        btn.setAttribute('aria-current', 'true');
         // Keep the selected tab fully visible in the scrollable bar.
         try { btn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' }); } catch { /* */ }
     }
@@ -133,6 +144,15 @@ function initDocsTabScroller() {
         const R = document.getElementById('docs-tab-arrow-right');
         if (L) L.onclick = () => bar.scrollBy({ left: -Math.max(200, bar.clientWidth * 0.6), behavior: 'smooth' });
         if (R) R.onclick = () => bar.scrollBy({ left: Math.max(200, bar.clientWidth * 0.6), behavior: 'smooth' });
+        // A tab opens its section in place and puts its address in the bar; a modified click opens it in a new tab.
+        bar.addEventListener('click', (e) => {
+            const link = e.target.closest && e.target.closest('a.docs-tab');
+            const tab = link && !isModifiedLinkClick(e) && docTabFromHash(link.getAttribute('href'));
+            if (!tab) return;
+            e.preventDefault();
+            showDocTab(tab, link);
+            try { history.replaceState(history.state, '', `${location.pathname}${location.search}#docs-${tab}`); } catch { /* */ }
+        });
         bar.addEventListener('wheel', (e) => {
             if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && bar.scrollWidth > bar.clientWidth) {
                 bar.scrollLeft += e.deltaY;
@@ -140,6 +160,9 @@ function initDocsTabScroller() {
             }
         }, { passive: false });
     }
+    // The address opens its section (a shared link, Back and Forward); one the page does not have changes nothing.
+    const fromHash = docTabFromHash(location.hash);
+    if (fromHash) showDocTab(fromHash);
     // Widths are 0 until the page is actually displayed — measure on next frame.
     requestAnimationFrame(update);
 }
