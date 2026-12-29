@@ -1220,7 +1220,8 @@ class RestreamManager extends EventEmitter {
             console.warn(`[Restream] ${session.key}: an FFmpeg was still attached at spawn — stopping it first`);
             const old = session.process;
             session.process = null;
-            try { old.kill('SIGTERM'); } catch { /* */ }
+            // As every stop: a plane's run while the plane's socket is down is stopped at the next attach (review of #2128).
+            this._kill(old);
             setTimeout(() => { try { old.kill('SIGKILL'); } catch { /* */ } }, 5000).unref?.();
         }
         this._disposeTransientSessionState(session);
@@ -1250,7 +1251,9 @@ class RestreamManager extends EventEmitter {
         const state = session.webrtcState;
         const proc = state?.onPlane && require('./webrtc-sfu').worker?.spawn
             // The plane finds the program's path in its own settings: Live only says which one (RTMPS: the OpenSSL one).
-            ? require('./webrtc-sfu').worker.spawn({ program: isRtmps ? 'ffmpeg-openssl' : 'ffmpeg', args: spawnArgs, sdp: state.sdp, appData: { restream: {
+            // `bin` is for a plane one release older (before step 3b), which runs the path it is given; a plane that
+            // knows `program` ignores it. It goes one release after every plane knows `program`.
+            ? require('./webrtc-sfu').worker.spawn({ program: isRtmps ? 'ffmpeg-openssl' : 'ffmpeg', bin: ffmpegBin, args: spawnArgs, sdp: state.sdp, appData: { restream: {
                 streamId: session.streamId, destId: session.destId, platform: session.destination?.platform || null,
                 videoProducerId: state.videoProducerId, audioProducerId: state.audioProducerId, videoTransportId: state.videoTransportId,
                 audioTransportId: state.audioTransportId, hasAudio: !!state.hasAudio } } })

@@ -158,6 +158,31 @@ class RemoteRelay extends RemoteProcess {
     token(token, retry = false) { return this._call('token', token, retry); }
 }
 
+/**
+ * A look at the plane that does not take it over from the attached Live (the health check, the deploy's idle wait):
+ * → { protocol, release, pid, workerPid, startedAt, can, attached, rooms, held: { router, transport, producer,
+ * consumer, process, relay }, sending, idle }, numbers only. Rejects when nothing answers on the socket, or the plane
+ * closes it (a wrong secret).
+ */
+function look({ file = planeSocket(), secret = planeSecret(), timeoutMs = 3000 } = {}) {
+    return new Promise((resolve, reject) => {
+        const socket = net.createConnection(file);
+        const timer = setTimeout(() => { socket.destroy(); reject(new Error(`no answer from the media plane at ${file}`)); }, timeoutMs);
+        let buffer = '';
+        socket.setEncoding('utf8');
+        socket.on('connect', () => socket.write(JSON.stringify({ id: 0, m: 'look', a: { secret } }) + '\n'));
+        socket.on('data', (chunk) => { buffer += chunk; });
+        socket.on('error', (err) => { clearTimeout(timer); reject(err); });
+        socket.on('close', () => {
+            clearTimeout(timer);
+            let answer = null;
+            try { answer = JSON.parse(buffer.split('\n')[0]); } catch { /* nothing */ }
+            if (answer && answer.r && typeof answer.r === 'object') resolve(answer.r);
+            else reject(new Error('the media plane closed the connection without an answer (a wrong secret, or an older plane)'));
+        });
+    });
+}
+
 const KINDS = { router: RemoteRouter, transport: RemoteTransport, consumer: RemoteConsumer, process: RemoteProcess, relay: RemoteRelay };
 const build = (plane, d) => new (KINDS[d.t] || Remote)(plane, d);
 
@@ -197,6 +222,7 @@ class Plane extends EventEmitter {
                         if (hello.protocol !== PROTOCOL) return fail(new Error(`media plane speaks protocol ${hello.protocol}, this Live ${PROTOCOL}`));
                         this.attached = true;
                         this.pid = hello.workerPid;
+                        this.release = hello.release || null;
                         this.can = Array.isArray(hello.can) ? hello.can : [];
                         resolve(hello);
                     },
@@ -269,9 +295,9 @@ class Plane extends EventEmitter {
      * Start a restream's ffmpeg in the plane (`can` has 'restream'). Answers its stand-in at once, as spawn() does;
      * 'error' follows when the plane cannot start it. `sdp` is written by the plane, at SDP_ARG in `args`.
      */
-    spawn({ program, args, sdp, appData }) {
+    spawn({ program, bin, args, sdp, appData }) {
         const proc = new RemoteProcess(this, { t: 'process', id: crypto.randomUUID(), pid: null, state: 'starting', appData });
-        this.request('spawn', { id: proc.id, program, args, sdp, appData })
+        this.request('spawn', { id: proc.id, program, bin, args, sdp, appData })
             .then((d) => proc._set(d), (err) => proc._exit(null, null, err.message));
         return proc;
     }
@@ -294,4 +320,4 @@ class Plane extends EventEmitter {
     }
 }
 
-module.exports = { PROTOCOL, SDP_ARG, PROGRAMS, opensslFfmpegPath, enabled, planeSocket, planeSecret, Plane, RemoteProcess, RemoteRelay };
+module.exports = { PROTOCOL, SDP_ARG, PROGRAMS, opensslFfmpegPath, enabled, planeSocket, planeSecret, look, Plane, RemoteProcess, RemoteRelay };
