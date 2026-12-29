@@ -1,0 +1,319 @@
+/* "Your page there": a stream slot's page on RobotStreamer, edited from the slot's settings beside its RobotStreamer
+   connection (server/profiles-elsewhere, LIVE_PAGES_ELSEWHERE; docs/restreaming.md#your-page-there).
+   Two tabs in one OpenVibe sheet: the page (name, description, the count, the problems as you type with where, ready
+   parts, a preview drawn as RobotStreamer draws it) and the button rows (a colour each, a drawn row). Save, Take back.
+   The rules are the server's: what you type is checked by POST …/check (nothing is sent to RobotStreamer), so the
+   problems here are the ones Save would answer. The preview is a sandboxed frame without scripts, its own policy
+   allowing pictures from i.imgur.com only. Every box has a fixed height: nothing below the text moves while typing. */
+(function () {
+    'use strict';
+    const SITE = 'robotstreamer';
+    const WIDTHS = { phone: 349, computer: 709 };
+    const PARTS = [
+        { key: 'two', label: 'Two pictures side by side', asks: [['pic', 'First picture'], ['pic', 'Second picture']],
+            note: 'Side by side on a computer, one above the other on a phone.',
+            make: (v) => `<img src=${v[0]} width=354><img src=${v[1]} width=354><br>` },
+        { key: 'wide', label: 'One wide picture with a link', asks: [['pic', 'Picture'], ['url', 'Where it leads']],
+            make: (v) => `<a href=${v[1]}><img src=${v[0]} width=709></a><br>` },
+        { key: 'links', label: 'A line of links', asks: [['words', 'Words of link 1'], ['url', 'Address of link 1'], ['words', 'Words of link 2'], ['url', 'Address of link 2'], ['words', 'Words of link 3 (if you want)', true], ['url', 'Address of link 3 (if you want)', true]],
+            make: (v) => [0, 2, 4].filter((i) => v[i] && v[i + 1]).map((i) => `<a href=${v[i + 1]}>${v[i]}</a>`).join(' - ') + '<br>' },
+    ];
+    let st = null;   // { slotId, robotId, page, fields, versions, tab, width, rows }
+
+    const el = (tag, attrs, ...kids) => {
+        const n = document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs || {})) {
+            if (v == null || v === false) continue;
+            if (k === 'on') for (const [ev, fn] of Object.entries(v)) n.addEventListener(ev, fn);
+            else if (k === 'text') n.textContent = v;
+            else n.setAttribute(k, v === true ? '' : v);
+        }
+        for (const kid of kids.flat()) if (kid != null) n.append(kid);
+        return n;
+    };
+    const $ = (sel) => st && st.box.querySelector(sel);
+    const base = () => `/streams/managed/${encodeURIComponent(st.slotId)}/elsewhere/${SITE}`;
+    const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+    const check = (field, value) => api(`${base()}/check`, { method: 'POST', body: { field, value } }).then((r) => r.problems || [], () => []);
+    const say = (text, kind) => { const s = $('.pt-status'); s.textContent = text || ''; s.dataset.kind = kind || ''; };
+
+    // ── The preview, drawn as RobotStreamer draws a description (measured 12-28) ──
+    function previewDoc(html, width) {
+        return '<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+            + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src https://i.imgur.com http://i.imgur.com; style-src \'unsafe-inline\'">'
+            + '<style>html,body{margin:0;background:rgb(44,44,50)}body{color:rgba(247,247,247,.7);font:' + (width > 400 ? 14 : 12)
+            + 'px/1.5 Rubik,system-ui,sans-serif;text-align:center;overflow-wrap:anywhere}img{max-width:100%;max-height:1000px;vertical-align:top}'
+            + 'a{color:rgb(30,209,160)}</style></head><body>' + html + '</body></html>';
+    }
+    function drawPreview() {
+        const wrap = $('.pt-frame-wrap'), frame = $('.pt-frame');
+        const w = WIDTHS[st.width];
+        const scale = Math.min(1, wrap.clientWidth / w);
+        frame.style.width = `${w}px`;
+        frame.style.height = `${Math.round(wrap.clientHeight / scale)}px`;
+        frame.style.transform = `scale(${scale})`;
+        frame.srcdoc = previewDoc($('#pt-desc').value, w);
+    }
+
+    // ── Problems as you type, with where ──
+    function lineOf(text, at) { const before = text.slice(0, at); return `Character ${[...before].length + 1}`; }
+    function showProblems(list, problems, where) {
+        list.replaceChildren(...problems.slice(0, 20).map((p) => el('li', {}, el('span', { class: 'pt-where', text: `${where(p)}:` }), ` ${p.words}`)));
+        list.dataset.none = problems.length ? '' : '1';
+        if (!problems.length) list.append(el('li', { class: 'pt-fine', text: 'Nothing wrong. RobotStreamer takes this.' }));
+    }
+    const descChanged = debounce(async () => {
+        const ta = $('#pt-desc');
+        if (!ta || !st.page) return;
+        const text = ta.value;
+        const problems = await check('description', text);
+        if (!st || ta.value !== text) return;
+        st.descProblems = problems;
+        showProblems($('#pt-desc-problems'), problems, (p) => lineOf(text, p.at));
+        drawPreview();
+        sync();
+    }, 250);
+    const nameChanged = debounce(async () => {
+        const inp = $('#pt-name');
+        if (!inp || !st.page) return;
+        const problems = await check('name', inp.value);
+        if (!st) return;
+        st.nameProblems = problems;
+        $('#pt-name-problem').textContent = problems.length ? problems[0].words : '';
+        sync();
+    }, 250);
+    function count() {
+        if (!st || !st.fields) return;
+        const n = [...$('#pt-desc').value].length, max = st.fields.description.max;
+        const c = $('.pt-count');
+        c.textContent = `${n} of ${max} characters`;
+        c.dataset.over = n > max ? '1' : '';
+    }
+
+    // ── Ready parts, put in at the cursor ──
+    function openPart(part) {
+        const sheet = $('#pt-part');
+        const inputs = [];
+        const ok = el('button', { type: 'button', class: 'ovk-btn ovk-btn--primary', disabled: true, text: 'Put it in' });
+        const recheck = debounce(async () => {
+            let fine = true;
+            for (const { input, kind, optional, line } of inputs) {
+                const v = input.value.trim();
+                if (!v) { line.textContent = ''; if (!optional) fine = false; continue; }
+                // A picture is checked as RobotStreamer would take it: on i.imgur.com, ending in .gif, .png or .jpg.
+                const value = kind === 'pic' ? `<img src=${v}>` : kind === 'url' ? `<a href=${v}>` : v;
+                const problems = await check('description', value);
+                line.textContent = problems.length ? problems[0].words : '';
+                if (problems.length) fine = false;
+            }
+            ok.disabled = !fine;
+        }, 200);
+        const fields = part.asks.map(([kind, label, optional], i) => {
+            const id = `pt-part-${i}`;
+            const input = el('input', { id, class: 'form-input', type: kind === 'words' ? 'text' : 'url', inputmode: kind === 'words' ? null : 'url',
+                autocomplete: 'off', spellcheck: 'false', placeholder: kind === 'pic' ? 'https://i.imgur.com/….png' : kind === 'url' ? 'https://…' : '', on: { input: recheck } });
+            const line = el('p', { class: 'pt-problem', 'aria-live': 'polite' });
+            inputs.push({ input, kind, optional, line });
+            return el('div', { class: 'pt-field' }, el('label', { for: id, text: label }),
+                kind === 'pic' ? el('p', { class: 'pt-hint', text: 'Pictures must be on imgur: put the picture on imgur.com, then paste its address that starts with https://i.imgur.com/.' }) : null,
+                input, line);
+        });
+        ok.addEventListener('click', () => {
+            const ta = $('#pt-desc');
+            const text = part.make(inputs.map((x) => x.input.value.trim()));
+            const at = ta.selectionStart ?? ta.value.length;
+            ta.setRangeText(text, at, ta.selectionEnd ?? at, 'end');
+            sheet.close();
+            ta.focus();
+            ta.dispatchEvent(new Event('input'));
+        });
+        sheet.querySelector('h2').textContent = part.label;
+        sheet.querySelector('.ovk-sheet-body').replaceChildren(...(part.note ? [el('p', { class: 'pt-hint', text: part.note })] : []), ...fields,
+            el('div', { class: 'pt-actions' }, ok, el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', text: 'Cancel', on: { click: () => sheet.close() } })));
+        sheet.showModal();
+        inputs[0].input.focus();
+    }
+
+    // ── The button rows ──
+    const hex = (v, fallback) => (/^[0-9a-f]{6}$/i.test(String(v || '')) ? `#${v}` : fallback);
+    function rowsFromPage(rows) {
+        return (rows || []).map((r, ri) => ({ from: ri, label: String(r.label || ''), buttons: (r.buttons || []).map((b, bi) => ({
+            from: [ri, bi], label: String(b.label ?? ''), command: String(b.command ?? ''), price: b.price == null ? 0 : b.price,
+            style: { bg: String(b.style?.bg || ''), text: String(b.style?.text || '') } })) }));
+    }
+    function drawRow(row) {
+        return el('div', { class: 'pt-rs-row', 'aria-hidden': 'true' },
+            row.label ? el('div', { class: 'pt-rs-row-label', text: row.label }) : null,
+            el('div', { class: 'pt-rs-buttons' }, row.buttons.map((b) => {
+                const btn = el('span', { class: 'pt-rs-btn', text: b.label || ' ' });
+                btn.style.background = hex(b.style.bg, 'rgb(70,70,78)');
+                btn.style.color = hex(b.style.text, '#ffffff');
+                if (Number(b.price) > 0) btn.append(el('small', { text: ` ${b.price}` }));
+                return btn;
+            })));
+    }
+    const rowsChanged = debounce(async () => {
+        if (!st || !st.page) return;
+        const problems = await check('panels', st.rows);
+        if (!st) return;
+        st.rowProblems = problems;
+        showProblems($('#pt-rows-problems'), problems, (p) => (p.at.button ? `Row ${p.at.row}, button ${p.at.button}` : `Row ${p.at.row || ''}`).trim());
+        sync();
+    }, 250);
+    function drawRows() {
+        const list = $('.pt-rows');
+        const max = st.fields.panels;
+        const touched = () => { st.rowsDirty = true; rowsChanged(); sync(); };
+        list.replaceChildren(...st.rows.map((row, ri) => {
+            const preview = el('div', { class: 'pt-rs' }, drawRow(row));
+            const redraw = () => { preview.replaceChildren(drawRow(row)); touched(); };
+            const field = (label, value, set, attrs) => {
+                const id = `pt-r${ri}-${Math.random().toString(36).slice(2, 7)}`;
+                return el('div', { class: 'pt-field' }, el('label', { for: id, text: label }),
+                    el('input', { id, class: 'form-input', value, ...attrs, on: { input: (e) => { set(e.target.value); redraw(); } } }));
+            };
+            const colour = (label, b, k, fallback) => {
+                const id = `pt-c${ri}-${Math.random().toString(36).slice(2, 7)}`;
+                return el('div', { class: 'pt-field pt-colour' }, el('label', { for: id, text: label }),
+                    el('input', { id, type: 'color', value: hex(b.style[k], fallback), 'data-ov-title': label,
+                        on: { input: (e) => { b.style[k] = e.target.value.replace('#', ''); redraw(); } } }));
+            };
+            return el('fieldset', { class: 'pt-row' },
+                el('legend', { text: `Row ${ri + 1}` }),
+                field('Row label (a row without buttons is a headline)', row.label, (v) => { row.label = v; }, { maxlength: max.rowLabel }),
+                row.buttons.map((b, bi) => el('div', { class: 'pt-btn-edit' },
+                    el('div', { class: 'pt-btn-grid' },
+                        field(`Button ${bi + 1}`, b.label, (v) => { b.label = v; }, { maxlength: max.label }),
+                        field('Command it sends', b.command, (v) => { b.command = v; }, { maxlength: max.command, spellcheck: 'false', autocapitalize: 'off' }),
+                        field('Price (0 is free)', String(b.price), (v) => { b.price = v; }, { inputmode: 'numeric', pattern: '[0-9]*' }),
+                        colour('Colour', b, 'bg', '#46464e'), colour('Text colour', b, 'text', '#ffffff')),
+                    el('button', { type: 'button', class: 'ovk-btn ovk-btn--ghost', text: `Remove button ${bi + 1}`,
+                        on: { click: () => { row.buttons.splice(bi, 1); drawRows(); touched(); } } }))),
+                preview,
+                el('div', { class: 'pt-actions' },
+                    el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', disabled: row.buttons.length >= max.buttons, text: 'Add a button',
+                        on: { click: () => { row.buttons.push({ label: '', command: '', price: 0, style: { bg: '', text: '' } }); drawRows(); touched(); } } }),
+                    el('button', { type: 'button', class: 'ovk-btn ovk-btn--danger', text: `Remove row ${ri + 1}`,
+                        on: { click: () => { st.rows.splice(ri, 1); drawRows(); touched(); } } })));
+        }), el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', disabled: st.rows.length >= max.rows, text: 'Add a row',
+            on: { click: () => { st.rows.push({ label: '', buttons: [] }); drawRows(); touched(); } } }));
+        if (window.OpenVibeColorPicker) window.OpenVibeColorPicker.init(list);
+    }
+
+    // ── Save, Take back ──
+    function sync() {
+        if (!st || !st.page) return;
+        const pageTab = st.tab === 'page';
+        const dirty = pageTab ? ($('#pt-desc').value !== st.page.description || $('#pt-name').value !== st.page.name) : !!st.rowsDirty;
+        const bad = pageTab ? (st.descProblems.length || st.nameProblems.length) : st.rowProblems.length;
+        $('.pt-save').disabled = !dirty || !!bad || st.busy;
+        const field = pageTab ? 'description' : 'panels';
+        const n = st.versions[field] || 0;
+        const back = $('.pt-back');
+        back.disabled = !n || st.busy;
+        $('.pt-back-note').textContent = n ? `Take back puts your ${pageTab ? 'description' : 'button rows'} back as before your last save (${n} kept).`
+            : `Nothing to take back yet: each save keeps the ${pageTab ? 'description' : 'button rows'} from before it, five at most.`;
+    }
+    function fail(err) {
+        const d = err && err.data;
+        if (d && d.retry_after) return say(`One save a minute on RobotStreamer. Try again in ${d.retry_after} seconds.`, 'error');
+        say((err && err.message) || 'RobotStreamer did not answer. Try again.', 'error');
+    }
+    async function run(work, done) {
+        st.busy = true; sync(); say('Saving on RobotStreamer…');
+        try {
+            const out = await work();
+            const fresh = await api(base());
+            Object.assign(st, { page: fresh.page, versions: fresh.versions });
+            fill();
+            say(out.changed ? done : 'Nothing changed: RobotStreamer already shows this.', 'ok');
+        } catch (err) { fail(err); } finally { st.busy = false; sync(); }
+    }
+    function save() {
+        if (st.tab === 'page') {
+            const changes = {};
+            if ($('#pt-name').value !== st.page.name) changes.name = $('#pt-name').value;
+            if ($('#pt-desc').value !== st.page.description) changes.description = $('#pt-desc').value;
+            return run(() => api(base(), { method: 'PUT', body: changes }), 'Saved. People on your RobotStreamer page see it within a minute.');
+        }
+        return run(() => api(base(), { method: 'PUT', body: { panels: st.rows } }), 'Saved. Your buttons are on RobotStreamer.');
+    }
+    const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: { field: st.tab === 'page' ? 'description' : 'panels' } }), 'Taken back.');
+
+    function fill() {
+        $('#pt-name').maxLength = st.fields.name.max;
+        $('#pt-name').value = st.page.name;
+        $('#pt-desc').value = st.page.description;
+        st.rows = rowsFromPage(st.page.panels);
+        st.rowsDirty = false;
+        count(); descChanged(); nameChanged(); drawRows(); rowsChanged();
+    }
+    function showTab(tab) {
+        st.tab = tab;
+        $('.pt-tab-page').hidden = tab !== 'page';
+        $('.pt-tab-rows').hidden = tab !== 'rows';
+        if (tab === 'page') drawPreview();
+        sync();
+    }
+
+    function build() {
+        const seg = (name, items, value, on) => el('div', { class: 'ovk-seg ovk-seg--fill', role: 'radiogroup' }, items.map(([v, label]) =>
+            el('label', { class: 'ovk-seg-item' }, el('input', { type: 'radio', name, value: v, checked: v === value, on: { change: () => on(v) } }), el('span', { text: label }))));
+        const head = el('div', { class: 'ovk-sheet-head' }, el('h2', { text: 'Your page there' }),
+            el('button', { type: 'button', class: 'ovk-icon-btn pt-close', 'aria-label': 'Close', text: '✕', on: { click: () => st.box.close() } }));
+        const link = el('a', { href: `https://robotstreamer.com/robot/${encodeURIComponent(st.robotId)}`, target: '_blank', rel: 'noopener', text: `robot ${st.robotId}` });
+        const page = el('div', { class: 'pt-tab-page' },
+            el('div', { class: 'pt-field' }, el('label', { for: 'pt-name', text: 'Name' }),
+                el('input', { id: 'pt-name', class: 'form-input', autocomplete: 'off', on: { input: () => { nameChanged(); sync(); } } }),
+                el('p', { id: 'pt-name-problem', class: 'pt-problem', 'aria-live': 'polite' })),
+            el('div', { class: 'pt-field' }, el('label', { for: 'pt-desc', text: 'Description' }),
+                el('textarea', { id: 'pt-desc', class: 'form-input', rows: 7, spellcheck: 'false', autocapitalize: 'off', 'aria-describedby': 'pt-desc-problems',
+                    on: { input: () => { count(); descChanged(); sync(); } } }),
+                el('p', { class: 'pt-count ovk-muted', 'aria-live': 'polite' }),
+                el('ul', { id: 'pt-desc-problems', class: 'pt-problems', 'aria-live': 'polite', 'aria-label': 'What RobotStreamer would refuse' })),
+            el('div', { class: 'pt-parts' }, el('p', { class: 'pt-hint', text: 'Add a ready part where the cursor is:' }),
+                PARTS.map((p) => el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', text: p.label, on: { click: () => openPart(p) } }))),
+            el('div', { class: 'pt-preview-head' }, el('span', { class: 'pt-hint', text: 'As RobotStreamer shows it' }),
+                seg('pt-width', [['phone', 'Phone'], ['computer', 'Computer']], st.width, (v) => { st.width = v; drawPreview(); })),
+            el('div', { class: 'pt-frame-wrap' }, el('iframe', { class: 'pt-frame', sandbox: '', title: 'Preview of your description on RobotStreamer', tabindex: '-1' })));
+        const rows = el('div', { class: 'pt-tab-rows', hidden: true },
+            el('p', { class: 'pt-hint', text: 'The buttons under your robot\'s video. A press sends its command to your robot. Sounds and keys set on RobotStreamer stay as they are.' }),
+            el('ul', { id: 'pt-rows-problems', class: 'pt-problems', 'aria-live': 'polite', 'aria-label': 'What RobotStreamer would refuse' }),
+            el('div', { class: 'pt-rows' }));
+        const foot = el('div', { class: 'pt-foot' },
+            el('p', { class: 'pt-status', role: 'status' }),
+            el('div', { class: 'pt-actions' },
+                el('button', { type: 'button', class: 'ovk-btn ovk-btn--primary pt-save', disabled: true, text: 'Save', on: { click: save } }),
+                el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet pt-back', disabled: true, text: 'Take back', on: { click: takeBack } })),
+            el('p', { class: 'pt-back-note pt-hint' }));
+        const body = el('div', { class: 'ovk-sheet-body' },
+            el('p', { class: 'pt-hint' }, 'What people see on your RobotStreamer page, ', link, '.'),
+            seg('pt-tab', [['page', 'Page'], ['rows', 'Buttons']], 'page', showTab), page, rows);
+        const part = el('dialog', { id: 'pt-part', class: 'ovk-sheet pt-part-sheet', 'aria-labelledby': 'pt-part-title' },
+            el('div', { class: 'ovk-sheet-head' }, el('h2', { id: 'pt-part-title' }),
+                el('button', { type: 'button', class: 'ovk-icon-btn pt-close', 'aria-label': 'Close', text: '✕', on: { click: () => part.close() } })),
+            el('div', { class: 'ovk-sheet-body' }));
+        return el('dialog', { id: 'ov-page-there', class: 'ovk-sheet pt-sheet', 'aria-label': 'Your page there' }, head, body, foot, part);
+    }
+
+    /** Open the slot's page there: its owner only (the server answers 403 to anybody else). */
+    async function open(slotId, robotId) {
+        if (st && st.box.isConnected) st.box.remove();
+        st = { slotId, robotId, tab: 'page', width: window.matchMedia('(min-width: 760px)').matches ? 'computer' : 'phone', descProblems: [], nameProblems: [], rowProblems: [], rows: [] };
+        st.box = build();
+        document.body.append(st.box);
+        st.box.addEventListener('close', () => { if (st && st.box) st.box.remove(); st = null; });
+        st.box.showModal();
+        say('Reading your page on RobotStreamer…');
+        try {
+            const data = await api(base());
+            if (!st) return;
+            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {} });
+            fill();
+            say('');
+            showTab('page');
+        } catch (err) { if (st) fail(err); }
+    }
+    window.addEventListener('resize', debounce(() => { if (st && st.tab === 'page') drawPreview(); }, 150));
+    window.ovPageThere = { open };
+})();

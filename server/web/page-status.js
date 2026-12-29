@@ -20,6 +20,9 @@
  *   /dashboard/… /broadcast/… /chat/… /rundown/…        any depth: these pages route sub-paths themselves (/arena/… redirects)
  *   /@user  /@user/<slot>                               a user that exists; a renamed one's old name
  *                                                       answers 302 → /@current (never a bare /name)
+ *   /to/user                                            302 → /@user for a user that exists (a renamed one's old name:
+ *                                                       → /@current), else 404: other sites refuse an @ in a link
+ *                                                       (RobotStreamer's description, docs/restreaming.md#your-page-there)
  *   /vod/:id  /clip/:id                                 a numeric id 301s to OpenVibe.Video before this runs
  *                                                       (server/web/video-handover.js); anything else is
  *                                                       answered here (a 404)
@@ -204,6 +207,7 @@ async function statusFor(req) {
             case 'p': return await pasteStatus(req, second);
             case 'recap':
             case 'stream': return await streamStatus(second);
+            case 'to': return await channelStatus(`@${second}`);   // spaFallback sends a found one on to /@<name>
             default: return NOT_FOUND;
         }
     } catch (err) {
@@ -226,9 +230,11 @@ function spaFallback(sendShell) {
         let status = await statusFor(req);
         if (res.headersSent) return;
         if (status === UNAVAILABLE) return require('../seo/pages').sendChannelUnavailable(req, res, req.path).catch(next);
+        const to = /^\/to\/([A-Za-z0-9_]{3,24})\/?$/.exec(req.path);
+        if (to && status === OK) return res.redirect(302, `/@${to[1]}`);
         if (status === NOT_FOUND) {
             // Aliases are temporary and privacy-sensitive; never consult local audit history.
-            const m = /^\/@([A-Za-z0-9_]{3,24})(\/[^/]+)?\/?$/.exec(req.path);
+            const m = to ? [null, to[1], undefined] : /^\/@([A-Za-z0-9_]{3,24})(\/[^/]+)?\/?$/.exec(req.path);
             if (m && !req.liveIdentity && !req.liveLocalProfile) {
                 const handles = require('../auth/usernames');
                 const target = await handles.channelTarget(m[1]).catch(() => null);

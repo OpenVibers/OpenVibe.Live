@@ -1,9 +1,12 @@
 /**
  * Your page on other sites, for the slot's owner (server/profiles-elsewhere), mounted under /api/streams:
  *
- *   GET  /managed/:id/elsewhere/:site            → { site, fields, page: { name, description }, versions }
- *   PUT  /managed/:id/elsewhere/:site            { name?, description? } → { changed, page }
+ *   GET  /managed/:id/elsewhere/:site            → { site, fields, page: { name, description, panels }, versions }
+ *   PUT  /managed/:id/elsewhere/:site            { name?, description?, panels? } → { changed, page }
+ *        panels: [{ label, from?, buttons: [{ label, command, price, style: { bg, text }, from? }] }]: `from` names the
+ *        row (its index) or button ([row, button]) it came from in the GET, whose other fields (sound …) it keeps
  *   POST /managed/:id/elsewhere/:site/take-back  { field } → { changed, page }
+ *   POST /managed/:id/elsewhere/:site/check      { field, value } → { problems }: the site's rules as you type (no call there)
  *
  * A refusal answers { error, problems | refused, retry_after } with 400 (our check), 403 (not your slot), 409,
  * 422 (the site refused it), 429 (one save a minute) or 502. With LIVE_PAGES_ELSEWHERE off (the default) they
@@ -39,13 +42,17 @@ router.get('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => answer
 router.put('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const changes = {};
-    for (const k of ['name', 'description']) if (Object.hasOwn(body, k)) changes[k] = body[k];
-    if (!Object.keys(changes).length) return res.status(400).json({ error: 'Send name, description, or both.' });
+    for (const k of ['name', 'description', 'panels']) if (Object.hasOwn(body, k)) changes[k] = body[k];
+    if (!Object.keys(changes).length) return res.status(400).json({ error: 'Send name, description or panels.' });
     answer(res, pages.save({ ...who(req), changes }));
 });
 
 router.post('/managed/:id/elsewhere/:site/take-back', on, requireAuth, (req, res) => {
     answer(res, pages.takeBack({ ...who(req), field: String(req.body?.field || '') }));
+});
+
+router.post('/managed/:id/elsewhere/:site/check', on, requireAuth, (req, res) => {
+    answer(res, (async () => pages.check({ site: req.params.site, field: String(req.body?.field || ''), value: req.body?.value }))());
 });
 
 module.exports = router;
