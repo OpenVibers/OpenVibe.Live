@@ -31,7 +31,8 @@ function board(stats) {
         _fmtCount: (n) => String(Number(n) || 0) });
     vm.runInContext(src, ctx, { filename: 'app-home.js' });
     vm.runInContext('_renderHeroStats', ctx)(stats);
-    return wrap.innerHTML;
+    // The full board is built on its first open: its markup waits beside the board.
+    return wrap.innerHTML + vm.runInContext('_heroStatFullHTML', ctx);
 }
 
 const FOUR = ['Vibes tipped', 'Supporters', 'Vibes bought', 'Subs'];

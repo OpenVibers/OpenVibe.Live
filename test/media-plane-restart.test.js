@@ -22,8 +22,6 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const dgram = require('node:dgram');
-const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -31,6 +29,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const harness = require('openvibe-shared/browser-harness');
 const { fakeDestination, askPlane } = require('./helpers/media-plane-restream');
 const { fakeRobotStreamer } = require('./helpers/fake-robotstreamer');
+const { fakeMedia, startLive, stopLive, servePages } = require('./helpers/media-plane-scene');
 const mediasoup = require('mediasoup');
 
 // The recorder on a media plane, without processes: a plane from before step 2 (no 'plain' in its hello) gets no
@@ -330,6 +329,126 @@ async function broadcastUnderThePlane() {
     }
 }
 
+// Step 5 without processes: thumbnails, AI frames and speech capture. Off, or on a plane without 'stills': no held
+// consumer, the grab makes its own as today. On: the next Live takes the still consumer back (paused again if the Live
+// before stopped in the middle of a grab) and the speech capture the plane runs, numbering on; it closes one that ended,
+// a still or capture transport nothing reads, and a second still in the room. Grabs take the one still in turn, and a
+// failed grab lets it go. Live's shutdown leaves the plane's capture running.
+async function stillsUnderThePlane() {
+    const sfu = require('../server/streaming/webrtc-sfu');
+    const audio = require('../server/ai/stream-audio');
+    const { EventEmitter } = require('node:events');
+    const { RemoteProcess } = require('../server/media-plane/client');
+    const quiet = console.log;
+    console.log = () => {};
+    const asked = [];
+    const plane = { attached: true, can: ['plain', 'restream', 'broadcast', 'stills', 'capture'], objects: new Map(), spawn() {},
+        async request(m, a) { asked.push(`${a.fn} ${a.id}`); return { result: null, self: null }; } };
+    try {
+        process.env.LIVE_MEDIA_PLANE = '';
+        sfu.worker = { pid: 1 };
+        sfu.rooms.set('stream-31', sfu._newRoom({ appData: { roomId: 'stream-31' }, close() {} }));
+        assert.equal(await sfu.borrowStill('stream-31', 'p1'), null, 'switch off: no held still, the grab makes its own consumer as today');
+        process.env.LIVE_MEDIA_PLANE = '1';
+        sfu.worker = { attached: true, can: ['plain', 'restream', 'broadcast'] };
+        assert.equal(await sfu.borrowStill('stream-31', 'p1'), null, 'a plane from before step 5: as today');
+        assert.equal(sfu.planeCan('capture'), false, 'and it runs no speech capture');
+        sfu.rooms.clear();
+        sfu.worker = plane;
+
+        const obj = (t, id, parent, appData = {}, extra = {}) => Object.assign(new EventEmitter(), { _t: t, id, _parent: parent, appData,
+            closed: false, paused: false, observer: new EventEmitter(), async pause() { this.paused = true; }, async resume() { this.paused = false; },
+            async requestKeyFrame() {}, close() { if (this.closed) return; this.closed = true; this.emit('transportclose'); this.observer.emit('close'); } }, extra);
+        const rtp = (kind) => ({ kind, producerId: kind === 'video' ? 'p1' : 'pa',
+            rtpParameters: { codecs: [{ payloadType: 101, mimeType: `${kind}/x`, clockRate: 90000 }], encodings: [{ ssrc: 1 }] } });
+        const still = { still: { rtpPort: 27150, rtcpPort: 27151 } };
+        const router = obj('router', 'r1', null, { roomId: 'stream-31' });
+        const ts = obj('transport', 'ts', 'r1', still), cs = obj('consumer', 'cs', 'ts', {}, rtp('video'));
+        const ts2 = obj('transport', 'ts2', 'r1', still), ts3 = obj('transport', 'ts3', 'r1', still), cs3 = obj('consumer', 'cs3', 'ts3', {}, rtp('video'));
+        const capture = (id, streamId) => obj('transport', id, 'r1', { capture: { streamId, kind: 'speech' } });
+        const tc = capture('tc', 31), tc2 = capture('tc2', 32), tc3 = capture('tc3', 33);
+        const consumers = [obj('consumer', 'cc', 'tc', {}, rtp('audio')), obj('consumer', 'cc2', 'tc2', {}, rtp('audio')), obj('consumer', 'cc3', 'tc3', {}, rtp('audio'))];
+        const run = (id, streamId, transportId, state) => new RemoteProcess(plane, { t: 'process', id, pid: 5000 + streamId, state,
+            appData: { capture: { streamId, kind: 'speech', transportId, producerId: 'pa', firstIndex: 4, startedAt: Date.now() - 40000,
+                runs: [{ firstIndex: 0, baseSec: 2 }, { firstIndex: 4, baseSec: 60 }] } } });
+        // Held, as the plane's list gives them (#2128's snapshot): their end waits until Live watches them.
+        const pc = Object.assign(run('pc', 31, 'tc', 'started'), { _held: true }), pc2 = Object.assign(run('pc2', 32, 'tc2', 'ended'), { _held: true });
+        await sfu._adoptPlane([router, ts, ts2, ts3, tc, tc2, tc3, cs, cs3, ...consumers, pc, pc2]);
+        const room = sfu.rooms.get('stream-31');
+        assert.ok(room && room.still && room.still.transport === ts, 'the still consumer is taken back');
+        assert.equal(cs.paused, true, 'paused again: the Live before stopped in the middle of a grab');
+        assert.ok(ts2.closed && ts3.closed && !ts.closed, 'a still with no consumer and a second still in the room are closed');
+        assert.ok(audio.isCapturing(31), 'the speech capture the plane runs is this Live\'s again: no second ffmpeg starts');
+        assert.equal(pc._held, false, 'and watched: its end reaches the capture\'s listeners');
+        assert.ok(!audio.isCapturing(32) && !audio.isCapturing(33));
+        assert.ok(!tc.closed && tc2.closed && tc3.closed, 'the transports of an ended capture and of none are closed');
+        assert.deepEqual(asked, ['close pc2'], 'the capture that ended meanwhile is closed in the plane, the running one left');
+
+        // Grabs take the one still in turn; a good grab pauses it again, a failed one lets it go.
+        const a = await sfu.borrowStill('stream-31', 'p1');
+        assert.equal(a.info.transportId, 'ts');
+        assert.equal(a.rtpPort, 27150, 'on its own port');
+        let second = null;
+        const waiting = sfu.borrowStill('stream-31', 'p1').then((b) => { second = b; });
+        await a.start();
+        assert.equal(cs.paused, false, 'start() resumes it');
+        await sleep(20);
+        assert.equal(second, null, 'one grab at a time');
+        await a.release(true);
+        await waiting;
+        assert.equal(cs.paused, true, 'a good grab pauses it again');
+        assert.equal(second.info.transportId, 'ts', 'the next grab gets the same consumer, not a new one');
+        await second.release(false);
+        assert.ok(ts.closed && !room.still, 'a failed grab lets it go; the next makes a fresh one');
+
+        // Review of #2129. A fresh still is kept although the close of the one before is not heard yet.
+        const to = obj('transport', 'to', 'r1', still), co = obj('consumer', 'co', 'to', {}, rtp('video'));
+        room.still = { transport: to, consumer: Object.assign(co, { closed: true }), rtpPort: 27150, rtcpPort: 27151 };
+        room.transports.set('plain-to', to);
+        const tn = obj('transport', 'tn', 'r1', { still: { rtpPort: 27152, rtcpPort: 27153 } }), cn = obj('consumer', 'cn', 'tn', {}, rtp('video'));
+        assert.ok(sfu._keepStill({ roomId: 'stream-31', transport: tn, consumer: cn, info: { transportId: 'tn' } }), 'the fresh still is kept');
+        assert.ok(room.still.transport === tn && !tn.closed, 'as the room\'s still');
+        assert.ok(to.closed && !room.transports.has('plain-to'), 'and the one before it is let go');
+        tn.close();
+        // An AI frame from the held still claims no port pair of its own (26700-26999) and gives the still back.
+        const ports = require('../server/streaming/rtp-ports');
+        const visionPath = require.resolve('../server/ai/stream-vision');
+        const { allocateRtpPair, holdRtpPair } = ports;
+        assert.ok(!Object.hasOwn(sfu, 'borrowStill') && !Object.hasOwn(sfu, 'waitForProducer'));
+        let claims = 0, released = null;
+        const warn = console.warn;
+        try {
+            console.warn = () => {};
+            ports.allocateRtpPair = async (...a) => { claims++; return allocateRtpPair(...a); };
+            delete require.cache[visionPath];
+            sfu.waitForProducer = async () => ({ id: 'p1' });
+            sfu.borrowStill = async () => ({ info: { transportId: 'ts', payloadType: 101, mimeType: 'video/VP8', clockRate: 90000 },
+                rtpPort: 27150, rtcpPort: 27151, start: async () => { throw new Error('the test stops it here'); }, release: async (ok) => { released = ok; } });
+            assert.equal(await require(visionPath).captureFrame({ id: 31, protocol: 'webrtc' }), null);
+            assert.equal(claims, 0, 'a held grab claims no port');
+            assert.equal(released, false, 'and gives the still back');
+        } finally {
+            console.warn = warn;
+            Object.assign(ports, { allocateRtpPair, holdRtpPair });
+            delete sfu.borrowStill;   // the class's own again
+            delete sfu.waitForProducer;
+            delete require.cache[visionPath];
+        }
+
+        asked.length = 0;
+        assert.equal(audio.stopAllCaptures(), 0);
+        assert.deepEqual(asked, [], 'Live\'s shutdown leaves the plane\'s speech capture running');
+        assert.ok(!audio.isCapturing(31) && !tc.closed);
+    } finally {
+        console.log = quiet;
+        audio.stopAllCaptures();
+        sfu.removeAllListeners('producer-added');
+        sfu.rooms.clear();
+        sfu.worker = null;
+        process.env.LIVE_MEDIA_PLANE = '';
+    }
+}
+
 // The review of #2126 (12-29), without processes. 1: an FFmpeg that ends while the next Live is inside _adoptPlane
 // (right behind the plane's list on the wire, or while the adoption waits for the database) reaches today's restart
 // rules instead of nobody. 2: a kill asked while the plane's socket is down (a restart's stop of the old run) is
@@ -389,12 +508,86 @@ async function restreamReviewFixes() {
         session.status = 'stopped';
         old._exit(null, 'SIGTERM');
         await restart;
+
+        // 3 (review of #2128). The defensive stop at a spawn, of a run still attached, is recorded as every stop is:
+        // a plane's run while the socket is down is stopped at the next attach. And a spawn on a plane names the
+        // program, and for a plane one release older (before step 3b, which runs a path) the path as well.
+        const spawned = [];
+        fake.spawn = (a) => { spawned.push(a); return new RemoteProcess(fake, { t: 'process', id: `n${spawned.length}`, pid: null, state: 'starting', appData: a.appData }); };
+        const stale = run('q');
+        stale.closed = true;
+        const s3 = { key: '21:12', streamId: 21, destId: 12, destination: { platform: 'custom' }, streamInfo: { protocol: 'webrtc' },
+            status: 'starting', restartAttempts: 0, restartDelay: 10000, restartTimer: null, stableTimer: null, process: stale,
+            dataTapCleanup: null, webrtcState: { onPlane: true, sdp: 'v=0', videoProducerId: 'p1', videoTransportId: 'v12', hasAudio: false } };
+        restreams.sessions.set(s3.key, s3);
+        restreams._spawnFFmpeg(s3, ['-hide_banner', '-i', '{sdp}', 'rtmp://127.0.0.1/app/k']);
+        assert.ok(restreams._planeStops.has('q'), 'the run still attached at a spawn is stopped at the next attach');
+        assert.deepEqual(spawned.map(({ program, bin }) => [program, bin]), [['ffmpeg', 'ffmpeg']], 'the program, and the path for an older plane');
+        s3.status = 'stopped';
+        restreams._planeStops.clear();
     } finally {
         Object.assign(db, saved);
         sfu.closePlainConsumer = closePlain;
         sfu.worker = null;
         restreams.stopAll();
         restreams.sessions.clear();
+    }
+}
+
+// Review of #2128, the passthrough's adoption race: a start from before the attach (the boot's restore) whose restart
+// check reads the stream row across the attach starts no second relay in the plane once the plane's relay is its
+// session; a start from before the attach whose stream ended is dropped at the attach, with its timer; one for the
+// robot the setting names now stays when the plane's relay was for another robot.
+async function relayReviewFixes() {
+    const relay = require('../server/integrations/rs-passthrough-relay');
+    const service = require('../server/integrations/robotstreamer-service');
+    const sfu = require('../server/streaming/webrtc-sfu');
+    const db = require('../server/db/database');
+    const { RemoteRelay } = require('../server/media-plane/client');
+    const saved = { getStreamById: db.getStreamById, getIntegrationForStream: service.getIntegrationForStream };
+    db.getStreamById = async (id) => ({ id, user_id: 1, managed_stream_id: id, protocol: 'whip', is_live: id === 42 ? 0 : 1 });
+    service.getIntegrationForStream = async (stream) => ({ enabled: 1, token: 'tok', robot_id: String(stream.id + 100) });
+    const started = [];
+    const plane = { attached: true, can: ['plain', 'restream', 'rs-relay'], objects: new Map(),
+        relay(a) { started.push(a.streamId); return new RemoteRelay(plane, { t: 'relay', id: `new-${a.streamId}`, pid: null, state: 'starting', appData: { rsRelay: a } }); },
+        async request() { return { result: null, self: null }; } };
+    const carried = (id, streamId, robotId = String(streamId + 100)) => Object.assign(new RemoteRelay(plane, { t: 'relay', id, pid: 6000 + streamId,
+        state: 'sending', status: { state: 'live', robot_id: robotId }, appData: { rsRelay: { streamId, robotId } } }), { _held: true });
+    const ready = sfu.ready;
+    let answer = null;
+    try {
+        process.env.LIVE_MEDIA_PLANE = '1';
+        sfu.worker = plane;
+        sfu.ready = false;
+        // 41: the early start's restart check is still reading the stream row when Live takes the plane's relay back.
+        relay._sourceLiveOverride = () => new Promise((resolve) => { answer = resolve; });
+        await relay.start({ id: 41 }, { robot_id: '141', token: 'tok' });
+        await sleep(20);
+        assert.ok(answer && !relay.sessions.get(41).restartTimer, 'the restart check is in flight');
+        // 42 and 43: their early starts wait for their retry.
+        relay._sourceLiveOverride = async () => true;
+        await relay.start({ id: 42 }, { robot_id: '142', token: 'tok' });
+        await relay.start({ id: 43 }, { robot_id: '143', token: 'tok' });
+        await sleep(20);
+        assert.ok(relay.sessions.get(42).restartTimer && relay.sessions.get(43).restartTimer);
+        sfu.ready = true;
+        await relay.adoptPlaneRelays([carried('f', 41), carried('g', 42), carried('h', 43, '999')]);
+        assert.equal(relay.sessions.get(41).remote.id, 'f', 'the start from before the attach is the carried relay');
+        answer(true);
+        await sleep(20);
+        assert.equal(relay.sessions.get(41).restartTimer, null, 'the check that was in flight arms no restart');
+        assert.deepEqual(started, [], 'and starts no second relay in the plane');
+        assert.equal(relay.sessions.has(42), false, 'an early start whose stream ended is dropped at the attach, with its timer');
+        assert.ok(relay.sessions.get(43).restartTimer && !relay.sessions.get(43).remote, 'one for the robot the setting names now stays');
+    } finally {
+        delete relay._sourceLiveOverride;
+        Object.assign(db, { getStreamById: saved.getStreamById });
+        service.getIntegrationForStream = saved.getIntegrationForStream;
+        for (const s of relay.sessions.values()) { if (s.restartTimer) clearTimeout(s.restartTimer); clearInterval(s.sourceCheck); }
+        relay.sessions.clear();
+        process.env.LIVE_MEDIA_PLANE = '';
+        sfu.worker = null;
+        sfu.ready = ready;
     }
 }
 
@@ -480,237 +673,11 @@ async function relaysUnderThePlane() {
     }
 }
 
-// OpenVibe.Media for the recorder: VODs, and an RTP ingest whose packets it counts with their arrival times.
-async function fakeMedia() {
-    const vods = new Map();   // id → { stops, deletes, at: [] }
-    let next = 1;
-    const server = http.createServer((req, res) => {
-        let body = '';
-        req.on('data', (d) => { body += d; });
-        req.on('end', async () => {
-            const send = (json) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(json)); };
-            const m = /\/vods(?:\/(\d+))?(\/.*)?$/.exec(req.url.split('?')[0]);
-            if (!m) return send({});
-            if (!m[1] && req.method === 'POST') { const id = next++; vods.set(id, { stops: 0, deletes: 0, at: [], socket: null }); return send({ id }); }
-            const vod = vods.get(Number(m[1]));
-            if (!vod) return send({});
-            if (m[2] === '/ingest/rtp/start') {
-                vod.socket = dgram.createSocket('udp4');
-                vod.socket.on('message', () => vod.at.push(Date.now()));
-                await new Promise((resolve) => vod.socket.bind(0, '127.0.0.1', resolve));
-                return send({ videoPort: vod.socket.address().port });
-            }
-            if (m[2] === '/ingest/rtp/stop') { vod.stops++; return send({ ok: true }); }
-            if (m[2] === '/ingest') return send({ recording: true });
-            if (!m[2] && req.method === 'DELETE') vod.deletes++;
-            return send({});
-        });
-    });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    return {
-        url: `http://127.0.0.1:${server.address().port}`, vods,
-        // The longest time without a packet since t0 (Date.now()), and how many came.
-        report(t0) {
-            const all = [...vods.values()].flatMap((v) => v.at).filter((t) => t >= t0).sort((a, b) => a - b);
-            let gap = all.length ? 0 : Infinity;
-            for (let k = 1; k < all.length; k++) gap = Math.max(gap, all[k] - all[k - 1]);
-            if (all.length) gap = Math.max(gap, Date.now() - all[all.length - 1]);
-            return { packets: all.length, gap, vods: vods.size, stops: [...vods.values()].reduce((n, v) => n + v.stops, 0) };
-        },
-        close() { for (const v of vods.values()) if (v.socket) v.socket.close(); server.close(); },
-    };
-}
-
-
 const REPO = path.resolve(__dirname, '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const freePort = () => new Promise((resolve) => {
     const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
 });
-
-// The streamer's machine and the viewer's: a page that publishes a canvas over WHIP and watches it over WHEP.
-const PAGE = `<!doctype html><meta charset="utf-8"><script>
-// Today's WHEP answers on the router's payload types (mediasoup consumers send on them), not the viewer's: a browser
-// whose offer numbers VP8 otherwise decodes nothing (docs/media-plane.md, NEXT). This viewer numbers its offer the
-// router's way; every byte of its media still goes through the plane and Chrome's own decoder.
-const renumber = (sdp, codec, want) => {
-    const lines = sdp.split(/\\r?\\n/);
-    const rtpmap = lines.find((l) => l.startsWith('a=rtpmap:') && l.includes(' ' + codec + '/'));
-    const have = rtpmap && rtpmap.slice(9, rtpmap.indexOf(' '));
-    if (!have || have === String(want)) return sdp;
-    const swap = (pt) => (pt === have ? String(want) : pt === String(want) ? have : pt);
-    return lines.map((line) => {
-        if (line.startsWith('m=video ')) { const f = line.split(' '); return [...f.slice(0, 3), ...f.slice(3).map(swap)].join(' '); }
-        return line.replace(/^(a=(?:rtpmap|fmtp|rtcp-fb):)(\\d+)/, (m, a, pt) => a + swap(pt)).replace(/apt=(\\d+)/, (m, pt) => 'apt=' + swap(pt));
-    }).join('\\r\\n');
-};
-window.__go = async (live, agentId, ticket, vp8) => {
-    const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 120;
-    const ctx = canvas.getContext('2d'); let i = 0;
-    setInterval(() => { ctx.fillStyle = 'hsl(' + (i * 7 % 360) + ',80%,50%)'; ctx.fillRect(0, 0, 160, 120);
-        ctx.fillStyle = '#fff'; ctx.fillRect(i % 150, 50, 10, 20); i++; }, 33);
-    const track = canvas.captureStream(30).getVideoTracks()[0];
-    const states = window.__states = { pub: [], view: [] };
-    const connected = (pc) => new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('not connected: ' + pc.connectionState)), 15000);
-        const check = () => { if (pc.connectionState === 'connected') { clearTimeout(t); resolve(); } };
-        pc.addEventListener('connectionstatechange', check); check();
-    });
-    const negotiate = async (pc, url, headers, munge = (sdp) => sdp) => {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription({ type: 'offer', sdp: munge(offer.sdp) });
-        const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/sdp', ...headers }, body: pc.localDescription.sdp });
-        if (r.status !== 201) throw new Error(url + ' ' + r.status + ' ' + (await r.text()));
-        const location = r.headers.get('Location');
-        await pc.setRemoteDescription({ type: 'answer', sdp: await r.text() });
-        return location;
-    };
-    const pub = window.__pub = new RTCPeerConnection();
-    pub.onconnectionstatechange = () => states.pub.push([performance.now(), pub.connectionState]);
-    pub.addTransceiver(track, { direction: 'sendonly' });
-    const whip = await negotiate(pub, live + '/whip/agent/' + agentId, { Authorization: 'Bearer ' + ticket });
-    await connected(pub);
-    const view = window.__view = new RTCPeerConnection();
-    view.onconnectionstatechange = () => states.view.push([performance.now(), view.connectionState]);
-    view.addTransceiver('video', { direction: 'recvonly' });
-    const whep = await negotiate(view, live + '/whep/agent/' + agentId, {}, (sdp) => renumber(sdp, 'VP8', vp8));
-    await connected(view);
-    const samples = window.__samples = [];
-    setInterval(async () => {
-        let frames = 0;
-        for (const s of (await view.getStats()).values()) if (s.type === 'inbound-rtp' && s.kind === 'video') frames = s.framesDecoded || 0;
-        samples.push([performance.now(), frames]);
-    }, 40);
-    return { whip, whep };
-};
-// Frames decoded and the longest time without a new one, since t0 (performance.now()).
-window.__report = (t0) => {
-    const s = window.__samples.filter(([t]) => t >= t0);
-    let gap = 0, last = s.length ? s[0][0] : 0;
-    for (let k = 1; k < s.length; k++) if (s[k][1] > s[k - 1][1]) { gap = Math.max(gap, s[k][0] - last); last = s[k][0]; }
-    if (s.length) gap = Math.max(gap, s[s.length - 1][0] - last);
-    return { frames: s.length ? s[s.length - 1][1] - s[0][1] : 0, gap: Math.round(gap), samples: s.length,
-        pub: window.__pub.connectionState, view: window.__view.connectionState, states: window.__states };
-};
-window.__now = () => performance.now();
-window.__debug = async () => {
-    const pick = async (pc) => [...(await pc.getStats()).values()].filter((s) => /rtp|transport/.test(s.type)).map((s) => ({ type: s.type, kind: s.kind, bytesSent: s.bytesSent, bytesReceived: s.bytesReceived, packetsReceived: s.packetsReceived, framesDecoded: s.framesDecoded, framesEncoded: s.framesEncoded, keyFramesDecoded: s.keyFramesDecoded, pliCount: s.pliCount, firCount: s.firCount, codecId: s.codecId }));
-    return JSON.stringify({ pub: await pick(window.__pub), view: await pick(window.__view) });
-};
-</script>`;
-
-// Step 4: the browser studio and the site's player on /ws/broadcast, with Live's own mediasoup-client, as
-// public/js/broadcast.js and public/js/stream-player.js speak to it: the studio produces a canvas, the player consumes
-// it. A socket that closes opens again 300 ms later (while __b.hold it waits, so the test can try a wrong key first),
-// and on the new socket's welcome each asks its transport back with its key (sfu-resume, sfu-viewer-resume).
-const BROADCAST_PAGE = `<!doctype html><meta charset="utf-8"><video id="v" muted autoplay playsinline></video><script type="module">
-import * as ms from '/ms.js';
-const Device = ms.Device || ms.default.Device;
-const b = window.__b = { hold: false, samples: [], log: [], studio: { answers: [] }, player: { answers: [] } };
-function socket(side, url, onWelcome) {
-    const open = () => {
-        const ws = new WebSocket(url);
-        side.ws = ws; side.waits = []; side.sockets = (side.sockets || 0) + 1;
-        const again = side.sockets > 1;
-        ws.onmessage = (e) => {
-            const m = JSON.parse(e.data);
-            const at = side.waits.findIndex((w) => w.type === m.type);
-            if (at >= 0) side.waits.splice(at, 1)[0].resolve(m);
-            if (m.type === 'welcome') onWelcome(again).catch((err) => b.log.push(err.message));
-        };
-        ws.onclose = () => {
-            if (side.ws !== ws) return;
-            const next = () => (b.hold ? setTimeout(next, 50) : open());
-            setTimeout(next, 300);
-        };
-    };
-    open();
-}
-const ask = (side, msg, type, ms = 10000) => new Promise((resolve, reject) => {
-    const w = { type, resolve };
-    side.waits.push(w);
-    side.ws.send(JSON.stringify(msg));
-    setTimeout(() => { const at = side.waits.indexOf(w); if (at >= 0) side.waits.splice(at, 1); reject(new Error('no ' + type)); }, ms);
-});
-const transportOf = (t) => ({ id: t.id, iceParameters: t.iceParameters, iceCandidates: t.iceCandidates, dtlsParameters: t.dtlsParameters, iceServers: [] });
-window.__studio = async (base, streamId, token) => {
-    const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 120;
-    const ctx = canvas.getContext('2d'); let i = 0;
-    setInterval(() => { ctx.fillStyle = 'hsl(' + (i * 11 % 360) + ',80%,50%)'; ctx.fillRect(0, 0, 160, 120); i++; }, 33);
-    const track = canvas.captureStream(30).getVideoTracks()[0];
-    const s = b.studio;
-    return new Promise((resolve, reject) => {
-        setTimeout(() => reject(new Error('the studio did not go live: ' + b.log.join('; '))), 20000);
-        socket(s, base + '/ws/broadcast?role=broadcaster&streamId=' + streamId + '&token=' + token, async (again) => {
-            if (again) {
-                if (!s.resume || s.transport.connectionState !== 'connected') return;
-                s.answers.push((await ask(s, { type: 'sfu-resume', transportId: s.resume.transportId, key: s.resume.key }, 'sfu-resumed')).ok);
-                return;
-            }
-            const caps = ask(s, { type: 'sfu-get-capabilities' }, 'sfu-capabilities');
-            const made = ask(s, { type: 'sfu-create-transport' }, 'sfu-transport-created');
-            const device = new Device({ handlerName: 'Chrome111' });
-            await device.load({ routerRtpCapabilities: (await caps).rtpCapabilities });
-            const t = await made;
-            s.resume = t.resumeKey ? { transportId: t.id, key: t.resumeKey } : null;
-            const tr = s.transport = device.createSendTransport(transportOf(t));
-            s.states = [];
-            tr.on('connectionstatechange', (st) => s.states.push(st));
-            tr.on('connect', ({ dtlsParameters }, cb, eb) => { ask(s, { type: 'sfu-connect-transport', transportId: tr.id, dtlsParameters }, 'sfu-transport-connected').then(() => cb(), eb); });
-            tr.on('produce', ({ kind, rtpParameters }, cb, eb) => { ask(s, { type: 'sfu-produce', transportId: tr.id, kind, rtpParameters }, 'sfu-produced').then((m) => cb({ id: m.id }), eb); });
-            s.producer = await tr.produce({ track });
-            resolve({ producerId: s.producer.id, transportId: tr.id, resumable: !!s.resume });
-        });
-    });
-};
-window.__player = async (base, streamId) => {
-    const p = b.player;
-    return new Promise((resolve, reject) => {
-        setTimeout(() => reject(new Error('the player did not play: ' + b.log.join('; '))), 30000);
-        socket(p, base + '/ws/broadcast?role=viewer&streamId=' + streamId, async (again) => {
-            if (again) {
-                if (!p.resume || p.transport.connectionState !== 'connected') return;
-                p.answers.push((await ask(p, { type: 'sfu-viewer-resume', transportId: p.resume.transportId, key: p.resume.key }, 'sfu-viewer-resumed')).ok);
-                return;
-            }
-            let ready = null;
-            for (let i = 0; i < 15 && !ready; i++) ready = await ask(p, { type: 'watch' }, 'sfu-viewer-ready', 1500).catch(() => null);
-            if (!ready) throw new Error('no sfu-viewer-ready');
-            const device = new Device({ handlerName: 'Chrome111' });
-            await device.load({ routerRtpCapabilities: ready.rtpCapabilities });
-            const t = await ask(p, { type: 'sfu-viewer-create-transport' }, 'sfu-viewer-transport-created');
-            p.resume = t.resumeKey ? { transportId: t.id, key: t.resumeKey } : null;
-            const tr = p.transport = device.createRecvTransport(transportOf(t));
-            tr.on('connect', ({ dtlsParameters }, cb, eb) => { ask(p, { type: 'sfu-viewer-connect-transport', transportId: tr.id, dtlsParameters }, 'sfu-viewer-transport-connected').then(() => cb(), eb); });
-            const video = ready.producers.find((x) => x.kind === 'video');
-            const c = await ask(p, { type: 'sfu-viewer-consume', transportId: tr.id, producerId: video.id, rtpCapabilities: device.rtpCapabilities }, 'sfu-viewer-consumed');
-            p.consumer = await tr.consume({ id: c.id, producerId: c.producerId, kind: c.kind, rtpParameters: c.rtpParameters });
-            document.getElementById('v').srcObject = new MediaStream([p.consumer.track]);
-            setInterval(async () => {
-                let frames = 0, sent = 0;
-                for (const x of (await p.consumer.getStats()).values()) if (x.type === 'inbound-rtp') frames = x.framesDecoded || 0;
-                for (const x of (await b.studio.producer.getStats()).values()) if (x.type === 'outbound-rtp') sent = Math.max(sent, x.framesSent || x.framesEncoded || 0);
-                b.samples.push([performance.now(), frames, sent]);
-            }, 40);
-            resolve({ consumerId: p.consumer.id, transportId: tr.id, resumable: !!p.resume });
-        });
-    });
-};
-window.__now = () => performance.now();
-// Since t0: the player's decoded frames and the studio's sent frames, each with its longest time without a new one.
-window.__breport = (t0) => {
-    const s = b.samples.filter(([t]) => t >= t0);
-    const gapOf = (k) => {
-        let gap = 0, last = s.length ? s[0][0] : 0;
-        for (let n = 1; n < s.length; n++) if (s[n][k] > s[n - 1][k]) { gap = Math.max(gap, s[n][0] - last); last = s[n][0]; }
-        return Math.round(s.length ? Math.max(gap, s[s.length - 1][0] - last) : Infinity);
-    };
-    return { frames: s.length ? s[s.length - 1][1] - s[0][1] : 0, gap: gapOf(1), sent: s.length ? s[s.length - 1][2] - s[0][2] : 0, sentGap: gapOf(2),
-        studio: b.studio.transport.connectionState, studioStates: b.studio.states.slice(), player: b.player.transport.connectionState,
-        producerId: b.studio.producer.id, consumerId: b.player.consumer.id, answers: { studio: b.studio.answers.slice(), player: b.player.answers.slice() },
-        sockets: { studio: b.studio.sockets, player: b.player.sockets }, log: b.log.slice() };
-};
-</script>`;
 
 // Somebody else's socket after a restart: a viewer of the studio's stream asks for transports it was not given.
 async function strangerAsks(origin, streamId, asks) {
@@ -732,30 +699,6 @@ async function strangerAsks(origin, streamId, asks) {
     return answers;
 }
 
-function startLive(env, label) {
-    const child = spawn(process.execPath, [path.join(__dirname, 'helpers', 'media-plane-live.js')], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    const ready = new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error(`${label}: Live did not start\n${out.slice(-3000)}`)), 60000);
-        child.stdout.on('data', (d) => {
-            out += d;
-            const m = /FIXTURE (\{.*\})/.exec(out);
-            if (m) { clearTimeout(t); resolve(JSON.parse(m[1])); }
-        });
-        child.stderr.on('data', (d) => { out += d; });
-        child.once('exit', (code) => { clearTimeout(t); reject(new Error(`${label}: Live exited ${code}\n${out.slice(-3000)}`)); });
-    });
-    ready.catch(() => {});
-    return { child, ready, log: () => out };
-}
-
-function stopLive(live, signal) {
-    return new Promise((resolve) => {
-        if (live.child.exitCode !== null) return resolve();
-        live.child.once('exit', resolve);
-        live.child.kill(signal);
-    });
-}
 
 async function startPlane(env) {
     const child = spawn(process.execPath, [path.join(REPO, 'server', 'media-plane', 'server.js')], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -896,26 +839,91 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
     }
 }
 
+// Step 5 with processes: a WHIP stream with a picture and a tone, its speech capture started, a thumbnail and an AI
+// frame taken. Then ten Live restarts (SIGTERM and SIGKILL in turn). While each Live is down the plane holds the same
+// number of consumers and processes, and this machine runs the same number of ffmpeg, as after none; the speech
+// capture is the same ffmpeg throughout and its segments keep coming; after each start a thumbnail and an AI frame are
+// taken again within 10 s, and the capture is this Live's again (the timeline's tick starts no second one).
+const ffmpegsIn = (dir) => fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).filter((pid) => {
+    try { return fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === 'ffmpeg' && fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(dir); } catch { return false; }
+}).length;
+
+async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
+    const port = await freePort();
+    const mediaFake = await fakeMedia();
+    const origin = `http://127.0.0.1:${port}`;
+    const work = fs.mkdtempSync(path.join(tmp, 'stills-'));
+    fs.mkdirSync(path.join(work, 'tmp'));
+    const env = {
+        ...process.env, PORT: String(port), DATA_DIR: path.join(work, 'data'), TMPDIR: path.join(work, 'tmp'), INDEXNOW_KEY: '',
+        MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: '46200', MEDIASOUP_MAX_PORT: '46299',
+        MEDIA_URL: mediaFake.url, VOD_AUDIO_WAIT_MS: '500', OV_OAUTH_CLIENT_SECRET: '', OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
+        AI_HEAR_SEGMENT_SEC: '5', LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(work, 'plane.sock'),
+        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'),
+    };
+    const planeProc = await startPlane(env);
+    let live = startLive({ ...env, SEED: '3' }, 'stills: first start');
+    const page = await harness.openPage(browser, await browser.newContext());
+    const post = async (what, id) => (await fetch(`${origin}/fixture/${what}/${id}`, { method: 'POST' })).json();
+    const held = async () => {
+        const { list } = await askPlane(env);
+        return { consumers: list.filter((o) => o.t === 'consumer').length, processes: list.filter((o) => o.t === 'process').map((o) => `${o.pid} ${o.state}`),
+            ffmpeg: ffmpegsIn(work) };
+    };
+    try {
+        const first = await live.ready;
+        assert.equal(first.ready, true, live.log());
+        const agentId = first.seeded.agentId;
+        await page.goto(pageUrl, { maxMs: 5000 });
+        await page.evaluate(`__go(${JSON.stringify(origin)}, ${JSON.stringify(agentId)}, ${JSON.stringify(first.seeded.ticket)}, ${vp8}, true)`, 40000);
+        const speech = await post('speech', agentId);
+        assert.ok(speech.capturing && !speech.was, `the speech capture starts: ${JSON.stringify(speech)}\n${live.log().slice(-3000)}`);
+        const segments = () => (fs.existsSync(speech.spool) ? fs.readdirSync(speech.spool).filter((n) => /^seg-\d{6}\.wav$/.test(n)).sort() : []);
+        for (let i = 0; i < 100 && segments().length < 1; i++) await sleep(100);
+        const t0 = Date.now(), firstSegments = segments();
+        const stills = await post('stills', agentId);
+        assert.deepEqual(stills, { thumb: true, frame: true }, `a thumbnail and an AI frame before any restart\n${live.log().slice(-3000)}`);
+        const rows = [];
+        for (let n = 0; n <= restarts; n++) {
+            await stopLive(live, n % 2 ? 'SIGKILL' : 'SIGTERM');
+            rows.push(await held());
+            if (n === restarts) break;
+            await sleep(500);
+            live = startLive(env, `stills: start ${n + 1}`);
+            assert.equal((await live.ready).ready, true, live.log());
+            const readyAt = Date.now();
+            const tick = await post('speech', agentId);
+            let again = await post('stills', agentId);
+            for (let k = 0; k < 3 && !(again.thumb && again.frame) && Date.now() - readyAt < 10000; k++) again = await post('stills', agentId);
+            rows[n].back = { ms: Date.now() - readyAt, ...again, tick };
+        }
+        const spoolNow = segments();
+        return { rows, firstSegments, spoolNow, seconds: (Date.now() - t0) / 1000, log: live.log() };
+    } finally {
+        mediaFake.close();
+        await page.evaluate('__pub && __pub.close(); __view && __view.close()').catch(() => {});
+        await page.close();
+        await stopLive(live, 'SIGTERM');
+        await new Promise((resolve) => { planeProc.child.once('exit', resolve); planeProc.child.kill('SIGTERM'); });
+    }
+}
+
 (async () => {
     await recorderUnderThePlane();
     await restreamsUnderThePlane();
     await broadcastUnderThePlane();
+    await stillsUnderThePlane();
     await restreamReviewFixes();
     await relaysUnderThePlane();
+    await relayReviewFixes();
     if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) return console.log('media-plane-restart: skipped (no Chrome)');
     if (!fs.existsSync(mediasoup.workerBin)) return console.log('media-plane-restart: skipped (no mediasoup worker)');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-plane-'));
-    const vendor = fs.readFileSync(path.join(REPO, 'public', 'js', 'vendor', 'mediasoup-client-3.18.7.min.js'));
-    const server = http.createServer((req, res) => {
-        if (req.url === '/ms.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(vendor); }
-        res.setHeader('Content-Type', 'text/html');
-        res.end(req.url === '/broadcast' ? BROADCAST_PAGE : PAGE);
-    });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const pageUrl = `http://127.0.0.1:${server.address().port}/`;
+    const server = await servePages();
+    const pageUrl = server.url;
     let browser;
     try {
-        browser = await harness.launch({ tmpDir: tmp, args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
+        browser = await harness.launch({ tmpDir: tmp, args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required'] });
 
         // The payload type a Live router gives VP8 (what the WHEP answer will carry).
         const worker = await mediasoup.createWorker({ logLevel: 'error' });
@@ -988,6 +996,28 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         assert.equal(on.deleteWhep, 200, 'the viewer\'s DELETE reaches its session after the restarts');
         assert.equal(on.deleteWhip, 200, 'the publisher\'s DELETE reaches its session after the restarts');
         assert.equal(on.after.state, 'ended');
+
+        if (ffmpeg) {
+            const st = await stillsScenario({ tmp, browser, pageUrl, vp8 });
+            const [none] = st.rows;
+            const seen = JSON.stringify(st.rows);
+            assert.equal(none.processes.length, 1, `the plane runs the speech capture's ffmpeg: ${seen}`);
+            st.rows.forEach((row, n) => {
+                assert.equal(row.consumers, none.consumers, `after ${n} restart(s): as many consumers in the plane as after none: ${seen}`);
+                assert.deepEqual(row.processes, none.processes, `after ${n} restart(s): the same speech capture ffmpeg, running: ${seen}`);
+                assert.equal(row.ffmpeg, none.ffmpeg, `after ${n} restart(s): as many ffmpeg on this machine as after none: ${seen}`);
+                if (!row.back) return;
+                assert.ok(row.back.thumb && row.back.frame && row.back.ms <= 10000, `restart ${n + 1}: a thumbnail and an AI frame again within 10 s: ${seen}`);
+                assert.deepEqual(row.back.tick, { was: true, capturing: true, spool: row.back.tick.spool }, `restart ${n + 1}: the capture is this Live's again, none started beside it`);
+            });
+            // Segments of 5 s, numbered on without a hole, as many as the time says: the capture never stopped.
+            const numbers = st.spoolNow.map((f) => Number(f.slice(4, 10)));
+            assert.deepEqual(numbers, numbers.map((_, k) => numbers[0] + k), `no segment missing: ${st.spoolNow.join(' ')}`);
+            const made = numbers[numbers.length - 1] - Number(st.firstSegments[0].slice(4, 10));
+            assert.ok(made >= Math.floor(st.seconds / 5) - 2, `speech segments kept coming through ${st.rows.length - 1} restarts: ${made} in ${st.seconds} s`);
+            const longest = Math.max(...st.rows.filter((r) => r.back).map((r) => r.back.ms));
+            console.log(`media-plane-restart: on, ${st.rows.length - 1} Live restarts: ${none.consumers} consumers and ${none.ffmpeg} ffmpeg each time, one speech capture (${made} segments in ${Math.round(st.seconds)} s), thumbnail and AI frame back within ${longest} ms`);
+        }
 
         const off = await scenario({ plane: false, tmp, browser, pageUrl, seed: 2, vp8, ffmpeg });
         const [{ report, recording, dest, rs }] = off.results;

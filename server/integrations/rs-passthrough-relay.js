@@ -57,6 +57,18 @@ const FLOW_LOG_EVERY = 30;           // stats ticks (10 s each) between flow lin
 
 function log(streamId, ...a) { console.log(`[RS Passthrough ${streamId}]`, ...a); }
 
+/**
+ * RobotStreamer's answer text, fit for a log line or an error (which the dashboard shows as last_error): the token
+ * masked (RobotStreamer may echo it), on one line, at most 160 characters. Here as in the plane's relay process.
+ */
+const RS_TEXT_MAX = 160;
+function rsText(text, token, max = RS_TEXT_MAX) {
+    let s = String(text == null ? '' : text);
+    if (token) s = s.split(String(token)).join('[token]');
+    s = s.replace(/\s+/g, ' ').trim();
+    return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
 // ── RS HTTP API (robot_page_load → rtc_sfu host/port) ────────────────────
 function postJson(host, path, body) {
     return new Promise((resolve, reject) => {
@@ -72,7 +84,7 @@ function postJson(host, path, body) {
             let raw = '';
             res.on('data', d => raw += d);
             res.on('end', () => {
-                if (res.statusCode >= 400) return reject(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 300)}`));
+                if (res.statusCode >= 400) return reject(new Error(`HTTP ${res.statusCode}: ${rsText(raw, body && body.token)}`));
                 try { resolve(JSON.parse(raw)); } catch (e) { reject(new Error(`bad JSON: ${e.message}`)); }
             });
         });
@@ -84,8 +96,8 @@ function postJson(host, path, body) {
 
 // ── protoo peer (mediasoup signaling over WS) ────────────────────────────
 class ProtooPeer {
-    constructor(url, robotId, onClose) {
-        this.url = url; this.robotId = robotId; this.onClose = onClose;
+    constructor(url, robotId, onClose, token = null) {
+        this.url = url; this.robotId = robotId; this.onClose = onClose; this.token = token;
         this.ws = null; this.nextId = Math.floor(Math.random() * 9000000) + 100000; this.pending = new Map();
     }
     connect() {
@@ -109,7 +121,7 @@ class ProtooPeer {
         let msg; try { msg = JSON.parse(raw); } catch { return; }
         if (msg.response && this.pending.has(msg.id)) {
             const p = this.pending.get(msg.id); this.pending.delete(msg.id);
-            if (msg.ok) p.resolve(msg.data); else p.reject(new Error(msg.errorReason || msg.errorCode || `request ${msg.id} failed`));
+            if (msg.ok) p.resolve(msg.data); else p.reject(new Error(rsText(msg.errorReason || msg.errorCode, this.token) || `request ${msg.id} failed`));
             return;
         }
         // RS may push notifications/requests (e.g. keepalive) — ack requests so it stays happy.
@@ -361,6 +373,9 @@ class RsPassthroughRelay {
         this.sessions = new Map();
         /** @type {Set<string>} media plane relays stopped while the plane was not attached: stopped at the next attach */
         this._planeStops = new Set();
+        /** @type {Map<number, object>} streamId → the plane's relay whose read failed at the attach: left alone until an answer */
+        this._undecided = new Map();
+        this._attaches = 0;
         this._sfu = null;   // the SFU this relay runs on: Live's (webrtc-sfu.js), or the plane's in its relay process
     }
 
@@ -425,7 +440,9 @@ class RsPassthroughRelay {
      * process that the plane no longer holds (the plane restarted) has ended.
      */
     async adoptPlaneRelays(relays = []) {
-        const seen = new Set();
+        const { readOnce, askAgain } = require('../media-plane/ask-again');
+        const seen = new Set(), attach = ++this._attaches;
+        this._undecided.clear();   // asked again by this attach, if the plane still runs them
         for (const remote of relays) {
             const tag = remote.appData.rsRelay || {}, streamId = Number(tag.streamId);
             const had = this.sessions.get(streamId);
@@ -438,30 +455,78 @@ class RsPassthroughRelay {
                 else had.remote.token(had.token).catch(() => {});
                 continue;
             }
-            const stream = this._planeStops.has(remote.id) ? null : await require('../db/database').getStreamById(streamId).catch(() => null);
-            const service = require('./robotstreamer-service');
-            const integration = stream ? await service.getIntegrationForStream(stream).catch(() => null) : null;
-            const session = this.sessions.get(streamId);
-            if (!stream?.is_live || !integration?.enabled || !integration.token || String(integration.robot_id) !== String(tag.robotId)
-                || !service._passthroughEnabledFor(integration) || (session && session.remote)) {
-                log(streamId, 'the media plane\'s relay is no longer wanted — stopping it');
-                remote.close();
+            const read = () => this._readWanted(streamId);
+            const answer = this._planeStops.has(remote.id) ? { value: {} } : await readOnce(read);
+            if ('error' in answer) {
+                // A failed read is no answer: the relay goes on in the plane, untouched, until the database gives one.
+                // Meanwhile a start for its stream waits (_launch) instead of making a second relay.
+                this._undecided.set(streamId, remote);
+                askAgain(read, { label: `stream ${streamId}: the media plane's relay`, firstError: answer.error, log: (line) => log(streamId, line),
+                    stillAsking: () => this._attaches === attach && this._undecided.get(streamId) === remote })
+                    .then((again) => {
+                        if (!again || remote.closed) return;   // closed: the plane's connection dropped, the next attach asks
+                        this._undecided.delete(streamId);
+                        this._decideCarried(remote, again.value);
+                        const s = this.sessions.get(streamId);
+                        if (s) this._goIfWaiting(s);
+                    })
+                    .catch((err) => log(streamId, 'attach check error:', err.message));
                 continue;
             }
-            seen.add(remote.id);
-            // A start that came in before the attach (the boot's restore, waiting for the SFU) is this relay.
-            const s = session || this._newSession(stream, integration);
-            if (s.restartTimer) { clearTimeout(s.restartTimer); s.restartTimer = null; }
-            this._teardown(s);
-            Object.assign(s, { token: integration.token, state: 'live', stopped: false });
-            this.sessions.set(streamId, s);
-            this._watchRemote(s, remote);
-            remote.token(integration.token).catch(() => {});
-            remote.release();
-            log(streamId, `carried on by the media plane (relay ${remote.pid}, ${(remote.status && remote.status.state) || remote.state})`);
+            if (this._decideCarried(remote, answer.value)) seen.add(remote.id);
         }
         this._planeStops.clear();
         for (const s of this.sessions.values()) if (s.remote && !seen.has(s.remote.id)) s.remote._exit(null, 'SIGKILL');
+        for (const s of [...this.sessions.values()]) this._goIfWaiting(s);   // waited for a relay this attach no longer lists
+    }
+
+    /** The two reads the attach decides a carried relay by. Throws when the database gives no answer. */
+    async _readWanted(streamId) {
+        const stream = await require('../db/database').getStreamById(streamId);
+        const integration = stream ? await require('./robotstreamer-service').getIntegrationForStream(stream) : null;
+        return { stream, integration };
+    }
+
+    /** With the database's answer: take the plane's relay back as this stream's session (→ true), or stop it. */
+    _decideCarried(remote, { stream = null, integration = null }) {
+        const tag = remote.appData.rsRelay || {}, streamId = Number(tag.streamId);
+        const service = require('./robotstreamer-service');
+        const session = this.sessions.get(streamId);
+        const wanted = !!(stream?.is_live && integration?.enabled && integration.token && service._passthroughEnabledFor(integration));
+        if (!wanted || String(integration.robot_id) !== String(tag.robotId) || (session && session.remote)) {
+            log(streamId, 'the media plane\'s relay is no longer wanted — stopping it');
+            remote.close();
+            // A start from before the attach (the boot's restore) for a stream that ended, or whose passthrough
+            // was turned off, goes too: its retry would start a relay nobody wants. One for the robot the setting
+            // names now, or one the plane already runs, stays.
+            if (stream && session && !session.remote && (!wanted || String(session.robotId) !== String(integration.robot_id))) this.stop(streamId);
+            return false;
+        }
+        // A start that came in before the attach (the boot's restore, waiting for the SFU) is this relay.
+        const s = session || this._newSession(stream, integration);
+        if (s.restartTimer) { clearTimeout(s.restartTimer); s.restartTimer = null; }
+        this._teardown(s);
+        Object.assign(s, { token: integration.token, state: 'live', stopped: false, waiting: false });
+        this.sessions.set(streamId, s);
+        this._watchRemote(s, remote);
+        remote.token(integration.token).catch(() => {});
+        remote.release();
+        log(streamId, `carried on by the media plane (relay ${remote.pid}, ${(remote.status && remote.status.state) || remote.state})`);
+        return true;
+    }
+
+    /** A start for a stream whose carried relay still waits for the database's answer waits too (no second relay). */
+    _waitForAnswer(session) {
+        if (!this._undecided.has(session.streamId)) return false;
+        Object.assign(session, { waiting: true, state: 'starting', nextRestartAt: 0 });
+        return true;
+    }
+
+    /** That answer came (the relay was not taken back), or the attach no longer asks: the start that waited goes on. */
+    _goIfWaiting(session) {
+        if (!session.waiting || this._undecided.has(session.streamId)) return;
+        session.waiting = false;
+        if (!session.stopped && !session.remote && !session.restartTimer && this.sessions.get(session.streamId) === session) this._launch(session);
     }
     isActive(streamId) { return this.sessions.has(streamId); }
 
@@ -489,6 +554,7 @@ class RsPassthroughRelay {
 
     /** Run (or re-run) the passthrough for an existing session record. */
     _launch(session) {
+        if (this._waitForAnswer(session)) return;
         const plane = this._plane();
         if (plane) return this._launchOnPlane(session, plane);
         session.state = 'starting'; session.startedAt = Date.now(); session.liveAt = 0; session.nextRestartAt = 0;
@@ -497,13 +563,22 @@ class RsPassthroughRelay {
             // A stop that lands while _run is awaiting (RS handshake, ICE) must not leave the
             // half-built peer behind: that peer would keep the robot live on RS after we forgot it.
             if (session.stopped) { this._teardown(session); return; }
-            log(session.streamId, 'run error:', err.message);
+            // Masked here too: an error from anywhere in the run (a socket, werift) may carry RobotStreamer's words.
+            const why = rsText(err.message, session.token, 400);
+            log(session.streamId, 'run error:', why);
             this._teardown(session);
-            await this._scheduleRestart(session, `${err.message}`);
+            await this._scheduleRestart(session, why);
         }).catch(err => log(session.streamId, 'restart check error:', err.message));
     }
 
     stop(streamId) {
+        const undecided = this._undecided.get(streamId);
+        if (undecided) {
+            // The stream ended or its passthrough was turned off: that is an answer, for the relay that waited for one too.
+            this._undecided.delete(streamId);
+            undecided.close();
+            log(streamId, 'the media plane\'s relay that waited for the database is stopped');
+        }
         const s = this.sessions.get(streamId);
         if (!s) return;
         s.stopped = true; s.state = 'stopped';
@@ -527,6 +602,8 @@ class RsPassthroughRelay {
      * restart until viewers refreshed. Returns the number of sessions closed.
      */
     stopAll() {
+        this._attaches++;   // the plane's relays that wait for an answer go on; the next Live asks
+        this._undecided.clear();
         const ids = [...this.sessions.keys()];
         let left = 0;
         for (const id of ids) {
@@ -607,7 +684,12 @@ class RsPassthroughRelay {
         if (session.stopped || session.restartTimer) return;
         session.lastRestartReason = reason;
         session.lastError = reason;
-        if (!await this._sourceLive(session.streamId)) {
+        const live = await this._sourceLive(session.streamId);
+        // The check is a database read: meanwhile the session may have been stopped, replaced, or given the relay a
+        // media plane carries on (adoptPlaneRelays). Then this restart is nobody's: a timer now would start a second
+        // relay in the plane and leave the carried one running for nobody (review of #2128).
+        if (this._restartUnwanted(session)) return;
+        if (!live) {
             log(session.streamId, `source stream is no longer live — stopping passthrough instead of restarting (${reason})`);
             this.stop(session.streamId);
             return;
@@ -630,11 +712,18 @@ class RsPassthroughRelay {
             session.restartTimer = null;
             if (session.stopped) return;
             try {
-                if (!await this._sourceLive(session.streamId)) { this.stop(session.streamId); return; }
+                const stillLive = await this._sourceLive(session.streamId);
+                if (this._restartUnwanted(session)) return;
+                if (!stillLive) { this.stop(session.streamId); return; }
                 log(session.streamId, 'restarting passthrough…');
                 this._launch(session);
             } catch (err) { log(session.streamId, 'restart check error:', err.message); }
         }, delay);
+    }
+
+    /** A restart is no longer this session's to make: stopped, no longer the stream's session, or carried by the plane. */
+    _restartUnwanted(session) {
+        return session.stopped || !!session.restartTimer || !!session.remote || this.sessions.get(session.streamId) !== session;
     }
 
     _teardown(session) {
@@ -743,7 +832,7 @@ class RsPassthroughRelay {
         const peer = new ProtooPeer(wsUrl, session.robotId, (code) => {
             if (session.stopped) return;
             this._teardown(session); this._scheduleRestart(session, `RS protoo websocket closed (code ${code})`).catch(err => log(sid, 'restart check error:', err.message));
-        });
+        }, session.token);
         session.peer = peer;
         await peer.connect();
         if (session.stopped) throw new Error('stopped during setup');
@@ -1351,4 +1440,4 @@ class RsPassthroughRelay {
 
 module.exports = new RsPassthroughRelay();
 // Exposed for the offline bridge test harness.
-module.exports._internals = { parseOffer, buildAnswer, buildProduceParams, rebaseFor, applyRebase, advanceLast, sendAudio };
+module.exports._internals = { parseOffer, buildAnswer, buildProduceParams, rebaseFor, applyRebase, advanceLast, sendAudio, rsText, postJson, ProtooPeer };

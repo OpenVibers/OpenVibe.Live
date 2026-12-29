@@ -9,7 +9,8 @@
  * the next Live finds it, sending. Live stops it and hears it end; one that ends while no Live is attached is listed as
  * ended, with its exit code, until Live closes it. The plane runs nothing but its own ffmpeg (Live names the program,
  * never a path), writes the SDP itself and removes
- * it, and the stream key is in nothing it prints or answers. The full restart, from a real WHIP publisher through
+ * it, and the stream key is in nothing it prints or answers. A speech capture's spool stays at its cap while no Live
+ * reads it. The full restart, from a real WHIP publisher through
  * Live's restream manager, is test/media-plane-restart.test.js.
  */
 const assert = require('node:assert/strict');
@@ -18,7 +19,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
-const { Plane, SDP_ARG } = require('../server/media-plane/client');
+const { Plane, SDP_ARG, PROTOCOL, look } = require('../server/media-plane/client');
 const { fakeDestination, askPlane } = require('./helpers/media-plane-restream');
 
 const REPO = path.resolve(__dirname, '..');
@@ -28,7 +29,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     if (spawnSync('ffmpeg', ['-hide_banner', '-version'], { stdio: 'ignore' }).status !== 0) return console.log('media-plane-restream: skipped (no ffmpeg)');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-plane-restream-'));
     const env = { ...process.env, DATA_DIR: tmp, LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'plane.sock'),
-        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex') };
+        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'), AI_HEAR_MAX_SPOOL: '4' };
     const key = `live_${crypto.randomBytes(12).toString('hex')}`;
     const dest = await fakeDestination(key);
     const planeProc = spawn(process.execPath, ['-r', path.join(__dirname, 'helpers', 'media-plane-no-worker.js'), path.join(REPO, 'server', 'media-plane', 'server.js')],
@@ -46,12 +47,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         // Live names one of the plane's programs; no path from Live is run, not even one that ends in ffmpeg.
         await assert.rejects(live.request('spawn', { id: crypto.randomUUID(), program: '/bin/sh', args: ['-c', 'true'] }), /ffmpeg only/);
         fs.writeFileSync(path.join(tmp, 'ffmpeg'), '#!/bin/sh\ntouch "$0.ran"\n', { mode: 0o755 });
-        await assert.rejects(live.request('spawn', { id: crypto.randomUUID(), bin: path.join(tmp, 'ffmpeg'), args: [] }), /ffmpeg only/);
         await assert.rejects(live.request('spawn', { id: crypto.randomUUID(), program: path.join(tmp, 'ffmpeg'), args: [] }), /ffmpeg only/);
+        // A Live one release older (before step 3b) names a path in `bin`: the plane runs its own ffmpeg for it, never
+        // that path, and refuses anything that is not ffmpeg.
+        await assert.rejects(live.request('spawn', { id: crypto.randomUUID(), bin: '/bin/sh', args: ['-c', 'true'] }), /ffmpeg only/);
+        const older = live.spawn({ bin: path.join(tmp, 'ffmpeg'), appData: {}, args: ['-hide_banner', '-version'] });
+        const olderEnd = await new Promise((resolve) => older.once('close', (code) => resolve(code)));
+        assert.equal(olderEnd, 0, 'an older Live\'s spawn runs the plane\'s ffmpeg');
         assert.equal(fs.existsSync(path.join(tmp, 'ffmpeg.ran')), false, 'a path that ends in ffmpeg is not run');
 
         // A restream: FFmpeg pushes to the destination with its key on the address, as restream-manager.js builds it.
-        const proc = live.spawn({ program: 'ffmpeg', appData: { restream: { streamId: 1, destId: 2, platform: 'custom' } }, args: [
+        // This Live names the program and, for an older plane, the path: a plane that knows `program` ignores `bin`.
+        const proc = live.spawn({ program: 'ffmpeg', bin: path.join(tmp, 'ffmpeg'), appData: { restream: { streamId: 1, destId: 2, platform: 'custom' } }, args: [
             '-hide_banner', '-progress', 'pipe:1', '-stats_period', '1', '-loglevel', 'warning', '-re', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=30',
             '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30', '-flush_packets', '1', '-rtmp_live', 'live', '-f', 'flv', `${dest.url}/${key}`] });
         let progress = '';
@@ -62,7 +69,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.match(progress, /frame=[1-9]/, 'Live hears FFmpeg\'s progress (its live signal)');
         assert.equal(proc.state, 'sending', 'Live hears that it sends');
         assert.deepEqual(dest.pushers(), [pid], 'one FFmpeg pushes to the destination');
+        assert.equal(fs.existsSync(path.join(tmp, 'ffmpeg.ran')), false, 'and it is the plane\'s own ffmpeg, not the path named in `bin`');
         const t0 = Date.now();
+
+        // A look (the health check, the deploy's idle wait) answers in numbers and takes nothing over from the Live.
+        let died = false;
+        live.once('died', () => { died = true; });
+        const where = { file: env.LIVE_MEDIA_PLANE_SOCKET, secret: env.LIVE_MEDIA_PLANE_SECRET };
+        const seen = await look(where);
+        assert.deepEqual([seen.protocol, seen.attached, seen.idle, seen.held.process, seen.sending], [PROTOCOL, true, false, 1, 1],
+            `the look says a Live is attached and one ffmpeg sends: ${JSON.stringify(seen)}`);
+        assert.ok(seen.can.includes('restream') && typeof seen.release === 'string' && seen.release.length >= 7, 'its can and its release');
+        for (const secret of [key, proc.id, dest.url, env.LIVE_MEDIA_PLANE_SECRET]) assert.equal(JSON.stringify(seen).includes(secret), false, 'no key, id or address in it');
+        const cli = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'media-plane-look.js'), '--idle'], { cwd: REPO, env, encoding: 'utf8' });
+        assert.equal(cli.status, 1, `--idle fails while somebody is on the plane: ${cli.stdout}${cli.stderr}`);
+        assert.match(cli.stdout, /Live attached: yes[\s\S]*1 ffmpeg[\s\S]*somebody is on the plane/);
+        assert.equal(cli.stdout.includes(key), false);
+        await assert.rejects(look({ ...where, secret: 'y'.repeat(64) }), /without an answer/, 'a wrong secret gets no look');
+        await sleep(300);
+        assert.equal(died || !live.attached, false, 'the attached Live stays attached');
+        assert.equal((await held(live)).length, 1, 'and its requests are answered');
 
         live.close();                                // a deploy: Live lets go of the plane
         await sleep(700);
@@ -92,6 +118,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         await sleep(200);
         assert.deepEqual(dest.pushers(), [], 'no FFmpeg is left');
         assert.deepEqual(await held(live), [], 'the plane forgot it');
+        const idle = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'media-plane-look.js'), '--idle'], { cwd: REPO, env, encoding: 'utf8' });
+        assert.equal(idle.status, 0, `--idle passes once nobody is on the plane: ${idle.stdout}${idle.stderr}`);
+        const none = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'media-plane-look.js'), '--idle'], { cwd: REPO, encoding: 'utf8',
+            env: { ...env, LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'none.sock') } });
+        assert.equal(none.status, 2, 'no plane: neither idle nor busy');
 
         // One that ends while no Live is attached: the next Live hears how it ended, then closes it.
         const short = live.spawn({ program: 'ffmpeg', appData: { restream: { streamId: 1, destId: 3 } },
@@ -119,6 +150,33 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         await readerEnded;
         await sleep(100);
         assert.equal(fs.existsSync(file), false, 'the SDP is removed when FFmpeg ends');
+
+        // A speech capture's spool while no Live reads it (step 5, review of #2129): the plane keeps the newest
+        // AI_HEAR_MAX_SPOOL (4 here) segments and the one being written, checking every 5 s, and touches nothing else;
+        // while a Live is attached it removes nothing (Live keeps the cap as it reads them).
+        const spool = path.join(tmp, 'asr', '7');
+        fs.mkdirSync(spool, { recursive: true });
+        fs.writeFileSync(path.join(spool, 'notes.txt'), 'not a segment');
+        const segs = () => fs.readdirSync(spool).filter((n) => /^seg-\d{6}\.wav$/.test(n)).sort();
+        live.spawn({ program: 'ffmpeg', appData: { capture: { streamId: 7, kind: 'speech' } }, args: ['-hide_banner', '-loglevel', 'error', '-re',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=16000', '-ac', '1', '-f', 'segment', '-segment_time', '0.25',
+            '-segment_format', 'wav', path.join(spool, 'seg-%06d.wav')] });
+        await sleep(5600);
+        const attached = segs();
+        assert.ok(attached.length >= 15, `with a Live attached the plane removes no segment: ${attached.length}`);
+        live.close();
+        await sleep(10600);
+        const away = segs();
+        assert.ok(away.length >= 5 && away.length <= 30, `with no Live the spool stays near the cap (4, and at most 5 s of new ones): ${away.length}`);
+        assert.ok(!away.includes(attached[0]) && away[away.length - 1] > attached[attached.length - 1], `the oldest go, the capture goes on: ${away.join(' ')}`);
+        assert.ok(fs.existsSync(path.join(spool, 'notes.txt')), 'nothing but segments is removed');
+        assert.match(out, /speech capture of stream 7: no Live reads it, dropped \d+ oldest segment/);
+        live = await attach();
+        const [speech] = await held(live);
+        speech.release();
+        const speechEnded = new Promise((resolve) => speech.once('close', resolve));
+        speech.kill('SIGKILL');
+        await speechEnded;
 
         live.close();
         assert.equal(out.includes(key), false, 'the key is in no line the plane printed');

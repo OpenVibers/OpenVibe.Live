@@ -203,6 +203,9 @@ class RestreamManager extends EventEmitter {
         this._streamEnds = new Map();
         /** @type {Set<string>} media plane runs stopped while the plane was not attached: stopped at the next attach */
         this._planeStops = new Set();
+        /** @type {Map<string, { proc, roomId, transports }>} key → the plane's FFmpeg whose read failed at the attach: left alone until an answer */
+        this._undecided = new Map();
+        this._attaches = 0;
     }
 
     /** A Start request's place in line, taken as it arrives; release it when the request is answered. */
@@ -551,6 +554,7 @@ class RestreamManager extends EventEmitter {
     }
 
     async _startRestream(key, streamId, destination, streamInfo, token = { cancelled: false }) {
+        if (this._waitsForAnswer(key)) return null;
 
         // Already running for this exact stream+dest?
         if (this.sessions.has(key)) {
@@ -626,6 +630,7 @@ class RestreamManager extends EventEmitter {
         // A media plane's run of this destination taken back meanwhile (adoptPlaneRestreams) is the one: no second FFmpeg.
         const carried = this.sessions.get(key);
         if (carried && (carried.status === 'live' || carried.status === 'starting')) return carried;
+        if (this._waitsForAnswer(key)) return null;
 
         const session = {
             key,
@@ -1220,7 +1225,8 @@ class RestreamManager extends EventEmitter {
             console.warn(`[Restream] ${session.key}: an FFmpeg was still attached at spawn — stopping it first`);
             const old = session.process;
             session.process = null;
-            try { old.kill('SIGTERM'); } catch { /* */ }
+            // As every stop: a plane's run while the plane's socket is down is stopped at the next attach (review of #2128).
+            this._kill(old);
             setTimeout(() => { try { old.kill('SIGKILL'); } catch { /* */ } }, 5000).unref?.();
         }
         this._disposeTransientSessionState(session);
@@ -1250,7 +1256,9 @@ class RestreamManager extends EventEmitter {
         const state = session.webrtcState;
         const proc = state?.onPlane && require('./webrtc-sfu').worker?.spawn
             // The plane finds the program's path in its own settings: Live only says which one (RTMPS: the OpenSSL one).
-            ? require('./webrtc-sfu').worker.spawn({ program: isRtmps ? 'ffmpeg-openssl' : 'ffmpeg', args: spawnArgs, sdp: state.sdp, appData: { restream: {
+            // `bin` is for a plane one release older (before step 3b), which runs the path it is given; a plane that
+            // knows `program` ignores it. It goes one release after every plane knows `program`.
+            ? require('./webrtc-sfu').worker.spawn({ program: isRtmps ? 'ffmpeg-openssl' : 'ffmpeg', bin: ffmpegBin, args: spawnArgs, sdp: state.sdp, appData: { restream: {
                 streamId: session.streamId, destId: session.destId, platform: session.destination?.platform || null,
                 videoProducerId: state.videoProducerId, audioProducerId: state.audioProducerId, videoTransportId: state.videoTransportId,
                 audioTransportId: state.audioTransportId, hasAudio: !!state.hasAudio } } })
@@ -1591,6 +1599,7 @@ class RestreamManager extends EventEmitter {
      */
     stopRestream(streamId, destId) {
         const key = this._key(streamId, destId);
+        this._dropUndecided(key);
         // A Start request for this destination still on its way to startRestream is cancelled too.
         if (this._openTickets > 0) this._destStops.set(Number(destId), ++this._actionSeq);
         const cancelled = this._cancelPendingStart(key);
@@ -1628,6 +1637,7 @@ class RestreamManager extends EventEmitter {
         for (const [key, token] of [...this._startTokens]) {
             if (token.streamId === streamId && this._cancelPendingStart(key)) cancelled++;
         }
+        for (const key of [...this._undecided.keys()]) if (Number(key.split(':')[0]) === Number(streamId)) this._dropUndecided(key);
         const stopped = [];
         for (const [key, session] of this.sessions) {
             if (session.streamId === streamId) {
@@ -2694,6 +2704,8 @@ class RestreamManager extends EventEmitter {
      */
     stopAll() {
         console.log(`[Restream] Stopping all ${this.sessions.size} active restream(s)`);
+        this._attaches++;   // the plane's runs that wait for an answer go on; the next Live asks
+        this._undecided.clear();
         for (const key of [...this._startTokens.keys()]) this._cancelPendingStart(key);
         for (const runs of this._streamRuns.values()) for (const run of runs) run.cancelled = true;
         this._streamRuns.clear();
@@ -2724,9 +2736,11 @@ class RestreamManager extends EventEmitter {
      * @param {Map<string, { roomId: string }>} plains transport id → a restream's plain transport the plane carried
      */
     async adoptPlaneRestreams(processes = [], plains = new Map()) {
+        const { readOnce, askAgain } = require('../media-plane/ask-again');
         const db = require('../db/database');
         const webrtcSFU = require('./webrtc-sfu');
-        const used = new Set(), seen = new Set();
+        const used = new Set(), seen = new Set(), attach = ++this._attaches;
+        this._undecided.clear();   // asked again by this attach, if the plane still runs them
         for (const proc of processes) {
             const tag = proc.appData.restream || {};
             const streamId = Number(tag.streamId), key = this._key(streamId, Number(tag.destId));
@@ -2744,35 +2758,77 @@ class RestreamManager extends EventEmitter {
                 else if (mine !== had.process || this._planeStops.has(proc.id)) mine.kill('SIGTERM');
                 continue;
             }
-            const [dest, stream] = had || this._planeStops.has(proc.id) ? [] : await Promise.all([
-                db.getRestreamDestinationById(Number(tag.destId)).catch(() => null), db.getStreamById(streamId).catch(() => null)]);
-            if (!dest?.enabled || !stream?.is_live || this.sessions.has(key) || !transports.length || !transports.every((id) => plains.has(id))) {
-                console.log(`[Restream] ${key}: the media plane's FFmpeg is no longer wanted — stopping it`);
-                proc.close();
+            const fits = transports.length > 0 && transports.every((id) => plains.has(id));
+            const read = () => Promise.all([db.getRestreamDestinationById(Number(tag.destId)), db.getStreamById(streamId)]);
+            const answer = had || this._planeStops.has(proc.id) || !fits ? { value: [] } : await readOnce(read);
+            if ('error' in answer) {
+                // A failed read is no answer: the FFmpeg goes on in the plane, with its consumers, untouched until the
+                // database gives one. Meanwhile a start for its destination (the boot's resume) makes no second one.
+                transports.forEach((id) => used.add(id));
+                this._undecided.set(key, { proc, roomId, transports });
+                askAgain(read, { label: `[Restream] ${key}: the media plane's FFmpeg`, firstError: answer.error,
+                    stillAsking: () => this._attaches === attach && this._undecided.get(key)?.proc === proc })
+                    .then((again) => {
+                        if (!again || proc.closed) return;   // closed: the plane's connection dropped, the next attach asks
+                        this._undecided.delete(key);
+                        if (!this._takeBack(proc, roomId, again.value)) transports.forEach((id) => webrtcSFU.closePlainConsumer(roomId, id));
+                    })
+                    .catch((err) => console.warn(`[Restream] ${key}: attach check failed:`, err && err.message));
                 continue;
             }
+            if (!this._takeBack(proc, roomId, answer.value)) continue;
             transports.forEach((id) => used.add(id));
-            const session = {
-                key, streamId, destId: dest.id, destination: dest, streamInfo: { protocol: 'webrtc' }, status: 'starting', process: null,
-                startedAt: null, restartAttempts: 0, restartDelay: RESTART_BASE_DELAY, viewerReplacement: null, restartTimer: null,
-                stableTimer: null, lastError: null, dataTapCleanup: null,
-                webrtcState: { roomId, onPlane: true, videoProducerId: tag.videoProducerId, audioProducerId: tag.audioProducerId || null,
-                    videoTransportId: tag.videoTransportId, audioTransportId: tag.audioTransportId || null, hasAudio: !!tag.hasAudio },
-            };
-            this.sessions.set(key, session);
-            this._bindSfuEvents();
-            this._runFFmpeg(session, proc, { startedAt: Number(proc.startedAt) || Date.now(), sending: !!proc.sendingAt });
-            session.dataTapCleanup = this._webrtcRunCleanup(session, session.webrtcState);
-            this._startSourceCheck(session);
             seen.add(proc.id);
-            console.log(`[Restream] ${key}: carried on by the media plane (FFmpeg ${proc.pid}, ${proc.state})`);
-            proc.release();   // an end heard meanwhile, or one listed as ended, now reaches _runFFmpeg's listeners
         }
         for (const [id, { roomId }] of plains) if (!used.has(id)) webrtcSFU.closePlainConsumer(roomId, id);
         this._planeStops.clear();
         for (const session of this.sessions.values()) {
             for (const p of [session.process, session.replaced]) if (p instanceof RemoteProcess && !seen.has(p.id)) p._exit(null, 'SIGKILL');
         }
+    }
+
+    /** With the database's answer: the plane's FFmpeg is a live session of this process again (→ true), or is stopped. */
+    _takeBack(proc, roomId, [dest, stream] = []) {
+        const tag = proc.appData.restream || {};
+        const streamId = Number(tag.streamId), key = this._key(streamId, Number(tag.destId));
+        if (!dest?.enabled || !stream?.is_live || this.sessions.has(key)) {
+            console.log(`[Restream] ${key}: the media plane's FFmpeg is no longer wanted — stopping it`);
+            proc.close();
+            return false;
+        }
+        const session = {
+            key, streamId, destId: dest.id, destination: dest, streamInfo: { protocol: 'webrtc' }, status: 'starting', process: null,
+            startedAt: null, restartAttempts: 0, restartDelay: RESTART_BASE_DELAY, viewerReplacement: null, restartTimer: null,
+            stableTimer: null, lastError: null, dataTapCleanup: null,
+            webrtcState: { roomId, onPlane: true, videoProducerId: tag.videoProducerId, audioProducerId: tag.audioProducerId || null,
+                videoTransportId: tag.videoTransportId, audioTransportId: tag.audioTransportId || null, hasAudio: !!tag.hasAudio },
+        };
+        this.sessions.set(key, session);
+        this._bindSfuEvents();
+        this._runFFmpeg(session, proc, { startedAt: Number(proc.startedAt) || Date.now(), sending: !!proc.sendingAt });
+        session.dataTapCleanup = this._webrtcRunCleanup(session, session.webrtcState);
+        this._startSourceCheck(session);
+        console.log(`[Restream] ${key}: carried on by the media plane (FFmpeg ${proc.pid}, ${proc.state})`);
+        proc.release();   // an end heard meanwhile, or one listed as ended, now reaches _runFFmpeg's listeners
+        return true;
+    }
+
+    /** A start for a destination whose carried FFmpeg still waits for the database's answer makes no second one. */
+    _waitsForAnswer(key) {
+        if (!this._undecided.has(key)) return false;
+        console.log(`[Restream] ${key}: the media plane's FFmpeg for it waits for the database — no second one is started`);
+        return true;
+    }
+
+    /** Stopped (its destination, or its stream ended): that is an answer, for the plane's FFmpeg that waited for one too. */
+    _dropUndecided(key) {
+        const waiting = this._undecided.get(key);
+        if (!waiting) return;
+        this._undecided.delete(key);
+        waiting.proc.close();
+        const webrtcSFU = require('./webrtc-sfu');
+        for (const id of waiting.transports) webrtcSFU.closePlainConsumer(waiting.roomId, id);
+        console.log(`[Restream] ${key}: the media plane's FFmpeg that waited for the database is stopped`);
     }
 
     /**
