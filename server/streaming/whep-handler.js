@@ -367,7 +367,12 @@ function adoptPlaneSessions(rooms) {
             watchWhepTransport(record.resourceId, transport);
         }
     }
-    for (const resource of [...sessions.keys()]) if (!carried.has(resource)) sessions.delete(resource);
+    for (const [resource, s] of [...sessions]) if (!carried.has(resource) && !webrtcSFU.onLocal?.(`stream-${s.streamId}`)) sessions.delete(resource);
+}
+
+/** The media plane died with these rooms: their viewers' sessions are gone with it (each player connects again). */
+function dropPlaneSessions(roomIds) {
+    for (const [resource, s] of [...sessions]) if (roomIds.includes(`stream-${s.streamId}`)) sessions.delete(resource);
 }
 
 /** PATCH /whep/agent/:id/:resourceId — trickle for a session this endpoint opened. */
@@ -442,6 +447,7 @@ module.exports = {
     sessions,
     cleanupWhepSession,
     adoptPlaneSessions,
+    dropPlaneSessions,
     countForStream,
     closeAllForStream,
     available: !!sdpTransform,

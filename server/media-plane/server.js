@@ -371,7 +371,9 @@ function serve(socket, secret, startedAt) {
 async function main() {
     const secret = planeSecret();
     const file = planeSocket();
-    worker = await mediasoup.createWorker({ logLevel: 'warn', rtcMinPort: config.mediasoup.minPort, rtcMaxPort: config.mediasoup.maxPort });
+    // The lower half of the RTP range: the upper half is Live's own worker's, for new streams while no plane is attached.
+    const ports = config.mediasoup.splitPorts().plane;
+    worker = await mediasoup.createWorker({ logLevel: 'warn', rtcMinPort: ports.min, rtcMaxPort: ports.max });
     // Every connection it held is gone with it: exit, and systemd starts a fresh plane that Live attaches to.
     worker.on('died', () => { console.error('[MediaPlane] mediasoup worker died'); process.exit(1); });
     const startedAt = new Date().toISOString();
@@ -380,7 +382,7 @@ async function main() {
     const umask = process.umask(0o177);   // the socket is the service user's alone (0600)
     await new Promise((resolve, reject) => server.once('error', reject).listen(file, resolve));
     process.umask(umask);
-    console.log(`[MediaPlane] mediasoup worker ${worker.pid} ready on ${file} (RTP ${config.mediasoup.minPort}-${config.mediasoup.maxPort})`);
+    console.log(`[MediaPlane] mediasoup worker ${worker.pid} ready on ${file} (RTP ${ports.min}-${ports.max})`);
     const stop = (signal) => {
         console.log(`[MediaPlane] ${signal}: closing ${objects.size} object(s)`);
         for (const { o, t } of objects.values()) if (t === 'process') o.kill('SIGTERM'); else if (t === 'relay') o.close();

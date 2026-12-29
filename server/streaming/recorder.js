@@ -286,7 +286,9 @@ class StreamRecorder {
 
     async startRecording(streamId, protocol, endpoint = {}, opts = {}) {
         // A media plane from before step 2 carries no PlainRTP (docs/media-plane.md): no Media VOD is made that could get nothing.
-        if (protocol !== 'rtmp' && protocol !== 'jsmpeg' && this._onMediaPlane() && !this._planeRecords()) {
+        // Only a stream on the plane: on Live's own worker (the plane away when it began) it records as with the switch off.
+        const sfu = require('./webrtc-sfu'), roomId = `stream-${streamId}`;
+        if (protocol !== 'rtmp' && protocol !== 'jsmpeg' && this._onMediaPlane() && sfu.worker?.attached && !sfu.onLocal?.(roomId) && !this._planeRecords(roomId)) {
             console.warn(`[VOD] Stream ${streamId} is not recorded by the server: the media plane attached carries no recorder`);
             return;
         }
@@ -778,10 +780,10 @@ class StreamRecorder {
     }
 
     /** Does the media plane attached now carry plain RTP (step 2), so a WebRTC recording lives in it? */
-    _planeRecords() {
+    _planeRecords(roomId) {
         try {
-            const worker = require('./webrtc-sfu').worker;
-            return !!(worker && worker.attached && Array.isArray(worker.can) && worker.can.includes('plain'));
+            const sfu = require('./webrtc-sfu'), worker = sfu.worker;
+            return !!(worker && worker.attached && Array.isArray(worker.can) && worker.can.includes('plain')) && !sfu.onLocal?.(roomId);
         } catch { return false; }
     }
 
@@ -1167,10 +1169,10 @@ class StreamRecorder {
     stopAll() {
         this._startClaims.clear();
         this._produceStarts.clear();
-        const plane = this._onMediaPlane() && this._planeRecords();
+        const plane = this._onMediaPlane();
         for (const [streamId, rec] of this.activeRecordings) {
             // A media plane goes on sending this part to Media while Live restarts; the next Live takes it back.
-            if (plane && rec.type === 'rtp' && rec.webrtcState && rec.mediaStartedAt && !rec._rolling) {
+            if (plane && rec.type === 'rtp' && rec.webrtcState && this._planeRecords(rec.webrtcState.roomId) && rec.webrtcState && rec.mediaStartedAt && !rec._rolling) {
                 this._stopWatching(rec);
                 this.activeRecordings.delete(streamId);
                 continue;

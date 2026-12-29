@@ -31,7 +31,9 @@ function opensslFfmpegPath() {
 // The programs a restream may ask the plane for, by name: the plane finds the path in its own settings.
 const PROGRAMS = { ffmpeg: () => 'ffmpeg', 'ffmpeg-openssl': () => opensslFfmpegPath() || 'ffmpeg' };
 
-const enabled = () => /^(1|true|on|yes)$/i.test(String(process.env.LIVE_MEDIA_PLANE || '').trim());
+const enabled = () => /^(1|true|on|yes|drain)$/i.test(String(process.env.LIVE_MEDIA_PLANE || '').trim());
+// The way back while streams run: the plane's streams stay on it until they end, new ones start on Live's own worker.
+const draining = () => /^drain$/i.test(String(process.env.LIVE_MEDIA_PLANE || '').trim());
 const planeSocket = () => paths.dir('LIVE_MEDIA_PLANE_SOCKET', 'media-plane.sock');
 function planeSecret() {
     const secret = String(process.env.LIVE_MEDIA_PLANE_SECRET || '');
@@ -249,9 +251,14 @@ class Plane extends EventEmitter {
         for (const { reject } of this.pending.values()) reject(new Error('the media plane connection closed'));
         this.pending.clear();
         // What Live held is unknown until it attaches again: nothing here may be used meanwhile.
-        for (const o of this.objects.values()) o.closed = true;
+        const objects = [...this.objects.values()];
+        for (const o of objects) o.closed = true;
         this.objects.clear();
-        if (was && !this._detached) this.emit('died');
+        if (!was || this._detached) return;
+        this.emit('died');
+        // A plane that died took its FFmpeg and relays with it: each ends now, so its restart rules run on Live's own
+        // worker at once instead of waiting for a plane that may not come back.
+        for (const o of objects) if (o instanceof RemoteProcess) o._exit(null, 'SIGKILL');
     }
 
     /**
@@ -294,4 +301,14 @@ class Plane extends EventEmitter {
     }
 }
 
-module.exports = { PROTOCOL, SDP_ARG, PROGRAMS, opensslFfmpegPath, enabled, planeSocket, planeSecret, Plane, RemoteProcess, RemoteRelay };
+/** Why an attach failed, in one word for /api/ready and the log: the plane is not running, refused us, or is a version apart. */
+function awayReason(err) {
+    const m = String((err && err.message) || '');
+    if (err && (err.code === 'ENOENT' || err.code === 'ECONNREFUSED')) return 'not_running';
+    if (/speaks protocol/.test(m)) return 'version';
+    if (/no answer/.test(m)) return 'no_answer';
+    if (/connection closed/.test(m)) return 'refused';
+    return 'error';
+}
+
+module.exports = { awayReason, PROTOCOL, SDP_ARG, PROGRAMS, opensslFfmpegPath, enabled, draining, planeSocket, planeSecret, Plane, RemoteProcess, RemoteRelay };

@@ -1546,8 +1546,18 @@ async function adoptPlaneSessions(rooms) {
             console.log(`[WHIP] Session ${record.resourceId} carried on by the media plane (stream ${session.streamId}, ICE ${transport.iceState})`);
         }
     }
-    for (const resourceId of [...sessions.keys()]) {
-        if (!carried.has(resourceId)) await cleanupSession(resourceId, { reason: 'media_plane_lost' });
+    for (const [resourceId, session] of [...sessions]) {
+        if (!carried.has(resourceId) && !webrtcSFU.onLocal?.(session.roomId)) await cleanupSession(resourceId, { reason: 'media_plane_lost' });
+    }
+}
+
+/**
+ * The media plane died with these rooms: their sessions go as a restart of Live drops them. The stream stays live (its
+ * heartbeat gives the publisher time to come back with a new offer, which lands on Live's own worker).
+ */
+async function dropPlaneSessions(roomIds) {
+    for (const [resourceId, session] of [...sessions]) {
+        if (roomIds.includes(session.roomId)) await cleanupSession(resourceId, { endStreamIfNoActiveSessions: false, reason: 'media_plane_lost' });
     }
 }
 
@@ -1576,6 +1586,7 @@ module.exports = {
     hasSfuProducers,
     hasActiveSessionsForStream,
     adoptPlaneSessions,
+    dropPlaneSessions,
     sessions,
     cleanupSession,
     endSessionsForStream,

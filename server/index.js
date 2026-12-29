@@ -1126,6 +1126,7 @@ const readiness = observability.createLiveReadiness({
     bootComplete: () => _bootComplete,
     dbQuery: async () => await db.get('SELECT 1 AS ok'),
     sfuReady: () => webrtcSFU.ready === true && !!webrtcSFU.worker,
+    mediaPlane: () => webrtcSFU.mediaPlaneStatus(),
     // A drill asks no other service anything, Media's health included.
     mediaUrl: drill.enabled ? null : mediaClient.MEDIA_URL,
     networkKey: () => require('./auth/auth').networkKeysLoaded(),

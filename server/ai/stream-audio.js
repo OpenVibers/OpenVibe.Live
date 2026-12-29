@@ -399,7 +399,7 @@ async function startContinuousCapture(stream) {
     let cleanup = () => {};
     let producerId = null;
     // A media plane that says `capture` runs this ffmpeg itself, so it outlives a Live restart (docs/media-plane.md).
-    const onPlane = _planeCaptures();
+    const onPlane = _planeCaptures(`stream-${stream.id}`);
     const ext = await _prepareOpenreSource(stream).catch(() => null);
     const src = ext ? null : await _prepareWebrtcSource(stream, null, { plane: onPlane }).catch(() => null);
     // The plane's capture of this stream was taken back while this one was being prepared (a boot's first tick).
@@ -474,10 +474,10 @@ function _follow(streamId, entry) {
     ff.on('error', (e) => onExit(e && e.message));
 }
 
-function _planeCaptures() {
+function _planeCaptures(roomId) {
     let sfu;
     try { sfu = require('../streaming/webrtc-sfu'); } catch { return false; }
-    return typeof sfu.planeCan === 'function' && sfu.planeCan('capture') && typeof sfu.worker.spawn === 'function';
+    return typeof sfu.planeCan === 'function' && sfu.planeCan('capture', roomId) && typeof sfu.worker.spawn === 'function';
 }
 
 /**

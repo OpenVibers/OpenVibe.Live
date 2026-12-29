@@ -179,22 +179,23 @@ nginx's queue on the systemd socket, as today.
 
 **Live crashes (SIGKILL, OOM).** The same: the plane sees its socket close and keeps everything.
 
-**The plane restarts or crashes.** Every connection it carried is gone, as a Live restart is today. Live sees its
-socket close, marks the SFU not ready and attaches again every 2 s. Once it is attached, every WHIP session that is
-no longer in the plane is cleaned up (`media_plane_lost`): its stream ends, its recording is finalised, its viewers
-are told. If the worker dies inside a running plane, the plane exits 1 and systemd starts a fresh one. While no
-plane is attached, a WHIP session reads as silent, so after 2 minutes its stream ends, as for a sender that left.
+**The plane restarts or crashes.** Every connection it carried is gone, as with a restart of Live with the switch off.
+Live sees its socket close and does not wait for the plane (below, "When the plane is away"): new streams start on
+Live's own worker at once, and the plane's streams come back the way they come back after a restart of Live, onto that
+worker. Live asks the plane again every 2 s. If the worker dies inside a running plane, the plane exits 1 and systemd
+starts a fresh one.
 
 **One side is a version behind.** The wire has a version, `PROTOCOL` in `client.js`, sent in the hello. A Live and a
-plane that differ refuse each other: the SFU stays off and `/api/ready` reports `sfu` degraded. Within one protocol
+plane that differ refuse each other: new streams run on Live's own worker and `/api/ready` reports `media_plane`
+degraded (`away: version`). Within one protocol
 version they mix freely: the plane is mediasoup plus a generic proxy, and all stream logic is Live's. So nearly every
 Live deploy needs no plane change. A change that needs one (a new method, a new event) adds to the protocol in a
 backward-compatible way where it can, and bumps `PROTOCOL` only when it cannot. A bump then waits for a plane
 upgrade (below).
 
-**Live starts with the switch on and no plane.** The SFU stays off (WHIP answers `503 sfu_unavailable`) and Live
-asks again every 2 s. RTMP, JSMPEG and the rest of the site are not affected. Without a secret, Live says so once and
-leaves WebRTC off.
+**Live starts with the switch on and no plane** (not started, a version that refuses, no secret): Live starts its own
+worker and new streams go to it at once (below). It asks the plane again every 2 s; without a secret it says so once
+and does not ask again.
 
 ## Upgrading the plane itself
 
@@ -214,9 +215,12 @@ a Live deploy that switches `current` and prunes old releases never changes the 
 ## Ports and memory
 
 - **RTP/ICE:** the same `MEDIASOUP_MIN_PORT`-`MEDIASOUP_MAX_PORT` range (UDP and TCP) and the same
-  `MEDIASOUP_LISTEN_IP` and `MEDIASOUP_ANNOUNCED_IP` as today, now bound by the plane. With the switch on, Live binds
-  none of them. The firewall does not change. While the switch is being turned on, the old in-process worker and the
-  plane can share the range for a moment (mediasoup takes a free port).
+  `MEDIASOUP_LISTEN_IP` and `MEDIASOUP_ANNOUNCED_IP` as today. With the switch on, the range is split in two halves:
+  the plane binds the lower half, and Live's own worker, when it runs (the plane away, or draining), the upper half
+  (`config.mediasoup.splitPorts()`). The two never take each other's ports, and the firewall does not change. Each half
+  holds half as many connections, so a range that is full today gets wider first. A plane from before the split binds
+  the whole range; mediasoup then skips a port Live's worker holds. With the switch off, Live's worker has the whole
+  range, as today.
 - **Control:** the unix socket only. Nothing new on the network.
 - **Memory**, measured idle on this machine: the plane's Node process is about 75 MB and the worker 10 MB. Per
   connection the cost is mediasoup's, as today, only in the other process. Live saves the worker it no longer starts.
@@ -475,28 +479,44 @@ says `ready on /run/openvibe-live-media/plane.sock`.
 ### 5. Turn the switch on when nobody is live
 
 Add `LIVE_MEDIA_PLANE=1`, then `sudo ovhost deploy live --restart --wait-idle`.
-This one restart still cuts, because the in-process worker goes. After it, `/api/ready` shows `sfu` ok and the
-journal says `media plane attached`.
+This one restart still cuts, because the in-process worker goes. After it, `/api/ready` shows `media_plane` ok
+(`attached: true`) and the journal says `media plane attached`.
 
 ## The health check
 
 - **The plane:** `systemctl is-active openvibe-live-media`, and its journal: `ready on …` at its start, and at each
   Live start `Live attached (protocol 1, can: …); holding N object(s)`. It has no HTTP port.
-- **Live:** `/api/ready` reports `sfu` ok only when the plane is attached (with the switch on), and Live's journal says
-  `media plane attached (worker PID …, N room(s) carried on)` after each start. `sfu` degraded with the switch on means
-  the plane is not attached: down, a different protocol, or no secret.
+- **Live:** `/api/ready` has a `media_plane` check. With the switch off it is `skipped` (`switch off`). With it on, its
+  `detail` is `{ switch: 'on', attached, since, reason, streams: { plane, live } }`: attached since when, or the reason
+  it is away (`not_running`, `refused`, `version`, `no_answer`, `no_secret`, `lost`), and how many streams are on the
+  plane and on Live's own worker. Away is `degraded` (HTTP 200), never down: `sfu` stays ok, on Live's worker. Live's
+  journal says `media plane attached (worker PID …, N room(s) carried on…)` at each attach and `media plane away (…)`
+  once when it goes, not at each try.
 - Never check the plane by saying `hello` on its socket while Live runs: a newer hello takes over, and Live attaches
   again 500 ms later. A look that does not take over is a next step (below).
 
-## When the plane is down and the switch is on
+## When the plane is away
 
-Today the SFU stays off until the plane is back: a new WHIP stream gets `503 sfu_unavailable`, a new browser studio
-cannot produce, and the site's player of a WebRTC stream waits. Live asks again every 2 s, and `/api/ready` reports
-`sfu` degraded, so the deploy's check and the monitor see it. RTMP and JSMPEG are not affected. The plane restarts by
-itself within a second (`Restart=always`), so this is a moment unless its unit is stopped or keeps failing.
+With the switch on and no plane attached (not started, crashed, a version that refuses, no secret), Live never fails a
+stream for it:
 
-Not built yet: Live falling back to its own worker for new streams while the plane is down, and saying so in
-`/api/ready` (below).
+- **New streams start on Live's own worker at once.** Live starts a mediasoup worker of its own, on the upper half of
+  the RTP range. WHIP, WHEP, the studio, the player, the recorder, restreams, thumbnails and speech work there as with
+  the switch off. Each room knows which worker holds it (`room.local`), and nothing the plane carries is asked of it
+  for a room on Live's worker (`planeCan(what, roomId)`, `onLocal(roomId)`).
+- **When the plane comes back** Live attaches and takes back what the plane holds, as at a restart. The streams on
+  Live's worker stay where they are, with no gap, until they end; newer streams go to the plane. A room the plane
+  lists for a stream that has a source on Live's worker is closed in the plane. For that time two workers run side by
+  side; Live's own stops once its last stream ends (`Live's own mediasoup worker stopped` in the journal).
+- **A plane that dies with streams on it.** Their rooms go at once, and they come back as after a restart of Live,
+  onto Live's own worker, within the usual reconnect times: the WHIP and WHEP sessions are dropped without ending the
+  stream (the stream row, its number and start time stay, and its heartbeat gives the publisher time), so the
+  encoder's next offer lands on Live's worker; the player is told the source is gone and the studio is asked to
+  produce again; the plane's FFmpeg, relays and speech captures count as ended, so their restart rules run on Live's
+  worker; the recorder moves to the new producer as at a reconnect. Nothing waits for the plane.
+- `/api/ready` says `degraded` with the reason (above), and the journal says it once.
+
+So a stopped or failing plane unit costs the streams it held one reconnect, and nothing after that.
 
 ## What still drops when Live restarts with the switch on
 
@@ -511,6 +531,14 @@ Not built yet: Live falling back to its own worker for new streams while the pla
 
 ## The way back
 
+- **While streams run:** set `LIVE_MEDIA_PLANE=drain` and restart Live (`ovhost deploy live --restart`). Live attaches
+  and takes back every stream the plane holds, so this restart cuts nothing. From then on new streams start on Live's
+  own worker even with the plane attached; the plane's streams stay on it until they end. `/api/ready` says
+  `media_plane.detail.switch: 'drain'`. Before the plane is stopped, the operator checks that
+  `media_plane.detail.streams.plane` is 0 (and, once the look is there, the plane's own idle check); a plane stopped
+  earlier costs those streams one reconnect, onto Live's worker (above). Then
+  `sudo systemctl disable --now openvibe-live-media`, and remove the line at the next Live deploy. That deploy, and
+  every one while the line says `drain`, cuts the streams on Live's own worker, as with the switch off.
 - **Quick:** remove `LIVE_MEDIA_PLANE=1` (or set it empty) and restart Live when nobody is live
   (`ovhost deploy live --restart --wait-idle`). Live starts its own worker again: exactly today's path. Then
   `sudo systemctl disable --now openvibe-live-media`. Leaving the plane running does no harm, but it holds no streams.
@@ -531,8 +559,9 @@ Not built yet: Live falling back to its own worker for new streams while the pla
 5. **Done: live thumbnails, AI frames and speech capture** on plane consumers (above). Also the unit file and drop-in
    as examples (`deploy/systemd/media-plane/`), and the take-back's two repairs (a transport with no consumer is
    refused; a take-back that cannot be sent builds again at once).
-   **Next:** with the switch on and no plane, Live falls back to its own worker for new streams and says so in
-   `/api/ready`; a look at the plane that does not take over from Live (for the health check); and a rehearsal script
+   **Done:** with the switch on and no plane, Live falls back to its own worker for new streams and says so in
+   `/api/ready` (When the plane is away); `LIVE_MEDIA_PLANE=drain` turns it off while streams run (The way back).
+   **Next:** a look at the plane that does not take over from Live (for the health check); and a rehearsal script
    an operator runs against a second Live on another port of the same server (a test publisher, a viewer, a
    recording, a restart, a table of the gaps; never a real person's slot, and it cleans up after itself).
 6. **`ovhost`**: installs the plane unit and drop-in, keeps the pinned release from pruning, and

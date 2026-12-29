@@ -13,6 +13,8 @@
  * SIGTERM the restart notice and broadcastServer.close() come first, as in server/index.js.
  * Step 5: /fixture/stills/:id grabs a live thumbnail and an AI frame of the agent stream, /fixture/speech/:id starts its
  * speech capture (what the timeline job's tick does), and SIGTERM stops the captures as the shutdown does.
+ * The plane away (docs/media-plane.md): with SEED_TWO=1, SEED also makes user n+1 a second agent stream (`second`), and
+ * /api/ready is server/index.js's readiness with its sfu and media_plane checks.
  */
 process.env.NODE_ENV = 'test';
 const express = require('express');
@@ -65,6 +67,7 @@ async function seed(n) {
 async function main() {
     await db.initDb();
     const seeded = process.env.SEED ? await seed(Number(process.env.SEED)) : null;
+    if (seeded && process.env.SEED_TWO === '1') seeded.second = await seed(Number(process.env.SEED) + 1);
     for (const stream of await db.getLiveStreams()) robotStreamer.startForStream(stream).catch(() => {});   // server/index.js boot, 4
     await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE is_live = 1');   // server/index.js boot, 4e
     await sfu.init();
@@ -78,6 +81,10 @@ async function main() {
     app.post('/whip/agent/:id', express.text({ type: 'application/sdp', limit: '64kb' }), whip.handleAgentWhipPost);
     app.patch('/whip/agent/:id/:resourceId', express.text({ type: 'application/trickle-ice-sdpfrag', limit: '16kb' }), whip.handleAgentWhipPatch);
     app.delete('/whip/agent/:id/:resourceId', whip.handleAgentWhipDelete);
+    app.get('/api/ready', require('../../server/web/observability').createLiveReadiness({
+        release: null, bootComplete: () => true, dbQuery: () => db.get('SELECT 1 AS ok'), mediaUrl: null, networkKey: () => true,
+        sfuReady: () => sfu.ready === true && !!sfu.worker, mediaPlane: () => sfu.mediaPlaneStatus(),
+    }).handler);
     app.post('/whep/agent/:id', express.text({ type: 'application/sdp', limit: '64kb' }), whep.handleWhepPost);
     app.delete('/whep/agent/:id/:resourceId', whep.handleWhepDelete);
     // What the stream's page reads after a restart: the agent stream's state and its live session.
