@@ -1790,6 +1790,22 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
        own 58 px, which won over this one, so the corner kept the upright phone's size), and its number stands whole, 3 px
        from both edges of the screen. */
     #page-channel .mobile-chat-toggle.ch-fab .mobile-chat-badge { top: -7px; right: -7px; min-width: 20px; height: 20px; padding: 0 5px; border-width: 2px; font-size: .72rem; }
+    /* Open, the chat stands beside the picture, not over its right half, and the messages get the height (12-29, after the owner's
+       "This interface is terrible on mobile.": head, goals and two rows of buttons left them 53 of 321 px). The coins, tip and
+       subscribe buttons are back when the phone is turned, and under the picture. */
+    body.mobile-chat-visible #page-channel .video-container,
+    body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+    #page-channel .stream-layout > .chat-sidebar { border-radius: 0; }
+    #page-channel .chat-sidebar .chat-header { min-height: 0; padding-block: 0; }
+    #page-channel .chat-sidebar .chat-header-actions > button { min-height: 40px; }
+    #page-channel .chat-sidebar .chat-header-actions > .mobile-chat-close { display: grid; place-items: center; width: 44px; height: 40px; padding: 0; line-height: 1; }
+    #page-channel .chat-sidebar .ch-goal-widget:is(.cgw-multi, :not(.cgw-multi)):not(.cgw-expanded) { padding: 3px 8px; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) :is(.cgw-viewport, .cgw-goal) { height: 24px; max-height: 24px; -webkit-mask-image: none; mask-image: none; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-goal * { font-size: .75rem; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-body { min-height: 0; padding-block: 0; align-items: center; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-more,
+    #page-channel .chat-sidebar .chat-tools-row { display: none; }
+    #page-channel .chat-sidebar .chat-input-area { padding-block: 4px; }
 }
 
 /* The next scheduled stream, from OpenVibe.Today (offline header). */
