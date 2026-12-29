@@ -162,13 +162,16 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
     const base = `http://127.0.0.1:${server.address().port}`;
     const browser = await h.launch({ tmpDir: tmp, args: localChromeArgs });
     const LIVE = 1800;
-    // A phone held sideways is a touch screen too (878x321, 740x300: the whole row, on the video).
-    const SIZES = [[390, 844], [878, 321], [740, 300], [1280, 900]];
+    // A phone held sideways is a touch screen too (878x321, 740x300: the whole row, on the video), also with its chat open
+    // beside the picture (#2118: the picture 486 px wide; the shared row wraps rather than run past the edge, which Live's
+    // own row does there by 4 px).
+    const SIZES = [[390, 844], [878, 321], [740, 300], [1280, 900], [878, 321, 'chat']];
     try {
-        for (const asked of [false, true]) for (const [width, height] of SIZES) {
+        for (const asked of [false, true]) for (const [width, height, chat] of SIZES) {
             const touch = width < 600 || height < 500;
             const shared = asked && inPlace;
-            const W = `${width}x${height}${shared ? ', shared row' : asked ? `, switch on with openvibe-shared ${sharedVersion} (no in-place bar)` : ''}`;
+            if (chat && !shared) continue;
+            const W = `${width}x${height}${chat ? ' with the chat open' : ''}${shared ? ', shared row' : asked ? `, switch on with openvibe-shared ${sharedVersion} (no in-place bar)` : ''}`;
             const at = (r) => (shared ? r.shared : r.sel);
             const p = await h.openPage(browser, await browser.newContext(), { width, height });
             if (touch) await p.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
@@ -176,6 +179,7 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                 sharedAsked.length = 0;
                 await p.goto(base + '/', { maxMs: 8000 });
                 await p.evaluate(inPage);
+                if (chat) await p.evaluate('document.body.classList.add("mobile-chat-visible")');
                 await p.evaluate(`window.__setup(${LIVE}, ${!!keep}, ${asked})`);
                 // The shared row takes the place of Live's once its files are in; with the switch off none is asked for.
                 if (shared) await h.eventually(async () => assert.ok(await p.evaluate('document.getElementById("video-container").classList.contains("ov-shared-row") && getComputedStyle(document.querySelector("#video-overlay > .video-controls")).display === "none"'), `${W}: the shared row is up and Live's own is away`), { timeout: 5000, every: 50 });
