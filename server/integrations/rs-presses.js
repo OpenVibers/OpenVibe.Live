@@ -5,7 +5,8 @@
  * A visitor's press on a robot's button reaches the broadcaster's control socket (the robot's `control_service`,
  * measured 12-28): `{ user, user_id, command, key_position: 'down'|'up', robot_id }`, `RS_PING` lines between. While a
  * slot's stream is live and its owner turned this on (off to begin with), Live listens there, one socket per robot,
- * reconnects with growing waits, never under LIVE_DRILL, and closes it when the stream ends (stopForStream).
+ * reconnects with growing waits, never under LIVE_DRILL, and closes it when the stream ends (stopForStream). Where
+ * that socket is, RobotStreamer says each time (it moves); the address saved with the connection stands in.
  *
  * Only a command the streamer mapped does anything, on `down` only, and only what the streamer chose for it: one of
  * the channel's sounds (Chat plays it), a line the streamer wrote read aloud (Chat speaks it), the overlay's "NAME
@@ -22,12 +23,17 @@ const wordFilter = require('../chat/word-filter');
 
 const DOES = ['sound', 'say', 'overlay', 'chat'];
 const PERSON_MS = 5000, ROBOT_MS = 1000, MAX_COOLDOWN = 600, MAX_COMMANDS = 72;
-const FIRST_WAIT_MS = 2000, MAX_WAIT_MS = 60000, STEADY_MS = 30000;
+const FIRST_WAIT_MS = 2000, MAX_WAIT_MS = 60000, STEADY_MS = 30000, ASK_MS = 5000, NOWHERE_MS = 600000;
 const RS_ORIGIN = 'https://robotstreamer.com';
 const listeners = new Map();   // robot id → its listener (one socket per robot)
 let Socket = WebSocket;
 let clock = () => Date.now();
 let later = (fn, ms) => setTimeout(fn, ms);
+/** The robot's control socket now, from its own page; '' when RobotStreamer does not say. */
+let address = async (l) => {
+    const rs = require('./robotstreamer-service');
+    return rs.parseEndpoints(await rs.robotPageLoad(l.token, l.robotId, { signal: AbortSignal.timeout(ASK_MS) })).control_url || '';
+};
 
 const plain = (v) => String(v ?? '').replace(/[\p{C}]/gu, ' ').replace(/\s+/g, ' ').trim();
 /** A presser's name as a relayed chat name is: text, one line, 40 characters at most, `anon` for none. */
@@ -111,9 +117,13 @@ async function press(l, data) {
     return map.does;
 }
 
-function connect(l) {
+async function connect(l) {
     if (l.stopped) return;
-    const ws = new Socket(l.url, { headers: { Origin: RS_ORIGIN } });
+    try { l.url = await address(l) || l.url; } catch (e) { console.warn(`[RS presses] robot ${l.robotId}: no address:`, String(e && e.message).split(l.token).join('…')); }
+    if (l.stopped) return;   // the stream ended while RobotStreamer answered
+    let ws = null;
+    if (l.url) try { ws = new Socket(l.url, { headers: { Origin: RS_ORIGIN } }); } catch { /* not an address a socket can open */ }
+    if (!ws) { l.timer = later(() => connect(l), NOWHERE_MS); return; }
     l.ws = ws;
     ws.on('open', () => {
         l.openedAt = clock();
@@ -151,13 +161,13 @@ function stopListener(l) {
 async function start(stream, integration) {
     if (require('../drill').enabled || !stream?.id || !integration) return null;
     const settings = settingsOf(integration.button_presses);
-    if (!settings.on || !integration.enabled || !integration.token || !integration.robot_id || !integration.control_url) return null;
+    if (!settings.on || !integration.enabled || !integration.token || !integration.robot_id) return null;
     const robotId = String(integration.robot_id);
     const had = listeners.get(robotId);
     if (had && had.streamId === stream.id && had.token === integration.token) { had.settings = settings; return had; }
     if (had) stopListener(had);
     const l = { streamId: stream.id, userId: stream.user_id, slotId: integration.managed_stream_id || null, robotId,
-        token: integration.token, ownerId: String(integration.owner_id || ''), url: integration.control_url, settings,
+        token: integration.token, ownerId: String(integration.owner_id || ''), url: integration.control_url || '', settings,
         stopped: false, ws: null, timer: null, wait: FIRST_WAIT_MS, openedAt: 0, lastAny: -Infinity,
         people: new Map(), commandAt: new Map(), channelId: null, ownerName: '' };
     listeners.set(robotId, l);
@@ -167,8 +177,8 @@ async function start(stream, integration) {
         l.ownerName = (await db.getUserById(stream.user_id))?.username || '';
     } catch { /* the names come from Chat's cache; a press still works */ }
     if (l.stopped) return null;
-    connect(l);
-    return l;
+    await connect(l);
+    return l.stopped ? null : l;
 }
 
 /** The stream ended: its socket closes and stays closed. */
@@ -205,4 +215,4 @@ async function save(userId, slotId, body) {
 }
 
 module.exports = { start, stop, press, check, read, save, settingsOf, nameOf, listeners, PERSON_MS, ROBOT_MS,
-    _set: (o) => { if (o.Socket) Socket = o.Socket; if (o.clock) clock = o.clock; if (o.later) later = o.later; } };
+    _set: (o) => { if (o.Socket) Socket = o.Socket; if (o.clock) clock = o.clock; if (o.later) later = o.later; if (o.address) address = o.address; } };

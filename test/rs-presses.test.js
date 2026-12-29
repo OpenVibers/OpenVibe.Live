@@ -7,6 +7,7 @@
  *  - a stranger's command (not mapped), `up`, another robot's press and RS_PING lines do nothing;
  *  - the limits: one press in 5 s a person, one in a second a robot, the streamer's own wait per button;
  *  - the name: text, cleaned, banned or flagged names do nothing, and nothing a presser sends is ever read out;
+ *  - where the socket is: asked each time, followed when it moved, the saved address when RobotStreamer does not answer;
  *  - reconnect with growing waits (and again from the start after a steady socket); stream end closes it for good;
  *  - LIVE_DRILL opens no socket; off by default; only the slot's owner reads or saves it (403), with problems (400);
  *  - saving it on while live starts listening, and the RobotStreamer stream start and stop carry it.
@@ -60,7 +61,9 @@ class StubSocket extends EventEmitter {
 }
 let now = 1e12;
 const timers = [];
-presses._set({ Socket: StubSocket, clock: () => now, later: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; } });
+// Where RobotStreamer says the robot's control socket is: nothing to begin with (the saved address stands in).
+let page = async () => '';
+presses._set({ address: (l) => page(l), Socket: StubSocket, clock: () => now, later: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; } });
 const tick = () => new Promise((r) => setImmediate(r));
 const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
 
@@ -206,21 +209,21 @@ sent.length = 0;
 // ── Reconnect with growing waits ─────────────────────────────────────────────────────────────────
 ws.emit('close');
 assert.deepStrictEqual(timers.map((t) => t.ms), [2000], 'the first wait');
-timers.shift().fn();
+await timers.shift().fn();
 ws = sockets[sockets.length - 1];
 assert.strictEqual(sockets.length, 2);
 ws.emit('close');
-timers.shift().fn();
+await timers.shift().fn();
 ws = sockets[sockets.length - 1];
 ws.emit('close');
 assert.deepStrictEqual(timers.map((t) => t.ms), [8000], 'each drop at once waits longer');
-timers.shift().fn();
+await timers.shift().fn();
 ws = sockets[sockets.length - 1];
 ws.emit('open');
 step(31000);
 ws.emit('close');
 assert.deepStrictEqual(timers.map((t) => t.ms), [2000], 'a steady socket starts the waits again');
-timers.shift().fn();
+await timers.shift().fn();
 ws = sockets[sockets.length - 1];
 assert.ok(!JSON.stringify(sockets.map((s) => s.url)).includes('SECRET'), 'the token is in no address');
 
@@ -242,13 +245,46 @@ assert.strictEqual(sockets.length, count + 1, 'the stream start opens it');
 svc.stopForStream(streamId);
 await settle();
 
+// ── Where the socket is: RobotStreamer says it each time ──
+const row = await db.getRobotStreamerIntegrationBySlot(1, slotId), quietRow = { ...row, control_url: '' };
+page = async (at) => { assert.strictEqual(at.robotId, '6980'); return 'wss://moved.test.invalid:9000/echo'; };
+await presses.start(stream, quietRow);
+assert.strictEqual(sockets.at(-1).url, 'wss://moved.test.invalid:9000/echo', 'a connection saved without an address listens too');
+page = async () => 'wss://again.test.invalid:9001/echo';
+sockets.at(-1).emit('close');
+await timers.shift().fn();
+assert.strictEqual(sockets.at(-1).url, 'wss://again.test.invalid:9001/echo', 'it moved while the stream ran: followed');
+presses.stop(streamId); await settle();
+page = async () => { throw new Error('RobotStreamer API timed out'); };
+await presses.start(stream, row);
+assert.strictEqual(sockets.at(-1).url, 'wss://control.test.invalid:8443/echo', 'no answer: the saved one');
+presses.stop(streamId); await settle();
+let opened = sockets.length;
+await presses.start(stream, quietRow);
+assert.deepStrictEqual([sockets.length, timers.map((t) => t.ms)], [opened, [600000]], 'no address anywhere: asked again in ten minutes, no socket to nowhere');
+presses.stop(streamId); timers.length = 0;
+page = async () => 'wss://:not an address';
+presses._set({ Socket: class { constructor(url) { new URL(url); } } });
+await presses.start(stream, quietRow);
+assert.deepStrictEqual(timers.map((t) => t.ms), [600000], 'an address nothing can open: the same, and nothing is thrown');
+presses._set({ Socket: StubSocket });
+presses.stop(streamId); timers.length = 0;
+let answer; page = () => new Promise((ok) => { answer = ok; });
+const slow = presses.start(stream, row);
+for (let i = 0; i < 200 && !answer; i++) await tick();
+presses.stop(streamId); answer('wss://late.test.invalid/echo');
+assert.strictEqual(await slow, null);
+assert.deepStrictEqual([sockets.length, timers.length, presses.listeners.size], [opened, 0, 0], 'the stream ended while RobotStreamer answered: no socket');
+page = async () => '';
+const before = sockets.length;
+
 // ── LIVE_DRILL: no socket ever ───────────────────────────────────────────────────────────────────
 drill.enabled = true;
 assert.strictEqual(await presses.start(stream, await db.getRobotStreamerIntegrationBySlot(1, slotId)), null);
 await svc.startForStream(stream);
 await settle();
 drill.enabled = false;
-assert.strictEqual(sockets.length, count + 1, 'a drill opens no socket');
+assert.strictEqual(sockets.length, before, 'a drill opens no socket');
 
 // Turned off while live: the socket closes.
 await presses.start(stream, await db.getRobotStreamerIntegrationBySlot(1, slotId));
