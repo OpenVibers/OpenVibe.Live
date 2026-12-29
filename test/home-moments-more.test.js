@@ -160,7 +160,7 @@ const settle = () => new Promise((r) => setImmediate(r));
             _renderHomePulse: (p) => painted.push([...p.moments].filter((m) => m.thumbnail).map((m) => [m.username, m.display_name])),
             document: { getElementById: () => null }, homeMomentsWithhold: () => {},
         };
-        await vm.runInNewContext('let _homePulseRequest = 0;\n' + fn('loadHomePulse') + '\nloadHomePulse()', ctx);
+        await vm.runInNewContext('let _homePulseRequest = 0;\n' + fn('_homeLater') + fn('loadHomePulse') + '\nloadHomePulse()', ctx);
         assert.deepStrictEqual(painted, [[], [['creator', 'Now Public']]]);
     }
     // 12-21 review: an older pulse reply landing after a newer no-credit one must not put the name back, and a failed
@@ -178,7 +178,7 @@ const settle = () => new Promise((r) => setImmediate(r));
             }),
             _renderHomePulse: (p) => s.ctx.api.homeMomentsPicks(s.row, p.moments),
         });
-        vm.runInContext(`let _homePulseRequest = 0;\n${fn('homeMomentsWithhold')}\n${fn('loadHomePulse')}\nthis.loadHomePulse = loadHomePulse;`, s.ctx);
+        vm.runInContext(`let _homePulseRequest = 0;\n${fn('homeMomentsWithhold')}\n${fn('_homeLater')}\n${fn('loadHomePulse')}\nthis.loadHomePulse = loadHomePulse;`, s.ctx);
         const first = s.ctx.loadHomePulse();
         pending[0].answer(pick({ username: 'alex', display_name: 'Alex' }));
         await first;
@@ -222,7 +222,7 @@ const settle = () => new Promise((r) => setImmediate(r));
             _renderHomePulse: (p) => render(s.row, p.moments),
             localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
         });
-        const swr = ['_swrKey', '_swrTrim', 'apiSWR', 'homeMomentsWithhold', 'loadHomePulse'].map(fn).join('\n');
+        const swr = ['_swrKey', '_swrTrim', 'apiSWR', 'homeMomentsWithhold', '_homeLater', 'loadHomePulse'].map(fn).join('\n');
         vm.runInContext(`let _homePulseRequest = 0; const _SWR_SCHEMA = 2, _SWR_PREFIX = 'test:';\n${swr}`, s.ctx);
         const older = s.ctx.loadHomePulse();
         const newer = s.ctx.loadHomePulse();
