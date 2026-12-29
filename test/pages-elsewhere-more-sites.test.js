@@ -16,6 +16,8 @@
  *  - Twitch: a title past 140 is cut; a category is looked up by name; the description needs user:edit (403 with
  *    needs_scope and relink_url) and is written once given.
  *  - Another person's slot is 403 with no call; no token is in a log line, an answer or a row.
+ *  - The page's answer names the fields the link lacks a permission for (missing, relink_url) and what the site has
+ *    no API for (no_api); each linked destination says it has a page to open (page_there).
  *
  * Fails on main (no twitch.js, youtube.js, kick.js, no keep_title).
  *   ov test test/pages-elsewhere-more-sites.test.js
@@ -258,6 +260,16 @@ r = await call('GET', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1);
 assert.strictEqual(r.status, 200);
 assert.deepStrictEqual(r.json.page, { name: 'After off', category: 'Just Chatting', description: 'Old bio' });
 assert.strictEqual(r.json.fields.description.scope, 'user:edit');
+// The screen says Link again before anything is typed: the fields the link lacks a permission for, and one link for them.
+assert.deepStrictEqual(r.json.missing, [{ field: 'description', scope: 'user:edit' }]);
+assert.strictEqual(r.json.relink_url, `/api/restream/oauth/twitch/start?managed_stream_id=${slotId}&scope=user%3Aedit`);
+assert.strictEqual(r.json.no_api, 'Twitch has no way to edit panels from outside.');
+r = await call('GET', `/api/streams/managed/${slotId}/elsewhere/kick`, 1);
+assert.deepStrictEqual([r.json.missing, r.json.relink_url, Object.keys(r.json.page)], [[], undefined, ['name', 'category']], 'Kick: only its fields, nothing missing');
+assert.strictEqual(r.json.no_api, 'Kick has no way to edit your channel description from outside.');
+// Each linked card opens its sheet ("Your Twitch page"); a destination typed in by hand has none.
+r = await call('GET', `/api/restream/destinations?managed_stream_id=${slotId}`, 1);
+assert.deepStrictEqual(r.json.destinations.map(d => [d.platform, d.page_there]).sort(), [['kick', true], ['twitch', true], ['youtube', true]]);
 r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1, { category: 'just chatting' });
 assert.strictEqual(r.status, 200, JSON.stringify(r.json));
 assert.strictEqual(r.json.changed, false, 'a category of the same name, other case, is the same');

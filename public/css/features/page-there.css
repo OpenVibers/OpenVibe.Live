@@ -64,3 +64,18 @@
     .pt-tab-page > .pt-preview-head { grid-column: 2; grid-row: 1; }
     .pt-tab-page > .pt-frame-wrap { grid-column: 2; grid-row: 2 / span 2; height: 470px; }
 }
+/* Twitch, YouTube, Kick (openSite): the fields that site has; Link again before typing; one quiet line at the end. */
+.pt-site-fields { display: grid; gap: 14px; min-width: 0; }
+.pt-field textarea.pt-plain { font-family: inherit; font-size: 1rem; }
+.pt-field-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.pt-field-foot .ovk-btn { flex: 0 0 auto; margin-left: auto; }
+.pt-field-foot .ovk-btn[hidden] { display: none; }
+.pt-field-foot:has(> .pt-count:empty):has(> .ovk-btn[hidden]) { display: none; }
+.pt-field-foot .pt-count:empty { display: none; }
+.pt-need { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--ovk-warn); border-radius: var(--ov-radius-1); background: var(--ovk-panel-2); }
+.pt-need[hidden] { display: none; }
+.pt-need p { margin: 0; color: var(--ovk-text); line-height: 1.4; }
+.pt-need .ovk-btn { justify-self: start; }
+.pt-no-api:empty, .pt-site .pt-actions[hidden] { display: none; }
+.pt-site .form-input:disabled { opacity: .6; cursor: not-allowed; }
+@media (min-width: 1200px) { .pt-sheet.pt-site { width: min(680px, 96vw); } }

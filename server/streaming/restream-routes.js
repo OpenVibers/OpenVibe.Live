@@ -97,6 +97,8 @@ function sanitizeDest(d) {
         chat_relay: !!d.chat_relay,
         keep_title: Number(d.keep_title) === 1,
         page_error: d.page_error || null,
+        // "Your Twitch page" on the card (public/js/page-there.js): a linked account, with LIVE_PAGES_ELSEWHERE on.
+        page_there: process.env.LIVE_PAGES_ELSEWHERE === '1' && d.connection_id != null && ['twitch', 'youtube', 'kick'].includes(d.platform),
         // The permission a Link again asks for, when the site's answer was that one is missing.
         page_relink_scope: Number(d.keep_title) === 1 && /needs one more permission/.test(d.page_error || '')
             ? (require('../profiles-elsewhere').sites[d.platform]?.fields().name.scope || null) : null,

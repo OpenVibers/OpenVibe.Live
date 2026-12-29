@@ -66,6 +66,6 @@ async function write(connection, changes, before) {
 const account = (connection) => (connection?.id != null ? `youtube:${connection.id}` : null);
 
 module.exports = {
-    label: 'YouTube', fields, check, read, write, account, pageKey: account,
+    label: 'YouTube', noApi: 'YouTube has no way to edit your channel\'s About text from outside: only the broadcast.', fields, check, read, write, account, pageKey: account,
     connection: (userId, slotId) => linkedConnection('youtube', userId, slotId),
 };

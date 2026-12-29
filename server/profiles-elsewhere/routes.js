@@ -1,7 +1,8 @@
 /**
  * Your page on other sites, for the slot's owner (server/profiles-elsewhere), mounted under /api/streams:
  *
- *   GET  /managed/:id/elsewhere/:site            → { site, fields, page: { name, description, category, panels }, versions }
+ *   GET  /managed/:id/elsewhere/:site            → { site, fields, page: { name, description, category, panels }, versions,
+ *        missing: [{ field, scope }], no_api, relink_url? }: relink_url asks for every missing scope at once
  *        (only the fields that site has: fields() names them)
  *   PUT  /managed/:id/elsewhere/:site            { name?, description?, category?, panels? } → { changed, page }
  *        panels: [{ label, from?, buttons: [{ label, command, price, style: { bg, text }, from? }] }]: `from` names the
@@ -23,6 +24,9 @@ const pages = require('./index');
 const router = express.Router();
 const on = (req, res, next) => (process.env.LIVE_PAGES_ELSEWHERE === '1' ? next() : res.status(404).json({ error: 'Not found' }));
 
+// A link again that asks for these scopes too (server/streaming/restream-routes.js keeps the ones already given).
+const relink = (req, scopes) => `/api/restream/oauth/${req.params.site}/start?managed_stream_id=${encodeURIComponent(req.params.id)}&scope=${encodeURIComponent(scopes.join(' '))}`;
+
 function answer(req, res, work) {
     res.set('Cache-Control', 'no-store');
     work.then((out) => res.json(out), (err) => {
@@ -34,14 +38,15 @@ function answer(req, res, work) {
             ...(err.refused ? { refused: err.refused } : {}),
             ...(err.retryAfter ? { retry_after: err.retryAfter } : {}),
             // A field that needs one more permission: the link again that asks for it (server/streaming/restream-routes.js).
-            ...(err.needsScope ? { needs_scope: err.needsScope, relink_url: `/api/restream/oauth/${req.params.site}/start?managed_stream_id=${encodeURIComponent(req.params.id)}&scope=${encodeURIComponent(err.needsScope)}` } : {}),
+            ...(err.needsScope ? { needs_scope: err.needsScope, relink_url: relink(req, [err.needsScope]) } : {}),
         });
     });
 }
 
 const who = (req) => ({ site: req.params.site, userId: req.user.id, slotId: req.params.id });
 
-router.get('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => answer(req, res, pages.read(who(req))));
+router.get('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => answer(req, res, pages.read(who(req)).then((out) => (out.missing.length
+    ? { ...out, relink_url: relink(req, [...new Set(out.missing.map((m) => m.scope))]) } : out))));
 
 router.put('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};

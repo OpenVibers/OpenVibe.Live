@@ -57,6 +57,6 @@ async function write(connection, changes) {
 const account = (connection) => (connection?.id != null ? `kick:${connection.id}` : null);
 
 module.exports = {
-    label: 'Kick', fields, check, same, read, write, account, pageKey: account,
+    label: 'Kick', noApi: 'Kick has no way to edit your channel description from outside.', fields, check, same, read, write, account, pageKey: account,
     connection: (userId, slotId) => linkedConnection('kick', userId, slotId),
 };

@@ -220,6 +220,15 @@ tabs:
 Save sends only what changed; Take back puts the open tab's field back as before the last save. Every box keeps its
 height while you type, so nothing below the text moves.
 
+Twitch, YouTube and Kick open the same sheet from their destination card, when the destination has a linked account:
+**Your Twitch page**, **Your YouTube broadcast**, **Your Kick channel** (`page_there` on the destination,
+`ovPageThere.openSite`). It shows only the fields that site has (`fields()`), each with its count against the site's
+limit and its problems in plain words as you type (the same `/check`), Save (only what changed) and Take back for a
+field once a save has kept its version. A field whose permission the link lacks is said before anything is typed
+(`missing` and `relink_url` in the GET): **Link again** asks for it, and the field stays shut until then. What the site
+has no API for is one quiet line at the end (`no_api`, below). YouTube without a live or upcoming broadcast says so
+and offers nothing to save.
+
 Links in the description cannot hold an `@`: `https://openvibe.live/to/<name>` is a 302 to `/@<name>` (404 for a name
 that is nobody's; a bare `/<name>` stays 404).
 
@@ -285,6 +294,7 @@ used, no title is written (it is kept for going live). A title longer than a sit
   no write for them; only the stream title, category and custom tags (not built) can be changed.
 
 Tests: `test/pages-elsewhere-more-sites.test.js` (stubs of the three APIs answering as their documentation says;
+never a real site) and `test/page-there-sites-chrome.test.js` (the sheet at 390 and 1280 px, dark and light, over a stub;
 never a real site).
 
 ## Tests

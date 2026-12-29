@@ -79,6 +79,6 @@ async function write(connection, changes) {
 const account = (connection) => (connection?.platform_user_id ? `twitch:${connection.platform_user_id}` : null);
 
 module.exports = {
-    label: 'Twitch', fields, check, same, read, write, account, pageKey: account,
+    label: 'Twitch', noApi: 'Twitch has no way to edit panels from outside.', fields, check, same, read, write, account, pageKey: account,
     connection: (userId, slotId) => linkedConnection('twitch', userId, slotId),
 };

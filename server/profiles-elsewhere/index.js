@@ -9,6 +9,7 @@
  *                               fields we do not know from the button each one came from; a kept version is trusted)
  *   view(field, value)          optional: what is compared ("the same", "did it keep it")
  *   account(connection), pageKey(connection), connection(userId, slotId)
+ *   noApi                       optional: one line on what the site has no API for ("Twitch has no way to edit panels …")
  * What every site shares is here:
  *  - only the slot's owner reads or writes its page;
  *  - one write at a time per account there (two slots on one RobotStreamer account write the same account);
@@ -128,7 +129,10 @@ async function writeChanges(site, connection, changes, { source = 'owner', throt
     });
 }
 
-/** The slot's page there, for its owner: { site, fields, page, versions }. */
+/**
+ * The slot's page there, for its owner: { site, fields, page, versions, missing, no_api }. missing: the fields whose
+ * permission the link lacks ([{ field, scope }]), so the screen says Link again before anything is typed there.
+ */
 async function read({ site: name, userId, slotId }) {
     const site = siteOf(name);
     const connection = await ownConnection(site, userId, slotId);
@@ -136,7 +140,8 @@ async function read({ site: name, userId, slotId }) {
     try { page = await site.read(connection); } catch (err) { throw new PageError(clean(err, connection), err?.status || 502); }
     const versions = {};
     for (const k of Object.keys(site.fields())) versions[k] = (await keptOf(site, connection, k)).length;
-    return { site: site.label, fields: site.fields(), page: shown(site, page), versions };
+    const missing = Object.entries(site.fields()).filter(([, r]) => r.scope && !hasScope(connection, r.scope)).map(([field, r]) => ({ field, scope: r.scope }));
+    return { site: site.label, fields: site.fields(), page: shown(site, page), versions, missing, no_api: site.noApi || null };
 }
 
 /** The owner's own typing, saved: { changed, page }. */
