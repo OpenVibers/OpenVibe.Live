@@ -230,30 +230,6 @@ let chatSelfDeletePolicy = {
     allowDeleteAll: true,
     minMinutes: CHAT_SELF_DELETE_MINUTES,
 };
-let chatSlurPolicy = {
-    enabled: false,
-    useBuiltin: true,
-    disabledCategories: [],
-    terms: [],
-    regexes: [],
-    message: '',
-    announcedForKey: null,
-};
-// Built-in slur category definitions — MUST stay in sync with server/chat/moderation-utils.js
-// (The server module is the authoritative source; update both when changing patterns.)
-//
-// N-word pattern note: (?:a+[sz]?|e+r+[sz]?) catches base + plural forms:
-//   nigga, niggas, niggaz, nigger, niggers, niggaz
-// The second pattern catches the "nicker/knicker" alternate-root family.
-const CHAT_CORE_SLUR_CATEGORIES = [
-    { key: 'n_word', label: 'N-word and variants', patterns: ['\\bn+i+g+g+(?:a+[sz]?|e+r+[sz]?)\\b', '\\b[kn]*n+h?i+c?k+e+r+s?\\b'] },
-    { key: 'antisemitic', label: 'Antisemitic slurs', patterns: ['\\bk+\\s*y+\\s*k+\\s*e+\\b', '\\bj+\\s*e+\\s*w+\\s*s?\\s+w+\\s*i+\\s*l+\\s*l+\\s+n+\\s*o+\\s*t+\\s+r+\\s*e+\\s*p+\\s*l+\\s*a+\\s*c+\\s*e+\\b'] },
-    { key: 'homophobic', label: 'Homophobic slurs', patterns: ['\\bf+\\s*a+\\s*g+(?:o+\\s*t+)?[sz]?\\b'] },
-    { key: 'racial', label: 'Racial slurs (spic, chink)', patterns: ['\\bs+\\s*p+\\s*i+\\s*c+[sz]?\\b', '\\bc+\\s*h+\\s*i+\\s*n+\\s*k+[sz]?\\b'] },
-];
-for (const cat of CHAT_CORE_SLUR_CATEGORIES) {
-    cat.compiled = cat.patterns.map((src) => { try { return new RegExp(src, 'i'); } catch { return null; } }).filter(Boolean);
-}
 const FULLSCREEN_CHAT_IDLE_MS = 2600;
 const FULLSCREEN_CHAT_FADE_MS = 9000;
 const FULLSCREEN_CHAT_MAX_MESSAGES = 7;
@@ -2876,7 +2852,7 @@ function _chatMessageReply(msg, text) {
     return { id: msg.id, username: msg.username || msg.displayName || 'anon', display_name: msg.display_name || msg.displayName || null,
         source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id, message: chatReplySnippet(text) };
 }
-function _chatAttachReply(msg, reply, supported, limit = 500, blocked = () => false) {
+function _chatAttachReply(msg, reply, supported, limit = 500) {
     if (!reply) return;
     if (!reply.ref && !reply.localEvent) { if (reply.id != null) msg.reply_to_id = reply.id; return; }
     const ref = reply.ref;
@@ -2890,7 +2866,7 @@ function _chatAttachReply(msg, reply, supported, limit = 500, blocked = () => fa
     if ((!supported || !msg.reply_ref) && title) {
         const muted = msg.message.startsWith('.');
         const candidate = (muted ? '.' : '') + title + ' — ' + (muted ? msg.message.slice(1) : msg.message);
-        if (candidate.length <= limit && !blocked(candidate)) msg.message = candidate;
+        if (candidate.length <= limit) msg.message = candidate;
     }
 }
 function _chatNewQuote(reply) {
@@ -3134,26 +3110,6 @@ function handleChatMessage(msg) {
                 allowDeleteAll: msg.allow_self_delete_all !== false,
                 minMinutes: Math.max(CHAT_SELF_DELETE_MINUTES, parseInt(msg.min_auto_delete_minutes, 10) || CHAT_SELF_DELETE_MINUTES),
             };
-            chatSlurPolicy = {
-                enabled: !!msg.slur_filter_enabled,
-                useBuiltin: msg.slur_filter_use_builtin !== false,
-                disabledCategories: Array.isArray(msg.slur_filter_disabled_categories) ? msg.slur_filter_disabled_categories : [],
-                terms: Array.isArray(msg.slur_filter_terms) ? msg.slur_filter_terms.map((t) => String(t || '').trim()).filter(Boolean) : [],
-                regexes: Array.isArray(msg.slur_filter_regexes) ? msg.slur_filter_regexes.map((t) => String(t || '').trim()).filter(Boolean) : [],
-                message: String(msg.slur_filter_nudge_message || ''),
-                announcedForKey: chatSlurPolicy.announcedForKey,
-            };
-            if (chatSlurPolicy.enabled && chatStreamId) {
-                const policyKey = `stream:${chatStreamId}`;
-                if (chatSlurPolicy.announcedForKey !== policyKey) {
-                    chatSlurPolicy.announcedForKey = policyKey;
-                    // Once a day for each channel, not at every visit and after every restart.
-                    const saidKey = `ov:nudge-said:${chatChannelUserId || chatStreamId}`, day = new Date().toDateString();
-                    let said = null;
-                    try { said = localStorage.getItem(saidKey); localStorage.setItem(saidKey, day); } catch { /* said again next time */ }
-                    if (said !== day) addSystemMessage('Heads up: this streamer enabled Anti-Slur Nudge for this chat. This is a channel choice, not a global platform block.');
-                }
-            }
             syncSettingsPanelUI();
             break;
         case 'slowmode':
@@ -3284,10 +3240,6 @@ function handleChatMessage(msg) {
         case 'sounds-updated':
             // A channel sound command changed — refresh the picker's Channel Sounds.
             if (typeof reloadChannelSounds === 'function') reloadChannelSounds(chatStreamId);
-            break;
-        case 'slur-blocked':
-            showSlurNudgeModal(msg.message || null);
-            addSystemMessage('Message blocked by this streamer\'s Anti-Slur Nudge setting.');
             break;
         case 'server_restart':
             // A deploy is restarting the chat server. No reload needed: if the socket drops it reconnects
@@ -3554,7 +3506,7 @@ if (typeof document !== 'undefined') _chatLinkTerms(document);
 /* ── end term chips ── */
 
 /* ── A message for who moderates the room (`held`) ── a red row with its reason and the two things to do with it. */
-const _HELD_WHY = { word: 'racist or hateful words', name: 'the name it was said under', sender: 'they kept trying' };
+const _HELD_WHY = { word: 'Anti-Slur Nudge', name: 'Anti-Slur Nudge, for the name it was said under', sender: 'Anti-Slur Nudge, they kept trying' };
 const _chatIsAdmin = () => !!currentUser && (currentUser.role === 'admin' || currentUser.role === 'owner');
 /** An admin who turned them off in the chat's settings (chat-core.js showHeldMessages); for anybody else the switch means nothing. */
 const _heldOff = () => chatSettings.showHeldMessages === false && _chatIsAdmin();
@@ -5322,19 +5274,6 @@ let _chatHistoryDraft = '';
 const CHAT_HISTORY_MAX = 50;
 const CHAT_TEXTAREA_MAX_LINES = 4;
 
-function normalizeSlurText(input) {
-    const map = {
-        '0': 'o', '1': 'i', '2': 'z', '3': 'e', '4': 'a',
-        '5': 's', '6': 'g', '7': 't', '8': 'b', '9': 'g',
-        '@': 'a', '$': 's', '!': 'i', '|': 'i', '+': 't',
-    };
-    const lower = String(input || '').toLowerCase();
-    const mapped = lower.split('').map((ch) => map[ch] || ch).join('');
-    const ascii = mapped.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
-    const lettersOnly = ascii.replace(/[^a-z]/g, '');
-    return lettersOnly.replace(/(.)\1{1,}/g, '$1');
-}
-
 function normalizeSlurPatternText(input) {
     const map = {
         '0': 'o', '1': 'i', '2': 'z', '3': 'e', '4': 'a',
@@ -5345,91 +5284,6 @@ function normalizeSlurPatternText(input) {
     const mapped = lower.split('').map((ch) => map[ch] || ch).join('');
     const ascii = mapped.normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
     return ascii.replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-function compileRegexRules(rules, { forceInsensitive = true } = {}) {
-    const compiled = [];
-    for (const raw of rules || []) {
-        if (!raw || raw.length > 200) continue;
-        let source = raw;
-        let flags = forceInsensitive ? 'i' : '';
-
-        const wrapped = raw.match(/^\/(.+)\/([a-z]*)$/i);
-        if (wrapped) {
-            source = wrapped[1];
-            flags = wrapped[2] || '';
-            if (forceInsensitive && !flags.includes('i')) flags += 'i';
-        }
-        try {
-            compiled.push(new RegExp(source, flags));
-        } catch {
-            // Ignore invalid user-provided regex entries.
-        }
-    }
-    return compiled;
-}
-
-function getSlurPatternCandidates(text) {
-    const normalized = normalizeSlurPatternText(text);
-    if (!normalized) return [];
-    return [normalized, normalized.replace(/\s+/g, '')];
-}
-
-function messageHitsCoreSlurPolicy(text, disabledCategories = []) {
-    const candidates = getSlurPatternCandidates(text);
-    if (!candidates.length) return false;
-    const disabled = new Set(disabledCategories);
-    return CHAT_CORE_SLUR_CATEGORIES.some((cat) => {
-        if (disabled.has(cat.key)) return false;
-        return candidates.some((candidate) => cat.compiled.some((pat) => pat.test(candidate)));
-    });
-}
-
-function messageHitsCustomRegexPolicy(text) {
-    if (!chatSlurPolicy.regexes?.length) return false;
-    const candidates = getSlurPatternCandidates(text);
-    if (!candidates.length) return false;
-    const patterns = compileRegexRules(chatSlurPolicy.regexes, { forceInsensitive: true });
-    return patterns.some((pattern) => candidates.some((candidate) => pattern.test(candidate)));
-}
-
-function messageHitsSlurPolicy(text) {
-    if (!chatSlurPolicy.enabled) return false;
-    const normalizedText = normalizeSlurText(text);
-    const hitsConfigured = !!normalizedText && chatSlurPolicy.terms.some((term) => {
-        const normalizedTerm = normalizeSlurText(term);
-        return normalizedTerm.length >= 2 && normalizedText.includes(normalizedTerm);
-    });
-    const hitsCore = chatSlurPolicy.useBuiltin && messageHitsCoreSlurPolicy(text, chatSlurPolicy.disabledCategories);
-    const hitsRegex = messageHitsCustomRegexPolicy(text);
-    return hitsConfigured || hitsCore || hitsRegex;
-}
-
-function showSlurNudgeModal(customMessage = null) {
-    const existing = document.getElementById('chat-slur-nudge-modal');
-    if (existing) existing.remove();
-
-    const modal = document.createElement('div');
-    modal.id = 'chat-slur-nudge-modal';
-    modal.className = 'chat-slur-nudge-modal';
-
-    const message = String(customMessage || chatSlurPolicy.message || '').trim()
-        || 'This streamer enabled Anti-Slur Nudge for this chat. Roast smarter, not lazier. Pick a different word and keep the banter fun.';
-
-    modal.innerHTML = `
-        <div class="chat-slur-nudge-card" role="dialog" aria-modal="true" aria-label="Chat message blocked">
-            <h3><i class="fa-solid fa-comments"></i> Message Not Sent</h3>
-            <p>${esc(message)}</p>
-            <p class="chat-slur-nudge-sub">Streamer setting: Anti-Slur Nudge is enabled in this channel.</p>
-            <button class="btn btn-primary" id="chat-slur-nudge-ok">Got it</button>
-        </div>`;
-
-    modal.addEventListener('click', (event) => {
-        if (event.target === modal) modal.remove();
-    });
-    document.body.appendChild(modal);
-    const okBtn = modal.querySelector('#chat-slur-nudge-ok');
-    if (okBtn) okBtn.addEventListener('click', () => modal.remove());
 }
 
 function sendChat(overrideInput = null) {
@@ -5446,11 +5300,6 @@ function sendChat(overrideInput = null) {
     const _ttsBtn = input.closest('.chat-input-area, .pc-input-area')?.querySelector('.chat-tts-toggle');
     if (_ttsBtn && !_ttsBtn.classList.contains('tts-active') && !/^[.!/]/.test(text)) {
         text = '.' + text;
-    }
-
-    if (messageHitsSlurPolicy(text)) {
-        showSlurNudgeModal();
-        return;
     }
 
     // WS down (Chat restarting): the message stays in the box until the socket is back. It is never
@@ -5488,7 +5337,7 @@ function sendChat(overrideInput = null) {
 
     const reply = !_chatReplyTo?.widget ? _chatReplyTo : null;
     const replyLimit = input.id !== 'pc-input' && input.maxLength > 0 ? input.maxLength : _channelChatLimits.max_message_length;
-    _chatAttachReply(msg, reply, chatWs._replyRefSupported === true, replyLimit, messageHitsSlurPolicy);
+    _chatAttachReply(msg, reply, chatWs._replyRefSupported === true, replyLimit);
 
     // Tag message with voice channel ID if in voice call chat mode
     if (chatMode === 'voice' && typeof callState !== 'undefined' && callState.joined && callState.channelId) {
@@ -5647,7 +5496,6 @@ function _saveChatEdit(input, text) {
     const ed = _chatEditing;
     if (!ed || ed.saving) return;   // one save at a time: the shared composer and Live's own Enter both hear the key
     if (!text) { addSystemMessage('A message can\'t be empty. To take it back, delete it from its menu.'); return; }
-    if (messageHitsSlurPolicy(text)) { showSlurNudgeModal(); return; }
     const body = ed.muted && !text.startsWith('.') ? '.' + text : text;
     ed.saving = true;
     input.disabled = true;
@@ -9073,7 +8921,7 @@ function fcwSendChat() {
 
     const msg = { type: 'chat', message: text, streamId: null };
     const reply = _chatReplyTo?.widget ? _chatReplyTo : null;
-    _chatAttachReply(msg, reply, chatWs._replyRefSupported === true, input.maxLength > 0 ? input.maxLength : 500, messageHitsSlurPolicy);
+    _chatAttachReply(msg, reply, chatWs._replyRefSupported === true, input.maxLength > 0 ? input.maxLength : 500);
     chatWs.send(JSON.stringify(msg));
     if (reply) clearChatReply();
     input.value = '';
