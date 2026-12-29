@@ -121,8 +121,9 @@ async function connect(l) {
     if (l.stopped) return;
     try { l.url = await address(l) || l.url; } catch (e) { console.warn(`[RS presses] robot ${l.robotId}: no address:`, String(e && e.message).split(l.token).join('…')); }
     if (l.stopped) return;   // the stream ended while RobotStreamer answered
-    if (!l.url) { l.timer = later(() => connect(l), NOWHERE_MS); return; }
-    const ws = new Socket(l.url, { headers: { Origin: RS_ORIGIN } });
+    let ws = null;
+    if (l.url) try { ws = new Socket(l.url, { headers: { Origin: RS_ORIGIN } }); } catch { /* not an address a socket can open */ }
+    if (!ws) { l.timer = later(() => connect(l), NOWHERE_MS); return; }
     l.ws = ws;
     ws.on('open', () => {
         l.openedAt = clock();
