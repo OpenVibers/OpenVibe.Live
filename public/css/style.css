@@ -9982,7 +9982,8 @@ html.chat-hide-avatars .chat-rows > .chat-msg:has(> .chat-avatar-wrap) { padding
 .chat-rows > .chat-msg:has(> .chat-avatar-wrap):first-child { margin-top: 0; }
 .chat-rows > .chat-msg.is-cont { margin-top: -2px; }
 /* All that stands before the name (picture, badges, hat, tags) is said once, on the first line; the clock has its own place. */
-.chat-rows > .chat-msg.is-cont > :has(~ .chat-user):not(.chat-time-inline),
+/* The name may stand in a particle wrap: what comes before the wrap (a stream, voice or game badge) goes too. */
+.chat-rows > .chat-msg.is-cont > :has(~ :is(.chat-user, .chat-particle-wrap)):not(.chat-time-inline),
 .chat-rows > .chat-msg.is-cont > :is(.chat-avatar-wrap, .chat-badge, .chat-ai-badge, .chat-hat, .ov-hat, .chat-ws-badge),
 .chat-rows > .chat-msg.is-cont > .chat-particle-wrap > :not(.chat-user) { display: none; }   /* a name with particles stands in a wrap */
 .chat-rows > .chat-msg.is-cont .chat-sep { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

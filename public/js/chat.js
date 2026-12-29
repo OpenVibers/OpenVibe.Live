@@ -1319,6 +1319,9 @@ function _chatPutBackNotice(container, n) {
     if (!el || el.classList.contains('chat-msg-deleted') || el.isConnected) return;
     const id = _chatId(el.dataset.msgId);
     if (id != null && _chatRowAlreadyRendered(container, id, el.dataset.chatScope || _chatActiveScope())) return;
+    // A divider of a stream event has the event's id, not a message's: the history drew it again from its events.
+    const evId = el.dataset.streamEvId;
+    if (evId && container.querySelector(`:scope > .chat-divider[data-stream-ev-id="${CSS.escape(evId)}"]`)) return;
     el.classList.remove('chat-msg-new');   // already shown once: no second entrance
     container.appendChild(el);
     scrollChat();

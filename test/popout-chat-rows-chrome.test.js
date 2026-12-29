@@ -8,7 +8,10 @@
 //  - "Also live" names only another live stream of the channel, never the one the popout is in;
 //  - the lines of one person within 3 minutes stand together (picture and name once), a wrapped line stays right of
 //    the name's start, there is more air between two people than within one, at 390 and 1080 px;
-//  - a RobotStreamer line's badge says so ("from RobotStreamer").
+//  - a RobotStreamer line's badge says so ("from RobotStreamer");
+//  - the next lines of one person in the global feed say no stream, voice or game badge again, a name with particles too;
+//  - a history redraw keeps a divider only this page drew unless the history has one of its kind at about that time,
+//    and a restart while the history is on its way is one line, not the live one put back beside the history's.
 //   OV_SHOTS=<folder> also writes the pictures (dark and light).
 const assert = require('assert');
 const fs = require('fs');
@@ -43,7 +46,7 @@ const first = () => [
     line(9, 'alex', 415, 'it is going well', { reply_to: { id: 5, username: 'quinn', display_name: 'Quinn', message: 'how is it going' } }),
     line(10, 'alex', 420, 'the end is ||a secret|| see https://openvibe.live/@alex', { embeds: [{ url: 'https://openvibe.live/@alex', title: 'Alex on OpenVibe.Live', kind: 'link', site: 'OpenVibe.Live' }] }),
 ];
-const state = { down: false, live: [100], slots: [], lines: first(), events: [] };
+const state = { down: false, live: [100], slots: [], lines: first(), events: [], gate: null, asks: 0 };
 
 const json = (res, body) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
 const server = http.createServer((req, res) => {
@@ -53,9 +56,14 @@ const server = http.createServer((req, res) => {
     const history = /^\/api\/chat\/(\d+)\/history$/.exec(p);
     if (history) {
         if (state.down) return req.socket.destroy();
-        const after = url.searchParams.get('after_id');
-        const messages = after != null ? state.lines.filter((m) => m.id > Number(after)) : state.lines;
-        return json(res, { messages, complete: true, events: state.events, liveSlots: state.slots, channel: 'alex', activeStreamId: Number(history[1]), activeManagedId: 9 });
+        state.asks++;
+        // state.gate holds the answer back (a history on its way); what it says is read when it goes.
+        const answer = () => {
+            const after = url.searchParams.get('after_id');
+            const messages = after != null ? state.lines.filter((m) => m.id > Number(after)) : state.lines;
+            json(res, { messages, complete: true, events: state.events, liveSlots: state.slots, channel: 'alex', activeStreamId: Number(history[1]), activeManagedId: 9 });
+        };
+        return state.gate ? state.gate.then(answer) : answer();
     }
     const file = p.startsWith('/popout/') ? path.join(root, 'popout-chat.html') : p.startsWith('/shared/') ? path.join(shared, p.slice(8)) : path.join(root, p);
     if (p.startsWith('/api/') || !/^(\/popout\/|\/shared\/|\/js\/|\/css\/|\/data\/)/.test(p) || file.includes('..') || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); return res.end('{}'); }
@@ -73,6 +81,14 @@ server.on('upgrade', (req, socket, head) => {
 });
 const send = (m) => { if (m.type === 'chat') state.lines.push(m); if (m.type === 'stream-event') state.events.push(m); for (const ws of wss.clients) ws.send(JSON.stringify(m)); };
 
+// What still shows before the name on the next lines of a run: every row part before the name (or the wrap a name
+// with particles stands in) but the clock, and what stands in that wrap beside the name.
+const BEFORE_NAME = `((list) => [...list.querySelectorAll(':scope > .is-cont')].flatMap((n) => {
+    const name = [...n.children].findIndex((c) => c.matches('.chat-user, .chat-particle-wrap'));
+    const wrap = n.querySelector(':scope > .chat-particle-wrap');
+    return [...n.children].slice(0, Math.max(0, name)).filter((c) => !c.matches('.chat-time-inline')).concat(wrap ? [...wrap.children].filter((c) => !c.matches('.chat-user')) : [])
+        .filter((c) => getComputedStyle(c).display !== 'none').map((c) => c.className);
+}))`;
 const FACTS = `(() => {
     const box = document.getElementById('pc-msgs');
     const rows = [...box.children].filter((n) => !n.matches('.ovs-rail, .ovs-end'));
@@ -82,7 +98,7 @@ const FACTS = `(() => {
     return JSON.stringify({
         ids: [...box.querySelectorAll('.chat-msg[data-msg-id]')].map((n) => Number(n.dataset.msgId)),
         cont: [...box.querySelectorAll('.chat-msg[data-msg-id]')].filter((n) => n.classList.contains('is-cont')).map((n) => Number(n.dataset.msgId)),
-        before: [...box.querySelectorAll('.is-cont')].flatMap((n) => [...n.querySelectorAll('.chat-avatar-wrap, .chat-badge, .chat-ai-badge, .chat-hat, .ov-hat, .chat-ws-badge')].filter((c) => !c.matches('.chat-time-inline') && getComputedStyle(c).display !== 'none').map((c) => c.className)),
+        before: ${BEFORE_NAME}(box),
         status: status.map((n) => n.textContent), statusLast: !status[0] || rows.at(-1) === status[0],
         notes: [...box.querySelectorAll('.chat-conn-note')].length + [...box.querySelectorAll('.chat-msg.system')].filter((n) => /Connected to chat|Chatting as|connection error/i.test(n.textContent)).length,
         dividers: [...box.querySelectorAll('.chat-divider')].map((n) => ({ text: n.textContent, h: n.getBoundingClientRect().height })),
@@ -98,6 +114,22 @@ const FACTS = `(() => {
         wide: document.documentElement.scrollWidth > innerWidth,
         pill: !!document.querySelector('.ov-conn-pill.is-shown'),
     });
+})()`;
+// Two lines of one person in the global feed, with a stream, a voice and a game badge and a name with particles,
+// drawn by the real builder into a list of its own beside the popout's.
+const GLOBAL_ROWS = `(() => {
+    const list = document.createElement('div');
+    list.className = 'pc-messages chat-rows';
+    document.getElementById('pc-msgs').after(list);
+    const at = new Date().toISOString();
+    for (const id of [801, 802]) list.appendChild(buildChatMessageEl({ type: 'chat', id, user_id: 52, username: 'quinn', display_name: 'Quinn', message: 'from the feed ' + id, timestamp: at,
+        stream_channel: 'alex', voiceChannelId: 'vc-1', is_game_chat: true, hatFX: { hatChar: '\u{1F9E2}' }, particleFX: { chars: ['*'], cssClass: 'px-stars' } }, { isGlobal: true }));
+    _chatRowsPass(list);
+    const head = list.querySelector('[data-msg-id="801"]');
+    const out = { cont: [...list.querySelectorAll('.is-cont')].map((n) => Number(n.dataset.msgId)), before: ${BEFORE_NAME}(list),
+        head: ['.chat-stream-badge', '.chat-voice-badge', '.chat-game-badge'].filter((s) => { const b = head.querySelector(s); return !!b && getComputedStyle(b).display !== 'none'; }) };
+    list.remove();
+    return JSON.stringify(out);
 })()`;
 // Where the text of a wrapped line starts, against the name's start and the picture's end; the gaps between rows.
 const GEOMETRY = `(() => {
@@ -137,6 +169,10 @@ const GEOMETRY = `(() => {
             let f;
             await h.eventually(async () => { f = await facts(); assert.deepStrictEqual(f.cont, [2, 3, 5, 10]); }, { timeout: 3000, every: 50 });
             assert.deepStrictEqual(f.before, [], 'a hat, a badge or a tag before the name is shown once, on the first line');
+            const feed = JSON.parse(await p.evaluate(GLOBAL_ROWS));
+            assert.deepStrictEqual(feed.cont, [802], 'the second line of the feed stands with the first');
+            assert.deepStrictEqual(feed.head, ['.chat-stream-badge', '.chat-voice-badge', '.chat-game-badge'], 'the first line says stream, voice and game');
+            assert.deepStrictEqual(feed.before, [], 'the next line says no stream, voice or game badge again, also beside a name with particles');
             assert.deepStrictEqual(f.avatarShown, [true, false, false, true, false, true], 'the picture once per run');
             assert.deepStrictEqual(f.nameShown, [true, false, false, true, false, true, true, false], 'the name once per run, and on a reply');
             await h.eventually(async () => { const x = await facts(); assert.ok(x.reply && x.spoiler && x.card, `a reply, a spoiler and a card still show (${JSON.stringify(x)})`); }, { timeout: 5000, every: 100 });
@@ -206,6 +242,24 @@ const GEOMETRY = `(() => {
             send({ type: 'chat', id: 990, user_id: 51, username: 'alex', display_name: 'Alex', message: 'after the replay', timestamp: new Date().toISOString(), stream_id: state.live });
             await h.eventually(async () => assert.ok(await p.evaluate("document.body.innerText.includes('after the replay')")), { timeout: 5000, every: 100 });
             assert.deepStrictEqual((await facts()).dividers.map((d) => d.text), both, 'two restarts stay two');
+            // A divider only this page drew stays through a redraw when the history's one of its kind is an hour older.
+            state.events.unshift({ type: 'stream-event', id: 'ev-old', kind: 'reconnect', gap_s: 9, timestamp: new Date(Date.now() - 3600 * 1000).toISOString() });
+            await p.evaluate("addChatDivider('restarted', { at: Date.now() - 10 * 60 * 1000 })");
+            await p.evaluate('hydrateActiveChatHistory(chatStreamId)');
+            const four = [...both, 'Stream restarted', 'Stream restarted, 9 s'].sort();
+            await h.eventually(async () => assert.deepStrictEqual((await facts()).dividers.map((d) => d.text).sort(), four, "an hour-old restart in the history does not take the page's own"), { timeout: 5000, every: 100 });
+            // A restart while the history is on its way: one line, not the live one put back beside the history's.
+            let release = null;
+            state.gate = new Promise((ok) => { release = ok; });
+            const asked = state.asks;
+            await p.evaluate('(window.__hydrate = hydrateActiveChatHistory(chatStreamId), 0)');
+            await h.eventually(async () => assert.ok(state.asks > asked, 'the history is asked for'), { timeout: 5000, every: 20 });
+            send({ type: 'stream-event', id: 'ev-77', kind: 'reconnect', gap_s: 77, timestamp: new Date().toISOString() });
+            await h.eventually(async () => assert.ok((await facts()).dividers.some((d) => d.text === 'Stream restarted, 77 s'), 'the live restart shows at once'), { timeout: 5000, every: 50 });
+            state.gate = null;
+            release();
+            await p.evaluate('window.__hydrate.then(() => 0)');
+            assert.deepStrictEqual((await facts()).dividers.map((d) => d.text).sort(), [...four, 'Stream restarted, 77 s'].sort(), 'the restart is one line after the history comes');
             await shot('popout-after');
             // The same rows in light: theme tokens only.
             if (process.env.OV_SHOTS) {
