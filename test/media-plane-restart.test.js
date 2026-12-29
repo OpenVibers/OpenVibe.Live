@@ -287,6 +287,33 @@ async function broadcastUnderThePlane() {
         producer.emit('transportclose');   // what the plane sends for the producer of a transport that closed
         assert.deepEqual(removed, ['p1'], 'a taken-back studio that goes away tells the viewers its source is gone');
 
+        // Another attach where nobody comes back: the time limit lets go of everything kept for them, the room too.
+        removed.length = 0;
+        const router2 = obj('router', 'r2', null, { roomId: 'stream-7' });
+        const studio2 = obj('transport', 'ts2', 'r2', { peerId: 'sfu-peer-5', broadcast: { role: 'studio', keyHash: hash(keys.studio) } });
+        const viewer2 = obj('transport', 'tv2', 'r2', { peerId: 'peer-6', broadcast: { role: 'viewer', keyHash: hash(keys.viewer) } });
+        const producer2 = obj('producer', 'p2', 'ts2', {}, { kind: 'video' });
+        const consumer2 = obj('consumer', 'c2', 'tv2', {}, { kind: 'video', producerId: 'p2' });
+        // And a room whose studio's transport dies in the plane during the wait (its DTLS went with the old page).
+        const router3 = obj('router', 'r3', null, { roomId: 'stream-8' });
+        const studio3 = obj('transport', 'ts3', 'r3', { peerId: 'sfu-peer-7', broadcast: { role: 'studio', keyHash: hash(keys.studio) } });
+        const producer3 = obj('producer', 'p3', 'ts3', {}, { kind: 'audio' });
+        // The plane tells the producer first, then that its transport is gone (no close call from Live).
+        const planeCloses = (t, p) => { p.closed = true; p.emit('transportclose'); t.closed = true; t.observer.emit('close'); };
+        process.env.LIVE_MEDIA_PLANE_CLAIM_MS = '300';
+        await sfu._adoptPlane([router2, studio2, viewer2, router3, studio3, producer2, consumer2, producer3]);
+        const room2 = sfu.rooms.get('stream-7');
+        assert.ok(room2 && sfu.rooms.has('stream-8'), 'both rooms are kept while their pages may come back');
+        planeCloses(studio3, producer3);
+        assert.deepEqual(removed, ['p3'], 'a held studio whose transport dies in the plane: its viewers learn the source is gone at once');
+        assert.ok(router3.closed && !sfu.rooms.has('stream-8'), 'and its room, now empty, closes');
+        await sleep(450);
+        assert.ok(studio2.closed && viewer2.closed, 'nobody came back: both transports are closed');
+        assert.deepEqual(removed, ['p3', 'p2'], 'the studio\'s viewers learn its source is gone');
+        assert.equal(room2.producers.size + room2.consumers.size + room2.transports.size, 0, 'no producer, consumer or transport is kept for them');
+        assert.ok(router2.closed && !sfu.rooms.has('stream-7'), 'the room left empty closes its router');
+        assert.equal(sfu._held.size, 0, 'nothing is held any more');
+        assert.equal(sfu.getViewerCount('stream-7'), 0);
     } finally {
         console.log = quiet;
         sfu.createTransport = create;

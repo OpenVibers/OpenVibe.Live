@@ -258,7 +258,9 @@ the plane. So the transports stay, and each page takes its own back after its so
   `sfu-transport-created` (`resumeKey`). The plane keeps only the hash.
 - **At the next Live's attach** each tagged transport, with its consumers or producers, waits under a peer id of its
   own (`_holdForClaim`). One nobody takes back in `LIVE_MEDIA_PLANE_CLAIM_MS` (30 s by default) is closed: a viewer who
-  left during the restart, or a studio that closed. For a studio that is also "the source is gone" for its viewers.
+  left during the restart, or a studio that closed. One the plane closes during the wait is let go at once. Either way
+  its producers and consumers leave the room, a studio's viewers hear "the source is gone", and a room left with
+  nothing in it closes its router (`_releaseHeld`).
 - **The take-back.** On the new socket's `welcome`, a player whose transport is still `connected` sends
   `sfu-viewer-resume {transportId, key}`, and the studio sends `sfu-resume {transportId, key}`
   (`stream-player.js` `_takeBackSfuViewer`, `broadcast.js` `_sfuTakeBackOnReconnect`). Live gives the transport back

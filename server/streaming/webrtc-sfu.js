@@ -102,6 +102,7 @@ class WebRTCSFU extends EventEmitter {
             this.ready = false;
             this.worker = null;
             this.rooms.clear();
+            this._dropHeld();   // what the plane still holds is unknown until the next attach lists it
             setTimeout(() => this._attachPlane(), 500).unref();
         });
         this.worker = plane;
@@ -137,7 +138,11 @@ class WebRTCSFU extends EventEmitter {
                     if (o.appData.recording) recordings.push(carried); else restreams.set(o.id, carried);
                     continue;
                 }
-                if (room && o.appData.broadcast) { byTransport.set(o.id, { room, peerId: this._holdForClaim(room, o) }); continue; }
+                if (room && o.appData.broadcast) {
+                    const peerId = this._holdForClaim(room, o);
+                    byTransport.set(o.id, { room, peerId, held: this._held.get(o.id) });
+                    continue;
+                }
                 if (!room || !(o.appData.whip || o.appData.whep)) { o.close(); continue; }
                 room.transports.set(`${o.appData.peerId}-${o.id}`, o);
                 byTransport.set(o.id, { room, peerId: o.appData.peerId });
@@ -153,6 +158,7 @@ class WebRTCSFU extends EventEmitter {
                 }
                 const list = o._t === 'producer' ? at.room.producers : at.room.consumers;
                 list.set(o.id, { [o._t]: o, peerId: at.peerId, transportId: o._parent });
+                if (o._t === 'producer' && at.held) at.held.producers.push(o);
                 o.on('transportclose', () => list.delete(o.id));
                 if (o._t === 'consumer') o.on('producerclose', () => list.delete(o.id));
             }
@@ -177,25 +183,48 @@ class WebRTCSFU extends EventEmitter {
         return { key, appData: { broadcast: { role, keyHash: crypto.createHash('sha256').update(key).digest('hex') } } };
     }
 
-    /** At the attach: a tagged /ws/broadcast transport waits for its page under a peer id of its own; unclaimed, it closes. */
+    /**
+     * At the attach: a tagged /ws/broadcast transport waits for its page under a peer id of its own. Unclaimed in
+     * LIVE_MEDIA_PLANE_CLAIM_MS, or gone in the plane meanwhile, it is let go with all that was kept for it (_releaseHeld).
+     */
     _holdForClaim(room, transport) {
         const peerId = `${transport.appData.broadcast.role === 'studio' ? 'sfu-' : ''}held-${transport.id}`;
         room.transports.set(`${peerId}-${transport.id}`, transport);
         const limitMs = Math.max(1, Number(process.env.LIVE_MEDIA_PLANE_CLAIM_MS) || 30000);
-        const timer = setTimeout(() => {
-            if (this._held.get(transport.id)?.transport !== transport) return;
-            this._held.delete(transport.id);
-            if (room.transports.get(`${peerId}-${transport.id}`) === transport) room.transports.delete(`${peerId}-${transport.id}`);
-            if (transport.closed) return;   // gone already (its room closed, or the plane closed it)
-            console.log(`[WebRTC] media plane: ${transport.appData.broadcast.role} transport ${transport.id} not taken back in ${limitMs} ms, closed`);
-            const gone = [...room.producers.values()].filter((e) => e.transportId === transport.id).map((e) => e.producer);
-            transport.close();
-            // A studio that never came back: its viewers learn the source is gone (broadcast-server 'producer-removed').
-            for (const p of gone) { room.producers.delete(p.id); this.emit('producer-removed', { roomId: room.router.appData.roomId, producerId: p.id, kind: p.kind }); }
-        }, limitMs);
-        if (timer.unref) timer.unref();
-        this._held.set(transport.id, { room, roomId: room.router.appData.roomId, transport, peerId, timer });
+        const held = { room, roomId: room.router.appData.roomId, transport, peerId, producers: [], limitMs };
+        held.timer = setTimeout(() => this._releaseHeld(held), limitMs);
+        if (held.timer.unref) held.timer.unref();
+        // A held transport the plane closes on its own (its DTLS died during the restart): let go of it now, not later.
+        if (transport.observer) transport.observer.once('close', () => this._releaseHeld(held));
+        this._held.set(transport.id, held);
         return peerId;
+    }
+
+    /**
+     * A held transport nobody took back: it closes, and so does everything kept for it here. Its producers and
+     * consumers leave the room (a studio's viewers learn the source is gone: broadcast-server 'producer-removed'), and
+     * a room left with no transport closes its router, as at the attach.
+     */
+    _releaseHeld(held) {
+        if (!this._held || this._held.get(held.transport.id) !== held) return;   // taken back, or a later attach
+        clearTimeout(held.timer);
+        this._held.delete(held.transport.id);
+        const { room, roomId, transport, peerId } = held;
+        const key = `${peerId}-${transport.id}`;
+        if (room.transports.get(key) === transport) room.transports.delete(key);
+        if (!transport.closed) {
+            console.log(`[WebRTC] media plane: ${transport.appData.broadcast.role} transport ${transport.id} not taken back in ${held.limitMs} ms, closed`);
+            transport.close();
+        }
+        for (const list of [room.producers, room.consumers]) {
+            for (const [id, entry] of list) if (entry.transportId === transport.id) list.delete(id);
+        }
+        for (const p of held.producers) this.emit('producer-removed', { roomId, producerId: p.id, kind: p.kind });
+        if (this.rooms.get(roomId) === room && !room.transports.size) {
+            room.router.close();
+            this.rooms.delete(roomId);
+            console.log(`[WebRTC] media plane: room ${roomId} closed (nothing left in it after the restart)`);
+        }
     }
 
     _dropHeld() {
