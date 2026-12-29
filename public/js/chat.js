@@ -610,6 +610,13 @@ function applyChatSettings() {
     document.documentElement.classList.toggle('chat-alt-bg', chatSettings.alternateBackground);
     // System messages
     document.documentElement.classList.toggle('chat-hide-system', !chatSettings.showSystemMessages);
+    // Lines hidden from viewers: an admin may keep them out of their own chat. A line that follows one gets its name back.
+    const heldOff = _heldOff();
+    if (document.documentElement.classList.contains('chat-hide-held') !== heldOff) {
+        document.documentElement.classList.toggle('chat-hide-held', heldOff);
+        document.querySelectorAll('.chat-rows').forEach((el) => _chatRowsPass(el));
+        if (_chatPinned) scrollChatToBottom();
+    }
     // Broadcast timeline cards (Task AA)
     document.documentElement.classList.toggle('chat-hide-stream-events', chatSettings.showStreamEvents === false);
     // Cross-slot chat visibility ("Show All Chats Under This Streamer")
@@ -628,6 +635,7 @@ function applyChatSettings() {
 }
 function syncSettingsPanelUI() {
     document.querySelectorAll('.chat-settings-panel').forEach(panel => {
+        panel.querySelectorAll('[data-admin-only]').forEach((el) => { el.hidden = !_chatIsAdmin(); });
         panel.querySelectorAll('[data-setting]').forEach(el => {
             const key = el.dataset.setting;
             if (key === 'friendlyGlobal') el.checked = _friendlyOn();
@@ -1044,6 +1052,7 @@ function renderFullscreenChatRecent() {
     _fullscreenChatRecent.slice(-(_fsPortrait() ? FULLSCREEN_CHAT_MAX_MESSAGES * 6 : FULLSCREEN_CHAT_MAX_MESSAGES)).forEach(entry => {
         const el = document.createElement('div');
         el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
+        if (entry.id != null) el.dataset.lineId = String(entry.id);
         el.innerHTML = entry.html;
         _applyKnownDecor(el);
         if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
@@ -1146,6 +1155,7 @@ function queueFullscreenChatEntry(entry) {
     if (!messages) return;
     const el = document.createElement('div');
     el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
+    if (entry.id != null) el.dataset.lineId = String(entry.id);
     el.innerHTML = entry.html;
     _applyKnownDecor(el);
     if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
@@ -1316,6 +1326,8 @@ function _chatPutBackNotice(container, n) {
         return;
     }
     const el = n.node;
+    // A restart line of an event the history brought too: one is enough.
+    if (el?.dataset?.streamEvId && container.querySelector(`.chat-divider[data-stream-ev-id="${CSS.escape(el.dataset.streamEvId)}"]`)) return;
     if (!el || el.classList.contains('chat-msg-deleted') || el.isConnected) return;
     const id = _chatId(el.dataset.msgId);
     if (id != null && _chatRowAlreadyRendered(container, id, el.dataset.chatScope || _chatActiveScope())) return;
@@ -3171,7 +3183,13 @@ function handleChatMessage(msg) {
         }
         case 'chat_held': {
             // Automod held these after all (red, for who moderates here), or somebody let them through (no longer red).
-            (Array.isArray(msg.ids) ? msg.ids : []).forEach((id) => document.querySelectorAll(`.chat-msg[data-msg-id="${Number(id)}"]`).forEach((el) => _chatMarkHeld(el, msg.why)));
+            (Array.isArray(msg.ids) ? msg.ids : []).forEach((id) => {
+                document.querySelectorAll(`.chat-msg[data-msg-id="${Number(id)}"]`).forEach((el) => _chatMarkHeld(el, msg.why));
+                const line = _heldForScreen.get(String(id));
+                if (msg.why) _chatScreenDrop([id]);
+                else if (line) { _heldForScreen.delete(String(id)); _chatScreenLine({ ...line, held: undefined }); }
+            });
+            document.querySelectorAll('.chat-rows').forEach((el) => _chatRowsPass(el));   // who stands with whom changed
             break;
         }
         case 'delete-messages': {
@@ -3522,6 +3540,23 @@ if (typeof document !== 'undefined') _chatLinkTerms(document);
 
 /* ── A message for who moderates the room (`held`) ── a red row with its reason and the two things to do with it. */
 const _HELD_WHY = { word: 'racist or hateful words', name: 'the name it was said under', sender: 'they kept trying' };
+const _chatIsAdmin = () => !!currentUser && (currentUser.role === 'admin' || currentUser.role === 'owner');
+/** An admin who turned them off in the chat's settings (chat-core.js showHeldMessages); for anybody else the switch means nothing. */
+const _heldOff = () => chatSettings.showHeldMessages === false && _chatIsAdmin();
+// The chat over a fullscreen picture is what viewers see: a held line comes there when somebody lets it through.
+const _heldForScreen = new Map();   // id -> the line, newest 50
+function _chatScreenLine(msg) {
+    if (!msg.held) { queueFullscreenChatEntry({ ...buildFullscreenChatEntry(msg), id: msg.id }); return; }
+    if (msg.id == null) return;
+    _heldForScreen.set(String(msg.id), msg);
+    if (_heldForScreen.size > 50) _heldForScreen.delete(_heldForScreen.keys().next().value);
+}
+function _chatScreenDrop(ids) {
+    const gone = new Set(ids.map(String));
+    for (const id of gone) _heldForScreen.delete(id);
+    _fullscreenChatRecent = _fullscreenChatRecent.filter((e) => !(e.id != null && gone.has(String(e.id))));
+    getFullscreenChatEls().messages?.querySelectorAll('[data-line-id]').forEach((el) => { if (gone.has(el.dataset.lineId)) el.remove(); });
+}
 function _chatMarkHeld(el, why) {
     if (!el) return;
     el.querySelector(':scope > .chat-held-bar')?.remove();
@@ -3987,7 +4022,7 @@ function addChatMessage(msg) {
 
     // Mirror message to floating chat widget (for non-chat pages)
     _fcwAddMessage(msg);
-    queueFullscreenChatEntry(buildFullscreenChatEntry(msg));
+    _chatScreenLine(msg);
 }
 
 /**
@@ -6523,6 +6558,7 @@ function _chatApplyClear(scope) {
 function removeMessagesFromDom(ids, scope = null) {
     if (!Array.isArray(ids) || !ids.length) return;
     const idSet = new Set(ids.map(_chatId).filter((id) => id != null));
+    _chatScreenDrop([...idSet]);
     // Local confirmed action can retire every copy. A socket only speaks for its own feed.
     for (const source of (scope ? [scope] : new Set(['global', _chatActiveScope()]))) {
         for (const id of idSet) _chatRememberDropped(id, source);
@@ -7332,7 +7368,9 @@ function _chatTailLast(container) {
 function _chatRowsPass(container) {
     if (!container || !container.isConnected || !container.classList.contains('chat-rows')) return;
     let prev = null;
+    const heldOff = _heldOff();
     for (const row of container.children) {
+        if (heldOff && row.classList.contains('chat-msg-held')) continue;   // not on screen: the lines around it stand together
         const who = row.dataset.author;
         let cont = false;
         if (who && prev && prev.dataset.author === who && !row.dataset.replyHead && (row.dataset.originSlot || '') === (prev.dataset.originSlot || '')
@@ -8276,6 +8314,10 @@ function buildSettingsPanelHTML() {
             <label class="csp-row">
                 <span>Show System Messages</span>
                 <input type="checkbox" data-setting="showSystemMessages" onchange="onChatSettingChange(this)">
+            </label>
+            <label class="csp-row" data-admin-only hidden title="Lines viewers do not see, in red with Show and Delete. Off keeps them out of your own chat; viewers never see them either way.">
+                <span>Show lines hidden from viewers</span>
+                <input type="checkbox" data-setting="showHeldMessages" onchange="onChatSettingChange(this)">
             </label>
             <label class="csp-row">
                 <span>Show stream events</span>
