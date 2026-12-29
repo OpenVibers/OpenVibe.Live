@@ -8,7 +8,7 @@
  *   equipped(subject)            { slot → alias } of what they wear (and `_badge`: a worn community badge's media id),
  *                                cached 30 s (chat and calls read it per message)
  *   equippedMany(subjects)       Map(subject → { slot → alias }), 100 people per read (OpenVibe.Chat's decor lookups)
- *   grant / revoke / equip       the writes, acting for the person with Live's own token
+ *   grant / revoke / equip       the writes (equipAlias: by alias, so a free voice needs no instance first), acting for the person with Live's own token
  *
  * The token is Live's client-credentials token for audience openvibe.inventory (Network's grants to `live`:
  * inventory.item.read, .list, .grant, .consume, inventory.equip.manage). A service acting for a person sends
@@ -192,7 +192,18 @@ async function equip(subject, kind, slot, instanceId) {
     return r;
 }
 
+/**
+ * Wear an item by its alias (inventory.equip-request@1's alias form): Inventory finds the person's instance, or gives
+ * them a free one (the free voices). An Inventory without that form answers as if nothing were owned.
+ */
+async function equipAlias(subject, kind, slot, alias) {
+    forget(subject);
+    const r = await call('PUT', '/me/equipped', { subject, body: { kind, slot, alias } });
+    forget(subject);
+    return r;
+}
+
 /** Tests only. */
 function reset() { tokens = null; catalogHit = null; equippedCache.clear(); equippedVersions.clear(); subjects.clear(); lastLog = null; }
 
-module.exports = { catalog, subjectOf, owned, equipped, equippedMany, grant, revoke, equip, forget, reset, InventoryUnavailable, AUDIENCE };
+module.exports = { catalog, subjectOf, owned, equipped, equippedMany, grant, revoke, equip, equipAlias, forget, reset, InventoryUnavailable, AUDIENCE };
