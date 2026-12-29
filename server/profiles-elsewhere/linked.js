@@ -16,7 +16,8 @@ async function linkedConnection(platform, userId, slotId) {
     if (!conn || Number(conn.user_id) !== Number(userId) || conn.platform !== platform) return null;
     const token = await oauth().getValidAccessToken(conn);
     if (!token) return null;
-    const out = { platform, id: conn.id, platform_user_id: String(conn.platform_user_id || ''), scope: String(conn.scope || ''), destination_id: dest.id };
+    // user_id: whose kept versions these are (index.js pageOf).
+    const out = { platform, id: conn.id, user_id: Number(conn.user_id), platform_user_id: String(conn.platform_user_id || ''), scope: String(conn.scope || ''), destination_id: dest.id };
     Object.defineProperty(out, 'token', { value: token, enumerable: false });
     return out;
 }

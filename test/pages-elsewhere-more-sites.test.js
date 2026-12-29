@@ -290,6 +290,17 @@ later();
 r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1, { description: 'Robots, every night' });
 assert.strictEqual(r.status, 200, JSON.stringify(r.json));
 assert.strictEqual(site.twitch.description, 'Robots, every night');
+// What stood there before is kept under the slot's owner, and comes back.
+r = await call('GET', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1);
+assert.strictEqual(r.json.versions.description, 1, 'one version is kept');
+later();
+r = await call('POST', `/api/streams/managed/${slotId}/elsewhere/twitch/take-back`, 1, { field: 'description' });
+assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+assert.notStrictEqual(site.twitch.description, 'Robots, every night', 'the description from before is back');
+later();
+r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1, { description: 'Robots, every night' });
+assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+later();
 r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/youtube`, 1, { description: 'Robots on YouTube' });
 assert.strictEqual(r.status, 200, JSON.stringify(r.json));
 assert.strictEqual(site.youtube.broadcasts.upcoming[0].snippet.description, 'Robots on YouTube');
