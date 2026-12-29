@@ -72,8 +72,12 @@ the overlay. Live's row stays until the shared one is up, so the first press is 
   the sound held back turns it on, and Live's "Tap for sound" is the only one. A press on the picture does what it does
   today (no click to pause, double tap to seek or double click to full screen).
 - **A JSMpeg canvas keeps Live's row**, and so does a shared release before 4.571.0 (it would wrap the picture).
+- **Fetched only when on:** the shared row's code is `public/js/stream-player-shared.js`, which `stream-player.js` asks
+  for only with the switch on. With it off, and in every embed and pop-out, it costs no byte.
+- **A phone held sideways with its chat open** (the picture 492 px wide at 878x321, 414 at 740x300): both rows leave
+  out the time live, as a narrow phone does, and wrap rather than run past the picture's edge.
 - **Waiting for the shared rewind bar:** the shared row's own time, speed and picture in picture are hidden; the
   `timeline` part (with `seek` and `playhead` for Live's parts) takes the bar's place next.
 
 `test/player-controls-walk-chrome.test.js` walks both: switch off and on, at 390, 878x321, 740x300 (a phone held
-sideways) and 1280 px, live, rewound, on a vertical stage and full screen.
+sideways, and both again with the chat open) and 1280 px, live, rewound, on a vertical stage and full screen.

@@ -54,8 +54,9 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
 
 // Shown only somewhere: the stats gauge and the time live step aside on a phone (player-controls-fit), the time behind live is
 // for a rewound viewer. The volume opens from the speaker (a hover; on a phone a tap pops it up, phone-volume) and the clock
-// shows under the pointer: both are walked below.
-const away = (sel, width, state) => (sel === '#btn-stats' && width <= 420) || (sel === '#uptime-badge' && width <= 480) || (sel === '#dvr-time-display' && state === 'live')
+// shows under the pointer: both are walked below. With the chat open beside the picture of a phone held sideways, the
+// time live steps aside too (not in full screen, which has the whole width).
+const away = (sel, width, state, chat) => (sel === '#btn-stats' && width <= 420) || (sel === '#uptime-badge' && (width <= 480 || chat)) || (sel === '#dvr-time-display' && state === 'live')
     || sel === '#volume-slider' || sel === '#dvr-preview';
 
 // Words, not presses: no 44 px floor, and a screen reader reads their text.
@@ -71,6 +72,7 @@ const files = {
     '/shared/ov-timeline.js': 'node_modules/openvibe-shared/ov-timeline.js',
     '/js/dvr-time.js': 'public/js/dvr-time.js',
     '/js/stream-player.js': 'public/js/stream-player.js',
+    '/js/stream-player-shared.js': 'public/js/stream-player-shared.js',
 };
 const SHARED = path.join(root, 'node_modules', 'openvibe-shared');
 const sharedAsked = [];
@@ -91,6 +93,7 @@ const server = http.createServer((req, res) => {
         return res.end(fs.readFileSync(path.join(SHARED, u.pathname.slice(8))));
     }
     if (files[u.pathname]) {
+        if (u.pathname === '/js/stream-player-shared.js') sharedAsked.push(u.pathname);   // the shared row's own file, likewise
         res.writeHead(200, { 'content-type': u.pathname.endsWith('.css') ? 'text/css' : 'application/javascript' });
         return res.end(fs.readFileSync(path.join(root, files[u.pathname])));
     }
@@ -163,14 +166,13 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
     const browser = await h.launch({ tmpDir: tmp, args: localChromeArgs });
     const LIVE = 1800;
     // A phone held sideways is a touch screen too (878x321, 740x300: the whole row, on the video), also with its chat open
-    // beside the picture (#2118: the picture 486 px wide; the shared row wraps rather than run past the edge, which Live's
-    // own row does there by 4 px).
-    const SIZES = [[390, 844], [878, 321], [740, 300], [1280, 900], [878, 321, 'chat']];
+    // beside the picture (#2118: the picture is 492 px wide at 878x321 and 414 at 740x300). There Live's own row ran 4 px
+    // past the picture's edge: both rows now leave out what a narrow phone leaves out, and wrap before they run over.
+    const SIZES = [[390, 844], [878, 321], [740, 300], [1280, 900], [878, 321, 'chat'], [740, 300, 'chat']];
     try {
         for (const asked of [false, true]) for (const [width, height, chat] of SIZES) {
             const touch = width < 600 || height < 500;
             const shared = asked && inPlace;
-            if (chat && !shared) continue;
             const W = `${width}x${height}${chat ? ' with the chat open' : ''}${shared ? ', shared row' : asked ? `, switch on with openvibe-shared ${sharedVersion} (no in-place bar)` : ''}`;
             const at = (r) => (shared ? r.shared : r.sel);
             const p = await h.openPage(browser, await browser.newContext(), { width, height });
@@ -247,7 +249,9 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                 if (state !== 'fullscreen') assert.strictEqual(m.below, before, `${L}: nothing below the player moved when the controls showed`);
                 for (const r of walked) {
                     const c = m.controls[at(r)];
-                    if (away(r.sel, width, state === 'rewound' ? state : 'live') || (shared && r.sel === '#volume-slider')) continue;
+                    const aside = !!chat && state !== 'fullscreen';
+                    if (aside && r.sel === '#uptime-badge') assert.ok(!c.shown, `${L}: the time live steps aside beside the chat`);
+                    if (away(r.sel, width, state === 'rewound' ? state : 'live', aside) || (shared && r.sel === '#volume-slider')) continue;
                     assert.ok(c.shown, `${L}: ${r.name} (${at(r)}) is there`);
                     assert.ok(c.left >= m.box.left - 1 && c.right <= m.box.right + 1 && c.top >= m.box.top - 1 && c.bottom <= m.box.bottom + 1,
                         `${L}: ${r.name} is on the video, not below it (${JSON.stringify(c)} in ${JSON.stringify(m.box)})`);
