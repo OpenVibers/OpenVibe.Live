@@ -24,7 +24,7 @@ const os = require('os');
 const config = require('../config');
 const restreamIssues = require('./restream-issues');
 const { timestamp, viewerCount, isCurrent, latestMeasurement } = require('./viewer-measurement');
-const { RemoteProcess } = require('../media-plane/client');
+const { RemoteProcess, opensslFfmpegPath } = require('../media-plane/client');
 
 const VIEWER_CACHE_MS = 180000;
 const YOUTUBE_POLL_MS = 300000;
@@ -45,25 +45,12 @@ const RAPID_CRASH_GIVEUP = 4;              // …this many rapid crashes in a ro
 const LIVE_ACK_TIMEOUT_MS = 20000;         // no progress at all in this long = the ingest never took our data
 const SRT_DEFAULT_LATENCY_MS = 120;        // SRT's own default; enough for a same-continent ingest
 
-/**
- * Path to a static FFmpeg binary built with OpenSSL (not GnuTLS).
- * GnuTLS has a known issue where long-running TLS sessions get "invalidated"
- * during rekeying against certain CDN servers (especially AWS CloudFront,
- * which Kick uses). Using an OpenSSL-based binary avoids this completely.
- * Falls back to system ffmpeg if the static binary doesn't exist.
+/*
+ * A static FFmpeg built with OpenSSL (not GnuTLS) is used for RTMPS: GnuTLS drops long-running TLS sessions at a rekey
+ * against some CDNs (AWS CloudFront, which Kick uses). opensslFfmpegPath() (media-plane/client.js) finds it, when a
+ * restream starts: RESTREAM_OPENSSL_FFMPEG, else <data dir>/bin/ffmpeg, else the checkout's bin/ffmpeg (a release folder
+ * holds no binaries, so in production only the data-dir copy is found). Without one, system ffmpeg.
  */
-const LEGACY_OPENSSL_FFMPEG_PATH = path.join(__dirname, '../../bin/ffmpeg');
-/**
- * The OpenSSL FFmpeg to use, found when a restream starts: RESTREAM_OPENSSL_FFMPEG, else <data dir>/bin/ffmpeg (shared
- * across releases), else the checkout's bin/ffmpeg. A release folder holds no binaries, so since the release layout
- * (2026-09-27) only the data-dir copy is found in production. Null when there is none (system ffmpeg, GnuTLS).
- */
-function opensslFfmpegPath() {
-    for (const p of [require('../paths').dir('RESTREAM_OPENSSL_FFMPEG', 'bin', 'ffmpeg'), LEGACY_OPENSSL_FFMPEG_PATH]) {
-        try { if (fs.statSync(p).isFile()) return p; } catch { /* next */ }
-    }
-    return null;
-}
 
 /**
  * Quality presets for restream encoding.
@@ -1262,7 +1249,8 @@ class RestreamManager extends EventEmitter {
         // needs to find it: never the destination's address or key.
         const state = session.webrtcState;
         const proc = state?.onPlane && require('./webrtc-sfu').worker?.spawn
-            ? require('./webrtc-sfu').worker.spawn({ bin: ffmpegBin, args: spawnArgs, sdp: state.sdp, appData: { restream: {
+            // The plane finds the program's path in its own settings: Live only says which one (RTMPS: the OpenSSL one).
+            ? require('./webrtc-sfu').worker.spawn({ program: isRtmps ? 'ffmpeg-openssl' : 'ffmpeg', args: spawnArgs, sdp: state.sdp, appData: { restream: {
                 streamId: session.streamId, destId: session.destId, platform: session.destination?.platform || null,
                 videoProducerId: state.videoProducerId, audioProducerId: state.audioProducerId, videoTransportId: state.videoTransportId,
                 audioTransportId: state.audioTransportId, hasAudio: !!state.hasAudio } } })
@@ -1422,7 +1410,7 @@ class RestreamManager extends EventEmitter {
             session.lastErrorRaw = require('../utils/redact').redactUrl(stderrBuf.split('\n').filter(Boolean).slice(-3).join(' | ')) || 'no output progress';
             session.lastError = `No response from the ingest within ${LIVE_ACK_TIMEOUT_MS / 1000}s — ${RestreamManager.friendlyFfmpegError(session.lastErrorRaw, session.destination?.platform)}`;
             console.warn(`[Restream] ${session.key}: ${session.lastError}`);
-            try { proc.kill('SIGTERM'); } catch { /* */ }
+            this._kill(proc);
         }, LIVE_ACK_TIMEOUT_MS).unref?.();
         if (adopted?.sending) confirmLive();
     }
@@ -1570,7 +1558,7 @@ class RestreamManager extends EventEmitter {
         if (session.process) {
             const old = session.process;
             try { old.stdin?.end(); } catch {}
-            try { old.kill('SIGTERM'); } catch {}
+            this._kill(old);
             await this._waitForExit(old);
             if (session.process === old) session.process = null;
         }
@@ -1668,16 +1656,20 @@ class RestreamManager extends EventEmitter {
         if (session.sourceTimer) { clearInterval(session.sourceTimer); session.sourceTimer = null; }
         if (session.dataTapCleanup) { session.dataTapCleanup(); session.dataTapCleanup = null; }
         if (session.process) {
-            // A media plane's run while the plane is not attached: stopped at the next attach (adoptPlaneRestreams).
-            if (session.process instanceof RemoteProcess && session.process.closed) this._planeStops.add(session.process.id);
             try { session.process.stdin?.end(); } catch {}
-            try { session.process.kill('SIGTERM'); } catch {}
+            this._kill(session.process);
             // Force kill after 5s if SIGTERM doesn't work
             const proc = session.process;
             setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 5000);
             session.process = null;
             session.replaced = proc;      // the next run waits for this one to be gone before it connects
         }
+    }
+
+    /** SIGTERM to a run. A media plane's run while the plane is not attached is stopped at the next attach (adoptPlaneRestreams). */
+    _kill(proc) {
+        if (proc instanceof RemoteProcess && proc.closed) this._planeStops.add(proc.id);
+        try { proc.kill('SIGTERM'); } catch { /* gone */ }
     }
 
     /**
@@ -2774,7 +2766,7 @@ class RestreamManager extends EventEmitter {
             this._startSourceCheck(session);
             seen.add(proc.id);
             console.log(`[Restream] ${key}: carried on by the media plane (FFmpeg ${proc.pid}, ${proc.state})`);
-            if (proc.state === 'ended') proc._exit(proc.exitCode, proc.signalCode);
+            proc.release();   // an end heard meanwhile, or one listed as ended, now reaches _runFFmpeg's listeners
         }
         for (const [id, { roomId }] of plains) if (!used.has(id)) webrtcSFU.closePlainConsumer(roomId, id);
         this._planeStops.clear();

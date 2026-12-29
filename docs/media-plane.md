@@ -22,16 +22,20 @@ WHEP, against both processes on one machine. Live is stopped (SIGTERM, like a de
   limit is 500 ms), in the one VOD it started in, and the recording is finished once, at the publisher's DELETE;
 - the restream goes on (step 3): a fake destination (an RTMP ingest that takes only its key) gets it from the same
   FFmpeg, with the same process id before and after, no gap over 500 ms and no second publisher. Exactly one FFmpeg
-  pushes to it afterwards, and none once the stream ends. While Live is down, the plane lists that FFmpeg as `sending`.
+  pushes to it afterwards, and none once the stream ends. While Live is down, the plane lists that FFmpeg as `sending`;
 - the browser studio and the site's player go on (step 4): a studio page sends a canvas over `/ws/broadcast` and a
   player page watches it, both with Live's own mediasoup-client. After the restart each takes its transport back with
   its key. The player's decoded frames and the studio's sent frames have no gap over 500 ms, the studio's connection
   never leaves `connected`, the producer and the consumer are the same, the viewer count is still 1, and the stream
   keeps its number, its start time and its one row. Before the pages come back, another socket asks for their
-  transports with a wrong key, with no key, and with the studio's key on a viewer socket: it gets nothing each time.
+  transports with a wrong key, with no key, and with the studio's key on a viewer socket: it gets nothing each time;
+- the RobotStreamer passthrough goes on (step 3b): a fake RobotStreamer (its API and a real mediasoup SFU behind protoo, on
+  127.0.0.1) gets the video from the same relay process, over its one socket and its one producer, with the longest gap
+  63 to 67 ms over two runs (the limit is 500 ms). While Live is down the plane lists exactly that relay, `live`, and the token is in
+  nothing the plane or Live printed, listed or answered.
 
 With the switch off, the same run shows today's behaviour: the picture and the recording stop for 7 to 14 s and the
-publisher loses its session, and the restream's FFmpeg ends with Live. The same file checks the recorder without processes: on a plane from before step 2 it
+publisher loses its session, the restream's FFmpeg ends with Live, and RobotStreamer loses the video. The same file checks the recorder without processes: on a plane from before step 2 it
 makes no Media VOD for a WebRTC stream; on a plane that carries plain RTP, Live's shutdown leaves the recording
 running and the next Live takes it back. It checks the restreams the same way (below).
 
@@ -40,6 +44,13 @@ installed. A real plane runs a real FFmpeg pushing to the fake destination. Live
 without a word. The FFmpeg goes on with the same pid (longest gap 35 to 38 ms over three runs), and the next Live
 finds it, sending. Live stops it and hears it end. One that ends while no Live is attached is listed with its exit code
 until Live closes it. The stream key is in nothing the plane prints or answers.
+
+`test/media-plane-rs-relay.test.js` needs mediasoup's worker but no browser: the test sends a VP8 source into a real
+plane, and the plane's relay sends it to the fake RobotStreamer. Live lets go and then vanishes: the same relay goes
+on (longest gap 25 ms), and the next Live finds it. While no Live is attached, RobotStreamer dropping the socket
+brings one new connection (today's rule, in the plane), a token handed again is used by that connection without
+dropping the session before it, and a refused token is retried with today's back-off. A relay process killed with
+SIGKILL is started again by the plane, while the plane and another stream's relay go on with no gap over 500 ms.
 
 ## What holds state today
 
@@ -54,6 +65,7 @@ All of it is inside the Live process:
 | Browser studio: send transport and producers | `broadcast-server.js` + the room | yes (the WebSocket too); on the plane, no since step 4 |
 | Recording: PlainRTP consumers sending to Media's ffmpeg on 127.0.0.1:12000-12199 | `recorder.js` `activeRecordings` | yes: Media's ffmpeg gets nothing, so the recording has a seam |
 | Restreams: an ffmpeg child per destination, fed by PlainRTP consumers | `restream-manager.js` | yes: the children are in Live's cgroup (WebRTC sources: no longer on a step-3 plane) |
+| RobotStreamer passthrough: plain consumers, a werift peer connection and a protoo socket to RobotStreamer's SFU | `rs-passthrough-relay.js` | yes: shutdown closes the socket, so RobotStreamer's viewers see the cut (no longer on a step-3b plane) |
 | Live thumbnails, AI frames, speech capture: short PlainRTP or direct consumers | `stills-to-media.js`, `ai/stream-audio.js` | yes |
 | The stream row (`streams.is_live`, heartbeat), agent stream state, curtains | PostgreSQL | no |
 | Chat | OpenVibe.Chat, its own process | no: a Live restart touches no chat socket |
@@ -69,7 +81,8 @@ publisher has five minutes to come back. What does not outlive a restart is the 
 - each object's `appData`, which is where Live writes what it needs to find the object again: the room id on a
   router, and the peer id on a transport. A WHIP transport also carries its session (stream, resource id, user,
   agent stream, ticket) and a WHEP transport its viewer session;
-- since step 3, the FFmpeg of each restream from a WebRTC source, with its plain consumers (below).
+- since step 3, the FFmpeg of each restream from a WebRTC source, with its plain consumers (below);
+- since step 3b, each RobotStreamer passthrough, in a process of its own (below).
 
 The plane knows nothing about streams, users or the database. It does what Live asks and remembers what Live wrote.
 
@@ -103,13 +116,15 @@ of the plane. The only additions:
   - The plane sends events as `{ev, id, …}`.
   - The methods are `make` (router, WebRTC or plain RTP transport, producer, consumer), `call` (an allowlist per
     object kind: nothing else on a mediasoup object can be reached), `tag` (add to an object's `appData`),
-    `state` (every object, parents first) and, since step 3, `spawn` (a restream's FFmpeg).
+    `state` (every object, parents first), since step 3 `spawn` (a restream's FFmpeg) and since step 3b `relay` (a
+    RobotStreamer passthrough).
   - The hello's answer says what the plane carries beyond WHIP and WHEP: `can: ['plain']` since step 2,
-    `can: ['plain', 'restream']` since step 3 and `can: ['plain', 'restream', 'broadcast']` since step 4. A plane
-    without `plain` is a step-1 plane, and Live asks it for no plain transport. A plane without `restream` runs no
-    FFmpeg: Live runs it itself, as before step 3. A plane without `broadcast` gets no tagged `/ws/broadcast`
-    transport: the studio and the player reconnect as today. The plane's journal line
-    `Live attached (protocol 1, can: …)` shows the list.
+    `can: ['plain', 'restream']` since step 3, `can: ['plain', 'restream', 'broadcast']` since step 4 and
+    `can: ['plain', 'restream', 'broadcast', 'rs-relay']` since step 3b. A plane without `plain` is a step-1 plane,
+    and Live asks it for no plain transport. A plane without `restream` runs no FFmpeg: Live runs it itself, as
+    before step 3. A plane without `broadcast` gets no tagged `/ws/broadcast` transport: the studio and the player
+    reconnect as today. A plane without `rs-relay` runs no passthrough: Live runs it, as before. The plane's
+    journal line `Live attached (protocol 1, can: …)` shows the list.
 - **One Live at a time.** A newer hello takes over and closes the older connection. During a restart that is the
   new Live taking over from the one draining. Events go to the attached Live only. While none is attached they are
   not kept: `state` says where everything stands.
@@ -131,6 +146,14 @@ WHEP viewers, so nobody notices. The new Live boots:
    and starts no second VOD.
 7. It rebuilds the restreams (`restreamManager.adoptPlaneRestreams`), so the boot's resume finds each one running
    and starts no second FFmpeg.
+8. It takes back the RobotStreamer passthroughs (`rsPassthroughRelay.adoptPlaneRelays`), so the boot's restore finds
+   each one running and starts no second relay.
+
+A process (an FFmpeg, a relay) from the plane's list is held until Live watches it: an end the plane reports while the
+next Live is still inside `_adoptPlane` is kept and given to Live's listeners then (`release()`), so the restart rules
+see it. Before, that end reached a stand-in nobody listened to, and the session stayed live on a dead FFmpeg until the
+stream ended (review of #2126). The list's stand-ins are built as the answer arrives, so an event right behind it on the
+wire is not lost either.
 
 The stream stays live in the database, so its page, its viewer count and its agent-stream state are as before. The
 publisher's PATCH and DELETE reach their session again. While Live is down (a second or two), a WHIP POST gets
@@ -215,14 +238,19 @@ A restream from a WebRTC source (WHIP, the browser studio) is two plain RTP cons
 for Twitch, YouTube, Kick or a custom RTMP(S)/SRT address. On a plane whose hello says `restream`, both are in the plane:
 
 - **At the start** Live makes the consumers as before, each transport tagged `appData.restream` (stream, destination,
-  kind). It builds FFmpeg's arguments as before and asks the plane to `spawn` them. The SDP goes along as text: the
+  kind). It builds FFmpeg's arguments as before and asks the plane to `spawn` them, naming the program: `ffmpeg`, or
+  `ffmpeg-openssl` for RTMPS. The plane finds its path in its own settings (`ffmpeg` on its `PATH`; the OpenSSL one at
+  `RESTREAM_OPENSSL_FFMPEG`, else `<DATA_DIR>/bin/ffmpeg`, else system ffmpeg). No path from Live is ever run, not
+  even one that ends in `ffmpeg`. The SDP goes along as text: the
   plane writes it (mode 0600) in its own `/tmp`, at the place of `{sdp}` in the arguments, and removes it when
   FFmpeg ends. The process is tagged with what the next Live needs: stream, destination, platform, producers,
   transports and whether it has sound.
 - **While Live runs** it gets a stand-in shaped like a child process: the pid, FFmpeg's progress (the live signal)
   and stderr, the exit with its code or signal, and `kill()`. So the restream code is unchanged, and so are the restart
   rules after a real failure: an FFmpeg that fails is restarted with the same back-off, rapid-crash rule and circuit
-  breaker as today.
+  breaker as today. A kill Live asks for while the plane's socket is down (a stop, the acknowledgement timeout, a
+  restart's stop of the old run) is written down and sent at the next attach; before, only a stop was, so a run that
+  never acknowledged was never killed, and a restart could wait forever on an old run that kept pushing.
 - **The plane's list** gives each FFmpeg's pid, its state (`started`, `sending` from its first progress with a frame,
   `ended` with `exitCode` or `signalCode`), its start times and its tag. An ended one stays listed until Live closes it.
 - **At Live's shutdown** `restreamManager.stopAll()` leaves a run the plane carries alone (only Live's timers stop).
@@ -244,8 +272,48 @@ no other way to take an output address. Both tests check that the key is in noth
 A plane from before step 3 says no `restream`. Live then runs FFmpeg itself, on the plane's plain consumers, which it
 does not tag. Both close at a Live restart, as in step 2.
 
-Still missing with the switch on, until the next steps: the RobotStreamer passthrough, live thumbnails, AI frames and
-speech capture. They ask for direct or plain consumers that Live does not tag, so they close at a Live restart, as today.
+## The RobotStreamer passthrough (step 3b)
+
+The passthrough (`server/integrations/rs-passthrough-relay.js`) forwards the source's encoded RTP to RobotStreamer
+without a re-encode: plain consumers on our SFU, a werift peer connection, and a protoo socket to RobotStreamer's SFU.
+It is the restream the most used channel runs on, and RobotStreamer shows every restart of it to its viewers (a new
+SSRC blanks their player). On a plane whose hello says `rs-relay`, all of it is in the plane:
+
+- **Live asks for it** (`relay`: stream, robot, room and the token). The plane forks
+  `server/media-plane/rs-relay.js`, one process per relay, and runs Live's own relay code there. Its SFU is the
+  plane: the plane makes the plain consumers on its routers (they are the relay's own and not in the list), and sends
+  the room's producers to the relay whenever they change, so the relay picks and follows its source exactly as
+  `findProducerByKind` does in Live.
+- **Live hears its state and reasons**: every second the relay sends `status()` (live, restarting, failed, the last
+  error and restart reason, packets, audio), which the plane passes on and lists. The dashboard's status is that.
+- **Reconnects stay today's**, and run in the relay process, with or without a Live: a lost RobotStreamer socket, a
+  peer connection that fails and RobotStreamer refusing all go through `_scheduleRestart`, with the same back-off and
+  the same give-up after 12. Live keeps the one check that needs the database: every 5 s it looks at the stream row
+  and stops the relay once the stream has ended.
+- **A crash stays alone.** A relay that dies ends its own process only; the plane starts it again after 3 s (at most
+  5 times) and nothing else notices. If the plane goes away, each relay sees its IPC channel close and closes its
+  RobotStreamer socket at once.
+- **Live stops it** (`close`): the relay closes its RobotStreamer socket, so RobotStreamer ends the producers at once,
+  and exits.
+- **At Live's shutdown** `rsPassthroughRelay.stopAll()` leaves the plane's relays alone.
+- **At the next Live's attach** each relay is a session of Live again, so the boot's restore (which runs before the SFU
+  is up) finds it and starts no second one; a start that came in before the attach is that relay. One whose stream
+  ended, whose RobotStreamer setting was turned off, or that moved to another robot meanwhile, is stopped there. A
+  stop while the plane's socket was down is sent then. If the plane restarted, its relays are gone, and so are the
+  streams they belonged to.
+
+**The token.** It goes from Live to the plane over the local socket only, and from the plane to the relay over IPC
+only: never in argv or the env, a tag, the list, the hello, a log line or an error. The relay masks it out of every
+line it prints and every status it sends. After each attach Live hands the setting's current token again. The running
+session is not dropped for it: the next connection uses it, and a relay that gave up (a refused token, 12 failures)
+starts again with it (one that gave up keeps its failure until then, or until the streamer presses Retry). Both tests
+look for the token in everything the plane printed, listed and answered (a refusal whose text echoes the token
+included), and the restart test in Live's log.
+
+A plane from an older release (step 4 included) says no `rs-relay`, and the passthrough runs in Live as before.
+
+Still missing with the switch on, until the next steps: live thumbnails, AI frames and speech capture. They ask for
+direct or plain consumers that Live does not tag, so they close at a Live restart, as today.
 
 ## The site's player and the browser studio (step 4)
 
@@ -286,7 +354,7 @@ everything is as before: the transports die with Live and both pages build new o
 | 1. WHIP and WHEP | The plane's unit and Live's drop-in, the env lines, the pinned release (below) | `LIVE_MEDIA_PLANE=1`, Live restarted when nobody is live | Remove the line, Live restarted when nobody is live |
 | 2. The recorder | Nothing new: the plane binds no new port and only sends to 127.0.0.1:12000-12199, where Media listens. The pinned plane must be a release with step 2 (`can: plain` in its journal line `Live attached`), so the plane is moved to it when nobody streams (Upgrading the plane itself) | On with step 1, once the plane runs a step-2 release | As step 1. A plane left on a step-1 release keeps the recorder off |
 | 3. Restreams (Twitch, YouTube, Kick, custom; WebRTC sources) | The plane now runs FFmpeg, so the plane's unit needs what Live's had for it: `ffmpeg` on its `PATH` (`/usr/bin`), read and execute on the OpenSSL FFmpeg (`RESTREAM_OPENSSL_FFMPEG`, else `<DATA_DIR>/bin/ffmpeg`; the unit reads the same env file), and outbound connections to the platforms' ingests (the unit has no address filter). The encoding CPU and memory move from Live's cgroup to the plane's. No new port, no new env line. The pinned plane must be a step-3 release (`can: plain, restream` in its journal line `Live attached`), moved to when nobody streams | On with step 1, once the plane runs a step-3 release | As step 1. A plane left on a step-2 release keeps restreams in Live, as before |
-| 3b. RobotStreamer passthrough | Not built yet | | |
+| 3b. RobotStreamer passthrough | The plane now runs werift and connects to RobotStreamer, so its unit needs what Live's had: `werift` in the pinned release's `node_modules`, outbound HTTPS to `api.robotstreamer.com` and WSS to the SFU hosts RobotStreamer names (the unit has no address filter), and free UDP ports for the relay's local sockets and its werift ICE. No new env line. The pinned plane must be a step-3b release (`can: … rs-relay` in its journal line `Live attached`), moved to when nobody streams | On with step 1, once the plane runs a step-3b release | As step 1. A plane left on an older release keeps the passthrough in Live, as before |
 | 4. Site player and studio | Nothing new on the network. The pinned plane must be a step-4 release (`can: plain, restream, broadcast` in its journal line `Live attached`), moved to when nobody streams (Upgrading the plane itself). Optional: `LIVE_MEDIA_PLANE_CLAIM_MS` | On with step 1, once the plane runs a step-4 release | As step 1. A plane left on an older release tags nothing |
 | 5. Thumbnails, AI frames, speech | Not built yet | | |
 
@@ -381,9 +449,7 @@ journal says `media plane attached`.
    crash, and Live re-attaching. Behind `LIVE_MEDIA_PLANE`, off by default.
 2. **Done: the recorder in the plane**, so the VOD has no seam and there is no second VOD (above).
 3. **Done: restreams in the plane**, so Twitch, YouTube, Kick and custom destinations stay up (above).
-   **Next:** the RobotStreamer passthrough (`rs-passthrough-relay.js`). It is a direct consumer feeding a werift
-   peer connection and a protoo socket to RobotStreamer's SFU, all inside Live, so the plane would have to run that
-   relay itself.
+   **Done (3b): the RobotStreamer passthrough in the plane**, one process per relay (above).
 4. **Done: the site's own player and the browser studio** (above). Next for it: the studio's restart notice can say
    "reconnect quietly" when its transport was taken back, and the picture-in-picture, agent and camera-overlay
    players (`stream-pip.js`, `agent-player.js`, `broadcast-cam-pip.js`) can ask theirs back the same way.

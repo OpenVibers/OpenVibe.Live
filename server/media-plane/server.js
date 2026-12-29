@@ -16,21 +16,25 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, fork } = require('child_process');
 const mediasoup = require('mediasoup');
 const config = require('../config');
-const { PROTOCOL, planeSocket, planeSecret, SDP_ARG } = require('./client');
+const { PROTOCOL, planeSocket, planeSecret, SDP_ARG, PROGRAMS } = require('./client');
 const { redactUrl } = require('../utils/redact');
 
 const FIELDS = ['kind', 'type', 'paused', 'producerId', 'rtpParameters', 'rtpCapabilities',
     'iceParameters', 'iceCandidates', 'iceState', 'dtlsParameters', 'dtlsState', 'tuple', 'rtcpTuple', 'appData'];
 // What this plane carries beyond WHIP and WHEP (step 2: the recorder's plain RTP transports; step 3: the restreams'
-// ffmpeg; step 4: the site's player and the browser studio, whose transports Live tags and takes back after its start).
-// Live asks for no more.
-const CAN = ['plain', 'restream', 'broadcast'];
+// ffmpeg; step 4: the site's player and the browser studio, whose transports Live tags and takes back after its start;
+// step 3b: the RobotStreamer passthrough). Live asks for no more.
+const CAN = ['plain', 'restream', 'broadcast', 'rs-relay'];
 // A restream's ffmpeg, as the plane lists it. Its arguments hold the destination's address and key: never listed,
 // tagged or logged here (docs/media-plane.md, step 3).
 const PROCESS_FIELDS = ['pid', 'state', 'startedAt', 'sendingAt', 'exitCode', 'signalCode', 'appData'];
+// A RobotStreamer passthrough (step 3b), as listed: its status is rs-passthrough-relay.js status(), without the token.
+const RELAY_FIELDS = ['pid', 'state', 'startedAt', 'status', 'appData'];
+const RELAY_RESPAWN_MS = 3000;   // a relay process that died is started again after this, at most RELAY_RESPAWNS times
+const RELAY_RESPAWNS = 5;
 const SIGNALS = ['SIGTERM', 'SIGKILL', 'SIGINT'];
 // What Live may ask of each kind of object (nothing else is reachable from the socket).
 const CALLS = {
@@ -39,6 +43,7 @@ const CALLS = {
     producer: ['getStats', 'pause', 'resume', 'enableTraceEvent', 'close'],
     consumer: ['getStats', 'pause', 'resume', 'requestKeyFrame', 'close'],
     process: ['kill', 'close'],
+    relay: ['token', 'close'],
 };
 const MAKES = {
     createRouter: [null, 'router'], createWebRtcTransport: ['router', 'transport'], createPlainTransport: ['router', 'transport'],
@@ -54,15 +59,21 @@ const emit = (msg) => send(live, msg);
 
 function describe(o, t, parent) {
     const d = { t, parent, id: o.id };
-    for (const k of t === 'process' ? PROCESS_FIELDS : FIELDS) if (o[k] !== undefined) d[k] = o[k];
+    for (const k of { process: PROCESS_FIELDS, relay: RELAY_FIELDS }[t] || FIELDS) if (o[k] !== undefined) d[k] = o[k];
     return d;
 }
 
 function track(o, t, parent) {
     objects.set(o.id, { o, t, parent });
-    o.observer.once('close', () => { objects.delete(o.id); emit({ ev: 'close', id: o.id }); });
+    const roomId = t === 'producer' ? roomOf(parent) : null;
+    o.observer.once('close', () => {
+        objects.delete(o.id);
+        emit({ ev: 'close', id: o.id });
+        if (roomId) toRelays(roomId, { ev: 'producer-removed', producerId: o.id, kind: o.kind });
+    });
+    if (roomId) setImmediate(() => toRelays(roomId, { ev: 'producer-added', producerId: o.id, kind: o.kind, peerId: objects.get(parent)?.o.appData.peerId || null }));
     if (t === 'transport') {
-        o.on('icestatechange', (v) => emit({ ev: 'state', id: o.id, k: 'iceState', v }));
+        o.on('icestatechange', (v) => { emit({ ev: 'state', id: o.id, k: 'iceState', v }); toRelays(roomOf(o.id), null); });
         o.on('dtlsstatechange', (v) => {
             emit({ ev: 'state', id: o.id, k: 'dtlsState', v });
             if (v === 'failed' || v === 'closed') o.close();   // as webrtc-sfu.js does, with or without a Live attached
@@ -87,11 +98,14 @@ function track(o, t, parent) {
  * at ffmpeg's first progress with a frame or output time, and 'ended' with its exit code or signal; an ended one is
  * kept until Live closes it, so a Live that was down hears how it ended.
  */
-function spawnProcess({ id, bin, args, sdp, appData }) {
+function spawnProcess({ id, program, args, sdp, appData }) {
     if (!/^[0-9a-f-]{36}$/.test(String(id)) || objects.has(id)) throw new Error('a process needs a new id');
-    if (path.basename(String(bin)) !== 'ffmpeg' || !Array.isArray(args) || !args.every((a) => typeof a === 'string')) {
+    // Live names one of the known programs; the path is the plane's own (its PATH, RESTREAM_OPENSSL_FFMPEG, DATA_DIR).
+    if (!Object.hasOwn(PROGRAMS, String(program)) || !Array.isArray(args) || !args.every((a) => typeof a === 'string')) {
         throw new Error('the media plane runs ffmpeg only');
     }
+    const bin = PROGRAMS[program]();
+    if (program === 'ffmpeg-openssl' && bin === 'ffmpeg') console.warn('[MediaPlane] no OpenSSL FFmpeg here: system ffmpeg for an RTMPS restream');
     const file = typeof sdp === 'string' ? path.join(os.tmpdir(), `openvibe-plane-${id}.sdp`) : null;
     if (file) fs.writeFileSync(file, sdp, { mode: 0o600 });
     const child = spawn(bin, args.map((a) => (a === SDP_ARG && file ? file : a)), { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -136,6 +150,122 @@ function spawnProcess({ id, bin, args, sdp, appData }) {
     return describe(o, 'process', null);
 }
 
+/** The room (Live's roomId on a router) a transport or a producer's transport is in. */
+function roomOf(id) {
+    let entry = objects.get(id);
+    while (entry && entry.t !== 'router') entry = objects.get(entry.parent);
+    return entry ? entry.o.appData.roomId : null;
+}
+
+/**
+ * Tell every relay in a room what changed (`ev`, or nothing), with the room's producers first: the relay picks its
+ * source from them as webrtc-sfu.js findProducerByKind does in Live.
+ */
+function toRelays(roomId, ev) {
+    const relays = [...objects.values()].filter((e) => e.t === 'relay' && e.o.roomId === roomId && e.o.child);
+    if (!roomId || !relays.length) return;
+    const producers = [...objects.values()].filter((e) => e.t === 'producer' && roomOf(e.parent) === roomId).map(({ o, parent }) => {
+        const transport = objects.get(parent).o;
+        return { id: o.id, kind: o.kind, transportId: transport.id, peerId: transport.appData.peerId || null, iceState: transport.iceState };
+    });
+    for (const { o } of relays) {
+        o.child.send({ room: producers, roomId });
+        if (ev) o.child.send({ ev: { ...ev, roomId } });
+    }
+}
+
+/** What a relay process asks of mediasoup: a plain consumer of a producer in its room, sent to its UDP port. */
+const RELAY_ASKS = {
+    async consume(o, { producerId, port }) {
+        const router = [...objects.values()].find((e) => e.t === 'router' && e.o.appData.roomId === o.roomId);
+        if (!router || !Number.isInteger(port)) throw new Error(`Room ${o.roomId} not found`);
+        const transport = await router.o.createPlainTransport({ listenIp: { ip: '127.0.0.1' }, rtcpMux: false, comedia: false });
+        o.plains.set(transport.id, transport);
+        transport.observer.once('close', () => o.plains.delete(transport.id));
+        await transport.connect({ ip: '127.0.0.1', port, rtcpPort: port + 1 });
+        const consumer = await transport.consume({ producerId, rtpCapabilities: router.o.rtpCapabilities });
+        if (!o.child) { transport.close(); throw new Error('the relay ended'); }
+        o.consumers.set(consumer.id, consumer);
+        consumer.on('producerclose', () => transport.close());
+        consumer.observer.once('close', () => {
+            o.consumers.delete(consumer.id);
+            if (o.child) o.child.send({ ev: { ev: 'consumer-closed', consumerId: consumer.id } });
+        });
+        if (consumer.kind === 'video') for (const ms of [0, 500, 1500, 3000]) setTimeout(() => consumer.requestKeyFrame().catch(() => {}), ms);
+        const codec = consumer.rtpParameters.codecs[0];
+        return { transportId: transport.id, consumerId: consumer.id, kind: consumer.kind, payloadType: codec.payloadType,
+            clockRate: codec.clockRate, mimeType: codec.mimeType, channels: codec.channels, codecParameters: codec.parameters,
+            ssrc: consumer.rtpParameters.encodings[0].ssrc, headerExtensions: consumer.rtpParameters.headerExtensions || [] };
+    },
+    close(o, { transportId }) { const t = o.plains.get(transportId); if (t) t.close(); return null; },
+    async key(o, { consumerId }) { const c = o.consumers.get(consumerId); if (c && c.kind === 'video') await c.requestKeyFrame(); return null; },
+};
+
+/**
+ * Step 3b: one RobotStreamer passthrough (rs-passthrough-relay.js: its plain consumers here, its werift peer connection
+ * and its socket to RobotStreamer's SFU in its own process, rs-relay.js), so a crash of it takes neither the plane nor
+ * anybody else's stream down. It reconnects to RobotStreamer by today's rules on its own, with or without a Live. One
+ * that dies is started again. The token is kept here and sent to it over IPC only: never in argv, a tag, the list,
+ * a log line or an error.
+ */
+function startRelay({ id, streamId, robotId, roomId, token }) {
+    if (!/^[0-9a-f-]{36}$/.test(String(id)) || objects.has(id)) throw new Error('a relay needs a new id');
+    if (!roomId || typeof token !== 'string' || !token) throw new Error('a relay needs a room and a token');
+    const o = Object.assign(new EventEmitter(), { id, roomId: String(roomId), pid: null, state: 'started', startedAt: Date.now(), status: null,
+        child: null, plains: new Map(), consumers: new Map(), respawns: 0, closing: false, appData: { rsRelay: { streamId: Number(streamId), robotId: String(robotId) } } });
+    let secret = token;
+    const launch = () => {
+        const child = fork(path.join(__dirname, 'rs-relay.js'), [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+        Object.assign(o, { child, pid: child.pid, state: 'started' });
+        console.log(`[MediaPlane] RobotStreamer relay ${child.pid} started (stream ${o.appData.rsRelay.streamId})`);
+        toRelays(o.roomId, null);   // the room's producers first: the relay picks its source from them at its start
+        child.send({ start: { streamId: o.appData.rsRelay.streamId, robotId: o.appData.rsRelay.robotId, token: secret } });
+        child.on('message', (msg) => {
+            if (msg && msg.status !== undefined) {
+                o.status = msg.status;
+                if (msg.status && msg.status.state === 'live') o.state = 'sending';
+                return emit({ ev: 'state', id, k: 'relay', v: o.status });
+            }
+            const ask = msg && RELAY_ASKS[msg.m];
+            if (!ask) return;
+            Promise.resolve().then(() => ask(o, msg.a || {}))
+                .then((r) => child.connected && child.send({ n: msg.n, r }), (err) => child.connected && child.send({ n: msg.n, e: String(err.message || err) }));
+        });
+        child.on('error', () => { /* its exit follows */ });
+        child.on('exit', (code, signal) => {
+            if (o.child !== child) return;
+            o.child = null;
+            for (const t of o.plains.values()) t.close();
+            console.log(`[MediaPlane] RobotStreamer relay ${child.pid} ended (${signal || `code ${code}`})`);
+            if (!o.closing && o.respawns++ < RELAY_RESPAWNS) {
+                o.state = 'restarting';
+                o.status = { ...(o.status || {}), state: 'restarting', last_error: `the relay process ended (${signal || `code ${code}`})` };
+                emit({ ev: 'state', id, k: 'relay', v: o.status });
+                return void setTimeout(() => { if (!o.closing) launch(); }, RELAY_RESPAWN_MS).unref();
+            }
+            Object.assign(o, { state: 'ended', exitCode: code, signalCode: signal });
+            objects.delete(id);
+            emit({ ev: 'exit', id, code, signal: signal || null, error: null });
+        });
+    };
+    // Live hands the token again after its attach: the running session keeps going, its next connect uses it.
+    // `retry`: the streamer pressed Retry on one that gave up.
+    o.token = (next, retry) => {
+        if (typeof next === 'string' && next) { secret = next; if (o.child) o.child.send({ token: next, retry: retry === true }); }
+        return null;
+    };
+    o.close = () => {
+        o.closing = true;
+        if (!o.child) return void objects.delete(id);
+        const child = o.child;
+        child.send({ stop: true });   // it closes its RobotStreamer socket (RS ends the producers at once) and exits
+        setTimeout(() => { if (o.child === child) child.kill('SIGKILL'); }, 3000).unref();
+    };
+    objects.set(id, { o, t: 'relay', parent: null });
+    launch();
+    return describe(o, 'relay', null);
+}
+
 function held(id, t) {
     const entry = objects.get(id);
     if (!entry || entry.t !== t) throw new Error(`the media plane holds no ${t} ${id}`);
@@ -166,6 +296,7 @@ const METHODS = {
     },
     state() { return [...objects.values()].map(({ o, t, parent }) => describe(o, t, parent)); },
     spawn: spawnProcess,
+    relay: startRelay,
 };
 
 function sameSecret(given, secret) {
@@ -222,7 +353,7 @@ async function main() {
     console.log(`[MediaPlane] mediasoup worker ${worker.pid} ready on ${file} (RTP ${config.mediasoup.minPort}-${config.mediasoup.maxPort})`);
     const stop = (signal) => {
         console.log(`[MediaPlane] ${signal}: closing ${objects.size} object(s)`);
-        for (const { o, t } of objects.values()) if (t === 'process') o.kill('SIGTERM');
+        for (const { o, t } of objects.values()) if (t === 'process') o.kill('SIGTERM'); else if (t === 'relay') o.close();
         server.close();
         try { fs.unlinkSync(file); } catch { /* gone */ }
         worker.close();
