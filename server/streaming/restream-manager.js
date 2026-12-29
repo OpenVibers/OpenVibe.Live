@@ -896,7 +896,7 @@ class RestreamManager extends EventEmitter {
         let videoConsumer, audioConsumer;
         // A media plane that runs restreams (docs/media-plane.md, step 3) keeps these consumers and the FFmpeg through a
         // Live restart: each transport says whose it is, so the next Live finds it (adoptPlaneRestreams).
-        const onPlane = this._planeRestreams();
+        const onPlane = this._planeRestreams(roomId);
         const carry = (kind) => (onPlane ? { appData: { restream: { streamId: session.streamId, destId: session.destId, kind } } } : undefined);
         const closeConsumers = () => {
             if (videoConsumer) webrtcSFU.closePlainConsumer(roomId, videoConsumer.transportId);
@@ -1004,9 +1004,9 @@ class RestreamManager extends EventEmitter {
     }
 
     /** Does the media plane attached now run restreams (step 3), so a WebRTC restream's FFmpeg outlives Live? */
-    _planeRestreams() {
-        const worker = require('./webrtc-sfu').worker;
-        return !!(worker && worker.attached && Array.isArray(worker.can) && worker.can.includes('restream') && typeof worker.spawn === 'function');
+    _planeRestreams(roomId) {
+        const sfu = require('./webrtc-sfu'), worker = sfu.worker;
+        return !sfu.onLocal?.(roomId) && !!(worker && worker.attached && Array.isArray(worker.can) && worker.can.includes('restream') && typeof worker.spawn === 'function');
     }
 
     /**

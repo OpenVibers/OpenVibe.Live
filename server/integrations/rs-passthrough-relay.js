@@ -386,10 +386,10 @@ class RsPassthroughRelay {
      * The media plane that runs the passthrough (docs/media-plane.md, step 3b), once Live has taken back what it holds;
      * null: the relay runs in this process, as before (switch off, a plane without 'rs-relay', or inside the plane).
      */
-    _plane() {
+    _plane(roomId) {
         if (this._sfu || !mediaPlane.enabled()) return null;
         const sfu = this.sfu(), w = sfu.worker;
-        return sfu.ready && w && w.attached && Array.isArray(w.can) && w.can.includes('rs-relay') && typeof w.relay === 'function' ? w : null;
+        return sfu.ready && !sfu.onLocal?.(roomId) && w && w.attached && Array.isArray(w.can) && w.can.includes('rs-relay') && typeof w.relay === 'function' ? w : null;
     }
 
     _newSession(stream, integration) {
@@ -555,7 +555,7 @@ class RsPassthroughRelay {
     /** Run (or re-run) the passthrough for an existing session record. */
     _launch(session) {
         if (this._waitForAnswer(session)) return;
-        const plane = this._plane();
+        const plane = this._plane(session.roomId);
         if (plane) return this._launchOnPlane(session, plane);
         session.state = 'starting'; session.startedAt = Date.now(); session.liveAt = 0; session.nextRestartAt = 0;
         session.stats = null; session.rs = null;

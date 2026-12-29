@@ -139,11 +139,13 @@ window.__debug = async () => {
 // Step 4: the browser studio and the site's player on /ws/broadcast, with Live's own mediasoup-client, as
 // public/js/broadcast.js and public/js/stream-player.js speak to it: the studio produces a canvas, the player consumes
 // it. A socket that closes opens again 300 ms later (while __b.hold it waits, so the test can try a wrong key first),
-// and on the new socket's welcome each asks its transport back with its key (sfu-resume, sfu-viewer-resume).
+// and on the new socket's welcome each asks its transport back with its key (sfu-resume, sfu-viewer-resume). When the
+// media plane dies under them (the rehearsal's third act), the studio produces again when the server says its transport
+// is gone (sfu-produce-request with gone), and the player watches again when its source is unavailable or moved.
 const BROADCAST_PAGE = `<!doctype html><meta charset="utf-8"><video id="v" muted autoplay playsinline></video><script type="module">
 import * as ms from '/ms.js';
 const Device = ms.Device || ms.default.Device;
-const b = window.__b = { hold: false, samples: [], log: [], studio: { answers: [] }, player: { answers: [] } };
+const b = window.__b = { hold: false, samples: [], log: [], studio: { answers: [], base: 0, last: 0, again: [] }, player: { answers: [], base: 0, last: 0, again: [] } };
 function socket(side, url, onWelcome) {
     const open = () => {
         const ws = new WebSocket(url);
@@ -154,6 +156,7 @@ function socket(side, url, onWelcome) {
             const at = side.waits.findIndex((w) => w.type === m.type);
             if (at >= 0) side.waits.splice(at, 1)[0].resolve(m);
             if (m.type === 'welcome') onWelcome(again).catch((err) => b.log.push(err.message));
+            else if (side.onMessage) side.onMessage(m);
         };
         ws.onclose = () => {
             if (side.ws !== ws) return;
@@ -176,6 +179,28 @@ window.__studio = async (base, streamId, token) => {
     setInterval(() => { ctx.fillStyle = 'hsl(' + (i * 11 % 360) + ',80%,50%)'; ctx.fillRect(0, 0, 160, 120); i++; }, 33);
     const track = canvas.captureStream(30).getVideoTracks()[0];
     const s = b.studio;
+    const produce = async () => {
+        const caps = ask(s, { type: 'sfu-get-capabilities' }, 'sfu-capabilities');
+        const made = ask(s, { type: 'sfu-create-transport' }, 'sfu-transport-created');
+        const device = new Device({ handlerName: 'Chrome111' });
+        await device.load({ routerRtpCapabilities: (await caps).rtpCapabilities });
+        const t = await made;
+        s.resume = t.resumeKey ? { transportId: t.id, key: t.resumeKey } : null;
+        if (s.transport) { s.base += s.last; s.last = 0; try { s.transport.close(); } catch {} }
+        const tr = s.transport = device.createSendTransport(transportOf(t));
+        s.states = [];
+        tr.on('connectionstatechange', (st) => s.states.push(st));
+        tr.on('connect', ({ dtlsParameters }, cb, eb) => { ask(s, { type: 'sfu-connect-transport', transportId: tr.id, dtlsParameters }, 'sfu-transport-connected').then(() => cb(), eb); });
+        tr.on('produce', ({ kind, rtpParameters }, cb, eb) => { ask(s, { type: 'sfu-produce', transportId: tr.id, kind, rtpParameters }, 'sfu-produced').then((m) => cb({ id: m.id }), eb); });
+        s.producer = await tr.produce({ track, stopTracks: false });   // as broadcast.js: the camera outlives a transport
+        return { producerId: s.producer.id, transportId: tr.id, resumable: !!s.resume };
+    };
+    // The plane died with its transport: produce again, on Live's own worker.
+    s.onMessage = (m) => {
+        if (m.type !== 'sfu-produce-request' || !m.gone || s.producing) return;
+        s.producing = true;
+        produce().then(() => s.again.push(performance.now()), (err) => b.log.push('produce again: ' + err.message)).finally(() => { s.producing = false; });
+    };
     return new Promise((resolve, reject) => {
         setTimeout(() => reject(new Error('the studio did not go live: ' + b.log.join('; '))), 20000);
         socket(s, base + '/ws/broadcast?role=broadcaster&streamId=' + streamId + '&token=' + token, async (again) => {
@@ -184,24 +209,35 @@ window.__studio = async (base, streamId, token) => {
                 s.answers.push((await ask(s, { type: 'sfu-resume', transportId: s.resume.transportId, key: s.resume.key }, 'sfu-resumed')).ok);
                 return;
             }
-            const caps = ask(s, { type: 'sfu-get-capabilities' }, 'sfu-capabilities');
-            const made = ask(s, { type: 'sfu-create-transport' }, 'sfu-transport-created');
-            const device = new Device({ handlerName: 'Chrome111' });
-            await device.load({ routerRtpCapabilities: (await caps).rtpCapabilities });
-            const t = await made;
-            s.resume = t.resumeKey ? { transportId: t.id, key: t.resumeKey } : null;
-            const tr = s.transport = device.createSendTransport(transportOf(t));
-            s.states = [];
-            tr.on('connectionstatechange', (st) => s.states.push(st));
-            tr.on('connect', ({ dtlsParameters }, cb, eb) => { ask(s, { type: 'sfu-connect-transport', transportId: tr.id, dtlsParameters }, 'sfu-transport-connected').then(() => cb(), eb); });
-            tr.on('produce', ({ kind, rtpParameters }, cb, eb) => { ask(s, { type: 'sfu-produce', transportId: tr.id, kind, rtpParameters }, 'sfu-produced').then((m) => cb({ id: m.id }), eb); });
-            s.producer = await tr.produce({ track });
-            resolve({ producerId: s.producer.id, transportId: tr.id, resumable: !!s.resume });
+            resolve(await produce());
         });
     });
 };
 window.__player = async (base, streamId) => {
     const p = b.player;
+    const watch = async () => {
+        let ready = null;
+        for (let i = 0; i < 15 && !ready; i++) ready = await ask(p, { type: 'watch' }, 'sfu-viewer-ready', 1500).catch(() => null);
+        if (!ready) throw new Error('no sfu-viewer-ready');
+        const device = new Device({ handlerName: 'Chrome111' });
+        await device.load({ routerRtpCapabilities: ready.rtpCapabilities });
+        const t = await ask(p, { type: 'sfu-viewer-create-transport' }, 'sfu-viewer-transport-created');
+        p.resume = t.resumeKey ? { transportId: t.id, key: t.resumeKey } : null;
+        if (p.transport) { p.base += p.last; p.last = 0; try { p.transport.close(); } catch {} }
+        const tr = p.transport = device.createRecvTransport(transportOf(t));
+        tr.on('connect', ({ dtlsParameters }, cb, eb) => { ask(p, { type: 'sfu-viewer-connect-transport', transportId: tr.id, dtlsParameters }, 'sfu-viewer-transport-connected').then(() => cb(), eb); });
+        const video = ready.producers.find((x) => x.kind === 'video');
+        const c = await ask(p, { type: 'sfu-viewer-consume', transportId: tr.id, producerId: video.id, rtpCapabilities: device.rtpCapabilities }, 'sfu-viewer-consumed');
+        p.consumer = await tr.consume({ id: c.id, producerId: c.producerId, kind: c.kind, rtpParameters: c.rtpParameters });
+        document.getElementById('v').srcObject = new MediaStream([p.consumer.track]);
+        return { consumerId: p.consumer.id, transportId: tr.id, resumable: !!p.resume };
+    };
+    // Its source went with the plane, or moved: watch again.
+    p.onMessage = (m) => {
+        if ((m.type !== 'sfu-source-unavailable' && m.type !== 'sfu-source-moved') || !p.consumer || p.watching) return;
+        p.watching = true;
+        watch().then(() => p.again.push(performance.now()), (err) => b.log.push('watch again: ' + err.message)).finally(() => { p.watching = false; });
+    };
     return new Promise((resolve, reject) => {
         setTimeout(() => reject(new Error('the player did not play: ' + b.log.join('; '))), 30000);
         socket(p, base + '/ws/broadcast?role=viewer&streamId=' + streamId, async (again) => {
@@ -210,28 +246,28 @@ window.__player = async (base, streamId) => {
                 p.answers.push((await ask(p, { type: 'sfu-viewer-resume', transportId: p.resume.transportId, key: p.resume.key }, 'sfu-viewer-resumed')).ok);
                 return;
             }
-            let ready = null;
-            for (let i = 0; i < 15 && !ready; i++) ready = await ask(p, { type: 'watch' }, 'sfu-viewer-ready', 1500).catch(() => null);
-            if (!ready) throw new Error('no sfu-viewer-ready');
-            const device = new Device({ handlerName: 'Chrome111' });
-            await device.load({ routerRtpCapabilities: ready.rtpCapabilities });
-            const t = await ask(p, { type: 'sfu-viewer-create-transport' }, 'sfu-viewer-transport-created');
-            p.resume = t.resumeKey ? { transportId: t.id, key: t.resumeKey } : null;
-            const tr = p.transport = device.createRecvTransport(transportOf(t));
-            tr.on('connect', ({ dtlsParameters }, cb, eb) => { ask(p, { type: 'sfu-viewer-connect-transport', transportId: tr.id, dtlsParameters }, 'sfu-viewer-transport-connected').then(() => cb(), eb); });
-            const video = ready.producers.find((x) => x.kind === 'video');
-            const c = await ask(p, { type: 'sfu-viewer-consume', transportId: tr.id, producerId: video.id, rtpCapabilities: device.rtpCapabilities }, 'sfu-viewer-consumed');
-            p.consumer = await tr.consume({ id: c.id, producerId: c.producerId, kind: c.kind, rtpParameters: c.rtpParameters });
-            document.getElementById('v').srcObject = new MediaStream([p.consumer.track]);
+            p.watching = true;
+            const first = await watch().finally(() => { p.watching = false; });
+            // Frames decoded and sent, counted on across a new consumer or producer.
             setInterval(async () => {
+                const c = p.consumer, sp = b.studio.producer;
                 let frames = 0, sent = 0;
-                for (const x of (await p.consumer.getStats()).values()) if (x.type === 'inbound-rtp') frames = x.framesDecoded || 0;
-                for (const x of (await b.studio.producer.getStats()).values()) if (x.type === 'outbound-rtp') sent = Math.max(sent, x.framesSent || x.framesEncoded || 0);
-                b.samples.push([performance.now(), frames, sent]);
+                try { for (const x of (await c.getStats()).values()) if (x.type === 'inbound-rtp') frames = x.framesDecoded || 0; } catch { /* closed */ }
+                try { for (const x of (await sp.getStats()).values()) if (x.type === 'outbound-rtp') sent = Math.max(sent, x.framesSent || x.framesEncoded || 0); } catch { /* closed */ }
+                if (c === p.consumer) p.last = Math.max(p.last, frames);
+                if (sp === b.studio.producer) b.studio.last = Math.max(b.studio.last, sent);
+                b.samples.push([performance.now(), p.base + p.last, b.studio.base + b.studio.last]);
             }, 40);
-            resolve({ consumerId: p.consumer.id, transportId: tr.id, resumable: !!p.resume });
+            resolve(first);
         });
     });
+};
+// The media server's ports a transport of the page uses (its remote ICE candidates).
+window.__ports = async (side) => {
+    const pc = b[side].transport && b[side].transport._handler && b[side].transport._handler._pc;
+    const out = [];
+    if (pc) for (const x of (await pc.getStats()).values()) if (x.type === 'remote-candidate') out.push(x.port);
+    return out;
 };
 window.__now = () => performance.now();
 // Since t0: the player's decoded frames and the studio's sent frames, each with its longest time without a new one.

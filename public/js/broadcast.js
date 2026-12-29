@@ -5911,6 +5911,17 @@ function _sfuProduceLost(streamId, why) {
     _sfuProduceRetries.set(streamId, r);
 }
 
+/**
+ * The server asks this page to produce (sfu-produce-request). With `gone` it no longer holds the page's send transport:
+ * the media plane that held it died (docs/media-plane.md). The page lets it go and produces again now, onto Live's own
+ * worker, as when it sees the transport fail itself; before, it answered "already producing" until its connection
+ * timed out, 15 to 20 s of no picture for its viewers.
+ */
+function _sfuProduceRequested(streamId, msg) {
+    if (msg.gone && _sfuProduceStates.has(streamId)) return _sfuProduceLost(streamId, 'gone on the server');
+    _handleSfuProduceRequest(streamId).catch((err) => console.warn('[SFU Produce] Failed:', err.message));
+}
+
 function _resolveSfuMessage(streamId, msg) {
     const pending = _sfuPendingMessages.get(streamId);
     if (!pending?.length) return;
@@ -6511,9 +6522,7 @@ async function handleSignalingMessage(streamId, msg, sourceWs = null) {
         case 'sfu-produce-request':
             // Server is asking us to produce our tracks into the Mediasoup SFU
             // so the restream manager can consume them via PlainRtpTransport
-            _handleSfuProduceRequest(streamId).catch(err => {
-                console.warn('[SFU Produce] Failed:', err.message);
-            });
+            _sfuProduceRequested(streamId, msg);
             break;
         case 'sfu-capabilities':
         case 'sfu-transport-created':

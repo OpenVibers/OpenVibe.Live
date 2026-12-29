@@ -5,8 +5,8 @@
  * production's database, any database it did not make, production's RTP range and ports in use, and a TMPDIR that is
  * relative or in the release or production, and leaves nothing; its guard lets TCP and UDP reach only the run's ports.
  * Where Chrome, ffmpeg and mediasoup's worker are: a rehearsal with two restarts (SIGTERM, SIGKILL) prints a table
- * whose nine parts are all OK and exits 0, keeps its logs with --keep-logs, and leaves no process and no directory
- * behind; one killed with SIGKILL in the middle leaves nothing behind either (its watchdog ends the rest).
+ * whose nine parts are all OK, then kills the plane and prints a second table whose nine parts all came back on Live's
+ * own worker, exits 0, keeps its logs with --keep-logs, and leaves no process and no directory behind; one killed with SIGKILL in the middle leaves nothing behind either (its watchdog ends the rest).
  */
 const assert = require('node:assert/strict');
 const dgram = require('node:dgram');
@@ -148,6 +148,10 @@ async function guardCheck() {
         assert.match(out, /secret: 64 random hex characters made now \(not shown\)/);
         assert.match(out, /restart 1\/2 {2}SIGTERM: .*\n.*restart 2\/2 {2}SIGKILL: /);
         for (const part of PARTS) assert.match(out, new RegExp(`^${part} +\\S+ +\\S+ +\\d+ ms +OK, under 500 ms$`, 'm'), `${part}: OK\n${out}`);
+        // The third act: the plane killed with everything running; each part back on Live's own worker, with its time away.
+        assert.match(out, /^plane +killed \(SIGKILL\) with everything running/m);
+        assert.match(out, /^back +.*media_plane away \(not_running\), streams \{"plane":0,"live":2\}$/m);
+        for (const part of PARTS) assert.match(out, new RegExp(`^${part} +\\d+ ms +Live's own worker +OK, back on Live's own worker$`, 'm'), `${part}: back\n${out}`);
         assert.match(out, /^every part is OK$/m);
         assert.deepEqual(await left(run), { processes: [], dirs: [] }, 'a rehearsal that ends leaves nothing behind');
         assert.deepEqual(fs.readdirSync(keep).filter((n) => /^(plane\.log|live-[012]\.log|rehearsal\.txt)$/.test(n)).sort(),

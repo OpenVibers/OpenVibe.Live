@@ -253,6 +253,18 @@ class BroadcastServer extends EventEmitter {
             if (m) this._onStudioSendTransportDown(parseInt(m[1], 10), peerId, transportId, iceState);
         });
 
+        // The media plane died with these streams (docs/media-plane.md): each studio produces again at once, on Live's own
+        // worker (`gone`: its send transport went with the plane; a page from before that ignores it is asked by the backoff).
+        webrtcSFU.on('plane-lost', ({ roomIds }) => {
+            for (const roomId of roomIds) {
+                const m = /^stream-(\d+)$/.exec(roomId);
+                if (!m) continue;
+                const bws = this.rooms.get(Number(m[1]))?.broadcaster;
+                if (bws && bws.readyState === WebSocket.OPEN && this.clients.get(bws)?.role === 'broadcaster') this.safeSend(bws, { type: 'sfu-produce-request', gone: true });
+                this._askStaleBroadcaster(Number(m[1]));
+            }
+        });
+
         // When a WHIP producer is removed (ICE timeout / DELETE), notify active SFU viewers
         // so they learn the source is gone and can wait cleanly instead of showing frozen video.
         webrtcSFU.on('producer-removed', ({ roomId, kind }) => {
@@ -1269,7 +1281,7 @@ class BroadcastServer extends EventEmitter {
         try {
             const roomId = `stream-${client.streamId}`;
             // On a media plane the transport outlives Live, and only this page's key takes it back (docs/media-plane.md).
-            const hold = webrtcSFU.holdTag('studio');
+            const hold = webrtcSFU.holdTag('studio', roomId);
             const transport = await webrtcSFU.createTransport(roomId, `sfu-${client.peerId}`, hold ? { appData: hold.appData } : {});
             const iceServers = this._getIceServers();
             console.log(`[Broadcast] SFU create transport for ${client.peerId} using ${iceServers.length} ICE server(s)`);
@@ -1776,7 +1788,7 @@ class BroadcastServer extends EventEmitter {
         client._sfuViewerCreating = pending;
 
         try {
-            const hold = webrtcSFU.holdTag('viewer');
+            const hold = webrtcSFU.holdTag('viewer', roomId);
             const transport = await webrtcSFU.createTransport(roomId, client.peerId, { viewerCurrent: current, ...(hold ? { appData: hold.appData } : {}) });
             if (!transport) return;
             // A disconnect/restart can run between the SFU registering the object and this continuation.
