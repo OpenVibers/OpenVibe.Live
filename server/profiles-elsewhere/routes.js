@@ -11,6 +11,8 @@
  *        row (its index) or button ([row, button]) it came from in the GET, whose other fields (sound …) it keeps
  *   POST /managed/:id/elsewhere/:site/take-back  { field, page_ref } → { changed, page }
  *   POST /managed/:id/elsewhere/:site/check      { field, value } → { problems }: the site's rules as you type (no call there)
+ *   GET  /managed/:id/elsewhere/robotstreamer/presses → { on, cooldown, commands: { <command>: { label, does, sound?, say? } } }
+ *   PUT  /managed/:id/elsewhere/robotstreamer/presses   the same → the same, or { error, problems } (400): what a press does
  *
  * :site is robotstreamer, twitch, youtube or kick. A refusal answers { error, problems | refused, retry_after } with
  * 400 (our check), 403 (not your slot; or needs_scope and relink_url: the link lacks that field's permission), 409,
@@ -48,6 +50,11 @@ function answer(req, res, work) {
 
 const who = (req) => ({ site: req.params.site, userId: req.user.id, slotId: req.params.id });
 const pageRefOf = (req) => (typeof req.body?.page_ref === 'string' && req.body.page_ref ? req.body.page_ref.slice(0, 300) : undefined);
+
+// What a press on a RobotStreamer button does on the stream (server/integrations/rs-presses.js).
+const presses = require('../integrations/rs-presses');
+router.get('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(req, res, presses.read(req.user.id, req.params.id)));
+router.put('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(req, res, presses.save(req.user.id, req.params.id, req.body)));
 
 router.get('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => answer(req, res, pages.read(who(req)).then((out) => (out.missing.length
     ? { ...out, relink_url: relink(req, [...new Set(out.missing.map((m) => m.scope))]) } : out))));

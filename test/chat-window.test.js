@@ -60,6 +60,17 @@ function page({ ends = false } = {}) {
     assert.ok(!p.mounts[0].o.keepRoom, 'a browser that keeps no sign-in in a frame gets Live\'s list, not a room to read only');
 }
 {
+    // A phone's keyboard: the window learns the height it leaves; a page zoomed by hand does not count as one.
+    const p = page(), said = [];
+    p.widget.style.setProperty = (k, v) => said.push([k, v]);
+    const v = p.root.visualViewport = { height: 321.4, scale: 1, addEventListener: (n, fn) => { v.on = fn; }, removeEventListener: (n, fn) => { if (v.on === fn) v.on = null; } };
+    p.chat.mount();
+    v.height = 150; v.on();
+    v.scale = 2; v.height = 75; v.on();
+    assert.deepStrictEqual(said, [['--fcw-vh', '321px'], ['--fcw-vh', '150px']]);
+    p.chat.unmount(); assert.strictEqual(v.on, null, 'nothing listens after the window is gone');
+}
+{
     const p = page({ ends: true });
     p.chat.mount();
     p.heard.message({ origin: 'https://openvibe.chat', source: p.frame.contentWindow, data: { type: 'ov-chat-navigate', href: 'https://openvibe.live/@maticus' } });

@@ -238,6 +238,46 @@ and offers nothing to save.
 Links in the description cannot hold an `@`: `https://openvibe.live/to/<name>` is a 302 to `/@<name>` (404 for a name
 that is nobody's; a bare `/<name>` stays 404).
 
+### What a press does
+
+A visitor's press on one of your robot's buttons reaches your RobotStreamer control socket (measured 12-28: `{ user,
+user_id, command, key_position, robot_id }`, first `down` then `up`). In the **Buttons** tab, **Presses on your
+stream** has a switch, off to begin with, and the seconds before the same button works again (0 to 600); each button
+has **What it does on your stream**:
+
+- **Nothing here** (the start).
+- **Play one of your sounds**: a channel sound by its `!command` (the box suggests your sounds); Chat plays it, as a
+  `!sound` from a RobotStreamer chatter.
+- **Read out a line you write**: up to 200 characters, read aloud by Chat's speech as your own line.
+- **Show "NAME pressed LABEL" on your overlay**: the overlay alert feed's `element` moment.
+- **Say "NAME pressed LABEL" in chat**: a system line in your chat (not kept, not read out).
+
+`server/integrations/rs-presses.js` does it. While a slot with a RobotStreamer connection is live and the switch is on,
+Live keeps one socket per robot to `control_service` (`wss://host:port/echo`, first message `{ type: 'connect', token,
+robot_id, owner_id, sub_type: 'connect-broadcasting' }`, `RS_PING` lines ignored). A socket that drops is opened again
+after 2, 4, 8 … seconds (at most 60; back to 2 after one that stayed up 30 s). It closes when the stream ends and when
+you turn the switch off; saving the switch on while you are live opens it at once. A restore drill (`LIVE_DRILL`) never
+opens one.
+
+What a press may do, and nothing more:
+
+- Only a command you mapped, on `down` only (never `up`), from your own robot. Any other command, as a stranger can
+  send any, does nothing and counts for nothing.
+- One press in 5 seconds a person (by RobotStreamer id, or by name for an anonymous visitor), one in a second a robot,
+  and your own wait per button.
+- The presser's name is text: one line, control characters out, 40 characters at most, `anon` for none. A name your
+  channel hid or banned on RobotStreamer, and a name the word filter flags, do nothing.
+- Nothing a presser sends is ever read aloud: a spoken line is only the words you wrote.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /api/streams/managed/:id/elsewhere/robotstreamer/presses` | | `{ on, cooldown, commands: { <command>: { label, does, sound?, say? } } }` |
+| `PUT /api/streams/managed/:id/elsewhere/robotstreamer/presses` | the same | the same, or `{ error, problems }` (400) |
+
+The slot's owner only (403 for anybody else), behind `LIVE_PAGES_ELSEWHERE` like the rest of this section. The choice
+is Live's own (`robotstreamer_integrations.button_presses`, migration 0099), so saving it sends nothing to RobotStreamer;
+a save of the button rows saves it again, since a press finds its button by command and names it by label.
+
 ### RobotStreamer's rules
 
 Measured on robot 6980 on 2026-12-28. Saving is `POST /v1/get_user_settings`, then `/v2/set_user_settings` with the
@@ -262,7 +302,8 @@ links open a new tab. An open page reads the name and description again every 30
 
 Tests: `test/pages-elsewhere-robotstreamer.test.js` (a stub of RobotStreamer that saves the whole account, deletes a
 robot left out and answers `status: true` with `error[]`; never the real site), `test/page-there-chrome.test.js` (the
-screen at 390 and 1280 px, dark and light), `test/page-status.test.js` (`/to/<name>`).
+screen at 390 and 1280 px, dark and light), `test/page-status.test.js` (`/to/<name>`), `test/rs-presses.test.js` (what a press does, against a stub control socket:
+the mapping, the limits, a stranger's command, reconnect, stream end, drill mode, the owner-only routes).
 
 ### The title on Twitch, YouTube and Kick
 

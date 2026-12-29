@@ -3598,6 +3598,7 @@ async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = 
         'stream_name',
         'owner_name',
         'last_validated_at',
+        'button_presses',
     ]);
     // RobotStreamer is configured per stream slot; account-level rows are no longer written.
     const slotId = managedStreamId || null;

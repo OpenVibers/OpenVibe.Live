@@ -79,3 +79,8 @@
 .pt-no-api:empty, .pt-site .pt-actions[hidden] { display: none; }
 .pt-site .form-input:disabled { opacity: .6; cursor: not-allowed; }
 @media (min-width: 1200px) { .pt-sheet.pt-site { width: min(680px, 96vw); } }
+/* What a press does (rs-presses.js): the switch row and the wait above the rows, a choice under each button. */
+.pt-presses .ovk-set-row { display: flex; align-items: center; gap: 12px; min-height: var(--ovk-tap); cursor: pointer; }
+.pt-does { display: grid; gap: 8px; }
+.pt-does-extra:empty { display: none; }
+@media (min-width: 700px) { .pt-does { grid-template-columns: 1fr 1fr; } }

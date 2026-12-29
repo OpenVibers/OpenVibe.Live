@@ -4,7 +4,8 @@
    count and its problems as you type, Take back per field, Link again said before typing when a permission is
    missing, and one quiet line on what the site has no API for.
    Two tabs in one OpenVibe sheet: the page (name, description, the count, the problems as you type with where, ready
-   parts, a preview drawn as RobotStreamer draws it) and the button rows (a colour each, a drawn row). Save, Take back.
+   parts, a preview drawn as RobotStreamer draws it) and the button rows (a colour each, a drawn row, what a press does on
+   the stream: server/integrations/rs-presses.js). Save, Take back.
    The rules are the server's: what you type is checked by POST …/check (nothing is sent to RobotStreamer), so the
    problems here are the ones Save would answer. The preview is a sandboxed frame without scripts, its own policy
    allowing pictures from i.imgur.com only. Every box has a fixed height: nothing below the text moves while typing. */
@@ -150,8 +151,12 @@
     function rowsFromPage(rows) {
         return (rows || []).map((r, ri) => ({ from: ri, label: String(r.label || ''), buttons: (r.buttons || []).map((b, bi) => ({
             from: [ri, bi], label: String(b.label ?? ''), command: String(b.command ?? ''), price: b.price == null ? 0 : b.price,
-            style: { bg: String(b.style?.bg || ''), text: String(b.style?.text || '') } })) }));
+            style: { bg: String(b.style?.bg || ''), text: String(b.style?.text || '') }, ...doesOf(b.command) })) }));
     }
+    const doesOf = (command) => {
+        const m = st.presses && Object.hasOwn(st.presses.commands, String(command ?? '')) ? st.presses.commands[command] : null;
+        return m ? { does: m.does, sound: m.sound || '', say: m.say || '' } : { does: 'nothing', sound: '', say: '' };
+    };
     function drawRow(row) {
         return el('div', { class: 'pt-rs-row', 'aria-hidden': 'true' },
             row.label ? el('div', { class: 'pt-rs-row-label', text: row.label }) : null,
@@ -163,6 +168,45 @@
                 return btn;
             })));
     }
+    // ── What a press does on your stream (server/integrations/rs-presses.js): the choice is Live's, kept by command ──
+    const DOES = [['nothing', 'Nothing here'], ['sound', 'Play one of your sounds'], ['say', 'Read out a line you write'],
+        ['overlay', 'Show "NAME pressed LABEL" on your overlay'], ['chat', 'Say "NAME pressed LABEL" in chat']];
+    const pressed = () => { st.pressDirty = true; sync(); };
+    function doesEdit(b, ri, bi) {
+        const id = `pt-does-${ri}-${bi}`;
+        const extra = el('div', { class: 'pt-does-extra' });
+        const drawExtra = () => {
+            const input = (label, key, attrs) => el('div', { class: 'pt-field' }, el('label', { for: `${id}-${key}`, text: label }),
+                el('input', { id: `${id}-${key}`, class: 'form-input', value: b[key] || '', autocomplete: 'off', ...attrs, on: { input: (e) => { b[key] = e.target.value; pressed(); } } }));
+            extra.replaceChildren(b.does === 'sound' ? input('Which sound (its !command)', 'sound', { list: 'pt-sounds', spellcheck: 'false', autocapitalize: 'off', maxlength: 40 })
+                : b.does === 'say' ? input('The line it reads out (only your words are read)', 'say', { maxlength: 200 }) : '');
+        };
+        drawExtra();
+        return el('div', { class: 'pt-does' }, el('div', { class: 'pt-field' }, el('label', { for: id, text: 'What it does on your stream' }),
+            el('select', { id, class: 'form-input', on: { change: (e) => { b.does = e.target.value; drawExtra(); pressed(); } } },
+                DOES.map(([v, label]) => el('option', { value: v, selected: v === b.does, text: label })))), extra);
+    }
+    function pressesBox() {
+        const p = st.presses;
+        return el('fieldset', { class: 'pt-row pt-presses' }, el('legend', { text: 'Presses on your stream' }),
+            el('label', { class: 'ovk-set-row ovk-set-switch' },
+                el('span', { class: 'ovk-set-text' }, el('b', { text: 'Buttons do something while you are live' }),
+                    el('small', { text: 'Only the buttons you choose below. One press in 5 seconds a person.' })),
+                el('input', { type: 'checkbox', class: 'ovk-switch pt-presses-on', role: 'switch', checked: p.on, on: { change: (e) => { p.on = e.target.checked; pressed(); } } })),
+            el('div', { class: 'pt-field' }, el('label', { for: 'pt-cooldown', text: 'Seconds before the same button works again' }),
+                el('input', { id: 'pt-cooldown', class: 'form-input', inputmode: 'numeric', pattern: '[0-9]*', value: String(p.cooldown || 0),
+                    on: { input: (e) => { p.cooldown = Number(e.target.value) || 0; pressed(); } } })),
+            el('datalist', { id: 'pt-sounds' }, (st.sounds || []).map((c) => el('option', { value: c }))));
+    }
+    function commandsOf() {
+        const commands = {};
+        for (const row of st.rows) for (const b of row.buttons) {
+            if (!b.command || !b.does || b.does === 'nothing') continue;
+            commands[b.command] = { label: b.label, does: b.does, ...(b.does === 'sound' ? { sound: b.sound || '' } : {}), ...(b.does === 'say' ? { say: b.say || '' } : {}) };
+        }
+        return commands;
+    }
+
     const rowsChanged = debounce(async () => {
         if (!st || !st.page) return;
         const newest = ticket('panels');
@@ -176,7 +220,7 @@
         const list = $('.pt-rows');
         const max = st.fields.panels;
         const touched = () => { st.rowsDirty = true; rowsChanged(); sync(); };
-        list.replaceChildren(...st.rows.map((row, ri) => {
+        list.replaceChildren(...(st.presses ? [pressesBox()] : []), ...st.rows.map((row, ri) => {
             const preview = el('div', { class: 'pt-rs' }, drawRow(row));
             const redraw = () => { preview.replaceChildren(drawRow(row)); touched(); };
             const field = (label, value, set, attrs) => {
@@ -199,6 +243,7 @@
                         field('Command it sends', b.command, (v) => { b.command = v; }, { maxlength: max.command, spellcheck: 'false', autocapitalize: 'off' }),
                         field('Price (0 is free)', String(b.price), (v) => { b.price = v; }, { inputmode: 'numeric', pattern: '[0-9]*' }),
                         colour('Colour', b, 'bg', '#46464e'), colour('Text colour', b, 'text', '#ffffff')),
+                    st.presses ? doesEdit(b, ri, bi) : null,
                     el('button', { type: 'button', class: 'ovk-btn ovk-btn--ghost', text: `Remove button ${bi + 1}`,
                         on: { click: () => { row.buttons.splice(bi, 1); drawRows(); touched(); } } }))),
                 preview,
@@ -217,7 +262,7 @@
         if (st && st.site !== SITE) return siteSync();
         if (!st || !st.page) return;
         const pageTab = st.tab === 'page';
-        const dirty = pageTab ? ($('#pt-desc').value !== st.page.description || $('#pt-name').value !== st.page.name) : !!st.rowsDirty;
+        const dirty = pageTab ? ($('#pt-desc').value !== st.page.description || $('#pt-name').value !== st.page.name) : !!(st.rowsDirty || st.pressDirty);
         const bad = pageTab ? (st.descProblems.length || st.nameProblems.length) : st.rowProblems.length;
         $('.pt-save').disabled = !dirty || !!bad || st.busy;
         const field = pageTab ? 'description' : 'panels';
@@ -262,7 +307,17 @@
             if ($('#pt-desc').value !== st.page.description) changes.description = $('#pt-desc').value;
             return run(() => api(base(), { method: 'PUT', body: named(changes) }), 'Saved. People on your RobotStreamer page see it within a minute.');
         }
-        return run(() => api(base(), { method: 'PUT', body: named({ panels: st.rows }) }), 'Saved. Your buttons are on RobotStreamer.');
+        return run(async () => {
+            // The rows are RobotStreamer's (one save a minute); what a press does is Live's own, saved right after.
+            const panels = st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, ...b }) => b) }));
+            const out = st.rowsDirty ? await api(base(), { method: 'PUT', body: named({ panels }) }) : { changed: false };
+            // Saved with every change of the rows too: a press finds its button by the command, says it by the label.
+            if (st.presses && (st.pressDirty || st.rowsDirty)) {
+                st.presses = await api(`${base()}/presses`, { method: 'PUT', body: { on: st.presses.on, cooldown: st.presses.cooldown, commands: commandsOf() } });
+                return { changed: true };
+            }
+            return out;
+        }, st.rowsDirty ? 'Saved. Your buttons are on RobotStreamer.' : 'Saved. A press does this from now on.');
     }
     const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: st.tab === 'page' ? 'description' : 'panels' }) }), 'Taken back.');
 
@@ -272,6 +327,7 @@
         $('#pt-desc').value = st.page.description;
         st.rows = rowsFromPage(st.page.panels);
         st.rowsDirty = false;
+        st.pressDirty = false;
         count(); descChanged(); nameChanged(); drawRows(); rowsChanged();
     }
     function showTab(tab) {
@@ -335,6 +391,9 @@
             const data = await api(base());
             if (!st) return;
             Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
+            const presses = await api(`${base()}/presses`).catch(() => null), sounds = await soundsOf();
+            if (!st) return;
+            Object.assign(st, { presses, sounds });
             fill();
             say('');
             showTab('page');
@@ -442,6 +501,16 @@
         } catch (err) { if (st === mine) { $('.pt-foot .pt-actions').hidden = true; fail(err); } }
     }
 
+    // The channel's sounds, by command, for the sound box's suggestions (Chat owns them; none is fine).
+    async function soundsOf() {
+        try {
+            const me = typeof currentUser !== 'undefined' && currentUser ? currentUser.id : '';
+            if (!me) return [];
+            const r = await fetch(`/api/sounds/channel/${encodeURIComponent(me)}`);
+            const list = (await r.json()).sounds || [];
+            return [...new Set(list.map((x) => String(x.command || '')).filter(Boolean))].sort();
+        } catch { return []; }
+    }
     window.addEventListener('resize', debounce(() => { if (st && st.site === SITE && st.tab === 'page') drawPreview(); }, 150));
     window.ovPageThere = { open, openSite, titles: TITLES };
 })();
