@@ -139,6 +139,11 @@ function spread(values) {return Math.max(...values)-Math.min(...values);}
         await page.send('Fetch.enable',{patterns:[{urlPattern:'https://openvibe.media/fixture-feed.png',resourceType:'Image'}]});
         await page.goto(base+'/duplicate',{maxMs:8000});await theme(page,'vibe');await page.evaluate('mountCards()',20000);
         await wait(page,'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length===4&&!!document.getElementById("ovh-styles")?.sheet');
+        await page.goto(base+'/tiles',{maxMs:8000});await theme(page,'vibe');
+        const order=await page.evaluate(`(async()=>{await ov.load("homeFeedGlimpse");const el=document.createElement('div'),list=document.createElement('div');list.className='ovfd-list';el.append(list);
+            const add=(title,line)=>{const p=document.createElement('article');p.className='ovfd-post'+(line?' is-line':'');p.innerHTML='<div class="ovfd-card"><div class="ovfd-head"><i data-ovfd-site="chat"></i></div><p class="ovfd-title"></p></div>';p.querySelector('.ovfd-title').textContent=title;list.append(p);};
+            ['same','same','same','same','other'].forEach(t=>add(t));add('one line',true);const r=_homeFeedOrder(el,4);return r.cards.map(c=>(c.classList.contains('is-line')?'line ':'')+c.textContent);})()`,20000);
+        assert.deepEqual(order,['same','other','same','same'],'a one-line card is no way out of two alike');
         await page.goto(base+'/tiles',{maxMs:8000});await theme(page,'vibe');await page.evaluate('mountCards()',20000);
         await wait(page,'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length===4&&!!document.getElementById("ovh-styles")?.sheet');
         const tiles=(await evalFn(page,boxes)).posts, titles=tiles.map(p=>p.title).join(' | ');

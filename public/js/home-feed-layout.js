@@ -32,7 +32,7 @@ function _homeFeedOrder(el, glimpse) {
     while (remaining.length && cards.length < glimpse) {
         let i = 0;
         if (previous && remaining[0].words === previous) {
-            i = remaining.findIndex(x => x.words !== previous);
+            i = remaining.findIndex(x => x.words !== previous && line(x) === line(remaining[0]));   // a line is no way out of two alike
             if (i < 0) { collided = true; i = 0; }
         }
         const next = remaining.splice(i, 1)[0];
