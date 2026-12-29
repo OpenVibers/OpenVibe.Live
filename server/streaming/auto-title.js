@@ -222,6 +222,7 @@ async function apply({ stream, slot, title, source }) {
         const rs = await d.getRobotStreamerIntegrationForStream(slot.user_id, slot.id);
         if (rs && rs.token && rs.robot_id) require('../integrations/robotstreamer-service').syncRobotName(rs, title).catch(() => {});
     } catch { /* non-critical */ }
+    require('../profiles-elsewhere').keepTitle(slot, title).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
     await record({ userId: slot.user_id, msId: slot.id, streamId: stream.id, title, source });
     console.log(`[AutoTitle] stream ${stream.id}: ${source} title "${title}"`);
     return 'written';

@@ -95,6 +95,11 @@ function sanitizeDest(d) {
         quality_preset: d.quality_preset || 'auto',
         channel_url: d.channel_url || '',
         chat_relay: !!d.chat_relay,
+        keep_title: Number(d.keep_title) === 1,
+        page_error: d.page_error || null,
+        // The permission a Link again asks for, when the site's answer was that one is missing.
+        page_relink_scope: Number(d.keep_title) === 1 && /needs one more permission/.test(d.page_error || '')
+            ? (require('../profiles-elsewhere').sites[d.platform]?.fields().name.scope || null) : null,
         transport: /^srt:\/\//i.test(String(d.server_url || '')) ? 'srt' : 'rtmp',
         srt_latency_ms: d.srt_latency_ms || null,
         srt_passphrase: undefined,                       // never leaves the server
@@ -378,6 +383,21 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         if (req.body.powerchat_relay !== undefined) updates.powerchat_relay = req.body.powerchat_relay ? 1 : 0;
         if (req.body.powerchat_count_views !== undefined) updates.powerchat_count_views = req.body.powerchat_count_views ? 1 : 0;
 
+        // The title saved on OpenVibe kept there too (server/profiles-elsewhere): only a destination linked to an account.
+        // A link made without the scope it needs keeps restreaming; the answer says how to give it (relink_url).
+        let relinkUrl = null;
+        if (req.body.keep_title !== undefined) {
+            const on = req.body.keep_title ? 1 : 0;
+            if (on && (!['twitch', 'youtube', 'kick'].includes(dest.platform) || dest.connection_id == null)) {
+                return res.status(400).json({ error: 'Keeping the title needs a Twitch, YouTube or Kick account linked to this destination.' });
+            }
+            updates.keep_title = on;
+            const scope = on ? require('../profiles-elsewhere').sites[dest.platform].fields().name.scope : null;
+            if (scope && !require('../profiles-elsewhere/linked').hasScope(await db.getPlatformConnectionById(dest.connection_id), scope)) {
+                relinkUrl = `/api/restream/oauth/${dest.platform}/start?managed_stream_id=${dest.managed_stream_id || ''}&scope=${encodeURIComponent(scope)}`;
+            }
+        }
+
         // Managed stream ID (slot assignment)
         if (req.body.managed_stream_id !== undefined) {
             if (req.body.managed_stream_id) {
@@ -392,6 +412,10 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
             }
         }
 
+        if (updates.keep_title !== undefined) {
+            const site = require('../profiles-elsewhere').sites[dest.platform];
+            await db.setRestreamDestinationPageError(dest.id, relinkUrl ? `${site.label} needs one more permission to change your title. Link ${site.label} again to give it.` : null);
+        }
         const updated = await db.updateRestreamDestination(dest.id, updates);
         const changed = (key) => updates[key] !== undefined && updates[key] !== dest[key];
         const relayRetargeted = changed('channel_url') || changed('managed_stream_id');
@@ -428,7 +452,7 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
             });
         }
 
-        res.json({ destination: sanitizeDest(updated) });
+        res.json({ destination: sanitizeDest(updated), ...(relinkUrl ? { relink_url: relinkUrl } : {}) });
     } catch (err) {
         console.error('[Restream] Update destination error:', err.message);
         res.status(500).json({ error: err.message || 'Failed to update destination' });
@@ -729,7 +753,12 @@ router.get('/oauth/:platform/start', requireAuth, async (req, res) => {
     if (!OAUTH_PLATFORMS.includes(platform)) return res.status(400).send('Unknown platform');
     try {
         const managedStreamId = req.query.managed_stream_id ? parseInt(req.query.managed_stream_id, 10) : null;
-        const { url, stateToken } = await platformOAuth.buildAuthorize(platform, { userId: req.user.id, managedStreamId });
+        // ?scope= asks for one of EXTRA_SCOPES (a field switched on); a link again keeps the extra ones already given.
+        const extra = platformOAuth.EXTRA_SCOPES[platform] || [];
+        const had = await db.getPlatformConnection(req.user.id, platform);
+        const extraScopes = extra.filter(x => String(req.query.scope || '').split(/[\s,]+/).includes(x)
+            || require('../profiles-elsewhere/linked').hasScope(had, x));
+        const { url, stateToken } = await platformOAuth.buildAuthorize(platform, { userId: req.user.id, managedStreamId, extraScopes });
         res.cookie(OAUTH_STATE_COOKIE, stateToken, oauthCookieOpts());
         res.redirect(url);
     } catch (err) {
@@ -841,6 +870,8 @@ router.get('/oauth/:platform/callback', async (req, res) => {
                 }
                 if (existing) {
                     await db.updateRestreamDestination(existing.id, destFields);
+                    // A link again may carry the permission Keep title asked for: the next title says how it went.
+                    await db.setRestreamDestinationPageError(existing.id, null);
                 } else {
                     await db.createRestreamDestination(userId, {
                         managed_stream_id: managedStreamId,

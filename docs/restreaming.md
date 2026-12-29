@@ -163,8 +163,8 @@ and passphrase.
 ## Your page there
 
 `server/profiles-elsewhere/` keeps your page on another site in step with what you set on OpenVibe.Live: one small
-file per site (`fields()`, `check(field, value)`, `read`, `write`) and one common part (`index.js`). RobotStreamer is
-the first site; its name and description are built, its button rows, Twitch, YouTube and Kick come next.
+file per site (`fields()`, `check(field, value)`, `read`, `write`) and one common part (`index.js`). RobotStreamer's
+name and description are built (its button rows come next), and Twitch, YouTube and Kick take the title (below).
 
 What the common part promises, for every site:
 
@@ -185,9 +185,13 @@ The routes (off unless `LIVE_PAGES_ELSEWHERE=1`; they answer 404 otherwise):
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `GET /api/streams/managed/:id/elsewhere/robotstreamer` | | `{ site, fields, page: { name, description }, versions }` |
-| `PUT /api/streams/managed/:id/elsewhere/robotstreamer` | `{ name?, description? }` | `{ changed, page }`, or `{ error, problems }` (400), `{ error, refused }` (422), `retry_after` (429) |
-| `POST /api/streams/managed/:id/elsewhere/robotstreamer/take-back` | `{ field }` | `{ changed, page }`, or 409 when there is nothing to take back |
+| `GET /api/streams/managed/:id/elsewhere/:site` | | `{ site, fields, page, versions }` |
+| `PUT /api/streams/managed/:id/elsewhere/:site` | `{ name?, description?, category? }` | `{ changed, page }`, or `{ error, problems }` (400), `{ error, needs_scope, relink_url }` (403), `{ error, refused }` (422), `retry_after` (429) |
+| `POST /api/streams/managed/:id/elsewhere/:site/take-back` | `{ field }` | `{ changed, page }`, or 409 when there is nothing to take back |
+
+`:site` is `robotstreamer`, `twitch`, `youtube` or `kick`. Twitch, YouTube and Kick use the account linked to the
+slot's destination (`restream_destinations.connection_id`), its token refreshed the way `platform-oauth.js` refreshes
+it for going live.
 
 ### RobotStreamer's rules
 
@@ -211,6 +215,44 @@ links open a new tab. An open page reads the name and description again every 30
 
 Tests: `test/pages-elsewhere-robotstreamer.test.js` (a stub of RobotStreamer that saves the whole account, deletes a
 robot left out and answers `status: true` with `error[]`; never the real site).
+
+### The title on Twitch, YouTube and Kick
+
+A destination linked to an account has **Keep title** in its edit form (`keep_title`, off to begin with). With it on,
+every title the streamer saves on the slot (Go live page, slot settings, Auto title) is sent to that site too, each
+site on its own: what it answered is said on that destination's row (`page_error`, empty when it took it), and one
+site failing stops no other. RobotStreamer keeps mirroring the title to the robot's name as before, without the switch.
+
+A site's permission is asked for only when a field that needs it is switched on: a link made without it keeps
+restreaming as before. Turning Keep title on for a link without it saves the switch and puts **Link again** on the
+row; that sign-in asks for the one more scope and keeps those already given.
+
+| Site | Field | What it takes | Call (scope) |
+| --- | --- | --- | --- |
+| Twitch | Stream title | 1 to 140 characters | `PATCH /helix/channels` (`channel:manage:broadcast`) |
+| Twitch | Category | a name exactly as Twitch writes it (`GET /helix/games?name=`) | `PATCH /helix/channels` (`channel:manage:broadcast`) |
+| Twitch | Channel description | at most 300 characters, one line, no `<` or `>` (Twitch removes line breaks and escapes them) | `PUT /helix/users?description=` (`user:edit`) |
+| YouTube | Broadcast title | 1 to 100 characters, no `<` or `>` | `liveBroadcasts.update`, part `snippet` (`youtube`, every link has it) |
+| YouTube | Broadcast description | at most 5000 characters, no `<` or `>` | the same |
+| Kick | Stream title | at least 1 character; no longest is documented, Kick's own refusal is shown | `PATCH /public/v1/channels` (`channel:write`) |
+| Kick | Category | a category Kick has (`GET /public/v2/categories?name=`) | the same |
+
+YouTube: the broadcast changed is the live one, else the next upcoming one; with neither there is nothing to change
+and the row stays quiet (going live makes a broadcast with the slot's title). Each `liveBroadcasts.list` and
+`liveBroadcasts.update` costs 1 unit of the day's quota, counted with the go-live calls; once 85 % of the day's quota is
+used, no title is written (it is kept for going live). A title longer than a site takes is cut to its length.
+
+### What each site has no API for
+
+- **Twitch:** the panels under the stream (About), the banner, the offline image and the profile picture have no
+  write in the Helix API. The channel description (the short bio) is the only text.
+- **YouTube:** the channel's About text, banner and links are not in `liveBroadcasts`; only the broadcast's own title,
+  description, category and thumbnail are (the thumbnail and category are not built).
+- **Kick:** the channel description, bio, social links and banner can be read (`channel:read`) but the public API has
+  no write for them; only the stream title, category and custom tags (not built) can be changed.
+
+Tests: `test/pages-elsewhere-more-sites.test.js` (stubs of the three APIs answering as their documentation says;
+never a real site).
 
 ## Tests
 

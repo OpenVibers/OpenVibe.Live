@@ -2469,6 +2469,10 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
                 }
             } catch { /* non-critical */ }
         }
+        // And to Twitch, YouTube and Kick where the slot switched it on, each on its own (server/profiles-elsewhere).
+        if (hasOwn(req.body, 'title') && fields.title) {
+            require('../profiles-elsewhere').keepTitle(updated, fields.title).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
+        }
 
         res.json({ managed_stream: updated });
     } catch (err) {
