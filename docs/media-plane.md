@@ -19,12 +19,21 @@ WHEP, against both processes on one machine. Live is stopped (SIGTERM, like a de
 - the stream comes back as it was: live, publishing, one viewer, the same stream row (number, start time, one row for
   the slot), and both DELETEs still reach their sessions;
 - the recording goes on (step 2): the test's Media gets the recording's RTP with the longest gap 65 to 91 ms over five runs (the
-  limit is 500 ms), in the one VOD it started in, and the recording is finished once, at the publisher's DELETE.
+  limit is 500 ms), in the one VOD it started in, and the recording is finished once, at the publisher's DELETE;
+- the restream goes on (step 3): a fake destination (an RTMP ingest that takes only its key) gets it from the same
+  FFmpeg, with the same process id before and after, no gap over 500 ms and no second publisher. Exactly one FFmpeg
+  pushes to it afterwards, and none once the stream ends. While Live is down, the plane lists that FFmpeg as `sending`.
 
 With the switch off, the same run shows today's behaviour: the picture and the recording stop for 7 to 14 s and the
-publisher loses its session. The same file checks the recorder without processes: on a plane from before step 2 it
+publisher loses its session, and the restream's FFmpeg ends with Live. The same file checks the recorder without processes: on a plane from before step 2 it
 makes no Media VOD for a WebRTC stream; on a plane that carries plain RTP, Live's shutdown leaves the recording
-running and the next Live takes it back.
+running and the next Live takes it back. It checks the restreams the same way (below).
+
+`test/media-plane-restream.test.js` needs neither a browser nor mediasoup's worker, so it runs wherever ffmpeg is
+installed. A real plane runs a real FFmpeg pushing to the fake destination. Live lets go of the plane and then vanishes
+without a word. The FFmpeg goes on with the same pid (longest gap 35 to 38 ms over three runs), and the next Live
+finds it, sending. Live stops it and hears it end. One that ends while no Live is attached is listed with its exit code
+until Live closes it. The stream key is in nothing the plane prints or answers.
 
 ## What holds state today
 
@@ -38,7 +47,7 @@ All of it is inside the Live process:
 | Site viewers (`/ws/broadcast`): recv transports and consumers | `broadcast-server.js` + the room | yes (the WebSocket too) |
 | Browser studio: send transport and producers | `broadcast-server.js` + the room | yes (the WebSocket too) |
 | Recording: PlainRTP consumers sending to Media's ffmpeg on 127.0.0.1:12000-12199 | `recorder.js` `activeRecordings` | yes: Media's ffmpeg gets nothing, so the recording has a seam |
-| Restreams: an ffmpeg child per destination, fed by PlainRTP consumers | `restream-manager.js` | yes: the children are in Live's cgroup |
+| Restreams: an ffmpeg child per destination, fed by PlainRTP consumers | `restream-manager.js` | yes: the children are in Live's cgroup (WebRTC sources: no longer on a step-3 plane) |
 | Live thumbnails, AI frames, speech capture: short PlainRTP or direct consumers | `stills-to-media.js`, `ai/stream-audio.js` | yes |
 | The stream row (`streams.is_live`, heartbeat), agent stream state, curtains | PostgreSQL | no |
 | Chat | OpenVibe.Chat, its own process | no: a Live restart touches no chat socket |
@@ -53,7 +62,8 @@ publisher has five minutes to come back. What does not outlive a restart is the 
 - the mediasoup worker and every router, transport, producer and consumer;
 - each object's `appData`, which is where Live writes what it needs to find the object again: the room id on a
   router, and the peer id on a transport. A WHIP transport also carries its session (stream, resource id, user,
-  agent stream, ticket) and a WHEP transport its viewer session.
+  agent stream, ticket) and a WHEP transport its viewer session;
+- since step 3, the FFmpeg of each restream from a WebRTC source, with its plain consumers (below).
 
 The plane knows nothing about streams, users or the database. It does what Live asks and remembers what Live wrote.
 
@@ -86,10 +96,12 @@ of the plane. The only additions:
   - Live sends `{id, m, a}` and gets back `{id, r}` or `{id, e}`.
   - The plane sends events as `{ev, id, …}`.
   - The methods are `make` (router, WebRTC or plain RTP transport, producer, consumer), `call` (an allowlist per
-    object kind: nothing else on a mediasoup object can be reached), `tag` (add to an object's `appData`) and
-    `state` (every object, parents first).
-  - The hello's answer says what the plane carries beyond WHIP and WHEP: `can: ['plain']` since step 2. A plane
-    without it is a step-1 plane, and Live asks it for no plain transport.
+    object kind: nothing else on a mediasoup object can be reached), `tag` (add to an object's `appData`),
+    `state` (every object, parents first) and, since step 3, `spawn` (a restream's FFmpeg).
+  - The hello's answer says what the plane carries beyond WHIP and WHEP: `can: ['plain']` since step 2, and
+    `can: ['plain', 'restream']` since step 3. A plane without `plain` is a step-1 plane, and Live asks it for no
+    plain transport. A plane without `restream` runs no FFmpeg: Live runs it itself, as before step 3. The plane's
+    journal line `Live attached (protocol 1, can: …)` shows the list.
 - **One Live at a time.** A newer hello takes over and closes the older connection. During a restart that is the
   new Live taking over from the one draining. Events go to the attached Live only. While none is attached they are
   not kept: `state` says where everything stands.
@@ -110,6 +122,8 @@ WHEP viewers, so nobody notices. The new Live boots:
    is `disconnected` gets its 15 s again), and its heartbeat restarts.
 6. It rebuilds the recordings (`recorder.adoptPlaneRecordings`), so the boot's reconcile finds the stream recording
    and starts no second VOD.
+7. It rebuilds the restreams (`restreamManager.adoptPlaneRestreams`), so the boot's resume finds each one running
+   and starts no second FFmpeg.
 
 The stream stays live in the database, so its page, its viewer count and its agent-stream state are as before. The
 publisher's PATCH and DELETE reach their session again. While Live is down (a second or two), a WHIP POST gets
@@ -183,16 +197,57 @@ stream has no replay.
 Step 2 also fixed a step-1 fault: mediasoup gives an RTP packet's size as a BigInt, which JSON cannot carry, so no
 RTP trace event ever left the plane. The recorder needs those events to know that a producer really sends.
 
-Still missing with the switch on, until the next steps: restreams, live thumbnails, AI frames and speech capture.
-They ask for plain or direct consumers that Live does not tag, so they close at a Live restart, as today.
+After an attach each carried source gets its evidence again (`webrtcSFU.adoptSourceEvidence`). Without it, step 2's
+carried sources were bare `{id, peerId, transportId}` and never satisfied `producerEvidenceCurrent`. The producer
+watch then took a healthy recording for one that had lost its track, and a second track on the same transport could
+start a needless extra part.
+
+## Restreams (step 3)
+
+A restream from a WebRTC source (WHIP, the browser studio) is two plain RTP consumers feeding an FFmpeg that encodes
+for Twitch, YouTube, Kick or a custom RTMP(S)/SRT address. On a plane whose hello says `restream`, both are in the plane:
+
+- **At the start** Live makes the consumers as before, each transport tagged `appData.restream` (stream, destination,
+  kind). It builds FFmpeg's arguments as before and asks the plane to `spawn` them. The SDP goes along as text: the
+  plane writes it (mode 0600) in its own `/tmp`, at the place of `{sdp}` in the arguments, and removes it when
+  FFmpeg ends. The process is tagged with what the next Live needs: stream, destination, platform, producers,
+  transports and whether it has sound.
+- **While Live runs** it gets a stand-in shaped like a child process: the pid, FFmpeg's progress (the live signal)
+  and stderr, the exit with its code or signal, and `kill()`. So the restream code is unchanged, and so are the restart
+  rules after a real failure: an FFmpeg that fails is restarted with the same back-off, rapid-crash rule and circuit
+  breaker as today.
+- **The plane's list** gives each FFmpeg's pid, its state (`started`, `sending` from its first progress with a frame,
+  `ended` with `exitCode` or `signalCode`), its start times and its tag. An ended one stays listed until Live closes it.
+- **At Live's shutdown** `restreamManager.stopAll()` leaves a run the plane carries alone (only Live's timers stop).
+  A restream from RTMP or JSMPEG still ends with Live: its input is inside Live.
+- **At the next Live's attach** each FFmpeg is a session again, `live` if it sends, with its source check and its
+  producer watch. It is stopped instead if its destination was turned off or deleted meanwhile, or if its stream is
+  no longer live. One that ended while Live was away goes through the exit path, so today's restart rules decide
+  what comes next. A plain transport that no FFmpeg reads any more is closed. If the plane restarted, its FFmpeg are
+  gone with it (the unit's cgroup). Live counts them as ended, and the streams they belonged to have ended as well
+  (their WHIP sessions were in the plane).
+
+**Stream keys.** The destination's address and key are only in FFmpeg's arguments, as today. They are never in a log
+line (Live masks its `Spawning FFmpeg` line, and the plane logs only `ffmpeg <pid> started (stream N to destination
+M)`), a tag, the hello or the list. FFmpeg's stderr is masked by the plane before it goes to Live, and again by
+Live before any log. The socket stays the unix socket of the service user, with the secret. As today, the key is on
+FFmpeg's command line, which a process list on the host shows to whoever may see that user's processes: FFmpeg has
+no other way to take an output address. Both tests check that the key is in nothing the plane printed or answered.
+
+A plane from before step 3 says no `restream`. Live then runs FFmpeg itself, on the plane's plain consumers, which it
+does not tag. Both close at a Live restart, as in step 2.
+
+Still missing with the switch on, until the next steps: the RobotStreamer passthrough, live thumbnails, AI frames and
+speech capture. They ask for direct or plain consumers that Live does not tag, so they close at a Live restart, as today.
 
 ## What the server needs for each step
 
 | Step | What the server needs | Turn it on | Turn it off |
 |---|---|---|---|
 | 1. WHIP and WHEP | The plane's unit and Live's drop-in, the env lines, the pinned release (below) | `LIVE_MEDIA_PLANE=1`, Live restarted when nobody is live | Remove the line, Live restarted when nobody is live |
-| 2. The recorder | Nothing new: the plane binds no new port and only sends to 127.0.0.1:12000-12199, where Media listens. The pinned plane must be a release with step 2 (`can: ['plain']` in its journal line `Live attached`), so the plane is moved to it when nobody streams (Upgrading the plane itself) | On with step 1, once the plane runs a step-2 release | As step 1. A plane left on a step-1 release keeps the recorder off |
-| 3. Restreams | Not built yet | | |
+| 2. The recorder | Nothing new: the plane binds no new port and only sends to 127.0.0.1:12000-12199, where Media listens. The pinned plane must be a release with step 2 (`can: plain` in its journal line `Live attached`), so the plane is moved to it when nobody streams (Upgrading the plane itself) | On with step 1, once the plane runs a step-2 release | As step 1. A plane left on a step-1 release keeps the recorder off |
+| 3. Restreams (Twitch, YouTube, Kick, custom; WebRTC sources) | The plane now runs FFmpeg, so the plane's unit needs what Live's had for it: `ffmpeg` on its `PATH` (`/usr/bin`), read and execute on the OpenSSL FFmpeg (`RESTREAM_OPENSSL_FFMPEG`, else `<DATA_DIR>/bin/ffmpeg`; the unit reads the same env file), and outbound connections to the platforms' ingests (the unit has no address filter). The encoding CPU and memory move from Live's cgroup to the plane's. No new port, no new env line. The pinned plane must be a step-3 release (`can: plain, restream` in its journal line `Live attached`), moved to when nobody streams | On with step 1, once the plane runs a step-3 release | As step 1. A plane left on a step-2 release keeps restreams in Live, as before |
+| 3b. RobotStreamer passthrough | Not built yet | | |
 | 4. Site player and studio | Not built yet | | |
 | 5. Thumbnails, AI frames, speech | Not built yet | | |
 
@@ -286,8 +341,10 @@ journal says `media plane attached`.
 1. **Done:** the separate process, WHIP ingest and WHEP viewing of a stream carried through a Live restart or
    crash, and Live re-attaching. Behind `LIVE_MEDIA_PLANE`, off by default.
 2. **Done: the recorder in the plane**, so the VOD has no seam and there is no second VOD (above).
-3. **Restreams in the plane**, so Twitch, YouTube, Kick and RobotStreamer stay up: the plane starts and holds their
-   ffmpeg (and the RobotStreamer passthrough), and Live re-attaches to them after its start.
+3. **Done: restreams in the plane**, so Twitch, YouTube, Kick and custom destinations stay up (above).
+   **Next:** the RobotStreamer passthrough (`rs-passthrough-relay.js`). It is a direct consumer feeding a werift
+   peer connection and a protoo socket to RobotStreamer's SFU, all inside Live, so the plane would have to run that
+   relay itself.
 4. **The site's own player and the browser studio.** `/ws/broadcast` is a socket into Live and goes with it. Its
    transports can stay in the plane (tag them, keep them at the attach), and after the reconnect the player can take
    its existing consumer back instead of building a new one. Then the restart notice can say "reconnect quietly".

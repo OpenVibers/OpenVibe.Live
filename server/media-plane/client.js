@@ -8,11 +8,13 @@
  *
  * Nothing starts at module load: a connection is made only by webrtcSFU.init() (never under LIVE_DRILL).
  */
+const crypto = require('crypto');
 const EventEmitter = require('events');
 const net = require('net');
 const paths = require('../paths');
 
 const PROTOCOL = 1;   // the wire's version: a plane and a Live that differ refuse each other (docs/media-plane.md)
+const SDP_ARG = '{sdp}';   // in a restream's ffmpeg arguments: the plane puts the path of the SDP it wrote there
 
 const enabled = () => /^(1|true|on|yes)$/i.test(String(process.env.LIVE_MEDIA_PLANE || '').trim());
 const planeSocket = () => paths.dir('LIVE_MEDIA_PLANE_SOCKET', 'media-plane.sock');
@@ -88,7 +90,39 @@ class RemoteConsumer extends Remote {
     requestKeyFrame() { return this._call('requestKeyFrame'); }
 }
 
-const KINDS = { router: RemoteRouter, transport: RemoteTransport, consumer: RemoteConsumer };
+/**
+ * A restream's ffmpeg that the plane runs (step 3), shaped like a ChildProcess for restream-manager.js: pid, stdout
+ * and stderr 'data', 'error', 'exit' and 'close', kill(), exitCode and signalCode. No stdin (a WebRTC restream reads
+ * its SDP and RTP). close() tells the plane Live is done with it: a running one is stopped there.
+ */
+class RemoteProcess extends Remote {
+    constructor(plane, d) {
+        super(plane, d);
+        const stream = () => Object.assign(new EventEmitter(), { destroy() {} });
+        Object.assign(this, { stdin: null, stdout: stream(), stderr: stream() });
+        if (this.exitCode === undefined) this.exitCode = null;
+        if (this.signalCode === undefined) this.signalCode = null;
+    }
+    kill(signal = 'SIGTERM') {
+        if (this.closed || this.exitCode !== null || this.signalCode !== null) return false;
+        this._call('kill', signal).catch(() => { /* gone there */ });
+        return true;
+    }
+    /** It ended (in the plane, or the plane lost it): 'exit' and 'close' as a child process, then the plane forgets it. */
+    _exit(code, signal, error) {
+        if (this._ended) return;
+        this._ended = true;
+        this.state = 'ended';
+        this.exitCode = code === undefined ? null : code;
+        this.signalCode = signal || (code === null || code === undefined ? 'SIGKILL' : null);
+        if (error) this.emit('error', Object.assign(new Error(`ffmpeg could not start in the media plane (${error})`), { code: error }));
+        this.emit('exit', this.exitCode, this.signalCode);
+        this.emit('close', this.exitCode, this.signalCode);
+        this.close();
+    }
+}
+
+const KINDS = { router: RemoteRouter, transport: RemoteTransport, consumer: RemoteConsumer, process: RemoteProcess };
 const build = (plane, d) => new (KINDS[d.t] || Remote)(plane, d);
 
 /**
@@ -157,10 +191,13 @@ class Plane extends EventEmitter {
         if (msg.e) waiting.reject(new Error(msg.e)); else waiting.resolve(msg.r);
     }
 
-    _event({ ev, id, k, v, e }) {
+    _event({ ev, id, k, v, e, s, d, code, signal, error }) {
         const o = this.objects.get(id);
         if (!o) return;
         if (ev === 'state' && STATE_EVENTS[k]) { o[k] = v; o.emit(STATE_EVENTS[k], v); }
+        else if (ev === 'state' && k === 'state') o.state = v;
+        else if (ev === 'out' && o instanceof RemoteProcess) (s === 'stderr' ? o.stderr : o.stdout).emit('data', String(d));
+        else if (ev === 'exit' && o instanceof RemoteProcess) o._exit(code, signal, error);
         else if (ev === 'trace') o.emit('trace', e);
         else if (ev === 'transportclose' || ev === 'producerclose' || ev === 'routerclose') o._gone(ev);
         else if (ev === 'close') o._gone(null);
@@ -184,6 +221,17 @@ class Plane extends EventEmitter {
 
     createRouter(options) { return this.request('make', { fn: 'createRouter', options }).then((d) => build(this, d)); }
 
+    /**
+     * Start a restream's ffmpeg in the plane (`can` has 'restream'). Answers its stand-in at once, as spawn() does;
+     * 'error' follows when the plane cannot start it. `sdp` is written by the plane, at SDP_ARG in `args`.
+     */
+    spawn({ bin, args, sdp, appData }) {
+        const proc = new RemoteProcess(this, { t: 'process', id: crypto.randomUUID(), pid: null, state: 'starting', appData });
+        this.request('spawn', { id: proc.id, bin, args, sdp, appData })
+            .then((d) => proc._set(d), (err) => proc._exit(null, null, err.message));
+        return proc;
+    }
+
     /** Let go without closing anything there: the plane keeps every connection for the next Live. */
     close() {
         this._detached = true;
@@ -191,4 +239,4 @@ class Plane extends EventEmitter {
     }
 }
 
-module.exports = { PROTOCOL, enabled, planeSocket, planeSecret, Plane };
+module.exports = { PROTOCOL, SDP_ARG, enabled, planeSocket, planeSecret, Plane, RemoteProcess };
