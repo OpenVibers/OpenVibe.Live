@@ -62,7 +62,12 @@ function groundedTitle(raw, label) {
     return !leftovers || leftovers.split(' ').every((w) => FILLER.has(w)) ? title : null;
 }
 
-function createEngine({ store, complete, now = Date.now, wake = () => {}, allowCommit = () => true }) {
+// A title v2 put on: to Twitch, YouTube and Kick where the slot keeps titles there, as v1's apply does (the owner's own
+// Auto title: finish wrote it on the slot of that owner, WHERE user_id). Started once the commit is in, never waited
+// for: a site that fails says so on its destination row.
+const keepTitleThere = ({ userId, msId, title }) => require('../profiles-elsewhere').keepTitle({ id: msId, user_id: userId }, title, { by: userId });
+
+function createEngine({ store, complete, now = Date.now, wake = () => {}, allowCommit = () => true, keepTitle = keepTitleThere }) {
     let running = false;
     async function noteSignal(raw) {
         const signal = safeSignal(raw, now());
@@ -92,8 +97,13 @@ function createEngine({ store, complete, now = Date.now, wake = () => {}, allowC
         if (norm(title) === norm(claim.streamTitle)) {
             return await store.finish(claim,{ accepted: [evidence] },now()) ? 'held' : 'superseded';
         }
-        return await store.finish(claim, { title, reason: `New ${evidence.category}: ${evidence.label}`,
-            chapter: evidence.chapter, accepted: [evidence] }, now()) ? 'changed' : 'superseded';
+        const put = await store.finish(claim, { title, reason: `New ${evidence.category}: ${evidence.label}`,
+            chapter: evidence.chapter, accepted: [evidence] }, now());
+        if (!put) return 'superseded';
+        try {
+            Promise.resolve(keepTitle({ userId: claim.userId, msId: claim.msId, title })).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
+        } catch (err) { console.warn('[PagesElsewhere] title:', err.message); }
+        return 'changed';
     }
     async function tick() {
         if (running) return [];

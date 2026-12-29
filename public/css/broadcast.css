@@ -1899,6 +1899,16 @@ body:not(.ws-has-powerchat) .bc-ws-pc-only { display: none !important; }
 }
 .bc-ws-toggle-chip i { width: auto; font-size: 0.8rem; }
 .bc-ws-toggle-chip input[type="checkbox"] { margin: 0; }
+/* Keep title (restream_destinations.keep_title): what the site said the last time a title went there. */
+.bc-ws-restream-page-note {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px;
+    font-size: 0.8rem; color: var(--text-secondary); overflow-wrap: anywhere;
+}
+.bc-ws-restream-page-note > span { flex: 1 1 12rem; min-width: 0; }
+.bc-ws-restream-page-note.is-error { color: var(--danger-text, var(--danger)); }
+@media (pointer: coarse) {
+    .bc-ws-toggle-chip, .bc-ws-restream-page-note .btn { min-height: 44px; }
+}
 
 /* How much the camera sees (broadcast.js _showBroadcastLightNote, 12-12): the studio's own words on its preview. */
 .bc-light-note {

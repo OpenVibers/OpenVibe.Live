@@ -1,5 +1,8 @@
 /* "Your page there": a stream slot's page on RobotStreamer, edited from the slot's settings beside its RobotStreamer
-   connection (server/profiles-elsewhere, LIVE_PAGES_ELSEWHERE; docs/restreaming.md#your-page-there).
+   connection (server/profiles-elsewhere, LIVE_PAGES_ELSEWHERE; docs/restreaming.md#your-page-there). Twitch, YouTube
+   and Kick open the same sheet from their destination card (openSite): only the fields that site has, each with its
+   count and its problems as you type, Take back per field, Link again said before typing when a permission is
+   missing, and one quiet line on what the site has no API for.
    Two tabs in one OpenVibe sheet: the page (name, description, the count, the problems as you type with where, ready
    parts, a preview drawn as RobotStreamer draws it) and the button rows (a colour each, a drawn row, what a press does on
    the stream: server/integrations/rs-presses.js). Save, Take back.
@@ -9,6 +12,8 @@
 (function () {
     'use strict';
     const SITE = 'robotstreamer';
+    const LABELS = { robotstreamer: 'RobotStreamer', twitch: 'Twitch', youtube: 'YouTube', kick: 'Kick' };
+    const TITLES = { twitch: 'Your Twitch page', youtube: 'Your YouTube broadcast', kick: 'Your Kick channel' };
     const WIDTHS = { phone: 349, computer: 709 };
     const PARTS = [
         { key: 'two', label: 'Two pictures side by side', asks: [['pic', 'First picture'], ['pic', 'Second picture']],
@@ -33,7 +38,7 @@
         return n;
     };
     const $ = (sel) => st && st.box.querySelector(sel);
-    const base = () => `/streams/managed/${encodeURIComponent(st.slotId)}/elsewhere/${SITE}`;
+    const base = () => `/streams/managed/${encodeURIComponent(st.slotId)}/elsewhere/${st.site}`;
     const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
     const check = (field, value) => api(`${base()}/check`, { method: 'POST', body: { field, value } }).then((r) => r.problems || [], () => []);
     const say = (text, kind) => { const s = $('.pt-status'); s.textContent = text || ''; s.dataset.kind = kind || ''; };
@@ -254,6 +259,7 @@
 
     // ── Save, Take back ──
     function sync() {
+        if (st && st.site !== SITE) return siteSync();
         if (!st || !st.page) return;
         const pageTab = st.tab === 'page';
         const dirty = pageTab ? ($('#pt-desc').value !== st.page.description || $('#pt-name').value !== st.page.name) : !!(st.rowsDirty || st.pressDirty);
@@ -268,17 +274,30 @@
     }
     function fail(err) {
         const d = err && err.data;
-        if (d && d.retry_after) return say(`One save a minute on RobotStreamer. Try again in ${d.retry_after} seconds.`, 'error');
-        say((err && err.message) || 'RobotStreamer did not answer. Try again.', 'error');
+        if (d && d.retry_after) return say(`One save a minute on ${st.label}. Try again in ${d.retry_after} seconds.`, 'error');
+        if (d && d.needs_scope && st.site !== SITE && st.fields) showNeed([d.needs_scope], d.relink_url);
+        // 409: nothing to change yet (no YouTube broadcast) or not linked: said plainly, not as a failure.
+        say((err && err.message) || `${st.label} did not answer. Try again.`, err && err.status === 409 ? '' : 'error');
+        // The page there is another one now (the YouTube broadcast ended): shown as it is, so nothing goes over it unseen.
+        if (d && d.code === 'page-moved') {
+            const mine = st;
+            api(base()).then((fresh) => {
+                if (st !== mine) return;
+                Object.assign(st, { page: fresh.page, versions: fresh.versions || {}, pageRef: fresh.page_ref });
+                (st.site === SITE ? fill : siteFill)();
+            }, () => {});
+        }
     }
+    // Each save and take-back names the page it was shown (server/profiles-elsewhere: page_ref).
+    const named = (body) => ({ ...body, page_ref: st.pageRef });
     async function run(work, done) {
-        st.busy = true; sync(); say('Saving on RobotStreamer…');
+        st.busy = true; sync(); say(`Saving on ${st.label}…`);
         try {
             const out = await work();
             const fresh = await api(base());
-            Object.assign(st, { page: fresh.page, versions: fresh.versions });
-            fill();
-            say(out.changed ? done : 'Nothing changed: RobotStreamer already shows this.', 'ok');
+            Object.assign(st, { page: fresh.page, versions: fresh.versions, pageRef: fresh.page_ref });
+            (st.site === SITE ? fill : siteFill)();
+            say(out.changed ? done : `Nothing changed: ${st.label} already shows this.`, 'ok');
         } catch (err) { fail(err); } finally { st.busy = false; sync(); }
     }
     function save() {
@@ -286,12 +305,12 @@
             const changes = {};
             if ($('#pt-name').value !== st.page.name) changes.name = $('#pt-name').value;
             if ($('#pt-desc').value !== st.page.description) changes.description = $('#pt-desc').value;
-            return run(() => api(base(), { method: 'PUT', body: changes }), 'Saved. People on your RobotStreamer page see it within a minute.');
+            return run(() => api(base(), { method: 'PUT', body: named(changes) }), 'Saved. People on your RobotStreamer page see it within a minute.');
         }
         return run(async () => {
             // The rows are RobotStreamer's (one save a minute); what a press does is Live's own, saved right after.
             const panels = st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, ...b }) => b) }));
-            const out = st.rowsDirty ? await api(base(), { method: 'PUT', body: { panels } }) : { changed: false };
+            const out = st.rowsDirty ? await api(base(), { method: 'PUT', body: named({ panels }) }) : { changed: false };
             // Saved with every change of the rows too: a press finds its button by the command, says it by the label.
             if (st.presses && (st.pressDirty || st.rowsDirty)) {
                 st.presses = await api(`${base()}/presses`, { method: 'PUT', body: { on: st.presses.on, cooldown: st.presses.cooldown, commands: commandsOf() } });
@@ -300,7 +319,7 @@
             return out;
         }, st.rowsDirty ? 'Saved. Your buttons are on RobotStreamer.' : 'Saved. A press does this from now on.');
     }
-    const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: { field: st.tab === 'page' ? 'description' : 'panels' } }), 'Taken back.');
+    const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: st.tab === 'page' ? 'description' : 'panels' }) }), 'Taken back.');
 
     function fill() {
         $('#pt-name').maxLength = st.fields.name.max;
@@ -362,7 +381,7 @@
     /** Open the slot's page there: its owner only (the server answers 403 to anybody else). */
     async function open(slotId, robotId) {
         if (st && st.box.isConnected) st.box.remove();
-        st = { slotId, robotId, tab: 'page', width: window.matchMedia('(min-width: 760px)').matches ? 'computer' : 'phone', descProblems: [], nameProblems: [], rowProblems: [], rows: [] };
+        st = { site: SITE, label: LABELS[SITE], slotId, robotId, tab: 'page', width: window.matchMedia('(min-width: 760px)').matches ? 'computer' : 'phone', descProblems: [], nameProblems: [], rowProblems: [], rows: [] };
         st.box = build();
         document.body.append(st.box);
         st.box.addEventListener('close', () => { if (st && st.box) st.box.remove(); st = null; });
@@ -371,7 +390,7 @@
         try {
             const data = await api(base());
             if (!st) return;
-            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {} });
+            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
             const presses = await api(`${base()}/presses`).catch(() => null), sounds = await soundsOf();
             if (!st) return;
             Object.assign(st, { presses, sounds });
@@ -380,6 +399,108 @@
             showTab('page');
         } catch (err) { if (st) fail(err); }
     }
+
+    // ── Twitch, YouTube, Kick: the fields that site has (fields()), nothing more ──
+    function siteSync() {
+        if (!st || !st.page) return;
+        let dirty = false, bad = false;
+        for (const [k, inp] of Object.entries(st.inputs)) {
+            const back = st.box.querySelector(`[data-back="${k}"]`);
+            // Shown once there is something to take back: before the first save it would only be one more grey button.
+            if (back) { back.hidden = !(st.versions[k] > 0) || inp.disabled; back.disabled = st.busy; }
+            if (inp.disabled) continue;
+            if (inp.value !== (st.page[k] ?? '')) dirty = true;
+            if ((st.problems[k] || []).length) bad = true;
+        }
+        $('.pt-save').disabled = !dirty || bad || st.busy;
+    }
+    function siteCount(k) {
+        const c = st.box.querySelector(`[data-count="${k}"]`), max = st.fields[k].max;
+        if (!c || !max) return;
+        const n = [...st.inputs[k].value].length;
+        c.textContent = `${n} of ${max} characters`;
+        c.dataset.over = n > max ? '1' : '';
+    }
+    function siteFill() {
+        for (const [k, inp] of Object.entries(st.inputs)) { inp.value = st.page[k] ?? ''; st.problems[k] = []; st.box.querySelector(`[data-problem="${k}"]`).textContent = ''; siteCount(k); }
+        siteSync();
+    }
+    const listed = (words) => (words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words.at(-1)}` : words[0]);
+    // Said before anything is typed: the fields it needs stay shut until the link has the permission.
+    function showNeed(scopes, url) {
+        const fields = Object.keys(st.fields).filter((k) => scopes.includes(st.fields[k].scope));
+        for (const k of fields) if (st.inputs[k]) st.inputs[k].disabled = true;
+        const what = listed(fields.map((k) => `your ${(st.fields[k].label || k).toLowerCase()}`));
+        const box = $('.pt-need');
+        box.replaceChildren(el('p', { text: `${st.label} needs one more permission before you can change ${what} here. Link ${st.label} again to give it.` }),
+            el('button', { type: 'button', class: 'ovk-btn ovk-btn--primary', text: 'Link again', on: { click: () => {
+                const site = st.site;
+                st.box.close();
+                // The Go live screen's own sign-in window, which finishes the link there; elsewhere the address itself.
+                if (typeof window._wsConnectPlatform === 'function') window._wsConnectPlatform(site, scopes.join(' '));
+                else window.open(url, 'restream_oauth', 'width=620,height=800');
+            } } }));
+        box.hidden = false;
+        siteSync();
+    }
+    function siteSave() {
+        const changes = {};
+        for (const [k, inp] of Object.entries(st.inputs)) if (!inp.disabled && inp.value !== (st.page[k] ?? '')) changes[k] = inp.value;
+        return run(() => api(base(), { method: 'PUT', body: named(changes) }), `Saved. It is on ${st.label} now.`);
+    }
+    function siteField(k, rule) {
+        const id = `pt-f-${k}`, words = (rule.label || k).toLowerCase();
+        const long = rule.lines !== 1;
+        const inp = el(long ? 'textarea' : 'input', { id, class: `form-input${long ? ' pt-plain' : ''}`, rows: long ? 6 : null, autocomplete: 'off',
+            'aria-describedby': `${id}-problem`, on: { input: () => { siteCount(k); st.recheck[k](); siteSync(); } } });
+        const line = el('p', { id: `${id}-problem`, class: 'pt-problem', 'data-problem': k, 'aria-live': 'polite' });
+        st.inputs[k] = inp;
+        const mine = st;
+        st.recheck[k] = debounce(async () => {
+            if (st !== mine) return;
+            const text = inp.value, newest = ticket(`${st.site}:${k}`);
+            const problems = await check(k, text);
+            if (st !== mine || !newest() || inp.value !== text) return;
+            st.problems[k] = problems;
+            line.textContent = problems.length ? problems[0].words : '';
+            siteSync();
+        }, 250);
+        return el('div', { class: 'pt-field' }, el('label', { for: id, text: rule.label || k }),
+            rule.rule ? el('p', { class: 'pt-hint', text: `It must be ${rule.rule}.` }) : null,
+            inp, line,
+            el('div', { class: 'pt-field-foot' }, el('span', { class: 'pt-count ovk-muted', 'data-count': k, 'aria-live': 'polite' }),
+                el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', 'data-back': k, hidden: true, text: 'Take back', 'aria-label': `Take back your ${words}`,
+                    on: { click: () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: k }) }), `Your ${words} is back as before your last save.`) } })));
+    }
+    /** Open the slot's page on Twitch, YouTube or Kick: its owner only (the server answers 403 to anybody else). */
+    async function openSite(slotId, site) {
+        if (!TITLES[site]) return;
+        if (st && st.box.isConnected) st.box.remove();
+        const mine = st = { site, label: LABELS[site], slotId, inputs: {}, recheck: {}, problems: {}, versions: {} };
+        const title = TITLES[site];
+        const box = st.box = el('dialog', { id: 'ov-page-there', class: 'ovk-sheet pt-sheet pt-site', 'aria-label': title },
+            el('div', { class: 'ovk-sheet-head' }, el('h2', { text: title }),
+                el('button', { type: 'button', class: 'ovk-icon-btn pt-close', 'aria-label': 'Close', text: '✕', on: { click: () => box.close() } })),
+            el('div', { class: 'ovk-sheet-body' }, el('p', { class: 'pt-hint', text: `What people see on ${st.label}, changed from here.` }),
+                el('div', { class: 'pt-need', role: 'status', hidden: true }), el('div', { class: 'pt-site-fields' }), el('p', { class: 'pt-hint pt-no-api' })),
+            el('div', { class: 'pt-foot' }, el('p', { class: 'pt-status', role: 'status' }),
+                el('div', { class: 'pt-actions' }, el('button', { type: 'button', class: 'ovk-btn ovk-btn--primary pt-save', disabled: true, text: 'Save', on: { click: siteSave } }))));
+        document.body.append(box);
+        box.addEventListener('close', () => { box.remove(); if (st === mine) st = null; });
+        box.showModal();
+        say(`Reading your page on ${st.label}…`);
+        try {
+            const data = await api(base());
+            if (st !== mine) return;
+            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
+            $('.pt-site-fields').replaceChildren(...Object.entries(data.fields).map(([k, rule]) => siteField(k, rule)));
+            $('.pt-no-api').textContent = data.no_api || '';
+            siteFill();
+            if (data.missing && data.missing.length) showNeed([...new Set(data.missing.map((m) => m.scope))], data.relink_url);
+            say('');
+        } catch (err) { if (st === mine) { $('.pt-foot .pt-actions').hidden = true; fail(err); } }
+    }
+
     // The channel's sounds, by command, for the sound box's suggestions (Chat owns them; none is fine).
     async function soundsOf() {
         try {
@@ -390,6 +511,6 @@
             return [...new Set(list.map((x) => String(x.command || '')).filter(Boolean))].sort();
         } catch { return []; }
     }
-    window.addEventListener('resize', debounce(() => { if (st && st.tab === 'page') drawPreview(); }, 150));
-    window.ovPageThere = { open };
+    window.addEventListener('resize', debounce(() => { if (st && st.site === SITE && st.tab === 'page') drawPreview(); }, 150));
+    window.ovPageThere = { open, openSite, titles: TITLES };
 })();

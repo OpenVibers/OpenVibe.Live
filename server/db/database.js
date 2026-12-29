@@ -3686,7 +3686,7 @@ async function createRestreamDestination(userId, fields) {
 async function updateRestreamDestination(id, fields, expectedRevision = null) {
     const allowed = new Set(['name', 'server_url', 'stream_key', 'enabled', 'auto_start', 'quality_preset',
         'custom_video_bitrate', 'custom_audio_bitrate', 'custom_fps', 'custom_encoder_preset', 'srt_latency_ms', 'srt_passphrase',
-        'channel_url', 'chat_relay', 'powerchat_relay', 'powerchat_count_views', 'managed_stream_id', 'connection_id']);
+        'channel_url', 'chat_relay', 'powerchat_relay', 'powerchat_count_views', 'managed_stream_id', 'connection_id', 'keep_title']);
     const filtered = Object.entries(fields || {}).filter(([key]) => allowed.has(key));
     if (!filtered.length) return await getRestreamDestinationById(id);
 
@@ -3702,6 +3702,11 @@ async function updateRestreamDestination(id, fields, expectedRevision = null) {
     const res = await run(`UPDATE restream_destinations SET ${updates.join(', ')} WHERE ${where}`, params);
     if (expectedRevision != null && !res.changes) return null;
     return await getRestreamDestinationById(id);
+}
+
+/** What the site said the last time a title was sent to it (null: it took it). Not an edit: the revision stays. */
+async function setRestreamDestinationPageError(id, text) {
+    await run('UPDATE restream_destinations SET page_error = ? WHERE id = ?', [text == null ? null : String(text).slice(0, 300), id]);
 }
 
 async function deleteRestreamDestination(id) {
@@ -5611,7 +5616,7 @@ module.exports = {
     // Restream destinations
     getRestreamDestinationsByUserId, getRestreamDestinationById,
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,
-    createRestreamDestination, updateRestreamDestination, deleteRestreamDestination,
+    createRestreamDestination, updateRestreamDestination, setRestreamDestinationPageError, deleteRestreamDestination,
     getPlatformConnection, getPlatformConnectionById, getPlatformConnectionsByUserId,
     upsertPlatformConnection, updatePlatformConnectionTokens, updatePlatformConnectionLiveStatus, updatePlatformConnectionLiveStatusIfChannel, deletePlatformConnection,
     // PowerChat

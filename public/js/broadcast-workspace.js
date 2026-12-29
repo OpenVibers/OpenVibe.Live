@@ -5011,6 +5011,12 @@ function _wsRenderRestreamList(container) {
                 <span><i class="fa-solid fa-triangle-exclamation"></i> ${esc(oauthSt.live_message || (oauthSt.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.'))}</span>
                 <button class="btn btn-small btn-primary" onclick="_wsRetryPlatform('${d.platform}', ${d.id})"><i class="fa-solid fa-rotate-right"></i> Retry</button>
             </div>` : '';
+        // The title kept there too (keep_title): what the site said the last time, and Link again when it needs a permission.
+        const pageNote = d.keep_title ? `
+            <div class="bc-ws-restream-page-note${d.page_error ? ' is-error' : ''}" role="status">
+                <span>${d.page_error ? esc(d.page_error) : `Your title is kept on ${esc(plat.name)}.`}</span>
+                ${d.page_relink_scope ? `<button type="button" class="btn btn-small btn-outline" onclick="_wsConnectPlatform('${d.platform}', '${esc(d.page_relink_scope)}')">Link again</button>` : ''}
+            </div>` : '';
         return `
         <div class="bc-ws-restream-card${statusClass}${coolMs > 0 ? ' cooling' : ''}" data-restreamid="${d.id}">
             <div class="bc-ws-restream-card-hd">
@@ -5037,7 +5043,8 @@ function _wsRenderRestreamList(container) {
                 <span class="muted" style="font-size:0.78rem">${esc(d.server_url || '')} · ${d.transport === 'srt' ? 'Stream ID' : 'Key'}: ****${esc(d.stream_key ? d.stream_key.slice(-4) : '')}</span>
                 <span class="muted" style="font-size:0.78rem">${d.transport === 'srt' ? `SRT · ${d.srt_latency_ms || 120} ms latency${d.has_srt_passphrase ? ' · encrypted' : ''} · ` : ''}Quality: ${esc(d.quality_preset || 'auto')}${d.custom_encoder_preset ? ` · ${esc(d.custom_encoder_preset)}` : ''}</span>
             </div>
-            ${coolBanner}${liveBanner}
+            ${coolBanner}${liveBanner}${pageNote}
+            ${d.page_there && window.ovPageThere && window.ovPageThere.titles[d.platform] ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" onclick="ovPageThere.openSite(_wsState.selectedId, '${d.platform}')">${esc(window.ovPageThere.titles[d.platform])}</button>` : ''}
         </div>`;
     }).join('');
 }
@@ -5394,6 +5401,11 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                             <input type="checkbox" id="ws-rs-chat-relay" ${existing?.chat_relay ? 'checked' : ''}>
                             <i class="fa-solid fa-comments"></i><span>Chat relay</span>
                         </label>
+                        ${existing && existing.connection_id != null && ['twitch', 'youtube', 'kick'].includes(existing.platform) ? `
+                        <label class="bc-toggle-label bc-ws-toggle-chip" title="Send the title you save here to this site too">
+                            <input type="checkbox" id="ws-rs-keep-title" ${existing.keep_title ? 'checked' : ''}>
+                            <i class="fa-solid fa-heading"></i><span>Keep title</span>
+                        </label>` : ''}
                     </div>
                 </div>
                 <div class="bc-ws-toggle-group bc-ws-pc-only">
@@ -5623,6 +5635,8 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             srt_latency_ms: parseInt(document.getElementById('ws-rs-srt-latency')?.value) || null,
         };
         if (!isEdit) body.managed_stream_id = slot;
+        const keepTitle = document.getElementById('ws-rs-keep-title');
+        if (keepTitle) body.keep_title = keepTitle.checked;
         // Passphrase: blank keeps the saved one; the checkbox removes it; text replaces it.
         const passEl = document.getElementById('ws-rs-srt-passphrase');
         if (document.getElementById('ws-rs-srt-clear-pass')?.checked) body.srt_passphrase = '';
@@ -5786,9 +5800,10 @@ function _wsRenderRestreamConnect(platform) {
 }
 
 /** Open the OAuth popup and finish setup when it reports back. */
-function _wsConnectPlatform(platform) {
+function _wsConnectPlatform(platform, scope) {
     const slot = _wsState.selectedId;
-    const url = `/api/restream/oauth/${platform}/start?managed_stream_id=${encodeURIComponent(slot)}`;
+    // scope: one more permission a switched-on field needs (Keep title); the link keeps working without it.
+    const url = `/api/restream/oauth/${platform}/start?managed_stream_id=${encodeURIComponent(slot)}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`;
     const w = 620, h = 800;
     const left = window.screenX + Math.max(0, (window.outerWidth - w) / 2);
     const top = window.screenY + Math.max(0, (window.outerHeight - h) / 2);
