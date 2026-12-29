@@ -18,7 +18,9 @@ const config = require('../config');
 const { PROTOCOL, planeSocket, planeSecret } = require('./client');
 
 const FIELDS = ['kind', 'type', 'paused', 'producerId', 'rtpParameters', 'rtpCapabilities',
-    'iceParameters', 'iceCandidates', 'iceState', 'dtlsParameters', 'dtlsState', 'appData'];
+    'iceParameters', 'iceCandidates', 'iceState', 'dtlsParameters', 'dtlsState', 'tuple', 'rtcpTuple', 'appData'];
+// What this plane carries beyond WHIP and WHEP (step 2: the recorder's plain RTP transports). Live asks for no more.
+const CAN = ['plain'];
 // What Live may ask of each kind of object (nothing else is reachable from the socket).
 const CALLS = {
     router: ['close'],
@@ -26,7 +28,10 @@ const CALLS = {
     producer: ['getStats', 'pause', 'resume', 'enableTraceEvent', 'close'],
     consumer: ['getStats', 'pause', 'resume', 'requestKeyFrame', 'close'],
 };
-const MAKES = { createRouter: [null, 'router'], createWebRtcTransport: ['router', 'transport'], produce: ['transport', 'producer'], consume: ['transport', 'consumer'] };
+const MAKES = {
+    createRouter: [null, 'router'], createWebRtcTransport: ['router', 'transport'], createPlainTransport: ['router', 'transport'],
+    produce: ['transport', 'producer'], consume: ['transport', 'consumer'],
+};
 
 const objects = new Map();   // id → { o, t, parent }, in the order they were made (parents first)
 let worker = null;
@@ -57,7 +62,8 @@ function track(o, t, parent) {
     if (t === 'producer') {
         o.on('trace', (e) => {
             const p = e.info && e.info.rtpPacket;
-            emit({ ev: 'trace', id: o.id, e: { type: e.type, direction: e.direction, info: { rtpPacket: p ? { payloadSize: p.payloadSize, payloadType: p.payloadType } : null } } });
+            // mediasoup gives sizes as BigInt, which JSON cannot carry: without Number() no trace ever left the plane.
+            emit({ ev: 'trace', id: o.id, e: { type: e.type, direction: e.direction, info: { rtpPacket: p ? { payloadSize: Number(p.payloadSize), payloadType: p.payloadType } : null } } });
         });
     }
     return describe(o, t, parent);
@@ -83,6 +89,13 @@ const METHODS = {
         if (!CALLS[t].includes(fn)) throw new Error(`cannot ${fn} a ${t}`);
         const result = await o[fn](...(Array.isArray(args) ? args : []));
         return { result: result === undefined ? null : result, self: describe(o, t, parent) };
+    },
+    // Live writes down what the next Live needs to carry an object on (a recording's start time) after making it.
+    tag({ id, appData }) {
+        const entry = objects.get(id);
+        if (!entry) throw new Error(`the media plane holds no object ${id}`);
+        if (appData && typeof appData === 'object') Object.assign(entry.o.appData, appData);
+        return describe(entry.o, entry.t, entry.parent);
     },
     state() { return [...objects.values()].map(({ o, t, parent }) => describe(o, t, parent)); },
 };
@@ -115,7 +128,7 @@ function serve(socket, secret, startedAt) {
                 if (live && live !== socket) live.destroy();
                 live = socket;
                 console.log(`[MediaPlane] Live attached (protocol ${q.a.protocol}); holding ${objects.size} object(s)`);
-                send(socket, { id: q.id, r: { protocol: PROTOCOL, pid: process.pid, workerPid: worker.pid, startedAt } });
+                send(socket, { id: q.id, r: { protocol: PROTOCOL, pid: process.pid, workerPid: worker.pid, startedAt, can: CAN } });
                 continue;
             }
             const method = METHODS[q.m];

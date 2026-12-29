@@ -16,10 +16,15 @@ WHEP, against both processes on one machine. Live is stopped (SIGTERM, like a de
 
 - the publisher's connection never leaves `connected`;
 - the viewer's decoded frames keep rising, with the longest gap 81 to 138 ms over eight runs (the limit is 500 ms);
-- the stream comes back as it was: live, publishing, one viewer, and both DELETEs still reach their sessions.
+- the stream comes back as it was: live, publishing, one viewer, the same stream row (number, start time, one row for
+  the slot), and both DELETEs still reach their sessions;
+- the recording goes on (step 2): the test's Media gets the recording's RTP with the longest gap 65 to 91 ms over five runs (the
+  limit is 500 ms), in the one VOD it started in, and the recording is finished once, at the publisher's DELETE.
 
-With the switch off, the same run shows today's behaviour: the picture stops for 7 to 14 s and the publisher loses
-its session. The same file checks that, with the switch on, the recorder makes no Media VOD for a WebRTC stream.
+With the switch off, the same run shows today's behaviour: the picture and the recording stop for 7 to 14 s and the
+publisher loses its session. The same file checks the recorder without processes: on a plane from before step 2 it
+makes no Media VOD for a WebRTC stream; on a plane that carries plain RTP, Live's shutdown leaves the recording
+running and the next Live takes it back.
 
 ## What holds state today
 
@@ -80,8 +85,11 @@ of the plane. The only additions:
 - **The wire** is one JSON object per line:
   - Live sends `{id, m, a}` and gets back `{id, r}` or `{id, e}`.
   - The plane sends events as `{ev, id, …}`.
-  - The methods are `make` (router, WebRTC transport, producer, consumer), `call` (an allowlist per object kind:
-    nothing else on a mediasoup object can be reached) and `state` (every object, parents first).
+  - The methods are `make` (router, WebRTC or plain RTP transport, producer, consumer), `call` (an allowlist per
+    object kind: nothing else on a mediasoup object can be reached), `tag` (add to an object's `appData`) and
+    `state` (every object, parents first).
+  - The hello's answer says what the plane carries beyond WHIP and WHEP: `can: ['plain']` since step 2. A plane
+    without it is a step-1 plane, and Live asks it for no plain transport.
 - **One Live at a time.** A newer hello takes over and closes the older connection. During a restart that is the
   new Live taking over from the one draining. Events go to the attached Live only. While none is attached they are
   not kept: `state` says where everything stands.
@@ -95,10 +103,13 @@ WHEP viewers, so nobody notices. The new Live boots:
 1. It refreshes the heartbeats.
 2. It attaches.
 3. It asks `state` and rebuilds each room from its router's `roomId`.
-4. It keeps the WHIP and WHEP transports and closes every other one. Browser-studio and `/ws/broadcast` transports
-   lost their signalling socket with the old process, which is today's behaviour for them; see the next steps.
+4. It keeps the WHIP and WHEP transports and the recorder's plain transports, and closes every other one.
+   Browser-studio and `/ws/broadcast` transports lost their signalling socket with the old process, which is
+   today's behaviour for them; see the next steps.
 5. It rebuilds the WHIP and WHEP sessions. Each WHIP session is watched again, ICE grace included (a transport that
    is `disconnected` gets its 15 s again), and its heartbeat restarts.
+6. It rebuilds the recordings (`recorder.adoptPlaneRecordings`), so the boot's reconcile finds the stream recording
+   and starts no second VOD.
 
 The stream stays live in the database, so its page, its viewer count and its agent-stream state are as before. The
 publisher's PATCH and DELETE reach their session again. While Live is down (a second or two), a WHIP POST gets
@@ -148,23 +159,42 @@ a Live deploy that switches `current` and prunes old releases never changes the 
 - **Memory**, measured idle on this machine: the plane's Node process is about 75 MB and the worker 10 MB. Per
   connection the cost is mediasoup's, as today, only in the other process. Live saves the worker it no longer starts.
 
-## The recorder's and the restreams' part
+## The recorder (step 2)
 
-Neither is carried over a restart in step 1.
+A WebRTC recording is two plain RTP consumers, one for the picture and one for the sound, sending to the ports
+Media's ffmpeg listens on (127.0.0.1:12000-12199). With the switch on they are made in the plane:
 
-- **With the switch on, step 1 has no PlainRTP or direct transports.** The plane answers that it "carries no plain
-  RTP transport yet". The recorder therefore starts no server recording for a WebRTC stream, so no Media VOD is
-  made that would get nothing (`recorder.js` logs "not recorded by the server"). A browser studio's fallback
-  recorder starts after about 24 s; a WHIP stream has no replay. There are also no restreams, no live thumbnails
-  from the server and no AI frames or speech capture for it. Turn the switch on only for test slots until step 2
-  ships.
-- **Step 2, the recorder:** plain transports and their consumers move into the plane, and their `appData` carries the
-  recording (stream, VOD, part). Media's ffmpeg keeps receiving RTP while Live restarts, so the recording has no
-  seam. The new Live rebuilds `recorder.activeRecordings` from the plane, and its shutdown no longer stops a
-  recording the plane carries.
-- **Step 3, the restreams:** their ffmpeg children stop being Live's. The plane, which outlives Live, starts them
-  and holds them, and Live asks for them over the socket the way it asks for transports. Their RTP never leaves the
-  plane's host.
+- **At the start** each plain transport's `appData.recording` carries the recording: stream, VOD, part, mode, title,
+  kind, producer and keyframe interval. Once the part sends, its start time is tagged on as `appData.mediaStartedAt`
+  (time 0 of the VOD, which live clips measure from).
+- **At Live's shutdown** `recorder.stopAll()` leaves a part the plane carries alone: nothing is stopped, and Media
+  is not told to finish. The plane keeps sending.
+- **At the next Live's attach** each recording is rebuilt from its tags. Per stream the newest part still sending
+  goes on, with its keyframe requests and its watch for a late camera or microphone. A part that never began
+  sending (Live stopped in the middle of a start or a roll) is dropped, as a failed start is. Any other part, or one
+  whose stream is no longer live, is finished in Media.
+- **The plane restarts.** Its plain transports are gone. Media notices the silence, and the recorder's check against
+  Media (`checkActiveRecordings`) finishes the part and starts the next one, as after a Media restart.
+
+A plane from before step 2 says no `plain` in its hello. Live then starts no server recording for a WebRTC stream,
+so no Media VOD is made that would get nothing. A browser studio's fallback recorder starts after about 24 s; a WHIP
+stream has no replay.
+
+Step 2 also fixed a step-1 fault: mediasoup gives an RTP packet's size as a BigInt, which JSON cannot carry, so no
+RTP trace event ever left the plane. The recorder needs those events to know that a producer really sends.
+
+Still missing with the switch on, until the next steps: restreams, live thumbnails, AI frames and speech capture.
+They ask for plain or direct consumers that Live does not tag, so they close at a Live restart, as today.
+
+## What the server needs for each step
+
+| Step | What the server needs | Turn it on | Turn it off |
+|---|---|---|---|
+| 1. WHIP and WHEP | The plane's unit and Live's drop-in, the env lines, the pinned release (below) | `LIVE_MEDIA_PLANE=1`, Live restarted when nobody is live | Remove the line, Live restarted when nobody is live |
+| 2. The recorder | Nothing new: the plane binds no new port and only sends to 127.0.0.1:12000-12199, where Media listens. The pinned plane must be a release with step 2 (`can: ['plain']` in its journal line `Live attached`), so the plane is moved to it when nobody streams (Upgrading the plane itself) | On with step 1, once the plane runs a step-2 release | As step 1. A plane left on a step-1 release keeps the recorder off |
+| 3. Restreams | Not built yet | | |
+| 4. Site player and studio | Not built yet | | |
+| 5. Thumbnails, AI frames, speech | Not built yet | | |
 
 ## Setting it up on the server
 
@@ -253,10 +283,11 @@ journal says `media plane attached`.
 
 ## Steps
 
-1. **This step:** the separate process, WHIP ingest and WHEP viewing of a stream carried through a Live restart or
+1. **Done:** the separate process, WHIP ingest and WHEP viewing of a stream carried through a Live restart or
    crash, and Live re-attaching. Behind `LIVE_MEDIA_PLANE`, off by default.
-2. **The recorder in the plane**, so the VOD has no seam (above).
-3. **Restreams in the plane**, so Twitch, YouTube and the rest stay up.
+2. **Done: the recorder in the plane**, so the VOD has no seam and there is no second VOD (above).
+3. **Restreams in the plane**, so Twitch, YouTube, Kick and RobotStreamer stay up: the plane starts and holds their
+   ffmpeg (and the RobotStreamer passthrough), and Live re-attaches to them after its start.
 4. **The site's own player and the browser studio.** `/ws/broadcast` is a socket into Live and goes with it. Its
    transports can stay in the plane (tag them, keep them at the attach), and after the reconnect the player can take
    its existing consumer back instead of building a new one. Then the restart notice can say "reconnect quietly".

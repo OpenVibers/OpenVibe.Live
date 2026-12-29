@@ -2,8 +2,9 @@
 /*
  * Live, for test/media-plane-restart.test.js: Live's real database (PGlite under DATA_DIR, so it outlives the
  * process like production's), its SFU, WHIP and WHEP code with the routes and body parsers server/index.js gives
- * them, the boot's heartbeat refresh and SFU init, and the shutdown's webrtcSFU.closeAll() on SIGTERM. The test stops
- * and starts it the way a deploy restarts Live. SEED=<n> first makes user n and a public agent stream and prints it.
+ * them, its recorder (against the test's Media at MEDIA_URL), the boot's heartbeat refresh, SFU init and recording
+ * reconcile, and the shutdown's recorder.stopAll() and webrtcSFU.closeAll() on SIGTERM. The test stops and starts it
+ * the way a deploy restarts Live. SEED=<n> first makes user n and a public agent stream and prints it.
  */
 process.env.NODE_ENV = 'test';
 const express = require('express');
@@ -12,6 +13,7 @@ const db = require('../../server/db/database');
 const sfu = require('../../server/streaming/webrtc-sfu');
 const whip = require('../../server/streaming/whip-handler');
 const whep = require('../../server/streaming/whep-handler');
+const recorder = require('../../server/streaming/recorder');
 const service = require('../../server/agent-streams/service');
 
 require('../../server/streaming/calls-authority').removeStreamChannel = async () => {};
@@ -52,15 +54,20 @@ async function main() {
         res.json({
             state: agent && agent.state, live: !!live, sfuReady: sfu.ready,
             publishing: !!(live && whip.hasActiveSessionsForStream(live.id)), viewers: live ? whep.countForStream(live.id) : 0,
+            stream: live && { id: live.id, startedAt: String(live.started_at),
+                rows: Number((await db.get('SELECT COUNT(*) AS n FROM streams WHERE managed_stream_id = ?', [agent.managed_stream_id])).n) },
+            recording: live && recorder.getActiveRecording(live.id) ? recorder.getActiveRecording(live.id).vodId : null,
         });
     });
 
     const server = http.createServer(app);
     await new Promise((resolve) => server.listen(Number(process.env.PORT), '127.0.0.1', resolve));
     for (let i = 0; i < 100 && !sfu.ready; i++) await new Promise((r) => setTimeout(r, 50));
+    await recorder.reconcileLiveRecordings();   // server/index.js runs it 20 s after the boot: a stream not recording gets a part
     console.log(`FIXTURE ${JSON.stringify({ ready: sfu.ready, seeded })}`);
 
     process.once('SIGTERM', async () => {
+        try { recorder.stopAll(); } catch { /* as server/index.js */ }
         try { sfu.closeAll(); } catch { /* as server/index.js */ }
         server.closeAllConnections();
         server.close();

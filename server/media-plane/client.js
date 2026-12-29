@@ -60,6 +60,11 @@ class Remote extends EventEmitter {
     pause() { return this._call('pause'); }
     resume() { return this._call('resume'); }
     enableTraceEvent(types) { return this._call('enableTraceEvent', types); }
+    /** Add to the object's appData, here and in the plane (where the next Live reads it). */
+    async tag(appData) {
+        const self = await this._plane.request('tag', { id: this.id, appData });
+        this.appData = (self && self.appData) || { ...this.appData, ...appData };
+    }
 }
 
 const make = (o, fn, options) => o._plane.request('make', { parent: o.id, fn, options }).then((d) => build(o._plane, d));
@@ -68,7 +73,8 @@ class RemoteRouter extends Remote {
     // The plane's consume answers the real question; a producer it does not hold cannot be consumed.
     canConsume({ producerId }) { return this._plane.objects.has(producerId); }
     createWebRtcTransport(options) { return make(this, 'createWebRtcTransport', options); }
-    createPlainTransport() { return notYet('plain RTP transport (recorder, restreams)'); }
+    // A plane from before step 2 answers no 'plain' in its hello: the recorder then records nothing, as in step 1.
+    createPlainTransport(options) { return this._plane.can.includes('plain') ? make(this, 'createPlainTransport', options) : notYet('plain RTP transport (recorder, restreams)'); }
     createDirectTransport() { return notYet('direct transport'); }
 }
 
@@ -92,7 +98,7 @@ const build = (plane, d) => new (KINDS[d.t] || Remote)(plane, d);
 class Plane extends EventEmitter {
     constructor({ file = planeSocket(), secret = planeSecret() } = {}) {
         super();
-        Object.assign(this, { file, secret, objects: new Map(), pending: new Map(), seq: 0, attached: false, socket: null, pid: null });
+        Object.assign(this, { file, secret, objects: new Map(), pending: new Map(), seq: 0, attached: false, socket: null, pid: null, can: [] });
     }
 
     attach(timeoutMs = 3000) {
@@ -121,6 +127,7 @@ class Plane extends EventEmitter {
                         if (hello.protocol !== PROTOCOL) return fail(new Error(`media plane speaks protocol ${hello.protocol}, this Live ${PROTOCOL}`));
                         this.attached = true;
                         this.pid = hello.workerPid;
+                        this.can = Array.isArray(hello.can) ? hello.can : [];
                         resolve(hello);
                     },
                     reject: (err) => { clearTimeout(timer); fail(err); },

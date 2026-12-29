@@ -8,13 +8,16 @@
  * database, SFU, WHIP and WHEP code), both processes on this machine. Live is stopped (SIGTERM, a deploy) and started
  * again, then killed (SIGKILL, a crash) and started again: the publisher's connection never leaves 'connected', the
  * viewer's decoded frames keep rising with no gap over 500 ms, and the stream's state comes back (live, publishing,
- * one viewer; the publisher's and the viewer's DELETE still reach their sessions). The same with the switch off is
- * today's behaviour: the picture stops and the publisher loses its session. With the switch on, the recorder makes
- * no Media VOD for a WebRTC stream (the plane has no PlainRTP yet).
+ * one viewer; the publisher's and the viewer's DELETE still reach their sessions). The stream keeps its row (number,
+ * start time). Step 2, the recorder: the recording's RTP reaches the test's Media with no gap over 500 ms, in the one
+ * VOD it started in, and is finished once, at the publisher's DELETE. The same with the switch off is today's
+ * behaviour: the picture and the recording stop and the publisher loses its session. A plane from before step 2
+ * carries no PlainRTP: then the recorder makes no Media VOD for a WebRTC stream.
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const dgram = require('node:dgram');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
@@ -23,25 +26,120 @@ const { spawn } = require('node:child_process');
 const harness = require('openvibe-shared/browser-harness');
 const mediasoup = require('mediasoup');
 
-// With the switch on, a WebRTC stream gets no Media recording: the plane carries no PlainRTP yet, and a VOD made
-// then would get nothing. Off, the recorder starts as today.
+// The recorder on a media plane, without processes: a plane from before step 2 (no 'plain' in its hello) gets no
+// recording; one that carries plain RTP does, Live's shutdown leaves that recording running, and the next Live takes
+// the newest part that still sends back, finishes an older one and drops one that never began. Off: as today.
 async function recorderUnderThePlane() {
     const recorder = require('../server/streaming/recorder');
+    const sfu = require('../server/streaming/webrtc-sfu');
     const db = require('../server/db/database');
     const media = require('../server/media-client');
-    const made = [];
-    db.getStreamById = async (id) => ({ id, is_live: 1, protocol: 'webrtc', user_id: 1, title: 'Fixture' });
+    const made = [], calls = [];
+    const getStream = db.getStreamById, start = recorder._startRtpRecording, elsewhere = recorder._recordedElsewhere;
+    const saved = { createVod: media.createVod, ingestRtpStop: media.ingestRtpStop, deleteVod: media.deleteVod };
+    db.getStreamById = async (id) => ({ id, is_live: id === 13 ? 0 : 1, protocol: 'webrtc', user_id: 1, title: 'Fixture' });
     recorder._recordedElsewhere = async () => false;
     recorder._startRtpRecording = async (id) => { made.push(id); };
     media.createVod = async () => { made.push('vod'); return { id: 1 }; };
-    process.env.LIVE_MEDIA_PLANE = '1';
-    await recorder.startRecording(9, 'webrtc', {}, { mode: 'vod' });
-    assert.deepEqual(made, [], 'switch on: no recording is started');
-    assert.ok(!recorder.activeRecordings.has(9));
-    process.env.LIVE_MEDIA_PLANE = '';
-    await recorder.startRecording(10, 'webrtc', {}, { mode: 'vod' });
-    assert.deepEqual(made, [10], 'switch off: the recording starts as today');
-    recorder.activeRecordings.clear();
+    media.ingestRtpStop = async (vod) => { calls.push(['stop', vod]); };
+    media.deleteVod = async (vod) => { calls.push(['delete', vod]); };
+    try {
+        process.env.LIVE_MEDIA_PLANE = '1';
+        sfu.worker = { attached: true, can: [] };
+        await recorder.startRecording(9, 'webrtc', {}, { mode: 'vod' });
+        assert.deepEqual(made, [], 'a plane without plain RTP: no recording is started');
+        assert.ok(!recorder.activeRecordings.has(9));
+        sfu.worker = { attached: true, can: ['plain'] };
+        await recorder.startRecording(11, 'webrtc', {}, { mode: 'vod' });
+        assert.deepEqual(made, [11], 'a plane with plain RTP: the recording starts');
+
+        // Shutdown on the plane: a running part is left to the plane; one still starting is stopped as today.
+        const running = { vodId: 'v1', type: 'rtp', webrtcState: { roomId: 'stream-11' }, mediaStartedAt: 1 };
+        recorder.activeRecordings.set(11, running);
+        recorder.activeRecordings.set(12, { vodId: 'v2', type: 'rtp', webrtcState: null });
+        recorder.stopAll();
+        assert.equal(recorder.activeRecordings.size, 0);
+        assert.ok(!running._cancel, 'the plane\'s part is not stopped');
+        await sleep(20);
+        assert.deepEqual(calls, [['stop', 'v2']], 'only the part the plane does not carry is finished');
+        calls.length = 0;
+
+        // The next Live: stream 11 has an older part (paused at a roll), the new one, and a third that never began.
+        const plain = (id) => ({ id, closed: false, close() { this.closed = true; } });
+        const consumer = (paused) => ({ producerId: 'p1', closed: false, paused });
+        await recorder.adoptPlaneRecordings([
+            { roomId: 'stream-11', transport: plain('t1'), consumer: consumer(true), streamId: 11, vodId: 'old', part: 1, kind: 'video', mediaStartedAt: 100 },
+            { roomId: 'stream-11', transport: plain('t2'), consumer: consumer(false), streamId: 11, vodId: 'new', part: 2, kind: 'video', mediaStartedAt: 200, startedAt: 150 },
+            { roomId: 'stream-11', transport: plain('t3'), consumer: consumer(true), streamId: 11, vodId: 'never', part: 3, kind: 'video', startedAt: 300 },
+            { roomId: 'stream-13', transport: plain('t4'), consumer: consumer(false), streamId: 13, vodId: 'ended', part: 1, kind: 'video', mediaStartedAt: 50 },
+        ]);
+        const rec = recorder.activeRecordings.get(11);
+        assert.equal(rec && rec.vodId, 'new', 'the newest part that sends goes on');
+        assert.equal(rec.part, 2);
+        assert.equal(rec.mediaStartedAt, 200, 'its footage keeps its time 0');
+        assert.equal(rec.webrtcState.videoTransportId, 't2');
+        assert.ok(recorder.canServerClip(11), 'a live clip can be cut from it again');
+        assert.ok(!recorder.activeRecordings.has(13), 'a stream that ended meanwhile keeps no recording');
+        await sleep(20);
+        const sorted = (list) => list.map((c) => c.join(' ')).sort();
+        assert.deepEqual(sorted(calls), sorted([['stop', 'old'], ['stop', 'never'], ['delete', 'never'], ['stop', 'ended']]),
+            'the older part is finished, the one that never began is dropped, the ended stream\'s is finished');
+        recorder._stopWatching(rec);
+        recorder.activeRecordings.clear();
+
+        process.env.LIVE_MEDIA_PLANE = '';
+        sfu.worker = null;
+        await recorder.startRecording(10, 'webrtc', {}, { mode: 'vod' });
+        assert.deepEqual(made, [11, 10], 'switch off: the recording starts as today');
+        recorder.activeRecordings.clear();
+    } finally {
+        Object.assign(media, saved);
+        Object.assign(db, { getStreamById: getStream });
+        Object.assign(recorder, { _startRtpRecording: start, _recordedElsewhere: elsewhere });
+        process.env.LIVE_MEDIA_PLANE = '';
+        sfu.worker = null;
+    }
+}
+
+// OpenVibe.Media for the recorder: VODs, and an RTP ingest whose packets it counts with their arrival times.
+async function fakeMedia() {
+    const vods = new Map();   // id → { stops, deletes, at: [] }
+    let next = 1;
+    const server = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (d) => { body += d; });
+        req.on('end', async () => {
+            const send = (json) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(json)); };
+            const m = /\/vods(?:\/(\d+))?(\/.*)?$/.exec(req.url.split('?')[0]);
+            if (!m) return send({});
+            if (!m[1] && req.method === 'POST') { const id = next++; vods.set(id, { stops: 0, deletes: 0, at: [], socket: null }); return send({ id }); }
+            const vod = vods.get(Number(m[1]));
+            if (!vod) return send({});
+            if (m[2] === '/ingest/rtp/start') {
+                vod.socket = dgram.createSocket('udp4');
+                vod.socket.on('message', () => vod.at.push(Date.now()));
+                await new Promise((resolve) => vod.socket.bind(0, '127.0.0.1', resolve));
+                return send({ videoPort: vod.socket.address().port });
+            }
+            if (m[2] === '/ingest/rtp/stop') { vod.stops++; return send({ ok: true }); }
+            if (m[2] === '/ingest') return send({ recording: true });
+            if (!m[2] && req.method === 'DELETE') vod.deletes++;
+            return send({});
+        });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+        url: `http://127.0.0.1:${server.address().port}`, vods,
+        // The longest time without a packet since t0 (Date.now()), and how many came.
+        report(t0) {
+            const all = [...vods.values()].flatMap((v) => v.at).filter((t) => t >= t0).sort((a, b) => a - b);
+            let gap = all.length ? 0 : Infinity;
+            for (let k = 1; k < all.length; k++) gap = Math.max(gap, all[k] - all[k - 1]);
+            if (all.length) gap = Math.max(gap, Date.now() - all[all.length - 1]);
+            return { packets: all.length, gap, vods: vods.size, stops: [...vods.values()].reduce((n, v) => n + v.stops, 0) };
+        },
+        close() { for (const v of vods.values()) if (v.socket) v.socket.close(); server.close(); },
+    };
 }
 
 const REPO = path.resolve(__dirname, '..');
@@ -170,11 +268,12 @@ async function startPlane(env) {
 
 async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
     const port = await freePort();
+    const mediaFake = await fakeMedia();
     const origin = `http://127.0.0.1:${port}`;
     const env = {
         ...process.env, PORT: String(port), DATA_DIR: path.join(tmp, 'data'), INDEXNOW_KEY: '',
         MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: '46100', MEDIASOUP_MAX_PORT: '46199',
-        MEDIA_URL: 'http://127.0.0.1:9', OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
+        MEDIA_URL: mediaFake.url, VOD_AUDIO_WAIT_MS: '500', OV_OAUTH_CLIENT_SECRET: '', OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
         LIVE_MEDIA_PLANE: plane ? '1' : '', LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'plane.sock'),
         LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'),
     };
@@ -192,22 +291,30 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
         await sleep(1500);
         const before = await page.evaluate('__report(__now() - 1000)');
         assert.ok(before.frames > 10 && before.gap < 500, `the picture plays before the restart: ${JSON.stringify(before)} ${await page.evaluate('__debug()')}\n${live.log().slice(-4000)}`);
-        assert.deepEqual(await state(), { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1 });
+        for (let i = 0; i < 175 && mediaFake.report(0).packets < 60; i++) await sleep(200);
+        const recording = mediaFake.report(Date.now() - 1000);
+        assert.ok(recording.packets > 10 && recording.gap < 500 && recording.vods === 1, `the recording reaches Media before the restart: ${JSON.stringify(recording)}\n${live.log().slice(-4000)}`);
+        const was = await state();
+        assert.deepEqual({ ...was, stream: undefined, recording: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined });
+        assert.equal(was.stream.rows, 1);
 
         const results = [];
         for (const signal of plane ? ['SIGTERM', 'SIGKILL'] : ['SIGTERM']) {
             const t0 = await page.evaluate('__now()');
+            const t0ms = Date.now();
             await stopLive(live, signal);
             await sleep(1000);   // Live is down
             live = startLive(env, `start after ${signal}`);
             assert.equal((await live.ready).ready, true, live.log());
             await sleep(plane ? 2500 : 8000);
-            results.push({ signal, report: await page.evaluate(`__report(${t0})`), state: await state() });
+            results.push({ signal, report: await page.evaluate(`__report(${t0})`), recording: mediaFake.report(t0ms), state: await state() });
         }
         const deleteWhep = await fetch(new URL(whep, origin), { method: 'DELETE' });
         const deleteWhip = await fetch(new URL(whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${first.seeded.ticket}` } });
-        return { results, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state() };
+        for (let i = 0; i < 20 && plane && mediaFake.report(0).stops < 1; i++) await sleep(100);
+        return { results, was, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0) };
     } finally {
+        mediaFake.close();
         await page.evaluate('__pub && __pub.close(); __view && __view.close()').catch(() => {});
         await page.close();
         await stopLive(live, 'SIGTERM');
@@ -234,22 +341,30 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
         worker.close();
 
         const on = await scenario({ plane: true, tmp, browser, pageUrl, seed: 1, vp8 });
-        for (const { signal, report, state } of on.results) {
+        for (const { signal, report, recording, state } of on.results) {
             assert.equal(report.pub, 'connected', `${signal}: the publisher's connection stays up: ${JSON.stringify(report)}`);
             assert.deepEqual(report.states.pub.map(([, s]) => s).filter((s) => s !== 'connecting' && s !== 'connected'), [], `${signal}: the publisher never left 'connected'`);
             assert.equal(report.view, 'connected', `${signal}: ${JSON.stringify(report)}`);
             assert.ok(report.frames > 60, `${signal}: frames keep being decoded: ${JSON.stringify(report)}`);
             assert.ok(report.gap <= 500, `${signal}: no gap over 500 ms in the picture: ${JSON.stringify(report)}`);
-            assert.deepEqual(state, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1 }, `${signal}: the stream's state comes back`);
-            console.log(`media-plane-restart: on, Live ${signal} + start: ${report.frames} frames, longest gap ${report.gap} ms, publisher ${report.pub}`);
+            assert.deepEqual({ ...state, stream: undefined, recording: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined }, `${signal}: the stream's state comes back`);
+            assert.deepEqual(state.stream, on.was.stream, `${signal}: the stream keeps its row, number and start time (no new stream, no second go-live)`);
+            assert.ok(recording.packets > 100 && recording.gap <= 500, `${signal}: the recording reaches Media with no gap over 500 ms: ${JSON.stringify(recording)}`);
+            assert.equal(recording.vods, 1, `${signal}: no second VOD`);
+            assert.equal(recording.stops, 0, `${signal}: the recording is not finished by the restart`);
+            assert.equal(state.recording, on.was.recording, `${signal}: the restarted Live carries the same recording on`);
+            console.log(`media-plane-restart: on, Live ${signal} + start: ${report.frames} frames, longest gap ${report.gap} ms, publisher ${report.pub}; recording ${recording.packets} packets, longest gap ${recording.gap} ms`);
         }
+        assert.equal(on.media.vods, 1, 'one VOD for the whole stream');
+        assert.equal(on.media.stops, 1, 'the recording is finished once, when the stream ends');
         assert.equal(on.deleteWhep, 200, 'the viewer\'s DELETE reaches its session after the restarts');
         assert.equal(on.deleteWhip, 200, 'the publisher\'s DELETE reaches its session after the restarts');
         assert.equal(on.after.state, 'ended');
 
         const off = await scenario({ plane: false, tmp, browser, pageUrl, seed: 2, vp8 });
-        const [{ report }] = off.results;
+        const [{ report, recording }] = off.results;
         assert.ok(report.gap > 500, `switch off: the picture stops, as today: ${JSON.stringify(report)}`);
+        assert.ok(recording.gap > 500, `switch off: the recording stops, as today: ${JSON.stringify(recording)}`);
         assert.notEqual(report.pub, 'connected', `switch off: the publisher loses its connection, as today: ${JSON.stringify(report)}`);
         assert.equal(off.deleteWhip, 404, 'switch off: the restarted Live has no session for the publisher');
         console.log(`media-plane-restart: off, Live SIGTERM + start: longest gap ${report.gap} ms, publisher ${report.pub} (today's behaviour)`);
