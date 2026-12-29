@@ -33,6 +33,7 @@ async function read(connection) {
     return { name: ch.stream_title || '', category: ch.category?.name || '' };
 }
 
+/** [{ field, words }] Kick refused; a category Kick does not have sends nothing, the title with it neither. */
 async function write(connection, changes) {
     const refused = [];
     const body = {};
@@ -42,7 +43,7 @@ async function write(connection, changes) {
         const found = (await oauth().getJson(`${API}/v2/categories?name=${encodeURIComponent(name)}&limit=25`, H(connection))).data || [];
         const cat = found.find(c => sameName(c.name, name));
         if (cat) body.category_id = Number(cat.id);
-        else refused.push({ field: 'category', words: `Kick has no category named ${name}. Write it as Kick does.` });
+        else return [{ field: 'category', words: `Kick has no category named ${name}. Write it as Kick does.` }];
     }
     if (!Object.keys(body).length) return refused;
     try {

@@ -1,13 +1,15 @@
 /**
  * Your page on other sites, for the slot's owner (server/profiles-elsewhere), mounted under /api/streams:
  *
- *   GET  /managed/:id/elsewhere/:site            → { site, fields, page: { name, description, category, panels }, versions,
- *        missing: [{ field, scope }], no_api, relink_url? }: relink_url asks for every missing scope at once
- *        (only the fields that site has: fields() names them)
- *   PUT  /managed/:id/elsewhere/:site            { name?, description?, category?, panels? } → { changed, page }
+ *   GET  /managed/:id/elsewhere/:site            → { site, fields, page: { name, description, category, panels }, page_ref,
+ *        versions, missing: [{ field, scope }], no_api, relink_url? }: relink_url asks for every missing scope at once
+ *        (only the fields that site has: fields() names them); page_ref names the page shown (a YouTube broadcast)
+ *   PUT  /managed/:id/elsewhere/:site            { name?, description?, category?, panels?, page_ref } → { changed, page }
+ *        page_ref from the GET: a page that is not there any more (the broadcast ended) is 409 code page-moved, and
+ *        YouTube needs it; take-back takes it too
  *        panels: [{ label, from?, buttons: [{ label, command, price, style: { bg, text }, from? }] }]: `from` names the
  *        row (its index) or button ([row, button]) it came from in the GET, whose other fields (sound …) it keeps
- *   POST /managed/:id/elsewhere/:site/take-back  { field } → { changed, page }
+ *   POST /managed/:id/elsewhere/:site/take-back  { field, page_ref } → { changed, page }
  *   POST /managed/:id/elsewhere/:site/check      { field, value } → { problems }: the site's rules as you type (no call there)
  *
  * :site is robotstreamer, twitch, youtube or kick. A refusal answers { error, problems | refused, retry_after } with
@@ -37,6 +39,7 @@ function answer(req, res, work) {
             ...(err.problems ? { problems: err.problems } : {}),
             ...(err.refused ? { refused: err.refused } : {}),
             ...(err.retryAfter ? { retry_after: err.retryAfter } : {}),
+            ...(err.code === 'page-moved' ? { code: err.code } : {}),
             // A field that needs one more permission: the link again that asks for it (server/streaming/restream-routes.js).
             ...(err.needsScope ? { needs_scope: err.needsScope, relink_url: relink(req, [err.needsScope]) } : {}),
         });
@@ -44,6 +47,7 @@ function answer(req, res, work) {
 }
 
 const who = (req) => ({ site: req.params.site, userId: req.user.id, slotId: req.params.id });
+const pageRefOf = (req) => (typeof req.body?.page_ref === 'string' && req.body.page_ref ? req.body.page_ref.slice(0, 300) : undefined);
 
 router.get('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => answer(req, res, pages.read(who(req)).then((out) => (out.missing.length
     ? { ...out, relink_url: relink(req, [...new Set(out.missing.map((m) => m.scope))]) } : out))));
@@ -53,11 +57,11 @@ router.put('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => {
     const changes = {};
     for (const k of ['name', 'description', 'category', 'panels']) if (Object.hasOwn(body, k)) changes[k] = body[k];
     if (!Object.keys(changes).length) return res.status(400).json({ error: 'Send name, description, category or panels.' });
-    answer(req, res, pages.save({ ...who(req), changes }));
+    answer(req, res, pages.save({ ...who(req), changes, pageRef: pageRefOf(req) }));
 });
 
 router.post('/managed/:id/elsewhere/:site/take-back', on, requireAuth, (req, res) => {
-    answer(req, res, pages.takeBack({ ...who(req), field: String(req.body?.field || '') }));
+    answer(req, res, pages.takeBack({ ...who(req), field: String(req.body?.field || ''), pageRef: pageRefOf(req) }));
 });
 
 router.post('/managed/:id/elsewhere/:site/check', on, requireAuth, (req, res) => {

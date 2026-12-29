@@ -46,7 +46,11 @@ async function read(connection) {
     return { name: ch.title || '', category: ch.game_name || '', description: user?.description || '' };
 }
 
-/** [{ field, words }] for each field Twitch refused, in its words; [] when it took them all. */
+/**
+ * [{ field, words }] for each field Twitch refused, in its words; [] when it took them all. A category Twitch does not
+ * have sends nothing at all, and a refused title or category leaves the description unsent. The description is its own
+ * call after them: refused there, the title already changed, and index.js keeps what stood there so it can be taken back.
+ */
 async function write(connection, changes) {
     const H = await headers(connection);
     const refused = [];
@@ -55,7 +59,7 @@ async function write(connection, changes) {
     if (changes.category !== undefined) {
         const game = (await oauth().getJson(`${HELIX}/games?name=${encodeURIComponent(changes.category.trim())}`, H)).data?.[0];
         if (game) body.game_id = String(game.id);
-        else refused.push({ field: 'category', words: `Twitch has no category named ${changes.category.trim()}. Write it as Twitch does.` });
+        else return [{ field: 'category', words: `Twitch has no category named ${changes.category.trim()}. Write it as Twitch does.` }];
     }
     if (Object.keys(body).length) {
         try {
@@ -63,6 +67,7 @@ async function write(connection, changes) {
         } catch (err) {
             if (err.status !== 400) throw err;
             for (const [field, key] of [['name', 'title'], ['category', 'game_id']]) if (key in body) refused.push({ field, words: siteWords(err) });
+            return refused;
         }
     }
     if (changes.description !== undefined) {

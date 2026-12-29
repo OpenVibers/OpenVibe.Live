@@ -12,9 +12,12 @@
  *  - Save sends only what changed; Take back puts one field back;
  *  - what the site has no API for is one quiet line;
  *  - YouTube without a broadcast says so plainly;
+ *  - every save and take-back names the page it was shown (page_ref); when the YouTube broadcast is another one by
+ *    then (409 page-moved), the screen shows the new one instead of keeping the old text to save over it;
  *  - no sideways scroll, every control a 44 px target.
  *
- * Fails without openSite (ovPageThere has only open).
+ * Fails without openSite (ovPageThere has only open); on 946a1bda, without page_ref (no save or take-back named the
+ * page it was shown, and a refused one left the old broadcast's text on the screen to save again).
  *   ov test test/page-there-sites-chrome.test.js      (OV_PAGE_THERE_SHOTS=<dir> keeps screenshots)
  */
 const assert = require('node:assert/strict');
@@ -30,9 +33,11 @@ const SITES = { twitch: require('../server/profiles-elsewhere/twitch'), youtube:
 const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 const shared = (p) => fs.readFileSync(path.join(root, 'node_modules/openvibe-shared', p), 'utf8');
-let pages, versions, puts, broadcast;
+let pages, versions, puts, backs, broadcast, refs;
 const reset = () => {
     broadcast = false;
+    refs = { twitch: 'twitch:777', kick: 'kick:3', youtube: 'youtube:5/b1' };
+    backs = [];
     pages = { youtube: { name: 'Robot night', description: 'Line one\nLine two' }, twitch: { name: 'Robots tonight', category: 'Just Chatting', description: 'Old bio' }, kick: { name: 'Kick title', category: 'IRL' } };
     versions = { twitch: { name: 0, category: 0, description: 0 }, kick: { name: 0, category: 0 }, youtube: { name: 0, description: 0 } };
     puts = [];
@@ -69,17 +74,20 @@ const server = http.createServer((req, res) => {
         // The Twitch link has no user:edit: the description needs Link again (what server/profiles-elsewhere/index.js answers).
         const missing = name === 'twitch' ? [{ field: 'description', scope: 'user:edit' }] : [];
         if (req.method === 'GET' && !tail) {
-            return send(200, { site: site.label, fields: site.fields(), page: pages[name], versions: versions[name], missing, no_api: site.noApi,
+            return send(200, { site: site.label, fields: site.fields(), page: pages[name], page_ref: refs[name], versions: versions[name], missing, no_api: site.noApi,
                 ...(missing.length ? { relink_url: `/api/restream/oauth/${name}/start?managed_stream_id=7&scope=user%3Aedit` } : {}) });
         }
         if (req.method === 'POST' && tail === '/check') return send(200, { problems: site.check(json.field, json.value) });
         if (req.method === 'PUT' && !tail) {
             puts.push({ site: name, ...json });
+            // What server/profiles-elsewhere/index.js answers when the page shown is not the one there now.
+            if (json.page_ref !== refs[name]) return send(409, { error: `What you were shown on ${site.label} is not there any more. Read it again and then save.`, code: 'page-moved' });
+            delete json.page_ref;
             for (const [k, v] of Object.entries(json)) { const p = site.check(k, v); if (p.length) return send(400, { error: p[0].words, problems: p }); }
             for (const [k, v] of Object.entries(json)) { versions[name][k]++; pages[name][k] = v; }
             return send(200, { changed: true, page: pages[name] });
         }
-        if (req.method === 'POST' && tail === '/take-back') { versions[name][json.field]--; pages[name][json.field] = 'Taken back'; return send(200, { changed: true, page: pages[name] }); }
+        if (req.method === 'POST' && tail === '/take-back') { backs.push({ site: name, ...json }); versions[name][json.field]--; pages[name][json.field] = 'Taken back'; return send(200, { changed: true, page: pages[name] }); }
         return send(404, { error: 'Not found' });
     });
 });
@@ -154,9 +162,10 @@ const openSite = async (p, site) => { await p.evaluate(`ovPageThere.openSite(7, 
             // Save sends only what changed; Take back puts that field back.
             await p.evaluate(`document.querySelector('.pt-save').click()`);
             await h.eventually(async () => { f = await facts(p); assert.ok(/^Saved\. It is on Twitch now\.$/.test(f.status) && !f.back, f.status); }, { timeout: 4000, every: 50 });
-            assert.deepStrictEqual(puts.at(-1), { site: 'twitch', name: 'Robots, all night' }, 'only the title is sent');
+            assert.deepStrictEqual(puts.at(-1), { site: 'twitch', name: 'Robots, all night', page_ref: 'twitch:777' }, 'only the title is sent, with the page it was shown');
             await p.evaluate(`document.querySelector('[data-back="name"]').click()`);
             await h.eventually(async () => { f = await facts(p); assert.ok(f.name.value === 'Taken back' && /back as before your last save/.test(f.status), f.status); }, { timeout: 4000, every: 50 });
+            assert.deepStrictEqual(backs.at(-1), { site: 'twitch', field: 'name', page_ref: 'twitch:777' }, 'Take back names the page too');
 
             // Link again: the sign-in that asks for user:edit; the sheet steps aside for it.
             await p.evaluate(`[...document.querySelectorAll('.pt-need button')].find((b) => b.textContent === 'Link again').click()`);
@@ -194,6 +203,15 @@ const openSite = async (p, site) => { await p.evaluate(`ovPageThere.openSite(7, 
             await setName(p, 'Robots <live>');
             await h.eventually(async () => { f = await facts(p); assert.strictEqual(f.problem, 'YouTube does not take < or > in the title. Leave them out.'); }, { timeout: 4000, every: 50 });
             await shot(p, `youtube-${width}-${t}`);
+            // The broadcast shown ended and the next one is there: Save is refused, and the screen shows the next one.
+            refs.youtube = 'youtube:5/b2';
+            pages.youtube = { name: 'Next broadcast', description: 'Its own text' };
+            await setName(p, 'Robots tonight on YouTube');
+            await h.eventually(async () => { f = await facts(p); assert.ok(!f.problem && !f.save, JSON.stringify(f)); }, { timeout: 4000, every: 50 });
+            await p.evaluate(`document.querySelector('.pt-save').click()`);
+            await h.eventually(async () => { f = await facts(p); assert.ok(f.name.value === 'Next broadcast' && /not there any more/.test(f.status), JSON.stringify(f)); }, { timeout: 4000, every: 50 });
+            assert.strictEqual(puts.at(-1).page_ref, 'youtube:5/b1', 'the save named the broadcast it was shown');
+            assert.strictEqual(pages.youtube.name, 'Next broadcast', 'nothing went over the next broadcast');
             console.log(`page-there-sites-chrome ${at}: only each site's fields, Link again before typing, 44 px targets, no sideways scroll`);
             await context.dispose();
         }

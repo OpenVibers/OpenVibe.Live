@@ -233,13 +233,24 @@
         if (d && d.needs_scope && st.site !== SITE && st.fields) showNeed([d.needs_scope], d.relink_url);
         // 409: nothing to change yet (no YouTube broadcast) or not linked: said plainly, not as a failure.
         say((err && err.message) || `${st.label} did not answer. Try again.`, err && err.status === 409 ? '' : 'error');
+        // The page there is another one now (the YouTube broadcast ended): shown as it is, so nothing goes over it unseen.
+        if (d && d.code === 'page-moved') {
+            const mine = st;
+            api(base()).then((fresh) => {
+                if (st !== mine) return;
+                Object.assign(st, { page: fresh.page, versions: fresh.versions || {}, pageRef: fresh.page_ref });
+                (st.site === SITE ? fill : siteFill)();
+            }, () => {});
+        }
     }
+    // Each save and take-back names the page it was shown (server/profiles-elsewhere: page_ref).
+    const named = (body) => ({ ...body, page_ref: st.pageRef });
     async function run(work, done) {
         st.busy = true; sync(); say(`Saving on ${st.label}…`);
         try {
             const out = await work();
             const fresh = await api(base());
-            Object.assign(st, { page: fresh.page, versions: fresh.versions });
+            Object.assign(st, { page: fresh.page, versions: fresh.versions, pageRef: fresh.page_ref });
             (st.site === SITE ? fill : siteFill)();
             say(out.changed ? done : `Nothing changed: ${st.label} already shows this.`, 'ok');
         } catch (err) { fail(err); } finally { st.busy = false; sync(); }
@@ -249,11 +260,11 @@
             const changes = {};
             if ($('#pt-name').value !== st.page.name) changes.name = $('#pt-name').value;
             if ($('#pt-desc').value !== st.page.description) changes.description = $('#pt-desc').value;
-            return run(() => api(base(), { method: 'PUT', body: changes }), 'Saved. People on your RobotStreamer page see it within a minute.');
+            return run(() => api(base(), { method: 'PUT', body: named(changes) }), 'Saved. People on your RobotStreamer page see it within a minute.');
         }
-        return run(() => api(base(), { method: 'PUT', body: { panels: st.rows } }), 'Saved. Your buttons are on RobotStreamer.');
+        return run(() => api(base(), { method: 'PUT', body: named({ panels: st.rows }) }), 'Saved. Your buttons are on RobotStreamer.');
     }
-    const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: { field: st.tab === 'page' ? 'description' : 'panels' } }), 'Taken back.');
+    const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: st.tab === 'page' ? 'description' : 'panels' }) }), 'Taken back.');
 
     function fill() {
         $('#pt-name').maxLength = st.fields.name.max;
@@ -323,7 +334,7 @@
         try {
             const data = await api(base());
             if (!st) return;
-            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {} });
+            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
             fill();
             say('');
             showTab('page');
@@ -376,7 +387,7 @@
     function siteSave() {
         const changes = {};
         for (const [k, inp] of Object.entries(st.inputs)) if (!inp.disabled && inp.value !== (st.page[k] ?? '')) changes[k] = inp.value;
-        return run(() => api(base(), { method: 'PUT', body: changes }), `Saved. It is on ${st.label} now.`);
+        return run(() => api(base(), { method: 'PUT', body: named(changes) }), `Saved. It is on ${st.label} now.`);
     }
     function siteField(k, rule) {
         const id = `pt-f-${k}`, words = (rule.label || k).toLowerCase();
@@ -400,7 +411,7 @@
             inp, line,
             el('div', { class: 'pt-field-foot' }, el('span', { class: 'pt-count ovk-muted', 'data-count': k, 'aria-live': 'polite' }),
                 el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', 'data-back': k, hidden: true, text: 'Take back', 'aria-label': `Take back your ${words}`,
-                    on: { click: () => run(() => api(`${base()}/take-back`, { method: 'POST', body: { field: k } }), `Your ${words} is back as before your last save.`) } })));
+                    on: { click: () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: k }) }), `Your ${words} is back as before your last save.`) } })));
     }
     /** Open the slot's page on Twitch, YouTube or Kick: its owner only (the server answers 403 to anybody else). */
     async function openSite(slotId, site) {
@@ -422,7 +433,7 @@
         try {
             const data = await api(base());
             if (st !== mine) return;
-            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {} });
+            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
             $('.pt-site-fields').replaceChildren(...Object.entries(data.fields).map(([k, rule]) => siteField(k, rule)));
             $('.pt-no-api').textContent = data.no_api || '';
             siteFill();

@@ -173,11 +173,17 @@ What the common part promises, for every site:
 - One write at a time per account there: two slots on one RobotStreamer account are written one after the other.
 - Read, change only what differs, write everything back, read again and compare. Nothing is written when nothing
   differs. A field the site refused is an error in the site's own words (RobotStreamer answers `status: true` with
-  `error[]`, so its own robot and field are looked for there).
+  `error[]`, so its own robot and field are looked for there). A save with a field the site cannot take before any
+  call (a category it does not have) sends nothing, the other fields neither. One the site took part of (Twitch's title,
+  then its description refused) keeps what stood there before each field it changed, so Take back undoes it.
 - The five versions before the last changes of each field are kept in `page_elsewhere_versions` (migration 0098), so
   a change can be taken back after a restart too. They are the slot owner's rows: they are in the person's export and
   are erased with the account (`server/auth/account-data.js` finds them by `user_id`). Take back writes a kept version
-  as it was, the button fields we do not know with it.
+  as it was, the button fields we do not know with it. They are filed by page: one robot, one Twitch or Kick channel,
+  one YouTube broadcast.
+- A save and a take-back name the page they were shown (`page_ref` from the GET). The YouTube page is the live or
+  next broadcast, so it can be another one by then: without `page_ref`, or once that broadcast is gone, the answer is
+  409 `code: page-moved` and nothing is written over the next broadcast; the screen then shows the one there now.
 - At most one save a minute per account (429 with `retry_after`). The stream-title mirror is outside that count: every
   new title still reaches the robot's name as often as it changes, as before.
 - Tokens never leave the server: answers carry only the fields, and an error that would name a token has it cut out.
@@ -188,9 +194,9 @@ The routes (off unless `LIVE_PAGES_ELSEWHERE=1`; they answer 404 otherwise):
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `GET /api/streams/managed/:id/elsewhere/:site` | | `{ site, fields, page, versions }` (`page`: only the fields that site has; `versions`: how many are kept, per field) |
-| `PUT /api/streams/managed/:id/elsewhere/:site` | `{ name?, description?, category?, panels? }` | `{ changed, page }`, or `{ error, problems }` (400), `{ error, needs_scope, relink_url }` (403), `{ error, refused }` (422), `retry_after` (429) |
-| `POST /api/streams/managed/:id/elsewhere/:site/take-back` | `{ field }` | `{ changed, page }`, or 409 when there is nothing to take back |
+| `GET /api/streams/managed/:id/elsewhere/:site` | | `{ site, fields, page, page_ref, versions }` (`page`: only the fields that site has; `page_ref`: which page it is; `versions`: how many are kept for it, per field) |
+| `PUT /api/streams/managed/:id/elsewhere/:site` | `{ name?, description?, category?, panels?, page_ref }` | `{ changed, page }`, or `{ error, problems }` (400), `{ error, needs_scope, relink_url }` (403), `{ error, code: 'page-moved' }` (409), `{ error, refused }` (422), `retry_after` (429) |
+| `POST /api/streams/managed/:id/elsewhere/:site/take-back` | `{ field, page_ref }` | `{ changed, page }`, or 409 when there is nothing to take back or the page is another one |
 | `POST /api/streams/managed/:id/elsewhere/:site/check` | `{ field, value }` | `{ problems }`: that site's rules as you type; nothing is read or sent anywhere |
 
 `:site` is `robotstreamer`, `twitch`, `youtube` or `kick`. Twitch, YouTube and Kick use the account linked to the
@@ -261,8 +267,9 @@ screen at 390 and 1280 px, dark and light), `test/page-status.test.js` (`/to/<na
 ### The title on Twitch, YouTube and Kick
 
 A destination linked to an account has **Keep title** in its edit form (`keep_title`, off to begin with). With it on,
-every title the streamer saves on the slot (Go live page, slot settings, Auto title) is sent to that site too, each
-site on its own: what it answered is said on that destination's row (`page_error`, empty when it took it), and one
+every title the streamer saves on the slot (Go live page, slot settings, Auto title, both v1 and v2) is sent to that
+site too, each site on its own. Only the slot owner's own titles: staff who edit someone's slot change it on OpenVibe
+only, never on the streamer's account there (the page editor refuses them too). Each site on its own: what it answered is said on that destination's row (`page_error`, empty when it took it), and one
 site failing stops no other. RobotStreamer keeps mirroring the title to the robot's name as before, without the switch.
 
 A site's permission is asked for only when a field that needs it is switched on: a link made without it keeps

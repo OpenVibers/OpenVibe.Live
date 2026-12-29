@@ -16,10 +16,16 @@
  *  - Twitch: a title past 140 is cut; a category is looked up by name; the description needs user:edit (403 with
  *    needs_scope and relink_url) and is written once given.
  *  - Another person's slot is 403 with no call; no token is in a log line, an answer or a row.
+ *  - Only the owner's own title goes there: one staff set on the slot reaches no site (keepTitle by).
+ *  - A save with one field refused changes nothing there (an unknown category sends no title with it); one that
+ *    changed a field before another was refused keeps what stood there, and Take back puts it back.
+ *  - YouTube: versions are kept per broadcast, and a save or take-back names the broadcast it was shown (page_ref):
+ *    without it, or once that broadcast is gone, it is 409 page-moved and the next broadcast is not written.
  *  - The page's answer names the fields the link lacks a permission for (missing, relink_url) and what the site has
  *    no API for (no_api); each linked destination says it has a page to open (page_there).
  *
- * Fails on main (no twitch.js, youtube.js, kick.js, no keep_title).
+ * Fails on main (no twitch.js, youtube.js, kick.js, no keep_title); on 946a1bda: a staff title went out, a title with an
+ * unknown category was sent, the changed title was not kept, and a YouTube save wrote over the next broadcast.
  *   ov test test/pages-elsewhere-more-sites.test.js
  */
 process.env.NODE_ENV = 'test';
@@ -76,6 +82,7 @@ global.fetch = async (url, opts = {}) => {
         }
         if (u.pathname === '/helix/games') return res({ data: /^just chatting$/i.test(u.searchParams.get('name')) ? [{ id: '509658', name: 'Just Chatting' }] : [] });
         if (u.pathname === '/helix/users' && method === 'GET') return res({ data: [{ id: '777', description: site.twitch.description }] });
+        if (u.pathname === '/helix/users' && method === 'PUT' && /REFUSE/.test(u.searchParams.get('description'))) return res({ message: 'description is not allowed' }, 400);
         if (u.pathname === '/helix/users' && method === 'PUT') { site.twitch.description = u.searchParams.get('description'); return res({ data: [{ id: '777', description: site.twitch.description }] }); }
     }
     if (u.host === 'youtube.googleapis.com') {
@@ -95,6 +102,7 @@ global.fetch = async (url, opts = {}) => {
         if (u.pathname === '/public/v1/channels' && method === 'PATCH') {
             if (body.stream_title !== undefined && /BANNED/.test(body.stream_title)) return res({ message: 'stream title is not allowed' }, 400);
             if (body.stream_title !== undefined) site.kick.stream_title = body.stream_title;
+            if (body.category_id !== undefined) site.kick.category = { id: body.category_id, name: 'Just Chatting' };
             return res(null, 204);
         }
         if (u.pathname === '/public/v2/categories') return res({ data: [{ id: 15, name: 'Just Chatting' }], pagination: { next_cursor: '' } });
@@ -130,9 +138,10 @@ for (const [platform, conn] of [['twitch', tw], ['youtube', yt], ['kick', kk]]) 
     dest[platform] = (await db.createRestreamDestination(1, { managed_stream_id: slotId, platform, name: platform, server_url: 'rtmps://x.example/app', stream_key: 'sk', connection_id: conn.id })).id;
 }
 const row = async (platform) => db.getRestreamDestinationById(dest[platform]);
+const own = { by: 1 };   // the slot's owner set the title (routes.js PUT /managed/:id, Auto title)
 
 // ── Off to begin with ──────────────────────────────────────────────────────────────
-assert.deepStrictEqual(await pages.keepTitle(slot, 'First title'), [], 'no site is sent a title until Keep title is on');
+assert.deepStrictEqual(await pages.keepTitle(slot, 'First title', own), [], 'no site is sent a title until Keep title is on');
 assert.strictEqual(calls.length, 0, 'not one call to any site');
 for (const p of ['twitch', 'youtube', 'kick']) assert.strictEqual(Number((await row(p)).keep_title), 0);
 
@@ -179,8 +188,13 @@ assert.deepStrictEqual(scope.sort(), ['channel:manage:broadcast', 'channel:read:
 r = await call('GET', `/api/restream/oauth/kick/start?managed_stream_id=${slotId}`, 1);
 assert.ok(!new URL(r.location).searchParams.get('scope').includes('channel:write'), 'a plain link asks for nothing more');
 
+// ── Staff's title: OpenVibe only ───────────────────────────────────────────────────
+assert.deepStrictEqual(await pages.keepTitle(slot, 'Set by staff', { by: 2 }), [], 'a title someone else set goes to no site');
+assert.deepStrictEqual(await pages.keepTitle(slot, 'No one named'), [], 'nor one whose setter is not named');
+assert.strictEqual(calls.length, 0, 'not one call to any site');
+
 // ── A title saved: each site alone ─────────────────────────────────────────────────
-let out = await pages.keepTitle(slot, 'Building a robot tonight');
+let out = await pages.keepTitle(slot, 'Building a robot tonight', own);
 assert.deepStrictEqual(out.map(o => [o.platform, o.error == null]).sort(), [['kick', false], ['twitch', true], ['youtube', true]]);
 assert.strictEqual(site.twitch.title, 'Building a robot tonight');
 assert.deepStrictEqual(sent('api.twitch.tv', 'PATCH')[0].body, { title: 'Building a robot tonight' }, 'Twitch is sent the title only');
@@ -198,7 +212,7 @@ assert.strictEqual(site.kick.stream_title, 'Old kick');
 // Given the scope: Kick takes it. Twitch down: its row says so, the others are written.
 await raw.prepare('UPDATE platform_connections SET scope = ? WHERE id = ?').run('user:read channel:read streamkey:read channel:write', kk.id);
 twitchDown = true;
-out = await pages.keepTitle(slot, 'Second title');
+out = await pages.keepTitle(slot, 'Second title', own);
 twitchDown = false;
 assert.strictEqual(site.kick.stream_title, 'Second title');
 assert.deepStrictEqual(sent('api.kick.com', 'PATCH')[0].body, { stream_title: 'Second title' });
@@ -208,42 +222,42 @@ assert.strictEqual((await row('kick')).page_error, null);
 assert.strictEqual((await row('youtube')).page_error, null);
 
 // Two titles saved at once: the newer one is what every site ends with.
-await Promise.all([pages.keepTitle(slot, 'Race one'), pages.keepTitle(slot, 'Race two')]);
+await Promise.all([pages.keepTitle(slot, 'Race one', own), pages.keepTitle(slot, 'Race two', own)]);
 assert.strictEqual(site.twitch.title, 'Race two');
 assert.strictEqual(site.kick.stream_title, 'Race two');
 assert.strictEqual(site.youtube.broadcasts.active[0].snippet.title, 'Race two');
 
 // Kick refuses: its words on its row.
-await pages.keepTitle(slot, 'BANNED words');
+await pages.keepTitle(slot, 'BANNED words', own);
 assert.strictEqual((await row('kick')).page_error, 'Kick refused it: stream title is not allowed');
 assert.strictEqual(site.kick.stream_title, 'Race two');
 
 // Longer than Twitch takes: cut to 140. YouTube refuses < > in our words, before any write.
 const long = 'x'.repeat(150);
 let ytPuts = sent('youtube.googleapis.com', 'PUT').length;
-await pages.keepTitle(slot, long);
+await pages.keepTitle(slot, long, own);
 assert.strictEqual(site.twitch.title, 'x'.repeat(140));
 assert.strictEqual(site.youtube.broadcasts.active[0].snippet.title, 'x'.repeat(100), 'and to 100 on YouTube');
 assert.strictEqual((await row('twitch')).page_error, null);
 ytPuts = sent('youtube.googleapis.com', 'PUT').length;
-await pages.keepTitle(slot, 'I <3 robots');
+await pages.keepTitle(slot, 'I <3 robots', own);
 assert.strictEqual(site.twitch.title, 'I <3 robots', 'Twitch takes it');
 assert.strictEqual((await row('youtube')).page_error, 'YouTube does not take < or > in the title. Leave them out.');
 assert.strictEqual(sent('youtube.googleapis.com', 'PUT').length, ytPuts, 'nothing sent to YouTube');
 
 // The same title again: read, nothing written.
 let patches = sent('api.twitch.tv', 'PATCH').length;
-await pages.keepTitle(slot, 'I <3 robots');
+await pages.keepTitle(slot, 'I <3 robots', own);
 assert.strictEqual(sent('api.twitch.tv', 'PATCH').length, patches, 'nothing written when the title is the same');
 
 // No YouTube broadcast: nothing to change, and not an error.
 site.youtube.broadcasts.active = [];
 ytPuts = sent('youtube.googleapis.com', 'PUT').length;
-await pages.keepTitle(slot, 'Offline title');
+await pages.keepTitle(slot, 'Offline title', own);
 assert.strictEqual(sent('youtube.googleapis.com', 'PUT').length, ytPuts);
 assert.strictEqual((await row('youtube')).page_error, null, 'the row stays quiet');
 site.youtube.broadcasts.upcoming = [{ id: 'b2', snippet: { title: 'Soon', description: '', scheduledStartTime: '2026-12-29T18:00:00Z' } }];
-await pages.keepTitle(slot, 'Tomorrow');
+await pages.keepTitle(slot, 'Tomorrow', own);
 assert.strictEqual(site.youtube.broadcasts.upcoming[0].snippet.title, 'Tomorrow', 'the next upcoming broadcast');
 
 // Switched off: that site is sent nothing more, its row is cleared.
@@ -251,7 +265,7 @@ r = await call('PUT', `/api/restream/destinations/${dest.kick}`, 1, { keep_title
 assert.strictEqual(r.json.destination.keep_title, false);
 assert.strictEqual(r.json.destination.page_error, null);
 patches = sent('api.kick.com', 'PATCH').length;
-await pages.keepTitle(slot, 'After off');
+await pages.keepTitle(slot, 'After off', own);
 assert.strictEqual(sent('api.kick.com', 'PATCH').length, patches);
 assert.strictEqual(site.kick.stream_title, 'Tomorrow', 'the last title before it was switched off');
 
@@ -276,6 +290,19 @@ assert.strictEqual(r.json.changed, false, 'a category of the same name, other ca
 r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1, { category: 'Not a game' });
 assert.strictEqual(r.status, 422);
 assert.ok(/Twitch has no category named Not a game/.test(r.json.error));
+// A title with an unknown category: refused before anything there changes, so nothing is left that cannot be taken back.
+patches = sent('api.twitch.tv', 'PATCH').length;
+later();
+r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1, { name: 'Title with a bad category', category: 'Not a game' });
+assert.strictEqual(r.status, 422, JSON.stringify(r.json));
+assert.strictEqual(sent('api.twitch.tv', 'PATCH').length, patches, 'Twitch is sent no title with a category it does not have');
+assert.strictEqual(site.twitch.title, 'After off');
+const kickPatches = sent('api.kick.com', 'PATCH').length;
+r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/kick`, 1, { name: 'Kick title with a bad category', category: 'Not a game' });
+assert.strictEqual(r.status, 422, JSON.stringify(r.json));
+assert.ok(/Kick has no category named Not a game/.test(r.json.error));
+assert.strictEqual(sent('api.kick.com', 'PATCH').length, kickPatches, 'Kick is sent no title with a category it does not have');
+assert.strictEqual(site.kick.stream_title, 'Tomorrow');
 const puts = sent('/helix/users', 'PUT').length;
 r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1, { description: 'Robots, every night' });
 assert.strictEqual(r.status, 403);
@@ -300,10 +327,49 @@ assert.notStrictEqual(site.twitch.description, 'Robots, every night', 'the descr
 later();
 r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1, { description: 'Robots, every night' });
 assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+// Title and description at once, and Twitch refuses the description after it took the title: people see the new
+// title, so what stood there before is kept and Take back puts it back.
 later();
+r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/twitch`, 1, { name: 'Half saved title', description: 'REFUSE this' });
+assert.strictEqual(r.status, 422, JSON.stringify(r.json));
+assert.deepStrictEqual(r.json.refused.map(x => x.field), ['description']);
+assert.strictEqual(site.twitch.title, 'Half saved title', 'Twitch took the title before it refused the description');
+const newestName = await raw.prepare("SELECT value FROM page_elsewhere_versions WHERE user_id = 1 AND site = 'twitch' AND field = 'name' ORDER BY id DESC LIMIT 1").get();
+assert.strictEqual(JSON.parse(newestName.value), 'After off', 'the title from before the failed save is kept');
+later();
+r = await call('POST', `/api/streams/managed/${slotId}/elsewhere/twitch/take-back`, 1, { field: 'name' });
+assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+assert.strictEqual(site.twitch.title, 'After off', 'and taken back');
+
+// YouTube: the page is the live or next broadcast, so a save names the one it was shown.
+later();
+let ytWrites = sent('youtube.googleapis.com', 'PUT').length;
 r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/youtube`, 1, { description: 'Robots on YouTube' });
+assert.deepStrictEqual([r.status, r.json.code], [409, 'page-moved'], 'without page_ref: refused, nothing read or written');
+assert.strictEqual(sent('youtube.googleapis.com', 'PUT').length, ytWrites);
+r = await call('GET', `/api/streams/managed/${slotId}/elsewhere/youtube`, 1);
+const b2 = r.json.page_ref;
+assert.strictEqual(b2, `youtube:${yt.id}/b2`, 'the broadcast shown');
+r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/youtube`, 1, { description: 'Robots on YouTube', page_ref: b2 });
 assert.strictEqual(r.status, 200, JSON.stringify(r.json));
 assert.strictEqual(site.youtube.broadcasts.upcoming[0].snippet.description, 'Robots on YouTube');
+// That broadcast ends and the next is there before Save or Take back: neither goes over the next one.
+site.youtube.broadcasts.upcoming = [{ id: 'b3', snippet: { title: 'Third', description: 'Third desc', scheduledStartTime: '2026-12-30T18:00:00Z' } }];
+later();
+ytWrites = sent('youtube.googleapis.com', 'PUT').length;
+r = await call('PUT', `/api/streams/managed/${slotId}/elsewhere/youtube`, 1, { description: 'Meant for b2', page_ref: b2 });
+assert.deepStrictEqual([r.status, r.json.code], [409, 'page-moved'], JSON.stringify(r.json));
+r = await call('POST', `/api/streams/managed/${slotId}/elsewhere/youtube/take-back`, 1, { field: 'description', page_ref: b2 });
+assert.deepStrictEqual([r.status, r.json.code], [409, 'page-moved'], JSON.stringify(r.json));
+assert.strictEqual(sent('youtube.googleapis.com', 'PUT').length, ytWrites, 'nothing written to the next broadcast');
+assert.deepStrictEqual(site.youtube.broadcasts.upcoming[0].snippet, { title: 'Third', description: 'Third desc', scheduledStartTime: '2026-12-30T18:00:00Z' });
+// The next broadcast has its own versions: none yet, and nothing of b2's to take back over it.
+r = await call('GET', `/api/streams/managed/${slotId}/elsewhere/youtube`, 1);
+assert.strictEqual(r.json.page_ref, `youtube:${yt.id}/b3`);
+assert.deepStrictEqual(r.json.versions, { name: 0, description: 0 }, "b2's versions are not b3's");
+r = await call('POST', `/api/streams/managed/${slotId}/elsewhere/youtube/take-back`, 1, { field: 'description', page_ref: r.json.page_ref });
+assert.deepStrictEqual([r.status, r.json.error], [409, 'There is nothing to take back.']);
+assert.strictEqual(site.youtube.broadcasts.upcoming[0].snippet.description, 'Third desc');
 
 const before = calls.length;
 for (const s of ['twitch', 'youtube', 'kick']) {

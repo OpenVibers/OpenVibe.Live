@@ -6,7 +6,8 @@
  * scheduledStartTime back, and leaves out what it does not name. Each list or update costs 1 unit of the day's quota
  * (counted with the go-live calls in platform-oauth.js); nothing is written once the quota is nearly used up.
  * The broadcast is the live one, else the next upcoming one: with neither there is nothing to change yet, and the
- * slot's title is the one go-live gives the broadcast it makes.
+ * slot's title is the one go-live gives the broadcast it makes. So the page is not always the same one (pageMoves): its
+ * kept versions are filed under the broadcast, and the owner's save or take-back names the broadcast it was shown.
  */
 const oauth = () => require('../integrations/platform-oauth');
 const { linkedConnection, siteWords, textProblems } = require('./linked');
@@ -64,8 +65,10 @@ async function write(connection, changes, before) {
 }
 
 const account = (connection) => (connection?.id != null ? `youtube:${connection.id}` : null);
+// One broadcast of one linked account: a version kept for one never goes over the next.
+const pageKey = (connection, page) => `${account(connection)}/${page?.raw?.id || ''}`;
 
 module.exports = {
-    label: 'YouTube', noApi: 'YouTube has no way to edit your channel\'s About text from outside: only the broadcast.', fields, check, read, write, account, pageKey: account,
+    label: 'YouTube', noApi: 'YouTube has no way to edit your channel\'s About text from outside: only the broadcast.', fields, check, read, write, account, pageKey, pageMoves: true,
     connection: (userId, slotId) => linkedConnection('youtube', userId, slotId),
 };
