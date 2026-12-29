@@ -148,7 +148,7 @@
 
     <div class="pc-body">
         <div class="pc-chat-col">
-            <div class="pc-messages" id="pc-msgs"></div>
+            <div class="pc-messages chat-rows" id="pc-msgs"></div>
             <div class="pc-input-area chat-input-area">
                 <!-- Emote / GIF Picker (unprefixed ids → wired to pc-input via getPickerEls) -->
                 <div id="emote-picker" class="emote-picker" style="display:none">
@@ -359,10 +359,11 @@
         else initChat(null);
     }
 
-    // A locally-rendered notice (never sent to the server). initChat's history
-    // hydrate clears the container shortly after a swap, so post it after settle.
-    function localNotice(text) {
-        setTimeout(() => { try { if (typeof addSystemMessage === 'function') addSystemMessage(text); } catch { /* */ } }, 1600);
+    // A switch is one quiet divider in the chat (never sent to the server): "Stream restarted", "Stream ended", "Live now";
+    // the studio's "back after N s" folds into it (chat.js addChatDivider). Posted once the swap has settled.
+    function switchDivider(kind) {
+        const at = Date.now();
+        setTimeout(() => { try { if (typeof addChatDivider === 'function') addChatDivider(kind, { at }); } catch { /* */ } }, 1600);
     }
 
     async function fetchLiveState() {
@@ -381,6 +382,9 @@
             channelMature = !!Number(data.channel.is_nsfw);
             if (data.channel.chat_limits) applyChatLimits(data.channel.chat_limits);
         }
+        // "Also live" above the chat names only the channel's other streams that are live now.
+        window.ovChatLiveStreamIds = (data.streams || []).map((s) => Number(s.id));
+        try { if (typeof renderChatStreamHops === 'function') renderChatStreamHops(); } catch { /* */ }
         return data.streams || [];
     }
 
@@ -408,13 +412,7 @@
                 joinTarget();
                 syncUrl();
                 syncTitle(live.find(s => Number(s.id) === want)?.title);
-                if (want == null) {
-                    localNotice(`🔀 The stream ended — you're now in ${channelName}'s channel chat. You'll hop back in automatically when they go live.`);
-                } else if (wasStream) {
-                    localNotice(`🔀 That stream ended — switched you to ${channelName}'s current live stream.`);
-                } else {
-                    localNotice(`🔴 ${channelName} just went live — switched you to the live stream chat.`);
-                }
+                switchDivider(want == null ? 'ended' : wasStream ? 'restarted' : 'live');
             }
             syncStage(live);
         } catch { /* transient — retry next tick */ }

@@ -9960,6 +9960,34 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
 @keyframes ovConnPulse { 50% { transform: scale(0.55); opacity: 0.5; } }
 .chat-conn-status, .chat-stale-note { font-style: italic; opacity: 0.85; }
 .chat-conn-status[data-state="connected"] { color: var(--success-text, var(--success)); }
+/* One status line at the end (12-28): while a late read's dated line is there, it says it; the connection line waits. */
+.chat-stale-note ~ .chat-conn-status, .chat-conn-status:has(~ .chat-stale-note) { display: none; }
+/* A stream restarted, ended or went live: a hair line with a few words, at most 24 px (chat.js addChatDivider). */
+.chat-msg.system.chat-divider { display: flex; align-items: center; gap: 8px; min-height: 0; height: 20px; margin: 2px 0; padding: 0 2px; font-style: normal; font-size: 0.7rem; line-height: 1; color: var(--text-muted); white-space: nowrap; }
+.chat-divider::before, .chat-divider::after { content: ''; flex: 1 1 0; min-width: 12px; border-top: 1px solid var(--border); }
+.chat-divider > span { flex: none; max-width: 80%; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── Chat rows that are easy to tell apart (12-28, the owner: "the way the popout chat displays messages is
+   confusing"). One class for the popout and the channel page (.chat-rows on the list): the picture sits in a gutter,
+   so a wrapped line stays under the name and never under the clock or the picture; the clock goes to the right of
+   the first line; the lines of one person within 3 minutes stand together, the next ones only their words (.is-cont,
+   chat.js _chatRowsPass), the clock on hover; a little more air between people than within one. ── */
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap) { padding-left: 28px; }
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap) > .chat-avatar-wrap { position: absolute; left: 2px; margin: 0; }
+html.chat-hide-avatars .chat-rows > .chat-msg:has(> .chat-avatar-wrap) { padding-left: 2px; }
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap) > .chat-time-inline { float: right; margin: 0 2px 0 8px; line-height: inherit; }
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap):not(.is-cont) { margin-top: 6px; }
+.chat-rows > .chat-msg:has(> .chat-avatar-wrap):first-child { margin-top: 0; }
+.chat-rows > .chat-msg.is-cont { margin-top: -2px; }
+.chat-rows > .chat-msg.is-cont > :is(.chat-avatar-wrap, .chat-badge, .chat-ai-badge, .chat-hat, .chat-ws-badge) { display: none; }
+.chat-rows > .chat-msg.is-cont .chat-sep { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* The name is still there for a screen reader, and as a see-through target over the gutter: a click or a right click
+   where the picture would be opens the person's menu, as on the first line. */
+.chat-rows > .chat-msg.is-cont .chat-user { position: absolute; top: 0; bottom: 0; left: 0; width: 28px; overflow: hidden; white-space: nowrap; opacity: 0; }
+.chat-rows > .chat-msg.is-cont > .chat-time-inline { float: none; position: absolute; top: 2px; right: 2px; margin: 0; visibility: hidden; }
+.chat-rows > .chat-msg.is-cont:is(:hover, :focus-within, .is-acting) > .chat-time-inline { visibility: visible; }
+/* RobotStreamer's own mark (Shared brands.js); its two letters until that has loaded. */
+.chat-relay-badge[data-relay="robotstreamer"] i:not(.ovg)::before { content: 'RS'; font: 700 0.5rem/1 inherit; font-style: normal; letter-spacing: -0.02em; }
 html[data-ov-motion=off] .ov-conn-pill{transform: translate3d(-50%, 0, 0)}
 
 body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transform: scale(.85); transition: opacity var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s); }
