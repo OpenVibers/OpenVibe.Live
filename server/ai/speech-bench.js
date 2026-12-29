@@ -20,6 +20,9 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+// Production's own rules, not copies: which languages Parakeet decodes, and how many threads a
+// decode gets on the live lane (2) and the batch lane (WHISPER_THREADS, default 4).
+const { parakeetDecodes, threadsFor } = require('./transcribe');
 
 const HOME = os.homedir();
 const PARAKEET_BIN = process.env.PARAKEET_BIN || path.join(HOME, 'whisper.cpp/build/bin/parakeet-cli');
@@ -55,37 +58,51 @@ function normalizeWords(text) {
         .filter(Boolean);
 }
 
-/** Word error rate with substitution/insertion/deletion counts (classic DP alignment). */
+/**
+ * Word error rate with substitution/insertion/deletion counts (Levenshtein alignment over words).
+ * Memory is linear: two rows of typed arrays carry each cell's cost and its substitution and
+ * insertion counts (deletions are the rest of the cost), so an hour-long stream (8,000 vs 8,000
+ * words) or a 4-5 h one (40,000 vs 40,000) scores in a few hundred KB instead of the full
+ * (n+1)x(m+1) table (582 MB and 3.4 GB, the second one past the heap limit, which killed the
+ * whole run before its report was written). Each cell keeps the predecessor the old backtrack
+ * preferred (match/substitution, then insertion, then deletion), so the counts are the same.
+ */
 function wer(refText, hypText) {
-    const ref = normalizeWords(refText);
-    const hyp = normalizeWords(hypText);
-    const n = ref.length;
-    const m = hyp.length;
+    const refWords = normalizeWords(refText);
+    const hypWords = normalizeWords(hypText);
+    const n = refWords.length;
+    const m = hypWords.length;
     if (n === 0) return { wer: m === 0 ? 0 : 1, subs: 0, dels: 0, ins: m, refWords: 0 };
-    const dp = Array.from({ length: n + 1 }, (_, i) => {
-        const row = new Array(m + 1).fill(0);
-        row[0] = i;
-        return row;
-    });
-    for (let j = 0; j <= m; j++) dp[0][j] = j;
+    // Words become integer ids: the inner loop compares numbers, not strings.
+    const ids = new Map();
+    const idOf = (w) => { let id = ids.get(w); if (id === undefined) { id = ids.size; ids.set(w, id); } return id; };
+    const ref = Int32Array.from(refWords, idOf);
+    const hyp = Int32Array.from(hypWords, idOf);
+    // Each cell: its cost, and its substitution and insertion counts packed in one exact
+    // float (subs * 2^26 + ins; both stay below 2^26 words, about 1,500 h of speech).
+    const SUB = 67108864;
+    let cost = new Int32Array(m + 1), cnt = new Float64Array(m + 1);
+    let nCost = new Int32Array(m + 1), nCnt = new Float64Array(m + 1);
+    for (let j = 0; j <= m; j++) { cost[j] = j; cnt[j] = j; }
     for (let i = 1; i <= n; i++) {
+        const r = ref[i - 1];
+        nCost[0] = i; nCnt[0] = 0;
+        let leftCost = i, leftCnt = 0;
         for (let j = 1; j <= m; j++) {
-            dp[i][j] = Math.min(
-                dp[i - 1][j] + 1,
-                dp[i][j - 1] + 1,
-                dp[i - 1][j - 1] + (ref[i - 1] === hyp[j - 1] ? 0 : 1));
+            const same = r === hyp[j - 1];
+            const diag = same ? cost[j - 1] : cost[j - 1] + 1;
+            const up = cost[j] + 1;
+            const left = leftCost + 1;
+            if (diag <= left && diag <= up) { leftCost = diag; leftCnt = same ? cnt[j - 1] : cnt[j - 1] + SUB; }
+            else if (left <= up) { leftCost = left; leftCnt += 1; }
+            else { leftCost = up; leftCnt = cnt[j]; }
+            nCost[j] = leftCost; nCnt[j] = leftCnt;
         }
+        [cost, nCost] = [nCost, cost];
+        [cnt, nCnt] = [nCnt, cnt];
     }
-    // Backtrack the counts.
-    let subs = 0, dels = 0, ins = 0, i = n, j = m;
-    while (i > 0 || j > 0) {
-        if (i > 0 && j > 0 && dp[i][j] === dp[i - 1][j - 1] + (ref[i - 1] === hyp[j - 1] ? 0 : 1)) {
-            if (ref[i - 1] !== hyp[j - 1]) subs++;
-            i--; j--;
-        } else if (j > 0 && dp[i][j] === dp[i][j - 1] + 1) { ins++; j--; }
-        else { dels++; i--; }
-    }
-    return { wer: (subs + dels + ins) / n, subs, dels, ins, refWords: n };
+    const a = cnt[m] % SUB, s = (cnt[m] - a) / SUB, d = cost[m] - s - a;
+    return { wer: cost[m] / n, subs: s, dels: d, ins: a, refWords: n };
 }
 
 const exists = (p) => { try { return !!p && fs.existsSync(p); } catch { return false; } };
@@ -120,13 +137,22 @@ function timeoutProblem(timeoutMs) {
 
 const positiveNumber = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
 
+/** The lane a run measures: 'batch' (VOD/clip backfill, the default) or 'live'. */
+const LANES = ['batch', 'live'];
+const laneOf = (lane) => (lane === undefined ? 'batch' : lane);
+/** The threads production gives a decode on `lane` (transcribe.js _threads). */
+const threadsOn = (lane) => threadsFor(laneOf(lane) === 'live');
+
 /** Engine descriptors: how to spot availability and how a transcript comes back. */
 function engineFor(id) {
     if (id === 'parakeet') return {
         id,
-        available: () => !exists(PARAKEET_BIN) ? { ok: false, reason: `parakeet-cli not found at ${PARAKEET_BIN}` }
+        // Production sends a language Parakeet cannot decode to whisper (transcribe.js
+        // engineFor): scoring Parakeet on it would measure a run production never makes.
+        available: (lang) => !parakeetDecodes(requestedLang(lang)) ? { ok: false, reason: `parakeet does not decode "${requestedLang(lang)}" (production sends it to whisper)` }
+            : !exists(PARAKEET_BIN) ? { ok: false, reason: `parakeet-cli not found at ${PARAKEET_BIN}` }
             : !exists(PARAKEET_MODEL) ? { ok: false, reason: `parakeet model not found at ${PARAKEET_MODEL}` } : { ok: true, reason: null },
-        args: (audio) => ['-t', '4', '-ps', '-np', '-m', PARAKEET_MODEL, '-f', audio],
+        args: (audio, lang, outBase, threads) => ['-t', String(threads), '-ps', '-np', '-m', PARAKEET_MODEL, '-f', audio],
         bin: PARAKEET_BIN,
         kind: 'parakeet-tokens',
     };
@@ -140,7 +166,7 @@ function engineFor(id) {
             if (!exists(model)) return { ok: false, reason: `whisper model not found at ${model}${want !== 'en' ? ` ("${want}" needs a multilingual model, WHISPER_MODEL_MULTI)` : ''}` };
             return { ok: true, reason: null };
         },
-        args: (audio, lang, outBase) => ['-m', whisperModelFor(lang), '-f', audio, '-oj', '-of', outBase, '-t', '4', '-l', requestedLang(lang)],
+        args: (audio, lang, outBase, threads) => ['-m', whisperModelFor(lang), '-f', audio, '-oj', '-of', outBase, '-t', String(threads), '-l', requestedLang(lang)],
         bin: WHISPER_BIN,
         kind: 'whisper-json',
     };
@@ -247,6 +273,9 @@ async function runClip(engineId, clip, opts = {}) {
     if (!engine) return { ...base, ok: false, skipped: true, reason: `unknown engine ${engineId} (set SPEECH_BENCH_ENGINE_${String(engineId).toUpperCase()})` };
     const badTimeout = timeoutProblem(opts.timeoutMs);
     if (badTimeout) return { ...base, ok: false, error: badTimeout };
+    if (!LANES.includes(laneOf(opts.lane))) return { ...base, ok: false, error: `invalid lane ${JSON.stringify(opts.lane)}: ${LANES.join(' or ')}` };
+    // A clip whose audio is not there says so: it is a corpus problem, not an engine failure.
+    if (!exists(clip.audio)) return { ...base, ok: false, skipped: true, inputMissing: true, reason: `audio file not found: ${clip.audio}` };
     const gate = engine.available(clip.lang);
     if (!gate.ok) return { ...base, ok: false, skipped: true, reason: gate.reason };
     // Whisper writes into a directory of this run's own, removed whole afterwards: a late
@@ -263,8 +292,10 @@ async function runClip(engineId, clip, opts = {}) {
     let error = null;
     let run = {};
     let decodedLang;
+    const lane = laneOf(opts.lane);
+    const threads = engine.kind === 'stdout' ? null : threadsOn(lane);
     try {
-        const args = engine.args(clip.audio, clip.lang, outBase);
+        const args = engine.args(clip.audio, clip.lang, outBase, threads);
         run = opts.spawnImpl ? await opts.spawnImpl(engine.bin, args, opts) : await runProcess(engine.bin, args, opts);
         transcript = run.stdout || '';
         ok = !!run.ok;
@@ -291,7 +322,7 @@ async function runClip(engineId, clip, opts = {}) {
     }
     const score = wer(clip.ref, transcript);
     return {
-        ...base, ok, error, timedOut: !!run.timedOut, transcript: transcript.trim(),
+        ...base, ok, error, timedOut: !!run.timedOut, transcript: transcript.trim(), lane, threads,
         ...(decodedLang !== undefined ? { decodedLang } : {}),
         latencyMs: run.latencyMs, audioSec: positiveNumber(clip.audioSec) ? clip.audioSec : null,
         caseKind: score.refWords === 0 ? 'silence' : 'speech', ...score,
@@ -311,11 +342,15 @@ function clipProblems(clip) {
     return problems;
 }
 
-/** Run every engine over every clip serially (benchmarks measure one stream at a time). */
-async function bench({ clips = [], engines = [], ...opts } = {}) {
+/** Run every engine over every clip serially (benchmarks measure one stream at a time).
+ *  onRecord(records) is called after each record, so a caller can keep what is done. */
+async function bench({ clips = [], engines = [], onRecord, ...opts } = {}) {
     const records = [];
     for (const clip of clips) {
-        for (const engineId of engines) records.push(await runClip(engineId, clip, opts));
+        for (const engineId of engines) {
+            records.push(await runClip(engineId, clip, opts));
+            if (onRecord) onRecord(records);
+        }
     }
     return records;
 }
@@ -357,4 +392,4 @@ function summarize(records = []) {
     }));
 }
 
-module.exports = { normalizeWords, wer, engineFor, runClip, bench, summarize, parseParakeetTokens, clipProblems, timeoutProblem, MAX_TIMEOUT_MS };
+module.exports = { normalizeWords, wer, engineFor, runClip, bench, summarize, parseParakeetTokens, clipProblems, timeoutProblem, threadsOn, LANES, MAX_TIMEOUT_MS };

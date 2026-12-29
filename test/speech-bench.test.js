@@ -15,6 +15,11 @@
 // label is unresolved or blank is unknown, never proven silence) and
 // timeout-status-on-cleanup-error (a kill that fails during timeout cleanup keeps the record
 // timedOut, adds the failure to its error and still settles only after the engine exits).
+// Review round on a451b3b5: wer-linear-memory (an hour of words scores inside a 64 MB heap, the
+// same counts as the full table), report-survives-a-dead-run (the report is on disk after each
+// clip x engine), flag-equals-value (--out=… and --timeout-ms=… are read; unknown or valueless
+// flags refused), parakeet-languages-and-threads (production's language gate and lane threads),
+// missing-audio-is-a-corpus-problem (rejected before dispatch, never an engine failure).
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -36,6 +41,8 @@ process.env.WHISPER_BIN = whisperBin;
 process.env.WHISPER_MODEL = whisperModel;
 process.env.WHISPER_MODEL_MULTI = whisperMulti;
 process.env.FAKE_WHISPER_MARK = whisperMark;
+// Production's thread count for the batch lane (transcribe.js reads it once at load).
+process.env.WHISPER_THREADS = '6';
 process.env.TMPDIR = path.join(dir, 'tmp');
 fs.mkdirSync(process.env.TMPDIR, { recursive: true });
 fs.writeFileSync(whisperModel, 'fake model');
@@ -102,6 +109,7 @@ assert.deepStrictEqual(clipProblems({ audio: 'a.wav', ref: '', audioSec: 2 }), [
 
         // Parakeet's transcript arrives as token lines on stderr, not on stdout.
         executable(parakeetBin, `
+if (process.env.FAKE_PARAKEET_ARGS) require('fs').appendFileSync(process.env.FAKE_PARAKEET_ARGS, JSON.stringify(process.argv.slice(2)) + '\\n');
 if (process.env.FAKE_PARAKEET_WORDS) {
     process.stderr.write(Array.from({ length: Number(process.env.FAKE_PARAKEET_WORDS) }, () => 't0=0 t1=10 word_start=true "\\u2581' + process.env.FAKE_PARAKEET_WORD + '"\\n').join(''));
 } else {
@@ -204,7 +212,9 @@ if (process.env.FAKE_PARAKEET_WORDS) {
             process.env.FAKE_PARAKEET_WORDS = '50000';
             process.env.FAKE_PARAKEET_WORD = WORD;
             try {
-                const pkBig = await runClip('parakeet', hiClip);
+                // The bytes are the point here, not the language: Parakeet does not decode Hindi
+                // (production sends it to whisper), so the clip is labelled with one it decodes.
+                const pkBig = await runClip('parakeet', { ...hiClip, lang: 'en' });
                 assert.equal(pkBig.ok, true, pkBig.error);
                 assert.ok(!pkBig.transcript.includes('\ufffd'), 'parakeet stderr has no replacement characters');
                 assert.ok(pkBig.transcript === expected, `parakeet stderr tokens intact (${pkBig.transcript.length} of ${expected.length} chars)`);
@@ -376,7 +386,135 @@ if (process.env.FAKE_PARAKEET_WORDS) {
             } finally { process.env.FAKE_WHISPER_MODE = 'good'; delete process.env.FAKE_WHISPER_INFO; }
         });
 
+        await point('wer-linear-memory', async () => {
+            // The old full (n+1)x(m+1) table needed ~600 MB for 8,000 words and died past the heap
+            // for a 4-5 h stream. 5,000 vs 5,000 words inside a 64 MB heap: the old table cannot.
+            const code = `const { wer } = require(${JSON.stringify(path.join(__dirname, '..', 'server', 'ai', 'speech-bench'))});
+const words = (k, s) => Array.from({ length: k }, (_, i) => 'w' + ((i * s) % 997)).join(' ');
+process.stdout.write(JSON.stringify(wer(words(5000, 7), words(5000, 11))));`;
+            const r = spawnSync(process.execPath, ['--max-old-space-size=64', '-e', code], { encoding: 'utf8', env: process.env });
+            assert.equal(r.status, 0, `scoring 5,000 words in a 64 MB heap: ${r.stderr.split('\n').slice(0, 3).join(' ')}`);
+            assert.deepStrictEqual(JSON.parse(r.stdout), { wer: 0.9988, subs: 4994, dels: 0, ins: 0, refWords: 5000 });
+            // Same counts as the full-table alignment with its backtrack (the old code, verbatim).
+            const fullTable = (a, b) => {
+                const ref = normalizeWords(a), hyp = normalizeWords(b), n = ref.length, m = hyp.length;
+                if (n === 0) return { wer: m === 0 ? 0 : 1, subs: 0, dels: 0, ins: m, refWords: 0 };
+                const dp = Array.from({ length: n + 1 }, (_, i) => { const row = new Array(m + 1).fill(0); row[0] = i; return row; });
+                for (let j = 0; j <= m; j++) dp[0][j] = j;
+                for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (ref[i - 1] === hyp[j - 1] ? 0 : 1));
+                let subs = 0, dels = 0, ins = 0, i = n, j = m;
+                while (i > 0 || j > 0) {
+                    if (i > 0 && j > 0 && dp[i][j] === dp[i - 1][j - 1] + (ref[i - 1] === hyp[j - 1] ? 0 : 1)) { if (ref[i - 1] !== hyp[j - 1]) subs++; i--; j--; }
+                    else if (j > 0 && dp[i][j] === dp[i][j - 1] + 1) { ins++; j--; } else { dels++; i--; }
+                }
+                return { wer: (subs + dels + ins) / n, subs, dels, ins, refWords: n };
+            };
+            let seed = 7;
+            const rnd = (k) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % k; };
+            for (let t = 0; t < 2000; t++) {
+                const vocab = 1 + rnd(5);
+                const text = (len) => Array.from({ length: len }, () => `w${rnd(vocab)}`).join(' ');
+                const a = text(rnd(12)), b = text(rnd(12));
+                assert.deepStrictEqual(wer(a, b), fullTable(a, b), `${a} | ${b}`);
+            }
+        });
+
+        await point('report-survives-a-dead-run', async () => {
+            // The second engine run kills the bench itself (the way an out-of-memory death ends
+            // it): the first clip's record must already be in the report.
+            const killer = path.join(dir, 'killer-engine.js');
+            const seen = path.join(dir, 'killer-seen');
+            fs.rmSync(seen, { force: true });
+            fs.writeFileSync(killer, `const fs = require('fs');
+if (fs.existsSync(${JSON.stringify(seen)})) process.kill(process.ppid, 'SIGKILL');
+else { fs.writeFileSync(${JSON.stringify(seen)}, '1'); process.stdout.write('the quick brown fox'); }
+`);
+            const out = path.join(dir, 'dead-run.json');
+            fs.rmSync(out, { force: true });
+            const rows = [{ audio: 'clip1.wav', ref: 'the quick brown fox', lang: 'en', audioSec: 2 }, { audio: 'clip1.wav', ref: 'the quick brown fox', lang: 'en', audioSec: 2 }];
+            const r = spawnSync(process.execPath, [cli, '--manifest', manifest('dead.jsonl', rows), '--engines', 'killer', '--out', out],
+                { encoding: 'utf8', env: { ...process.env, SPEECH_BENCH_ENGINE_KILLER: `${process.execPath} ${killer} {audio}` } });
+            assert.equal(r.signal, 'SIGKILL', `the bench died part-way: ${r.status} ${r.stderr}`);
+            assert.ok(fs.existsSync(out), 'the report is on disk although the run died');
+            const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+            assert.equal(report.complete, false);
+            assert.equal(report.records_done, 1);
+            assert.equal(report.records_total, 2);
+            assert.equal(report.records[0].ok, true, JSON.stringify(report.records[0]));
+            assert.equal(report.engines[0].wer, 0);
+            assert.deepStrictEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.tmp')), [], 'no temp report left behind');
+            // bench() hands every finished record to onRecord as it goes.
+            delete process.env.FAKE_TRANSCRIPT;
+            const counts = [];
+            await bench({ clips: [clip, clip], engines: ['fake'], onRecord: (recs) => counts.push(recs.length) });
+            assert.deepStrictEqual(counts, [1, 2]);
+        });
+
+        await point('flag-equals-value', async () => {
+            const out = path.join(dir, 'eq-report.json');
+            fs.rmSync(out, { force: true });
+            delete process.env.FAKE_TRANSCRIPT;
+            const r = spawnSync(process.execPath, [cli, `--manifest=${good}`, '--engines=fake', `--out=${out}`], { encoding: 'utf8' });
+            assert.equal(r.status, 0, r.stderr + r.stdout);
+            assert.ok(fs.existsSync(out), '--out=… writes the report');
+            assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).records[0].engine, 'fake');
+            const t0 = Date.now();
+            const slowRun = spawnSync(process.execPath, [cli, '--manifest', good, '--engines', 'slow', '--timeout-ms=300'], { encoding: 'utf8' });
+            assert.equal(slowRun.status, 2, slowRun.stderr + slowRun.stdout);
+            assert.match(slowRun.stdout, /timeout after 300ms/, '--timeout-ms=300 is the bound, not the 600 s default');
+            assert.ok(Date.now() - t0 < 6000, `bounded by 300 ms, took ${Date.now() - t0}ms`);
+            clearRan();
+            for (const argv of [['--ouput', out], ['--out'], ['--out='], ['--engines', 'fake'], ['stray'], ['--timeout-ms=abc'], ['--lane', 'fast']]) {
+                const bad = spawnSync(process.execPath, [cli, '--manifest', good, '--engines', 'whisper', ...argv], { encoding: 'utf8' });
+                assert.equal(bad.status, 1, `${argv.join(' ')}: ${bad.stderr}${bad.stdout}`);
+                assert.match(bad.stderr, /nothing ran/, argv.join(' '));
+            }
+            assert.deepStrictEqual(ran(), [], 'a refused flag dispatched nothing');
+        });
+
+        await point('parakeet-languages-and-threads', async () => {
+            const argsLog = path.join(dir, 'parakeet-args.log');
+            const calls = () => (fs.existsSync(argsLog) ? fs.readFileSync(argsLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+            process.env.FAKE_PARAKEET_ARGS = argsLog;
+            try {
+                for (const lang of ['hi', 'ja', 'auto']) {
+                    const rec = await runClip('parakeet', { ...clip, lang });
+                    assert.equal(rec.skipped, true, `${lang}: ${JSON.stringify(rec)}`);
+                    assert.match(rec.reason, /does not decode/, lang);
+                }
+                assert.deepStrictEqual(calls(), [], 'Parakeet never ran on a language production sends to whisper');
+                const fr = await runClip('parakeet', { ...clip, lang: 'fr' });
+                assert.equal(fr.ok, true, fr.error);
+                // Threads as production gives them: WHISPER_THREADS on the batch lane, 2 live.
+                const batch = await runClip('parakeet', clip);
+                const live = await runClip('parakeet', clip, { lane: 'live' });
+                const threads = calls().map((argv) => argv[argv.indexOf('-t') + 1]);
+                assert.deepStrictEqual(threads, ['6', '6', '2'], 'parakeet -t follows the lane');
+                assert.deepStrictEqual([batch.lane, batch.threads, live.lane, live.threads], ['batch', 6, 'live', 2]);
+            } finally { delete process.env.FAKE_PARAKEET_ARGS; }
+            const { threadsFor } = require('../server/ai/transcribe');
+            assert.equal(threadsFor(false), 6);
+            assert.equal(threadsFor(true), 2);
+            const bad = await runClip('parakeet', clip, { lane: 'fast' });
+            assert.match(String(bad.error), /invalid lane/);
+        });
+
+        await point('missing-audio-is-a-corpus-problem', async () => {
+            clearRan();
+            const r = spawnSync(process.execPath, [cli, '--manifest', manifest('missing.jsonl', [{ audio: 'clip1.wav', ref: 'x', audioSec: 2 }, { audio: 'gone.wav', ref: 'x', audioSec: 2 }]), '--engines', 'whisper'], { encoding: 'utf8' });
+            assert.equal(r.status, 1, r.stderr + r.stdout);
+            assert.match(r.stderr, /line 2: audio file not found: .*gone\.wav/);
+            assert.match(r.stderr, /nothing ran/);
+            assert.deepStrictEqual(ran(), [], 'no engine ran on a corpus with a missing file');
+            const rec = await runClip('whisper', { ...clip, audio: path.join(dir, 'gone.wav') });
+            assert.equal(rec.skipped, true, JSON.stringify(rec));
+            assert.equal(rec.inputMissing, true);
+            assert.match(rec.reason, /audio file not found/);
+            assert.deepStrictEqual(ran(), [], 'runClip dispatched nothing either');
+            assert.equal(summarize([rec])[0].failed, 0, 'not counted as an engine failure');
+        });
+
         if (failures.length) throw new Error(`review points failing:\n  ${failures.join('\n  ')}`);
-        console.log('speech-bench: normalization, parakeet tokens, whisper JSON, bounded timeout, silence vs failure, corpus rejection, review points 1-5, auto-requires-resolved-language, timeout-status-on-cleanup-error');
+        console.log('speech-bench: normalization, parakeet tokens, whisper JSON, bounded timeout, silence vs failure, corpus rejection, review points 1-5, auto-requires-resolved-language, timeout-status-on-cleanup-error, wer-linear-memory, report-survives-a-dead-run, flag-equals-value, parakeet-languages-and-threads, missing-audio-is-a-corpus-problem');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });
