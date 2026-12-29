@@ -8055,9 +8055,14 @@ function _processTTSAudioQueue() {
     if (msg.engine === 'browser') {
         const next = () => { _ttsAudioPlaying = false; _processTTSAudioQueue(); };
         if (!window.speechSynthesis) { next(); return; }
-        if (msg.notice && msg.code === 'ai.allowance_spent') {
-            const key = 'ov:voice-notice:' + (msg.sender_key || msg.username || '') + ':' + String(msg.retryAt || '').slice(0, 10);
-            try { if (!sessionStorage.getItem(key)) { addSystemMessage('Using this device’s voice until the free AI allowance starts again.'); sessionStorage.setItem(key, '1'); } } catch { /* storage unavailable */ }
+        // One person's share of the day, or what OpenVibe spends on cloud voices: both say until when.
+        if (msg.notice && (msg.code === 'ai.allowance_spent' || msg.code === 'ai.speech_cap_reached')) {
+            const whose = msg.code === 'ai.allowance_spent' ? (msg.sender_key || msg.username || '') : 'everybody';
+            const key = 'ov:voice-notice:' + whose + ':' + String(msg.retryAt || '').slice(0, 10);
+            const at = msg.retryAt ? new Date(msg.retryAt) : null;
+            const far = at && at - Date.now() > 86400000;
+            const until = at && !isNaN(at) ? ` until ${ovDateText(at, [], far ? { month: 'long', day: 'numeric' } : { hour: 'numeric', minute: '2-digit' })}` : ' for now';
+            try { if (!sessionStorage.getItem(key)) { addSystemMessage(`Using this device’s voice${until}: the free cloud voices for ${far ? 'this month' : 'today'} are used up.`); sessionStorage.setItem(key, '1'); } } catch { /* storage unavailable */ }
         }
         const text = OpenVibeChat.ttsReplaceLinks(_spoilFree(msg.message || msg.text || ''), msg.username).slice(0, _ttsMaxLen());
         if (window.OVCompat?.speech?.available) {
