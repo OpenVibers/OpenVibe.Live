@@ -18,7 +18,7 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { spawn, fork, execFileSync } = require('child_process');
+const { spawn, fork, execFile } = require('child_process');
 const mediasoup = require('mediasoup');
 const config = require('../config');
 const { PROTOCOL, planeSocket, planeSecret, SDP_ARG, PROGRAMS } = require('./client');
@@ -63,15 +63,18 @@ let worker = null;
 let live = null;             // the attached Live's socket
 let release = null;          // this plane's code: its pinned release directory's name (…/releases/<time>-<sha>), or the commit
 
-/** The release this plane runs: the directory its code is in (the pinned link resolved), else git's commit, else null. */
+/**
+ * The release this plane runs: the directory its code is in (the pinned link resolved), else git's commit, else null.
+ * → a promise. git (a checkout, not a release directory) answers in the background: the plane's start never waits on it.
+ */
 function planeRelease(root = path.join(__dirname, '..', '..')) {
     let dir = root;
     try { dir = fs.realpathSync(root); } catch { /* keep it */ }
-    if (/-[0-9a-f]{7,40}$/.test(path.basename(dir))) return path.basename(dir);
-    try {
-        return execFileSync('git', ['-c', `safe.directory=${dir}`, '-C', dir, 'rev-parse', '--short=12', 'HEAD'],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim() || null;
-    } catch { return null; }
+    if (/-[0-9a-f]{7,40}$/.test(path.basename(dir))) return Promise.resolve(path.basename(dir));
+    return new Promise((resolve) => {
+        execFile('git', ['-c', `safe.directory=${dir}`, '-C', dir, 'rev-parse', '--short=12', 'HEAD'], { encoding: 'utf8', timeout: 3000 },
+            (err, out) => resolve(err ? null : String(out).trim() || null));
+    });
 }
 
 /**
@@ -406,7 +409,7 @@ function serve(socket, secret, startedAt) {
 async function main() {
     const secret = planeSecret();
     const file = planeSocket();
-    release = planeRelease();
+    planeRelease().then((r) => { release = r; });   // known before the socket listens, as a rule; until then 'unknown'
     worker = await mediasoup.createWorker({ logLevel: 'warn', rtcMinPort: config.mediasoup.minPort, rtcMaxPort: config.mediasoup.maxPort });
     // Every connection it held is gone with it: exit, and systemd starts a fresh plane that Live attaches to.
     worker.on('died', () => { console.error('[MediaPlane] mediasoup worker died'); process.exit(1); });
