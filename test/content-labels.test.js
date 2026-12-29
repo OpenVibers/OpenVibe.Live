@@ -75,6 +75,21 @@ console.warn = () => {};
         ]) assert.strictEqual(say(description, transcript), want, `${description} / ${transcript}`);
         ok('nudity and 18+ come from the picture: never from speech, a name, a denial; a game body asks nobody for an age');
 
+        // paint-swatch-colour-name (review of 4daba192): "Nude" as a colour's name on a swatch, a paint or a make-up is no body;
+        // a body next to the swatch, in body paint, or a colour word that goes on to a person still is.
+        for (const [description, want] of [
+            ['A paint swatch labelled Nude Beige.', ''],
+            ['A paint swatch reads “Nude”.', ''],
+            ['A nail polish called Nude sits by the keyboard.', ''],
+            ['Lipstick in nude pink on the desk.', ''],
+            ['Nude tones', ''],
+            ['Sticky notes and a labelled mug on the desk.', ''],
+            ['A paint swatch labelled Nude Beige next to a nude man.', 'nudity 18+'],
+            ['A woman in body paint nude on stage.', 'nudity 18+'],
+            ['A nude brown woman stands in front of the camera.', 'nudity 18+'],
+        ]) assert.strictEqual(say(description, ''), want, description);
+        ok('paint-swatch-colour-name');
+
         // Two slots: one plain, one labelled 18+. Their live sessions carry the labels.
         const plain = await makeSlot('plain', ['language']);
         const adult = await makeSlot('adult', ['18+']);

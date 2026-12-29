@@ -50,8 +50,18 @@ function confirmed(current, labels) {
 // one from the logo of a show called Naked Science.
 const BODY = /\b(?:nude|naked|nudity|topless|undressed|bare\s+(?:breasts?|bottom))\b/i;
 const SEX = /\b(?:explicit(?:ly)?\s+(?:adult|sexual)|sexual\s+(?:acts?|content|activity|material)|porn(?:o|ography|ographic)?|erotic\w*|genitals?|masturbat\w*|intercourse)\b/i;
-// The word without a body: names, sayings, colours.
-const NO_BODY = /\bnaked\s+(?:science|eye|and\s+afraid|attraction|juice|gun|wines?|mole[\s-]rats?|flames?|bulbs?|wires?|truth)\b|\bnude\s+(?:colou?r(?:ed|s)?|lipsticks?|tone[ds]?|tones|shade[ds]?|shades|palettes?|heels|make-?up)\b/gi;
+// The word without a body: names, sayings, colours. A colour is "nude" before a colour word ("Nude Beige", "nude pink") or
+// "nude" named on a swatch, a paint or a make-up ("a paint swatch labelled Nude", "lipstick in nude"); body paint is a body.
+const NUDE_COLOUR = '(?:beige|pinks?|roses?|blush|peach|tan|browns?|sand|taupe|cream|ivory|mocha|caramel|coral|mauve|honey|buff|champagne|neutral|gloss|matte|satin)';
+const NUDE_NAMED_ON = '(?:swatch(?:es)?|(?<!body\\s)paints?|colou?rs?|shades?|hues?|lipsticks?|lip\\s*gloss|nail\\s+polish|polish|foundation|eyeshadows?|palettes?)';
+// "a nude brown woman" is a body: the colour word must not go on to a person.
+const PERSON = '(?:wom[ae]n|m[ae]n|persons?|people|bod(?:y|ies)|skin|girls?|boys?|guys?|lad(?:y|ies)|figures?|streamers?|dancers?|models?)';
+const NO_BODY = new RegExp([
+    '\\bnaked\\s+(?:science|eye|and\\s+afraid|attraction|juice|gun|wines?|mole[\\s-]rats?|flames?|bulbs?|wires?|truth)\\b',
+    '\\bnude\\s+(?:colou?r(?:ed|s)?|lipsticks?|tone[ds]?|tones|shade[ds]?|shades|palettes?|heels|make-?up)\\b',
+    `\\bnude[\\s-]+${NUDE_COLOUR}(?![\\w-])(?!\\s+(?:[\\w-]+\\s+)?${PERSON}\\b)`,
+    `\\b${NUDE_NAMED_ON}(?:\\s*:\\s*|\\s+(?:labell?ed|named|called|marked|reads?|reading|in)\\s+)["“'‘]?nude\\b(?!\\s+(?:[\\w-]+\\s+)?${PERSON}\\b)`,
+].join('|'), 'gi');
 // "no nudity", "nothing explicit or naked": the note says that it is not there.
 const DENIED = /\b(?:no|not|without|never|nothing|none|isn['’]t|aren['’]t|free\s+of|lacks?)\b[^.;:]{0,40}$/i;
 // A made-up body (a game's character, a statue, a drawing) is nudity to whoever asked not to see it, and no reason to ask for an age.
