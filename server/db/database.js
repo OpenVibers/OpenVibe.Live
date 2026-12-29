@@ -607,7 +607,10 @@ function pingStreamStarted(userId) {
  * Keep the reservation's origin even after publication (also used for ancestry).
  */
 async function confirmOpenrePublication(streamId, { native = false, afterPublication } = {}) {
-    const won = await get(`UPDATE stream_openre_reservations AS r SET published_at = ov_now()
+    // Native media publishes at the instant it was stamped (media_seen_at, the statement before): ov_now() here could
+    // read the next second, and the resume card's gap (from published_at) would then be a second off the stream's start.
+    const stamp = native ? 'COALESCE(s.media_seen_at, ov_now())' : 'ov_now()';
+    const won = await get(`UPDATE stream_openre_reservations AS r SET published_at = ${stamp}
         FROM streams s WHERE s.id = r.stream_id AND r.stream_id = ? AND r.published_at IS NULL
           AND s.is_live = 1 AND s.ended_at IS NULL
           AND (s.media_seen_at IS NOT NULL OR EXISTS (
