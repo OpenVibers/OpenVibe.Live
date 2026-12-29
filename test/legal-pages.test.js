@@ -157,7 +157,9 @@ const ROOT = path.join(__dirname, '..');
     });
 
     await check('the look this browser last painted shows before the theme loader: look-boot comes before any style', async () => {
-        const { BOOT } = require('openvibe-shared/look-boot');
+        // openvibe-shared 4.576.0: the same code as a file, theme-first.js, after the season's sheet (server/web/theme-paint.js).
+        const pair = require('../server/web/theme-paint').urls();
+        const BOOT = pair ? `<script src="${pair.js}"></script>` : require('openvibe-shared/look-boot').BOOT;
         for (const p of Object.keys(DOCS)) {
             const html = (await get(p)).body;
             const boot = html.indexOf(BOOT);
