@@ -5051,6 +5051,8 @@ const _clipCutHandlers = {
         openClipTrimEditor(clip.id, cut.account);
     },
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
+    onKept: (msg) => toast('Your clip plays, but its own copy could not be made: ' + msg, 'warning'),
+    onDeleted: () => toast('That clip was deleted', 'info'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
 function _followClipCut(clipId, jobId, by, pending) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by, { pending: !!pending }); }
@@ -5059,6 +5061,8 @@ function _followClipCut(clipId, jobId, by, pending) { window.OVClipJobs.follow(c
 const _clipTrimHandlers = {
     onReady: () => toast('Clip trimmed & saved!', 'success'),
     onFailed: (msg) => toast('The trimmed clip could not be cut: ' + msg, 'error'),
+    onKept: (msg) => toast('Your clip still plays, but the new cut did not finish: ' + msg, 'warning'),
+    onDeleted: () => _clipCutHandlers.onDeleted(),
     onRetry: (job) => _clipCutHandlers.onRetry(job),
 };
 
