@@ -2811,6 +2811,17 @@ function _linkCardReady() {
     }
     return _linkCardLoad;
 }
+// A video's card plays it in place and opens its description and top comments (openvibe-shared 4.566.0; Chat reads them from
+// YouTube when somebody asks, GET /api/chat/link-details). A card that grew: a reader at the end stays there, but never past
+// the top of the card they just opened.
+const _CHAT_EMBEDS_OPTS = { max: _CHAT_EMBEDS_MAX, play: true, details: (url) => api(`/chat/link-details?url=${encodeURIComponent(url)}`) };
+function _chatEmbedsGrew(e) {
+    const { messages: container } = getChatEl();
+    if (!container || !container.contains(e.target) || !_chatPinned || _chatUserScrolledUp) return;
+    container.scrollTop = container.scrollHeight;
+    const above = container.getBoundingClientRect().top - e.target.getBoundingClientRect().top;
+    if (e.detail && e.detail.change > 0 && above > 0) container.scrollTop -= above + 8;
+}
 const _chatEmbedsHost = (el) => Array.prototype.find.call(el.children || [], (c) => c.classList && c.classList.contains('chat-embeds')) || null;
 function _chatDrawEmbeds(el, embeds) {
     if (!el || !Array.isArray(embeds)) return;
@@ -2822,8 +2833,8 @@ function _chatDrawEmbeds(el, embeds) {
         const { messages: container } = getChatEl();
         const pinned = !!(container && _chatPinned && !_chatUserScrolledUp);
         let host = _chatEmbedsHost(el);
-        if (!host) { host = document.createElement('div'); host.className = 'chat-embeds'; el.appendChild(host); }
-        if (!M.render(host, list, { max: _CHAT_EMBEDS_MAX })) host.remove();
+        if (!host) { host = document.createElement('div'); host.className = 'chat-embeds'; host.addEventListener('ov-linkcard-size', _chatEmbedsGrew); el.appendChild(host); }
+        if (!M.render(host, list, _CHAT_EMBEDS_OPTS)) host.remove();
         if (pinned && container) container.scrollTop = container.scrollHeight;
     });
 }

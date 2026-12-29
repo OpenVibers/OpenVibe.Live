@@ -28,7 +28,7 @@ const drawn = [];
 const window = {
     OVLinkCard: {
         render(host, list, o) {
-            drawn.push({ n: list.length, max: o.max });
+            drawn.push({ n: list.length, max: o.max, play: o.play, details: o.details });
             host.textContent = '';
             list.slice(0, o.max).forEach((e) => { const c = document.createElement('div'); c.className = 'ovlc'; c.textContent = e.title; host.appendChild(c); });
             return Math.min(list.length, o.max);
@@ -42,11 +42,12 @@ container.scrollTop = 0;
 const state = { pinned: true, up: false };
 const cached = [];
 const CSS = { escape: (v) => String(v) };
-const run = new Function('window', 'document', 'CSS', 'getChatEl', '_chatCacheEmbeds', 'state',
+const asked = [];
+const run = new Function('window', 'document', 'CSS', 'getChatEl', '_chatCacheEmbeds', 'state', 'api',
     `let _chatPinned, _chatUserScrolledUp; const sync = () => { _chatPinned = state.pinned; _chatUserScrolledUp = state.up; };
      ${src.slice(start, end)}
      return { draw: (el, e) => { sync(); return _chatDrawEmbeds(el, e); }, apply: (evt) => { sync(); return _applyChatEmbeds(evt); } };`);
-const api = run(window, document, CSS, () => ({ messages: container }), (id, e) => cached.push([id, e.length]), state);
+const api = run(window, document, CSS, () => ({ messages: container }), (id, e) => cached.push([id, e.length]), state, (p) => { asked.push(p); return Promise.resolve({ about: 'words' }); });
 const tick = () => new Promise((r) => setImmediate(r));
 const embeds = (n) => Array.from({ length: n }, (_, i) => ({ url: `https://a.example/${i}`, title: `Card ${i}` }));
 const boxes = (id) => [...document.querySelectorAll(`.chat-msg[data-msg-id="${id}"]`)]
@@ -61,6 +62,20 @@ const boxes = (id) => [...document.querySelectorAll(`.chat-msg[data-msg-id="${id
     assert.strictEqual(container.scrollTop, 500, 'a reader at the bottom stays at the bottom');
     assert.deepStrictEqual(cached.map((c) => c[0]), [7], 'the cache keeps them (_chatCacheEmbeds trims to two)');
     assert.ok(/row\.embeds = embeds\.slice\(0, _CHAT_EMBEDS_MAX\)/.test(src), 'and the cache keeps two at most');
+
+    // A video's card plays in place, and opening it asks Chat for the description and comments of that address.
+    assert.strictEqual(drawn[0].play, true);
+    assert.deepStrictEqual(await drawn[0].details('https://www.youtube.com/watch?v=GTt0jfKBz00'), { about: 'words' });
+    assert.deepStrictEqual(asked, ['/chat/link-details?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DGTt0jfKBz00']);
+    // A card that grew: the reader at the end stays at the end, but the top of the card stays in view.
+    const card = document.querySelector('.chat-msg[data-msg-id="7"] .ovlc');
+    container.getBoundingClientRect = () => ({ top: 100 });
+    const grew = (top, change) => { card.getBoundingClientRect = () => ({ top }); const e = new document.defaultView.Event('ov-linkcard-size', { bubbles: true }); e.detail = { height: 400, change }; card.dispatchEvent(e); return container.scrollTop; };
+    scrollHeight = 900;
+    assert.strictEqual(grew(300, 200), 900, 'room for all of it: at the end');
+    assert.strictEqual(grew(40, 600), 900 - 60 - 8, 'taller than the view: its top is in view');
+    assert.strictEqual(grew(40, -600), 900, 'closed again: at the end');
+    scrollHeight = 500; container.scrollTop = 500;
 
     state.pinned = false; state.up = true; container.scrollTop = 120; scrollHeight = 640;
     api.apply({ type: 'chat_embeds', id: 7, embeds: embeds(1) });
