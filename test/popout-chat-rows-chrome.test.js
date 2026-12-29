@@ -35,8 +35,8 @@ const first = () => [
     line(1, 'alex', 0, 'hello all'),
     line(2, 'alex', 30, LONG),
     line(3, 'alex', 90, 'third line'),
-    line(4, 'quinn', 100, 'hi alex'),
-    line(5, 'quinn', 110, 'how is it going'),
+    line(4, 'quinn', 100, 'hi alex', { hatFX: { hatChar: '\u{1F9E2}' } }),
+    line(5, 'quinn', 110, 'how is it going', { hatFX: { hatChar: '\u{1F9E2}' } }),
     line(6, 'alex', 400, 'back after a while'),            // more than 3 minutes after Alex's last: a new head
     { type: 'chat', id: 7, user_id: null, username: '[RS] robofan', display_name: 'robofan', source_platform: 'robotstreamer', role: 'external', message: 'from the robot site', timestamp: at(410), stream_id: 100, channel_user_id: 7 },
     // A reply starts a run of its own (it names who it answers); the next line stands with it, with its spoiler and its card.
@@ -82,6 +82,7 @@ const FACTS = `(() => {
     return JSON.stringify({
         ids: [...box.querySelectorAll('.chat-msg[data-msg-id]')].map((n) => Number(n.dataset.msgId)),
         cont: [...box.querySelectorAll('.chat-msg[data-msg-id]')].filter((n) => n.classList.contains('is-cont')).map((n) => Number(n.dataset.msgId)),
+        before: [...box.querySelectorAll('.is-cont')].flatMap((n) => [...n.children].slice(0, [...n.children].findIndex((c) => c.matches('.chat-user'))).filter((c) => !c.matches('.chat-time-inline') && getComputedStyle(c).display !== 'none').map((c) => c.className)),
         status: status.map((n) => n.textContent), statusLast: !status[0] || rows.at(-1) === status[0],
         notes: [...box.querySelectorAll('.chat-conn-note')].length + [...box.querySelectorAll('.chat-msg.system')].filter((n) => /Connected to chat|Chatting as|connection error/i.test(n.textContent)).length,
         dividers: [...box.querySelectorAll('.chat-divider')].map((n) => ({ text: n.textContent, h: n.getBoundingClientRect().height })),
@@ -135,6 +136,7 @@ const GEOMETRY = `(() => {
             // One person's lines stand together; the next person, or the same one minutes later, starts a new head.
             let f;
             await h.eventually(async () => { f = await facts(); assert.deepStrictEqual(f.cont, [2, 3, 5, 10]); }, { timeout: 3000, every: 50 });
+            assert.deepStrictEqual(f.before, [], 'a hat, a badge or a tag before the name is shown once, on the first line');
             assert.deepStrictEqual(f.avatarShown, [true, false, false, true, false, true], 'the picture once per run');
             assert.deepStrictEqual(f.nameShown, [true, false, false, true, false, true, true, false], 'the name once per run, and on a reply');
             await h.eventually(async () => { const x = await facts(); assert.ok(x.reply && x.spoiler && x.card, `a reply, a spoiler and a card still show (${JSON.stringify(x)})`); }, { timeout: 5000, every: 100 });
