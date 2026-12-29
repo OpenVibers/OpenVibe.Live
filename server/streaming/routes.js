@@ -763,6 +763,8 @@ async function channelPage(req, res) {
             aiClipsOffset,
             aiClipsHasMore: aiClipsOffset + aiClips.length < aiClipsTotal,
             ...(botEmbed !== undefined ? { bot_embed: botEmbed } : {}),
+            // The player's buttons are the shared player's for this viewer (LIVE_SHARED_PLAYER, off by default)
+            ...(await require('./shared-player').sharedPlayerFor(req.user) ? { shared_player: true } : {}),
         });
     } catch (err) {
         console.error('[Channels] Get error:', err.message);

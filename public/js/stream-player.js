@@ -4713,6 +4713,19 @@ function setupVideoControls() {
             }
         });
     }
+    _spSharedRow();
+}
+
+/* ── The shared player's buttons (LIVE_SHARED_PLAYER, off by default; plan-one-player step 4, docs/player-controls.md) ──
+ * With the switch on (the channel answer's shared_player) the row under the rewind bar is openvibe-shared player.js laid
+ * in place over Live's picture: public/js/stream-player-shared.js, fetched only then, so with the switch off (and in
+ * every embed, which never turns it on) it costs no byte. A JSMpeg canvas keeps Live's row. */
+function _spSharedRow() {
+    const jsmpeg = playerType === 'jsmpeg' || (streamRef && streamRef.protocol === 'jsmpeg');
+    if (window.OV_LIVE_SHARED_PLAYER !== true || jsmpeg) return typeof _spSharedRowOff === 'function' && _spSharedRowOff();
+    if (typeof _spSharedRowOn === 'function') return _spSharedRowOn();
+    const src = (window.ov && ov.url) ? ov.url('/js/stream-player-shared.js') : '/js/stream-player-shared.js';
+    loadExternalScriptOnce(src).then(() => { if (typeof _spSharedRowOn === 'function') _spSharedRow(); }, (e) => console.warn('[Player] shared row:', e && e.message));
 }
 
 /* ── Clip Recording (rolling buffer with periodic cycling) ──── */
@@ -5403,7 +5416,7 @@ for (const type of ['pointerup', 'touchend', 'click', 'keydown']) {
         // The embed handles its own clicks; a pointer-up unlock followed by its normal click would toggle again.
         if (!_soundHeldBack || (type !== 'keydown' && hasEmbedSoundChoice())) return;
         if (type === 'keydown' && (e.key === 'Escape' || e.key === 'Tab' || e.metaKey || e.ctrlKey || e.altKey)) return;
-        if (e.target && e.target.closest && e.target.closest('#btn-volume, #volume-slider')) return;
+        if (e.target && e.target.closest && e.target.closest('#btn-volume, #volume-slider, .ov-player-mute, .ov-player-volume-slider')) return;
         unlockSound();
     }, { capture: true, passive: true });
 }

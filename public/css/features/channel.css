@@ -1796,6 +1796,11 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     @media (max-width: 1180px) and (orientation: landscape) {
         body.mobile-chat-visible #page-channel .video-container,
         body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+        /* The picture is then 492 px wide (878x321) or 414 (740x300), and Live's row ran 4 px past its edge. Both rows, Live's
+           own and the shared one (its slot is .video-controls too), leave out the time live, the least used and the first a
+           narrow phone leaves out, and wrap rather than run over. Full screen has the whole width again. */
+        body.mobile-chat-visible #page-channel .video-container:not(:fullscreen) .video-controls .uptime-badge { display: none; }
+        body.mobile-chat-visible #page-channel .video-container:not(:fullscreen) :is(.video-overlay > .video-controls, .ov-player-row) { flex-wrap: wrap; }
     }
     #page-channel .stream-layout > .chat-sidebar { border-radius: 0; }
     #page-channel .chat-sidebar .chat-header { min-height: 0; padding-block: 0; }
@@ -2250,6 +2255,21 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
     background: rgba(0, 0, 0, .42); border: 1px solid rgba(255, 255, 255, .14); color: #fff; }
 .video-controls .viewer-badge i, .video-controls .uptime-badge i { font-size: 12px; color: rgba(255, 255, 255, .75); }
 @media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 7px; max-width: 88px; overflow: hidden; } .video-controls .viewer-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .video-controls { padding: 4px 6px 6px; flex-wrap: wrap; } .video-controls .dvr-live-btn { padding: 0 8px 0 7px !important; gap: 5px; letter-spacing: .04em; } }
+/* The shared player's row (LIVE_SHARED_PLAYER, stream-player.js _spSharedRow): openvibe-shared player.js in place in the
+   overlay, where Live's row was, the same height, shown and faded with the overlay (never on its own idle). Live's
+   picture, loader, sound pill and rewind bar stay, so the shared layer keeps only its row; its time, speed and picture
+   in picture wait for the shared rewind bar. Live's own buttons sit in its slot (.video-controls: their look above). */
+#video-container.ov-shared-row .video-overlay > .video-controls { display: none; }
+#video-overlay > .ov-player.is-in-place { position: relative; inset: auto; z-index: auto; height: auto; overflow: visible; isolation: auto; font: inherit; cursor: auto; }
+#video-overlay > .ov-player.is-in-place > :not(.ov-player-bar),
+#video-overlay > .ov-player .ov-player-scrub, #video-overlay > .ov-player :is(.ov-player-time, .ov-player-speed, .ov-player-pip) { display: none; }
+#video-overlay > .ov-player .ov-player-bar, #video-overlay > .ov-player.is-idle .ov-player-bar, #video-overlay > .ov-player.is-idle .ov-player-bar > * {
+    position: relative; padding: 0; background: none; opacity: 1; transform: none; pointer-events: auto; }
+#video-overlay > .ov-player .ov-player-row { min-height: 52px; margin: 0; padding: 4px 10px 6px; gap: 4px; }
+#video-overlay > .ov-player .ov-player-slot.video-controls { display: contents; }
+#video-overlay > .ov-player :is(.ov-player-play, .ov-player-volume) { order: -2; }
+#video-overlay > .ov-player #dvr-time-display { order: -1; flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 480px) { #video-overlay > .ov-player .ov-player-row { padding: 4px 6px 6px; } }
 /* ── A portrait stream on a phone, put right (11-10) ─────────────────────────────────────────────────────────────
    The owner, watching Maticus: the channel's whole header (chips, the title, a row of wide buttons) lay over the top
    of the picture and under the player's own controls, and the chat could not be folded. The rules of 11-08 and 11-09
