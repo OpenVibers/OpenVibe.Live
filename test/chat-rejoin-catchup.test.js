@@ -65,6 +65,7 @@ function makeContainer() {
         stale: 0, fresh: 0, removed: [], hydrated: [],
         _chatStaleLater: () => { state.stale++; },
         _chatStaleDone: () => { state.fresh++; },
+        renderChatStreamHops: () => {},
         removeMessagesFromDom: (ids) => { state.removed.push(...ids); },
         hydrateActiveChatHistory: (id) => { state.hydrated.push(id); return Promise.resolve(); },
         renderStreamEventCard: (ev) => {

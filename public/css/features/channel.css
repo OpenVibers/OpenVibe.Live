@@ -1914,6 +1914,11 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg {
         width: fit-content; max-width: 100%; margin: 2px 0; padding: 3px 9px; border-radius: 12px; background: rgba(0, 0, 0, .42);
     }
+    /* The picture's gutter of the rows (style.css .chat-rows), inside each shade. */
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg:has(> .chat-avatar-wrap) { padding-left: 34px; }
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg > .chat-avatar-wrap { left: 8px; }
+    html.chat-hide-avatars #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg:has(> .chat-avatar-wrap),
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg.is-cont { padding-left: 9px; }
     /* A card takes the line's width (it measures its own width, so fit-content left it 30 px wide with its words at 0 px,
        12-16), keeps its own shape and padding, and a darker backing over the picture. */
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg.chat-ev { width: min(100%, 340px); padding: 3px 5px 3px 4px; border-radius: 999px; background: rgba(0, 0, 0, .55); }

@@ -211,10 +211,15 @@ const RELAY_BADGE = {
     rs:            { icon: 'fa-solid fa-robot',    color: '#7dd3fc', label: 'RobotStreamer' },
     robotstreamer: { icon: 'fa-solid fa-robot',    color: '#7dd3fc', label: 'RobotStreamer' },
 };
+// The badge says where the line comes from (12-28, the owner: a robot did not say "RobotStreamer"): its hover tip and its
+// name for a screen reader are "from <site>"; RobotStreamer wears its own mark (Shared brands.js, drawn by ov-glyphs.js),
+// and its two letters when that has not loaded.
 function relayBadgeHTML(platform) {
-    const b = RELAY_BADGE[(platform || '').toLowerCase()];
+    const key = (platform || '').toLowerCase();
+    const b = RELAY_BADGE[key];
     if (!b) return '';
-    return `<span class="chat-badge chat-relay-badge" data-tip="${b.label}" style="--relay-color:${b.color}"><i class="${b.icon}"></i></span>`;
+    const mark = key === 'rs' || key === 'robotstreamer' ? '<i data-ov-brand="robotstreamer" aria-hidden="true"></i>' : `<i class="${b.icon}" aria-hidden="true"></i>`;
+    return `<span class="chat-badge chat-relay-badge" data-relay="${key === 'rs' ? 'robotstreamer' : key}" data-tip="from ${b.label}" role="img" aria-label="from ${b.label}" style="--relay-color:${b.color}">${mark}</span>`;
 }
 
 // ── the chat settings moved to chat-core.js (2026-11-07): every page needs it, the chat UI does not.
@@ -1443,7 +1448,15 @@ function _swapChatHistory(container, staging) {
     // a layout of the page while it was still being built (a live channel's phone load at 4x CPU).
     const fromBottom = pinned ? 0 : container.scrollHeight - container.scrollTop;
     const status = container.querySelector(':scope > .chat-conn-status');
+    // A divider this page drew (a switch: not in Chat's history) stays, at its time; one from a stream event comes back with the history.
+    const dividers = [...container.querySelectorAll(':scope > .chat-divider:not([data-stream-ev-id])')];
     container.replaceChildren(...staging.childNodes);
+    for (const d of dividers) {
+        // The history has it when one of its own stands at about the same time, not when some restart of hours ago does.
+        if ([...container.querySelectorAll(`:scope > .chat-divider[data-kind="${d.dataset.kind}"]`)].some((el) => Math.abs(Number(el.dataset.at || 0) - Number(d.dataset.at || 0)) <= _CHAT_DIVIDER_FOLD_MS)) continue;
+        const after = [...container.querySelectorAll(':scope > .chat-msg[data-timestamp]')].find((el) => _parseMsgTime(el.dataset.timestamp).getTime() > Number(d.dataset.at || 0) + 1000);
+        container.insertBefore(d, after || null);
+    }
     if (status) container.appendChild(status);
     container.scrollTop = pinned ? container.scrollHeight : Math.max(0, container.scrollHeight - fromBottom);
     renderChatStreamHops();
@@ -1605,6 +1618,10 @@ async function _catchUpRejoinedStream(streamId, container) {
     const scope = _chatActiveScope();
     _chatObserveRemoved(data.messages, scope);
     if (after && Array.isArray(data.deleted_ids) && data.deleted_ids.length) removeMessagesFromDom(data.deleted_ids, scope);
+    // The new stream's live slots: the bar above the chat must not name the stream this is.
+    if (Array.isArray(data.liveSlots)) chatLiveSlots = data.liveSlots;
+    if (data.activeManagedId != null) chatCurrentManagedId = data.activeManagedId;
+    renderChatStreamHops();
     const rows = [];
     const stamp = (v) => { const t = Date.parse(String(v || '').replace(' ', 'T')); return isNaN(t) ? 0 : t; };
     for (const ev of (data.events || [])) {
@@ -2242,10 +2259,8 @@ function initChat(streamId, channelUserId = null) {
         } catch { /* ignore */ }
     };
 
-    ws.onerror = () => {
-        if (chatWs !== ws) return;
-        addSystemMessage('Chat connection error');
-    };
+    // An error is followed by its close, which shows the one connection line: no line of its own.
+    ws.onerror = () => {};
 
     ws.onclose = (e) => {
         if (chatWs !== ws) return; // stale close from old socket — ignore
@@ -2270,6 +2285,54 @@ function initChat(streamId, channelUserId = null) {
     _watchChatPin(getChatEl().messages);
 }
 
+/** The popout's box to write in says who you chat as, instead of a "Chatting as" line among the messages. */
+function _chatComposerNamesYou(msg) {
+    const { input, isPopout } = getChatEl();
+    if (!isPopout || !input) return;
+    const name = String(msg.display_name || msg.displayName || msg.username || '').slice(0, 40);
+    if (!name) return;
+    input.placeholder = msg.authenticated ? `Message as ${name}` : `Message as ${name} (not signed in)`;
+    input.setAttribute('aria-label', input.placeholder);
+}
+
+/**
+ * A quiet hair line across the chat with a few words: the stream restarted, ended, or is live (12-28, in place of
+ * "Back after 44 s" in a box and a sentence about the switch). The same thing within three minutes changes the line
+ * that is there instead of adding one: the switch and the studio's "back after" are one line, "Stream restarted, 44 s".
+ */
+const _CHAT_DIVIDER_FOLD_MS = 3 * 60 * 1000;
+function addChatDivider(kind, { gapS = 0, id = '', at = Date.now() } = {}) {
+    const { messages: container } = getChatEl();
+    if (!container) return null;
+    if (id && container.querySelector(`.chat-divider[data-stream-ev-id="${CSS.escape(String(id))}"]`)) return null;
+    // The nearest one it can be the same thing as. Two that both carry an event's id are two things, however close.
+    const apart = (el) => Math.abs(at - Number(el.dataset.at || 0));
+    let row = [...container.querySelectorAll(':scope > .chat-divider')]
+        .filter((el) => el.dataset.kind === kind && !(id && el.dataset.streamEvId) && apart(el) <= _CHAT_DIVIDER_FOLD_MS)
+        .sort((x, y) => apart(x) - apart(y))[0] || null;
+    if (!row) {
+        row = document.createElement('div');
+        row.className = 'chat-msg system chat-divider';
+        row.setAttribute('role', 'separator');
+        row.dataset.kind = kind;
+        row.dataset.at = String(at);
+        const words = document.createElement('span');
+        row.appendChild(words);
+        // A line from history goes where its time is; a new one at the end, before the connection line.
+        const after = _loadingHistory ? null : [...container.querySelectorAll(':scope > .chat-msg[data-timestamp]')].find((el) => _parseMsgTime(el.dataset.timestamp).getTime() > at + 1000);
+        if (after) container.insertBefore(row, after); else container.appendChild(row);
+        _chatHoldNotice({ node: row });
+    }
+    if (id) row.dataset.streamEvId = String(id);
+    if (gapS) row.dataset.gap = String(Math.max(1, Math.round(gapS)));
+    const label = { restarted: 'Stream restarted', ended: 'Stream ended', live: 'Live now' }[kind] || 'Stream restarted';
+    row.firstChild.textContent = row.dataset.gap ? `${label}, ${row.dataset.gap} s` : label;
+    row.setAttribute('aria-label', row.firstChild.textContent);
+    if (chatSettings.autoScroll) scrollChat();
+    return row;
+}
+window.addChatDivider = addChatDivider;
+
 /**
  * Schedule a chat reconnect with exponential backoff.
  */
@@ -2283,23 +2346,33 @@ function initChat(streamId, channelUserId = null) {
 let _chatConnDropAt = 0;
 let _chatServerUpdating = false;
 let _chatUpdatingTimer = 0;
+// One line at the end that changes its words and goes 4 s after all is well (12-28: never a second one, never between
+// messages; _chatRowsPass keeps it last).
+let _chatConnDoneTimer = 0;
 function _chatConnState(state, detail) {
     const { messages: container } = getChatEl();
     if (container) {
-        let row = container.querySelector(':scope > .chat-conn-status');
+        const rows = container.querySelectorAll(':scope > .chat-conn-status');
+        for (let i = 1; i < rows.length; i++) rows[i].remove();
+        let row = rows[0] || null;
+        clearTimeout(_chatConnDoneTimer);
         if (state === 'connected') {
-            if (row) { row.dataset.state = 'connected'; row.textContent = 'Reconnected'; setTimeout(() => row.remove(), 2500); }
+            if (row) {
+                row.dataset.state = 'connected'; row.textContent = 'Back online.';
+                _chatConnDoneTimer = setTimeout(() => { if (row.dataset.state === 'connected') row.remove(); }, 4000);
+            }
         } else {
             if (!row) { row = document.createElement('div'); row.className = 'chat-msg system chat-conn-status'; row.setAttribute('role', 'status'); }
-            if (row !== container.lastElementChild) container.appendChild(row);
+            if (row !== _chatLastRow(container)) container.appendChild(row);
             row.dataset.state = state;
-            row.textContent = state === 'updating' ? 'OpenVibe is updating — chat will be back in a moment…'
-                : state === 'offline' ? 'You are offline — chat reconnects when your connection returns.'
-                : `Reconnecting to chat${detail ? ` (${detail})` : '…'}`;
+            row.textContent = state === 'updating' ? 'OpenVibe is updating. Chat is back in a moment…'
+                : state === 'offline' ? 'You are offline. Chat comes back with your connection.'
+                : `Reconnecting${detail ? ` (${detail})` : '…'}`;
             scrollChat();
         }
     }
-    if (typeof window.ovConnectionPill === 'function') window.ovConnectionPill(state, 'chat');
+    // The popout has the line in the chat only: the site's pill there was a second one, over its buttons.
+    if (typeof window.ovConnectionPill === 'function' && !getChatEl().isPopout) window.ovConnectionPill(state, 'chat');
 }
 
 function _scheduleChatReconnect(streamId) {
@@ -2988,6 +3061,7 @@ function handleChatMessage(msg) {
             // the rest of the sync below (slow mode, gifs, emote scale, …).
             const _quietAuth = _suppressNextAuthNotice;
             _suppressNextAuthNotice = false;
+            _chatComposerNamesYou(msg);
             if (msg.authenticated) {
                 if (!_quietAuth) addRichSystemMessage(`<i class="fa-solid fa-user-check" style="margin-right:5px;opacity:0.8"></i> Chatting as ${esc(msg.display_name || msg.displayName || msg.username)}`, 'conn');
             } else {
@@ -3757,7 +3831,10 @@ function buildChatMessageEl(msg, opts = {}) {
 
     // tts-off messages drop the ":" so it reads "name 🔇 message" after the mute marker.
     const separator = (ttsOff || msg.message_type === 'soundboard' || msg.message_type === 'channel-sound') ? ' ' : ': ';
-    el.innerHTML = `${replyHtml}${timestamp}${streamBadge}${voiceBadge}${gameBadge}${widget ? '' : `<span class="chat-avatar-wrap">${avatarHtml}</span>`}${badge}${_relayBadge}${_aiBadge}${hatHtml}${particleWrapOpen}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>${particleWrapClose}${separator}<span class="chat-text">${text}</span>`;
+    // Who said a plain line, for the lines of one person standing together (_chatRowsPass); a reply starts a run, so it names them.
+    if (!widget && (!msg.message_type || msg.message_type === 'chat')) el.dataset.author = `${_relayPlatform}|${msg.user_id || ''}|${chatRawUsername(msg)}`;
+    if (msg.reply_to) el.dataset.replyHead = '1';
+    el.innerHTML = `${replyHtml}${timestamp}${streamBadge}${voiceBadge}${gameBadge}${widget ? '' : `<span class="chat-avatar-wrap">${avatarHtml}</span>`}${badge}${_relayBadge}${_aiBadge}${hatHtml}${particleWrapOpen}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>${particleWrapClose}<span class="chat-sep">${separator}</span><span class="chat-text">${text}</span>`;
     const eventQuote = _chatNewQuote(msg.reply_to);
     if (eventQuote) el.prepend(eventQuote);
     _chatLinkTerms(el);
@@ -4046,7 +4123,12 @@ function addRichSystemMessage(html, style = 'info', source = null) {
     else if (style === 'update') el.style.color = 'var(--accent)';
     // "Connected to chat" and "Chatting as …": chat over a picture (the phone studio, a phone watching a portrait
     // stream) leaves them out.
-    else if (style === 'conn') el.classList.add('chat-conn-note');
+    else if (style === 'conn') {
+        // The popout leaves them out (12-28): its box to write in names who you are (_chatComposerNamesYou), and the
+        // connection has its one line.
+        if (getChatEl().isPopout) return;
+        el.classList.add('chat-conn-note');
+    }
     el.innerHTML = html;
     if (style !== 'conn') { if (source?.id != null) el.classList.add('chat-event-note'); _chatRowReply(el, _chatEventReply('chat', source?.id, el.textContent)); }
     container.appendChild(el);
@@ -4711,8 +4793,14 @@ function _streamEventView(ev) {
 function renderStreamEventCard(ev, opts = {}) {
     const view = _streamEventView(ev);
     if (!view) return;
-    const { messages: container } = getChatEl();
+    const { messages: container, isPopout } = getChatEl();
     if (!container) return;
+    // The popout: a broadcast back after a drop is the one quiet divider, folded with the switch to its new number.
+    if (isPopout && ev.kind === 'reconnect') {
+        const when = ev.timestamp ? _parseMsgTime(ev.timestamp).getTime() : Date.now();
+        addChatDivider('restarted', { gapS: Number(ev.gap_s) || 0, id: ev.id != null ? ev.id : '', at: when > 0 ? when : Date.now() });
+        return;
+    }
     _streamEvCss();
     // A replay after the history swap (see _chatPutBackNotice) draws the row only: no sound, trim or fullscreen entry again.
     const quiet = _loadingHistory || !!opts.replay;
@@ -5822,7 +5910,18 @@ function renderChatStreamHops() {
     const { messages } = getChatEl();
     if (!messages || !messages.parentNode) return;
     let bar = document.getElementById('chat-stream-hops');
-    const others = (chatLiveSlots || []).filter(s => Number(s.live_session_id) !== Number(chatStreamId));
+    // Only the channel's OTHER streams that are live (12-28: "Also live" named the very stream the popout was in, after
+    // it came back under a new number: the same slot, an older answer). The popout tells which are live now.
+    const liveNow = Array.isArray(window.ovChatLiveStreamIds) ? new Set(window.ovChatLiveStreamIds.map(Number)) : null;
+    const seen = new Set();
+    const others = (chatLiveSlots || []).filter((s) => {
+        if (Number(s.live_session_id) === Number(chatStreamId)) return false;
+        if (chatStreamId != null && chatCurrentManagedId != null && Number(s.managed_stream_id) === Number(chatCurrentManagedId)) return false;
+        if (liveNow && !liveNow.has(Number(s.live_session_id))) return false;
+        if (seen.has(String(s.managed_stream_id))) return false;
+        seen.add(String(s.managed_stream_id));
+        return true;
+    });
     // Hide the hop bar entirely while broadcasting here (hopping would end the stream).
     if (!chatChannel || others.length === 0 || _chatHopWouldEndBroadcast()) {
         if (bar) bar.remove();
@@ -7197,6 +7296,53 @@ function _watchChatPin(container) {
     // Anything else that changes the content height without a scroll: a translation line appearing,
     // a clip card resolving, a folded Friendly-chat group opening.
     if ('MutationObserver' in window) new MutationObserver(stick).observe(container, { childList: true, subtree: true });
+    if ('MutationObserver' in window) new MutationObserver(() => { _chatTailLast(container); _chatRowsSoon(container); }).observe(container, { childList: true });
+}
+
+/* ── Rows that are easy to tell apart (12-28, the owner: "the way the popout chat displays messages is confusing") ──
+ * After rows come or go: the connection line (and the dated line of a late read) stay the last rows, and, once a
+ * frame, in a list with .chat-rows (the popout, the channel page) the plain lines of one person within 3 minutes stand
+ * together: the first carries picture, badges, name and clock, the next ones only their words (.is-cont, style.css). */
+const _CHAT_GROUP_MS = 3 * 60 * 1000;
+const _chatRowsQueued = new Set();
+let _chatRowsFrame = 0;
+function _chatRowsSoon(container) {
+    _chatRowsQueued.add(container);
+    if (!_chatRowsFrame) _chatRowsFrame = requestAnimationFrame(() => {
+        _chatRowsFrame = 0;
+        const lists = [..._chatRowsQueued];
+        _chatRowsQueued.clear();
+        lists.forEach(_chatRowsPass);
+    });
+}
+function _chatRowAt(row) {
+    if (row._ovAt === undefined) row._ovAt = row.dataset.timestamp ? _parseMsgTime(row.dataset.timestamp).getTime() || 0 : 0;
+    return row._ovAt;
+}
+// At once (a mutation's own callback, before anything else runs), not a frame later.
+function _chatTailLast(container) {
+    const tail = [container.querySelector(':scope > .chat-stale-note'), container.querySelector(':scope > .chat-conn-status')].filter(Boolean);
+    let at = _chatLastRow(container);
+    for (let i = tail.length - 1; i >= 0 && at === tail[i]; i--) { tail.pop(); at = at.previousElementSibling; }
+    if (tail.length) {
+        const end = container.lastElementChild && _chatIsScrollPart(container.lastElementChild) ? container.lastElementChild : null;
+        for (const row of [container.querySelector(':scope > .chat-stale-note'), container.querySelector(':scope > .chat-conn-status')]) if (row) container.insertBefore(row, end);
+    }
+}
+function _chatRowsPass(container) {
+    if (!container || !container.isConnected || !container.classList.contains('chat-rows')) return;
+    let prev = null;
+    for (const row of container.children) {
+        const who = row.dataset.author;
+        let cont = false;
+        if (who && prev && prev.dataset.author === who && !row.dataset.replyHead && (row.dataset.originSlot || '') === (prev.dataset.originSlot || '')
+            && (row.dataset.chatScope || '') === (prev.dataset.chatScope || '')) {
+            const gap = _chatRowAt(row) - _chatRowAt(prev);
+            cont = !!_chatRowAt(prev) && gap >= -1000 && gap <= _CHAT_GROUP_MS;
+        }
+        if (row.classList.contains('is-cont') !== cont) row.classList.toggle('is-cont', cont);
+        prev = who && !row.classList.contains('chat-msg-deleted') ? row : null;
+    }
 }
 
 function scrollChat() {
