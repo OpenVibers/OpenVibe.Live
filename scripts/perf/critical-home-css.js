@@ -58,6 +58,9 @@ const SERVER_DRAWN = { 'features/home.css': [
     '.hero-apps',
     // Only the generated headline has it, and a run may see the authored one.
     '.hero-rotate',
+    // The headline's measuring copies (app-home.js _measureHeroCopy) are there for a moment between two frames: unstyled
+    // until the full home.css came, they sat in the flow and the room kept for the headline was measured wrong.
+    '.hero .hero-ruler',
     '#page-home .hero-stats.is-swapping',
     'html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home',
     'html[data-ov-contrast=more] #page-home',
