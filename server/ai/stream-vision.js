@@ -135,8 +135,11 @@ async function captureWebrtc(stream, gate) {
 
     let consumer;
     if ((gate && !await mayCapture(gate)) || !publishing()) return null;
+    // A media plane that carries stills lends the stream's one held consumer, paused until start() (webrtc-sfu.js).
+    const held = webrtcSFU.borrowStill ? await webrtcSFU.borrowStill(roomId, videoProducer.id).catch(() => null) : null;
+    if (held) ({ rtpPort, rtcpPort, info: consumer } = held);
     try {
-        consumer = await webrtcSFU.createPlainConsumer(roomId, videoProducer.id, '127.0.0.1', rtpPort, rtcpPort,
+        if (!held) consumer = await webrtcSFU.createPlainConsumer(roomId, videoProducer.id, '127.0.0.1', rtpPort, rtcpPort,
             strict ? { paused: true } : undefined);
     } catch (e) { console.warn(`[AI-See] stream ${stream.id}: plain consumer failed:`, e.message); return null; }
 
@@ -170,15 +173,17 @@ async function captureWebrtc(stream, gate) {
     sdpLines.push('');
     const sdpPath = tmpFile(stream.id, 'sdp');
     const out = tmpFile(stream.id, 'jpg');
+    let data = null;
     const cleanup = () => {
-        try { webrtcSFU.closePlainConsumer(roomId, consumer.transportId); } catch {}
+        try { if (held) held.release(!!data).catch(() => {}); else webrtcSFU.closePlainConsumer(roomId, consumer.transportId); } catch {}
         try { fs.existsSync(sdpPath) && fs.unlinkSync(sdpPath); } catch {}
     };
 
     try {
         if (!await mayCapture(gate) || !publishing()) return null;
         fs.writeFileSync(sdpPath, sdpLines.join('\r\n'), 'utf8');
-        if (strict) await webrtcSFU.setPlainConsumerPaused(roomId, consumer.transportId, false);
+        if (held) await held.start();
+        else if (strict) await webrtcSFU.setPlainConsumerPaused(roomId, consumer.transportId, false);
         if (strict && (!await mayCapture(gate) || !publishing())) return null;
 
         const ok = await runFfmpeg([
@@ -193,7 +198,7 @@ async function captureWebrtc(stream, gate) {
             '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
             out,
         ], 12000, gate?.signal);
-        const data = ok && await mayCapture(gate) && publishing() ? jpgToDataUrl(out) : null;
+        data = ok && await mayCapture(gate) && publishing() ? jpgToDataUrl(out) : null;
         if (!data) console.warn(`[AI-See] stream ${stream.id}: frame capture empty (ffmpeg ok=${ok})`);
         return data;
     } finally {

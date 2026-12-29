@@ -326,6 +326,90 @@ async function broadcastUnderThePlane() {
     }
 }
 
+// Step 5 without processes: thumbnails, AI frames and speech capture. Off, or on a plane without 'stills': no held
+// consumer, the grab makes its own as today. On: the next Live takes the still consumer back (paused again if the Live
+// before stopped in the middle of a grab) and the speech capture the plane runs, numbering on; it closes one that ended,
+// a still or capture transport nothing reads, and a second still in the room. Grabs take the one still in turn, and a
+// failed grab lets it go. Live's shutdown leaves the plane's capture running.
+async function stillsUnderThePlane() {
+    const sfu = require('../server/streaming/webrtc-sfu');
+    const audio = require('../server/ai/stream-audio');
+    const { EventEmitter } = require('node:events');
+    const { RemoteProcess } = require('../server/media-plane/client');
+    const quiet = console.log;
+    console.log = () => {};
+    const asked = [];
+    const plane = { attached: true, can: ['plain', 'restream', 'broadcast', 'stills', 'capture'], objects: new Map(), spawn() {},
+        async request(m, a) { asked.push(`${a.fn} ${a.id}`); return { result: null, self: null }; } };
+    try {
+        process.env.LIVE_MEDIA_PLANE = '';
+        sfu.worker = { pid: 1 };
+        sfu.rooms.set('stream-31', sfu._newRoom({ appData: { roomId: 'stream-31' }, close() {} }));
+        assert.equal(await sfu.borrowStill('stream-31', 'p1'), null, 'switch off: no held still, the grab makes its own consumer as today');
+        process.env.LIVE_MEDIA_PLANE = '1';
+        sfu.worker = { attached: true, can: ['plain', 'restream', 'broadcast'] };
+        assert.equal(await sfu.borrowStill('stream-31', 'p1'), null, 'a plane from before step 5: as today');
+        assert.equal(sfu.planeCan('capture'), false, 'and it runs no speech capture');
+        sfu.rooms.clear();
+        sfu.worker = plane;
+
+        const obj = (t, id, parent, appData = {}, extra = {}) => Object.assign(new EventEmitter(), { _t: t, id, _parent: parent, appData,
+            closed: false, paused: false, observer: new EventEmitter(), async pause() { this.paused = true; }, async resume() { this.paused = false; },
+            async requestKeyFrame() {}, close() { if (this.closed) return; this.closed = true; this.emit('transportclose'); this.observer.emit('close'); } }, extra);
+        const rtp = (kind) => ({ kind, producerId: kind === 'video' ? 'p1' : 'pa',
+            rtpParameters: { codecs: [{ payloadType: 101, mimeType: `${kind}/x`, clockRate: 90000 }], encodings: [{ ssrc: 1 }] } });
+        const still = { still: { rtpPort: 27150, rtcpPort: 27151 } };
+        const router = obj('router', 'r1', null, { roomId: 'stream-31' });
+        const ts = obj('transport', 'ts', 'r1', still), cs = obj('consumer', 'cs', 'ts', {}, rtp('video'));
+        const ts2 = obj('transport', 'ts2', 'r1', still), ts3 = obj('transport', 'ts3', 'r1', still), cs3 = obj('consumer', 'cs3', 'ts3', {}, rtp('video'));
+        const capture = (id, streamId) => obj('transport', id, 'r1', { capture: { streamId, kind: 'speech' } });
+        const tc = capture('tc', 31), tc2 = capture('tc2', 32), tc3 = capture('tc3', 33);
+        const consumers = [obj('consumer', 'cc', 'tc', {}, rtp('audio')), obj('consumer', 'cc2', 'tc2', {}, rtp('audio')), obj('consumer', 'cc3', 'tc3', {}, rtp('audio'))];
+        const run = (id, streamId, transportId, state) => new RemoteProcess(plane, { t: 'process', id, pid: 5000 + streamId, state,
+            appData: { capture: { streamId, kind: 'speech', transportId, producerId: 'pa', firstIndex: 4, startedAt: Date.now() - 40000,
+                runs: [{ firstIndex: 0, baseSec: 2 }, { firstIndex: 4, baseSec: 60 }] } } });
+        const pc = run('pc', 31, 'tc', 'started'), pc2 = run('pc2', 32, 'tc2', 'ended');
+        await sfu._adoptPlane([router, ts, ts2, ts3, tc, tc2, tc3, cs, cs3, ...consumers, pc, pc2]);
+        const room = sfu.rooms.get('stream-31');
+        assert.ok(room && room.still && room.still.transport === ts, 'the still consumer is taken back');
+        assert.equal(cs.paused, true, 'paused again: the Live before stopped in the middle of a grab');
+        assert.ok(ts2.closed && ts3.closed && !ts.closed, 'a still with no consumer and a second still in the room are closed');
+        assert.ok(audio.isCapturing(31), 'the speech capture the plane runs is this Live\'s again: no second ffmpeg starts');
+        assert.ok(!audio.isCapturing(32) && !audio.isCapturing(33));
+        assert.ok(!tc.closed && tc2.closed && tc3.closed, 'the transports of an ended capture and of none are closed');
+        assert.deepEqual(asked, ['close pc2'], 'the capture that ended meanwhile is closed in the plane, the running one left');
+
+        // Grabs take the one still in turn; a good grab pauses it again, a failed one lets it go.
+        const a = await sfu.borrowStill('stream-31', 'p1');
+        assert.equal(a.info.transportId, 'ts');
+        assert.equal(a.rtpPort, 27150, 'on its own port');
+        let second = null;
+        const waiting = sfu.borrowStill('stream-31', 'p1').then((b) => { second = b; });
+        await a.start();
+        assert.equal(cs.paused, false, 'start() resumes it');
+        await sleep(20);
+        assert.equal(second, null, 'one grab at a time');
+        await a.release(true);
+        await waiting;
+        assert.equal(cs.paused, true, 'a good grab pauses it again');
+        assert.equal(second.info.transportId, 'ts', 'the next grab gets the same consumer, not a new one');
+        await second.release(false);
+        assert.ok(ts.closed && !room.still, 'a failed grab lets it go; the next makes a fresh one');
+
+        asked.length = 0;
+        assert.equal(audio.stopAllCaptures(), 0);
+        assert.deepEqual(asked, [], 'Live\'s shutdown leaves the plane\'s speech capture running');
+        assert.ok(!audio.isCapturing(31) && !tc.closed);
+    } finally {
+        console.log = quiet;
+        audio.stopAllCaptures();
+        sfu.removeAllListeners('producer-added');
+        sfu.rooms.clear();
+        sfu.worker = null;
+        process.env.LIVE_MEDIA_PLANE = '';
+    }
+}
+
 // OpenVibe.Media for the recorder: VODs, and an RTP ingest whose packets it counts with their arrival times.
 async function fakeMedia() {
     const vods = new Map();   // id → { stops, deletes, at: [] }
@@ -390,7 +474,7 @@ const renumber = (sdp, codec, want) => {
         return line.replace(/^(a=(?:rtpmap|fmtp|rtcp-fb):)(\\d+)/, (m, a, pt) => a + swap(pt)).replace(/apt=(\\d+)/, (m, pt) => 'apt=' + swap(pt));
     }).join('\\r\\n');
 };
-window.__go = async (live, agentId, ticket, vp8) => {
+window.__go = async (live, agentId, ticket, vp8, withAudio) => {
     const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 120;
     const ctx = canvas.getContext('2d'); let i = 0;
     setInterval(() => { ctx.fillStyle = 'hsl(' + (i * 7 % 360) + ',80%,50%)'; ctx.fillRect(0, 0, 160, 120);
@@ -414,6 +498,11 @@ window.__go = async (live, agentId, ticket, vp8) => {
     const pub = window.__pub = new RTCPeerConnection();
     pub.onconnectionstatechange = () => states.pub.push([performance.now(), pub.connectionState]);
     pub.addTransceiver(track, { direction: 'sendonly' });
+    if (withAudio) {   // a tone, for the speech capture (step 5)
+        const ac = new AudioContext(); const tone = ac.createOscillator(); const out = ac.createMediaStreamDestination();
+        tone.connect(out); tone.start();
+        pub.addTransceiver(out.stream.getAudioTracks()[0], { direction: 'sendonly' });
+    }
     const whip = await negotiate(pub, live + '/whip/agent/' + agentId, { Authorization: 'Bearer ' + ticket });
     await connected(pub);
     const view = window.__view = new RTCPeerConnection();
@@ -730,10 +819,80 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
     }
 }
 
+// Step 5 with processes: a WHIP stream with a picture and a tone, its speech capture started, a thumbnail and an AI
+// frame taken. Then ten Live restarts (SIGTERM and SIGKILL in turn). While each Live is down the plane holds the same
+// number of consumers and processes, and this machine runs the same number of ffmpeg, as after none; the speech
+// capture is the same ffmpeg throughout and its segments keep coming; after each start a thumbnail and an AI frame are
+// taken again within 10 s, and the capture is this Live's again (the timeline's tick starts no second one).
+const ffmpegsIn = (dir) => fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).filter((pid) => {
+    try { return fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === 'ffmpeg' && fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(dir); } catch { return false; }
+}).length;
+
+async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
+    const port = await freePort();
+    const mediaFake = await fakeMedia();
+    const origin = `http://127.0.0.1:${port}`;
+    const work = fs.mkdtempSync(path.join(tmp, 'stills-'));
+    fs.mkdirSync(path.join(work, 'tmp'));
+    const env = {
+        ...process.env, PORT: String(port), DATA_DIR: path.join(work, 'data'), TMPDIR: path.join(work, 'tmp'), INDEXNOW_KEY: '',
+        MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: '46200', MEDIASOUP_MAX_PORT: '46299',
+        MEDIA_URL: mediaFake.url, VOD_AUDIO_WAIT_MS: '500', OV_OAUTH_CLIENT_SECRET: '', OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
+        AI_HEAR_SEGMENT_SEC: '5', LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(work, 'plane.sock'),
+        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'),
+    };
+    const planeProc = await startPlane(env);
+    let live = startLive({ ...env, SEED: '3' }, 'stills: first start');
+    const page = await harness.openPage(browser, await browser.newContext());
+    const post = async (what, id) => (await fetch(`${origin}/fixture/${what}/${id}`, { method: 'POST' })).json();
+    const held = async () => {
+        const { list } = await askPlane(env);
+        return { consumers: list.filter((o) => o.t === 'consumer').length, processes: list.filter((o) => o.t === 'process').map((o) => `${o.pid} ${o.state}`),
+            ffmpeg: ffmpegsIn(work) };
+    };
+    try {
+        const first = await live.ready;
+        assert.equal(first.ready, true, live.log());
+        const agentId = first.seeded.agentId;
+        await page.goto(pageUrl, { maxMs: 5000 });
+        await page.evaluate(`__go(${JSON.stringify(origin)}, ${JSON.stringify(agentId)}, ${JSON.stringify(first.seeded.ticket)}, ${vp8}, true)`, 40000);
+        const speech = await post('speech', agentId);
+        assert.ok(speech.capturing && !speech.was, `the speech capture starts: ${JSON.stringify(speech)}\n${live.log().slice(-3000)}`);
+        const segments = () => (fs.existsSync(speech.spool) ? fs.readdirSync(speech.spool).filter((n) => /^seg-\d{6}\.wav$/.test(n)).sort() : []);
+        for (let i = 0; i < 100 && segments().length < 1; i++) await sleep(100);
+        const t0 = Date.now(), firstSegments = segments();
+        const stills = await post('stills', agentId);
+        assert.deepEqual(stills, { thumb: true, frame: true }, `a thumbnail and an AI frame before any restart\n${live.log().slice(-3000)}`);
+        const rows = [];
+        for (let n = 0; n <= restarts; n++) {
+            await stopLive(live, n % 2 ? 'SIGKILL' : 'SIGTERM');
+            rows.push(await held());
+            if (n === restarts) break;
+            await sleep(500);
+            live = startLive(env, `stills: start ${n + 1}`);
+            assert.equal((await live.ready).ready, true, live.log());
+            const readyAt = Date.now();
+            const tick = await post('speech', agentId);
+            let again = await post('stills', agentId);
+            for (let k = 0; k < 3 && !(again.thumb && again.frame) && Date.now() - readyAt < 10000; k++) again = await post('stills', agentId);
+            rows[n].back = { ms: Date.now() - readyAt, ...again, tick };
+        }
+        const spoolNow = segments();
+        return { rows, firstSegments, spoolNow, seconds: (Date.now() - t0) / 1000, log: live.log() };
+    } finally {
+        mediaFake.close();
+        await page.evaluate('__pub && __pub.close(); __view && __view.close()').catch(() => {});
+        await page.close();
+        await stopLive(live, 'SIGTERM');
+        await new Promise((resolve) => { planeProc.child.once('exit', resolve); planeProc.child.kill('SIGTERM'); });
+    }
+}
+
 (async () => {
     await recorderUnderThePlane();
     await restreamsUnderThePlane();
     await broadcastUnderThePlane();
+    await stillsUnderThePlane();
     if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) return console.log('media-plane-restart: skipped (no Chrome)');
     if (!fs.existsSync(mediasoup.workerBin)) return console.log('media-plane-restart: skipped (no mediasoup worker)');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-plane-'));
@@ -747,7 +906,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
     const pageUrl = `http://127.0.0.1:${server.address().port}/`;
     let browser;
     try {
-        browser = await harness.launch({ tmpDir: tmp, args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
+        browser = await harness.launch({ tmpDir: tmp, args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required'] });
 
         // The payload type a Live router gives VP8 (what the WHEP answer will carry).
         const worker = await mediasoup.createWorker({ logLevel: 'error' });
@@ -809,6 +968,28 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         assert.equal(on.deleteWhep, 200, 'the viewer\'s DELETE reaches its session after the restarts');
         assert.equal(on.deleteWhip, 200, 'the publisher\'s DELETE reaches its session after the restarts');
         assert.equal(on.after.state, 'ended');
+
+        if (ffmpeg) {
+            const st = await stillsScenario({ tmp, browser, pageUrl, vp8 });
+            const [none] = st.rows;
+            const seen = JSON.stringify(st.rows);
+            assert.equal(none.processes.length, 1, `the plane runs the speech capture's ffmpeg: ${seen}`);
+            st.rows.forEach((row, n) => {
+                assert.equal(row.consumers, none.consumers, `after ${n} restart(s): as many consumers in the plane as after none: ${seen}`);
+                assert.deepEqual(row.processes, none.processes, `after ${n} restart(s): the same speech capture ffmpeg, running: ${seen}`);
+                assert.equal(row.ffmpeg, none.ffmpeg, `after ${n} restart(s): as many ffmpeg on this machine as after none: ${seen}`);
+                if (!row.back) return;
+                assert.ok(row.back.thumb && row.back.frame && row.back.ms <= 10000, `restart ${n + 1}: a thumbnail and an AI frame again within 10 s: ${seen}`);
+                assert.deepEqual(row.back.tick, { was: true, capturing: true, spool: row.back.tick.spool }, `restart ${n + 1}: the capture is this Live's again, none started beside it`);
+            });
+            // Segments of 5 s, numbered on without a hole, as many as the time says: the capture never stopped.
+            const numbers = st.spoolNow.map((f) => Number(f.slice(4, 10)));
+            assert.deepEqual(numbers, numbers.map((_, k) => numbers[0] + k), `no segment missing: ${st.spoolNow.join(' ')}`);
+            const made = numbers[numbers.length - 1] - Number(st.firstSegments[0].slice(4, 10));
+            assert.ok(made >= Math.floor(st.seconds / 5) - 2, `speech segments kept coming through ${st.rows.length - 1} restarts: ${made} in ${st.seconds} s`);
+            const longest = Math.max(...st.rows.filter((r) => r.back).map((r) => r.back.ms));
+            console.log(`media-plane-restart: on, ${st.rows.length - 1} Live restarts: ${none.consumers} consumers and ${none.ffmpeg} ffmpeg each time, one speech capture (${made} segments in ${Math.round(st.seconds)} s), thumbnail and AI frame back within ${longest} ms`);
+        }
 
         const off = await scenario({ plane: false, tmp, browser, pageUrl, seed: 2, vp8, ffmpeg });
         const [{ report, recording, dest }] = off.results;

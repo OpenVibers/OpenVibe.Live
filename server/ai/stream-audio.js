@@ -14,6 +14,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const config = require('../config');
 const { allocateRtpPair } = require('../streaming/rtp-ports');
+const { SDP_ARG } = require('../media-plane/client');
 const db = require('../db/database');
 
 const FLV_PORT = (config.rtmp?.port || 1935) + 8000;
@@ -83,7 +84,7 @@ function formatFmtp(params) {
 // the SDP ffmpeg needs to decode it. Shared by the one-shot chunk grab and the continuous
 // capture, so there is exactly one copy of the SDP construction.
 // Returns { sdpPath, cleanup } or null.
-async function _prepareWebrtcSource(stream, gate = null) {
+async function _prepareWebrtcSource(stream, gate = null, { plane = false } = {}) {
     let webrtcSFU;
     try { webrtcSFU = require('../streaming/webrtc-sfu'); } catch { return null; }
     const roomId = `stream-${stream.id}`;
@@ -104,7 +105,9 @@ async function _prepareWebrtcSource(stream, gate = null) {
     if (!await mayCapture(gate)) return null;
     let consumer;
     try {
-        consumer = await webrtcSFU.createPlainConsumer(roomId, audioProducer.id, '127.0.0.1', rtpPort, rtcpPort);
+        // On a media plane that runs the capture, the transport says whose it is, for the next Live (adoptPlaneCaptures).
+        consumer = await webrtcSFU.createPlainConsumer(roomId, audioProducer.id, '127.0.0.1', rtpPort, rtcpPort,
+            plane ? { appData: { capture: { streamId: stream.id, kind: 'speech' } } } : undefined);
     } catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: plain consumer failed:`, e.message); return null; }
 
     const pt = consumer.payloadType;
@@ -144,6 +147,7 @@ async function _prepareWebrtcSource(stream, gate = null) {
         try { fs.existsSync(sdpPath) && fs.unlinkSync(sdpPath); } catch {}
     };
 
+    if (plane) return { sdp: sdpContent, cleanup, producerId: audioProducer.id, transportId: consumer.transportId };
     try { fs.writeFileSync(sdpPath, sdpContent, 'utf8'); }
     catch { cleanup(); return null; }
     return { sdpPath, cleanup, producerId: audioProducer.id };
@@ -394,15 +398,19 @@ async function startContinuousCapture(stream) {
     let inputArgs = null;
     let cleanup = () => {};
     let producerId = null;
+    // A media plane that says `capture` runs this ffmpeg itself, so it outlives a Live restart (docs/media-plane.md).
+    const onPlane = _planeCaptures();
     const ext = await _prepareOpenreSource(stream).catch(() => null);
-    const src = ext ? null : await _prepareWebrtcSource(stream).catch(() => null);
+    const src = ext ? null : await _prepareWebrtcSource(stream, null, { plane: onPlane }).catch(() => null);
+    // The plane's capture of this stream was taken back while this one was being prepared (a boot's first tick).
+    if (_capturing.has(stream.id)) { try { (ext || src || { cleanup() {} }).cleanup(); } catch { /* */ } return true; }
     if (ext) {
         // OpenRestream's stream: its tap or FLV, or nothing yet (the caller's next pass tries again).
         if (!ext.inputArgs) return false;
         inputArgs = ext.inputArgs;
         cleanup = ext.cleanup;
     } else if (src) {
-        inputArgs = [...SDP_INPUT_ARGS, '-i', src.sdpPath];
+        inputArgs = [...SDP_INPUT_ARGS, '-i', src.sdp ? SDP_ARG : src.sdpPath];
         cleanup = src.cleanup;
         producerId = src.producerId;
     } else {
@@ -422,37 +430,86 @@ async function startContinuousCapture(stream) {
         path.join(dir, 'seg-%06d.wav'),
     ];
 
+    const startedAt = Date.now();
+    noteRun(stream.id, firstIndex, require('../streaming/stream-history').streamSeconds(stream, startedAt));
     let ff;
-    try { ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args], { stdio: ['ignore', 'ignore', 'pipe'] }); }
-    catch { cleanup(); return false; }
+    try {
+        ff = src && src.sdp
+            ? require('../streaming/webrtc-sfu').worker.spawn({ bin: 'ffmpeg', args: ['-hide_banner', '-loglevel', 'error', ...args], sdp: src.sdp,
+                appData: { capture: { streamId: stream.id, kind: 'speech', transportId: src.transportId, producerId, firstIndex, startedAt, runs: _runs.get(stream.id) || [] } } })
+            : spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch { cleanup(); return false; }
 
-    const entry = { ff, dir, cleanup, startedAt: Date.now(), producerId, firstIndex };
+    const entry = { ff, dir, cleanup, startedAt, producerId, firstIndex, plane: !!(src && src.sdp) };
     _capturing.set(stream.id, entry);
     _startedHere.add(stream.id);
-    noteRun(stream.id, firstIndex, require('../streaming/stream-history').streamSeconds(stream, entry.startedAt));
+    _follow(stream.id, entry);
+    if (!retry) console.log(`[AI-Hear] stream ${stream.id}: continuous capture started (${SEGMENT_SEC}s segments to ${dir}${entry.plane ? ', in the media plane' : ''})`);
+    return true;
+}
+
+/** An ffmpeg that ends by itself while its stream is live is tried again after a growing pause. */
+function _follow(streamId, entry) {
+    const { ff, cleanup } = entry;
     let lastErr = '';
     ff.stderr.on('data', (d) => { const lines = String(d).trim().split('\n'); lastErr = (lines[lines.length - 1] || lastErr).slice(0, 200); });
     let exited = false;
     const onExit = (code) => {
         if (exited) return;
         exited = true;
-        const mine = _capturing.get(stream.id) === entry;
-        if (mine) _capturing.delete(stream.id);
+        const mine = _capturing.get(streamId) === entry;
+        if (mine) _capturing.delete(streamId);
         try { cleanup(); } catch { /* */ }
         if (!mine || entry.stopped) return;
         // ffmpeg ended by itself while the stream is live: pause before the next try when it did not last.
         const ran = Date.now() - entry.startedAt;
-        const prev = _retry.get(stream.id);
-        if (ran >= SHORT_RUN_MS) { _retry.delete(stream.id); return; }
+        const prev = _retry.get(streamId);
+        if (ran >= SHORT_RUN_MS) { _retry.delete(streamId); return; }
         const delayMs = prev ? Math.min(RETRY_MAX_MS, prev.delayMs * 2) : RETRY_MIN_MS;
         const reason = lastErr || (typeof code === 'number' ? `exit ${code}` : String(code || 'ended'));
-        _retry.set(stream.id, { at: Date.now() + delayMs, delayMs, fails: (prev ? prev.fails : 0) + 1, reason });
-        if (!prev || prev.reason !== reason) console.warn(`[AI-Hear] stream ${stream.id}: capture ended after ${Math.round(ran / 1000)}s (${reason}); retrying in ${Math.round(delayMs / 1000)}s, then less often`);
+        _retry.set(streamId, { at: Date.now() + delayMs, delayMs, fails: (prev ? prev.fails : 0) + 1, reason });
+        if (!prev || prev.reason !== reason) console.warn(`[AI-Hear] stream ${streamId}: capture ended after ${Math.round(ran / 1000)}s (${reason}); retrying in ${Math.round(delayMs / 1000)}s, then less often`);
     };
     ff.on('close', onExit);
     ff.on('error', (e) => onExit(e && e.message));
-    if (!retry) console.log(`[AI-Hear] stream ${stream.id}: continuous capture started (${SEGMENT_SEC}s segments to ${dir})`);
-    return true;
+}
+
+function _planeCaptures() {
+    let sfu;
+    try { sfu = require('../streaming/webrtc-sfu'); } catch { return false; }
+    return typeof sfu.planeCan === 'function' && sfu.planeCan('capture') && typeof sfu.worker.spawn === 'function';
+}
+
+/**
+ * The next Live, attached to a media plane (webrtc-sfu.js _adoptPlane): each speech capture the plane still runs is
+ * this process's again, numbering on where it is, so no segment is dropped as a previous run's and no second ffmpeg
+ * starts. One that ended meanwhile is closed, and the next tick starts another that numbers on. A tagged plain
+ * transport no capture reads is closed, and so is a capture whose transport is gone.
+ */
+function adoptPlaneCaptures(processes = [], plains = new Map()) {
+    const read = new Set(), taken = new Set();
+    for (const proc of processes) {
+        const tag = proc.appData.capture || {};
+        const id = Number(tag.streamId), plain = plains.get(tag.transportId);
+        const had = _capturing.get(id);
+        if (had && had.plane && had.ff.closed) _capturing.delete(id);   // the plane's connection dropped: this one replaces it
+        _startedHere.add(id);
+        for (const r of Array.isArray(tag.runs) ? tag.runs : []) noteRun(id, Number(r.firstIndex) || 0, r.baseSec);
+        if (proc.state === 'ended' || !plain || !plain.consumer || _capturing.has(id)) { proc.close(); continue; }
+        read.add(tag.transportId);
+        taken.add(id);
+        const sfu = require('../streaming/webrtc-sfu');
+        const entry = { ff: proc, dir: spoolDir(id), cleanup: () => sfu.closePlainConsumer(plain.roomId, tag.transportId),
+            startedAt: Number(tag.startedAt) || Date.now(), producerId: tag.producerId || null, firstIndex: Number(tag.firstIndex) || 0, plane: true };
+        _capturing.set(id, entry);
+        _follow(id, entry);
+        _watchProducers();
+        console.log(`[AI-Hear] stream ${id}: the media plane's capture goes on (ffmpeg ${proc.pid})`);
+    }
+    for (const [id, e] of [..._capturing]) if (e.plane && e.ff.closed && !taken.has(id)) _capturing.delete(id);   // the plane lost it
+    for (const [tid, plain] of plains) {
+        if (!read.has(tid)) require('../streaming/webrtc-sfu').closePlainConsumer(plain.roomId, tid);
+    }
 }
 
 function stopContinuousCapture(streamId, { quiet = false } = {}) {
@@ -466,9 +523,13 @@ function stopContinuousCapture(streamId, { quiet = false } = {}) {
     return true;
 }
 
+/** Live's shutdown: every capture stops, except the ones a media plane runs, which the next Live takes back. */
 function stopAllCaptures() {
     let n = 0;
-    for (const id of [..._capturing.keys()]) { if (stopContinuousCapture(id)) n++; }
+    for (const [id, entry] of [..._capturing]) {
+        if (entry.plane && !entry.ff.closed) { entry.stopped = true; _capturing.delete(id); continue; }
+        if (stopContinuousCapture(id)) n++;
+    }
     return n;
 }
 
@@ -550,5 +611,5 @@ module.exports = {
     captureAudioChunk,
     startContinuousCapture, stopContinuousCapture, stopAllCaptures, isCapturing,
     pendingSegments, hasPendingAudio, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
-    SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource,
+    SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource, adoptPlaneCaptures,
 };

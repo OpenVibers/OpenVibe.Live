@@ -1645,7 +1645,19 @@ async function initWebRTC(stream, options = {}) {
             const transport = player && player._sfuRecvTransport;
             if (!held || held.ws === player.ws || !transport || transport.id !== held.transportId || transport.connectionState !== 'connected') return false;
             held.ws = player.ws;
-            return sendPlayerSignal({ type: 'sfu-viewer-resume', transportId: held.transportId, key: held.key });
+            if (sendPlayerSignal({ type: 'sfu-viewer-resume', transportId: held.transportId, key: held.key })) return true;
+            // The ask could not go (the socket is backed up or closing): no answer will come, so watch again now.
+            _watchAgainNow('the take-back could not be sent');
+            return false;
+        };
+        // Watch again at once: the server no longer holds this viewer's transport, or could not be asked for it.
+        const _watchAgainNow = (why) => {
+            console.log(`[Player] ${why} — watching again`);
+            player._sfuResume = null;
+            player.watchSent = false;
+            sendPlayerSignal({ type: 'watch' });
+            player.watchSent = true;
+            startWatchOfferTimeout();
         };
 
         // Start a timer when 'watch' is sent — if the server never acknowledges it with a
@@ -1836,12 +1848,7 @@ async function initWebRTC(stream, options = {}) {
                             console.log('[Player] The server restarted and gave this viewer its transport back');
                             break;
                         }
-                        console.log('[Player] The server no longer holds this viewer\'s transport — watching again');
-                        player._sfuResume = null;
-                        player.watchSent = false;
-                        sendPlayerSignal({ type: 'watch' });
-                        player.watchSent = true;
-                        startWatchOfferTimeout();
+                        _watchAgainNow('The server no longer holds this viewer\'s transport');
                         break;
                     case 'broadcaster-ready':
                         // Broadcaster connected/reconnected — request to watch

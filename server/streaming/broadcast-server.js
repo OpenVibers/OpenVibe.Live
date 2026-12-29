@@ -1290,6 +1290,12 @@ class BroadcastServer extends EventEmitter {
         const got = !client._sfuViewerTransportId && !client._sfuViewerCreating
             && webrtcSFU.claimTransport(roomId, msg.transportId, msg.key, 'viewer', client.peerId);
         if (!got) return this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: false });
+        // A transport with no consumer left (its producer went while Live was away) shows nothing: let it go and say no,
+        // so the player watches again at once instead of a black picture until its health check notices (about 10 s).
+        if (!got.consumers.length) {
+            webrtcSFU.closeTransport(roomId, client.peerId, got.transport.id);
+            return this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: false });
+        }
         const now = Date.now();
         Object.assign(client, {
             _sfuViewerTransportId: got.transport.id, _sfuViewerRoomId: roomId, _sfuViewerRoom: webrtcSFU.rooms.get(roomId),

@@ -25,9 +25,10 @@ const { redactUrl } = require('../utils/redact');
 const FIELDS = ['kind', 'type', 'paused', 'producerId', 'rtpParameters', 'rtpCapabilities',
     'iceParameters', 'iceCandidates', 'iceState', 'dtlsParameters', 'dtlsState', 'tuple', 'rtcpTuple', 'appData'];
 // What this plane carries beyond WHIP and WHEP (step 2: the recorder's plain RTP transports; step 3: the restreams'
-// ffmpeg; step 4: the site's player and the browser studio, whose transports Live tags and takes back after its start).
-// Live asks for no more.
-const CAN = ['plain', 'restream', 'broadcast'];
+// ffmpeg; step 4: the site's player and the browser studio, whose transports Live tags and takes back after its start;
+// step 5: `stills`, one held video consumer per stream for thumbnails and AI frames, and `capture`, the speech
+// capture's ffmpeg). Live asks for no more.
+const CAN = ['plain', 'restream', 'broadcast', 'stills', 'capture'];
 // A restream's ffmpeg, as the plane lists it. Its arguments hold the destination's address and key: never listed,
 // tagged or logged here (docs/media-plane.md, step 3).
 const PROCESS_FIELDS = ['pid', 'state', 'startedAt', 'sendingAt', 'exitCode', 'signalCode', 'appData'];
@@ -100,7 +101,8 @@ function spawnProcess({ id, bin, args, sdp, appData }) {
         appData: appData && typeof appData === 'object' ? { ...appData } : {},
     });
     objects.set(id, { o, t: 'process', parent: null });
-    const what = o.appData.restream ? `stream ${o.appData.restream.streamId} to destination ${o.appData.restream.destId}` : 'a process';
+    const what = o.appData.restream ? `stream ${o.appData.restream.streamId} to destination ${o.appData.restream.destId}`
+        : o.appData.capture ? `speech capture of stream ${o.appData.capture.streamId}` : 'a process';
     console.log(`[MediaPlane] ffmpeg ${o.pid} started (${what})`);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (d) => {

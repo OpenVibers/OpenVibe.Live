@@ -84,4 +84,11 @@ async function allocateRtpPair(base, span = 300, tries = 0) {
     throw new Error(`no free RTP port pair in ${base}-${base + span} (${limit} slots probed)`);
 }
 
-module.exports = { allocateRtpPair };
+/** Keep a pair claimed for as long as a held consumer sends to it (a media plane's still, webrtc-sfu.js), or free it. */
+function holdRtpPair(rtpPort, held) {
+    for (const port of [rtpPort, rtpPort + 1]) {
+        if (held) _claimed.set(port, Infinity); else _claimed.delete(port);
+    }
+}
+
+module.exports = { allocateRtpPair, holdRtpPair };
