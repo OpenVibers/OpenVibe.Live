@@ -45,7 +45,7 @@ const pipJs = fs.readFileSync(path.join(root, 'public/js/stream-pip.js'), 'utf8'
 const pipCss = fs.readFileSync(path.join(root, 'public/css/features/pip.css'), 'utf8');
 const page = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PiP style</title>
-<style>body{margin:0;background:#0a0f1c;font:14px system-ui}#video-container{position:relative;width:100%;height:540px;background:#111}</style>
+<style>*,*::before,*::after{box-sizing:border-box}body{margin:0;background:#0a0f1c;font:14px system-ui}#video-container{position:relative;width:100%;height:540px;background:#111}</style>
 <div id="video-container"><video id="main" muted playsinline></video></div>
 <script>
 const __q = new URLSearchParams(location.search);
@@ -134,6 +134,57 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
     return { m, vars };
 }
 
+/**
+ * Round 4 (#1629): the layout of the buttons follows the box that is there, not only its width. One page, the PiP
+ * set to each border-box size in turn (the engine gives a viewer's minimum on a wide window as 102x57 at 16:9,
+ * 77x77 at 1:1 and 58x102 at 9:16): every button that is drawn must be wholly inside the box, answer a tap at its
+ * centre (not the resize corner, not clipped) and be at least 30 px wide; and a box with room for one target
+ * (content 48x55, 57/62 high above 140 wide) always keeps Mute.
+ */
+async function sweep(browser, { touch, sizes }) {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: !!touch, isMobile: false });
+    const pg = await ctx.newPage();
+    const errors = [];
+    pg.on('pageerror', (e) => errors.push(e.message));
+    await pg.goto(`http://127.0.0.1:${server.address().port}/?w=300&h=169`);
+    await pg.evaluate(async () => {
+        await window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [{ source_msid: 222, title: 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] });
+    });
+    await pg.waitForFunction(() => !!document.querySelector('.ov-pip'), null, { timeout: 8000 });
+    const bad = [];
+    for (const [w, h] of sizes) {
+        const m = await pg.evaluate(([bw, bh]) => {
+            const el = document.querySelector('.ov-pip');
+            el.style.animation = 'none';   // the entrance scale would shrink the rect being measured
+            el.style.width = `${bw}px`; el.style.height = `${bh}px`; el.style.top = '30px'; el.style.left = '40px';
+            const pr = el.getBoundingClientRect();
+            document.querySelector('.ov-pip-bar').style.opacity = '1';
+            document.querySelector('.ov-pip-bar').style.pointerEvents = 'auto';
+            return {
+                pip: [Math.round(pr.left), Math.round(pr.top), Math.round(pr.right), Math.round(pr.bottom)],
+                buttons: [...el.querySelectorAll('.ov-pip-actions button')].filter((b) => b.getClientRects().length > 0).map((b) => {   // drawn: not itself or its pill display:none
+                    const r = b.getBoundingClientRect();
+                    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                    return { act: b.dataset.act, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height),
+                        inside: r.left >= pr.left - 1 && r.right <= pr.right + 1 && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1,
+                        hit: !!hit && (hit === b || b.contains(hit)) };
+                }),
+            };
+        }, [w, h]);
+        const label = `${touch ? 'touch' : 'mouse'} pip ${w}x${h}`;
+        for (const b of m.buttons) {
+            if (!b.inside) bad.push(`${label}: ${b.act} not inside the box (x=${b.x} y=${b.y} ${b.w}x${b.h}, pip=${m.pip})`);
+            else if (!b.hit) bad.push(`${label}: ${b.act} does not answer a tap at its centre (x=${b.x} y=${b.y}, pip=${m.pip})`);
+            else if (b.w < 30) bad.push(`${label}: ${b.act} is only ${b.w}px wide`);
+        }
+        const needH = w - 2 > 140 ? (touch ? 62 : 57) : 55;   // under it the 36/40 px buttons would sit under the resize corner
+        if (w - 2 >= 48 && h - 2 >= needH && !m.buttons.some((b) => b.act === 'mute')) bad.push(`${label}: Mute is gone though a target fits`);
+    }
+    await ctx.close();
+    assert.deepStrictEqual(errors, [], 'sweep: no page errors');
+    assert.deepStrictEqual(bad.slice(0, 12), [], `${bad.length} of ${sizes.length} sizes put a control out of the box or out of reach`);
+}
+
 (async () => {
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const browser = await playwright.chromium.launch({ executablePath: chrome, args: ['--no-sandbox'] });
@@ -185,6 +236,16 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
         assert.ok(mute.inside, `84x150 portrait: Mute is inside the PiP (x=${mute.x} y=${mute.y} w=${mute.w}, pip=${portraitMinimum.m.pip})`);
         assert.ok(mute.hit, `84x150 portrait: a tap on Mute's centre reaches Mute (x=${mute.x} y=${mute.y}, pip=${portraitMinimum.m.pip})`);
         assert.ok(mute.w >= 30, `84x150 portrait: Mute target is tappable (${mute.w}px)`);
+        // A viewer's minimum on a wide window (0.08 of 1280 at 16:9, the same area at 1:1 and 9:16), and every size
+        // around it: the layout follows the box's height as well as its width.
+        const swept = [];
+        for (let w = 40; w <= 170; w += 5) for (let h = 36; h <= 210; h += 6) swept.push([w, h]);
+        for (const w of [100, 116, 150, 200]) for (let h = 48; h <= 72; h += 1) swept.push([w, h]);   // every pixel round the thresholds
+        for (const s of [[102, 57], [77, 77], [58, 102], [88, 66], [84, 150], [140, 79], [116, 66], [110, 196], [52, 30]]) swept.push(s);
+        await sweep(browser, { touch: false, sizes: swept });
+        await sweep(browser, { touch: true, sizes: swept });
+        const minLandscape = await measure(browser, { width: 1280, theme: 'dark', touch: false, query: '?w=102&h=57' });
+        assert.deepStrictEqual(minLandscape.m.buttons.map((b) => b.act).sort(), ['mute', 'tuck'], '102x57: the two controls that fit are drawn, Reset steps aside');
         // A long channel/cam name ellipsizes in the pill; it never collapses the link to zero.
         for (const [w, hgt] of [[320, 180], [480, 270], [900, 506]]) {
             const { m } = await measure(browser, { width: 1280, theme: 'dark', touch: false, query: `?w=${w}&h=${hgt}&title=${encodeURIComponent('A very long camera name that keeps going')}` });

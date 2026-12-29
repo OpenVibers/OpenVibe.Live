@@ -7,7 +7,10 @@
    at work. */
 
 .ov-pip {
-    container: ovpip / inline-size;
+    /* size, not inline-size: the controls below choose their layout by the box's height as well as its width (a
+       16:9 box at its minimum is 57 px tall, a 9:16 one 102). The engine gives the width and the aspect ratio, so
+       the height still comes from the ratio. */
+    container: ovpip / size;
     position: absolute;
     z-index: 25;                      /* above the video, below the NSFW gate (30) */
     aspect-ratio: 16 / 9;
@@ -191,15 +194,49 @@ html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
     .ov-pip-actions button { width: 40px; height: 40px; font-size: .84rem; }
     .ov-pip-resize { width: 30px; height: 30px; opacity: .85; }
 }
-/* Very small PIPs (round on #1629): three 40px buttons overflow a ~110px portrait box and
-   Mute clipped out entirely. Under 140px targets step down to 32px — still finger-usable. */
+/* Very small PIPs (rounds on #1629): the buttons step down to 32 px (still finger-usable) and the pill takes the
+   layout that FITS the box, by both its sizes (the box is a size container; sizes below are its content box, 2 px
+   under the box's border box). Mute, Reset and Tuck are 108 px as a row or a column, plus the bar's 8 px / 10 px:
+     - 116 px wide or more: the row of three (a 110-140 px landscape box);
+     - narrower and 124 px tall or more (the 84x150 portrait of a phone): a column of three, Tuck's centre kept
+       above the 30 px resize corner;
+     - narrower and 90 px tall or more: a column of two, Reset leaves;
+     - narrower and shorter: the row of two (82 px wide) while it fits, and Mute alone below that (Tuck leaves too);
+     - under 55 px tall or 48 px wide there is no room for a 32 px target at all, so none is drawn half out of the
+       box: a postage stamp keeps its picture, a double tap (or click) makes it large, and M, T and Home still work.
+   Never a column the box is too short for: a 102x57 landscape box (a viewer's minimum on a wide window) used to get
+   one 108 px tall, with Reset and Tuck below the box (round 4). */
 @container ovpip (max-width: 140px) {
     .ov-pip .ov-pip-actions button { width: 32px; height: 32px; }
-    /* A portrait camera PiP on a phone is ~84 px wide at its default area: three buttons
-       side by side are 108+ px and Mute fell outside the overflow-hidden box. Stack the
-       action pill vertically so Mute, Reset and Tuck all stay inside the box. */
-    .ov-pip .ov-pip-actions { flex-direction: column; gap: 2px; }
     .ov-pip .ov-pip-bar { padding: 4px 4px 6px; }
+}
+@container ovpip (max-width: 115px) {
+    .ov-pip .ov-pip-actions [data-act="reset"] { display: none; }
+}
+@container ovpip (max-width: 115px) and (min-height: 124px) {
+    .ov-pip .ov-pip-actions [data-act="reset"] { display: grid; }
+}
+@container ovpip (max-width: 115px) and (min-height: 90px) {
+    .ov-pip .ov-pip-actions { flex-direction: column; gap: 2px; }
+}
+@container ovpip (max-width: 81px) and (max-height: 89px) {
+    .ov-pip .ov-pip-actions [data-act="tuck"] { display: none; }
+}
+@container ovpip (max-height: 54px) {
+    .ov-pip .ov-pip-actions { display: none; }
+}
+@container ovpip (max-width: 47px) {
+    .ov-pip .ov-pip-actions { display: none; }
+}
+/* The same above 140 px, where the buttons are 36 px (40 px to a finger) and sit lower: an ultra-wide source's box
+   shorter than the button plus the 28 px (30 px) resize corner would put Tuck's centre under that corner. */
+@container ovpip (min-width: 141px) and (max-height: 56px) {
+    .ov-pip .ov-pip-actions { display: none; }
+}
+@media (pointer: coarse) {
+    @container ovpip (min-width: 141px) and (max-height: 61px) {
+        .ov-pip .ov-pip-actions { display: none; }
+    }
 }
 @media (max-width: 640px) {
     .ov-pip { border-radius: 12px; }
