@@ -13,6 +13,13 @@
  *    and leaves the old one; another person's slot is 403 with no call; one save a minute; Take back; the token is
  *    in no log and no answer; a double quote is never sent; the routes are 404 with the switch off.
  *
+ *  - The button rows (panels): label, command, price and colours are written; every field we do not know (keycode,
+ *    alt_keycodes, sound) is kept from the button each one came from, never taken from what was sent; their problems
+ *    say the row and button; Take back puts the rows back whole.
+ *  - The kept versions are in page_elsewhere_versions (migration 0098): five at most, a restart keeps them, and they
+ *    go with the account (export and erase in server/auth/account-data.js).
+ *  - POST …/check answers the problems with no call to RobotStreamer.
+ *
  * Fails on main (no server/profiles-elsewhere; syncRobotName writes an unchanged title and takes any robot's error).
  *   ov test test/pages-elsewhere-robotstreamer.test.js
  */
@@ -195,7 +202,7 @@ process.env.LIVE_PAGES_ELSEWHERE = '1';
 
 let r = await call('GET', `/${s42}/elsewhere/robotstreamer`, 1);
 assert.strictEqual(r.status, 200);
-assert.deepStrictEqual(r.json.page, { name: 'Title C', description: 'Hello' });
+assert.deepStrictEqual(r.json.page, { name: 'Title C', description: 'Hello', panels: panels[0].button_panels });
 assert.strictEqual(r.json.fields.description.max, 7000);
 assert.deepStrictEqual(Object.keys(r.json.fields.description.tags), ['img', 'br', 'a']);
 
@@ -222,7 +229,7 @@ assert.strictEqual(calls.set, sets, 'nothing sent');
 later();
 r = await call('PUT', `/${s42}/elsewhere/robotstreamer`, 1, { description: 'Welcome <br> <img src=https://i.imgur.com/abc.png>' });
 assert.strictEqual(r.status, 200);
-assert.deepStrictEqual(r.json, { changed: true, page: { name: 'Title C', description: 'Welcome <br> <img src=https://i.imgur.com/abc.png>' } });
+assert.deepStrictEqual(r.json, { changed: true, page: { name: 'Title C', description: 'Welcome <br> <img src=https://i.imgur.com/abc.png>', panels: panels[0].button_panels } });
 r = await call('PUT', `/${s43}/elsewhere/robotstreamer`, 1, { description: 'Too soon' });
 assert.strictEqual(r.status, 429, 'one save a minute per account, across its slots');
 assert.ok(r.json.retry_after > 0 && r.json.retry_after <= 60);
@@ -253,6 +260,71 @@ assert.strictEqual(r.status, 502);
 failNext = new Error(`timeout ${TOKEN}`);
 assert.strictEqual(await svc.syncRobotName(conn42, 'Logged title'), false);
 
+// ── Button rows ─────────────────────────────────────────────────────────────────────
+r = await call('GET', `/${s42}/elsewhere/robotstreamer`, 1);
+assert.deepStrictEqual([r.json.fields.panels.rows, r.json.fields.panels.buttons, r.json.versions.panels], [12, 6, 0]);
+later();
+r = await call('PUT', `/${s42}/elsewhere/robotstreamer`, 1, { panels: [
+    { from: 0, label: 'Drive', buttons: [
+        // Sent with a sound of its own: never written, the button keeps the one it had.
+        { from: [0, 0], label: 'Forward', command: 'f', price: '5', style: { bg: '2A6DD9', text: 'ffffff' }, sound: 'snd_evil', alt_keycodes: [1] },
+        { label: 'Gavel', command: 'gavel', price: 0, style: { bg: 'aa0000', text: 'ffffff' }, sound: 'snd_evil' }] },
+    { label: 'Say hi 👋 @all', buttons: [] }] });
+assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+const newRows = [
+    { label: 'Drive', buttons: [
+        { keycode: 87, alt_keycodes: [38], sound: 'snd_9', label: 'Forward', command: 'f', price: 5, style: { bg: '2a6dd9', text: 'ffffff' } },
+        { label: 'Gavel', command: 'gavel', price: 0, style: { bg: 'aa0000', text: 'ffffff' } }] },
+    { label: 'Say hi 👋 @all', buttons: [] }];
+assert.deepStrictEqual(accounts.alex.robots.get('42').panels, [{ button_panels: newRows }], 'what was typed, and what we do not know kept as it was');
+assert.deepStrictEqual(r.json.page.panels, newRows);
+assert.deepStrictEqual(accounts.alex.robots.get('44').panels, panels, 'another robot\'s buttons untouched');
+assert.deepStrictEqual(accounts.alex.robots.get('43').panels, []);
+assert.strictEqual(accounts.alex.robots.get('42').robot_desc, 'Hello', 'the description untouched');
+sets = calls.set;
+later();
+r = await call('PUT', `/${s42}/elsewhere/robotstreamer`, 1, { panels: [{ label: 'x', buttons: [{ label: '', command: 'go', price: -1, style: { bg: 'red' } }] }] });
+assert.strictEqual(r.status, 400);
+assert.deepStrictEqual(r.json.problems.map(p => [p.at, p.words]), [
+    [{ row: 1, button: 1 }, 'Row 1, button 1: the label is empty. Type one.'],
+    [{ row: 1, button: 1 }, 'Row 1, button 1: the price is a whole number from 0 to 1000000.'],
+    [{ row: 1, button: 1 }, 'Row 1, button 1: the colour is six hex digits, like 2a6dd9.']], 'plain words, with the row and button');
+r = await call('PUT', `/${s42}/elsewhere/robotstreamer`, 1, { panels: Array.from({ length: 13 }, () => ({ label: 'Headline', buttons: [] })) });
+assert.deepStrictEqual([r.status, r.json.error], [400, 'At most 12 rows. Take out 1.']);
+r = await call('PUT', `/${s42}/elsewhere/robotstreamer`, 1, { panels: [{ label: '', buttons: [] }] });
+assert.deepStrictEqual([r.status, r.json.error], [400, 'Row 1: the label is empty. Type one.'], 'a headline needs its words');
+r = await call('PUT', `/${s42}/elsewhere/robotstreamer`, 1, { panels: [{ label: 'a', buttons: [{ label: '<b>', command: 'x', style: {} }] }] });
+assert.deepStrictEqual([r.status, r.json.error], [400, 'Row 1, button 1: leave < and > out of the label.']);
+assert.strictEqual(calls.set, sets, 'nothing sent for a problem');
+
+// The check as you type: our rules, no call to RobotStreamer.
+const quietCalls = { ...calls };
+r = await call('POST', `/${s42}/elsewhere/robotstreamer/check`, 1, { field: 'description', value: 'it"s <img src=https://example.com/a.png>' });
+assert.deepStrictEqual(r.json.problems, [
+    { at: 2, words: 'A quote mark is not allowed there. Leave it out.' },
+    { at: 5, words: 'A picture must be on imgur: its address starts with https://i.imgur.com/.' }]);
+r = await call('POST', `/${s42}/elsewhere/robotstreamer/check`, 1, { field: 'panels', value: [{ label: 'ok', buttons: [] }] });
+assert.deepStrictEqual(r.json.problems, []);
+assert.strictEqual((await call('POST', `/${s42}/elsewhere/robotstreamer/check`, 1, { field: 'stream_key', value: 'x' })).status, 400);
+assert.deepStrictEqual(calls, quietCalls, 'checking calls nobody');
+
+// A restart keeps the versions: Take back from a fresh module puts the rows back whole.
+delete require.cache[require.resolve('../server/profiles-elsewhere/index')];
+const fresh = require('../server/profiles-elsewhere/index');
+fresh._setClock(() => now);
+assert.notStrictEqual(fresh, pages);
+const seen = await fresh.read({ site: 'robotstreamer', userId: 1, slotId: s42 });
+assert.strictEqual(seen.versions.panels, 1, 'the version before the rows were saved, kept in the database');
+later();
+assert.strictEqual((await fresh.takeBack({ site: 'robotstreamer', userId: 1, slotId: s42, field: 'panels' })).changed, true);
+assert.deepStrictEqual(accounts.alex.robots.get('42').panels, panels, 'Take back after a restart: the rows as they were, sound and alt_keycodes too');
+await assert.rejects(fresh.takeBack({ site: 'robotstreamer', userId: 2, slotId: s42, field: 'panels' }), { status: 403 });
+
+// Five versions at most.
+for (let i = 0; i < 7; i++) { later(); await fresh.save({ site: 'robotstreamer', userId: 1, slotId: s43, changes: { description: `Version ${i}` } }); }
+const keptRows = await raw.prepare("SELECT value FROM page_elsewhere_versions WHERE user_id = 1 AND field = 'description' AND page_ref LIKE '%/43' ORDER BY id DESC").all();
+assert.deepStrictEqual(keptRows.map(k => JSON.parse(k.value)), ['Version 5', 'Version 4', 'Version 3', 'Version 2', 'Version 1'], 'the five before the last save');
+
 assert.strictEqual(robotIds(), '42,43,44', 'no robot was ever lost');
 assert.deepStrictEqual([...accounts.sam.robots.keys()], ['90'], 'nobody else\'s account was written');
 for (const b of sentBodies) for (const rb of b.robots) {
@@ -262,6 +334,17 @@ for (const text of [...logged, ...answers]) {
     assert.ok(!text.includes(TOKEN) && !text.includes(OTHER_TOKEN), `no token in a log or an answer: ${text.slice(0, 80)}`);
 }
 assert.ok(logged.some(l => l.includes('Title sync not confirmed') && l.includes('…')), 'the failure is logged, token cut');
+
+// The versions go with the account: in the person's export (without a token), erased with them, nobody else's touched.
+const accountData = require('../server/auth/account-data');
+await raw.prepare("INSERT INTO page_elsewhere_versions (user_id, site, page_ref, field, value) VALUES (2, 'robotstreamer', 'robotstreamer:sam/90', 'name', '\"Sam\"')").run();
+const part = await accountData.exportPart(raw, 1);
+const file = part.files.find(f => f.name === 'page_elsewhere_versions.json');
+assert.ok(file && file.content.length >= 6 && file.content.every(v => v.page_ref && v.field && 'value' in v && Number(v.user_id) === 1), 'in the export');
+assert.ok(!JSON.stringify(part).includes(TOKEN), 'no token in the export');
+await accountData.eraseUsers(raw, [1]);
+const left = await raw.prepare('SELECT user_id FROM page_elsewhere_versions ORDER BY id').all();
+assert.deepStrictEqual(left.map(v => Number(v.user_id)), [2], 'erased with the account, the other person\'s kept');
 
 server.close();
 quiet('pages-elsewhere-robotstreamer: ok');

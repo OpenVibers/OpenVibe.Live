@@ -5,13 +5,17 @@
  *   check(field, value)         [{ at, words }]: the problems in plain words and where they are, or []
  *   read(connection)            the page as it is there now
  *   write(connection, changes, before)  [{ field, words }]: what the site refused, in its words, or []
+ *   prepare(field, value, before, { trusted })  optional: what is written for what was sent (the button rows keep the
+ *                               fields we do not know from the button each one came from; a kept version is trusted)
+ *   view(field, value)          optional: what is compared ("the same", "did it keep it")
  *   account(connection), pageKey(connection), connection(userId, slotId)
  * What every site shares is here:
  *  - only the slot's owner reads or writes its page;
  *  - one write at a time per account there (two slots on one RobotStreamer account write the same account);
  *  - read, change only what differs, write back, read again and compare; nothing is written when nothing differs;
  *  - a refused field is an error in the site's own words;
- *  - the last five versions of each field are kept (in memory) so a change can be taken back;
+ *  - the last five versions of each field are kept (page_elsewhere_versions, migration 0098) so a change can be taken
+ *    back after a restart too; they are the slot owner's rows and go with the account (server/auth/account-data.js);
  *  - at most one save a minute per account; the title mirror is outside it (every new title reaches the robot, as before);
  *  - a field that needs a scope the link was not given is refused before any call (needsScope), so a link keeps
  *    working without it until the person switches that field on;
@@ -26,7 +30,6 @@ const KEEP = 5;
 const GAP_MS = 60000;
 const tails = new Map();      // account → the end of its queue of writes
 const lastWrite = new Map();  // account → when it was last written
-const kept = new Map();       // pageKey|field → the values before the last changes, newest first
 let clock = () => Date.now();
 
 class PageError extends Error {
@@ -56,13 +59,30 @@ function oneAtATime(key, fn) {
     return run;
 }
 
-const same = (site, field, a, b) => (site.same ? site.same(field, a, b) : a === b);
 const shown = (site, page) => Object.fromEntries(Object.keys(site.fields()).map(k => [k, page[k] ?? '']));
-const keptOf = (site, connection, field) => kept.get(`${site.pageKey(connection)}|${field}`) || [];
+const viewOf = (site, field, value) => JSON.stringify(site.view ? site.view(field, value) : value);
+// A site's own "the same" (Twitch's category names in any case) wins; otherwise what it shows is compared.
+const same = (site, field, a, b) => (site.same ? site.same(field, a, b) : viewOf(site, field, a) === viewOf(site, field, b));
+
+// The kept versions of one field of one page, newest first: [{ id, value }].
+const db = () => require('../db/database');
+const pageOf = (site, connection) => [Number(connection.user_id), site.label.toLowerCase(), site.pageKey(connection)];
+async function keptOf(site, connection, field) {
+    const rows = await db().all(`SELECT id, value FROM page_elsewhere_versions WHERE user_id = ? AND site = ? AND page_ref = ? AND field = ?
+        ORDER BY id DESC LIMIT ${KEEP}`, [...pageOf(site, connection), field]);
+    return rows.map((r) => ({ id: r.id, value: JSON.parse(r.value) }));
+}
+async function keep(site, connection, field, value) {
+    const page = pageOf(site, connection);
+    await db().run('INSERT INTO page_elsewhere_versions (user_id, site, page_ref, field, value) VALUES (?, ?, ?, ?, ?)', [...page, field, JSON.stringify(value)]);
+    await db().run(`DELETE FROM page_elsewhere_versions WHERE user_id = ? AND site = ? AND page_ref = ? AND field = ? AND id NOT IN
+        (SELECT id FROM page_elsewhere_versions WHERE user_id = ? AND site = ? AND page_ref = ? AND field = ? ORDER BY id DESC LIMIT ${KEEP})`,
+    [...page, field, ...page, field]);
+}
 // Whatever a site or the network says goes out with any token in it cut.
 const clean = (err, connection) => connection?.token ? String(err?.message || err).split(connection.token).join('…') : String(err?.message || err);
 
-async function writeChanges(site, connection, changes, { source = 'owner', throttle = true, remember = true } = {}) {
+async function writeChanges(site, connection, changes, { source = 'owner', throttle = true, remember = true, trusted = false } = {}) {
     const rules = site.fields();
     const problems = [];
     for (const [field, value] of Object.entries(changes || {})) {
@@ -80,7 +100,8 @@ async function writeChanges(site, connection, changes, { source = 'owner', throt
     return oneAtATime(account, async () => {
         try {
             const before = await site.read(connection);
-            const diff = Object.fromEntries(Object.entries(changes).filter(([k, v]) => !same(site, k, v, before[k])));
+            const wanted = Object.fromEntries(Object.entries(changes).map(([k, v]) => [k, site.prepare ? site.prepare(k, v, before, { trusted }) : v]));
+            const diff = Object.fromEntries(Object.entries(wanted).filter(([k, v]) => !same(site, k, v, before[k])));
             if (!Object.keys(diff).length) return { changed: false, page: shown(site, before) };
             const wait = (lastWrite.get(account) || 0) + GAP_MS - clock();
             if (throttle && wait > 0) {
@@ -95,7 +116,8 @@ async function writeChanges(site, connection, changes, { source = 'owner', throt
             if (lost.length) throw new PageError(`${site.label} did not keep your ${lost.join(' and ')}.`, 502, { lost });
             if (remember) {
                 for (const k of Object.keys(diff)) {
-                    kept.set(`${site.pageKey(connection)}|${k}`, [before[k], ...keptOf(site, connection, k)].slice(0, KEEP));
+                    // The page has changed already: a version that could not be kept is said in the log, not as a failure.
+                    await keep(site, connection, k, before[k]).catch((err) => console.warn('[PagesElsewhere] version not kept:', err.message));
                 }
             }
             return { changed: true, page: shown(site, after) };
@@ -112,7 +134,8 @@ async function read({ site: name, userId, slotId }) {
     const connection = await ownConnection(site, userId, slotId);
     let page;
     try { page = await site.read(connection); } catch (err) { throw new PageError(clean(err, connection), err?.status || 502); }
-    const versions = Object.fromEntries(Object.keys(site.fields()).map(k => [k, keptOf(site, connection, k).length]));
+    const versions = {};
+    for (const k of Object.keys(site.fields())) versions[k] = (await keptOf(site, connection, k)).length;
     return { site: site.label, fields: site.fields(), page: shown(site, page), versions };
 }
 
@@ -126,11 +149,20 @@ async function save({ site: name, userId, slotId, changes }) {
 async function takeBack({ site: name, userId, slotId, field }) {
     const site = siteOf(name);
     const connection = await ownConnection(site, userId, slotId);
-    const list = keptOf(site, connection, field);
-    if (!list.length) throw new PageError('There is nothing to take back.', 409);
-    const out = await writeChanges(site, connection, { [field]: list[0] }, { remember: false });
-    kept.set(`${site.pageKey(connection)}|${field}`, list.slice(1));
+    if (!Object.hasOwn(site.fields(), field)) throw new PageError(`${site.label} takes no ${field} from here.`, 400);
+    const [last] = await keptOf(site, connection, field);
+    if (!last) throw new PageError('There is nothing to take back.', 409);
+    // Our own copy of what was there: written back as it was, the fields we do not know with it.
+    const out = await writeChanges(site, connection, { [field]: last.value }, { remember: false, trusted: true });
+    await db().run('DELETE FROM page_elsewhere_versions WHERE id = ?', [last.id]);
     return out;
+}
+
+/** The problems with what a person is typing, by the site's own rules: nothing is read or sent anywhere. */
+function check({ site: name, field, value }) {
+    const site = siteOf(name);
+    if (!Object.hasOwn(site.fields(), field)) throw new PageError(`${site.label} takes no ${field} from here.`, 400);
+    return { problems: site.check(field, value) };
 }
 
 /** A stream title, mirrored to the page's name (never to anything drawn as HTML), as often as titles change. */
@@ -172,4 +204,4 @@ async function keepTitle(slot, title) {
     }));
 }
 
-module.exports = { read, save, takeBack, mirrorTitle, keepTitle, PageError, GAP_MS, sites: SITES, _setClock: (fn) => { clock = fn; } };
+module.exports = { read, save, takeBack, check, mirrorTitle, keepTitle, PageError, GAP_MS, sites: SITES, _setClock: (fn) => { clock = fn; } };

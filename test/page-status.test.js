@@ -158,6 +158,18 @@ async function main() {
         for (const p of ['/alice', '/alice/main']) assert.strictEqual((await get(p)).location, null, `${p} does not redirect`);
     });
 
+    // Other sites refuse an @ in a link (RobotStreamer's description): /to/<name> sends a visitor on to /@<name>.
+    await check('/to/<name> is a 302 to /@<name> for a name that is somebody\'s, a 404 for nobody\'s', async () => {
+        for (const html of [false, true]) {
+            for (const [p, to] of [['/to/alice', '/@alice'], ['/to/Alice/', '/@Alice'], ['/to/bob', '/@bob']]) {
+                const r = await get(p, { html });
+                assert.deepStrictEqual([r.status, r.location], [302, to], `${p}${html ? ' (html)' : ''}`);
+            }
+        }
+        await expectAll(['/to/nobody', '/to/ab', '/to/bad.name', '/to/alice/main', '/to', '/to/'], 404);
+        assert.strictEqual((await get('/to/nobody')).location, null);
+    });
+
     await check('a private VOD or clip is a 404 to strangers, with or without a sign-in', async () => {
         await expectAll(['/vod/101', '/vod/102', '/clip/201'], 404);
         await expectAll(['/vod/101', '/vod/102', '/clip/201'], 404, { user: 7 });
@@ -246,10 +258,10 @@ async function main() {
         const body = src.slice(src.indexOf('function routeFromURL('), src.indexOf('function showNotFound('));
         const clientRoutes = new Set([...body.matchAll(/segments\[0\] === '([a-z-]+)'/g)].map((m) => m[1]));
         // Server-side routes (legal pages, moved games) never reach the fallback; recap, stream, vod,
-        // clip and p are looked up.
+        // clip, p and to (/to/<name> → /@<name>) are looked up.
         // /u/<subject> is forwarded to the person's channel before it; for nobody's id the fallback's 404 is right.
         const serverOnly = new Set(['dmca', 'tos', 'terms', 'privacy', 'game', 'canvas', 'u']);
-        const looked = new Set(['vod', 'clip', 'p', 'recap', 'stream']);
+        const looked = new Set(['vod', 'clip', 'p', 'recap', 'stream', 'to']);
         const known = new Set([...pageStatus.EXACT, ...pageStatus.PREFIX, ...looked]);
         const unknownToServer = [...clientRoutes].filter((r) => !known.has(r) && !serverOnly.has(r));
         assert.deepStrictEqual(unknownToServer, [], 'a client route the server would answer 404');

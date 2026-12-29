@@ -163,8 +163,9 @@ and passphrase.
 ## Your page there
 
 `server/profiles-elsewhere/` keeps your page on another site in step with what you set on OpenVibe.Live: one small
-file per site (`fields()`, `check(field, value)`, `read`, `write`) and one common part (`index.js`). RobotStreamer's
-name and description are built (its button rows come next), and Twitch, YouTube and Kick take the title (below).
+file per site (`fields()`, `check(field, value)`, `read`, `write`) and one common part (`index.js`). RobotStreamer is
+complete: its name, description and button rows. Twitch, YouTube and Kick take the title (below) and have their own
+screen.
 
 What the common part promises, for every site:
 
@@ -173,25 +174,54 @@ What the common part promises, for every site:
 - Read, change only what differs, write everything back, read again and compare. Nothing is written when nothing
   differs. A field the site refused is an error in the site's own words (RobotStreamer answers `status: true` with
   `error[]`, so its own robot and field are looked for there).
-- The five versions before the last changes of each field are kept (in memory, lost on a restart) so a change can be
-  taken back.
+- The five versions before the last changes of each field are kept in `page_elsewhere_versions` (migration 0098), so
+  a change can be taken back after a restart too. They are the slot owner's rows: they are in the person's export and
+  are erased with the account (`server/auth/account-data.js` finds them by `user_id`). Take back writes a kept version
+  as it was, the button fields we do not know with it.
 - At most one save a minute per account (429 with `retry_after`). The stream-title mirror is outside that count: every
   new title still reaches the robot's name as often as it changes, as before.
 - Tokens never leave the server: answers carry only the fields, and an error that would name a token has it cut out.
 - The description is drawn as HTML in other people's browsers: only what the slot's owner typed goes in. The title
-  mirror can write the name only.
+  mirror can write the name only. The button rows, too, are the owner's typing only.
 
 The routes (off unless `LIVE_PAGES_ELSEWHERE=1`; they answer 404 otherwise):
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `GET /api/streams/managed/:id/elsewhere/:site` | | `{ site, fields, page, versions }` |
-| `PUT /api/streams/managed/:id/elsewhere/:site` | `{ name?, description?, category? }` | `{ changed, page }`, or `{ error, problems }` (400), `{ error, needs_scope, relink_url }` (403), `{ error, refused }` (422), `retry_after` (429) |
+| `GET /api/streams/managed/:id/elsewhere/:site` | | `{ site, fields, page, versions }` (`page`: only the fields that site has; `versions`: how many are kept, per field) |
+| `PUT /api/streams/managed/:id/elsewhere/:site` | `{ name?, description?, category?, panels? }` | `{ changed, page }`, or `{ error, problems }` (400), `{ error, needs_scope, relink_url }` (403), `{ error, refused }` (422), `retry_after` (429) |
 | `POST /api/streams/managed/:id/elsewhere/:site/take-back` | `{ field }` | `{ changed, page }`, or 409 when there is nothing to take back |
+| `POST /api/streams/managed/:id/elsewhere/:site/check` | `{ field, value }` | `{ problems }`: that site's rules as you type; nothing is read or sent anywhere |
 
 `:site` is `robotstreamer`, `twitch`, `youtube` or `kick`. Twitch, YouTube and Kick use the account linked to the
 slot's destination (`restream_destinations.connection_id`), its token refreshed the way `platform-oauth.js` refreshes
 it for going live.
+
+`panels` is the list of rows of the robot's first panel: `[{ label, from?, buttons: [{ label, command, price, style:
+{ bg, text }, from? }] }]`. `from` names where a row (its index) or a button (`[row, button]`) was in the GET's
+`panels`: the fields we do not know (`keycode`, `alt_keycodes`, `sound` …) come from there, never from what is sent. A
+new button has none. The panel's other fields and any further panel stay as they were.
+
+### The screen
+
+In the Go live screen, a slot's Restream list shows its RobotStreamer card; with the switch on, the card has **Your
+page there** (`public/js/page-there.js`, `public/css/features/page-there.css`). It opens an OpenVibe sheet with two
+tabs:
+
+- **Page**: the name; the description with its count of characters and the problems as you type (in plain words, with
+  the character where each is); three ready parts put in at the cursor ("Two pictures side by side", "One wide picture
+  with a link", "A line of links"), whose picture fields say a picture must be on i.imgur.com and refuse another
+  address there and then; and a preview drawn as RobotStreamer draws it, at 349 px (Phone) or 709 px (Computer), in a
+  sandboxed frame without scripts whose own policy lets pictures come from i.imgur.com only (Live's own `img-src` names
+  i.imgur.com for it). On a computer the preview is beside the text.
+- **Buttons**: each row with its label and buttons (label, command it sends, price, colour, text colour), the row drawn
+  in its colours under it; add or remove buttons and rows.
+
+Save sends only what changed; Take back puts the open tab's field back as before the last save. Every box keeps its
+height while you type, so nothing below the text moves.
+
+Links in the description cannot hold an `@`: `https://openvibe.live/to/<name>` is a 302 to `/@<name>` (404 for a name
+that is nobody's; a bare `/<name>` stays 404).
 
 ### RobotStreamer's rules
 
@@ -207,6 +237,8 @@ whole account and every robot: a robot left out is deleted. A refused descriptio
 | `<img>` | `src`, `width`, `height` only; `src` starts with `https://i.imgur.com/` (`http://` passes too), has no `?`, ends in `.gif`, `.png` or `.jpg`; sizes are numbers | "A picture must be on imgur: its address starts with https://i.imgur.com/." |
 | `<a>` | `href` only, any address (`#jump`, `mailto:` pass), but no `@` or `%` in it | "<a> takes only href. Leave out target." |
 | `<br>` | nothing more | "<br> takes nothing more. Leave out class." |
+| Button rows | at most 12 rows of 6 buttons (the most seen to pass); a row without buttons is a headline and needs its label | "At most 12 rows. Take out 1." "Row 2: the label is empty. Type one." |
+| A button | label 1 to 40 characters, command 1 to 100, one line each, no `<` or `>`; price a whole number 0 to 1000000; colours six hex digits without `#` | "Row 1, button 2: the colour is six hex digits, like 2a6dd9." |
 
 Attribute values are written without quotes (`<img src=https://i.imgur.com/abc.png width=300>`): a double quote is
 never sent. RobotStreamer draws the description centred, 12 px on a phone and 14 px on a computer, grey on
@@ -214,7 +246,8 @@ rgb(44, 44, 50), 349 px wide on a 360 px phone and 709 px at 1280; pictures at m
 links open a new tab. An open page reads the name and description again every 30 to 60 seconds.
 
 Tests: `test/pages-elsewhere-robotstreamer.test.js` (a stub of RobotStreamer that saves the whole account, deletes a
-robot left out and answers `status: true` with `error[]`; never the real site).
+robot left out and answers `status: true` with `error[]`; never the real site), `test/page-there-chrome.test.js` (the
+screen at 390 and 1280 px, dark and light), `test/page-status.test.js` (`/to/<name>`).
 
 ### The title on Twitch, YouTube and Kick
 

@@ -1,6 +1,6 @@
 'use strict';
 /**
- * A robot's page on RobotStreamer: its name and description (docs/restreaming.md#your-page-there has the rules).
+ * A robot's page on RobotStreamer: its name, description and button rows (docs/restreaming.md#your-page-there has the rules).
  * Every rule here was measured on robot 6980 on 2026-12-28. RobotStreamer saves only the whole account with all its
  * robots (a robot left out is deleted) and answers status true even when it refused a field: error[] names it.
  */
@@ -11,8 +11,19 @@ const NAME_MAX = 140;
 // Letters a-z, digits, space and . , < > = ? & : / - _ # ! $ — anything else is refused by RobotStreamer.
 const DESC_CHAR = /[A-Za-z0-9 .,<>=?&:/\-_#!$]/;
 const TAGS = { img: ['src', 'width', 'height'], br: [], a: ['href'] };
-// RobotStreamer's own name for each field, as error[] reports it: robot_desc6980.
-const SITE_FIELD = { name: 'robot_name', description: 'robot_desc' };
+// RobotStreamer's own name for each field, as error[] reports it: robot_desc6980 (the panels' name is a guess).
+const SITE_FIELD = { name: ['robot_name'], description: ['robot_desc'], panels: ['panels', 'robot_panels'] };
+// Button rows: the most we have seen RobotStreamer take (12 rows of 6), and what we let a person type.
+const ROWS_MAX = 12;
+const BUTTONS_MAX = 6;
+const ROW_LABEL_MAX = 100;
+const LABEL_MAX = 40;
+const COMMAND_MAX = 100;
+const PRICE_MAX = 1000000;
+const HEX = /^[0-9a-f]{6}$/i;
+// What a row and a button are made of here; anything else (sound, alt_keycodes, keycode …) is kept as it was.
+const ROW_KNOWN = ['label', 'buttons'];
+const BUTTON_KNOWN = ['label', 'command', 'price', 'style'];
 
 function fields() {
     return {
@@ -21,6 +32,11 @@ function fields() {
             max: DESC_MAX, tags: TAGS, characters: 'a-z A-Z 0-9 space . , < > = ? & : / - _ # ! $',
             imageHosts: ['https://i.imgur.com/'], imageTypes: ['.gif', '.png', '.jpg'],
             // It is drawn as HTML in other people's browsers: only what the slot's owner typed goes in.
+            ownerTypedOnly: true,
+        },
+        panels: {
+            rows: ROWS_MAX, buttons: BUTTONS_MAX, rowLabel: ROW_LABEL_MAX, label: LABEL_MAX, command: COMMAND_MAX,
+            price: { min: 0, max: PRICE_MAX }, colours: 'six hex digits, no #',
             ownerTypedOnly: true,
         },
     };
@@ -66,8 +82,47 @@ function checkTag(body, at, out) {
     }
 }
 
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const plainText = (v, max, what, where, out, { empty = false } = {}) => {
+    if (typeof v !== 'string') return out.push({ at: where, words: `${where.words}: the ${what} must be text.` });
+    if (!empty && !v.trim()) out.push({ at: where, words: `${where.words}: the ${what} is empty. Type one.` });
+    if ([...v].length > max) out.push({ at: where, words: `${where.words}: the ${what} takes at most ${max} characters.` });
+    if (/[\r\n\t]/.test(v)) out.push({ at: where, words: `${where.words}: the ${what} is one line. Take out the line break.` });
+    if (/[<>]/.test(v)) out.push({ at: where, words: `${where.words}: leave < and > out of the ${what}.` });
+};
+
+/** The button rows' problems: { at: { row, button? }, words } with the row and button counted from 1. */
+function checkPanels(rows) {
+    if (!Array.isArray(rows)) return [{ at: {}, words: 'The button rows must be a list.' }];
+    const out = [];
+    if (rows.length > ROWS_MAX) out.push({ at: { row: ROWS_MAX + 1 }, words: `At most ${ROWS_MAX} rows. Take out ${rows.length - ROWS_MAX}.` });
+    rows.forEach((row, i) => {
+        const at = { row: i + 1, words: `Row ${i + 1}` };
+        if (!isObj(row)) return out.push({ at, words: `${at.words} is not a row.` });
+        const buttons = row.buttons == null ? [] : row.buttons;
+        // A row without buttons is a headline: it needs its words. A row with buttons may go without.
+        plainText(row.label ?? '', ROW_LABEL_MAX, 'label', at, out, { empty: Array.isArray(buttons) && buttons.length > 0 });
+        if (!Array.isArray(buttons)) return out.push({ at, words: `${at.words}: the buttons must be a list.` });
+        if (buttons.length > BUTTONS_MAX) out.push({ at, words: `${at.words}: at most ${BUTTONS_MAX} buttons in a row. Take out ${buttons.length - BUTTONS_MAX}.` });
+        buttons.forEach((b, j) => {
+            const where = { row: i + 1, button: j + 1, words: `Row ${i + 1}, button ${j + 1}` };
+            if (!isObj(b)) return out.push({ at: where, words: `${where.words} is not a button.` });
+            plainText(b.label, LABEL_MAX, 'label', where, out);
+            plainText(b.command, COMMAND_MAX, 'command', where, out);
+            const price = b.price === '' || b.price == null ? 0 : Number(b.price);
+            if (!Number.isInteger(price) || price < 0 || price > PRICE_MAX) out.push({ at: where, words: `${where.words}: the price is a whole number from 0 to ${PRICE_MAX}.` });
+            const style = b.style == null ? {} : b.style;
+            for (const [k, name] of [['bg', 'colour'], ['text', 'text colour']]) {
+                if (style[k] != null && style[k] !== '' && !HEX.test(String(style[k]))) out.push({ at: where, words: `${where.words}: the ${name} is six hex digits, like 2a6dd9.` });
+            }
+        });
+    });
+    return out.map(({ at, words }) => ({ at: { row: at.row, ...(at.button ? { button: at.button } : {}) }, words }));
+}
+
 /** The problems with a value, in plain words with where they are ({ at: character index, words }), or []. */
 function check(field, value) {
+    if (field === 'panels') return checkPanels(value);
     if (typeof value !== 'string') return [{ at: 0, words: 'This must be text.' }];
     const text = value;
     const len = [...text].length;
@@ -104,6 +159,36 @@ function check(field, value) {
 }
 
 const parseRobot = (r) => { if (typeof r !== 'string') return r; try { return JSON.parse(r); } catch { return null; } };
+const panelsOf = (r) => { const p = typeof r?.panels === 'string' ? parseRobot(r.panels) : r?.panels; return Array.isArray(p) ? p : []; };
+const rowsOf = (r) => { const p0 = panelsOf(r)[0]; return Array.isArray(p0?.button_panels) ? p0.button_panels : []; };
+const others = (o, known) => Object.fromEntries(Object.entries(isObj(o) ? o : {}).filter(([k]) => !known.includes(k) && k !== 'from'));
+
+/**
+ * What is written for the rows a person sent: their label, command, price and colours, and from the row or button each
+ * came from (`from`: its row, or [row, button], counted from 0 in what was read) every field we do not know, such as
+ * sound and alt_keycodes. A new button has none. A kept version (take back) is written as it was.
+ */
+function prepare(field, value, before, { trusted = false } = {}) {
+    if (field !== 'panels' || trusted) return value;
+    const old = before.panels || [];
+    return value.map((row) => {
+        const oldRow = Number.isInteger(row.from) ? old[row.from] : null;
+        return { ...others(oldRow, ROW_KNOWN), label: String(row.label ?? ''), buttons: (row.buttons || []).map((b) => {
+            const [r, i] = Array.isArray(b.from) ? b.from : [];
+            const oldButton = Number.isInteger(r) && Number.isInteger(i) ? old[r]?.buttons?.[i] : null;
+            const style = { ...(isObj(oldButton?.style) ? oldButton.style : {}) };
+            for (const k of ['bg', 'text']) if (b.style?.[k]) style[k] = String(b.style[k]).toLowerCase();
+            return { ...others(oldButton, BUTTON_KNOWN), label: b.label, command: b.command, price: b.price === '' || b.price == null ? 0 : Number(b.price), style };
+        }) };
+    });
+}
+
+/** What "the same" means for button rows: what a person sees and sets, not the order RobotStreamer keeps its keys in. */
+function view(field, value) {
+    if (field !== 'panels') return value;
+    return (Array.isArray(value) ? value : []).map((row) => [String(row?.label ?? ''), (row?.buttons || []).map((b) => [
+        String(b?.label ?? ''), String(b?.command ?? ''), Number(b?.price || 0), String(b?.style?.bg || '').toLowerCase(), String(b?.style?.text || '').toLowerCase()])]);
+}
 const userNameOf = (connection) => connection?.owner_name || rs().decodeToken(connection?.token)?.user_name || '';
 
 /** The account a write locks and counts against: two slots of one RobotStreamer account share it. */
@@ -115,7 +200,7 @@ function account(connection) {
 /** Where a page's kept versions are filed: one robot of one account. */
 const pageKey = (connection) => `${account(connection)}/${connection.robot_id}`;
 
-/** { name, description, robot, settings }: settings and robot are what write() echoes back, never shown to anybody. */
+/** { name, description, panels }, and `raw` (settings and robots: what write() echoes back, never shown to anybody). */
 async function read(connection) {
     const userName = userNameOf(connection);
     if (!connection?.token || !connection?.robot_id || !userName) throw Object.assign(new Error('RobotStreamer is not connected on this slot.'), { status: 409 });
@@ -126,7 +211,7 @@ async function read(connection) {
     const robots = (settings.robots || []).map(parseRobot).filter(Boolean);
     const robot = robots.find(r => String(r.robot_id) === String(connection.robot_id));
     if (!robot) throw Object.assign(new Error('This robot is not on your RobotStreamer account.'), { status: 404 });
-    const page = { name: robot.robot_name || '', description: robot.robot_desc || '' };
+    const page = { name: robot.robot_name || '', description: robot.robot_desc || '', panels: rowsOf(robot) };
     Object.defineProperty(page, 'raw', { value: { userName, settings, robots } });
     return page;
 }
@@ -139,6 +224,13 @@ async function write(connection, changes, before) {
     if (typeof changes.description === 'string' && changes.description.includes('"')) throw new Error('A double quote is never sent to RobotStreamer.');
     const { userName, settings, robots } = before.raw;
     const mine = (r) => String(r.robot_id) === String(connection.robot_id);
+    // The button rows go into the first panel; the panel's other fields, and any further panel, stay as they were.
+    const panelsFor = (r) => {
+        const had = typeof r.panels === 'string' ? (parseRobot(r.panels) ?? r.panels) : r.panels;
+        if (!mine(r) || changes.panels === undefined) return had || [];
+        const list = panelsOf(r);
+        return [{ ...(isObj(list[0]) ? list[0] : {}), button_panels: changes.panels }, ...list.slice(1)];
+    };
     const sendRobots = robots.map(r => ({
         robot_id: r.robot_id,
         robot_name: mine(r) && changes.name !== undefined ? changes.name : r.robot_name,
@@ -147,7 +239,7 @@ async function write(connection, changes, before) {
         pip_camera_id: r.pip_camera_id || '',
         control_filter: r.control_filter || 'all',
         control_enabled: r.control_enabled != null ? r.control_enabled : 'true',
-        panels: (typeof r.panels === 'string' ? (parseRobot(r.panels) ?? r.panels) : r.panels) || [],
+        panels: panelsFor(r),
         robot_delete: false,
     }));
     // The EXACT body /v2/set_user_settings expects: get_user_settings names some values differently
@@ -178,7 +270,7 @@ async function write(connection, changes, before) {
     // Only an error about THIS robot's changed field is a refusal: { field: 'robot_desc6980', error: 'robot:6980 …' }.
     const errs = Array.isArray(res.error) ? res.error : [];
     return Object.keys(changes).flatMap(field => errs
-        .filter(e => String(e?.field || '') === `${SITE_FIELD[field]}${connection.robot_id}`)
+        .filter(e => SITE_FIELD[field].some((n) => String(e?.field || '') === `${n}${connection.robot_id}`))
         .map(e => ({ field, words: String(e.error || 'RobotStreamer refused it.').replace(/^robot:\d+\s*/, '') })));
 }
 
@@ -187,4 +279,4 @@ async function connection(userId, slotId) {
     return await require('../db/database').getRobotStreamerIntegrationForStream(userId, slotId);
 }
 
-module.exports = { label: 'RobotStreamer', fields, check, read, write, account, pageKey, connection, DESC_MAX, NAME_MAX };
+module.exports = { label: 'RobotStreamer', fields, check, prepare, view, read, write, account, pageKey, connection, DESC_MAX, NAME_MAX };
