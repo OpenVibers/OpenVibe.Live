@@ -101,6 +101,103 @@ async function recorderUnderThePlane() {
     }
 }
 
+// Step 4 without processes: the site's player and the browser studio (/ws/broadcast). Off, or on a plane that does
+// not say 'broadcast': nothing is tagged and no key goes to the page (today's messages). On: the transport carries the
+// hash of a key the page alone gets; at the next Live's attach it waits for that page, which takes it back with the
+// key and the same role only (a wrong key, an id alone or the other role gets nothing, and does not use it up), and one
+// nobody takes back is closed after LIVE_MEDIA_PLANE_CLAIM_MS.
+async function broadcastUnderThePlane() {
+    const sfu = require('../server/streaming/webrtc-sfu');
+    const broadcast = require('../server/streaming/broadcast-server');
+    const { EventEmitter } = require('node:events');
+    const create = sfu.createTransport;
+    const made = [];
+    sfu.createTransport = async (roomId, peerId, options) => { made.push(options); return { id: 't-new', iceParameters: {}, iceCandidates: [], dtlsParameters: {} }; };
+    const sent = [];
+    const ws = { readyState: 1, bufferedAmount: 0, send: (m) => sent.push(JSON.parse(m)) };
+    const studioMessage = async () => {
+        sent.length = 0;
+        await broadcast._handleSfuCreateTransport(ws, { streamId: 5, peerId: 'peer-1' });
+        return sent.find((m) => m.type === 'sfu-transport-created');
+    };
+    const quiet = console.log;
+    console.log = () => {};
+    try {
+        process.env.LIVE_MEDIA_PLANE = '';
+        sfu.worker = null;
+        const off = await studioMessage();
+        assert.equal(sfu.holdTag('viewer'), null, 'switch off: no tag');
+        assert.deepEqual(made.pop(), {}, 'switch off: the studio\'s transport is made as today');
+        assert.equal(off.resumeKey, undefined, 'switch off: no key goes to the page');
+        process.env.LIVE_MEDIA_PLANE = '1';
+        sfu.worker = { attached: true, can: ['plain'] };
+        assert.equal(sfu.holdTag('studio'), null, 'a plane from before step 4: no tag');
+        sfu.worker = { attached: true, can: ['plain', 'broadcast'] };
+        const on = await studioMessage();
+        const tag = made.pop().appData.broadcast;
+        assert.equal(tag.role, 'studio');
+        assert.ok(typeof on.resumeKey === 'string' && on.resumeKey.length >= 32, 'the page gets a random key');
+        assert.equal(tag.keyHash, crypto.createHash('sha256').update(on.resumeKey).digest('hex'), 'the plane keeps only its hash');
+        assert.ok(!JSON.stringify(tag).includes(on.resumeKey), 'the key itself is never in the plane');
+        sfu.createTransport = create;
+
+        // The next Live attaches: a router, a viewer's transport with its consumer, a studio's with its producer, and one
+        // more viewer who left during the restart.
+        const keys = { viewer: 'k-viewer-'.padEnd(40, 'v'), studio: 'k-studio-'.padEnd(40, 's'), left: 'k-left-'.padEnd(40, 'l') };
+        const hash = (k) => crypto.createHash('sha256').update(k).digest('hex');
+        const obj = (t, id, parent, appData = {}, extra = {}) => Object.assign(new EventEmitter(), { _t: t, id, _parent: parent, appData, closed: false,
+            observer: new EventEmitter(), tags: [], async tag(a) { this.tags.push(a); }, close() { this.closed = true; this.emit('transportclose'); this.observer.emit('close'); } }, extra);
+        const router = obj('router', 'r1', null, { roomId: 'stream-5' });
+        const viewerT = obj('transport', 'tv', 'r1', { peerId: 'peer-1', broadcast: { role: 'viewer', keyHash: hash(keys.viewer) } }, { iceState: 'connected', dtlsState: 'connected' });
+        const studioT = obj('transport', 'ts', 'r1', { peerId: 'sfu-peer-2', broadcast: { role: 'studio', keyHash: hash(keys.studio) } }, { iceState: 'connected', dtlsState: 'connected' });
+        const leftT = obj('transport', 'tl', 'r1', { peerId: 'peer-3', broadcast: { role: 'viewer', keyHash: hash(keys.left) } });
+        const other = obj('transport', 'tx', 'r1', { peerId: 'peer-4' });
+        const producer = obj('producer', 'p1', 'ts', {}, { kind: 'video' });
+        const consumer = obj('consumer', 'c1', 'tv', {}, { kind: 'video', producerId: 'p1' });
+        process.env.LIVE_MEDIA_PLANE_CLAIM_MS = '150';
+        await sfu._adoptPlane([router, viewerT, studioT, leftT, other, producer, consumer]);
+        const room = sfu.rooms.get('stream-5');
+        assert.ok(room && !viewerT.closed && !studioT.closed && !leftT.closed, 'tagged transports are kept for their pages');
+        assert.ok(other.closed, 'an untagged one closes, as in step 1');
+        assert.ok(room.producers.has('p1') && room.consumers.has('c1'), 'with their producer and consumer');
+        assert.notEqual(room.consumers.get('c1').peerId, 'peer-1', 'held under a peer id no new socket has');
+
+        assert.equal(sfu.claimTransport('stream-5', 'tv', 'wrong'.padEnd(40, 'x'), 'viewer', 'peer-9'), null, 'a wrong key gets nothing');
+        assert.equal(sfu.claimTransport('stream-5', 'tv', '', 'viewer', 'peer-9'), null, 'the id alone gets nothing');
+        assert.equal(sfu.claimTransport('stream-5', 'ts', keys.studio, 'viewer', 'peer-9'), null, 'the studio\'s key on a viewer socket gets nothing');
+        assert.equal(sfu.claimTransport('stream-6', 'tv', keys.viewer, 'viewer', 'peer-9'), null, 'nor from another stream');
+        const viewer = sfu.claimTransport('stream-5', 'tv', keys.viewer, 'viewer', 'peer-1');
+        assert.ok(viewer && viewer.transport === viewerT, 'its own key takes it back');
+        assert.deepEqual(viewer.consumers.map((c) => c.id), ['c1']);
+        assert.equal(room.consumers.get('c1').peerId, 'peer-1');
+        assert.ok(room.transports.get('peer-1-tv') === viewerT, 'under the new socket\'s peer id');
+        assert.deepEqual(viewerT.tags, [{ peerId: 'peer-1' }], 'written down in the plane for the next restart');
+        assert.equal(sfu.claimTransport('stream-5', 'tv', keys.viewer, 'viewer', 'peer-7'), null, 'taken once');
+        const studio = sfu.claimTransport('stream-5', 'ts', keys.studio, 'studio', 'sfu-peer-1');
+        assert.deepEqual(studio.producers.map((p) => p.id), ['p1'], 'the studio gets the same producer back');
+        assert.equal(room.producers.get('p1').peerId, 'sfu-peer-1');
+
+        const removed = [];
+        sfu.on('producer-removed', (e) => removed.push(e.producerId));
+        await sleep(250);
+        assert.ok(leftT.closed, 'a transport nobody took back is closed after the time limit');
+        assert.ok(!viewerT.closed && !studioT.closed, 'the ones taken back stay');
+        assert.equal(sfu.claimTransport('stream-5', 'tl', keys.left, 'viewer', 'peer-8'), null, 'and cannot be taken after it');
+        studioT.close();
+        producer.emit('transportclose');   // what the plane sends for the producer of a transport that closed
+        assert.deepEqual(removed, ['p1'], 'a taken-back studio that goes away tells the viewers its source is gone');
+    } finally {
+        console.log = quiet;
+        sfu.createTransport = create;
+        sfu.removeAllListeners('producer-removed');
+        sfu._dropHeld();
+        sfu.rooms.clear();
+        sfu.worker = null;
+        process.env.LIVE_MEDIA_PLANE = '';
+        delete process.env.LIVE_MEDIA_PLANE_CLAIM_MS;
+    }
+}
+
 // OpenVibe.Media for the recorder: VODs, and an RTP ingest whose packets it counts with their arrival times.
 async function fakeMedia() {
     const vods = new Map();   // id → { stops, deletes, at: [] }
@@ -219,6 +316,139 @@ window.__debug = async () => {
 };
 </script>`;
 
+// Step 4: the browser studio and the site's player on /ws/broadcast, with Live's own mediasoup-client, as
+// public/js/broadcast.js and public/js/stream-player.js speak to it: the studio produces a canvas, the player consumes
+// it. A socket that closes opens again 300 ms later (while __b.hold it waits, so the test can try a wrong key first),
+// and on the new socket's welcome each asks its transport back with its key (sfu-resume, sfu-viewer-resume).
+const BROADCAST_PAGE = `<!doctype html><meta charset="utf-8"><video id="v" muted autoplay playsinline></video><script type="module">
+import * as ms from '/ms.js';
+const Device = ms.Device || ms.default.Device;
+const b = window.__b = { hold: false, samples: [], log: [], studio: { answers: [] }, player: { answers: [] } };
+function socket(side, url, onWelcome) {
+    const open = () => {
+        const ws = new WebSocket(url);
+        side.ws = ws; side.waits = []; side.sockets = (side.sockets || 0) + 1;
+        const again = side.sockets > 1;
+        ws.onmessage = (e) => {
+            const m = JSON.parse(e.data);
+            const at = side.waits.findIndex((w) => w.type === m.type);
+            if (at >= 0) side.waits.splice(at, 1)[0].resolve(m);
+            if (m.type === 'welcome') onWelcome(again).catch((err) => b.log.push(err.message));
+        };
+        ws.onclose = () => {
+            if (side.ws !== ws) return;
+            const next = () => (b.hold ? setTimeout(next, 50) : open());
+            setTimeout(next, 300);
+        };
+    };
+    open();
+}
+const ask = (side, msg, type, ms = 10000) => new Promise((resolve, reject) => {
+    const w = { type, resolve };
+    side.waits.push(w);
+    side.ws.send(JSON.stringify(msg));
+    setTimeout(() => { const at = side.waits.indexOf(w); if (at >= 0) side.waits.splice(at, 1); reject(new Error('no ' + type)); }, ms);
+});
+const transportOf = (t) => ({ id: t.id, iceParameters: t.iceParameters, iceCandidates: t.iceCandidates, dtlsParameters: t.dtlsParameters, iceServers: [] });
+window.__studio = async (base, streamId, token) => {
+    const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 120;
+    const ctx = canvas.getContext('2d'); let i = 0;
+    setInterval(() => { ctx.fillStyle = 'hsl(' + (i * 11 % 360) + ',80%,50%)'; ctx.fillRect(0, 0, 160, 120); i++; }, 33);
+    const track = canvas.captureStream(30).getVideoTracks()[0];
+    const s = b.studio;
+    return new Promise((resolve, reject) => {
+        setTimeout(() => reject(new Error('the studio did not go live: ' + b.log.join('; '))), 20000);
+        socket(s, base + '/ws/broadcast?role=broadcaster&streamId=' + streamId + '&token=' + token, async (again) => {
+            if (again) {
+                if (!s.resume || s.transport.connectionState !== 'connected') return;
+                s.answers.push((await ask(s, { type: 'sfu-resume', transportId: s.resume.transportId, key: s.resume.key }, 'sfu-resumed')).ok);
+                return;
+            }
+            const caps = ask(s, { type: 'sfu-get-capabilities' }, 'sfu-capabilities');
+            const made = ask(s, { type: 'sfu-create-transport' }, 'sfu-transport-created');
+            const device = new Device({ handlerName: 'Chrome111' });
+            await device.load({ routerRtpCapabilities: (await caps).rtpCapabilities });
+            const t = await made;
+            s.resume = t.resumeKey ? { transportId: t.id, key: t.resumeKey } : null;
+            const tr = s.transport = device.createSendTransport(transportOf(t));
+            s.states = [];
+            tr.on('connectionstatechange', (st) => s.states.push(st));
+            tr.on('connect', ({ dtlsParameters }, cb, eb) => { ask(s, { type: 'sfu-connect-transport', transportId: tr.id, dtlsParameters }, 'sfu-transport-connected').then(() => cb(), eb); });
+            tr.on('produce', ({ kind, rtpParameters }, cb, eb) => { ask(s, { type: 'sfu-produce', transportId: tr.id, kind, rtpParameters }, 'sfu-produced').then((m) => cb({ id: m.id }), eb); });
+            s.producer = await tr.produce({ track });
+            resolve({ producerId: s.producer.id, transportId: tr.id, resumable: !!s.resume });
+        });
+    });
+};
+window.__player = async (base, streamId) => {
+    const p = b.player;
+    return new Promise((resolve, reject) => {
+        setTimeout(() => reject(new Error('the player did not play: ' + b.log.join('; '))), 30000);
+        socket(p, base + '/ws/broadcast?role=viewer&streamId=' + streamId, async (again) => {
+            if (again) {
+                if (!p.resume || p.transport.connectionState !== 'connected') return;
+                p.answers.push((await ask(p, { type: 'sfu-viewer-resume', transportId: p.resume.transportId, key: p.resume.key }, 'sfu-viewer-resumed')).ok);
+                return;
+            }
+            let ready = null;
+            for (let i = 0; i < 15 && !ready; i++) ready = await ask(p, { type: 'watch' }, 'sfu-viewer-ready', 1500).catch(() => null);
+            if (!ready) throw new Error('no sfu-viewer-ready');
+            const device = new Device({ handlerName: 'Chrome111' });
+            await device.load({ routerRtpCapabilities: ready.rtpCapabilities });
+            const t = await ask(p, { type: 'sfu-viewer-create-transport' }, 'sfu-viewer-transport-created');
+            p.resume = t.resumeKey ? { transportId: t.id, key: t.resumeKey } : null;
+            const tr = p.transport = device.createRecvTransport(transportOf(t));
+            tr.on('connect', ({ dtlsParameters }, cb, eb) => { ask(p, { type: 'sfu-viewer-connect-transport', transportId: tr.id, dtlsParameters }, 'sfu-viewer-transport-connected').then(() => cb(), eb); });
+            const video = ready.producers.find((x) => x.kind === 'video');
+            const c = await ask(p, { type: 'sfu-viewer-consume', transportId: tr.id, producerId: video.id, rtpCapabilities: device.rtpCapabilities }, 'sfu-viewer-consumed');
+            p.consumer = await tr.consume({ id: c.id, producerId: c.producerId, kind: c.kind, rtpParameters: c.rtpParameters });
+            document.getElementById('v').srcObject = new MediaStream([p.consumer.track]);
+            setInterval(async () => {
+                let frames = 0, sent = 0;
+                for (const x of (await p.consumer.getStats()).values()) if (x.type === 'inbound-rtp') frames = x.framesDecoded || 0;
+                for (const x of (await b.studio.producer.getStats()).values()) if (x.type === 'outbound-rtp') sent = Math.max(sent, x.framesSent || x.framesEncoded || 0);
+                b.samples.push([performance.now(), frames, sent]);
+            }, 40);
+            resolve({ consumerId: p.consumer.id, transportId: tr.id, resumable: !!p.resume });
+        });
+    });
+};
+window.__now = () => performance.now();
+// Since t0: the player's decoded frames and the studio's sent frames, each with its longest time without a new one.
+window.__breport = (t0) => {
+    const s = b.samples.filter(([t]) => t >= t0);
+    const gapOf = (k) => {
+        let gap = 0, last = s.length ? s[0][0] : 0;
+        for (let n = 1; n < s.length; n++) if (s[n][k] > s[n - 1][k]) { gap = Math.max(gap, s[n][0] - last); last = s[n][0]; }
+        return Math.round(s.length ? Math.max(gap, s[s.length - 1][0] - last) : Infinity);
+    };
+    return { frames: s.length ? s[s.length - 1][1] - s[0][1] : 0, gap: gapOf(1), sent: s.length ? s[s.length - 1][2] - s[0][2] : 0, sentGap: gapOf(2),
+        studio: b.studio.transport.connectionState, studioStates: b.studio.states.slice(), player: b.player.transport.connectionState,
+        producerId: b.studio.producer.id, consumerId: b.player.consumer.id, answers: { studio: b.studio.answers.slice(), player: b.player.answers.slice() },
+        sockets: { studio: b.studio.sockets, player: b.player.sockets }, log: b.log.slice() };
+};
+</script>`;
+
+// Somebody else's socket after a restart: a viewer of the studio's stream asks for transports it was not given.
+async function strangerAsks(origin, streamId, asks) {
+    const WebSocket = require('ws');
+    const ws = new WebSocket(`${origin.replace('http', 'ws')}/ws/broadcast?role=viewer&streamId=${streamId}`);
+    const answers = [];
+    try {
+        await new Promise((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error(`no answer to the stranger: ${JSON.stringify(answers)}`)), 5000);
+            ws.on('error', reject);
+            ws.on('message', (d) => {
+                const m = JSON.parse(String(d));
+                if (m.type === 'welcome') for (const a of asks) ws.send(JSON.stringify(a));
+                if (m.type === 'sfu-viewer-resumed') answers.push({ ok: m.ok, consumers: m.consumers });
+                if (answers.length === asks.length) { clearTimeout(t); resolve(); }
+            });
+        });
+    } finally { ws.close(); }
+    return answers;
+}
+
 function startLive(env, label) {
     const child = spawn(process.execPath, [path.join(__dirname, 'helpers', 'media-plane-live.js')], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -280,8 +510,10 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
     const planeProc = plane ? await startPlane(env) : null;
     let live = startLive({ ...env, SEED: String(seed) }, 'first start');
     const page = await harness.openPage(browser, await browser.newContext());
+    const studioPage = await harness.openPage(browser, await browser.newContext());
     const state = async () => (await fetch(`${origin}/fixture/state/${agentId}`)).json();
-    let agentId;
+    const studioState = async () => (await fetch(`${origin}/fixture/studio/${studioId}`)).json();
+    let agentId, studioId;
     try {
         const first = await live.ready;
         assert.equal(first.ready, true, live.log());
@@ -298,25 +530,49 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
         assert.deepEqual({ ...was, stream: undefined, recording: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined });
         assert.equal(was.stream.rows, 1);
 
+        // Step 4: a browser studio goes live and the site's player watches it.
+        studioId = first.seeded.studio.streamId;
+        await studioPage.goto(`${pageUrl}broadcast`, { maxMs: 5000 });
+        await studioPage.evaluate('new Promise((r) => { const t = setInterval(() => { if (window.__player) { clearInterval(t); r(true); } }, 20); })', 10000);
+        const studio = await studioPage.evaluate(`__studio(${JSON.stringify(origin)}, ${studioId}, ${JSON.stringify(first.seeded.studio.token)})`, 30000);
+        const viewer = await studioPage.evaluate(`__player(${JSON.stringify(origin)}, ${studioId})`, 40000);
+        await sleep(1500);
+        const watching = await studioPage.evaluate('__breport(__now() - 1000)');
+        assert.ok(watching.frames > 10 && watching.gap < 500, `the player plays the studio before the restart: ${JSON.stringify(watching)}\n${live.log().slice(-4000)}`);
+        const studioWas = await studioState();
+        assert.deepEqual({ live: studioWas.live, viewers: studioWas.viewers, broadcaster: studioWas.broadcaster, producers: studioWas.producers },
+            { live: true, viewers: 1, broadcaster: true, producers: [studio.producerId] });
+
         const results = [];
         for (const signal of plane ? ['SIGTERM', 'SIGKILL'] : ['SIGTERM']) {
             const t0 = await page.evaluate('__now()');
+            const b0 = await studioPage.evaluate('__b.hold = true; __now()');
             const t0ms = Date.now();
             await stopLive(live, signal);
             await sleep(1000);   // Live is down
             live = startLive(env, `start after ${signal}`);
             assert.equal((await live.ready).ready, true, live.log());
+            // Before the pages are back: somebody else's socket asks for their transports, without their keys.
+            const stranger = plane ? await strangerAsks(origin, studioId, [
+                { type: 'sfu-viewer-resume', transportId: viewer.transportId, key: 'x'.repeat(32) },
+                { type: 'sfu-viewer-resume', transportId: viewer.transportId },
+                { type: 'sfu-viewer-resume', transportId: studio.transportId, key: await studioPage.evaluate('__b.studio.resume.key') },
+            ]) : null;
+            await studioPage.evaluate('__b.hold = false');
             await sleep(plane ? 2500 : 8000);
-            results.push({ signal, report: await page.evaluate(`__report(${t0})`), recording: mediaFake.report(t0ms), state: await state() });
+            results.push({ signal, report: await page.evaluate(`__report(${t0})`), recording: mediaFake.report(t0ms), state: await state(),
+                broadcast: await studioPage.evaluate(`__breport(${b0})`), studio: await studioState(), stranger });
         }
         const deleteWhep = await fetch(new URL(whep, origin), { method: 'DELETE' });
         const deleteWhip = await fetch(new URL(whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${first.seeded.ticket}` } });
         for (let i = 0; i < 20 && plane && mediaFake.report(0).stops < 1; i++) await sleep(100);
-        return { results, was, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0) };
+        return { results, was, studio, viewer, studioWas, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0) };
     } finally {
         mediaFake.close();
         await page.evaluate('__pub && __pub.close(); __view && __view.close()').catch(() => {});
         await page.close();
+        await studioPage.evaluate('__b.hold = true; __b.studio.ws && __b.studio.ws.close(); __b.player.ws && __b.player.ws.close()').catch(() => {});
+        await studioPage.close();
         await stopLive(live, 'SIGTERM');
         if (planeProc) await new Promise((resolve) => { planeProc.child.once('exit', resolve); planeProc.child.kill('SIGTERM'); });
     }
@@ -324,10 +580,16 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
 
 (async () => {
     await recorderUnderThePlane();
+    await broadcastUnderThePlane();
     if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) return console.log('media-plane-restart: skipped (no Chrome)');
     if (!fs.existsSync(mediasoup.workerBin)) return console.log('media-plane-restart: skipped (no mediasoup worker)');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-plane-'));
-    const server = http.createServer((req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(PAGE); });
+    const vendor = fs.readFileSync(path.join(REPO, 'public', 'js', 'vendor', 'mediasoup-client-3.18.7.min.js'));
+    const server = http.createServer((req, res) => {
+        if (req.url === '/ms.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(vendor); }
+        res.setHeader('Content-Type', 'text/html');
+        res.end(req.url === '/broadcast' ? BROADCAST_PAGE : PAGE);
+    });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const pageUrl = `http://127.0.0.1:${server.address().port}/`;
     let browser;
@@ -355,6 +617,23 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
             assert.equal(state.recording, on.was.recording, `${signal}: the restarted Live carries the same recording on`);
             console.log(`media-plane-restart: on, Live ${signal} + start: ${report.frames} frames, longest gap ${report.gap} ms, publisher ${report.pub}; recording ${recording.packets} packets, longest gap ${recording.gap} ms`);
         }
+        // Step 4: the browser studio and the site's player.
+        assert.ok(on.studio.resumable && on.viewer.resumable, 'on a plane that knows them, the studio and the player each get a key');
+        on.results.forEach(({ signal, broadcast: b, studio, stranger }, n) => {
+            const seen = JSON.stringify(b);
+            assert.deepEqual(stranger.map((a) => a.ok), [false, false, false], `${signal}: a wrong key, no key or the studio's key on a viewer socket gets nothing`);
+            assert.ok(stranger.every((a) => a.consumers === undefined), `${signal}: and learns nothing`);
+            assert.deepEqual(b.answers, { studio: Array(n + 1).fill(true), player: Array(n + 1).fill(true) }, `${signal}: the studio and the player took their transports back: ${seen}`);
+            assert.ok(b.frames > 60 && b.gap <= 500, `${signal}: the player's decoded frames go on with no gap over 500 ms: ${seen}`);
+            assert.ok(b.sent > 60 && b.sentGap <= 500, `${signal}: the studio's frames go on with no gap over 500 ms: ${seen}`);
+            assert.equal(b.studio, 'connected', `${signal}: ${seen}`);
+            assert.deepEqual(b.studioStates.filter((st) => st !== 'connecting' && st !== 'connected'), [], `${signal}: the studio's connection never left 'connected'`);
+            assert.equal(b.player, 'connected', `${signal}: ${seen}`);
+            assert.equal(b.producerId, on.studio.producerId, `${signal}: the same producer`);
+            assert.equal(b.consumerId, on.viewer.consumerId, `${signal}: the same consumer`);
+            assert.deepEqual(studio, on.studioWas, `${signal}: the stream keeps its number, start time and one row, its producer and one viewer`);
+            console.log(`media-plane-restart: on, Live ${signal} + start: studio and player taken back, ${b.frames} frames, longest gap ${b.gap} ms (studio sent ${b.sent}, longest gap ${b.sentGap} ms); viewers ${studio.viewers}`);
+        });
         assert.equal(on.media.vods, 1, 'one VOD for the whole stream');
         assert.equal(on.media.stops, 1, 'the recording is finished once, when the stream ends');
         assert.equal(on.deleteWhep, 200, 'the viewer\'s DELETE reaches its session after the restarts');
@@ -367,6 +646,10 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8 }) {
         assert.ok(recording.gap > 500, `switch off: the recording stops, as today: ${JSON.stringify(recording)}`);
         assert.notEqual(report.pub, 'connected', `switch off: the publisher loses its connection, as today: ${JSON.stringify(report)}`);
         assert.equal(off.deleteWhip, 404, 'switch off: the restarted Live has no session for the publisher');
+        const [{ broadcast: offB }] = off.results;
+        assert.ok(!off.studio.resumable && !off.viewer.resumable, 'switch off: no key is given to the studio or the player');
+        assert.ok(offB.gap > 500, `switch off: the player's picture stops, as today: ${JSON.stringify(offB)}`);
+        assert.deepEqual(offB.answers, { studio: [], player: [] }, 'switch off: nothing is asked back');
         console.log(`media-plane-restart: off, Live SIGTERM + start: longest gap ${report.gap} ms, publisher ${report.pub} (today's behaviour)`);
     } finally {
         if (browser) await browser.close();

@@ -731,6 +731,10 @@ class BroadcastServer extends EventEmitter {
                     this._handleSfuProduce(ws, client, msg);   // floating-ok: the handler catches and reports its own errors (never rejects)
                 }
                 break;
+            case 'sfu-resume':
+                // A media plane kept this studio's send transport through a Live restart: it takes it back with its key.
+                if (client.role === 'broadcaster' && room.broadcaster === ws) this._handleSfuResume(ws, client, msg);
+                break;
             case 'sfu-stop-produce':
                 if (client.role === 'broadcaster') {
                     console.log(`[SFU Signaling] stream ${client.streamId}: stop-produce`);
@@ -774,6 +778,9 @@ class BroadcastServer extends EventEmitter {
                 break;
 
             // ── Viewer health (plan L23): telemetry, keyframe asks, transport restarts ──
+            case 'sfu-viewer-resume':
+                if (client.role === 'viewer') this._handleSfuViewerResume(ws, client, msg);
+                break;
             case 'sfu-viewer-telemetry':
                 if (client.role === 'viewer') this._handleSfuViewerTelemetry(ws, client, msg);
                 break;
@@ -1210,10 +1217,12 @@ class BroadcastServer extends EventEmitter {
     async _handleSfuCreateTransport(ws, client) {
         try {
             const roomId = `stream-${client.streamId}`;
-            const transport = await webrtcSFU.createTransport(roomId, `sfu-${client.peerId}`);
+            // On a media plane the transport outlives Live, and only this page's key takes it back (docs/media-plane.md).
+            const hold = webrtcSFU.holdTag('studio');
+            const transport = await webrtcSFU.createTransport(roomId, `sfu-${client.peerId}`, hold ? { appData: hold.appData } : {});
             const iceServers = this._getIceServers();
             console.log(`[Broadcast] SFU create transport for ${client.peerId} using ${iceServers.length} ICE server(s)`);
-            this.safeSend(ws, { type: 'sfu-transport-created', ...transport, iceServers });
+            this.safeSend(ws, { type: 'sfu-transport-created', ...transport, iceServers, ...(hold ? { resumeKey: hold.key } : {}) });
         } catch (err) {
             console.error('[Broadcast] SFU create-transport error:', err.message);
             this.safeSend(ws, { type: 'sfu-error', error: err.message });
@@ -1255,6 +1264,43 @@ class BroadcastServer extends EventEmitter {
             console.error('[Broadcast] SFU produce error:', err.message);
             this.safeSend(ws, { type: 'sfu-error', error: err.message });
         }
+    }
+
+    /**
+     * After a Live restart on a media plane, the studio's socket is new and its send transport and producers are still
+     * in the plane: with its key the page takes them back and goes on sending, with the same producers (no new produce,
+     * so viewers stay on them). Anything else is answered ok: false, and the page produces again as today.
+     */
+    _handleSfuResume(ws, client, msg) {
+        const roomId = `stream-${client.streamId}`;
+        const got = webrtcSFU.claimTransport(roomId, msg.transportId, msg.key, 'studio', `sfu-${client.peerId}`);
+        if (!got) return this.safeSend(ws, { type: 'sfu-resumed', ok: false });
+        console.log(`[Broadcast] stream ${client.streamId}: the studio took its send transport ${got.transport.id} back (${got.producers.length} producer(s))`);
+        this.safeSend(ws, { type: 'sfu-resumed', ok: true, transportId: got.transport.id, producers: got.producers.map((p) => ({ id: p.id, kind: p.kind })) });
+        this._notifyPendingWatchers(client.streamId);
+    }
+
+    /**
+     * The same for a viewer of the site's player: its receive transport and consumers become this socket's, so it is
+     * counted once, as before the restart, and its picture never stopped. Not held or not its key: ok: false, and the
+     * player watches again as today.
+     */
+    _handleSfuViewerResume(ws, client, msg) {
+        const roomId = `stream-${client.streamId}`;
+        const got = !client._sfuViewerTransportId && !client._sfuViewerCreating
+            && webrtcSFU.claimTransport(roomId, msg.transportId, msg.key, 'viewer', client.peerId);
+        if (!got) return this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: false });
+        const now = Date.now();
+        Object.assign(client, {
+            _sfuViewerTransportId: got.transport.id, _sfuViewerRoomId: roomId, _sfuViewerRoom: webrtcSFU.rooms.get(roomId),
+            _sfuViewerConsumerIds: got.consumers.map((c) => c.id), _sfuViewerHadConsumers: got.consumers.length > 0,
+            _sfuViewerEverConsumed: true, _sfuViewerReadyAt: now, _sfuViewerCreatedAt: now, _sfuViewerConnectedAt: now, _sfuCountObserved: undefined,
+        });
+        this._followViewerTransport(ws, client, got.transport);
+        for (const consumer of got.consumers) this._followViewerConsumer(ws, client, consumer);
+        this._viewerCountChanged(ws, client);
+        console.log(`[Broadcast] Viewer ${client.peerId} took its transport ${got.transport.id} back for stream ${client.streamId} (${got.consumers.length} consumer(s))`);
+        this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: true, transportId: got.transport.id, consumers: got.consumers.map((c) => c.id) });
     }
 
     /**
@@ -1667,7 +1713,8 @@ class BroadcastServer extends EventEmitter {
         client._sfuViewerCreating = pending;
 
         try {
-            const transport = await webrtcSFU.createTransport(roomId, client.peerId, { viewerCurrent: current });
+            const hold = webrtcSFU.holdTag('viewer');
+            const transport = await webrtcSFU.createTransport(roomId, client.peerId, { viewerCurrent: current, ...(hold ? { appData: hold.appData } : {}) });
             if (!transport) return;
             // A disconnect/restart can run between the SFU registering the object and this continuation.
             if (!current()) { transport.release(); return; }
@@ -1694,6 +1741,7 @@ class BroadcastServer extends EventEmitter {
                 iceCandidates: transport.iceCandidates,
                 dtlsParameters: transport.dtlsParameters,
                 iceServers,
+                ...(hold ? { resumeKey: hold.key } : {}),
             });
         } catch (err) {
             if (current()) throw err;

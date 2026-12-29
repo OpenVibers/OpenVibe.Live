@@ -7,6 +7,7 @@
  * Also provides PlainRtpTransport-based consumers for extracting RTP
  * from the SFU — used by the restream manager to pipe WebRTC → FFmpeg → RTMP.
  */
+const crypto = require('crypto');
 const EventEmitter = require('events');
 const config = require('../config');
 const { subscribeInboundMediaPayload } = require('./rtp-trace');
@@ -115,6 +116,7 @@ class WebRTCSFU extends EventEmitter {
      */
     async _adoptPlane(objects) {
         this.rooms.clear();
+        this._dropHeld();
         const byRouter = new Map(), byTransport = new Map(), recordings = [];
         for (const o of objects) {
             if (o._t === 'router') {
@@ -132,6 +134,7 @@ class WebRTCSFU extends EventEmitter {
                     recordings.push(carried);
                     continue;
                 }
+                if (room && o.appData.broadcast) { byTransport.set(o.id, { room, peerId: this._holdForClaim(room, o) }); continue; }
                 if (!room || !(o.appData.whip || o.appData.whep)) { o.close(); continue; }
                 room.transports.set(`${o.appData.peerId}-${o.id}`, o);
                 byTransport.set(o.id, { room, peerId: o.appData.peerId });
@@ -157,6 +160,88 @@ class WebRTCSFU extends EventEmitter {
         await require('./whip-handler').adoptPlaneSessions(this.rooms);
         require('./whep-handler').adoptPlaneSessions(this.rooms);
         await require('./recorder').adoptPlaneRecordings(recordings);
+    }
+
+    /**
+     * The site's player and the browser studio (/ws/broadcast) on a media plane that knows them (`can: ['broadcast']`):
+     * a transport made for one carries `appData.broadcast` (who it is for, and the hash of a random key given to that
+     * page alone). → { appData, key }, or null with the switch off or on an older plane (then nothing is tagged).
+     */
+    holdTag(role) {
+        if (!mediaPlane.enabled() || !this.worker || !Array.isArray(this.worker.can) || !this.worker.can.includes('broadcast')) return null;
+        const key = crypto.randomBytes(24).toString('base64url');
+        return { key, appData: { broadcast: { role, keyHash: crypto.createHash('sha256').update(key).digest('hex') } } };
+    }
+
+    /** At the attach: a tagged /ws/broadcast transport waits for its page under a peer id of its own; unclaimed, it closes. */
+    _holdForClaim(room, transport) {
+        const peerId = `${transport.appData.broadcast.role === 'studio' ? 'sfu-' : ''}held-${transport.id}`;
+        room.transports.set(`${peerId}-${transport.id}`, transport);
+        const limitMs = Math.max(1, Number(process.env.LIVE_MEDIA_PLANE_CLAIM_MS) || 30000);
+        const timer = setTimeout(() => {
+            if (this._held.get(transport.id)?.transport !== transport) return;
+            this._held.delete(transport.id);
+            if (room.transports.get(`${peerId}-${transport.id}`) === transport) room.transports.delete(`${peerId}-${transport.id}`);
+            if (transport.closed) return;   // gone already (its room closed, or the plane closed it)
+            console.log(`[WebRTC] media plane: ${transport.appData.broadcast.role} transport ${transport.id} not taken back in ${limitMs} ms, closed`);
+            const gone = [...room.producers.values()].filter((e) => e.transportId === transport.id).map((e) => e.producer);
+            transport.close();
+            // A studio that never came back: its viewers learn the source is gone (broadcast-server 'producer-removed').
+            for (const p of gone) { room.producers.delete(p.id); this.emit('producer-removed', { roomId: room.router.appData.roomId, producerId: p.id, kind: p.kind }); }
+        }, limitMs);
+        if (timer.unref) timer.unref();
+        this._held.set(transport.id, { room, roomId: room.router.appData.roomId, transport, peerId, timer });
+        return peerId;
+    }
+
+    _dropHeld() {
+        for (const { timer } of (this._held || new Map()).values()) clearTimeout(timer);
+        this._held = new Map();
+    }
+
+    /**
+     * The page that made a held transport takes it back after its socket reconnects: the same room, the same role and
+     * its key (never the id alone). It moves to the page's new peer id, with its producers or consumers.
+     * → { transport, producers, consumers }, or null (not held, already taken, closed, or not this page's).
+     */
+    claimTransport(roomId, transportId, key, role, peerId) {
+        const held = this._held && this._held.get(String(transportId || ''));
+        const tag = held && held.transport.appData.broadcast;
+        if (!held || held.roomId !== roomId || held.transport.closed || !tag || tag.role !== role || typeof key !== 'string' || !key) return null;
+        const want = Buffer.from(String(tag.keyHash || ''), 'hex');
+        const got = crypto.createHash('sha256').update(key).digest();
+        if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) return null;
+        clearTimeout(held.timer);
+        this._held.delete(held.transport.id);
+        const { room, transport } = held;
+        room.transports.delete(`${held.peerId}-${transport.id}`);
+        room.transports.set(`${peerId}-${transport.id}`, transport);
+        const on = (list) => [...list.values()].filter((e) => e.transportId === transport.id);
+        for (const e of [...on(room.producers), ...on(room.consumers)]) e.peerId = peerId;
+        // The next Live finds it under this page's peer id (a second restart).
+        if (typeof transport.tag === 'function') transport.tag({ peerId }).catch(() => { /* the plane went: nothing to carry on */ });
+        this._watchClaimed(room, roomId, transport, peerId);
+        return { transport, producers: on(room.producers).map((e) => e.producer), consumers: on(room.consumers).map((e) => e.consumer) };
+    }
+
+    /** What createTransport and consume watch on a transport they made, for one taken back. */
+    _watchClaimed(room, roomId, transport, peerId) {
+        transport.on('dtlsstatechange', (state) => { if (state === 'closed' || state === 'failed') transport.close(); });
+        if (peerId.startsWith('sfu-')) {
+            for (const entry of room.producers.values()) {
+                if (entry.transportId !== transport.id) continue;
+                entry.producer.on('transportclose', () => this.emit('producer-removed', { roomId, producerId: entry.producer.id, kind: entry.producer.kind }));
+            }
+            transport.on('icestatechange', (iceState) => {
+                if (iceState === 'connected' || iceState === 'completed') this.emit('sfu-ice-connected', { roomId, peerId, transportId: transport.id });
+                else if (iceState === 'disconnected' || iceState === 'failed') this.emit('sfu-ice-down', { roomId, peerId, transportId: transport.id, iceState });
+            });
+            return;
+        }
+        for (const entry of room.consumers.values()) {
+            if (entry.transportId !== transport.id) continue;
+            entry.consumer.on('producerclose', () => this.emit('consumer-closed', { roomId, consumerId: entry.consumer.id, peerId: entry.peerId, kind: entry.consumer.kind, reason: 'producerclose' }));
+        }
     }
 
     _newRoom(router) {

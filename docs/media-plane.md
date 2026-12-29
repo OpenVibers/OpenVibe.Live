@@ -19,7 +19,13 @@ WHEP, against both processes on one machine. Live is stopped (SIGTERM, like a de
 - the stream comes back as it was: live, publishing, one viewer, the same stream row (number, start time, one row for
   the slot), and both DELETEs still reach their sessions;
 - the recording goes on (step 2): the test's Media gets the recording's RTP with the longest gap 65 to 91 ms over five runs (the
-  limit is 500 ms), in the one VOD it started in, and the recording is finished once, at the publisher's DELETE.
+  limit is 500 ms), in the one VOD it started in, and the recording is finished once, at the publisher's DELETE;
+- the browser studio and the site's player go on (step 4): a studio page sends a canvas over `/ws/broadcast` and a
+  player page watches it, both with Live's own mediasoup-client. After the restart each takes its transport back with
+  its key. The player's decoded frames and the studio's sent frames have no gap over 500 ms, the studio's connection
+  never leaves `connected`, the producer and the consumer are the same, the viewer count is still 1, and the stream
+  keeps its number, its start time and its one row. Before the pages come back, another socket asks for their
+  transports with a wrong key, with no key, and with the studio's key on a viewer socket: it gets nothing each time.
 
 With the switch off, the same run shows today's behaviour: the picture and the recording stop for 7 to 14 s and the
 publisher loses its session. The same file checks the recorder without processes: on a plane from before step 2 it
@@ -35,8 +41,8 @@ All of it is inside the Live process:
 | mediasoup worker, one router per stream (`stream-<id>`) | `webrtc-sfu.js` (`worker`, `rooms`) | yes: the worker is Live's child process |
 | WHIP ingest: its WebRTC transport, its producers, the session (resource id, stream, ticket) | `whip-handler.js` `sessions` + the room | yes |
 | WHEP viewers: a transport and consumers per viewer | `whep-handler.js` `sessions` + the room | yes |
-| Site viewers (`/ws/broadcast`): recv transports and consumers | `broadcast-server.js` + the room | yes (the WebSocket too) |
-| Browser studio: send transport and producers | `broadcast-server.js` + the room | yes (the WebSocket too) |
+| Site viewers (`/ws/broadcast`): recv transports and consumers | `broadcast-server.js` + the room | yes (the WebSocket too); on the plane, no since step 4 |
+| Browser studio: send transport and producers | `broadcast-server.js` + the room | yes (the WebSocket too); on the plane, no since step 4 |
 | Recording: PlainRTP consumers sending to Media's ffmpeg on 127.0.0.1:12000-12199 | `recorder.js` `activeRecordings` | yes: Media's ffmpeg gets nothing, so the recording has a seam |
 | Restreams: an ffmpeg child per destination, fed by PlainRTP consumers | `restream-manager.js` | yes: the children are in Live's cgroup |
 | Live thumbnails, AI frames, speech capture: short PlainRTP or direct consumers | `stills-to-media.js`, `ai/stream-audio.js` | yes |
@@ -88,8 +94,10 @@ of the plane. The only additions:
   - The methods are `make` (router, WebRTC or plain RTP transport, producer, consumer), `call` (an allowlist per
     object kind: nothing else on a mediasoup object can be reached), `tag` (add to an object's `appData`) and
     `state` (every object, parents first).
-  - The hello's answer says what the plane carries beyond WHIP and WHEP: `can: ['plain']` since step 2. A plane
-    without it is a step-1 plane, and Live asks it for no plain transport.
+  - The hello's answer says what the plane carries beyond WHIP and WHEP: `can: ['plain']` since step 2,
+    `can: ['plain', 'broadcast']` since step 4. A plane without `plain` is a step-1 plane, and Live asks it for no plain
+    transport. A plane without `broadcast` gets no tagged `/ws/broadcast` transport: the studio and the player
+    reconnect as today.
 - **One Live at a time.** A newer hello takes over and closes the older connection. During a restart that is the
   new Live taking over from the one draining. Events go to the attached Live only. While none is attached they are
   not kept: `state` says where everything stands.
@@ -103,9 +111,8 @@ WHEP viewers, so nobody notices. The new Live boots:
 1. It refreshes the heartbeats.
 2. It attaches.
 3. It asks `state` and rebuilds each room from its router's `roomId`.
-4. It keeps the WHIP and WHEP transports and the recorder's plain transports, and closes every other one.
-   Browser-studio and `/ws/broadcast` transports lost their signalling socket with the old process, which is
-   today's behaviour for them; see the next steps.
+4. It keeps the WHIP and WHEP transports, the recorder's plain transports and the tagged `/ws/broadcast` transports
+   of the browser studio and the site's player (step 4, below), and closes every other one.
 5. It rebuilds the WHIP and WHEP sessions. Each WHIP session is watched again, ICE grace included (a transport that
    is `disconnected` gets its 15 s again), and its heartbeat restarts.
 6. It rebuilds the recordings (`recorder.adoptPlaneRecordings`), so the boot's reconcile finds the stream recording
@@ -186,6 +193,36 @@ RTP trace event ever left the plane. The recorder needs those events to know tha
 Still missing with the switch on, until the next steps: restreams, live thumbnails, AI frames and speech capture.
 They ask for plain or direct consumers that Live does not tag, so they close at a Live restart, as today.
 
+## The site's player and the browser studio (step 4)
+
+Both talk to Live over `/ws/broadcast`, a WebSocket into Live that closes with it. Their media does not: it goes to
+the plane. So the transports stay, and each page takes its own back after its socket reconnects.
+
+- **The tag.** With the switch on and a plane that says `broadcast`, the viewer's receive transport and the studio's
+  send transport get `appData.broadcast`: the role (`viewer` or `studio`) and the SHA-256 of a random key
+  (`webrtc-sfu.js` `holdTag`). The key goes to that page alone, in `sfu-viewer-transport-created` or
+  `sfu-transport-created` (`resumeKey`). The plane keeps only the hash.
+- **At the next Live's attach** each tagged transport, with its consumers or producers, waits under a peer id of its
+  own (`_holdForClaim`). One nobody takes back in `LIVE_MEDIA_PLANE_CLAIM_MS` (30 s by default) is closed: a viewer who
+  left during the restart, or a studio that closed. For a studio that is also "the source is gone" for its viewers.
+- **The take-back.** On the new socket's `welcome`, a player whose transport is still `connected` sends
+  `sfu-viewer-resume {transportId, key}`, and the studio sends `sfu-resume {transportId, key}`
+  (`stream-player.js` `_takeBackSfuViewer`, `broadcast.js` `_sfuTakeBackOnReconnect`). Live gives the transport back
+  only for the same stream, the same role and the right key (`claimTransport`, compared in constant time), and only
+  once. It moves to the new socket's peer id, here and in the plane's tag, so a second restart works the same.
+- **The answer** is `sfu-viewer-resumed` or `sfu-resumed`, `{ ok }`. With `ok: true` nothing is made again: the picture
+  never stops, no spinner shows, the player keeps its consumer and is counted once, and the studio keeps its
+  producers (viewers stay on them). With `ok: false` (the plane no longer holds it, the key is wrong, the switch is
+  off) the answer says nothing more, and the page does what it does today: the player watches again, the studio
+  produces again.
+- **The stream** is a row in the database and was never touched: same number, same start time, no new row, so no
+  second live line in chat and no second go-live notice. The grace that ends a stream without a publisher runs in
+  Live only while a studio socket is gone from a running Live; the new Live starts none for a studio that comes back,
+  the boot refreshes the heartbeats, and the studio's producers, still sending in the plane, count as a live feed.
+
+With the switch off, or on an older plane, no transport is tagged, no key goes to a page, the pages never ask, and
+everything is as before: the transports die with Live and both pages build new ones.
+
 ## What the server needs for each step
 
 | Step | What the server needs | Turn it on | Turn it off |
@@ -193,7 +230,7 @@ They ask for plain or direct consumers that Live does not tag, so they close at 
 | 1. WHIP and WHEP | The plane's unit and Live's drop-in, the env lines, the pinned release (below) | `LIVE_MEDIA_PLANE=1`, Live restarted when nobody is live | Remove the line, Live restarted when nobody is live |
 | 2. The recorder | Nothing new: the plane binds no new port and only sends to 127.0.0.1:12000-12199, where Media listens. The pinned plane must be a release with step 2 (`can: ['plain']` in its journal line `Live attached`), so the plane is moved to it when nobody streams (Upgrading the plane itself) | On with step 1, once the plane runs a step-2 release | As step 1. A plane left on a step-1 release keeps the recorder off |
 | 3. Restreams | Not built yet | | |
-| 4. Site player and studio | Not built yet | | |
+| 4. Site player and studio | Nothing new on the network. The pinned plane must be a release with step 4 (`can: ['plain', 'broadcast']` in its journal line `Live attached`), moved to when nobody streams (Upgrading the plane itself). Optional: `LIVE_MEDIA_PLANE_CLAIM_MS` | On with step 1, once the plane runs a step-4 release | As step 1. A plane left on an older release tags nothing |
 | 5. Thumbnails, AI frames, speech | Not built yet | | |
 
 ## Setting it up on the server
@@ -288,9 +325,9 @@ journal says `media plane attached`.
 2. **Done: the recorder in the plane**, so the VOD has no seam and there is no second VOD (above).
 3. **Restreams in the plane**, so Twitch, YouTube, Kick and RobotStreamer stay up: the plane starts and holds their
    ffmpeg (and the RobotStreamer passthrough), and Live re-attaches to them after its start.
-4. **The site's own player and the browser studio.** `/ws/broadcast` is a socket into Live and goes with it. Its
-   transports can stay in the plane (tag them, keep them at the attach), and after the reconnect the player can take
-   its existing consumer back instead of building a new one. Then the restart notice can say "reconnect quietly".
+4. **Done: the site's own player and the browser studio** (above). Next for it: the studio's restart notice can say
+   "reconnect quietly" when its transport was taken back, and the picture-in-picture, agent and camera-overlay
+   players (`stream-pip.js`, `agent-player.js`, `broadcast-cam-pip.js`) can ask theirs back the same way.
 5. **Live thumbnails, AI frames and speech capture** on plane consumers.
 6. **`ovhost`**: the plane unit and drop-in, the pinned release kept from pruning, and
    `ovhost restart live-media --wait-idle`. Then the 45-minute stopgap can go for streams the plane carries.

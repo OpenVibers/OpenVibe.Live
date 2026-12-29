@@ -5,6 +5,9 @@
  * them, its recorder (against the test's Media at MEDIA_URL), the boot's heartbeat refresh, SFU init and recording
  * reconcile, and the shutdown's recorder.stopAll() and webrtcSFU.closeAll() on SIGTERM. The test stops and starts it
  * the way a deploy restarts Live. SEED=<n> first makes user n and a public agent stream and prints it.
+ * Step 4: /ws/broadcast (broadcast-server.js, upgraded as server/index.js does) for the browser studio and the site's
+ * player, and SEED also makes user n+100 a live browser-studio stream and a `stream` API token to go live with. On
+ * SIGTERM the restart notice and broadcastServer.close() come first, as in server/index.js.
  */
 process.env.NODE_ENV = 'test';
 const express = require('express');
@@ -15,8 +18,12 @@ const whip = require('../../server/streaming/whip-handler');
 const whep = require('../../server/streaming/whep-handler');
 const recorder = require('../../server/streaming/recorder');
 const service = require('../../server/agent-streams/service');
+const broadcast = require('../../server/streaming/broadcast-server');
 
 require('../../server/streaming/calls-authority').removeStreamChannel = async () => {};
+// The studio's stream (users n+100) records nothing here: the recorder's check is the WHIP stream's, with one VOD.
+const recordingMode = db.resolveStreamRecordingMode;
+db.resolveStreamRecordingMode = async (stream) => (stream && Number(stream.user_id) > 100 ? 'none' : recordingMode(stream));
 
 async function seed(n) {
     const raw = db.getDb();
@@ -30,7 +37,12 @@ async function seed(n) {
         task: { source: 'node', ref: `plane-${n}`, title: 'Canvas' }, visibility: 'public',
     });
     const ticket = await require('../../server/agent-streams/tickets').issuePublish(agent.managed_stream_id);
-    return { agentId: agent.public_id, ticket: ticket.ticket };
+    const studioUser = n + 100;
+    await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role)
+        OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 'x', 'streamer')`).run(studioUser, `studio-${username}`, `studio-${username}`, `studio-${username}@example.invalid`);
+    const studio = await db.createStream({ user_id: studioUser, title: 'Studio fixture', protocol: 'webrtc' });
+    const token = await db.createApiToken(studioUser, 'Studio fixture', ['stream'], null);
+    return { agentId: agent.public_id, ticket: ticket.ticket, studio: { streamId: Number(studio.lastInsertRowid), userId: studioUser, token: token.token } };
 }
 
 async function main() {
@@ -60,14 +72,31 @@ async function main() {
         });
     });
 
+    // The browser studio's stream and its watchers: the row, the producers in its room and the viewer count.
+    app.get('/fixture/studio/:id', async (req, res) => {
+        const id = Number(req.params.id);
+        const row = await db.getStreamById(id);
+        res.json({
+            live: !!(row && row.is_live), id: row && row.id, startedAt: row && String(row.started_at),
+            rows: Number((await db.get('SELECT COUNT(*) AS n FROM streams WHERE user_id = ?', [row.user_id])).n),
+            producers: sfu.getProducers(`stream-${id}`).map((p) => p.id).sort(), viewers: broadcast.getViewerCount(id),
+            broadcaster: broadcast.isBroadcasterConnected(id),
+        });
+    });
+
     const server = http.createServer(app);
+    broadcast.init(server);
+    server.on('upgrade', (req, socket, head) => { if (!broadcast.handleUpgrade(req, socket, head)) socket.destroy(); });
     await new Promise((resolve) => server.listen(Number(process.env.PORT), '127.0.0.1', resolve));
     for (let i = 0; i < 100 && !sfu.ready; i++) await new Promise((r) => setTimeout(r, 50));
     await recorder.reconcileLiveRecordings();   // server/index.js runs it 20 s after the boot: a stream not recording gets a part
     console.log(`FIXTURE ${JSON.stringify({ ready: sfu.ready, seeded })}`);
 
     process.once('SIGTERM', async () => {
+        try { broadcast.announceRestart({ reconnectInMs: 500 }); } catch { /* as server/index.js */ }
+        await new Promise((r) => setTimeout(r, 300));
         try { recorder.stopAll(); } catch { /* as server/index.js */ }
+        try { broadcast.close(); } catch { /* as server/index.js */ }
         try { sfu.closeAll(); } catch { /* as server/index.js */ }
         server.closeAllConnections();
         server.close();

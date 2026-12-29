@@ -19,8 +19,9 @@ const { PROTOCOL, planeSocket, planeSecret } = require('./client');
 
 const FIELDS = ['kind', 'type', 'paused', 'producerId', 'rtpParameters', 'rtpCapabilities',
     'iceParameters', 'iceCandidates', 'iceState', 'dtlsParameters', 'dtlsState', 'tuple', 'rtcpTuple', 'appData'];
-// What this plane carries beyond WHIP and WHEP (step 2: the recorder's plain RTP transports). Live asks for no more.
-const CAN = ['plain'];
+// What this plane carries beyond WHIP and WHEP (step 2: the recorder's plain RTP transports; step 4: the site's player
+// and the browser studio, whose transports Live tags and takes back after its start). Live asks for no more.
+const CAN = ['plain', 'broadcast'];
 // What Live may ask of each kind of object (nothing else is reachable from the socket).
 const CALLS = {
     router: ['close'],

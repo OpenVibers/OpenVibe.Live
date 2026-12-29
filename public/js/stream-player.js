@@ -1637,6 +1637,17 @@ async function initWebRTC(stream, options = {}) {
         let _rewatchCount = 0;
         const MAX_REWATCH_ATTEMPTS = 12;
 
+        // A new socket after the old one closed (a Live restart on a media plane, docs/media-plane.md): a transport that is
+        // still up is asked back with its key instead of building a new one, so the picture never stops and this viewer is
+        // counted once. Nothing is asked for a transport that is down: that one watches again as before.
+        const _takeBackSfuViewer = () => {
+            const held = player && player._sfuResume;
+            const transport = player && player._sfuRecvTransport;
+            if (!held || held.ws === player.ws || !transport || transport.id !== held.transportId || transport.connectionState !== 'connected') return false;
+            held.ws = player.ws;
+            return sendPlayerSignal({ type: 'sfu-viewer-resume', transportId: held.transportId, key: held.key });
+        };
+
         // Start a timer when 'watch' is sent — if the server never acknowledges it with a
         // queue/source/transport response, re-request the watch session.
         const startWatchOfferTimeout = () => {
@@ -1816,6 +1827,21 @@ async function initWebRTC(stream, options = {}) {
                             _watchOnWelcome = false;
                             if (_viewerRewatchTimer && !_watchedJustNow(2000)) scheduleViewerRewatch(0);
                         }
+                        _takeBackSfuViewer();
+                        break;
+                    case 'sfu-viewer-resumed':
+                        // The answer to the take-back: kept, the picture never stopped; not kept, watch again as today.
+                        if (!player?._sfuResume) break;
+                        if (msg.ok) {
+                            console.log('[Player] The server restarted and gave this viewer its transport back');
+                            break;
+                        }
+                        console.log('[Player] The server no longer holds this viewer\'s transport — watching again');
+                        player._sfuResume = null;
+                        player.watchSent = false;
+                        sendPlayerSignal({ type: 'watch' });
+                        player.watchSent = true;
+                        startWatchOfferTimeout();
                         break;
                     case 'broadcaster-ready':
                         // Broadcaster connected/reconnected — request to watch
@@ -2197,6 +2223,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         });
         setupStep = 'transport';
         const transportParams = await transportReq;
+        // On a media plane this transport outlives a Live restart, and this key (this page's alone) takes it back.
+        player._sfuResume = transportParams.resumeKey ? { transportId: transportParams.id, key: transportParams.resumeKey, ws } : null;
 
         // Step 4: Create the local RecvTransport
         let iceServers = sanitizeIceServers(transportParams.iceServers);

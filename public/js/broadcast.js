@@ -5636,14 +5636,44 @@ function _bcSignalingOpened(ss, ws, streamId) {
         if (_bcGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _bcGap); } else _bcHealthObserve(ss);
     } catch { /* optional */ }
     try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
-    // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
-    // so any old producers are invalid and would cause "already-producing" false positives.
+    // A media plane kept the send transport through a Live restart (docs/media-plane.md): take it back and go on
+    // sending on the same producers. Otherwise the server's SFU room is fresh after a reconnect, so the old producers
+    // are invalid and would cause "already-producing" false positives: clear them and produce again.
+    if (_sfuTakeBackOnReconnect(streamId, ss)) {
+        if (broadcastState.activeStreamId === streamId) updateBroadcastStatusFromConnections(streamId);
+        return true;
+    }
     if (_sfuProduceStates.has(streamId)) {
         console.log('[SFU Produce] Clearing stale produce state on signaling reconnect for stream', streamId);
         _cleanupSfuProduce(streamId);
     }
     _ensureSfuBroadcastReady(streamId, 'signaling-open');
     if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('checking');
+    return true;
+}
+
+/**
+ * The new socket asks for the send transport back with the key the server gave this page for it. → whether it asked
+ * (a live transport and a key); a refusal, or no answer in 5 s, clears it and produces again, as any reconnect does.
+ */
+function _sfuTakeBackOnReconnect(streamId, ss) {
+    const state = _sfuProduceStates.get(streamId);
+    if (!state || !state.resume || !_sfuStateProducing(streamId, state) || state.transport?.connectionState !== 'connected') return false;
+    const answer = _waitForSfuMessage(streamId, 'sfu-resumed', 5000);
+    if (!sendBroadcastSignal(ss, { type: 'sfu-resume', transportId: state.resume.transportId, key: state.resume.key })) {
+        answer.catch(() => {});
+        return false;
+    }
+    answer.catch(() => null).then((msg) => {
+        if (_sfuProduceStates.get(streamId) !== state) return;   // replaced meanwhile: that attempt is the current one
+        if (msg && msg.ok) {
+            console.log('[SFU Produce] The server restarted and gave the send transport back for stream', streamId);
+            return;
+        }
+        console.log('[SFU Produce] The server no longer holds the send transport — producing again for stream', streamId);
+        _cleanupSfuProduce(streamId);
+        _ensureSfuBroadcastReady(streamId, 'signaling-open');
+    });
     return true;
 }
 
@@ -5939,6 +5969,8 @@ async function _handleSfuProduceRequest(streamId) {
         _goLiveMarkOnce('sfu', streamId);
 
         const transportMsg = await transportWait;
+        // On a media plane the transport outlives a Live restart: this key (this page's alone) takes it back.
+        state.resume = transportMsg.resumeKey ? { transportId: transportMsg.id, key: transportMsg.resumeKey } : null;
 
         const transport = device.createSendTransport({
             id: transportMsg.id,
@@ -6440,6 +6472,7 @@ async function handleSignalingMessage(streamId, msg, sourceWs = null) {
         case 'sfu-transport-created':
         case 'sfu-transport-connected':
         case 'sfu-produced':
+        case 'sfu-resumed':
         case 'sfu-error':
             // These are handled by the SFU produce flow's promise-based handlers
             _resolveSfuMessage(streamId, msg);
