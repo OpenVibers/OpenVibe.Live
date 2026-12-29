@@ -64,3 +64,8 @@
     .pt-tab-page > .pt-preview-head { grid-column: 2; grid-row: 1; }
     .pt-tab-page > .pt-frame-wrap { grid-column: 2; grid-row: 2 / span 2; height: 470px; }
 }
+/* What a press does (rs-presses.js): the switch row and the wait above the rows, a choice under each button. */
+.pt-presses .ovk-set-row { display: flex; align-items: center; gap: 12px; min-height: var(--ovk-tap); cursor: pointer; }
+.pt-does { display: grid; gap: 8px; }
+.pt-does-extra:empty { display: none; }
+@media (min-width: 700px) { .pt-does { grid-template-columns: 1fr 1fr; } }

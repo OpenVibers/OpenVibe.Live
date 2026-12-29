@@ -7,6 +7,8 @@
  *        row (its index) or button ([row, button]) it came from in the GET, whose other fields (sound …) it keeps
  *   POST /managed/:id/elsewhere/:site/take-back  { field } → { changed, page }
  *   POST /managed/:id/elsewhere/:site/check      { field, value } → { problems }: the site's rules as you type (no call there)
+ *   GET  /managed/:id/elsewhere/robotstreamer/presses → { on, cooldown, commands: { <command>: { label, does, sound?, say? } } }
+ *   PUT  /managed/:id/elsewhere/robotstreamer/presses   the same → the same, or { error, problems } (400): what a press does
  *
  * A refusal answers { error, problems | refused, retry_after } with 400 (our check), 403 (not your slot), 409,
  * 422 (the site refused it), 429 (one save a minute) or 502. With LIVE_PAGES_ELSEWHERE off (the default) they
@@ -36,6 +38,11 @@ function answer(res, work) {
 }
 
 const who = (req) => ({ site: req.params.site, userId: req.user.id, slotId: req.params.id });
+
+// What a press on a RobotStreamer button does on the stream (server/integrations/rs-presses.js).
+const presses = require('../integrations/rs-presses');
+router.get('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(res, presses.read(req.user.id, req.params.id)));
+router.put('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(res, presses.save(req.user.id, req.params.id, req.body)));
 
 router.get('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => answer(res, pages.read(who(req))));
 
