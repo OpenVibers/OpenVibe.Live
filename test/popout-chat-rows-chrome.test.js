@@ -36,7 +36,7 @@ const first = () => [
     line(2, 'alex', 30, LONG),
     line(3, 'alex', 90, 'third line'),
     line(4, 'quinn', 100, 'hi alex', { hatFX: { hatChar: '\u{1F9E2}' } }),
-    line(5, 'quinn', 110, 'how is it going', { hatFX: { hatChar: '\u{1F9E2}' } }),
+    line(5, 'quinn', 110, 'how is it going', { hatFX: { hatChar: '\u{1F9E2}' }, particleFX: { chars: ['*'], cssClass: 'px-stars' } }),
     line(6, 'alex', 400, 'back after a while'),            // more than 3 minutes after Alex's last: a new head
     { type: 'chat', id: 7, user_id: null, username: '[RS] robofan', display_name: 'robofan', source_platform: 'robotstreamer', role: 'external', message: 'from the robot site', timestamp: at(410), stream_id: 100, channel_user_id: 7 },
     // A reply starts a run of its own (it names who it answers); the next line stands with it, with its spoiler and its card.
@@ -82,7 +82,7 @@ const FACTS = `(() => {
     return JSON.stringify({
         ids: [...box.querySelectorAll('.chat-msg[data-msg-id]')].map((n) => Number(n.dataset.msgId)),
         cont: [...box.querySelectorAll('.chat-msg[data-msg-id]')].filter((n) => n.classList.contains('is-cont')).map((n) => Number(n.dataset.msgId)),
-        before: [...box.querySelectorAll('.is-cont')].flatMap((n) => [...n.children].slice(0, [...n.children].findIndex((c) => c.matches('.chat-user'))).filter((c) => !c.matches('.chat-time-inline') && getComputedStyle(c).display !== 'none').map((c) => c.className)),
+        before: [...box.querySelectorAll('.is-cont')].flatMap((n) => [...n.querySelectorAll('.chat-avatar-wrap, .chat-badge, .chat-ai-badge, .chat-hat, .ov-hat, .chat-ws-badge')].filter((c) => !c.matches('.chat-time-inline') && getComputedStyle(c).display !== 'none').map((c) => c.className)),
         status: status.map((n) => n.textContent), statusLast: !status[0] || rows.at(-1) === status[0],
         notes: [...box.querySelectorAll('.chat-conn-note')].length + [...box.querySelectorAll('.chat-msg.system')].filter((n) => /Connected to chat|Chatting as|connection error/i.test(n.textContent)).length,
         dividers: [...box.querySelectorAll('.chat-divider')].map((n) => ({ text: n.textContent, h: n.getBoundingClientRect().height })),
