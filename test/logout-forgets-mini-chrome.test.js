@@ -53,6 +53,7 @@ const page = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewpor
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const base = 'http://127.0.0.1:' + server.address().port;
 
+    let lastMark = null;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'live-logout-mini-'));
     let browser;
     try {
@@ -79,6 +80,9 @@ const page = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewpor
                 sessionStorage.setItem('ov-keep', '1'); localStorage.setItem('ov_token', 'x'); true`);
             await passThrough();
             await new Promise((r) => setTimeout(r, 300));   // mini.js resumes on load: give it the time to draw
+            // Every sign-out tells this site's other open windows, also one that follows another: the mark is new each time.
+            const mark = await tab.evaluate(`localStorage.getItem('ov_live_session_epoch')`);
+            assert.ok(mark && mark !== lastMark, 'a new session mark ' + at); lastMark = mark;
             const after = await tab.evaluate(`({ mini: sessionStorage.getItem('ov-mini'), keep: sessionStorage.getItem('ov-keep'),
                 hint: localStorage.getItem('ov_sso_hint'), token: localStorage.getItem('ov_token'), drawn: !!document.querySelector('.ovmini'),
                 wide: document.documentElement.scrollWidth > innerWidth })`);

@@ -39,14 +39,19 @@ function runFfmpeg(args, killMs) {
 }
 
 // A one-shot chunk may be asked for by work that can be revoked while it waits (an AI viewers' look: Pause, Stop,
-// Kill, consent; Stream Memory switched off). Its gate { beforeCapture } is asked after every await and right before
-// a decode starts or an SFU consumer or OpenRestream tap is opened (12-21, review of #1612 on e5386dfa).
+// Kill, consent; Stream Memory switched off). Its gate { beforeCapture, signal } is asked after every await and right
+// before a decode starts or an SFU consumer or OpenRestream tap is opened (12-21, review of #1612 on e5386dfa); an
+// aborted signal closes it as well.
 async function mayCapture(gate) {
-    if (!gate || typeof gate.beforeCapture !== 'function') return true;
-    try { return await gate.beforeCapture() === true; } catch { return false; }
+    if (!gate) return true;
+    if (gate.signal?.aborted) return false;
+    try { if (typeof gate.beforeCapture === 'function' && await gate.beforeCapture() !== true) return false; }
+    catch { return false; }
+    return !gate.signal?.aborted;
 }
 
 async function captureRtmp(stream, seconds, gate = null) {
+    if (!await mayCapture(gate)) return null;
     const streamKey = await resolveStreamKey(stream);
     if (!streamKey) return null;
     if (!await mayCapture(gate)) return null;
@@ -61,7 +66,7 @@ async function captureRtmp(stream, seconds, gate = null) {
         '-vn', '-ac', '1', '-ar', '16000',
         '-f', 'wav', out,
     ], (seconds + 10) * 1000);
-    if (ok && fs.existsSync(out) && fs.statSync(out).size > 1024) return out;
+    if (ok && await mayCapture(gate) && fs.existsSync(out) && fs.statSync(out).size > 1024) return out;
     try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
     return null;
 }
@@ -201,7 +206,9 @@ const SDP_INPUT_ARGS = [
 const LOUDNORM = 'loudnorm=I=-16:TP=-1.5:LRA=11';
 
 async function captureWebrtc(stream, seconds, gate = null) {
+    if (!await mayCapture(gate)) return null;
     const ext = await _prepareOpenreSource(stream, gate).catch(() => null);
+    if (!await mayCapture(gate)) { try { if (ext && ext.cleanup) ext.cleanup(); } catch { /* */ } return null; }
     let src = ext;
     if (!ext) {
         const sfu = await _prepareWebrtcSource(stream, gate);
@@ -209,7 +216,7 @@ async function captureWebrtc(stream, seconds, gate = null) {
     }
     if (!src || !src.inputArgs) return null;
     const { cleanup } = src;
-    if (!await mayCapture(gate)) { cleanup(); return null; }
+    if (!await mayCapture(gate)) { try { cleanup(); } catch { /* */ } return null; }
     const out = tmpWav(stream.id);
 
     const ok = await runFfmpeg([
@@ -220,6 +227,10 @@ async function captureWebrtc(stream, seconds, gate = null) {
     ], (seconds + 12) * 1000);
 
     cleanup();
+    if (ok && !await mayCapture(gate)) {
+        try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
+        return null;
+    }
     const size = (ok && fs.existsSync(out)) ? fs.statSync(out).size : 0;
     if (size > 8000) { // >~0.25s of 16k mono; smaller = effectively empty
         // Size proves nothing: WAV is uncompressed, so 12s of pure SILENCE is the same
@@ -249,17 +260,22 @@ async function captureWebrtc(stream, seconds, gate = null) {
  * @returns {Promise<string|null>} wav path (caller unlinks) or null.
  */
 async function captureAudioChunk(stream, seconds = 12, gate = null) {
-    if (!stream || !await mayCapture(gate)) return null;
+    if (!stream) return null;
+    if (!await mayCapture(gate)) return null;
     const proto = String(stream.protocol || '').toLowerCase();
     try {
         // An OpenRestream stream (either protocol) is heard through OpenRestream (_prepareOpenreSource).
-        if (await require('../openre/mirror').ownsStream(stream.id).catch(() => false)) return await captureWebrtc(stream, seconds, gate);
+        if (await require('../openre/mirror').ownsStream(stream.id).catch(() => false)) {
+            if (!await mayCapture(gate)) return null;
+            return await captureWebrtc(stream, seconds, gate);
+        }
         if (proto === 'rtmp') {
             return await captureRtmp(stream, seconds, gate);
         }
         // webrtc/whip (and jsmpeg, which also flows through the SFU room) → try SFU first
         const viaSfu = await captureWebrtc(stream, seconds, gate);
         if (viaSfu) return viaSfu;
+        if (!await mayCapture(gate)) return null;
         // Fallback: some setups still expose an FLV mirror
         return await captureRtmp(stream, seconds, gate);
     } catch (err) {

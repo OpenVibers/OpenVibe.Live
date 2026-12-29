@@ -7,7 +7,7 @@
  * - sparkLoop is self-contained (no outside names), so the worker can run its source; run/size/stop drive it.
  * - The worker source is built from sparkLoop itself, so the two never drift apart.
  * - The page hands the canvas over (transferControlToOffscreen) and only posts run/size/stop; the hero off screen or the
- *   tab hidden stops the drawing either way.
+ *   tab hidden stops the drawing either way, and so does the hero resting while nobody is there (12-28: the last frame holds).
  *
  *   node test/home-sparks-worker.test.js
  */
@@ -45,5 +45,6 @@ assert.deepStrictEqual([ctx.canvas.width, ctx.canvas.height], [800, 500], 'a res
 assert.ok(src.includes('const sparkLoop = ${sparkLoop.toString()};'), 'the worker runs sparkLoop\'s own source');
 assert.ok(src.includes("canvas.transferControlToOffscreen()") && src.includes("worker.postMessage({ type: 'init', canvas: off, ...opts }, [off]);"), 'the page hands the canvas to the worker');
 assert.ok(src.includes("control = sparkLoop(canvas.getContext('2d'), opts,"), 'without OffscreenCanvas it draws here, as before');
-assert.ok(src.includes('const sync = () => control.run(!document.hidden && heroOnScreen);'), 'off screen or hidden: no drawing, either way');
+assert.ok(src.includes("const sync = () => control.run(!document.hidden && heroOnScreen && !hero.hasAttribute('data-fx-rest'));"), 'off screen, hidden or at rest: no drawing, either way');
+assert.ok(src.includes("hero.addEventListener('hfx-rest', sync);") && src.includes("hero.removeEventListener('hfx-rest', sync);"), 'the hero resting or waking draws again or stops (attachHeroRest)');
 console.log('home-sparks-worker: the sparks draw in a worker where they can, the same drawing on the page where not');

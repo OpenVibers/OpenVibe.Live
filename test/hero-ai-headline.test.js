@@ -108,8 +108,11 @@ function installFixture(scheme, documentId) {
         },
         delays: () => [...scheduled.values()].map(t => t.delay),
         intervals: () => [...rotations.values()].map(t => t.delay).sort((a, b) => a - b),
-        // Advance both tracks on one clock while leaving real browser animations intact.
-        advance(ms) {
+        // Advance both tracks on one clock while leaving real browser animations intact. The time passes with someone at the
+        // page, so a pointer moves first: left untouched for 8 s of real time the hero rests (home-rest.js) and turns no
+        // headline, and this test takes longer than that. { untouched: true } moves the clock without them.
+        advance(ms, { untouched = false } = {}) {
+            if (!untouched) window.dispatchEvent(new Event('pointermove'));
             const end = elapsed + ms;
             for (;;) {
                 const next = [...rotations.values()].sort((a, b) => a.due - b.due)[0];
@@ -350,7 +353,11 @@ const read = `(() => {
             assert.deepEqual([off.motion, off.pause, await page.evaluate('heroFixture.intervals()')], ['off', false, []]);
             await mode('reduced');
             assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [10400], 'Calm rotates at half pace');
-            await page.evaluate('heroFixture.advance(10400)');
+            // While the hero rests (data-fx-rest, nobody there) the turn waits; with someone back the next one swaps.
+            const resting = on => "document.querySelector('#page-home .hero').toggleAttribute('data-fx-rest', " + on + ')';
+            await page.evaluate(resting(true) + "; heroFixture.advance(10400, { untouched: true })");
+            await expect(true, 'a resting hero turns no headline', 'weekend astronomy clubs with handheld telescopes');
+            await page.evaluate(resting(false) + '; heroFixture.advance(10400)');
             await expect(true, 'Calm swaps without animation', 'wooden boat builders');
             assert.equal(await page.evaluate("document.getElementById('hero-rotate').getAnimations().length"), 0);
             // A previous release wrote the full hero response into this cache. It must not reveal

@@ -297,6 +297,9 @@
         "/js/home-tour.js"
       ]
     },
+    "homeRest": {
+      "js": ["/js/home-rest.js"]
+    },
     "tv": {
       "css": [
         "/css/tv.css"
@@ -318,6 +321,7 @@
       ],
       "js": [
         "/js/ov-guide.js",
+        "/js/restream-link-proof.js",
         "/js/guides-live.js"
       ],
       "stubs": [
@@ -490,6 +494,14 @@
     },
     "updates": {
       "fragment": "updates"
+    },
+    "channelList": {
+      "css": [
+        "/css/features/channel-list.css"
+      ],
+      "js": [
+        "/js/channel-list.js"
+      ]
     },
     "glossary": {
       "fragment": "glossary",
@@ -673,7 +685,13 @@
       ]
     },
     {
-      "path": "^/@",
+      "path": "^/@[A-Za-z0-9_]+\\?(?:[^#]*&)?section=(?:videos|clips|clips-taken|pastes)(?:[&#]|$)",
+      "features": [
+        "channelList"
+      ]
+    },
+    {
+      "path": "^/@(?![A-Za-z0-9_]+\\?(?:[^#]*&)?section=(?:videos|clips|clips-taken|pastes)(?:[&#]|$))",
       "features": [
         "channel"
       ],

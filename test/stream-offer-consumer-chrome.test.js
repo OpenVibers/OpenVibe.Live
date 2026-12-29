@@ -47,7 +47,8 @@ const files = {
     '/shared/items.css': 'node_modules/openvibe-shared/items.css',
 };
 const fakeWs = `
-window.__wsUrls = []; window.__ws = [];
+window.__wsUrls = []; window.__ws = []; window.__consumed = 0; window.__pendingConnect = 0;
+window.__releaseConsume = () => { window.__holdConsume = false; const held = window.__held || []; window.__held = []; held.forEach((f) => f()); };
 (function () {
     class FakeWS {
         constructor(url) {
@@ -78,6 +79,7 @@ window.__wsUrls = []; window.__ws = [];
         }
         send(raw) {
             const msg = JSON.parse(raw); this.sent.push(msg);
+            if (msg.type === 'sfu-viewer-connect-transport') window.__pendingConnect++;
             setTimeout(() => this._handle(msg), 5);
         }
         _handle(msg) {
@@ -87,8 +89,13 @@ window.__wsUrls = []; window.__ws = [];
                 return this._msg({ type: 'sfu-viewer-ready', rtpCapabilities: { codecs: [] }, producers: [{ id: 'v1', kind: 'video' }] });
             }
             if (msg.type === 'sfu-viewer-create-transport') return this._msg({ type: 'sfu-viewer-transport-created', id: 't1', iceParameters: {}, iceCandidates: [], dtlsParameters: {}, iceServers: [] });
-            if (msg.type === 'sfu-viewer-connect-transport') return this._msg({ type: 'sfu-viewer-transport-connected', transportId: 't1' });
-            if (msg.type === 'sfu-viewer-consume') return this._msg({ type: 'sfu-viewer-consumed', id: 'c-' + msg.producerId, producerId: msg.producerId, kind: 'video', rtpParameters: {} });
+            if (msg.type === 'sfu-viewer-connect-transport') { this._msg({ type: 'sfu-viewer-transport-connected', transportId: 't1' }); window.__pendingConnect--; return; }
+            if (msg.type === 'sfu-viewer-consume') {
+                const answer = () => this._msg({ type: 'sfu-viewer-consumed', id: 'c-' + msg.producerId, producerId: msg.producerId, kind: 'video', rtpParameters: {} });
+                // window.__holdConsume keeps the answer back (a set-up still under way), window.__releaseConsume() sends it.
+                if (window.__holdConsume) { window.__held = (window.__held || []).concat(answer); return; }
+                return answer();
+            }
         }
         close() {
             if (this.readyState === 3) return;
@@ -131,6 +138,7 @@ const fakeVendor = `export class Device {
                         for (const f of this.handlers.connectionstatechange || []) f('connected');
                     }, () => {});
                 }
+                window.__consumed++;
                 return { id, producerId, kind, track, rtpReceiver: {}, paused: false };
             },
         };
@@ -263,7 +271,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
                     const t = document.querySelector('.player-loader-title');
                     return { open: ws.length, watches: ws[0] ? ws[0].sent.filter((m) => m.type === 'watch').length : 0,
                         consumes: ws[0] ? ws[0].sent.filter((m) => m.type === 'sfu-viewer-consume').length : 0,
-                        playing: !!(v && v.srcObject && v.readyState >= 2 && !v.paused), title: t && t.textContent, urls: window.__wsUrls };
+                        playing: !!(v && v.srcObject && v.readyState >= 2 && !v.paused), title: t && t.textContent, urls: window.__wsUrls,
+                        consumed: window.__consumed, pendingConnect: window.__pendingConnect, same: !!(v && v.srcObject && v.srcObject === window.__srcAtEnd) };
                 })()`);
                 const until = async (pred, label, ms = 8000) => {
                     let s;
@@ -274,10 +283,18 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
                 assert.equal(s0.open, 1, 'one viewer connection');
                 assert.equal(s0.watches, 1);
                 await p.evaluate(`window.__ws.find((w) => !w.closed)._msg({ type: 'sfu-source-moved' })`);
-                const s1 = await until((s) => s.watches === 2 && s.consumes === 2 && s.playing, 'sfu-source-moved: watch and consume again');
+                const s1 = await until((s) => s.watches === 2 && s.consumes === 2 && s.consumed === 2 && s.playing, 'sfu-source-moved: watch and consume again');
                 assert.equal(s1.open, 1, 'the same socket carries the new consume');
-                await p.evaluate(`window.__ws.find((w) => !w.closed)._msg({ type: 'stream-ended' })`);
-                const s2 = await until((s) => s.title === 'Stream has ended', 'stream-ended shows the ended card');
+                // The source moves once more and the stream ends while that set-up still waits for its consume answer
+                // (CI, 12-28: the late answer said "Almost there" over the ended card and played again).
+                await p.evaluate(`window.__holdConsume = true; window.__ws.find((w) => !w.closed)._msg({ type: 'sfu-source-moved' })`);
+                await until((s) => s.watches === 3 && s.consumes === 3, 'sfu-source-moved again: a consume under way');
+                await p.evaluate(`window.__srcAtEnd = document.getElementById('video-element').srcObject; window.__ws.find((w) => !w.closed)._msg({ type: 'stream-ended' })`);
+                await until((s) => s.title === 'Stream has ended', 'stream-ended shows the ended card');
+                await p.evaluate(`window.__releaseConsume()`);
+                const s2 = await until((s) => s.consumed === 3 && s.pendingConnect === 0, 'the late consume answer arrives');
+                assert.equal(s2.title, 'Stream has ended', 'a set-up still under way does not cover the ended card');
+                assert.equal(s2.same, true, 'a set-up still under way does not play again after the end');
                 assert.deepEqual(s2.urls, ['wss://live.example/ws/broadcast?streamId=1601&role=viewer'], 'no other socket was opened');
                 assert.deepEqual(p.state.errors.filter((e) => !/favicon/.test(e.url || '')).map((e) => e.source + ': ' + e.text), [], 'the recovery runs cleanly');
             } finally { await p.close(); }

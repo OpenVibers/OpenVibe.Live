@@ -48,6 +48,8 @@ const path = require('path');
     const db = require('../server/db/database');
     await db.initDb();
     const raw = db.getDb();
+    require('../server/media-client').viewCounts = async () => ({});
+    require('../server/openre/destination-viewers').destinationsForSlot = async () => ({ destinations: [], complete: true });
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (950, 'aitest', 'AI Test', ?)`)
         .run('aitest'.padEnd(32, 'k'));
     await db.ensureChannel(950);
@@ -96,8 +98,9 @@ const path = require('path');
     app.use('/api/streams', require('../server/streaming/routes'));
     const server = http.createServer(app).listen(0);
     if (!server.listening) await new Promise((r) => server.once('listening', r));
-    const getJson = (p) => new Promise((resolve, reject) => {
-        http.get({ port: server.address().port, path: p }, (res) => {
+    const getJson = (p, token) => new Promise((resolve, reject) => {
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        http.get({ port: server.address().port, path: p, headers }, (res) => {
             let body = '';
             res.on('data', (c) => { body += c; });
             res.on('end', () => { try { resolve({ status: res.statusCode, body: JSON.parse(body), text: body }); } catch (e) { reject(new Error(`${p}: ${res.statusCode} ${body.slice(0, 200)}`)); } });
@@ -110,6 +113,27 @@ const path = require('path');
     assert.strictEqual(Number(listed.ai_viewer_count), 12, 'list carries ai_viewer_count');
     assert.strictEqual(Number(listed.total_viewer_count), 20, 'list total includes AI');
     assert.deepStrictEqual(listed.viewer_counts, { native: 5, external: 3, ai: 12, total: 20 }, 'list exposes native/external/ai/total');
+    assert.strictEqual(listed.viewer_count_complete, true, 'the list marks a verified total');
+    await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE
+        VALUES (951, 'aivisitor', 'AI Test Visitor', ?)`).run('visitor'.padEnd(32, 'k'));
+    for (const userId of [950, 951]) {
+        const { token } = await db.createApiToken(userId, 'Public stream count test', ['read']);
+        const signedIn = await getJson('/api/streams', token);
+        assert.strictEqual(signedIn.status, 200);
+        assert.deepStrictEqual(signedIn.body, list.body, 'broadcaster and visitor see the same public list');
+    }
+    const readDestinations = restream.getExternalViewerCountsForUser;
+    restream.getExternalViewerCountsForUser = async () => ({ ...await readDestinations(), complete: false });
+    try {
+        const partial = await getJson('/api/streams');
+        assert.strictEqual(partial.status, 200);
+        const stream = partial.body.streams.find((s) => Number(s.id) === 9500);
+        assert.strictEqual(stream.total_viewer_count, 20, 'existing cards still receive the known subtotal');
+        assert.strictEqual(stream.viewer_count_complete, false, 'the list flags an incomplete subtotal');
+    } finally {
+        restream.getExternalViewerCountsForUser = readDestinations;
+    }
+    assert.strictEqual((await getJson('/api/streams?tag=invalid%21tag')).status, 400, 'invalid request is still refused');
     const chan = await getJson('/api/streams/channel/aitest?pollOnly=1');
     assert.strictEqual(chan.status, 200, chan.text.slice(0, 300));
     const live = (chan.body.streams || []).find((s) => Number(s.id) === 9500);
@@ -1329,8 +1353,13 @@ const path = require('path');
         Object.assign(sw, { tickTimer: null, foldTimer: null, lastTickAt: 0, lastVolatileHash: null, lastChatId: 0, lastSeenMemoryId: null,
             nextTickAt: Date.now() + 60000, lastSkipLogAt: Date.now(), lastRealInputAt: Date.now(),
             intents: [{ kind: 'streamer', text: 'hello', soft: false, at: Date.now() }] });
-        sw.stream = { id: 9641, user_id: 950, is_live: 1, protocol: 'rtmp' };
-        db.getStreamById = async (id) => id === 9641 ? sw.stream : null;
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, started_at)
+            OVERRIDING SYSTEM VALUE VALUES (9641, 950, ?, 'Delayed Pause fixture', 'irl', 'rtmp', 1, ov_now())`).run(ch.id);
+        assert.ok(!await db.getCurrentPublishedBroadcast(9641), 'an unstarted fixture is not eligible before its media arrives');
+        assert.strictEqual(await db.noteStreamMedia(9641), true, 'RTMP media publishes the fixture');
+        sw.stream = await origGetStream(9641);
+        assert.strictEqual(Number((await db.getCurrentPublishedBroadcast(9641))?.id), 9641, 'the production publication query accepts the fixture');
+        db.getStreamById = origGetStream;
         engine.workers.set(9641, sw);
         const guard = engine._aiGuard(sw);
         assert.strictEqual(await guard(), true, 'guard passes while running');

@@ -146,6 +146,23 @@ function balancedBioDestination() {
  _chLinkText(host,raw);
  return {urls:[...host.querySelectorAll('a')].map(a=>a.href), unchanged:host.textContent===raw};
 }
+// The Manage menu gates the selection checkboxes in each section (a class the menu's toggle writes, no :has()).
+async function manageMenuGatesChecks(owner) {
+ await loadClipsTaken('fixture',{reset:true});setChannelClipMode('taken',false);clearInterval(_channelPastesTimer);
+ const facts={};
+ for(const id of ['ch-panel-videos','ch-panel-clips-taken','ch-panel-pastes']){
+  // One section shows at a time: its tab first.
+  if(id==='ch-panel-clips-taken'){switchChannelTab('clips');setChannelClipMode('taken',false);}else switchChannelTab(id.replace('ch-panel-',''));
+  const s=document.getElementById(id), menu=s.querySelector('.ch-owner-tools');
+  const shown=()=>[...s.querySelectorAll('.sel-card-check')].filter(e=>e.getClientRects().length).length;
+  const toggled=()=>new Promise(ok=>menu.addEventListener('toggle',ok,{once:true}));
+  const boxes=s.querySelectorAll('.sel-card-check').length, closed=shown();
+  let t=toggled();if(owner)menu.querySelector('summary').click();else menu.open=true;await t;const open=shown();
+  t=toggled();if(owner)menu.querySelector('summary').click();else menu.open=false;await t;const shut=shown();
+  facts[id]={boxes:boxes>0,menu:getComputedStyle(menu).display!=='none',closed,open:open===boxes,shut};
+ }
+ return facts;
+}
 (async()=>{
  await new Promise(ok=>server.listen(0,'127.0.0.1',ok));
  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ov-under-stream-')); const browser=await h.launch({tmpDir:tmp,args:localChromeArgs});
@@ -185,7 +202,7 @@ function balancedBioDestination() {
     if(kind==='rich'){
       await p.evaluate("switchChannelTab('clips',document.querySelector('[data-tab=clips]'),true)");await afterPaint(p);await shot(p,label+'-clips');
       const grid=await p.evaluate(`(()=>{const g=document.querySelector('#ch-clips-of-grid'), b=g.getBoundingClientRect(), cards=[...g.querySelectorAll('.stream-card')].map(e=>e.getBoundingClientRect());return {flow:getComputedStyle(g).gridAutoFlow,width:b.width,scroll:g.scrollWidth,client:g.clientWidth,rows:new Set(cards.map(x=>Math.round(x.top))).size,sizes:cards.map(x=>x.width),fit:cards.every(x=>x.left>=b.left-1&&x.right<=b.right+1),views:!!g.querySelector('.stream-card-viewers'),duration:!!g.querySelector('.stream-card-duration')};})()`);
-      if(!captureOnly){assert.ok(grid.views&&grid.duration,label+' common metric corners');assert.ok(await p.evaluate(`(()=>{const select=document.querySelector('#ch-clip-kind'),b=select.getBoundingClientRect(),r=select.parentElement.getBoundingClientRect();return b.width>=120 && b.height>=44 && b.left>=r.left && b.right<=r.right+1;})()`),'clip filter label fits its control');if(width>=768)assert.ok(grid.flow==='row'&&grid.fit&&grid.rows>=2&&grid.sizes.every(n=>n>=219&&n<=301),label+' wrapping wide grid '+JSON.stringify(grid));else assert.ok(grid.flow==='column'&&grid.scroll>grid.client,'phone uses snap rail '+JSON.stringify(grid));
+      if(!captureOnly){assert.ok(grid.views&&grid.duration,label+' common metric corners');assert.ok(await p.evaluate(`(()=>{const select=document.querySelector('#ch-clip-kind'),b=select.getBoundingClientRect(),r=select.parentElement.getBoundingClientRect();return b.width>=120 && b.height>=44 && b.left>=r.left && b.right<=r.right+1;})()`),'clip filter label fits its control');assert.ok(grid.flow==='row'&&grid.fit&&grid.rows>=2,label+' the cards run down the page '+JSON.stringify(grid));if(width>=768)assert.ok(grid.sizes.every(n=>n>=300),label+' big pictures '+JSON.stringify(grid));else assert.ok(grid.sizes.every(n=>Math.abs(n-grid.width)<=1),'a phone shows one card a row, its whole width '+JSON.stringify(grid));
        await p.evaluate("setChannelClipMode('taken')");await wait(p,"document.querySelectorAll('#ch-clips-grid .stream-card').length===3");assert.equal(await p.evaluate("document.querySelector('#ch-clips-from').hidden"),true);assert.equal(await p.evaluate("document.querySelector('#ch-panel-clips-taken').hidden"),false); await p.evaluate("setChannelClipMode('of')"); if(width===1280){await p.evaluate("document.querySelector('#ch-clips-of-grid .ch-rail-skeleton')?.scrollIntoView({block:'center'})");await wait(p,"document.querySelectorAll('#ch-clips-of-grid .stream-card').length===15");assert.equal(await p.evaluate("network.filter(u=>u.includes('clipsOfOffset=12')).length"),1,'one paging request, 15 cards');}
        await p.evaluate("document.querySelector('#ch-tabs [data-tab=clips]').focus()");await p.send('Input.dispatchKeyEvent',{type:'keyDown',key:'ArrowRight',code:'ArrowRight'});await p.send('Input.dispatchKeyEvent',{type:'keyUp',key:'ArrowRight',code:'ArrowRight'});assert.ok(await p.evaluate("document.activeElement.matches('#ch-tabs .ch-tab') && document.activeElement.dataset.tab!=='clips'"),'keyboard retains focus within tabs');}
     }
@@ -235,8 +252,17 @@ function balancedBioDestination() {
   if(!captureOnly)for(const theme of ['light','black','custom']){
    const p=await h.openPage(browser,await browser.newContext(),{width:1280,height:950});try{await p.goto(base+'/?kind=rich&owner&theme='+theme,{maxMs:6000});await wait(p,'window.fixtureReady===true');await afterPaint(p);await shot(p,'1280-owner-'+theme);assert.ok(await p.evaluate("!!document.querySelector('#ch-tab-about-edit') && !document.querySelector('#ch-btn-follow-about') && [...document.querySelectorAll('.ch-owner-tools')].some(b=>getComputedStyle(b).display!=='none')"),'owner edit/manage, never follow self');}finally{await p.close();}
   }
+  if(!captureOnly)for(const owner of [true,false]){
+   const p=await h.openPage(browser,await browser.newContext(),{width:1280,height:950});
+   try{
+    await p.goto(base+'/?kind=rich'+(owner?'&owner':''),{maxMs:6000});await wait(p,'window.fixtureReady===true');await afterPaint(p);
+    const facts=await p.evaluate('('+manageMenuGatesChecks.toString()+')('+owner+')');
+    const want={boxes:owner,menu:owner,closed:0,open:true,shut:0};
+    assert.deepEqual(facts,{'ch-panel-videos':want,'ch-panel-clips-taken':want,'ch-panel-pastes':want},'manage-menu-gates-checks: '+(owner?'owner':'visitor'));
+   }finally{await p.close();}
+  }
   if(!captureOnly)for(const zoom of [.8,1.25]){
-   const p=await h.openPage(browser,await browser.newContext(),{width:1716,height:1000});try{await p.goto(base+'/?kind=rich&narrow',{maxMs:6000});await wait(p,'window.fixtureReady===true');await p.evaluate(`document.documentElement.style.zoom='${zoom}'; switchChannelTab('clips',document.querySelector('[data-tab=clips]'),true)`);await afterPaint(p);await shot(p,'1716-chat-zoom-'+zoom);const info=await p.evaluate(`(()=>{const g=document.querySelector('#ch-clips-of-grid'),r=g.getBoundingClientRect(),cards=[...g.querySelectorAll('.stream-card')].map(e=>e.getBoundingClientRect());return {flow:getComputedStyle(g).gridAutoFlow,fit:cards.every(x=>x.left>=r.left-1&&x.right<=r.right+1),w:cards.map(x=>x.width/${zoom}),overflow:document.documentElement.scrollWidth-innerWidth};})()`);assert.ok(info.flow==='row'&&info.fit&&info.w.every(n=>n>=219&&n<=301),'chat width at '+zoom+' '+JSON.stringify(info));}finally{await p.close();}
+   const p=await h.openPage(browser,await browser.newContext(),{width:1716,height:1000});try{await p.goto(base+'/?kind=rich&narrow',{maxMs:6000});await wait(p,'window.fixtureReady===true');await p.evaluate(`document.documentElement.style.zoom='${zoom}'; switchChannelTab('clips',document.querySelector('[data-tab=clips]'),true)`);await afterPaint(p);await shot(p,'1716-chat-zoom-'+zoom);const info=await p.evaluate(`(()=>{const g=document.querySelector('#ch-clips-of-grid'),r=g.getBoundingClientRect(),cards=[...g.querySelectorAll('.stream-card')].map(e=>e.getBoundingClientRect());return {flow:getComputedStyle(g).gridAutoFlow,fit:cards.every(x=>x.left>=r.left-1&&x.right<=r.right+1),w:cards.map(x=>x.width/${zoom}),overflow:document.documentElement.scrollWidth-innerWidth};})()`);assert.ok(info.flow==='row'&&info.fit&&info.w.every(n=>n>=300),'chat width at '+zoom+' '+JSON.stringify(info));}finally{await p.close();}
   }
   console.log('channel-under-stream-chrome: actual channel body, local fixture, adaptive layouts and controls');
  }finally{await browser.close();server.close();fs.rmSync(tmp,{recursive:true,force:true});}

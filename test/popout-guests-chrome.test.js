@@ -56,6 +56,7 @@ const FACTS = `(() => {
         const centre = async (s) => JSON.parse(await p.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(s)}).getBoundingClientRect(); return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]); })()`));
         const click = async (s) => { const [x, y] = await centre(s); await mouse('mousePressed', x, y); await mouse('mouseReleased', x, y); await settle(); };
         const drag = async (s, tx, ty, { at = null, drop = true } = {}) => {
+            await settle();   // a handle that still moves is missed by the press (a slow machine, right after a double-click)
             const [x, y] = at || await centre(s);
             await mouse('mousePressed', x, y);
             for (let i = 1; i <= 6; i++) await mouse('mouseMoved', x + (tx - x) * i / 6, y + (ty - y) * i / 6);

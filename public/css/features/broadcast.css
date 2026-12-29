@@ -1962,7 +1962,10 @@ body .bc-restream-overlay {
     flex: none;
     padding: 12px 16px;
 }
-.bc-restream-sheet-header { border-bottom: 1px solid var(--border); }
+.bc-restream-sheet-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); }
+.bc-restream-close { display: grid; place-items: center; flex: none; width: 44px; height: 44px; margin: -6px -8px -6px 0; padding: 0; border: 0; border-radius: 12px;
+    background: transparent; color: var(--text-secondary); font-size: 1.15rem; cursor: pointer; }
+.bc-restream-close:hover { background: var(--bg-hover, rgb(127 127 127 / .16)); color: var(--text-primary); }
 .bc-restream-sheet-header h3 { margin: 0; }
 /* The dialog receives initial focus so its title is announced without drawing a ring. */
 .bc-restream-sheet:focus { outline: none; }
@@ -4464,3 +4467,6 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
     .bcs .bcs-top .bcs-live { gap: 5px; padding: 0 9px 0 8px; }
     .bcs .bcs-top .bcs-end { gap: 5px; padding: 0 10px; }
 }
+
+/* Restream sheet's account box (Retry, Sign in again, Disconnect): finger-sized on touch. */
+@media (pointer: coarse) { #ws-rs-connect .btn { min-height: 44px; } }

@@ -7,6 +7,7 @@
   *   - scroll reveal: section headers, cards and grids slide/fade in as they enter the viewport
  *   - count-up: hero stat numbers tick up from 0 when first painted
  *   - card tilt: stream cards tilt slightly toward the pointer
+ *   - rest: the hero holds still while nobody is there (home-rest.js, loaded after the first paint)
  * Everything is disabled with motion off (Calm plays it), paused when the tab is hidden, and the
  * canvas is skipped on a device short of memory or saving data — never because its screen is narrow.
  */
@@ -121,9 +122,10 @@ self.onmessage = (e) => {
             canvas.width = opts.w; canvas.height = opts.h;
             control = sparkLoop(canvas.getContext('2d'), opts, (f) => requestAnimationFrame(f), (i) => cancelAnimationFrame(i));
         }
-        // Drawn only while the tab is visible and the hero is on screen: scrolled past, it kept drawing every frame.
+        // Drawn only while the tab is visible, the hero is on screen and someone is there (home-rest.js): scrolled past, it
+        // kept drawing every frame. Resting, the sparks hold their last frame.
         let heroOnScreen = true;
-        const sync = () => control.run(!document.hidden && heroOnScreen);
+        const sync = () => control.run(!document.hidden && heroOnScreen && !hero.hasAttribute('data-fx-rest'));
         const resize = () => { const [w, h] = heroSize(); control.size(w, h); };
         const heroIo = 'IntersectionObserver' in window
             ? new IntersectionObserver((entries) => { heroOnScreen = entries[entries.length - 1].isIntersecting; sync(); })
@@ -131,8 +133,9 @@ self.onmessage = (e) => {
         if (heroIo) heroIo.observe(hero);
         window.addEventListener('resize', resize);
         document.addEventListener('visibilitychange', sync);
+        hero.addEventListener('hfx-rest', sync);
         sync();
-        sparksStop = () => { control.stop(); if (heroIo) heroIo.disconnect(); window.removeEventListener('resize', resize); document.removeEventListener('visibilitychange', sync); canvas.remove(); sparksStop = null; };
+        sparksStop = () => { control.stop(); if (heroIo) heroIo.disconnect(); window.removeEventListener('resize', resize); document.removeEventListener('visibilitychange', sync); hero.removeEventListener('hfx-rest', sync); canvas.remove(); sparksStop = null; };
     }
 
     // ── Cursor spotlight + magnetic buttons ─────────────────────
@@ -362,7 +365,9 @@ self.onmessage = (e) => {
     function boot() {
         attachHeroPointer();
         attachViewportAnimations(); attachCountUp(); attachTilt();
-        const apply = () => { if (onHome()) { startSparks(); attachReveal(); } else if (sparksStop) sparksStop(); };
+        // The hero's rest (home-rest.js) is loaded after the first paint, as a feature: it matters only after seconds untouched.
+        const rest = () => { if (window.ov && ov.load) ov.load('homeRest').then(() => { if (onHome() && window.ovHeroRest) ovHeroRest(); }, () => { /* the hero just keeps moving */ }); };
+        const apply = () => { if (onHome()) { rest(); startSparks(); attachReveal(); } else if (sparksStop) sparksStop(); };
         apply();
         const page = document.getElementById('page-home');
         if (page && 'MutationObserver' in window) new MutationObserver(apply).observe(page, { attributes: true, attributeFilter: ['class'] });

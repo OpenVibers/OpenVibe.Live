@@ -51,15 +51,15 @@ router.get('/history', requireAuth, async (req, res) => {
 // ── Watch Heartbeat (earn coins passively) ───────────────────
 router.post('/heartbeat', requireAuth, async (req, res) => {
     try {
-        const { streamId } = req.body;
-        if (!streamId) return res.status(400).json({ error: 'streamId required' });
+        const streamId = parseInt(req.body?.streamId, 10);
+        if (!Number.isSafeInteger(streamId) || streamId <= 0) return res.status(400).json({ error: 'streamId required' });
 
         const result = await openvibeCoins.awardWatch(req.user.id, streamId);
         if (result) {
             return res.json({ earned: result.coins, balance: result.total, streamerId: result.streamerId });
         }
         // No points earned this tick (not on a 5-min boundary) — return this channel's balance.
-        const streamerId = (await db.getStreamById(parseInt(streamId)))?.user_id || null;
+        const streamerId = (await db.getStreamById(streamId))?.user_id || null;
         res.json({ earned: 0, balance: streamerId ? await openvibeCoins.getBalance(req.user.id, streamerId) : 0, streamerId });
     } catch (err) {
         res.status(400).json({ error: err.message });

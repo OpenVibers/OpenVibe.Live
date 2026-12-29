@@ -763,6 +763,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 .stream-card-thumb img {
     position: absolute; inset: 0;
     width: 100%; height: 100%; object-fit: cover;
+    color: transparent;   /* Firefox writes the alt text over the placeholder until the picture is in (12-27); it is still read out */
     border-radius: var(--radius) var(--radius) 0 0;
 }
 .stream-card-live {
@@ -2032,6 +2033,8 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .video-container.always-show-controls .video-overlay { opacity: 1; }
 /* Keyboard focus inside the bar (Tab to Fullscreen, Jump to live, …) shows it, as a hover does; a mouse press's focus does not. */
 .video-container .video-overlay:has(:focus-visible), .video-container:fullscreen .video-overlay:has(:focus-visible) { opacity: 1; }
+/* and the LIVE dot breathes with it (features/channel.css: only while someone is at the player) */
+.video-container .video-overlay:has(:focus-visible) .dvr-live-btn:not(.dvr-behind) .live-dot::after { animation: vc-live-breathe 1.8s ease-in-out infinite; }
 
 /* ── Custom Themed Player Controls ──────────────────────────── */
 .video-controls {
@@ -2111,8 +2114,11 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 /* Viewers and uptime: plain stats on the bar, not coloured pills (owner, 2026-10-20: "this gui should be improved"). */
 .viewer-badge i, .uptime-badge i { color: rgba(255,255,255,0.65); }
 /* Muted by the browser's autoplay rule: the stream stays in view, a pill says so, and a tap anywhere on it brings the sound
-   in (stream-player.js showUnmuteOverlay; the same look as the shared player's "Tap for sound"). */
-.unmute-overlay { position: absolute; inset: 0; z-index: 20; cursor: pointer; background: transparent; -webkit-tap-highlight-color: transparent; }
+   in (stream-player.js showUnmuteOverlay; the same look as the shared player's "Tap for sound"). It lies under the player's
+   bar (.video-overlay, z-index 10) and its panels: over them, the first press on the seek bar, pause, quality or full
+   screen only turned the sound on, and nobody could hover the bar for a picture (12-28). A press on the bar still turns
+   the sound on too (stream-player.js listens on the whole page). */
+.unmute-overlay { position: absolute; inset: 0; z-index: 4; cursor: pointer; background: transparent; -webkit-tap-highlight-color: transparent; }
 .unmute-pill { position: absolute; left: 12px; top: 12px; display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px 8px 11px; border-radius: 999px; background: rgba(0,0,0,0.66); color: #fff; font: 650 13px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); box-shadow: 0 4px 18px rgba(0,0,0,0.35); animation: unmute-pop var(--ov-dur-3, .3s) var(--ov-ease-out, ease-out) both; }
 .unmute-overlay:hover .unmute-pill, .unmute-overlay:focus-visible .unmute-pill { background: var(--accent-strong, var(--accent, #3b82f6)); color: var(--on-accent-strong, #fff); }
 /* Muted by the person's own choice (stream-player.js showMutedHint): the same pill as a button, for six seconds. */
@@ -4918,7 +4924,11 @@ button.uai-tl-more { background: none; border: none; cursor: pointer; padding: 0
 html[data-ov-motion="off"] .chat-stream-badge.is-reading { max-width: none; white-space: normal; }
 html[data-ov-motion="off"] .chat-stream-badge.is-reading .csb-t { animation: none; }
 .chat-stream-badge:hover { opacity: 1; cursor: pointer; }
-/* Cross-stream origin badge (message came from another of the streamer's slots) */
+/* Cross-stream origin badge (message came from another of the streamer's slots). Written on the first message of a run
+   from that stream; the rest carry the same thin edge (chat.js _chatOriginRuns; 12-27, the owner: "make it only show
+   badge for first message in that chat"). */
+.chat-msg-otherslot { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 40%, transparent); }
+.chat-msg-otherslot.is-origin-repeat .chat-origin-badge { display: none; }
 .chat-origin-badge {
     background: color-mix(in srgb, var(--accent) 30%, transparent);
     color: var(--accent);
@@ -9948,7 +9958,7 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
 .ov-conn-pill[data-state="offline"] .ov-conn-dot { background: var(--danger); }
 .ov-conn-pill[data-state="connected"] .ov-conn-dot { background: var(--success); }
 @keyframes ovConnPulse { 50% { transform: scale(0.55); opacity: 0.5; } }
-.chat-conn-status { font-style: italic; opacity: 0.85; }
+.chat-conn-status, .chat-stale-note { font-style: italic; opacity: 0.85; }
 .chat-conn-status[data-state="connected"] { color: var(--success-text, var(--success)); }
 html[data-ov-motion=off] .ov-conn-pill{transform: translate3d(-50%, 0, 0)}
 
@@ -9964,6 +9974,17 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
     background: var(--glass); border-bottom: 1px solid color-mix(in srgb, var(--text-primary, #fff) 6%, transparent);
     backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
     --ovnav-h: var(--navbar-h);
+}
+/* The server bar carries Shared's sticky first-paint style. Live already reserves navbar-h
+   in the page/hero layout, so that printed bar must be fixed too. The no-JS bar is a
+   separate visible fallback and stays in the normal flow. */
+#navbar-mount > .openvibe-navbar.navbar[data-ov-hydrate] {
+    position: fixed; top: 0; left: 0; right: 0; height: var(--navbar-h);
+}
+/* A real noscript nav must occupy its own space, not the home's negative-margin overlay.
+   With scripting on, noscript's contents are text rather than a nav element. */
+body.ov-nav-overlay > #navbar-mount:has(> noscript nav) {
+    height: auto; margin-bottom: 0 !important;
 }
 /* At the very top of any page (.ovnav-top from the shared navbar) the bar has no background, as on every other site, and
    the frosted bar comes back as you scroll (the owner, 2026-10-28: the effect "doesn't work on mobile"). Over the home
@@ -10068,14 +10089,24 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 .camera-paused-note ~ .camera-dark-note { top: auto; }
 @keyframes camDarkIn { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } }
 
-/* Common timeline cards, a consistent left edge and a reserved 44px row (64 with art). */
-.chat-msg.chat-event-compact.chat-ev { box-sizing:border-box; min-height:44px; height:44px; margin:2px 0; padding:3px 6px; border-radius:10px; gap:6px; }
-.chat-msg.chat-event-compact.chat-event-picture { height:64px; min-height:64px; }
-.chat-msg.chat-event-compact .chat-ev-pic { width:82px; max-width:30%; flex:none; }
+/* Common timeline cards: a consistent left edge, at least 44px (64 with art) and as tall as what is in them. A fixed 44px
+   cut the Rundown card, whose picture and time hung out of it (12-27, the owner: "wonky or bad spacing/padding"). */
+.chat-msg.chat-event-compact.chat-ev { box-sizing:border-box; min-height:44px; margin:4px 0; padding:5px 8px; border-radius:10px; gap:0 8px; }
+.chat-msg.chat-event-compact.chat-event-picture { min-height:64px; }
+/* In a wide chat (the popout on a whole screen, /chat) a card is a card, not a bar across the window (12-27). */
+.chat-msg.chat-event-compact.chat-ev, .chat-msg.chat-deploy, .chat-msg.chat-event-note { max-width:640px; }
+/* Who and when on the first line, the title under them. */
+.chat-msg.chat-event-compact:is(.chat-ev--rundown,.chat-ev--vod) .chat-ev-body { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:1px 8px; align-items:baseline; }
+.chat-msg.chat-event-compact:is(.chat-ev--rundown,.chat-ev--vod) .chat-ev-title { grid-column:1/-1; grid-row:2; }
+.chat-msg.chat-event-compact:is(.chat-ev--rundown,.chat-ev--vod) .chat-ev-sub { grid-column:2; grid-row:1; }
+/* The time stands at the right edge, so nothing is left for its dot to separate. */
+.chat-msg.chat-event-compact .chat-ev-what + .chat-ev-meta::before { content:none; }
+/* No max-width in %: the picture is a grid column of its own, so 30% of that column was 25 px (12-28). */
+.chat-msg.chat-event-compact .chat-ev-pic { width:82px; flex:none; }
 .chat-msg.chat-event-compact .chat-ev-line { flex-wrap:nowrap; }
 .chat-msg.chat-event-compact .chat-ev-line b { flex:0 1 auto; }
 .chat-msg.chat-event-compact .chat-ev-body { min-width:0; }
-.chat-msg.chat-event-compact .chat-ev-title { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.chat-msg.chat-event-compact .chat-ev-title { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; white-space:normal; overflow-wrap:anywhere; line-height:1.25; }
 .chat-msg.chat-event-compact .chat-ev-meta { margin-left:auto; }
 .chat-msg.chat-event-compact .chat-ev-sub { margin-left:auto; font-size:.7rem; }
 .chat-msg.chat-event-compact .chat-ev-cta,.chat-msg.chat-event-compact .chat-ev-replay { border:0; background:transparent; color:var(--text-secondary); padding:0 4px; }

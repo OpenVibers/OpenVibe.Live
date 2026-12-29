@@ -23,19 +23,28 @@ const asset = (src) => (src.endsWith('.css') ? `<link rel="stylesheet" href="${s
 const NOW = Date.now();
 const row = (id, message, extra) => ({ id, username: 'someone', message, message_type: 'chat', is_global: 1, timestamp: new Date(NOW - (600 - id) * 1000).toISOString(), ...extra });
 const PLAIN = 'everyone may read this line', HELD = 'automod held this hateful line', PANE = 'a held line in the Global page';
+// Chat gives a writer their own held line unmarked (it looks posted to them); their other lines are everyone's.
+const OWN = 'the writer\'s own held line', MINE = 'the writer\'s public line', LIVE = 'a line that came live';
+const writerRow = (id, message) => row(id, message, { user_id: 7, username: 'writer' });
 
 const app = [
-    "var currentUser = { id: 1, username: 'boss', display_name: 'Boss', role: 'admin' }, currentStreamData = null, dvrState = null;",
+    // ?as=writer: a viewer who wrote a held line; ?as=guest: nobody signed in. Otherwise an admin.
+    "var __as = new URLSearchParams(location.search).get('as');",
+    "var currentUser = __as === 'guest' ? null : __as === 'writer' ? { id: 7, username: 'writer', display_name: 'Writer', role: 'user' } : { id: 1, username: 'boss', display_name: 'Boss', role: 'admin' }, currentStreamData = null, dvrState = null;",
     "var ovDateText = (d, _x, opts) => d.toLocaleTimeString('en-US', opts);",
     "var esc = (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'})[c]);",
     // Live's api(): the token of the moment goes with the request; a test can hold the answer of a history read.
     "var api = async (p, opts) => { const t = localStorage.getItem('token'); const r = await fetch('/api' + p, { ...(opts || {}), headers: t ? { Authorization: 'Bearer ' + t } : {} });" +
-    " if (window.__gate && p.startsWith('/chat/global/history')) { window.__asked = true; await window.__gate; } if (!r.ok) throw new Error(p); return r.json(); };",
-    "localStorage.setItem('token', 'admin-token');",
+    " if (window.__gate && (p.startsWith('/chat/global/history') || p.startsWith('/chat/42/history'))) { window.__asked = true; await window.__gate; } if (!r.ok) throw new Error(p); return r.json(); };",
+    "if (__as === 'guest') localStorage.removeItem('token'); else localStorage.setItem('token', __as === 'writer' ? 'writer-token' : 'admin-token');",
+    // The cache's 2 s debounce, held for the test to run when it chooses (the clock moved on), and cleared as a real one is.
+    "window.__timers = null; const __st = window.setTimeout, __ct = window.clearTimeout;",
+    "window.setTimeout = (fn, ms, ...a) => { if (window.__timers && ms === 2000) { const id = 'held-' + Math.random(); window.__timers.push({ id, fn }); return id; } return __st(fn, ms, ...a); };",
+    "window.clearTimeout = (id) => { if (typeof id === 'string') { if (window.__timers) window.__timers = window.__timers.filter((t) => t.id !== id); return; } return __ct(id); };",
     "window.__w = []; const __cw = console.warn; console.warn = (...a) => { window.__w.push(a.map((x) => String(x && x.stack || x)).join(' ')); __cw(...a); };",
 ].join('\n');
 const page = '<!doctype html><html lang="en"><head><meta charset="utf-8"><script src="/fixture-app.js"></script></head><body>' +
-    '<div id="global-chat-messages"></div><div id="fcw-messages"></div>' +
+    '<section id="page-chat" class="active"><div id="global-chat-messages"></div></section><div id="fcw-messages"></div><div id="fullscreen-chat-messages"></div>' +
     [...feature.chatAiMark.css, ...feature.chatAiMark.js, '/css/chat-shared.css', '/js/chat-shared.js', '/js/chat-core.js', '/js/chat.js'].map(asset).join('') + '</body></html>';
 
 const json = (res, body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); };
@@ -56,10 +65,16 @@ const server = http.createServer((req, res) => {
         return res.end(fs.existsSync(file) ? fs.readFileSync(file) : '');
     }
     // Chat's Global history, as OpenVibe.Chat's held-lines.js answers it: the held line, marked, to an admin only.
-    if (p === '/api/chat/global/history') {
+    // A stream's history, as a rejoin's catch-up reads it: the held line to an admin only.
+    if (p === '/api/chat/42/history') {
         const admin = req.headers.authorization === 'Bearer admin-token';
+        return json(res, { messages: admin ? [row(511, PLAIN, { is_global: 0 }), row(512, HELD, { is_global: 0, held: { why: 'word' } })] : [row(511, PLAIN, { is_global: 0 })], events: [] });
+    }
+    if (p === '/api/chat/global/history') {
+        const admin = req.headers.authorization === 'Bearer admin-token', writer = req.headers.authorization === 'Bearer writer-token';
         if (u.searchParams.get('after_id')) return json(res, { messages: [], complete: true });
-        return json(res, { messages: admin ? [row(501, PLAIN), row(502, HELD, { held: { why: 'word' } })] : [row(501, PLAIN)] });
+        if (writer) return json(res, { messages: [row(501, PLAIN), writerRow(505, OWN), writerRow(506, MINE)] });
+        return json(res, { messages: admin ? [row(501, PLAIN), row(502, HELD, { held: { why: 'word' } })] : [row(501, PLAIN), writerRow(506, MINE)] });
     }
     return json(res, {});
 });
@@ -138,7 +153,149 @@ let browser;
             assert.ok(await p.evaluate(has('#fcw-messages .chat-msg.chat-msg-held', HELD)), 'the same account again keeps its list');
             await p.close();
         }
-        console.log('chat-held-signout-chrome: signed out, no list keeps a held line, a late answer of the admin\'s read is dropped, and the same account keeps its list');
+        const settled = "!_chatHydrating && document.querySelector('#global-chat-messages .chat-msg') !== null";
+        const anonCopy = "localStorage.getItem('ovchat:v1:anon:global') || ''";
+
+        // 4. The Global page's live copy of the room, written late: its debounce fires, link cards and an edit come, a
+        //    delete sweeps the copies, after the account changed and before its event (loadUser sets currentUser first;
+        //    the event follows), and the socket was already closed, so nothing was rebuilt.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base, { maxMs: 5000 });
+            await p.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            await waitFor(p, has('#global-chat-messages .chat-msg.chat-msg-held', HELD), 'the admin\'s Global page shows the held line');
+            assert.ok((await p.evaluate("localStorage.getItem('ovchat:v1:u1:global') || ''")).includes(HELD), 'the admin\'s own copy keeps it');
+            assert.strictEqual(await p.evaluate(`window.__timers = []; _chatCacheNoteLive(${JSON.stringify(row(504, LIVE))}); window.__timers.length`), 1, 'a live line waits on the debounce');
+            // This browser keeps a guest's copy of the room from before the admin signed in.
+            const before = { at: Date.now(), who: 'ovchat:v1:anon:', kind: 'global', scope: 'global', data: { messages: [row(501, PLAIN)] } };
+            const late = await p.evaluate(`(() => { localStorage.setItem('ovchat:v1:anon:global', ${JSON.stringify(JSON.stringify(before))});
+                localStorage.removeItem('token'); currentUser = null;
+                window.__timers.splice(0).forEach((t) => t.fn());
+                _chatCacheEmbeds(502, [{ url: 'https://example.com/' }]);
+                _chatCacheEdit(501, { message: 'edited', edited_at: new Date().toISOString() });
+                _chatCacheDrop(() => false);
+                const copy = ${anonCopy};
+                window.dispatchEvent(new CustomEvent('openvibe-auth-changed', { detail: { user: null, token: null } }));
+                return copy; })()`);
+            assert.ok(!late.includes(HELD), 'no late write keeps the admin\'s held line in the guest\'s copy');
+            await waitFor(p, settled, 'the Global page is the guest\'s again');
+            await waitFor(p, `!(${has('body', HELD)})`, 'nor is it on screen');
+            assert.ok(!(await p.evaluate(anonCopy)).includes(HELD), 'nor in the guest\'s copy once their own read is in');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
+        // 5. The admin's read of the Global page answers after they signed out. The page's chat runs (its socket is closed,
+        //    waiting to reconnect: no new one is built at the sign-out).
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base, { maxMs: 5000 });
+            await p.evaluate("_chatActive = true; window.__gate = new Promise((r) => { window.__let = r; }); window.__h = hydrateActiveChatHistory(null); true");
+            await waitFor(p, 'window.__asked === true', 'the admin\'s read was sent');
+            await p.evaluate(signOut);
+            await p.evaluate('window.__gate = null; window.__let(); window.__h.then(() => true)');
+            await waitFor(p, settled, 'the guest\'s read is in');
+            assert.ok(!await p.evaluate(has('body', HELD)), 'a late answer of the admin\'s read is not drawn for the guest');
+            assert.ok(!(await p.evaluate(anonCopy)).includes(HELD), 'nor kept in the guest\'s copy');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
+        // 6. A writer's own held line comes to them unmarked: signed out, it goes from the Global page at once, and the
+        //    page is the guest's (their public line back), with no reconnect to redraw it.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base + '?as=writer', { maxMs: 5000 });
+            await p.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            await waitFor(p, has('#global-chat-messages .chat-msg', OWN), 'the writer sees their own line');
+            assert.ok(!await p.evaluate(has('#global-chat-messages .chat-msg-held', OWN)), 'unmarked, as Chat gives it to them');
+            // The video's fullscreen chat drew it too (as addChatMessage does while that view is up).
+            await p.evaluate(`(() => { const r = document.createElement('div'); r.className = 'fullscreen-chat-msg'; r.textContent = ${JSON.stringify(OWN)}; document.getElementById('fullscreen-chat-messages').appendChild(r); return true; })()`);
+            assert.ok(!await p.evaluate(`(() => { ${signOut}; return ${has('body', OWN)}; })()`), 'signed out: the writer\'s held line is gone at once');
+            await waitFor(p, settled + ' && ' + has('#global-chat-messages .chat-msg', MINE), 'the Global page is the guest\'s again');
+            assert.ok(!await p.evaluate(has('body', OWN)), 'and does not come back');
+            assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg', PLAIN)), 'everyone\'s lines are there');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
+        // 6a. The floating window gets its copy of the Global page's history in an idle moment, after the page drew it.
+        //     Signed out before that moment came, the writer's rows (their held line among them) are not put in the
+        //     guest's floating list. (Idle moments are held here, to come when the test chooses: on a busy machine they
+        //     came after the sign-out, and step 6 saw the line come back in the floating list.)
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base + '?as=writer', { maxMs: 5000 });
+            await p.evaluate('window.__idle = []; window.requestIdleCallback = (fn) => { window.__idle.push(fn); return window.__idle.length; }; true');
+            const idleNow = "window.__idle.splice(0).forEach((fn) => fn({ didTimeout: false, timeRemaining: () => 50 }))";
+            await p.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg', OWN)), 'the writer sees their own line');
+            assert.ok(!await p.evaluate(has('#fcw-messages .chat-msg', OWN)), 'the floating list waits for an idle moment');
+            await p.evaluate(`${idleNow}; true`);
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', OWN)), 'which gives it the writer\'s rows while they are here');
+            await p.evaluate('hydrateActiveChatHistory(null, { clear: true }).then(() => true)');
+            assert.ok(await p.evaluate('window.__idle.length > 0'), 'the next read\'s copy waits for an idle moment too');
+            assert.ok(!await p.evaluate(`(() => { ${signOut}; ${idleNow}; return ${has('body', OWN)}; })()`),
+                'signed out before the idle moment: the writer\'s held line is not copied into the guest\'s floating list');
+            await waitFor(p, settled + ' && ' + has('#global-chat-messages .chat-msg', MINE), 'the Global page is the guest\'s again');
+            await p.evaluate(`${idleNow}; true`);
+            assert.ok(!await p.evaluate(has('body', OWN)), 'and the guest\'s own copy does not bring it back');
+            assert.ok(await p.evaluate(has('#fcw-messages .chat-msg', MINE)), 'the guest\'s floating list has their rows');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
+        // 6b. The same while the socket is reconnecting at the sign-out: it is rebuilt for the guest, and a reconnect keeps
+        //     the rows on screen, so nothing redraws the pane until the guest's read (slow here) answers. The writer's held
+        //     line still goes at once.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
+            await p.goto(base + '?as=writer', { maxMs: 5000 });
+            await p.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            await waitFor(p, has('#global-chat-messages .chat-msg', OWN), 'the writer sees their own line');
+            const rebuilt = await p.evaluate(`(() => {
+                class FakeWs { constructor(url) { this.url = url; this.readyState = 0; } send() {} close() { this.readyState = 3; } addEventListener() {} removeEventListener() {} }
+                Object.assign(FakeWs, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+                window.WebSocket = FakeWs;
+                const was = chatWs = new FakeWs('/ws/chat'); was._authToken = 'writer-token'; _chatActive = true; _chatIsReconnecting = true;
+                window.__gate = new Promise(() => {});
+                ${signOut};
+                return chatWs !== was && chatWs._authToken === null; })()`);
+            assert.ok(rebuilt, 'the socket was rebuilt for the guest');
+            await waitFor(p, `!(${has('body', OWN)})`, 'signed out: the writer\'s held line is gone before the guest\'s read answers (it never does here)');
+            assert.ok(await p.evaluate(has('#global-chat-messages .chat-msg', PLAIN)), 'everyone\'s lines stay meanwhile');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
+        // 7. A guest's copy written before copies were stamped with their reader (or by a late write of the account here
+        //    before) may hold a moderator's held line: it is not drawn from it, red or not.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base + '?as=guest', { maxMs: 5000 });
+            const old = { at: Date.now(), kind: 'global', data: { messages: [row(501, PLAIN), row(502, HELD, { held: { why: 'word' } })] } };
+            await p.evaluate(`localStorage.setItem('ovchat:v1:anon:global', ${JSON.stringify(JSON.stringify(old))});
+                window.__gate = new Promise((r) => { window.__let = r; }); window.__h = hydrateWidgetOnly(); true`);
+            await waitFor(p, has('#fcw-messages .chat-msg', PLAIN), 'the guest\'s copy is painted');
+            assert.ok(!await p.evaluate(has('body', HELD)), 'without the held line it held');
+            await p.evaluate('window.__gate = null; window.__let(); window.__h.then(() => true)');
+            assert.ok(!(await p.evaluate(anonCopy)).includes(HELD), 'nor is it kept');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+        // 8. A rejoin's catch-up read the admin sent before the sign-out answers after it: not drawn for the guest.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
+            await p.goto(base, { maxMs: 5000 });
+            await p.evaluate("chatStreamId = 42; window.__gate = new Promise((r) => { window.__let = r; }); window.__h = _catchUpRejoinedStream(42, document.getElementById('global-chat-messages')); true");
+            await waitFor(p, 'window.__asked === true', 'the admin\'s catch-up was sent');
+            await p.evaluate(signOut);
+            await p.evaluate('window.__gate = null; window.__let(); window.__h.then(() => true)');
+            assert.ok(!await p.evaluate(has('body', HELD)), 'a late catch-up of the admin\'s is not drawn for the guest');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+        console.log('chat-held-signout-chrome: signed out, no list keeps a held line, a late answer or late cache write of the admin\'s is dropped, a writer\'s own held line goes, an old guest copy draws none, a late catch-up is dropped, and the same account keeps its list');
     } finally {
         try { await browser?.close(); } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
     }
