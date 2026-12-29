@@ -926,6 +926,8 @@ app.use('/api/me/elements', require('./elements/routes').ownerRouter);   // the 
 app.use('/api/bench-stream', require('./bench-stream/routes'));
 // Channel ↔ OpenVibe.Bot robot binding (LIVE_BOT_EMBED, off by default: the route answers 404).
 app.use('/api/streams', require('./bot/routes'));
+// Your page on other sites (LIVE_PAGES_ELSEWHERE, off by default: the routes answer 404).
+app.use('/api/streams', require('./profiles-elsewhere/routes'));
 // Agent streams (Agent Streams S1): /api/streams/agent/* — the resource, its tickets, the curtain, the frames. Mounted
 // before the slot/stream router so its paths are never read as a stream id.
 app.use('/api/streams/agent', require('./agent-streams/routes'));
