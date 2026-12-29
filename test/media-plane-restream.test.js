@@ -7,7 +7,8 @@
  * (test/helpers/media-plane-restream.js). Live lets go of the plane (a deploy's SIGTERM) and then vanishes without a
  * word (SIGKILL): the destination gets the stream from the one process with the same pid and no gap over 500 ms, and
  * the next Live finds it, sending. Live stops it and hears it end; one that ends while no Live is attached is listed as
- * ended, with its exit code, until Live closes it. The plane runs nothing but ffmpeg, writes the SDP itself and removes
+ * ended, with its exit code, until Live closes it. The plane runs nothing but its own ffmpeg (Live names the program,
+ * never a path), writes the SDP itself and removes
  * it, and the stream key is in nothing it prints or answers. The full restart, from a real WHIP publisher through
  * Live's restream manager, is test/media-plane-restart.test.js.
  */
@@ -42,10 +43,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.match(out, /ready on/, `the media plane did not start\n${out}`);
         let live = await attach();
         assert.ok(live.can.includes('restream'), 'the plane says it runs restreams');
-        await assert.rejects(live.request('spawn', { id: crypto.randomUUID(), bin: '/bin/sh', args: ['-c', 'true'] }), /ffmpeg only/);
+        // Live names one of the plane's programs; no path from Live is run, not even one that ends in ffmpeg.
+        await assert.rejects(live.request('spawn', { id: crypto.randomUUID(), program: '/bin/sh', args: ['-c', 'true'] }), /ffmpeg only/);
+        fs.writeFileSync(path.join(tmp, 'ffmpeg'), '#!/bin/sh\ntouch "$0.ran"\n', { mode: 0o755 });
+        await assert.rejects(live.request('spawn', { id: crypto.randomUUID(), bin: path.join(tmp, 'ffmpeg'), args: [] }), /ffmpeg only/);
+        await assert.rejects(live.request('spawn', { id: crypto.randomUUID(), program: path.join(tmp, 'ffmpeg'), args: [] }), /ffmpeg only/);
+        assert.equal(fs.existsSync(path.join(tmp, 'ffmpeg.ran')), false, 'a path that ends in ffmpeg is not run');
 
         // A restream: FFmpeg pushes to the destination with its key on the address, as restream-manager.js builds it.
-        const proc = live.spawn({ bin: 'ffmpeg', appData: { restream: { streamId: 1, destId: 2, platform: 'custom' } }, args: [
+        const proc = live.spawn({ program: 'ffmpeg', appData: { restream: { streamId: 1, destId: 2, platform: 'custom' } }, args: [
             '-hide_banner', '-progress', 'pipe:1', '-stats_period', '1', '-loglevel', 'warning', '-re', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=30',
             '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30', '-flush_packets', '1', '-rtmp_live', 'live', '-f', 'flv', `${dest.url}/${key}`] });
         let progress = '';
@@ -69,6 +75,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         await sleep(700);
         live = await attach();
         const [carried, ...more] = await held(live);
+        carried.release();   // watched from here on, as Live's adoption does (an end heard before waits for this)
         assert.deepEqual(more, [], 'exactly one process');
         assert.deepEqual([carried.pid, carried.state, carried.appData.restream.destId], [pid, 'sending', 2], 'the next Live finds the same FFmpeg, sending, and whose it is');
         await sleep(1000);
@@ -87,7 +94,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.deepEqual(await held(live), [], 'the plane forgot it');
 
         // One that ends while no Live is attached: the next Live hears how it ended, then closes it.
-        const short = live.spawn({ bin: 'ffmpeg', appData: { restream: { streamId: 1, destId: 3 } },
+        const short = live.spawn({ program: 'ffmpeg', appData: { restream: { streamId: 1, destId: 3 } },
             args: ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=0.2', '-f', 'null', '-'] });
         for (let i = 0; i < 50 && !short.pid; i++) await sleep(20);
         live.close();
@@ -101,7 +108,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
         // The SDP of a WebRTC restream: the plane writes it (0600) in its own /tmp at SDP_ARG and removes it at the end.
         const sdp = ['v=0', 'o=- 0 0 IN IP4 127.0.0.1', 's=x', 'c=IN IP4 127.0.0.1', 't=0 0', 'm=video 46990 RTP/AVP 101', 'a=rtpmap:101 VP8/90000', ''].join('\r\n');
-        const reader = live.spawn({ bin: 'ffmpeg', sdp, appData: { restream: { streamId: 1, destId: 4 } },
+        const reader = live.spawn({ program: 'ffmpeg', sdp, appData: { restream: { streamId: 1, destId: 4 } },
             args: ['-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,rtp,udp', '-i', SDP_ARG, '-f', 'null', '-'] });
         for (let i = 0; i < 50 && !reader.pid; i++) await sleep(20);
         const file = path.join(os.tmpdir(), `openvibe-plane-${reader.id}.sdp`);
