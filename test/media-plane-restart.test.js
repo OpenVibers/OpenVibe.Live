@@ -208,6 +208,20 @@ async function fallbackWithoutProcesses() {
         sfu.rooms.delete('stream-53');
         assert.deepEqual(sfu.mediaPlaneStatus().streams, { plane: 0, live: 1 }, 'nothing left on the plane: it can be stopped');
 
+        // Review of #2138: a RobotStreamer relay starts at go-live, before its stream has a room. Draining, that stream will be on
+        // Live's own worker, so its relay runs in Live too: one on the plane would wait for a producer that never comes there.
+        {
+            const relay = require('../server/integrations/rs-passthrough-relay'), was = { ready: sfu.ready, can: sfu.worker.can };
+            Object.assign(sfu.worker, { can: ['plain', 'rs-relay'], relay() {} }); sfu.ready = true;
+            assert.equal(relay._plane('stream-62'), null, 'draining: the relay of a stream not there yet runs in Live');
+            sfu.rooms.set('stream-53', room(false));
+            assert.equal(relay._plane('stream-53') === sfu.worker, true, 'draining: a stream on the plane keeps its relay there');
+            process.env.LIVE_MEDIA_PLANE = '1';
+            assert.equal(relay._plane('stream-62') === sfu.worker, true, 'the switch on: on the plane');
+            process.env.LIVE_MEDIA_PLANE = 'drain';
+            sfu.rooms.delete('stream-53'); sfu.worker.can = was.can; sfu.ready = was.ready;
+        }
+
         // Review of #2138: draining, Live's own worker died. The next new stream starts it again; it does not go to the plane.
         sfu.local = null;
         sfu._startLocal = async () => (sfu.local = { pid: 3, createRouter: router('live again'), close() { made.push('live again closed'); } });

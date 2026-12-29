@@ -104,6 +104,7 @@ class WebRTCSFU extends EventEmitter {
         plane.once('died', () => this._planeLost(plane));
         this.worker = plane;
         await this._adoptPlane(await plane.snapshot());
+        if (this.worker !== plane) return;   // it died meanwhile: _planeLost has said so and asks again
         this.ready = true;
         this._planeState = { attached: true, since: Date.now() };
         const own = [...this.rooms.values()].filter((r) => r.local).length;
@@ -117,6 +118,7 @@ class WebRTCSFU extends EventEmitter {
      * once, on the upper half of the RTP range. One log line when the reason changes, not one per try.
      */
     async _planeAway(reason) {
+        if (this._closed) return;   // Live is shutting down: no worker is started for it
         const was = this._planeState;
         const went = was.attached || was.reason === 'starting';
         if (went || was.reason !== reason) {
@@ -195,8 +197,14 @@ class WebRTCSFU extends EventEmitter {
         setTimeout(() => this._attachPlane(), 500).unref();
     }
 
-    /** A room on Live's own worker while the switch is on (it stays there until it ends). */
-    onLocal(roomId) { return !!(roomId && this.rooms.get(roomId)?.local); }
+    /**
+     * A room on Live's own worker while the switch is on (it stays there until it ends). One that is not there yet is
+     * asked about too (a RobotStreamer relay starts at go-live, before the studio produces): draining, it will be.
+     */
+    onLocal(roomId) {
+        const room = roomId && this.rooms.get(roomId);
+        return room ? !!room.local : !!roomId && mediaPlane.enabled() && mediaPlane.draining();
+    }
 
     /** For /api/ready: the switch, whether the plane is attached and since when (or why not), and the streams on each. */
     mediaPlaneStatus() {
