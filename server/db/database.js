@@ -376,7 +376,7 @@ async function getRecentStreams(limit = 20) {
  * kind and agent_streams.visibility of its slot. null: no such stream.
  */
 async function getStreamPictureGate(streamId) {
-    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, s.is_live, s.replay_removed_at, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
             COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
         FROM streams s
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id

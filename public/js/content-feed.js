@@ -161,7 +161,8 @@
     }
 
     function vodCard(it) {
-        const media = spa(it.href, { class: 'cf-media', 'aria-label': `Watch ${it.title}` },
+        // Media's six-second preview plays in the picture through the one shared card preview (ov-card-preview.js, ask 57).
+        const media = spa(it.href, { class: 'cf-media', 'aria-label': `Watch ${it.title}`, 'data-ov-preview-box': !!it.preview_url },
             thumb(it.thumbnail_url, 'fa-video', it.channel),
             el('span', { class: 'cf-kind' }, icon('fa-video'), 'VOD'),
             el('span', { class: 'cf-pill cf-dur', text: duration(it.duration_seconds) }),
@@ -169,7 +170,7 @@
         const body = el('div', { class: 'cf-body' }, spa(it.href, { class: 'cf-title', text: it.title }), meta(it));
         if (it.excerpt) body.append(el('p', { class: 'cf-excerpt', text: it.excerpt }));
         const viewAttr = typeof ovViewsOptedOut === 'function' && ovViewsOptedOut() ? {} : { 'data-ov-view': `media:vod:${it.id}` };
-        return el('article', { class: 'cf-card cf-card--vod', ...viewAttr }, media, body);
+        return el('article', { class: 'cf-card cf-card--vod', 'data-ov-preview': it.preview_url || null, ...viewAttr }, media, body);
     }
 
     function clipCard(it) {
