@@ -24,6 +24,15 @@ function knownViewerCount(value) {
 const API_HOST = 'api.robotstreamer.com';
 const API_PORT = 443;
 const RS_ORIGIN = 'https://robotstreamer.com';
+// A test's fake RobotStreamer (NODE_ENV=test only), as in rs-passthrough-relay.js: its API at this origin, plain HTTP
+// allowed, so a test that names one never reaches api.robotstreamer.com.
+const RS_API_TEST = process.env.NODE_ENV === 'test' && process.env.RS_API_TEST_ORIGIN ? new URL(process.env.RS_API_TEST_ORIGIN) : null;
+function rsApiRequest(options, onResponse) {
+    if (!RS_API_TEST) return https.request({ ...options, hostname: API_HOST, port: API_PORT }, onResponse);
+    const plain = RS_API_TEST.protocol === 'http:';
+    return (plain ? require('http') : https).request({ ...options, hostname: RS_API_TEST.hostname,
+        port: RS_API_TEST.port || (plain ? 80 : 443) }, onResponse);
+}
 
 /** What follows a mirrored RobotStreamer line once it has an id: AI viewers hear it, PowerChat's overlay shows it. */
 async function rsFollowUps(stream, username, rawUsername, message, avatar, id, which = 'all') {
@@ -415,9 +424,7 @@ class RobotStreamerService {
         });
 
         return new Promise((resolve, reject) => {
-            const req = https.request({
-                hostname: API_HOST,
-                port: API_PORT,
+            const req = rsApiRequest({
                 path: '/v1/robot_page_load',
                 method: 'POST',
                 signal,
@@ -460,9 +467,7 @@ class RobotStreamerService {
     async _rsApiPost(apiPath, payload, { signal } = {}) {
         const body = JSON.stringify(payload);
         return new Promise((resolve, reject) => {
-            const req = https.request({
-                hostname: API_HOST,
-                port: API_PORT,
+            const req = rsApiRequest({
                 path: apiPath,
                 method: 'POST',
                 signal,
@@ -600,13 +605,19 @@ class RobotStreamerService {
         const listed = listing.targetRobot || listing.robots.find(robot => robot.robot_id === robotId);
         const fitsLogin = !login || (!titleData.owner_id && !titleData.owner_name) || this.isSameAccount(titleData, login);
         const goodPage = pageData && (pageData.status == null || pageData.status === 'ok' || pageData.status === true);
+        const endpoints = this.parseEndpoints(pageData);
         if (!goodPage || !fitsLogin || !listing.robot_list_available || !listed) {
-            throw new Error(listing.robot_list_available
+            const err = new Error(listing.robot_list_available
                 ? 'Choose a robot that belongs to this RobotStreamer account'
                 : 'RobotStreamer could not verify the account’s robot list. Try again.');
+            // Only the roster was unreadable: the page itself answered, with its video address. A start of an already
+            // saved binding may use that address (_startForStream); nothing of this check is saved.
+            if (goodPage && fitsLogin && !listing.robot_list_available && pageData.rtc_sfu?.host && pageData.rtc_sfu?.port) {
+                err.videoAddress = endpoints.rtc_sfu_url;   // as the relay's own lookup accepts one (host and port)
+            }
+            throw err;
         }
 
-        const endpoints = this.parseEndpoints(pageData);
         return {
             fields: {
                 token: resolvedToken,
@@ -738,6 +749,7 @@ class RobotStreamerService {
         const relay = videoSource && this._passthroughEnabledFor(integration) ? require('./rs-passthrough-relay') : null;
         const needsVideoAddress = relay && !relay.status(stream.id)?.active && !integration.rtc_sfu_url;
         let startChat = integration.mirror_chat !== 0 && !existingBridge;
+        let videoAddress = '';
         if ((startChat && !integration.chat_url) || needsVideoAddress) {
             try {
                 const refreshed = await this.refreshIntegration(stream.user_id, integration.managed_stream_id || null, integration);
@@ -749,6 +761,10 @@ class RobotStreamerService {
                 if (err.code === RS_CAPACITY_CODE) throw err;
                 console.warn(`[RS] Failed refreshing integration for stream ${stream.id}:`, err.message);
                 if (!integration.chat_url) startChat = false;
+                // RobotStreamer's page answered with the video address and only the account's roster could not be
+                // read: the saved binding's video starts there (before the cap the relay asked for it itself, and the
+                // media plane's relay still does). A refused or failed page stays a refusal.
+                if (needsVideoAddress && err.videoAddress) videoAddress = err.videoAddress;
             }
         }
 
@@ -766,9 +782,9 @@ class RobotStreamerService {
             // time out and restart in a loop. Chat mirroring below still applies.
             console.log(`[RS] Video passthrough skipped for stream ${stream.id}: ${stream.protocol} ingest has no SFU producer (browser/WHIP sources only)`);
         } else if (relay) {
-            if (integration.rtc_sfu_url || relay.status(stream.id)?.active) {
+            if (integration.rtc_sfu_url || videoAddress || relay.status(stream.id)?.active) {
                 try {
-                    if (await relay.start(stream, integration)) {
+                    if (await relay.start(stream, integration.rtc_sfu_url || !videoAddress ? integration : { ...integration, rtc_sfu_url: videoAddress })) {
                         console.log(`[RS] Raw passthrough relay started for stream ${stream.id} (robot ${integration.robot_id})`);
                     }
                 } catch (err) {
