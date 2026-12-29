@@ -53,6 +53,18 @@ const captionSessions = createCaptionSessions();
 const captionCueRate = makeCueRateLimiter();
 
 const WS_HEARTBEAT_MS = 30000;
+// One studio page holds a stream (12-29: a stream open in two pages of a phone threw itself off the air, 38 connections
+// in 3 min 40 s, each page's 3 s reconnect replacing the other's socket, each taking the camera from the other). A
+// studio socket says its page (&page=, random per page) and whether a person pressed for it (&take=1: Go live, Resume,
+// Continue here). A press takes the stream over (the older page hears 4010); the same page connecting again replaces
+// itself; an automatic reconnect of another page, while the page holding the stream is there, is refused with
+// STUDIO_ELSEWHERE_CODE and stops. A page that is gone (closed, or silent past the ping) is replaced as before, and a
+// socket without a page (a page from before this) is treated as before.
+const STUDIO_ELSEWHERE_CODE = 4011;
+const STUDIO_SILENT_MS = WS_HEARTBEAT_MS + 10000;
+// A duel anyway (more than this many takeovers between pages in the window): the page last pressed in keeps it.
+const STUDIO_DUEL_TAKEOVERS = 4;
+const STUDIO_DUEL_WINDOW_MS = 30000;
 const MAX_SEND_BACKPRESSURE = 512 * 1024;
 // A keyframe ask from a viewer costs every viewer of that stream a large I-frame, so asks are limited per consumer.
 // The window is a little shorter than the 2 s pace the viewer's own recovery ladder asks at: with both at exactly 2 s an
@@ -346,8 +358,10 @@ class BroadcastServer extends EventEmitter {
         }
 
         ws.isAlive = true;
+        ws._heardAt = Date.now();
         ws.on('pong', () => {
             ws.isAlive = true;
+            ws._heardAt = Date.now();
             // A quiet room need not change again after this socket's send buffer drains.
             const room = this.rooms.get(streamId);
             if (room?._missedViewerCounts?.has(ws)) this._retryViewerCount(room, ws);
@@ -454,9 +468,18 @@ class BroadcastServer extends EventEmitter {
         // leave a viewer (or a broadcaster) that nothing ever removes.
         if (ws.readyState !== WebSocket.OPEN) return;
 
+        const page = role === 'broadcaster' && /^[A-Za-z0-9-]{8,64}$/.test(url.searchParams.get('page') || '') ? url.searchParams.get('page') : '';
+        const take = !!page && url.searchParams.get('take') === '1';
+        const refused = role === 'broadcaster' && this._studioPageRefused(streamId, page, take);
+        if (refused) {
+            if (refused === 'elsewhere') console.log(`[Broadcast] stream ${streamId}: a studio page reconnected by itself while another page holds the stream: refused (${STUDIO_ELSEWHERE_CODE})`);
+            ws.close(STUDIO_ELSEWHERE_CODE, 'The stream goes on in another page');
+            return;
+        }
+
         const peerId = `peer-${this.nextPeerId++}`;
 
-        const clientInfo = { user, streamId, role, peerId, ip, ws, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
+        const clientInfo = { user, streamId, role, peerId, ip, ws, page, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
         this.clients.set(ws, clientInfo);
 
         // Set up room
@@ -473,8 +496,11 @@ class BroadcastServer extends EventEmitter {
                 room._disconnectTimer = null;
             }
             // Close old broadcaster if any
+            if (take) room._pressedPage = page;
             if (room.broadcaster) {
                 const oldWs = room.broadcaster;
+                const oldPage = this.clients.get(oldWs)?.page || '';
+                if (oldPage !== page) room._takeovers = [...(room._takeovers || []), Date.now()].slice(-STUDIO_DUEL_TAKEOVERS - 1);
                 room._missedViewerCounts?.delete(oldWs);
                 this.clients.delete(oldWs);
                 try { oldWs.close(4010, 'Replaced by new broadcaster'); } catch {}
@@ -545,6 +571,7 @@ class BroadcastServer extends EventEmitter {
 
         // Handle messages
         const onMessage = (data) => {
+            ws._heardAt = Date.now();
             try {
                 const msg = JSON.parse(data);
                 this.handleMessage(ws, msg);
@@ -566,6 +593,30 @@ class BroadcastServer extends EventEmitter {
 
         // Then what it said while it was checked, after the welcome above.
         for (const data of early.splice(0)) onMessage(data);
+    }
+
+    /**
+     * Whether a studio socket of `page` (pressed for: `take`) is refused because another page holds the stream (see
+     * STUDIO_ELSEWHERE_CODE): false, 'elsewhere', or 'duel'. Nobody holding it, or a holder silent past the ping, is not
+     * holding it.
+     */
+    _studioPageRefused(streamId, page, take) {
+        const room = this.rooms.get(streamId);
+        const holder = room && room.broadcaster;
+        const info = holder && holder.readyState === WebSocket.OPEN && this.clients.get(holder);
+        if (!info || Date.now() - (holder._heardAt || 0) > STUDIO_SILENT_MS) return false;
+        const held = info.page || '';
+        if (page && page === held) return false;
+        const now = Date.now();
+        const recent = (room._takeovers || []).filter((at) => now - at < STUDIO_DUEL_WINDOW_MS).length;
+        if (recent > STUDIO_DUEL_TAKEOVERS && room._pressedPage && held === room._pressedPage && !take) {
+            if (!room._duelSaidAt || now - room._duelSaidAt > STUDIO_DUEL_WINDOW_MS) {
+                room._duelSaidAt = now;
+                console.log(`[Broadcast] stream ${streamId}: two studio pages took the stream from each other ${recent} times in ${STUDIO_DUEL_WINDOW_MS / 1000} s; the page last pressed in keeps it`);
+            }
+            return 'duel';
+        }
+        return !!page && !take ? 'elsewhere' : false;
     }
 
     /** M30 step 4: one caption cue to every viewer socket of a stream. */

@@ -422,7 +422,7 @@ function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
         const els = { 'bc-title': { value: 'Live' }, 'bc-description': { value: '' }, 'bc-managed-stream': slotEl };
         let nextId = 100;
         rig.g = {
-            window: { bcStudio: bc, location: { href: 'https://openvibe.live/broadcast' } }, bcStudio: bc,
+            window: { bcStudio: bc, location: { href: 'https://openvibe.live/broadcast' } }, bcStudio: bc, _bcPressedFor: new Set(),
             document: { getElementById: (id) => els[id] || null },
             localStorage: { setItem() {}, getItem: () => null }, navigator: { userAgent: 'test' },
             fetch: () => Promise.resolve(), setTimeout: () => 0, console: { log() {}, warn() {}, error() {} },
@@ -618,7 +618,7 @@ function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
             const els = { 'bc-title': { value: 'Live' }, 'bc-description': { value: '' }, 'bc-managed-stream': { value: '5' } };
             const r = { studio, bs, preview, problems: [], posts: [], duringSave: null };
             const g = {
-                window: { bcStudio: bc, _glCameraAllowed: true, location: { href: 'https://openvibe.live/broadcast' } }, bcStudio: bc,
+                window: { bcStudio: bc, _glCameraAllowed: true, location: { href: 'https://openvibe.live/broadcast' } }, bcStudio: bc, _bcPressedFor: new Set(),
                 document: {
                     getElementById: (id) => els[id] || null, createTextNode: (t) => t, body: { classList: classList(), append() {} },
                     createElement: (t) => (t === 'canvas' ? { getContext: () => ({ drawImage() {} }), toDataURL: () => 'data:' } : fakeElement(t)),

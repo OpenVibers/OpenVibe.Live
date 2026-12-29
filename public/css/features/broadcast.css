@@ -1549,6 +1549,20 @@
     background: var(--bg-secondary);
 }
 .bc-signin-gate[hidden] { display: none; }
+/* The stream goes on in another window (broadcast.js _bcShowElsewhere): this notice and its Continue here, alone. */
+#bc-stream-manager.bc-elsewhere-on > :not(.bc-elsewhere) { display: none !important; }
+.bc-elsewhere {
+    max-width: 520px;
+    margin: 24px auto;
+    padding: 28px 20px;
+    text-align: center;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg, 12px);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+}
+.bc-elsewhere h2 { margin: 0 0 16px; font-size: 1.15rem; overflow-wrap: anywhere; }
+.bc-elsewhere .btn { min-height: 44px; min-width: 44px; padding: 0 20px; }
 .bc-signin-gate-icon { font-size: 2rem; color: var(--accent); margin-bottom: 12px; }
 .bc-signin-gate h3 { margin: 0 0 8px; }
 .bc-signin-gate p { color: var(--text-secondary); line-height: 1.5; margin: 0 0 16px; overflow-wrap: anywhere; }

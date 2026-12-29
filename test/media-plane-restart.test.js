@@ -508,12 +508,86 @@ async function restreamReviewFixes() {
         session.status = 'stopped';
         old._exit(null, 'SIGTERM');
         await restart;
+
+        // 3 (review of #2128). The defensive stop at a spawn, of a run still attached, is recorded as every stop is:
+        // a plane's run while the socket is down is stopped at the next attach. And a spawn on a plane names the
+        // program, and for a plane one release older (before step 3b, which runs a path) the path as well.
+        const spawned = [];
+        fake.spawn = (a) => { spawned.push(a); return new RemoteProcess(fake, { t: 'process', id: `n${spawned.length}`, pid: null, state: 'starting', appData: a.appData }); };
+        const stale = run('q');
+        stale.closed = true;
+        const s3 = { key: '21:12', streamId: 21, destId: 12, destination: { platform: 'custom' }, streamInfo: { protocol: 'webrtc' },
+            status: 'starting', restartAttempts: 0, restartDelay: 10000, restartTimer: null, stableTimer: null, process: stale,
+            dataTapCleanup: null, webrtcState: { onPlane: true, sdp: 'v=0', videoProducerId: 'p1', videoTransportId: 'v12', hasAudio: false } };
+        restreams.sessions.set(s3.key, s3);
+        restreams._spawnFFmpeg(s3, ['-hide_banner', '-i', '{sdp}', 'rtmp://127.0.0.1/app/k']);
+        assert.ok(restreams._planeStops.has('q'), 'the run still attached at a spawn is stopped at the next attach');
+        assert.deepEqual(spawned.map(({ program, bin }) => [program, bin]), [['ffmpeg', 'ffmpeg']], 'the program, and the path for an older plane');
+        s3.status = 'stopped';
+        restreams._planeStops.clear();
     } finally {
         Object.assign(db, saved);
         sfu.closePlainConsumer = closePlain;
         sfu.worker = null;
         restreams.stopAll();
         restreams.sessions.clear();
+    }
+}
+
+// Review of #2128, the passthrough's adoption race: a start from before the attach (the boot's restore) whose restart
+// check reads the stream row across the attach starts no second relay in the plane once the plane's relay is its
+// session; a start from before the attach whose stream ended is dropped at the attach, with its timer; one for the
+// robot the setting names now stays when the plane's relay was for another robot.
+async function relayReviewFixes() {
+    const relay = require('../server/integrations/rs-passthrough-relay');
+    const service = require('../server/integrations/robotstreamer-service');
+    const sfu = require('../server/streaming/webrtc-sfu');
+    const db = require('../server/db/database');
+    const { RemoteRelay } = require('../server/media-plane/client');
+    const saved = { getStreamById: db.getStreamById, getIntegrationForStream: service.getIntegrationForStream };
+    db.getStreamById = async (id) => ({ id, user_id: 1, managed_stream_id: id, protocol: 'whip', is_live: id === 42 ? 0 : 1 });
+    service.getIntegrationForStream = async (stream) => ({ enabled: 1, token: 'tok', robot_id: String(stream.id + 100) });
+    const started = [];
+    const plane = { attached: true, can: ['plain', 'restream', 'rs-relay'], objects: new Map(),
+        relay(a) { started.push(a.streamId); return new RemoteRelay(plane, { t: 'relay', id: `new-${a.streamId}`, pid: null, state: 'starting', appData: { rsRelay: a } }); },
+        async request() { return { result: null, self: null }; } };
+    const carried = (id, streamId, robotId = String(streamId + 100)) => Object.assign(new RemoteRelay(plane, { t: 'relay', id, pid: 6000 + streamId,
+        state: 'sending', status: { state: 'live', robot_id: robotId }, appData: { rsRelay: { streamId, robotId } } }), { _held: true });
+    const ready = sfu.ready;
+    let answer = null;
+    try {
+        process.env.LIVE_MEDIA_PLANE = '1';
+        sfu.worker = plane;
+        sfu.ready = false;
+        // 41: the early start's restart check is still reading the stream row when Live takes the plane's relay back.
+        relay._sourceLiveOverride = () => new Promise((resolve) => { answer = resolve; });
+        await relay.start({ id: 41 }, { robot_id: '141', token: 'tok' });
+        await sleep(20);
+        assert.ok(answer && !relay.sessions.get(41).restartTimer, 'the restart check is in flight');
+        // 42 and 43: their early starts wait for their retry.
+        relay._sourceLiveOverride = async () => true;
+        await relay.start({ id: 42 }, { robot_id: '142', token: 'tok' });
+        await relay.start({ id: 43 }, { robot_id: '143', token: 'tok' });
+        await sleep(20);
+        assert.ok(relay.sessions.get(42).restartTimer && relay.sessions.get(43).restartTimer);
+        sfu.ready = true;
+        await relay.adoptPlaneRelays([carried('f', 41), carried('g', 42), carried('h', 43, '999')]);
+        assert.equal(relay.sessions.get(41).remote.id, 'f', 'the start from before the attach is the carried relay');
+        answer(true);
+        await sleep(20);
+        assert.equal(relay.sessions.get(41).restartTimer, null, 'the check that was in flight arms no restart');
+        assert.deepEqual(started, [], 'and starts no second relay in the plane');
+        assert.equal(relay.sessions.has(42), false, 'an early start whose stream ended is dropped at the attach, with its timer');
+        assert.ok(relay.sessions.get(43).restartTimer && !relay.sessions.get(43).remote, 'one for the robot the setting names now stays');
+    } finally {
+        delete relay._sourceLiveOverride;
+        Object.assign(db, { getStreamById: saved.getStreamById });
+        service.getIntegrationForStream = saved.getIntegrationForStream;
+        for (const s of relay.sessions.values()) { if (s.restartTimer) clearTimeout(s.restartTimer); clearInterval(s.sourceCheck); }
+        relay.sessions.clear();
+        process.env.LIVE_MEDIA_PLANE = '';
+        sfu.worker = null;
+        sfu.ready = ready;
     }
 }
 
@@ -841,6 +915,7 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
     await stillsUnderThePlane();
     await restreamReviewFixes();
     await relaysUnderThePlane();
+    await relayReviewFixes();
     if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) return console.log('media-plane-restart: skipped (no Chrome)');
     if (!fs.existsSync(mediasoup.workerBin)) return console.log('media-plane-restart: skipped (no mediasoup worker)');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-plane-'));
