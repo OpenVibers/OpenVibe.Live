@@ -28,11 +28,13 @@ const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 const shared = (p) => fs.readFileSync(path.join(root, 'node_modules/openvibe-shared', p), 'utf8');
 const ROWS = [{ label: 'Drive', buttons: [{ label: 'Fwd', command: 'f', price: 0, keycode: 87, style: { bg: '222222', text: 'ffffff' }, alt_keycodes: [38], sound: 'snd_9' }] }];
-let page, versions, puts;
+let page, versions, puts, presses, pressPuts;
 const reset = () => {
     page = { name: 'Rover 6980', description: 'Welcome to the rover.<br><a href=https://openvibe.live>OpenVibe.Live</a>', panels: JSON.parse(JSON.stringify(ROWS)) };
     versions = { name: 0, description: 0, panels: 0 };
     puts = [];
+    presses = { on: false, cooldown: 0, commands: { f: { label: 'Fwd', does: 'say', say: 'Forward we go' } } };
+    pressPuts = [];
 };
 reset();
 const theme = (t) => t === 'light'
@@ -43,6 +45,7 @@ const html = (t) => `<!doctype html><html data-theme="${t}"><head><meta charset=
 <style>:root{${theme(t)}} body{margin:0;background:var(--bg-primary);color:var(--text-primary)}</style></head>
 <body><main style="padding:16px"><button id="open" class="ovk-btn ovk-btn--quiet" type="button">Your page there</button></main>
 <script>window.__errs = []; addEventListener('error', (e) => __errs.push(e.message)); addEventListener('unhandledrejection', (e) => __errs.push(String(e.reason && (e.reason.message || e.reason.stack) || e.reason)));</script>
+<script>window.currentUser = { id: 1 };</script>
 <script>window.api = async (p, o = {}) => { const r = await fetch('/api' + p, { method: o.method || 'GET', headers: { 'content-type': 'application/json' }, body: o.body ? JSON.stringify(o.body) : undefined });
 const data = await r.json(); if (!r.ok) throw { status: r.status, message: data.error, data }; return data; };</script>
 <script src="/ov-color-picker.js"></script><script src="/page-there.js"></script>
@@ -63,6 +66,11 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
         const json = body ? JSON.parse(body) : {};
         const send = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
+        if (url.pathname === '/api/sounds/channel/1') return send(200, { sounds: [{ command: 'bonk' }, { command: 'airhorn' }, { command: 'bonk' }] });
+        if (url.pathname === `${API}/presses`) {
+            if (req.method === 'PUT') { pressPuts.push(json); presses = json; }
+            return send(200, presses);
+        }
         if (req.method === 'GET' && url.pathname === API) return send(200, { site: 'RobotStreamer', fields: rs.fields(), page, versions });
         if (req.method === 'POST' && url.pathname === `${API}/check`) return send(200, { problems: rs.check(json.field, json.value) });
         if (req.method === 'PUT' && url.pathname === API) {
@@ -81,7 +89,8 @@ const facts = (p) => p.evaluate(`(() => {
     const r = (s) => { const e = box.querySelector(s); if (!e) return null; const b = e.getBoundingClientRect(); return { top: Math.round(b.top), h: Math.round(b.height), w: Math.round(b.width) }; };
     const frame = box.querySelector('.pt-frame');
     const small = [...box.querySelectorAll('button, input, textarea, select, .ovk-seg-item, .ovcp-field')].filter((e) => e.getClientRects().length && !e.closest('[hidden]') && !e.closest('dialog:not([open])'))
-        .filter((e) => { const b = e.getBoundingClientRect(); return b.height < 44 && !(e.type === 'radio') && !(e.type === 'color' && e.nextElementSibling); })
+        .filter((e) => { const b = e.getBoundingClientRect(); return b.height < 44 && !(e.type === 'radio') && !(e.type === 'color' && e.nextElementSibling)
+            && !(e.classList.contains('ovk-switch') && e.closest('label').getBoundingClientRect().height >= 44); })
         .map((e) => (e.className || e.tagName) + ':' + Math.round(e.getBoundingClientRect().height));
     return { open: box.open, name: box.querySelector('#pt-name').value, desc: box.querySelector('#pt-desc').value,
         count: box.querySelector('.pt-count').textContent, problems: box.querySelector('#pt-desc-problems').textContent,
@@ -195,6 +204,33 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             await h.eventually(async () => { assert.ok(puts.at(-1).panels); }, { timeout: 4000, every: 50 });
             assert.deepStrictEqual(puts.at(-1).panels, [{ from: 0, label: 'Drive', buttons: [{ from: [0, 0], label: 'Fwd', command: 'f', price: 0, style: { bg: '2a6dd9', text: 'ffffff' } }] }],
                 'the screen sends what it shows and where each button came from; the server keeps the sound');
+
+            // What a press does: kept by command; the switch, the wait, a sound from the channel's own; saved without
+            // touching RobotStreamer when only that changed.
+            await h.eventually(async () => assert.ok(/^Saved\./.test(await p.evaluate(`document.querySelector('.pt-status').textContent`))), { timeout: 4000, every: 50 });
+            assert.deepStrictEqual(pressPuts.at(-1).commands, { f: { label: 'Fwd', does: 'say', say: 'Forward we go' } }, 'a rows save keeps what each button does');
+            const doesFacts = () => p.evaluate(`(() => { const s = document.querySelector('.pt-does select');
+                return { does: s.value, options: s.options.length, extra: [...document.querySelectorAll('.pt-does-extra input')].map((i) => i.value),
+                    on: document.querySelector('.pt-presses-on').checked, sounds: [...document.querySelectorAll('#pt-sounds option')].map((o) => o.value) }; })()`);
+            assert.deepStrictEqual(await doesFacts(), { does: 'say', options: 5, extra: ['Forward we go'], on: false, sounds: ['airhorn', 'bonk'] }, `${at}: the button says what it does`);
+            const putsBefore = puts.length;
+            await p.evaluate(`document.querySelector('.pt-presses-on').closest('label').click()`);
+            await p.evaluate(`(() => { const s = document.querySelector('.pt-does select'); s.value = 'sound'; s.dispatchEvent(new Event('change')); })()`);
+            await p.evaluate(`document.querySelector('.pt-does-extra input').focus()`);
+            await type(p, 'bonk');
+            await p.evaluate(`(() => { const c = document.getElementById('pt-cooldown'); c.value = '10'; c.dispatchEvent(new Event('input')); })()`);
+            f = await facts(p);
+            assert.ok(f.pageW <= width && f.bodyOver <= 0, `${at}: What it does, no sideways scroll`);
+            assert.deepStrictEqual(f.small, [], `${at}: What it does, every control is a 44 px target`);
+            await p.evaluate(`document.querySelector('.pt-does').scrollIntoView({ block: 'center' })`);
+            await shot(p, `does-${width}-${t}`);
+            await p.evaluate(`document.querySelector('.pt-presses').scrollIntoView({ block: 'start' })`);
+            await shot(p, `presses-${width}-${t}`);
+            await p.evaluate(`document.querySelector('.pt-save').click()`);
+            await h.eventually(async () => assert.strictEqual(await p.evaluate(`document.querySelector('.pt-status').textContent`), 'Saved. A press does this from now on.'), { timeout: 4000, every: 50 });
+            assert.deepStrictEqual(pressPuts.at(-1), { on: true, cooldown: 10, commands: { f: { label: 'Fwd', does: 'sound', sound: 'bonk' } } }, `${at}: saved as chosen`);
+            assert.strictEqual(puts.length, putsBefore, 'only what a press does changed: nothing is sent to RobotStreamer');
+            assert.deepStrictEqual((await doesFacts()).extra, ['bonk'], 'shown again as saved');
             console.log(`page-there-chrome ${at}: frame ${f.frameW}, no sideways scroll, 44 px targets, nothing moved while typing`);
             await context.dispose();
         }

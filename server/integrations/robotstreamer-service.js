@@ -690,6 +690,9 @@ class RobotStreamerService {
             console.warn(`[RS] Passthrough relay unavailable — RobotStreamer video restream disabled for stream ${stream.id} (chat mirror still active). Install werift or unset RS_PASSTHROUGH=0.`);
         }
 
+        // Presses on the robot's buttons, when its owner turned them on (rs-presses.js; off by default, never in a drill).
+        require('./rs-presses').start(stream, integration).catch((err) => console.warn(`[RS] Button presses for stream ${stream.id}:`, err.message));
+
         if (integration.mirror_chat === 0) return null;
 
         const existingBridge = this.chatBridges.get(stream.id);
@@ -870,6 +873,7 @@ class RobotStreamerService {
     stopForStream(streamId) {
         this.clearStreamViewerCount(streamId);
         this.stopChatBridge(streamId);
+        require('./rs-presses').stop(streamId);
         try { require('./rs-passthrough-relay').stop(streamId); } catch { /* ignore */ }
     }
 
