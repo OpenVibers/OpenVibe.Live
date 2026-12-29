@@ -25,8 +25,9 @@ const { redactUrl } = require('../utils/redact');
 const FIELDS = ['kind', 'type', 'paused', 'producerId', 'rtpParameters', 'rtpCapabilities',
     'iceParameters', 'iceCandidates', 'iceState', 'dtlsParameters', 'dtlsState', 'tuple', 'rtcpTuple', 'appData'];
 // What this plane carries beyond WHIP and WHEP (step 2: the recorder's plain RTP transports; step 3: the restreams'
-// ffmpeg). Live asks for no more.
-const CAN = ['plain', 'restream'];
+// ffmpeg; step 4: the site's player and the browser studio, whose transports Live tags and takes back after its start).
+// Live asks for no more.
+const CAN = ['plain', 'restream', 'broadcast'];
 // A restream's ffmpeg, as the plane lists it. Its arguments hold the destination's address and key: never listed,
 // tagged or logged here (docs/media-plane.md, step 3).
 const PROCESS_FIELDS = ['pid', 'state', 'startedAt', 'sendingAt', 'exitCode', 'signalCode', 'appData'];

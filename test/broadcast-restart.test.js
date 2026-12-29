@@ -151,6 +151,7 @@ function scoped(fixtures, body) {
     const opened = scoped({
         console: { log() {}, warn() {} }, _goLiveMarkOnce() {}, _bcHealthObserve() {}, _bcHealthReconnect() {},
         _bcObserveEvents() {}, _sfuProduceStates: new Map(), _cleanupSfuProduce() {}, _ensureSfuBroadcastReady() {},
+        _sfuTakeBackOnReconnect: () => false,   // no media plane here: nothing to take back (media-plane-restart.test.js)
         broadcastState: { activeStreamId: 5 }, updateBroadcastStatus: (s) => statuses.push(s),
     }, `${extract(bc, '_bcSignalingOpened')}\nreturn _bcSignalingOpened;`);
     const socketA = { name: 'old' }, socketB = { name: 'new' };
