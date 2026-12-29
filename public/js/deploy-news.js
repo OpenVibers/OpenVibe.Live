@@ -11,6 +11,10 @@
     const WORKSHOP = /^(?:main(?:\s+branch)?\s+(?:is\s+)?(?:red|broken|failing)\b|(?:fix|repair|unbreak)\s+(?:(?:red\s+)?main|CI)\b|(?:ci|tests?|testing|refactor(?:ing)?|docs?|documentation|readme|changelog|agents(?:\.md)?|contributing|deps|dependencies|dependency(?:\s+update)?|lockfile)\s*(?::|-)|(?:refactor|bump\s+dependenc(?:y|ies)|update\s+(?:the\s+)?(?:lockfile|dependencies)|(?:test|docs)\s+only)\b)/i;
     // Narrow internal-only descriptions that announce diagnostics, accounting or plumbing, not a visitor change.
     const INTERNAL = /^(?:emit\s+[a-z]+\.[a-z_.]+\b|[^:]+:\s*admin diagnostic\b|[^:]+\s+audit\s*:|[^:]+\s+dry run\s*:|AI costs\s*:|AI viewers\s*:\s*each\b[^:]*\breceipt\b|[^:]+:\s*use a read-only identity path\b|[^:]+:\s*[\w.-]+\.js\s+uses\b)/i;
+    // A change that ships behind an operator's switch changes nothing for a visitor yet: its title names the switch. Turning it on is
+    // the news. (12-29: a card said streams go on through a restart, while that part was still off.) A setting people have
+    // themselves ("a ping for replies, off by default") is news.
+    const SWITCHED_OFF = /\bbehind\s+(?:the\s+)?(?:switch\s+)?[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\((?:still|switched)\s+off(?:\s+for\s+now)?\)|^Media plane step \d+\s*:/;
     const stripPR = s => s.replace(/\s*\(#\d+\)\s*$/, '').trim();
     const stripLive = s => s.replace(/^Live:\s*/i, '').trim();
     const clean = s => stripLive(stripPR(String(s || '').trim())).replace(/\s+/g, ' ');
@@ -33,7 +37,7 @@
     }
     function visitorSubject(subject, files, announcedSubjects, depth = 0) {
         const raw = String(subject || '').trim(), title = clean(raw);
-        if (!title || title === '…' || onlyWorkshopFiles(files) || isBumpTitle(raw) || isBumpTitle(title) || WORKSHOP.test(title) || INTERNAL.test(title)) return null;
+        if (!title || title === '…' || onlyWorkshopFiles(files) || isBumpTitle(raw) || isBumpTitle(title) || WORKSHOP.test(title) || INTERNAL.test(title) || SWITCHED_OFF.test(title)) return null;
         // A revert of an unannounced workshop change is not news. A supplied history can establish
         // that even an otherwise visitor-relevant target was never announced; without it do not
         // guess that a real visitor change never happened.
