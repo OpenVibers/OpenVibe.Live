@@ -86,7 +86,7 @@ of the plane. The only additions:
   new Live taking over from the one draining. Events go to the attached Live only. While none is attached they are
   not kept: `state` says where everything stands.
 
-## What happens when …
+## Restarts, crashes and versions
 
 **Live restarts (a deploy).** SIGTERM runs Live's shutdown. Its `webrtcSFU.closeAll()` closes the socket and
 nothing in the plane. The publisher's RTP keeps going to the plane's ports, and the plane keeps forwarding it to the
@@ -168,69 +168,79 @@ Neither is carried over a restart in step 1.
 
 ## Setting it up on the server
 
-None of this is installed by the PR. These are the steps, in order, on the host (`ovhost` or by hand):
+None of this is installed by the PR. These are the steps, in order, on the host (`ovhost` or by hand).
 
-1. **Env lines** in `/etc/openvibe/live.env`, which both units read:
+### 1. Env lines
 
-   ```
-   LIVE_MEDIA_PLANE_SOCKET=/run/openvibe-live-media/plane.sock
-   LIVE_MEDIA_PLANE_SECRET=<openssl rand -hex 32>
-   # LIVE_MEDIA_PLANE=1 comes last, step 5
-   ```
+In `/etc/openvibe/live.env`, which both units read:
 
-2. **Pin the plane's release**: `sudo ln -sfn /opt/openvibe.live/releases/<the current release> /opt/openvibe.live/media-plane`.
-   `ovhost` must not prune the release this link points at.
+```
+LIVE_MEDIA_PLANE_SOCKET=/run/openvibe-live-media/plane.sock
+LIVE_MEDIA_PLANE_SECRET=<openssl rand -hex 32>
+# LIVE_MEDIA_PLANE=1 comes last, step 5
+```
 
-3. **The plane's unit**, `/etc/systemd/system/openvibe-live-media.service`:
+### 2. Pin the plane's release
 
-   ```ini
-   [Unit]
-   Description=OpenVibe.Live media plane (mediasoup; WHIP and WHEP connections that outlive a Live restart)
-   After=network.target
-   # No PartOf=/BindsTo=openvibe-live.service: a Live restart must never reach this unit.
+`sudo ln -sfn /opt/openvibe.live/releases/<the current release> /opt/openvibe.live/media-plane`.
+`ovhost` must not prune the release this link points at.
 
-   [Service]
-   Type=simple
-   User=ubuntu
-   Group=ubuntu
-   WorkingDirectory=/opt/openvibe.live/media-plane
-   EnvironmentFile=/etc/openvibe/live.env
-   Environment=NODE_ENV=production
-   Environment=PATH=/usr/local/bin:/usr/bin:/bin
-   ExecStart=/usr/bin/env node /opt/openvibe.live/media-plane/server/media-plane/server.js
-   Restart=always
-   RestartSec=1
-   RuntimeDirectory=openvibe-live-media
-   RuntimeDirectoryMode=0700
-   RuntimeDirectoryPreserve=yes
-   LimitNOFILE=65536
-   NoNewPrivileges=true
-   PrivateTmp=true
-   ProtectSystem=strict
-   ProtectHome=read-only
+### 3. The plane's unit
 
-   [Install]
-   WantedBy=multi-user.target
-   ```
+Write `/etc/systemd/system/openvibe-live-media.service`:
 
-4. **Live's drop-in**, `/etc/systemd/system/openvibe-live.service.d/media-plane.conf`. It uses `Wants`, not
-   `Requires` or `PartOf`, so stopping either unit never stops the other:
+```ini
+[Unit]
+Description=OpenVibe.Live media plane (mediasoup; WHIP and WHEP connections that outlive a Live restart)
+After=network.target
+# No PartOf=/BindsTo=openvibe-live.service: a Live restart must never reach this unit.
 
-   ```ini
-   [Unit]
-   Wants=openvibe-live-media.service
-   After=openvibe-live-media.service
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/openvibe.live/media-plane
+EnvironmentFile=/etc/openvibe/live.env
+Environment=NODE_ENV=production
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node /opt/openvibe.live/media-plane/server/media-plane/server.js
+Restart=always
+RestartSec=1
+RuntimeDirectory=openvibe-live-media
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
 
-   [Service]
-   ReadWritePaths=/run/openvibe-live-media
-   ```
+[Install]
+WantedBy=multi-user.target
+```
 
-   Then `sudo systemctl daemon-reload && sudo systemctl enable --now openvibe-live-media`, and check the journal
-   says `ready on /run/openvibe-live-media/plane.sock`.
+### 4. Live's drop-in
 
-5. **Turn the switch on when nobody is live**: add `LIVE_MEDIA_PLANE=1`, then `sudo ovhost deploy live --restart --wait-idle`.
-   This one restart still cuts, because the in-process worker goes. After it, `/api/ready` shows `sfu` ok and the
-   journal says `media plane attached`.
+Write `/etc/systemd/system/openvibe-live.service.d/media-plane.conf`. It uses `Wants`, not
+`Requires` or `PartOf`, so stopping either unit never stops the other:
+
+```ini
+[Unit]
+Wants=openvibe-live-media.service
+After=openvibe-live-media.service
+
+[Service]
+ReadWritePaths=/run/openvibe-live-media
+```
+
+Then `sudo systemctl daemon-reload && sudo systemctl enable --now openvibe-live-media`, and check the journal
+says `ready on /run/openvibe-live-media/plane.sock`.
+
+### 5. Turn the switch on when nobody is live
+
+Add `LIVE_MEDIA_PLANE=1`, then `sudo ovhost deploy live --restart --wait-idle`.
+This one restart still cuts, because the in-process worker goes. After it, `/api/ready` shows `sfu` ok and the
+journal says `media plane attached`.
 
 ## The way back
 
