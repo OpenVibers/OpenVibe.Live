@@ -40,3 +40,12 @@ const [file, popout] = pages.find(([f]) => f === 'popout-chat.html');
 assert.ok(popout.includes('src="/js/vibes.js"'), 'the pop-out opens Subscribe and Send Vibes');
 drawn.flatMap(([, f]) => f.css).filter((css) => /money/.test(css)).forEach((css) => assert.ok(popout.includes(`href="${css}"`), `${file} loads ${css}`));
 console.log('chat pages scripts: the pop-out has the styles of the dialogs it opens');
+
+// Every local script a chat page names is a file Live serves: the pop-out still named /js/cosmetics-ui.js after the
+// file went with the move of cosmetics to OpenVibe.Inventory (test/shared-wallet.test.js), a 404 on every open.
+for (const [page, html] of pages) {
+    for (const [, src] of html.matchAll(/<script[^>]+src="(\/js\/[^"?#]+)/g)) {
+        assert.ok(fs.existsSync(path.join(pub, src)), `${page} loads ${src}, which is not in public/`);
+    }
+}
+console.log('chat pages scripts: every /js/ script a chat page loads is there');
