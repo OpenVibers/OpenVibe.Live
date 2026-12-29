@@ -587,7 +587,7 @@ third act measures each part (below).
 
 `test/media-plane-away-chrome.test.js` checks the browser studio and the site's player in real Chrome: the studio runs
 `broadcast.js`'s own produce code and the player is `stream-player.js` itself. Both play on the plane, the plane is
-killed, the studio produces again on Live's own worker after 1.1 s, and the player plays it again after 2.0 to 2.7 s,
+killed, the studio produces again on Live's own worker after 1.1 s, and the player plays it again after 1.6 to 2.7 s,
 both on ports in Live's half. The stream keeps its row and start time, and the streamer sees no message. Without `gone`,
 the same run took 18 s and 20 s.
 
