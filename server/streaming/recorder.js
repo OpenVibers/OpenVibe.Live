@@ -285,9 +285,9 @@ class StreamRecorder {
     }
 
     async startRecording(streamId, protocol, endpoint = {}, opts = {}) {
-        // The media plane carries no PlainRTP yet (docs/media-plane.md, step 2): no Media VOD is made that could get nothing.
-        if (protocol !== 'rtmp' && protocol !== 'jsmpeg' && this._onMediaPlane()) {
-            console.warn(`[VOD] Stream ${streamId} is not recorded by the server: the media plane has no recorder yet`);
+        // A media plane from before step 2 carries no PlainRTP (docs/media-plane.md): no Media VOD is made that could get nothing.
+        if (protocol !== 'rtmp' && protocol !== 'jsmpeg' && this._onMediaPlane() && !this._planeRecords()) {
+            console.warn(`[VOD] Stream ${streamId} is not recorded by the server: the media plane attached carries no recorder`);
             return;
         }
         const stillWanted = opts.stillWanted || (() => true);
@@ -644,6 +644,11 @@ class StreamRecorder {
         const { videoPort, audioPort } = await media.ingestRtpStart(rec.vodId, { video: video || undefined, audio: audio || undefined });
 
         const webrtcState = { roomId, videoTransportId: null, audioTransportId: null };
+        // On a media plane each plain transport carries the recording, so the next Live takes it back (adoptPlaneRecordings).
+        const carry = (kind, producer, every = 0) => (!this._onMediaPlane() ? {} : { appData: { recording: {
+            streamId, vodId: rec.vodId, part: rec.part, mode: rec.mode, why: rec.why, baseTitle: rec.baseTitle,
+            protocol: rec.protocol, startedAt: rec.startedAt, audioOnly: !!rec.audioOnly, kind, producerId: producer.id, keyframeEverySec: every,
+        } } });
         let oldPauseAttempted = false;
         let cutoverAt;
         try {
@@ -653,7 +658,7 @@ class StreamRecorder {
             if (videoProducer && videoPort) {
                 const videoConsumer = await webrtcSFU.createPlainConsumer(
                     roomId, videoProducer.id, '127.0.0.1', videoPort, videoPort + 1,
-                    { keyframeEverySec: StreamRecorder.KEYFRAME_SEC, paused: true }
+                    { keyframeEverySec: StreamRecorder.KEYFRAME_SEC, paused: true, ...carry('video', videoProducer, StreamRecorder.KEYFRAME_SEC) }
                 );
                 webrtcState.videoTransportId = videoConsumer.transportId;
                 if (video.payloadType !== videoConsumer.payloadType) {
@@ -663,7 +668,7 @@ class StreamRecorder {
             if (audio && audioPort) {
                 if (!sourcesCurrent()) throw new Error('recording sources changed during video wiring');
                 const audioConsumer = await webrtcSFU.createPlainConsumer(
-                    roomId, audioProducer.id, '127.0.0.1', audioPort, audioPort + 1, { paused: true }
+                    roomId, audioProducer.id, '127.0.0.1', audioPort, audioPort + 1, { paused: true, ...carry('audio', audioProducer) }
                 );
                 webrtcState.audioTransportId = audioConsumer.transportId;
             }
@@ -692,6 +697,12 @@ class StreamRecorder {
             this.activeRecordings.set(streamId, rec);
         }
         rec.mediaStartedAt = cutoverAt;
+        if (this._onMediaPlane()) {
+            for (const id of [webrtcState.videoTransportId, webrtcState.audioTransportId].filter(Boolean)) {
+                webrtcSFU.tagPlainTransport(roomId, id, { mediaStartedAt: cutoverAt })
+                    .catch((e) => console.warn(`[VOD] stream ${streamId}: start time not written to the media plane: ${e.message}`));
+            }
+        }
         rec.sources = { video: videoProducer, audio: audioProducer };
         rec.webrtcState = webrtcState;
         this._partStarted(stream, rec);
@@ -764,6 +775,74 @@ class StreamRecorder {
      */
     _onMediaPlane() {
         try { return require('../media-plane/client').enabled(); } catch { return false; }
+    }
+
+    /** Does the media plane attached now carry plain RTP (step 2), so a WebRTC recording lives in it? */
+    _planeRecords() {
+        try {
+            const worker = require('./webrtc-sfu').worker;
+            return !!(worker && worker.attached && Array.isArray(worker.can) && worker.can.includes('plain'));
+        } catch { return false; }
+    }
+
+    /**
+     * After Live (re)attaches to a media plane (webrtc-sfu.js _adoptPlane): the recordings the plane still sends to
+     * Media are this process's again, in the same VOD and part, so the replay has no seam and the reconcile finds the
+     * stream recording (no second VOD). Per stream the newest part still sending is kept. A part that never began
+     * sending (Live stopped in the middle of its start) is dropped, as a failed start is; any other part, or one whose
+     * stream is no longer live, is finished.
+     * @param {Array<{ roomId, transport, consumer, streamId, vodId, part, mode, kind, mediaStartedAt }>} carried
+     */
+    async adoptPlaneRecordings(carried = []) {
+        const parts = new Map();
+        for (const c of carried) {
+            if (!c.vodId || !Number(c.streamId)) { try { c.transport.close(); } catch { /* gone */ } continue; }
+            let p = parts.get(c.vodId);
+            if (!p) {
+                p = { streamId: Number(c.streamId), began: !!c.mediaStartedAt, sending: false, rec: {
+                    vodId: c.vodId, protocol: c.protocol || 'webrtc', endpoint: {}, mode: c.mode || 'vod', clipsOnly: c.mode === 'clips',
+                    startedAt: Number(c.startedAt) || Date.now(), part: Number(c.part) || 1, why: c.why || null, baseTitle: c.baseTitle || null,
+                    type: 'rtp', webrtcState: { roomId: c.roomId, videoTransportId: null, audioTransportId: null }, _cancel: false,
+                    mediaStartedAt: Number(c.mediaStartedAt) || null, audioOnly: !!c.audioOnly, audioSettled: true,
+                    videoProducerId: null, audioProducerId: null, sources: { video: null, audio: null },
+                } };
+                parts.set(c.vodId, p);
+            }
+            const kind = c.kind === 'audio' ? 'audio' : 'video';
+            p.rec.webrtcState[`${kind}TransportId`] = c.transport.id;
+            const consumer = c.consumer;
+            if (!consumer || consumer.closed || consumer.paused) continue;
+            p.sending = p.began = true;
+            p.rec[`${kind}ProducerId`] = consumer.producerId;
+            const entry = require('./webrtc-sfu').rooms.get(c.roomId)?.producers.get(consumer.producerId);
+            p.rec.sources[kind] = { id: consumer.producerId, peerId: entry?.peerId, transportId: entry?.transportId, state: 'sending' };
+        }
+        const keep = new Map();   // streamId → the part that goes on
+        for (const p of parts.values()) {
+            const best = keep.get(p.streamId);
+            const at = (x) => x.rec.mediaStartedAt || x.rec.startedAt;
+            if (p.sending && (!best || at(p) > at(best))) keep.set(p.streamId, p);
+        }
+        for (const p of parts.values()) {
+            const { streamId, rec } = p;
+            const had = this.activeRecordings.get(streamId);
+            if (had && had.vodId === rec.vodId) { had.webrtcState = rec.webrtcState; continue; }   // attached again, same process
+            const stream = keep.get(streamId) === p && !had ? await db.getStreamById(streamId).catch(() => null) : null;
+            // A recording this process started meanwhile (the read above yields) is the newer one: it wins.
+            if (stream && Number(stream.is_live) === 1 && !this.activeRecordings.has(streamId)) {
+                if (!rec.mediaStartedAt) rec.mediaStartedAt = rec.startedAt;
+                this.activeRecordings.set(streamId, rec);
+                this._installProducerWatch();
+                this._watchForSending(streamId, rec);
+                console.log(`[VOD] Recording of stream ${streamId} carried on by the media plane (vod ${rec.vodId}, part ${rec.part})`);
+            } else if (p.began) {
+                this._finishPart(streamId, rec);
+            } else {
+                this._closePlainConsumers(rec.webrtcState);
+                await media.ingestRtpStop(rec.vodId).catch(() => {});
+                await this._abort(streamId, rec);
+            }
+        }
     }
 
     /** Does another service record this stream (OpenRestream owns its ingest)? */
@@ -894,6 +973,11 @@ class StreamRecorder {
         this._stopWatching(rec);
         rec._cancel = true;
         this.activeRecordings.delete(streamId);
+        this._finishPart(streamId, rec, stoppedAt);
+    }
+
+    /** A part that is no longer the stream's recording: its consumers close, and Media finishes it (or drops a clips-only one). */
+    _finishPart(streamId, rec, stoppedAt = Date.now()) {
         let finalizing = this._finalizing.get(streamId);
         if (!finalizing) this._finalizing.set(streamId, finalizing = new Set());
         finalizing.add(rec);
@@ -1076,7 +1160,14 @@ class StreamRecorder {
     stopAll() {
         this._startClaims.clear();
         this._produceStarts.clear();
-        for (const [streamId] of this.activeRecordings) {
+        const plane = this._onMediaPlane() && this._planeRecords();
+        for (const [streamId, rec] of this.activeRecordings) {
+            // A media plane goes on sending this part to Media while Live restarts; the next Live takes it back.
+            if (plane && rec.type === 'rtp' && rec.webrtcState && rec.mediaStartedAt && !rec._rolling) {
+                this._stopWatching(rec);
+                this.activeRecordings.delete(streamId);
+                continue;
+            }
             this.stopRecording(streamId);
         }
     }

@@ -109,10 +109,13 @@ class WebRTCSFU extends EventEmitter {
         console.log(`[WebRTC] media plane attached (worker PID ${plane.pid}, ${this.rooms.size} room(s) carried on)`);
     }
 
-    /** Rooms from what the plane holds. Only WHIP and WHEP connections outlive a Live; the rest closed with it. */
+    /**
+     * Rooms from what the plane holds. WHIP and WHEP connections and the recorder's plain transports outlive a Live;
+     * the rest closed with it.
+     */
     async _adoptPlane(objects) {
         this.rooms.clear();
-        const byRouter = new Map(), byTransport = new Map();
+        const byRouter = new Map(), byTransport = new Map(), recordings = [];
         for (const o of objects) {
             if (o._t === 'router') {
                 if (!o.appData.roomId) { o.close(); continue; }
@@ -121,12 +124,27 @@ class WebRTCSFU extends EventEmitter {
                 byRouter.set(o.id, room);
             } else if (o._t === 'transport') {
                 const room = byRouter.get(o._parent);
+                if (room && o.appData.recording) {
+                    const carried = { ...o.appData.recording, mediaStartedAt: o.appData.mediaStartedAt || null,
+                        roomId: room.router.appData.roomId, transport: o, consumer: null };
+                    room.transports.set(`plain-${o.id}`, o);
+                    byTransport.set(o.id, { room, plain: carried });
+                    recordings.push(carried);
+                    continue;
+                }
                 if (!room || !(o.appData.whip || o.appData.whep)) { o.close(); continue; }
                 room.transports.set(`${o.appData.peerId}-${o.id}`, o);
                 byTransport.set(o.id, { room, peerId: o.appData.peerId });
             } else {
                 const at = byTransport.get(o._parent);
                 if (!at) continue;
+                if (at.plain) {
+                    if (o._t !== 'consumer' || at.plain.consumer) { o.close(); continue; }
+                    at.plain.consumer = o;
+                    this._trackPlainConsumer(at.room, at.plain.roomId, at.plain.transport, o,
+                        { keyframeEverySec: at.plain.keyframeEverySec });
+                    continue;
+                }
                 const list = o._t === 'producer' ? at.room.producers : at.room.consumers;
                 list.set(o.id, { [o._t]: o, peerId: at.peerId, transportId: o._parent });
                 o.on('transportclose', () => list.delete(o.id));
@@ -138,6 +156,7 @@ class WebRTCSFU extends EventEmitter {
         }
         await require('./whip-handler').adoptPlaneSessions(this.rooms);
         require('./whep-handler').adoptPlaneSessions(this.rooms);
+        await require('./recorder').adoptPlaneRecordings(recordings);
     }
 
     _newRoom(router) {
@@ -461,8 +480,9 @@ class WebRTCSFU extends EventEmitter {
      * @param {string} remoteIp - Where to send RTP (FFmpeg listen address)
      * @param {number} remoteRtpPort - FFmpeg RTP listen port
      * @param {number} remoteRtcpPort - FFmpeg RTCP listen port
-     * @param {{ keyframeEverySec?: number, paused?: boolean }} [opts] - keyframeEverySec: keep asking the source for a keyframe this often
-     *   (a recording: see RECORDING_KEYFRAME_SEC in recorder.js)
+     * @param {{ keyframeEverySec?: number, paused?: boolean, appData?: object }} [opts] - keyframeEverySec: keep asking the source for a keyframe this often
+     *   (a recording: see RECORDING_KEYFRAME_SEC in recorder.js); appData: the transport's tag, which a media plane hands
+     *   to the next Live (the recorder's `recording`, docs/media-plane.md)
      * @returns {{ transportId, consumerId, kind, rtpParameters, payloadType, ssrc, clockRate }}
      */
     async createPlainConsumer(roomId, producerId, remoteIp, remoteRtpPort, remoteRtcpPort, opts = {}) {
@@ -482,6 +502,7 @@ class WebRTCSFU extends EventEmitter {
                 listenIp: { ip: '127.0.0.1' },
                 rtcpMux: false,
                 comedia: false,
+                ...(opts.appData ? { appData: { peerId: '__restream__', ...opts.appData } } : {}),
             });
         } catch (err) {
             console.error(`[WebRTC] createPlainTransport failed in room ${roomId} ` +
@@ -503,7 +524,11 @@ class WebRTCSFU extends EventEmitter {
             throw err;
         }
 
-        // Track for cleanup
+        return this._trackPlainConsumer(room, roomId, transport, consumer, opts);
+    }
+
+    /** A plain consumer and its transport, kept in the room with their cleanup and keyframe timers (made, or carried on by a media plane). */
+    _trackPlainConsumer(room, roomId, transport, consumer, opts = {}) {
         const key = `plain-${transport.id}`;
         room.transports.set(key, transport);
         room.consumers.set(consumer.id, { consumer, peerId: '__restream__' });
@@ -587,6 +612,12 @@ class WebRTCSFU extends EventEmitter {
             rtcpFeedback: codec?.rtcpFeedback || [],
             headerExtensions: consumer.rtpParameters.headerExtensions || [],
         };
+    }
+
+    /** Write down on a plain transport what the next Live needs to carry it on (a media plane's tag; nothing in-process). */
+    async tagPlainTransport(roomId, transportId, appData) {
+        const transport = this.rooms.get(roomId)?.transports.get(`plain-${transportId}`);
+        if (transport && typeof transport.tag === 'function') await transport.tag(appData);
     }
 
     /** Pause the old RTP output before any prepared replacement can send to Media. */
