@@ -9977,6 +9977,8 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
 html.chat-hide-avatars .chat-rows > .chat-msg:has(> .chat-avatar-wrap) { padding-left: 2px; }
 .chat-rows > .chat-msg:has(> .chat-avatar-wrap) > .chat-time-inline { float: right; margin: 0 2px 0 8px; line-height: inherit; }
 .chat-rows > .chat-msg:has(> .chat-avatar-wrap):not(.is-cont) { margin-top: 6px; }
+/* An emote with a size of its own can be four lines high: the name stays beside the picture, at its top. */
+.chat-rows > .chat-msg .chat-emote[style*='height'] { vertical-align: top; }
 .chat-rows > .chat-msg:has(> .chat-avatar-wrap):first-child { margin-top: 0; }
 .chat-rows > .chat-msg.is-cont { margin-top: -2px; }
 .chat-rows > .chat-msg.is-cont > :is(.chat-avatar-wrap, .chat-badge, .chat-ai-badge, .chat-hat, .chat-ws-badge) { display: none; }
