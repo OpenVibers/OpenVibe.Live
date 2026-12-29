@@ -9829,15 +9829,62 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
    nobody is looking at.
 
    home-fx.js already toggles .fx-live on [data-fx-viewport] containers as they enter and leave the
-   viewport; only a handful of animations were gated on it by hand, which meant every new effect
-   had to remember to opt in and most did not. This makes it structural: anything inside a section
-   that is not currently live is paused, whatever it is. Paused holds the current frame rather
-   than resetting, so scrolling back does not restart mid-effect.
+   viewport, and anything inside a section that is not currently live is paused. Paused holds the
+   current frame rather than resetting, so scrolling back does not restart mid-effect.
+
+   The pause names each animated element by a class it carries (12-29). Written as "every element and
+   both its pseudo-elements" (`[data-fx-viewport]:not(.fx-live) *`, `*::before`, `*::after`), it was the
+   costliest rule on the page: tried on all ~1,300 elements at every restyle, and a ::before and ::after
+   style worked out for each of the 11,000 matches (at 390 px with the processor slowed 4x, the home
+   restyles for 3.8 s in its first 8). A selector that ends in a class is tried only on elements with
+   that class. test/home-fx-pause-named.test.js fails when an animation in the home's styles is not
+   listed here (or gated on .fx-live itself), so a new effect cannot forget it.
    ═══════════════════════════════════════════════════════════════ */
 [data-fx-viewport]:not(.fx-live),
-[data-fx-viewport]:not(.fx-live) *::before,
-[data-fx-viewport]:not(.fx-live) *::after,
-[data-fx-viewport]:not(.fx-live) * {
+[data-fx-viewport]:not(.fx-live)::before,
+[data-fx-viewport]:not(.fx-live) .hero-float,
+[data-fx-viewport]:not(.fx-live) .hero-bg-layer,
+[data-fx-viewport]:not(.fx-live) .hero-stat--live > i,
+[data-fx-viewport]:not(.fx-live) .hero-stat-full,
+[data-fx-viewport]:not(.fx-live) .hero-stat-strip,
+[data-fx-viewport]:not(.fx-live) .hsd-pulse::after,
+[data-fx-viewport]:not(.fx-live) .sg-live-dot,
+[data-fx-viewport]:not(.fx-live) .live-dot,
+[data-fx-viewport]:not(.fx-live) .live-dot::after,
+[data-fx-viewport]:not(.fx-live) .ov-row-mark,
+[data-fx-viewport]:not(.fx-live) .ov-row-tile::after,
+[data-fx-viewport]:not(.fx-live) .stream-card-appear,
+[data-fx-viewport]:not(.fx-live) .ov-enter,
+[data-fx-viewport]:not(.fx-live) .home-rail-skel,
+[data-fx-viewport]:not(.fx-live) .moment-skel,
+[data-fx-viewport]:not(.fx-live) .ovfd-post,
+[data-fx-viewport]:not(.fx-live) .cta-btn-glow::after,
+[data-fx-viewport]:not(.fx-live) .cta-embers span,
+[data-fx-viewport]:not(.fx-live) .cta-hero-grad,
+[data-fx-viewport]:not(.fx-live) .cta-live-dot,
+[data-fx-viewport]:not(.fx-live) .home-cta-feature,
+[data-fx-viewport]:not(.fx-live) .star-card-border,
+[data-fx-viewport]:not(.fx-live) .star-card-border::before,
+[data-fx-viewport]:not(.fx-live) .star-btn-watch::after,
+[data-fx-viewport]:not(.fx-live) .star-more,
+[data-fx-viewport]:not(.fx-live) .star-avatar-ring,
+[data-fx-viewport]:not(.fx-live) .star-avatar-glow,
+[data-fx-viewport]:not(.fx-live) .star-petals span,
+[data-fx-viewport]:not(.fx-live) .star-live-pill,
+[data-fx-viewport]:not(.fx-live) .star-kicker i,
+[data-fx-viewport]:not(.fx-live) .ovnet-sky i,
+[data-fx-viewport]:not(.fx-live) .ovnet-dot::after,
+[data-fx-viewport]:not(.fx-live) .ovnet-switch-go > i,
+[data-fx-viewport]:not(.fx-live) .tour-core-spin,
+[data-fx-viewport]:not(.fx-live) .tour-feat,
+[data-fx-viewport]:not(.fx-live) .tour-in-ico::after,
+[data-fx-viewport]:not(.fx-live) .ovg-quest-wave,
+[data-fx-viewport]:not(.fx-live) .ovg-quest-bub,
+[data-fx-viewport]:not(.fx-live) .ovg-quest-sheen,
+[data-fx-viewport]:not(.fx-live) .ovg-quest-ico,
+[data-fx-viewport]:not(.fx-live) .ovg-quest-pop,
+[data-fx-viewport]:not(.fx-live) .ovg-join-glow,
+[data-fx-viewport]:not(.fx-live) .ovg-join-caret {
     animation-play-state: paused !important;
 }
 
