@@ -9958,7 +9958,7 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
 .ov-conn-pill[data-state="offline"] .ov-conn-dot { background: var(--danger); }
 .ov-conn-pill[data-state="connected"] .ov-conn-dot { background: var(--success); }
 @keyframes ovConnPulse { 50% { transform: scale(0.55); opacity: 0.5; } }
-.chat-conn-status { font-style: italic; opacity: 0.85; }
+.chat-conn-status, .chat-stale-note { font-style: italic; opacity: 0.85; }
 .chat-conn-status[data-state="connected"] { color: var(--success-text, var(--success)); }
 html[data-ov-motion=off] .ov-conn-pill{transform: translate3d(-50%, 0, 0)}
 
@@ -10101,7 +10101,8 @@ html:not(.ov-adult-ok) [data-ov-labels*="18+"]:not([data-ov-gate-state="open"]) 
 .chat-msg.chat-event-compact:is(.chat-ev--rundown,.chat-ev--vod) .chat-ev-sub { grid-column:2; grid-row:1; }
 /* The time stands at the right edge, so nothing is left for its dot to separate. */
 .chat-msg.chat-event-compact .chat-ev-what + .chat-ev-meta::before { content:none; }
-.chat-msg.chat-event-compact .chat-ev-pic { width:82px; max-width:30%; flex:none; }
+/* No max-width in %: the picture is a grid column of its own, so 30% of that column was 25 px (12-28). */
+.chat-msg.chat-event-compact .chat-ev-pic { width:82px; flex:none; }
 .chat-msg.chat-event-compact .chat-ev-line { flex-wrap:nowrap; }
 .chat-msg.chat-event-compact .chat-ev-line b { flex:0 1 auto; }
 .chat-msg.chat-event-compact .chat-ev-body { min-width:0; }
