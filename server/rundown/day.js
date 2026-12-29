@@ -156,7 +156,11 @@ async function summary(date, takes) {
     const visible = new Set(takes.map((t) => t.id));
     const cites = (s) => s && Array.isArray(s.take_ids) && s.take_ids.length > 0 && s.take_ids.every((id) => visible.has(Number(id)));
     const fits = cached && Array.isArray(cached.sentences) && cached.sentences.every(cites);
-    if (fits && (ended || Date.now() - Number(cached.generated_at) < 3600000) && summaryTakeIds(cached)
+    // A day that is over is written once, and again when a take it never read is among its first ones now: its recording was
+    // made public after the fact (12-28).
+    const read = new Set(fits ? summaryTakeIds(cached) || [] : []);
+    const settled = ended && takes.slice(0, 30).every((t) => read.has(Number(t.id)));
+    if (fits && (settled || Date.now() - Number(cached.generated_at) < 3600000) && summaryTakeIds(cached)
         && await sourcesPublic(summaryTakeIds(cached))) return cached;
     const enabled = await db.getSetting('ai_rundown_day_summary_enabled');
     if (!['true', '1'].includes(String(enabled))) return { status: 'disabled', sentences: [] };
