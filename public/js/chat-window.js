@@ -24,6 +24,7 @@
         state = null;
         root.removeEventListener('message', onMessage);
         root.removeEventListener('openvibe-auth-changed', again);
+        root.visualViewport?.removeEventListener('resize', fit);
         s.handle.destroy();
         s.host.remove();
         const w = box();
@@ -54,6 +55,12 @@
         if (typeof navigate === 'function') navigate(u.pathname + u.search + u.hash); else root.location.assign(u.pathname + u.search + u.hash);
     }
 
+    /** The height a keyboard on the screen leaves (the page itself keeps its own): beside the page on a low screen the window is that high. */
+    function fit() {
+        const v = root.visualViewport, w = box();
+        if (v && w && !(v.scale > 1.01)) w.style.setProperty('--fcw-vh', `${Math.round(v.height)}px`);
+    }
+
     /** Put the chat in the window. false = Live's own list stays (it is already there, and stays connected). */
     function mount() {
         if (failed) return false;
@@ -78,6 +85,8 @@
         w.classList.add('is-chat-app');
         root.addEventListener('message', onMessage);
         root.addEventListener('openvibe-auth-changed', again);
+        root.visualViewport?.addEventListener('resize', fit);
+        fit();
         return true;
     }
 

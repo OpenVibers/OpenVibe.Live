@@ -62,7 +62,7 @@
         "/shared/kit-web.js",
         "/js/ov-rail.js",
         "/js/ov-live-realtime.js",
-        "/js/card-preview.js",
+        "/js/card-preview-live.js",
         "/js/home-hero-copy.js",
         "/js/app-home.js",
         "/js/ov-odometer.js",
@@ -93,6 +93,7 @@
       ],
       "js": [
         "/shared/kit-web.js",
+        "/js/card-preview-live.js",
         "/js/content-feed.js"
       ]
     },
@@ -198,7 +199,7 @@
         "/js/channel-socials.js",
         "/js/channel-chat-resize.js",
         "/js/channel-support.js",
-        "/js/card-preview.js",
+        "/js/card-preview-live.js",
         "/shared/ov-tabs.js",
         "/js/app-channel.js",
         "/js/viewer-deck.js",
@@ -373,7 +374,8 @@
       "css": [
         "/shared/kit.css",
         "/css/features/broadcast.css",
-        "/css/broadcast.css"
+        "/css/broadcast.css",
+        "/css/features/page-there.css"
       ],
       "deps": [
         "money",
@@ -389,7 +391,7 @@
         "/js/broadcast-media-setup.js",
         "/shared/ov-capture.js",
         "/js/broadcast-devices.js",
-        "/js/call.js", "/js/restream-issue.js", "/js/broadcast-workspace.js", "/js/broadcast-events.js",
+        "/js/call.js", "/js/restream-issue.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
         "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",

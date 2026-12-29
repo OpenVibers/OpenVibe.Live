@@ -53,6 +53,18 @@ const captionSessions = createCaptionSessions();
 const captionCueRate = makeCueRateLimiter();
 
 const WS_HEARTBEAT_MS = 30000;
+// One studio page holds a stream (12-29: a stream open in two pages of a phone threw itself off the air, 38 connections
+// in 3 min 40 s, each page's 3 s reconnect replacing the other's socket, each taking the camera from the other). A
+// studio socket says its page (&page=, random per page) and whether a person pressed for it (&take=1: Go live, Resume,
+// Continue here). A press takes the stream over (the older page hears 4010); the same page connecting again replaces
+// itself; an automatic reconnect of another page, while the page holding the stream is there, is refused with
+// STUDIO_ELSEWHERE_CODE and stops. A page that is gone (closed, or silent past the ping) is replaced as before, and a
+// socket without a page (a page from before this) is treated as before.
+const STUDIO_ELSEWHERE_CODE = 4011;
+const STUDIO_SILENT_MS = WS_HEARTBEAT_MS + 10000;
+// A duel anyway (more than this many takeovers between pages in the window): the page last pressed in keeps it.
+const STUDIO_DUEL_TAKEOVERS = 4;
+const STUDIO_DUEL_WINDOW_MS = 30000;
 const MAX_SEND_BACKPRESSURE = 512 * 1024;
 // A keyframe ask from a viewer costs every viewer of that stream a large I-frame, so asks are limited per consumer.
 // The window is a little shorter than the 2 s pace the viewer's own recovery ladder asks at: with both at exactly 2 s an
@@ -241,6 +253,18 @@ class BroadcastServer extends EventEmitter {
             if (m) this._onStudioSendTransportDown(parseInt(m[1], 10), peerId, transportId, iceState);
         });
 
+        // The media plane died with these streams (docs/media-plane.md): each studio produces again at once, on Live's own
+        // worker (`gone`: its send transport went with the plane; a page from before that ignores it is asked by the backoff).
+        webrtcSFU.on('plane-lost', ({ roomIds }) => {
+            for (const roomId of roomIds) {
+                const m = /^stream-(\d+)$/.exec(roomId);
+                if (!m) continue;
+                const bws = this.rooms.get(Number(m[1]))?.broadcaster;
+                if (bws && bws.readyState === WebSocket.OPEN && this.clients.get(bws)?.role === 'broadcaster') this.safeSend(bws, { type: 'sfu-produce-request', gone: true });
+                this._askStaleBroadcaster(Number(m[1]));
+            }
+        });
+
         // When a WHIP producer is removed (ICE timeout / DELETE), notify active SFU viewers
         // so they learn the source is gone and can wait cleanly instead of showing frozen video.
         webrtcSFU.on('producer-removed', ({ roomId, kind }) => {
@@ -346,8 +370,10 @@ class BroadcastServer extends EventEmitter {
         }
 
         ws.isAlive = true;
+        ws._heardAt = Date.now();
         ws.on('pong', () => {
             ws.isAlive = true;
+            ws._heardAt = Date.now();
             // A quiet room need not change again after this socket's send buffer drains.
             const room = this.rooms.get(streamId);
             if (room?._missedViewerCounts?.has(ws)) this._retryViewerCount(room, ws);
@@ -454,9 +480,18 @@ class BroadcastServer extends EventEmitter {
         // leave a viewer (or a broadcaster) that nothing ever removes.
         if (ws.readyState !== WebSocket.OPEN) return;
 
+        const page = role === 'broadcaster' && /^[A-Za-z0-9-]{8,64}$/.test(url.searchParams.get('page') || '') ? url.searchParams.get('page') : '';
+        const take = !!page && url.searchParams.get('take') === '1';
+        const refused = role === 'broadcaster' && this._studioPageRefused(streamId, page, take);
+        if (refused) {
+            if (refused === 'elsewhere') console.log(`[Broadcast] stream ${streamId}: a studio page reconnected by itself while another page holds the stream: refused (${STUDIO_ELSEWHERE_CODE})`);
+            ws.close(STUDIO_ELSEWHERE_CODE, 'The stream goes on in another page');
+            return;
+        }
+
         const peerId = `peer-${this.nextPeerId++}`;
 
-        const clientInfo = { user, streamId, role, peerId, ip, ws, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
+        const clientInfo = { user, streamId, role, peerId, ip, ws, page, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
         this.clients.set(ws, clientInfo);
 
         // Set up room
@@ -473,8 +508,11 @@ class BroadcastServer extends EventEmitter {
                 room._disconnectTimer = null;
             }
             // Close old broadcaster if any
+            if (take) room._pressedPage = page;
             if (room.broadcaster) {
                 const oldWs = room.broadcaster;
+                const oldPage = this.clients.get(oldWs)?.page || '';
+                if (oldPage !== page) room._takeovers = [...(room._takeovers || []), Date.now()].slice(-STUDIO_DUEL_TAKEOVERS - 1);
                 room._missedViewerCounts?.delete(oldWs);
                 this.clients.delete(oldWs);
                 try { oldWs.close(4010, 'Replaced by new broadcaster'); } catch {}
@@ -545,6 +583,7 @@ class BroadcastServer extends EventEmitter {
 
         // Handle messages
         const onMessage = (data) => {
+            ws._heardAt = Date.now();
             try {
                 const msg = JSON.parse(data);
                 this.handleMessage(ws, msg);
@@ -566,6 +605,30 @@ class BroadcastServer extends EventEmitter {
 
         // Then what it said while it was checked, after the welcome above.
         for (const data of early.splice(0)) onMessage(data);
+    }
+
+    /**
+     * Whether a studio socket of `page` (pressed for: `take`) is refused because another page holds the stream (see
+     * STUDIO_ELSEWHERE_CODE): false, 'elsewhere', or 'duel'. Nobody holding it, or a holder silent past the ping, is not
+     * holding it.
+     */
+    _studioPageRefused(streamId, page, take) {
+        const room = this.rooms.get(streamId);
+        const holder = room && room.broadcaster;
+        const info = holder && holder.readyState === WebSocket.OPEN && this.clients.get(holder);
+        if (!info || Date.now() - (holder._heardAt || 0) > STUDIO_SILENT_MS) return false;
+        const held = info.page || '';
+        if (page && page === held) return false;
+        const now = Date.now();
+        const recent = (room._takeovers || []).filter((at) => now - at < STUDIO_DUEL_WINDOW_MS).length;
+        if (recent > STUDIO_DUEL_TAKEOVERS && room._pressedPage && held === room._pressedPage && !take) {
+            if (!room._duelSaidAt || now - room._duelSaidAt > STUDIO_DUEL_WINDOW_MS) {
+                room._duelSaidAt = now;
+                console.log(`[Broadcast] stream ${streamId}: two studio pages took the stream from each other ${recent} times in ${STUDIO_DUEL_WINDOW_MS / 1000} s; the page last pressed in keeps it`);
+            }
+            return 'duel';
+        }
+        return !!page && !take ? 'elsewhere' : false;
     }
 
     /** M30 step 4: one caption cue to every viewer socket of a stream. */
@@ -731,6 +794,10 @@ class BroadcastServer extends EventEmitter {
                     this._handleSfuProduce(ws, client, msg);   // floating-ok: the handler catches and reports its own errors (never rejects)
                 }
                 break;
+            case 'sfu-resume':
+                // A media plane kept this studio's send transport through a Live restart: it takes it back with its key.
+                if (client.role === 'broadcaster' && room.broadcaster === ws) this._handleSfuResume(ws, client, msg);
+                break;
             case 'sfu-stop-produce':
                 if (client.role === 'broadcaster') {
                     console.log(`[SFU Signaling] stream ${client.streamId}: stop-produce`);
@@ -774,6 +841,9 @@ class BroadcastServer extends EventEmitter {
                 break;
 
             // ── Viewer health (plan L23): telemetry, keyframe asks, transport restarts ──
+            case 'sfu-viewer-resume':
+                if (client.role === 'viewer') this._handleSfuViewerResume(ws, client, msg);
+                break;
             case 'sfu-viewer-telemetry':
                 if (client.role === 'viewer') this._handleSfuViewerTelemetry(ws, client, msg);
                 break;
@@ -1210,10 +1280,12 @@ class BroadcastServer extends EventEmitter {
     async _handleSfuCreateTransport(ws, client) {
         try {
             const roomId = `stream-${client.streamId}`;
-            const transport = await webrtcSFU.createTransport(roomId, `sfu-${client.peerId}`);
+            // On a media plane the transport outlives Live, and only this page's key takes it back (docs/media-plane.md).
+            const hold = webrtcSFU.holdTag('studio', roomId);
+            const transport = await webrtcSFU.createTransport(roomId, `sfu-${client.peerId}`, hold ? { appData: hold.appData } : {});
             const iceServers = this._getIceServers();
             console.log(`[Broadcast] SFU create transport for ${client.peerId} using ${iceServers.length} ICE server(s)`);
-            this.safeSend(ws, { type: 'sfu-transport-created', ...transport, iceServers });
+            this.safeSend(ws, { type: 'sfu-transport-created', ...transport, iceServers, ...(hold ? { resumeKey: hold.key } : {}) });
         } catch (err) {
             console.error('[Broadcast] SFU create-transport error:', err.message);
             this.safeSend(ws, { type: 'sfu-error', error: err.message });
@@ -1255,6 +1327,55 @@ class BroadcastServer extends EventEmitter {
             console.error('[Broadcast] SFU produce error:', err.message);
             this.safeSend(ws, { type: 'sfu-error', error: err.message });
         }
+    }
+
+    /**
+     * After a Live restart on a media plane, the studio's socket is new and its send transport and producers are still
+     * in the plane: with its key the page takes them back and goes on sending, with the same producers (no new produce,
+     * so viewers stay on them). Anything else is answered ok: false, and the page produces again as today.
+     */
+    _handleSfuResume(ws, client, msg) {
+        const roomId = `stream-${client.streamId}`;
+        const got = webrtcSFU.claimTransport(roomId, msg.transportId, msg.key, 'studio', `sfu-${client.peerId}`);
+        if (!got) return this.safeSend(ws, { type: 'sfu-resumed', ok: false });
+        // A send transport with no producer left sends nothing: let it go and say no, so the page produces again at once
+        // (as the player's viewer transport with no consumer, below).
+        if (!got.producers.length) {
+            webrtcSFU.closeTransport(roomId, `sfu-${client.peerId}`, got.transport.id);
+            return this.safeSend(ws, { type: 'sfu-resumed', ok: false });
+        }
+        console.log(`[Broadcast] stream ${client.streamId}: the studio took its send transport ${got.transport.id} back (${got.producers.length} producer(s))`);
+        this.safeSend(ws, { type: 'sfu-resumed', ok: true, transportId: got.transport.id, producers: got.producers.map((p) => ({ id: p.id, kind: p.kind })) });
+        this._notifyPendingWatchers(client.streamId);
+    }
+
+    /**
+     * The same for a viewer of the site's player: its receive transport and consumers become this socket's, so it is
+     * counted once, as before the restart, and its picture never stopped. Not held or not its key: ok: false, and the
+     * player watches again as today.
+     */
+    _handleSfuViewerResume(ws, client, msg) {
+        const roomId = `stream-${client.streamId}`;
+        const got = !client._sfuViewerTransportId && !client._sfuViewerCreating
+            && webrtcSFU.claimTransport(roomId, msg.transportId, msg.key, 'viewer', client.peerId);
+        if (!got) return this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: false });
+        // A transport with no consumer left (its producer went while Live was away) shows nothing: let it go and say no,
+        // so the player watches again at once instead of a black picture until its health check notices (about 10 s).
+        if (!got.consumers.length) {
+            webrtcSFU.closeTransport(roomId, client.peerId, got.transport.id);
+            return this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: false });
+        }
+        const now = Date.now();
+        Object.assign(client, {
+            _sfuViewerTransportId: got.transport.id, _sfuViewerRoomId: roomId, _sfuViewerRoom: webrtcSFU.rooms.get(roomId),
+            _sfuViewerConsumerIds: got.consumers.map((c) => c.id), _sfuViewerHadConsumers: got.consumers.length > 0,
+            _sfuViewerEverConsumed: true, _sfuViewerReadyAt: now, _sfuViewerCreatedAt: now, _sfuViewerConnectedAt: now, _sfuCountObserved: undefined,
+        });
+        this._followViewerTransport(ws, client, got.transport);
+        for (const consumer of got.consumers) this._followViewerConsumer(ws, client, consumer);
+        this._viewerCountChanged(ws, client);
+        console.log(`[Broadcast] Viewer ${client.peerId} took its transport ${got.transport.id} back for stream ${client.streamId} (${got.consumers.length} consumer(s))`);
+        this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: true, transportId: got.transport.id, consumers: got.consumers.map((c) => c.id) });
     }
 
     /**
@@ -1667,7 +1788,8 @@ class BroadcastServer extends EventEmitter {
         client._sfuViewerCreating = pending;
 
         try {
-            const transport = await webrtcSFU.createTransport(roomId, client.peerId, { viewerCurrent: current });
+            const hold = webrtcSFU.holdTag('viewer', roomId);
+            const transport = await webrtcSFU.createTransport(roomId, client.peerId, { viewerCurrent: current, ...(hold ? { appData: hold.appData } : {}) });
             if (!transport) return;
             // A disconnect/restart can run between the SFU registering the object and this continuation.
             if (!current()) { transport.release(); return; }
@@ -1694,6 +1816,7 @@ class BroadcastServer extends EventEmitter {
                 iceCandidates: transport.iceCandidates,
                 dtlsParameters: transport.dtlsParameters,
                 iceServers,
+                ...(hold ? { resumeKey: hold.key } : {}),
             });
         } catch (err) {
             if (current()) throw err;

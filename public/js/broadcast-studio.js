@@ -1370,7 +1370,8 @@
         return (window._bcMyLive || []).find((x) => Number(x.managed_stream_id) === id) || null;
     }
     function syncGoLiveDock() {
-        const ready = NARROW.matches && onBroadcastPage() && !!window._bcMyLoaded;
+        // Not while the page says the stream goes on in another window: its Continue here is the one button.
+        const ready = NARROW.matches && onBroadcastPage() && !!window._bcMyLoaded && !$('bc-elsewhere');
         const liveMine = ready ? (window._bcMyLive || []) : [];
         let mode = null, real = null;
         // Live: no dock. The studio's own small End (top right, with its confirm) ends the stream, and its red pill keeps the

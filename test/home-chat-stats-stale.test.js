@@ -154,13 +154,19 @@ function mountedFixture() {
 
     ctx._renderHeroData = renderHeroData;
     const fullStats = { ...CHAT_STATS, weeklyActive: 23, chatMessages: 31, follows: 19 };
-    const boardCounts = (root, key) => [...root.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`)].map(el => el.textContent);
+    // The full board is built on its first open; built here, after the polls, it shows what they wrote.
+    const built = (root) => {
+        const full = root.querySelector('#hero-stat-full');
+        if (full && !full.dataset.built) ctx._buildHeroStatFull(full);
+        return root;
+    };
+    const boardCounts = (root, key) => [...built(root).querySelectorAll(`[data-stat="${key}"] .hero-stat-num`)].map(el => el.textContent);
     home = mountedFixture();
     const initialOutage = run('loadHeroData()');
     requests.shift().resolve({ stats: { ...fullStats, chatMessages: null, chatCountOutages: ['chatMessages'] } });
     await initialOutage;
     assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), ['7', '7'], 'first hydration retains the confirmed SSR count');
-    assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"][data-stat-stale]').length, 2);
+    assert.equal(built(home.wrap).querySelectorAll('[data-stat="chatMessages"][data-stat-stale]').length, 2);
 
     for (const order of ['poll first', 'full first']) {
         for (const outcome of ['available', 'partial outage', 'request failure']) {
@@ -194,7 +200,7 @@ function mountedFixture() {
             assert.match(showAll?.textContent || '', /Show all \d+ stats/, label);
             assert.deepEqual(boardCounts(home.wrap, 'weeklyActive'), outcome === 'request failure' ? ['23', '23'] : ['0', '0'], label);
             assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), outcome === 'available' ? ['—', '—'] : ['31', '31'], label);
-            assert.equal(home.wrap.querySelectorAll('[data-stat-stale]').length, { available: 0, 'partial outage': 2, 'request failure': 4 }[outcome], label);
+            assert.equal(built(home.wrap).querySelectorAll('[data-stat-stale]').length, { available: 0, 'partial outage': 2, 'request failure': 4 }[outcome], label);
             showAll.click();
             assert.equal(showAll.getAttribute('aria-expanded'), 'true', label);
             assert.equal(home.wrap.querySelector('#hero-stat-full').hidden, false, label);
@@ -226,7 +232,7 @@ function mountedFixture() {
             const display = count === null ? '—' : String(count);
             assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), [display, display], 'an older full response cannot overwrite a confirmed Message total');
             assert.deepEqual(boardCounts(home.wrap, 'weeklyActive'), ['9', '9'], 'a partial response confirms the fields it carries');
-            assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"][data-stat-stale]').length, count === null ? 0 : 2);
+            assert.equal(built(home.wrap).querySelectorAll('[data-stat="chatMessages"][data-stat-stale]').length, count === null ? 0 : 2);
         }
     }
 
@@ -235,7 +241,7 @@ function mountedFixture() {
     const recent = { messages: { w: 14, pw: 7 } };
     requests.shift().resolve({ stats: { ...fullStats, recent } });
     await messagesBoard;
-    const messageDelta = () => [...home.wrap.querySelectorAll('[data-stat="chatMessages"] .hero-stat-pair')];
+    const messageDelta = () => [...built(home.wrap).querySelectorAll('[data-stat="chatMessages"] .hero-stat-pair')];
     assert.equal(messageDelta().length, 2);
     const messageOutage = nextPoll();
     requests.shift().resolve({ weeklyActive: 6, prevWeeklyActive: 4 });

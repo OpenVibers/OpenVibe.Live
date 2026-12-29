@@ -153,6 +153,9 @@ async function run() {
             const published = await db.getStreamById(id);
             assert.equal(Number(published.broadcast_id), prev || id);
             assert.equal(published.started_at, published.media_seen_at, "the reservation is timed from actual native media");
+            // One instant: the card's gap is read from the reservation's publication, the stream's start from its media.
+            const reservation = await db.get('SELECT published_at FROM stream_openre_reservations WHERE stream_id = ?', [id]);
+            assert.equal(reservation.published_at, published.media_seen_at, 'native media publishes the reservation when it was stamped');
             assert.notEqual(published.started_at, reservedAt);
             if (resume) {
                 const actualPublication = new Date(published.media_seen_at.replace(' ', 'T') + 'Z');

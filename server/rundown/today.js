@@ -106,6 +106,8 @@ function isDue(stored, { now = Date.now(), total = 0, latest_take_id = null, wit
     // that are public now, still at most once per REFRESH_MS.
     if (withheld) return true;
     const seen = Number(stored.latest_take_id || 0);
+    // More takes than it was written from, none of them newer: a recording was made public after the fact (12-28).
+    if (stored.take_count != null && Number(total) > Number(stored.take_count)) return true;
     return latest_take_id != null && Number(latest_take_id) > seen;
 }
 

@@ -1312,6 +1312,7 @@ async function resumeStreamView(stream) {
         ensureBroadcastChat(stream.id);
         if (typeof refreshChatTTSContext === 'function') refreshChatTTSContext();
         startHeartbeat(stream.id);
+        _bcPressedFor.add(stream.id);   // only a person's tap gets here (Resume, a stream's tab, Continue here)
         await startMediaCapture(stream.id); connectSignaling(stream.id); maybeStartRsRestream(stream.id); startVodRecording(stream.id);
         startGlobalDisplayTimers();
         acquireWakeLock();
@@ -1825,6 +1826,7 @@ async function createNewStream(accept = null) {
             // The live view showed before the camera started, which hid the camera buttons.
             syncBroadcastLiveButtonVisibility();
 
+            _bcPressedFor.add(streamData.id);
             connectSignaling(streamData.id);
             maybeStartRsRestream(streamData.id);
             startHeartbeat(streamData.id); startVodRecording(streamData.id);
@@ -5636,8 +5638,13 @@ function _bcSignalingOpened(ss, ws, streamId) {
         if (_bcGap != null) { _bcHealthObserve(ss); _bcHealthReconnect(ss, _bcGap); } else _bcHealthObserve(ss);
     } catch { /* optional */ }
     try { _bcObserveEvents(ss, { reconnectGapMs: _bcGap }); } catch { /* the card is optional */ }
-    // Clear stale SFU produce state — the server's SFU room is fresh after reconnect,
-    // so any old producers are invalid and would cause "already-producing" false positives.
+    // A media plane kept the send transport through a Live restart (docs/media-plane.md): take it back and go on
+    // sending on the same producers. Otherwise the server's SFU room is fresh after a reconnect, so the old producers
+    // are invalid and would cause "already-producing" false positives: clear them and produce again.
+    if (_sfuTakeBackOnReconnect(streamId, ss)) {
+        if (broadcastState.activeStreamId === streamId) updateBroadcastStatusFromConnections(streamId);
+        return true;
+    }
     if (_sfuProduceStates.has(streamId)) {
         console.log('[SFU Produce] Clearing stale produce state on signaling reconnect for stream', streamId);
         _cleanupSfuProduce(streamId);
@@ -5645,6 +5652,72 @@ function _bcSignalingOpened(ss, ws, streamId) {
     _ensureSfuBroadcastReady(streamId, 'signaling-open');
     if (broadcastState.activeStreamId === streamId) updateBroadcastStatus('checking');
     return true;
+}
+
+/**
+ * The new socket asks for the send transport back with the key the server gave this page for it. → whether it asked
+ * (a live transport and a key); a refusal, or no answer in 5 s, clears it and produces again, as any reconnect does.
+ */
+function _sfuTakeBackOnReconnect(streamId, ss) {
+    const state = _sfuProduceStates.get(streamId);
+    if (!state || !state.resume || !_sfuStateProducing(streamId, state) || state.transport?.connectionState !== 'connected') return false;
+    const answer = _waitForSfuMessage(streamId, 'sfu-resumed', 5000);
+    if (!sendBroadcastSignal(ss, { type: 'sfu-resume', transportId: state.resume.transportId, key: state.resume.key })) {
+        answer.catch(() => {});
+        return false;
+    }
+    answer.catch(() => null).then((msg) => {
+        if (_sfuProduceStates.get(streamId) !== state) return;   // replaced meanwhile: that attempt is the current one
+        if (msg && msg.ok) {
+            console.log('[SFU Produce] The server restarted and gave the send transport back for stream', streamId);
+            return;
+        }
+        console.log('[SFU Produce] The server no longer holds the send transport — producing again for stream', streamId);
+        _cleanupSfuProduce(streamId);
+        _ensureSfuBroadcastReady(streamId, 'signaling-open');
+    });
+    return true;
+}
+
+/* One studio page holds a stream (broadcast-server.js STUDIO_ELSEWHERE_CODE; 12-29: a stream open in two pages of a
+   phone threw itself off the air, each page reconnecting and throwing the other out). Every studio socket says this
+   page's id; one a person pressed for (Go live, Resume, Continue here) also says take=1 until the server welcomed it,
+   and takes the stream over. Told 4010 (another page took it) or 4011 (another page holds it), this page lets it go
+   for good: no reconnect, its camera and microphone free for the other page, the stream itself going on. */
+const BC_PAGE_ID = Array.from(crypto.getRandomValues(new Uint8Array(12)), (x) => x.toString(16).padStart(2, '0')).join('');
+const BC_ELSEWHERE_CODES = [4010, 4011];
+const _bcPressedFor = new Set();
+function _bcStudioSocketUrl(base, token, streamId) {
+    return `${base}/ws/broadcast?token=${token}&streamId=${streamId}&role=broadcaster&page=${BC_PAGE_ID}${_bcPressedFor.has(streamId) ? '&take=1' : ''}`;
+}
+function _bcLetGoElsewhere(streamId, code) {
+    console.log(`[Broadcast] Stream ${streamId} goes on in another page (code=${code}): this page lets it go`);
+    _bcPressedFor.delete(streamId);
+    cleanupStream(streamId);   // camera, microphone, timers, recorders and the socket; nothing that ends the stream
+    if (isStreaming()) { toast('One of your streams goes on in another window.', 'info'); return; }
+    hideBroadcastTabs(); clearGlobalDisplayTimers(); setNavLiveIndicator(false); showStreamManager();
+    _bcShowElsewhere(streamId);
+}
+function _bcShowElsewhere(streamId) {
+    const mgr = document.getElementById('bc-stream-manager');
+    if (!mgr) return;
+    let box = document.getElementById('bc-elsewhere');
+    if (!box) {
+        box = document.createElement('div');
+        box.id = 'bc-elsewhere'; box.className = 'bc-elsewhere'; box.setAttribute('role', 'status');
+        const h = document.createElement('h2'); h.textContent = 'Your stream goes on in another window';
+        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn btn-primary'; btn.textContent = 'Continue here';
+        box.append(h, btn);
+        mgr.prepend(box);
+    }
+    box.querySelector('button').onclick = () => _bcContinueHere(streamId);
+    mgr.classList.add('bc-elsewhere-on');
+    if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
+}
+function _bcContinueHere(streamId) {
+    document.getElementById('bc-elsewhere')?.remove();
+    document.getElementById('bc-stream-manager')?.classList.remove('bc-elsewhere-on');
+    return resumeStream(streamId);   // a fresh camera, and a press: it takes the stream over
 }
 
 function connectSignaling(streamId) {
@@ -5665,9 +5738,9 @@ function connectSignaling(streamId) {
     const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const portSuffix = window.location.port ? `:${window.location.port}` : '';
     const token = localStorage.getItem('token');
-    const wsUrl = `${protocol}://${host}${portSuffix}/ws/broadcast?token=${token}&streamId=${ss.streamData.id}&role=broadcaster`;
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(_bcStudioSocketUrl(`${protocol}://${host}${portSuffix}`, token, ss.streamData.id));
     ss.signalingWs = ws;
+    ss._answered = new Promise((r) => { ss._answer = r; });   // the server's welcome, or its close
     ss._reportedShape = null;   // a new socket (or a restarted server) hears the current shape again
     ss.signalingIntentionalClose = false;
 
@@ -5692,6 +5765,8 @@ function connectSignaling(streamId) {
         if (ss.signalingWs !== ws) return;
         // Only reconnect if this was NOT an intentional close and the stream is still active
         if (ss.signalingIntentionalClose) return;
+        if (ss._answer) ss._answer();
+        if (BC_ELSEWHERE_CODES.includes(ev.code)) { _bcLetGoElsewhere(streamId, ev.code); return; }
 
         // 4005: the server ended this stream (the studio was gone longer than the server waited). Sending on would reach
         // nobody (stream 3407, 04:27: "No picture", 0 viewers, the timer still running), so stop and say so plainly.
@@ -5836,6 +5911,17 @@ function _sfuProduceLost(streamId, why) {
     _sfuProduceRetries.set(streamId, r);
 }
 
+/**
+ * The server asks this page to produce (sfu-produce-request). With `gone` it no longer holds the page's send transport:
+ * the media plane that held it died (docs/media-plane.md). The page lets it go and produces again now, onto Live's own
+ * worker, as when it sees the transport fail itself; before, it answered "already producing" until its connection
+ * timed out, 15 to 20 s of no picture for its viewers.
+ */
+function _sfuProduceRequested(streamId, msg) {
+    if (msg.gone && _sfuProduceStates.has(streamId)) return _sfuProduceLost(streamId, 'gone on the server');
+    _handleSfuProduceRequest(streamId).catch((err) => console.warn('[SFU Produce] Failed:', err.message));
+}
+
 function _resolveSfuMessage(streamId, msg) {
     const pending = _sfuPendingMessages.get(streamId);
     if (!pending?.length) return;
@@ -5939,6 +6025,8 @@ async function _handleSfuProduceRequest(streamId) {
         _goLiveMarkOnce('sfu', streamId);
 
         const transportMsg = await transportWait;
+        // On a media plane the transport outlives a Live restart: this key (this page's alone) takes it back.
+        state.resume = transportMsg.resumeKey ? { transportId: transportMsg.id, key: transportMsg.resumeKey } : null;
 
         const transport = device.createSendTransport({
             id: transportMsg.id,
@@ -6402,6 +6490,8 @@ async function handleSignalingMessage(streamId, msg, sourceWs = null) {
             // closes before this (draining instance, auth failure) keeps retrying quickly.
             ss._serverRestartAt = 0;
             ss._serverRestartReconnectMs = 0;
+            _bcPressedFor.delete(streamId);   // the press was heard: a later reconnect of this page is an automatic one
+            if (ss._answer) ss._answer();
             // Store server-provided ICE servers (includes TURN if configured)
             if (msg.iceServers && Array.isArray(msg.iceServers)) {
                 ss._serverIceServers = msg.iceServers;
@@ -6432,14 +6522,13 @@ async function handleSignalingMessage(streamId, msg, sourceWs = null) {
         case 'sfu-produce-request':
             // Server is asking us to produce our tracks into the Mediasoup SFU
             // so the restream manager can consume them via PlainRtpTransport
-            _handleSfuProduceRequest(streamId).catch(err => {
-                console.warn('[SFU Produce] Failed:', err.message);
-            });
+            _sfuProduceRequested(streamId, msg);
             break;
         case 'sfu-capabilities':
         case 'sfu-transport-created':
         case 'sfu-transport-connected':
         case 'sfu-produced':
+        case 'sfu-resumed':
         case 'sfu-error':
             // These are handled by the SFU produce flow's promise-based handlers
             _resolveSfuMessage(streamId, msg);
@@ -7099,6 +7188,10 @@ async function _bcResumeAfterBackground(awayMs) {
         if (ss.signalingReconnectTimer) { clearTimeout(ss.signalingReconnectTimer); ss.signalingReconnectTimer = null; }
         ss.signalingReconnectDelay = 3000;
         connectSignaling(streamId);
+        // Before the camera: a page whose stream went on in another page hears so first and leaves the camera to it (an
+        // iPhone gives the camera to one page only: taking it back here cut the other page's picture).
+        if (ss._answered) await Promise.race([ss._answered, new Promise((r) => setTimeout(r, 5000))]);
+        if (getActiveStreamState() !== ss) return 'elsewhere';
     }
     // A paused preview looks exactly like a frozen camera.
     const preview = document.getElementById('bc-video-preview');
@@ -8149,6 +8242,8 @@ async function createBroadcastClip() {
             window.OVClipJobs.follow(made.id, jobId, {
                 onReady: () => toast(`${said(name())} is ready`, 'success'),
                 onFailed: (msg) => toast(`${said(name())} could not be cut: ${msg}`, 'error'),
+                onKept: (msg) => toast(`${said(name())} plays, but its own copy could not be made: ${msg}`, 'warning'),
+                onDeleted: () => toast(`${said(name())} was deleted`, 'info'),
             }, undefined, by, { pending });   // the cut is this account's: a reload under another does not follow it
         } else if (!card && still()) {
             toast(`${said(typed)} is saved`, 'success');

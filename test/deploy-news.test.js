@@ -17,6 +17,13 @@ assert.equal(visitorSubject('Live: a change (#2)', ['test/fixture.js', 'public/j
 assert.equal(visitorSubject('Live: a change (#2)', ['package-lock.json']), null);
 assert.equal(visitorSubject('Live: a change (#2)', []), 'A change', 'unavailable file list is not a negative result');
 assert.equal(onlyWorkshopFiles([{ filename: 'docs/new.md', previous_filename: 'public/ui.js' }]), false);
+// A change behind an operator's switch is not news before the switch is turned; a setting people have themselves is (12-29).
+for (const subject of ["Live player: the shared player's buttons over Live's picture, behind LIVE_SHARED_PLAYER (off by default) (#2120)",
+    'Media plane step 2: a WebRTC recording goes on while Live restarts (#2123)', 'Restreams go on while Live restarts (still off)', 'New overlay (switched off for now) (#7)'])
+    assert.equal(visitorSubject(subject), null, subject);
+assert.equal(visitorSubject('--help (#2132)'), null, 'a flag is no news');
+for (const subject of ['Chat: a ping for replies, off by default', 'The camera light goes out when it is switched off', 'Streams go on while Live restarts', 'The chat stays behind the video'])
+    assert.equal(visitorSubject(subject), subject);
 const long = 'Live: ' + 'camera opens faster '.repeat(10) + '(#99)';
 const clipped = visitorSubject(long);
 assert.ok(Array.from(clipped).length <= 120 && clipped.endsWith('…') && /(?:camera|opens|faster)…$/.test(clipped));

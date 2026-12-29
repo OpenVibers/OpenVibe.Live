@@ -26,6 +26,13 @@ assert.match(embed.LOADER_CSS, /\.player-loader-steps[^{]*\.player-loader-kicker
 const clientSource = fs.readFileSync(require('path').join(__dirname, '../public/js/channel-embed.js'), 'utf8');
 assert.match(clientSource, /if \(!stream\)/, 'offline channels render an offline state');
 assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate');
+// The shared player's row (LIVE_SHARED_PLAYER, off by default and never on in an embed) is its own file, fetched only with
+// the switch on: inside stream-player.js it put the embed 260 bytes over the cap below (PR #2120).
+{
+    const player = fs.readFileSync(require('path').join(__dirname, '../public/js/stream-player.js'), 'utf8');
+    assert.ok(!/OVPlayer\.create|function _spSharedPresses/.test(player), 'the shared row is not in the embed\'s player script');
+    assert.match(player, /loadExternalScriptOnce\(src\)/, 'the player fetches the shared row only when it is asked for');
+}
 // Budget what the route ACTUALLY serves eagerly (04:08): every script tag in the embed page, resolved to its file (a future
 // eager tag cannot slip past a hand-kept list) and measured as a visitor gets it: server/web/assets.js sends scripts small
 // since 2026-12-23. The files themselves were 67,677 bytes that night; what is sent was 37,510 (cap 38 KiB: it stays tight).

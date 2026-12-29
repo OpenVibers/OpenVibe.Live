@@ -108,6 +108,30 @@ async function isHidden(streamId) {
 }
 
 /**
+ * Which of these streams may still be shown to everybody, for a site that keeps cards of ended streams (Network's feed:
+ * GET /api/streams/shown). A stream Live does not have is hidden; when Media does not answer, its person's are `unknown`.
+ */
+async function sort(ids) {
+    const out = { shown: [], hidden: [], unknown: [] };
+    const want = [...new Set(ids.map(idOf).filter(Boolean))];
+    if (!want.length) return out;
+    const rows = await db.all(`SELECT id, user_id FROM streams WHERE id IN (${want.map(() => '?').join(',')})`, want);
+    const owner = new Map(rows.map((r) => [Number(r.id), Number(r.user_id)]));
+    const people = [...new Set(owner.values())], state = new Map();
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, people.length) }, async () => {
+        while (next < people.length) { const uid = people[next++]; state.set(uid, await forUser(uid)); }
+    }));
+    for (const id of want) {
+        const s = owner.has(id) ? state.get(owner.get(id)) : null;
+        if (s && !s.complete) out.unknown.push(id);
+        else if (!s || s.hidden.has(id)) out.hidden.push(id);
+        else out.shown.push(id);
+    }
+    return out;
+}
+
+/**
  * The overview everybody reads is written from what everybody may watch (ai/ai-analysis.js keeps in `sources.without` which
  * streams it left out). One written before a stream was hidden is withheld and asked for again: the job takes it next.
  * So is one written from pastes before only public ones were used (`sources.public_pastes`): it may tell of a private
@@ -187,4 +211,4 @@ async function forgetRecording(vodId, streamId) {
     if (uid) kept.delete(uid); else kept.clear();
 }
 
-module.exports = { forUser, isHidden, overviewFor, overviewShown, hidesOverview, pictureGate, forget, forgetRecording, _reset: () => { kept.clear(); askedAgain.clear(); } };
+module.exports = { forUser, isHidden, sort, overviewFor, overviewShown, hidesOverview, pictureGate, forget, forgetRecording, _reset: () => { kept.clear(); askedAgain.clear(); } };

@@ -125,6 +125,36 @@ let browser;
             await p.close();
         }
 
+        // 1b. An admin may keep such lines out of their own chat (chat settings); a viewer and a streamer have no such row.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await p.goto(base, { maxMs: 5000 });
+            await p.evaluate(signedIn);
+            await p.evaluate(`(() => { const box = document.getElementById('global-chat-messages'); box.classList.add('chat-rows');
+                for (const m of ${JSON.stringify([row(520, 'first of three', { user_id: 9 }), row(521, HELD, { user_id: 9, held: { why: 'word' } }), row(522, 'third of three', { user_id: 9 })])}) { const el = buildChatMessageEl(m); box.appendChild(el); }
+                _chatRowsPass(box); window.__shown = () => [...box.querySelectorAll('.chat-msg')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => [e.dataset.msgId, e.classList.contains('is-cont')]);
+                const panel = document.createElement('div'); panel.className = 'chat-settings-panel'; panel.innerHTML = buildSettingsPanelHTML(); document.body.appendChild(panel); syncSettingsPanelUI(); return true; })()`);
+            const sw = "document.querySelector('[data-setting=\"showHeldMessages\"]')";
+            assert.deepStrictEqual(await p.evaluate(`[${sw}.closest('label').hidden, ${sw}.checked]`), [false, true], 'an admin has the switch, on');
+            assert.deepStrictEqual((await p.evaluate('__shown()')).map((x) => x[0]), ['520', '521', '522']);
+            await p.evaluate(`${sw}.click(); true`);
+            assert.deepStrictEqual(await p.evaluate('__shown()'), [['520', false], ['522', true]], 'off: the red line is gone at once, and the two around it stand together');
+            await p.evaluate(`${sw}.click(); true`);
+            assert.deepStrictEqual((await p.evaluate('__shown()')).map((x) => x[0]), ['520', '521', '522'], 'on again: it is back');
+            await p.evaluate(`${sw}.click(); currentUser = { ...currentUser, role: 'streamer' }; applyChatSettings(); true`);
+            assert.deepStrictEqual([(await p.evaluate('__shown()')).length, await p.evaluate(`${sw}.closest('label').getClientRects().length`)], [3, 0], 'without the rank the switch is not on the screen and hides nothing');
+            // The chat over a fullscreen picture is what viewers see: the line comes there once somebody lets it through.
+            await p.evaluate(`_chatScreenLine(${JSON.stringify(row(530, HELD, { held: { why: 'word' } }))}); _chatScreenLine(${JSON.stringify(row(531, PLAIN))}); true`);
+            const screen = '_fullscreenChatRecent.filter((e) => e.id).map((e) => Number(e.id))';
+            assert.deepStrictEqual(await p.evaluate(screen), [531]);
+            await p.evaluate("handleChatMessage({ type: 'chat_held', ids: [530], why: null }); true");
+            assert.deepStrictEqual(await p.evaluate(screen), [531, 530], 'let through: on the picture too');
+            await p.evaluate("handleChatMessage({ type: 'delete-messages', ids: [531] }); true");
+            assert.deepStrictEqual(await p.evaluate(screen), [530], 'taken away: gone from it');
+            assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
+            await p.close();
+        }
+
         // 2. The admin's history read answers after they signed out.
         {
             const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });

@@ -1637,6 +1637,29 @@ async function initWebRTC(stream, options = {}) {
         let _rewatchCount = 0;
         const MAX_REWATCH_ATTEMPTS = 12;
 
+        // A new socket after the old one closed (a Live restart on a media plane, docs/media-plane.md): a transport that is
+        // still up is asked back with its key instead of building a new one, so the picture never stops and this viewer is
+        // counted once. Nothing is asked for a transport that is down: that one watches again as before.
+        const _takeBackSfuViewer = () => {
+            const held = player && player._sfuResume;
+            const transport = player && player._sfuRecvTransport;
+            if (!held || held.ws === player.ws || !transport || transport.id !== held.transportId || transport.connectionState !== 'connected') return false;
+            held.ws = player.ws;
+            if (sendPlayerSignal({ type: 'sfu-viewer-resume', transportId: held.transportId, key: held.key })) return true;
+            // The ask could not go (the socket is backed up or closing): no answer will come, so watch again now.
+            _watchAgainNow('the take-back could not be sent');
+            return false;
+        };
+        // Watch again at once: the server no longer holds this viewer's transport, or could not be asked for it.
+        const _watchAgainNow = (why) => {
+            console.log(`[Player] ${why} — watching again`);
+            player._sfuResume = null;
+            player.watchSent = false;
+            sendPlayerSignal({ type: 'watch' });
+            player.watchSent = true;
+            startWatchOfferTimeout();
+        };
+
         // Start a timer when 'watch' is sent — if the server never acknowledges it with a
         // queue/source/transport response, re-request the watch session.
         const startWatchOfferTimeout = () => {
@@ -1816,6 +1839,16 @@ async function initWebRTC(stream, options = {}) {
                             _watchOnWelcome = false;
                             if (_viewerRewatchTimer && !_watchedJustNow(2000)) scheduleViewerRewatch(0);
                         }
+                        _takeBackSfuViewer();
+                        break;
+                    case 'sfu-viewer-resumed':
+                        // The answer to the take-back: kept, the picture never stopped; not kept, watch again as today.
+                        if (!player?._sfuResume) break;
+                        if (msg.ok) {
+                            console.log('[Player] The server restarted and gave this viewer its transport back');
+                            break;
+                        }
+                        _watchAgainNow('The server no longer holds this viewer\'s transport');
                         break;
                     case 'broadcaster-ready':
                         // Broadcaster connected/reconnected — request to watch
@@ -2197,6 +2230,8 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
         });
         setupStep = 'transport';
         const transportParams = await transportReq;
+        // On a media plane this transport outlives a Live restart, and this key (this page's alone) takes it back.
+        player._sfuResume = transportParams.resumeKey ? { transportId: transportParams.id, key: transportParams.resumeKey, ws } : null;
 
         // Step 4: Create the local RecvTransport
         let iceServers = sanitizeIceServers(transportParams.iceServers);
@@ -4713,6 +4748,19 @@ function setupVideoControls() {
             }
         });
     }
+    _spSharedRow();
+}
+
+/* ── The shared player's buttons (LIVE_SHARED_PLAYER, off by default; plan-one-player step 4, docs/player-controls.md) ──
+ * With the switch on (the channel answer's shared_player) the row under the rewind bar is openvibe-shared player.js laid
+ * in place over Live's picture: public/js/stream-player-shared.js, fetched only then, so with the switch off (and in
+ * every embed, which never turns it on) it costs no byte. A JSMpeg canvas keeps Live's row. */
+function _spSharedRow() {
+    const jsmpeg = playerType === 'jsmpeg' || (streamRef && streamRef.protocol === 'jsmpeg');
+    if (window.OV_LIVE_SHARED_PLAYER !== true || jsmpeg) return typeof _spSharedRowOff === 'function' && _spSharedRowOff();
+    if (typeof _spSharedRowOn === 'function') return _spSharedRowOn();
+    const src = (window.ov && ov.url) ? ov.url('/js/stream-player-shared.js') : '/js/stream-player-shared.js';
+    loadExternalScriptOnce(src).then(() => { if (typeof _spSharedRowOn === 'function') _spSharedRow(); }, (e) => console.warn('[Player] shared row:', e && e.message));
 }
 
 /* ── Clip Recording (rolling buffer with periodic cycling) ──── */
@@ -5051,6 +5099,8 @@ const _clipCutHandlers = {
         openClipTrimEditor(clip.id, cut.account);
     },
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
+    onKept: (msg) => toast('Your clip plays, but its own copy could not be made: ' + msg, 'warning'),
+    onDeleted: () => toast('That clip was deleted', 'info'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
 function _followClipCut(clipId, jobId, by, pending) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by, { pending: !!pending }); }
@@ -5059,6 +5109,8 @@ function _followClipCut(clipId, jobId, by, pending) { window.OVClipJobs.follow(c
 const _clipTrimHandlers = {
     onReady: () => toast('Clip trimmed & saved!', 'success'),
     onFailed: (msg) => toast('The trimmed clip could not be cut: ' + msg, 'error'),
+    onKept: (msg) => toast('Your clip still plays, but the new cut did not finish: ' + msg, 'warning'),
+    onDeleted: () => _clipCutHandlers.onDeleted(),
     onRetry: (job) => _clipCutHandlers.onRetry(job),
 };
 
@@ -5399,7 +5451,7 @@ for (const type of ['pointerup', 'touchend', 'click', 'keydown']) {
         // The embed handles its own clicks; a pointer-up unlock followed by its normal click would toggle again.
         if (!_soundHeldBack || (type !== 'keydown' && hasEmbedSoundChoice())) return;
         if (type === 'keydown' && (e.key === 'Escape' || e.key === 'Tab' || e.metaKey || e.ctrlKey || e.altKey)) return;
-        if (e.target && e.target.closest && e.target.closest('#btn-volume, #volume-slider')) return;
+        if (e.target && e.target.closest && e.target.closest('#btn-volume, #volume-slider, .ov-player-mute, .ov-player-volume-slider')) return;
         unlockSound();
     }, { capture: true, passive: true });
 }

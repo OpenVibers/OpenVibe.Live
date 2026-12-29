@@ -479,7 +479,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                     const bg = typeof _liveBg === 'function' ? _liveBg(pic) : '';
                     liveVodHtml += `
                         <a class="stream-card ch-rec-card is-live" data-stream-id="${esc(String(ls.id))}"${ovViewAttr('vod', v.id)}${typeof previewAttrs === 'function' ? previewAttrs(ls) : ''}${bg ? ` style="--live-bg:${esc(bg)}"` : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
-                            <div class="stream-card-thumb">
+                            <div class="stream-card-thumb" data-ov-preview-box>
                                 ${thumbImg(pic, 'fa-video', v.title, ls.thumbnail_url ? null : `/api/thumbnails/generate/vod/${v.id}`)}
                                 ${audioChip(v)}
                                 <span class="ch-rec-pill"><span class="ch-rec-dot" aria-hidden="true"></span>Recording</span>
@@ -501,7 +501,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
         _selSetContext(canManage, () => _reloadChannelContent(username));
         vodsGrid.innerHTML = liveVodHtml + vods.map(v => _selWrap('vod', v.id, `
             <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(v) : ''}${ovViewAttr('vod', v.id)} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
-                <div class="stream-card-thumb">
+                <div class="stream-card-thumb" data-ov-preview-box>
                     ${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`)}
                     ${_visBadge(v.visibility, v.is_public, canManage)}
                     ${audioChip(v)}
@@ -587,7 +587,7 @@ function renderChannelClipsSection(username, clips, meta = {}) {
         _selSetContext(canManage, () => _reloadChannelContent(username));
         clipsGrid.innerHTML = clips.map(cl => _selWrap('clip', cl.id, `
             <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
-                <div class="stream-card-thumb">
+                <div class="stream-card-thumb" data-ov-preview-box>
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${_visBadge(cl.visibility, cl.is_public, canManage)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
@@ -679,7 +679,7 @@ function _renderClipsTakenGrid(username, data) {
     }
     grid.innerHTML = clips.map(cl => _selWrap('clip', cl.id, `
             <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
-                <div class="stream-card-thumb">
+                <div class="stream-card-thumb" data-ov-preview-box>
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${_visBadge(cl.visibility, cl.is_public, canManage)}
                     ${ovViewsBadge(cardViews(cl))}
@@ -728,7 +728,7 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
     if (clips.length) {
         grid.innerHTML = clips.map(cl => `
             <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
-                <div class="stream-card-thumb">
+                <div class="stream-card-thumb" data-ov-preview-box>
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
                     ${ovViewsBadge(cardViews(cl))}<span class="stream-card-duration">${formatDuration(cl.duration_seconds)}</span>
@@ -1288,6 +1288,8 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         const rsRestream = data.rs_restream || {};
         const restreamLinks = data.restream_links || null;
         const externalViewers = data.external_viewers || null;
+        // The player's buttons: the shared player's when the channel answer says so (LIVE_SHARED_PLAYER, stream-player.js)
+        window.OV_LIVE_SHARED_PLAYER = data.shared_player === true;
 
         // Populate managed streams for the VOD filter bar and resolve managedStreamRef → filter ID
         currentChannelManagedStreams = managedStreams;
@@ -3507,13 +3509,26 @@ function _applyBotEmbed(botEmbed, username) {
     function presenceUI() {
         if (!presenceRow) return;
         const state = presenceState(), folded = !!(state && state.collapsed);
-        const visible = !!(robotId && state && (state.online === false || folded));
+        const known = !!(robotId && state && (state.online === false || folded));
+        // Folded, an offline robot takes no room at all (the owner, 12-28, a phone: "waste of space"): it is one line in the
+        // channel's menu, and its panel is back by itself when it is online. Opened from there, the row says so and closes it.
+        const away = known && folded && state.online === false;
+        const visible = known && !away;   // closed by hand while it is online: the row stays, to open it again
         presenceRow.hidden = !visible;
+        const menuItem = document.getElementById('ch-menu-robot');
+        if (menuItem) {
+            menuItem.hidden = !away;
+            const called = botEmbed && (botEmbed.robot_name || botEmbed.name);
+            const words = menuItem.querySelector('span');
+            if (words) words.textContent = `${typeof called === 'string' && called.trim() ? called.trim().slice(0, 40) : 'Robot'} (offline)`;
+        }
         if (pageEl && pageEl.classList) pageEl.classList.toggle('ch-bot-presence-row', visible);
         if (section && section.classList) {
             section.classList.toggle('ch-bot-offline-folded', folded);
+            section.classList.toggle('ch-bot-away', away);
             section.setAttribute('aria-labelledby', folded ? 'ch-bot-offline-name' : 'ch-bot-heading');
         }
+        if (away && presenceButton) { presenceButton.setAttribute('aria-expanded', 'false'); presenceButton.textContent = 'Show'; }
         if (!visible) return;
         const name = botEmbed && (botEmbed.robot_name || botEmbed.name);
         if (presenceName) presenceName.textContent = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : 'Robot';
@@ -3565,6 +3580,17 @@ function _applyBotEmbed(botEmbed, username) {
         presenceButton.addEventListener('click', () => {
             const visit = _applyBotEmbed.presenceVisit;
             if (visit && !visit.refused) visit.availability.toggle(presenceButton.getAttribute('aria-expanded') !== 'true');
+        });
+    }
+    const robotItem = document.getElementById('ch-menu-robot');
+    if (robotItem && robotItem.dataset.bound !== '1') {
+        robotItem.dataset.bound = '1';
+        robotItem.addEventListener('click', () => {
+            const visit = _applyBotEmbed.presenceVisit;
+            document.getElementById('ch-more')?.removeAttribute('open');
+            if (visit && !visit.refused) visit.availability.toggle(true);
+            document.getElementById('ch-bot-section')?.scrollIntoView({ block: 'nearest' });
+            if (presenceButton) presenceButton.focus({ preventScroll: true });   // the way back: Hide
         });
     }
     // Another robot (or none): its stage says again whether it has a game.
@@ -4032,6 +4058,7 @@ let _aboutIsOwner = false;    // is the viewer the streamer?
 let _aboutCanEdit = false;    // can the viewer edit (streamer, or an allowed mod)?
 let _aboutEditMode = false;
 let _aboutDirty = false;      // has anything changed since entering edit mode?
+let _aboutSaved = null;       // bio, panels and AI overview choice as visitors see them, kept while the editor is open
 let _aboutSession = 0;        // bumps whenever the editor opens or closes: late answers from an older session change nothing
 let _aboutRevision = 0;       // bumps on every change: a save's answer only closes the editor for the revision it sent
 const _aboutPanelUploads = new WeakMap(); // panel → its latest picture request; an older one that lands later is dropped
@@ -4070,6 +4097,7 @@ function _renderChannelAbout(ch, data = null) {
     if (window.ChannelSocials) ChannelSocials.reset();
     _aboutEditMode = false;
     _aboutDirty = false;
+    _aboutSaved = null;
     _aboutSession++;
     _renderAboutView();
 }
@@ -4704,11 +4732,15 @@ function editAboutFromTab() {
 }
 function toggleAboutEdit() {
     if (!_aboutCanEdit) return;
-    _aboutEditMode = !_aboutEditMode;
+    // Closing the editor with the pencil is Cancel: it puts back the About the editor opened with.
+    if (_aboutEditMode) { cancelAboutEdit(); return; }
+    // Each panel is copied: the inputs change panels in place.
+    _aboutSaved = { bio: _aboutBio, panels: _aboutPanels.map(p => ({ ...p })), aiPref: _aboutAiPref };
+    _aboutEditMode = true;
     // Changes count from the moment the editor opens; a redraw while editing keeps them (and the Save button).
     _aboutDirty = false;
     _aboutSession++;
-    if (_aboutEditMode) _renderAboutEdit(); else _renderAboutView();
+    _renderAboutEdit();
 }
 function _renderAboutEdit() {
     const host = document.getElementById('ch-about-content');
@@ -4822,7 +4854,21 @@ function addAboutPanel(type) {
     _markAboutDirty();
 }
 function removeAboutPanel(i) { _aboutPanels.splice(i, 1); _renderAboutEdit(); _markAboutDirty(); }
-function cancelAboutEdit() { _aboutEditMode = false; _aboutDirty = false; _aboutSession++; if (window.ChannelSocials) ChannelSocials.reset(); _renderAboutView(); }
+// Leaving the editor without saving puts back the About it opened with (or the one a save since stored): the page
+// shows what visitors see, and opening the editor again starts from it. An editor holding just that About keeps its
+// panels as they are (the same objects), so the session alone decides which late pictures are dropped.
+function cancelAboutEdit() {
+    const kept = _aboutSaved;
+    if (kept && JSON.stringify([_aboutBio, _aboutPanels, _aboutAiPref]) !== JSON.stringify([kept.bio, kept.panels, kept.aiPref])) {
+        _aboutBio = kept.bio;
+        _aboutPanels = kept.panels.map(p => ({ ...p }));
+        _aboutAiPref = kept.aiPref;
+    }
+    _aboutSaved = null;
+    _aboutEditMode = false; _aboutDirty = false; _aboutSession++;
+    if (window.ChannelSocials) ChannelSocials.reset();
+    _renderAboutView();
+}
 // Remove image is the panel's newest picture choice: a picture still going up for it is dropped when it lands.
 function _removeAboutPanelImage(i) {
     const panel = _aboutPanels[i];
@@ -4900,6 +4946,14 @@ async function _sendAboutSave(job) {
         const sameEditor = _aboutEditMode && session === _aboutSession && _aboutCh === ch;
         // Changed after Save was pressed: those changes are not in this answer, so the editor stays open with Save.
         const newer = sameEditor && revision !== _aboutRevision;
+        // This channel's About is now what was sent. An editor that is open keeps its own edits, and Cancel there puts
+        // back the stored About. With no editor open (Cancel was pressed while the save was on its way) the view
+        // shows it. Another channel's page, or a reloaded About, is left alone.
+        if (_aboutCh === ch) {
+            const stored = { bio, panels: JSON.parse(job.panels).map(_normalizeAboutPanel), aiPref: job.pref };
+            if (_aboutEditMode) _aboutSaved = stored;
+            else { _aboutBio = stored.bio; _aboutPanels = stored.panels; _aboutAiPref = stored.aiPref; _aboutSaved = null; _renderAboutView(); }
+        }
         if (saved && Array.isArray(saved.social_links) && _aboutCh === ch) {
             _aboutSocials = saved.social_links;
             if (_aboutCh) { _aboutCh.social_links = saved.social_links; if (saved.social_links_editor) _aboutCh.social_links_editor = saved.social_links_editor; }
@@ -4918,6 +4972,7 @@ async function _sendAboutSave(job) {
         if (sameEditor) {
             _aboutEditMode = false;
             _aboutDirty = false;
+            _aboutSaved = null;
             _aboutSession++;
             _renderAboutView();
         }

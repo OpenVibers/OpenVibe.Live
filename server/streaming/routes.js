@@ -763,6 +763,8 @@ async function channelPage(req, res) {
             aiClipsOffset,
             aiClipsHasMore: aiClipsOffset + aiClips.length < aiClipsTotal,
             ...(botEmbed !== undefined ? { bot_embed: botEmbed } : {}),
+            // The player's buttons are the shared player's for this viewer (LIVE_SHARED_PLAYER, off by default)
+            ...(await require('./shared-player').sharedPlayerFor(req.user) ? { shared_player: true } : {}),
         });
     } catch (err) {
         console.error('[Channels] Get error:', err.message);
@@ -1505,6 +1507,20 @@ router.get('/following', requireAuth, async (req, res) => {
     } catch (err) {
         console.error('[Streams] Following error:', err.message);
         res.status(500).json({ error: 'Failed to read the channels you follow' });
+    }
+});
+
+// Which of these ended streams may still be shown to everybody: { shown, hidden, unknown } (media-proxy/hidden-streams.js).
+// OpenVibe.Network's feed asks for its cards ("Alex went live", "4 people watched Alex live"), so they leave with a
+// recording that was deleted or is not public any more (the owner, 12-28: "These should prolly clear from feed when vod is
+// deleted"). It says no more than /replay/<id> does: whether there is something to watch.
+router.get('/shown', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const ids = String(req.query.ids || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!ids.length || ids.length > 100 || !ids.every((x) => /^\d{1,12}$/.test(x))) return res.status(400).json({ error: 'ids: 1 to 100 stream numbers, separated by commas' });
+    try { res.json(await require('../media-proxy/hidden-streams').sort(ids.map(Number))); } catch (err) {
+        console.warn('[Streams] which streams are shown:', err.message);
+        res.status(503).json({ error: 'Try again' });
     }
 });
 
@@ -2454,6 +2470,11 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
                         .catch(() => {});
                 }
             } catch { /* non-critical */ }
+        }
+        // And to Twitch, YouTube and Kick where the slot switched it on, each on its own (server/profiles-elsewhere):
+        // the owner's own edit only (by), never staff's, whom the page editor does not let change it there either.
+        if (hasOwn(req.body, 'title') && fields.title) {
+            require('../profiles-elsewhere').keepTitle(updated, fields.title, { by: req.user.id }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
         }
 
         res.json({ managed_stream: updated });

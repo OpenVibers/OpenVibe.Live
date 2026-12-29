@@ -202,6 +202,12 @@ function buildConfig(registryValues) {
             announcedIp: mediasoupAnnouncedIp,
             minPort: parseInt(process.env.MEDIASOUP_MIN_PORT || '10000', 10),
             maxPort: parseInt(process.env.MEDIASOUP_MAX_PORT || '10100', 10),
+            // With LIVE_MEDIA_PLANE on, the plane binds the lower half of the range and Live's own worker (while the
+            // plane is away) the upper half, so the two never take each other's ports (docs/media-plane.md).
+            splitPorts() {
+                const mid = Math.floor((this.minPort + this.maxPort) / 2);
+                return { plane: { min: this.minPort, max: mid }, live: { min: mid + 1, max: this.maxPort } };
+            },
             webrtcPort: parseInt(process.env.WEBRTC_PORT || '4443', 10),
             mediaCodecs: [
                 {

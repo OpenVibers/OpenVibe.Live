@@ -376,7 +376,7 @@ async function getRecentStreams(limit = 20) {
  * kind and agent_streams.visibility of its slot. null: no such stream.
  */
 async function getStreamPictureGate(streamId) {
-    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, s.is_live, s.replay_removed_at, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
             COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
         FROM streams s
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
@@ -607,7 +607,10 @@ function pingStreamStarted(userId) {
  * Keep the reservation's origin even after publication (also used for ancestry).
  */
 async function confirmOpenrePublication(streamId, { native = false, afterPublication } = {}) {
-    const won = await get(`UPDATE stream_openre_reservations AS r SET published_at = ov_now()
+    // Native media publishes at the instant it was stamped (media_seen_at, the statement before): ov_now() here could
+    // read the next second, and the resume card's gap (from published_at) would then be a second off the stream's start.
+    const stamp = native ? 'COALESCE(s.media_seen_at, ov_now())' : 'ov_now()';
+    const won = await get(`UPDATE stream_openre_reservations AS r SET published_at = ${stamp}
         FROM streams s WHERE s.id = r.stream_id AND r.stream_id = ? AND r.published_at IS NULL
           AND s.is_live = 1 AND s.ended_at IS NULL
           AND (s.media_seen_at IS NOT NULL OR EXISTS (
@@ -3600,6 +3603,7 @@ async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = 
         'stream_name',
         'owner_name',
         'last_validated_at',
+        'button_presses',
     ]);
     // RobotStreamer is configured per stream slot; account-level rows are no longer written.
     const slotId = managedStreamId || null;
@@ -3687,7 +3691,7 @@ async function createRestreamDestination(userId, fields) {
 async function updateRestreamDestination(id, fields, expectedRevision = null) {
     const allowed = new Set(['name', 'server_url', 'stream_key', 'enabled', 'auto_start', 'quality_preset',
         'custom_video_bitrate', 'custom_audio_bitrate', 'custom_fps', 'custom_encoder_preset', 'srt_latency_ms', 'srt_passphrase',
-        'channel_url', 'chat_relay', 'powerchat_relay', 'powerchat_count_views', 'managed_stream_id', 'connection_id']);
+        'channel_url', 'chat_relay', 'powerchat_relay', 'powerchat_count_views', 'managed_stream_id', 'connection_id', 'keep_title']);
     const filtered = Object.entries(fields || {}).filter(([key]) => allowed.has(key));
     if (!filtered.length) return await getRestreamDestinationById(id);
 
@@ -3703,6 +3707,11 @@ async function updateRestreamDestination(id, fields, expectedRevision = null) {
     const res = await run(`UPDATE restream_destinations SET ${updates.join(', ')} WHERE ${where}`, params);
     if (expectedRevision != null && !res.changes) return null;
     return await getRestreamDestinationById(id);
+}
+
+/** What the site said the last time a title was sent to it (null: it took it). Not an edit: the revision stays. */
+async function setRestreamDestinationPageError(id, text) {
+    await run('UPDATE restream_destinations SET page_error = ? WHERE id = ?', [text == null ? null : String(text).slice(0, 300), id]);
 }
 
 async function deleteRestreamDestination(id) {
@@ -5612,7 +5621,7 @@ module.exports = {
     // Restream destinations
     getRestreamDestinationsByUserId, getRestreamDestinationById,
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,
-    createRestreamDestination, updateRestreamDestination, deleteRestreamDestination,
+    createRestreamDestination, updateRestreamDestination, setRestreamDestinationPageError, deleteRestreamDestination,
     getPlatformConnection, getPlatformConnectionById, getPlatformConnectionsByUserId,
     upsertPlatformConnection, updatePlatformConnectionTokens, updatePlatformConnectionLiveStatus, updatePlatformConnectionLiveStatusIfChannel, deletePlatformConnection,
     // PowerChat
