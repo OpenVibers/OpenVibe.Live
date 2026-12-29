@@ -479,7 +479,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                     const bg = typeof _liveBg === 'function' ? _liveBg(pic) : '';
                     liveVodHtml += `
                         <a class="stream-card ch-rec-card is-live" data-stream-id="${esc(String(ls.id))}"${ovViewAttr('vod', v.id)}${typeof previewAttrs === 'function' ? previewAttrs(ls) : ''}${bg ? ` style="--live-bg:${esc(bg)}"` : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
-                            <div class="stream-card-thumb">
+                            <div class="stream-card-thumb" data-ov-preview-box>
                                 ${thumbImg(pic, 'fa-video', v.title, ls.thumbnail_url ? null : `/api/thumbnails/generate/vod/${v.id}`)}
                                 ${audioChip(v)}
                                 <span class="ch-rec-pill"><span class="ch-rec-dot" aria-hidden="true"></span>Recording</span>
@@ -501,7 +501,7 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
         _selSetContext(canManage, () => _reloadChannelContent(username));
         vodsGrid.innerHTML = liveVodHtml + vods.map(v => _selWrap('vod', v.id, `
             <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(v) : ''}${ovViewAttr('vod', v.id)} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
-                <div class="stream-card-thumb">
+                <div class="stream-card-thumb" data-ov-preview-box>
                     ${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`)}
                     ${_visBadge(v.visibility, v.is_public, canManage)}
                     ${audioChip(v)}
@@ -587,7 +587,7 @@ function renderChannelClipsSection(username, clips, meta = {}) {
         _selSetContext(canManage, () => _reloadChannelContent(username));
         clipsGrid.innerHTML = clips.map(cl => _selWrap('clip', cl.id, `
             <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
-                <div class="stream-card-thumb">
+                <div class="stream-card-thumb" data-ov-preview-box>
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${_visBadge(cl.visibility, cl.is_public, canManage)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
@@ -679,7 +679,7 @@ function _renderClipsTakenGrid(username, data) {
     }
     grid.innerHTML = clips.map(cl => _selWrap('clip', cl.id, `
             <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
-                <div class="stream-card-thumb">
+                <div class="stream-card-thumb" data-ov-preview-box>
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${_visBadge(cl.visibility, cl.is_public, canManage)}
                     ${ovViewsBadge(cardViews(cl))}
@@ -728,7 +728,7 @@ function renderChannelClipsOfSection(username, clips, meta = {}) {
     if (clips.length) {
         grid.innerHTML = clips.map(cl => `
             <a class="stream-card"${typeof previewAttrs === 'function' ? previewAttrs(cl) : ''}${ovViewAttr('clip', cl.id)} href="${videoHref('clip', cl.id)}" onclick="return handleLinkClick(event, '${videoHref('clip', cl.id)}')">
-                <div class="stream-card-thumb">
+                <div class="stream-card-thumb" data-ov-preview-box>
                     ${thumbImg(cl.thumbnail_url, 'fa-scissors', cl.title, `/api/thumbnails/generate/clip/${cl.id}`)}
                     ${cl.stream_protocol ? protocolBadge(cl.stream_protocol) : ''}
                     ${ovViewsBadge(cardViews(cl))}<span class="stream-card-duration">${formatDuration(cl.duration_seconds)}</span>
