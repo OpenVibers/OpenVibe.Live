@@ -816,6 +816,9 @@ class StreamRecorder {
             p.rec[`${kind}ProducerId`] = consumer.producerId;
             const entry = require('./webrtc-sfu').rooms.get(c.roomId)?.producers.get(consumer.producerId);
             p.rec.sources[kind] = { id: consumer.producerId, peerId: entry?.peerId, transportId: entry?.transportId, state: 'sending' };
+            // Without its evidence a carried source never read as healthy: the producer watch took a healthy recording
+            // for one that lost its track, and a second track on the same transport started a needless part.
+            require('./webrtc-sfu').adoptSourceEvidence(c.roomId, p.rec.sources[kind]);
         }
         const keep = new Map();   // streamId → the part that goes on
         for (const p of parts.values()) {
@@ -826,7 +829,11 @@ class StreamRecorder {
         for (const p of parts.values()) {
             const { streamId, rec } = p;
             const had = this.activeRecordings.get(streamId);
-            if (had && had.vodId === rec.vodId) { had.webrtcState = rec.webrtcState; continue; }   // attached again, same process
+            if (had && had.vodId === rec.vodId) {   // attached again, same process: the sources as the plane has them now
+                had.webrtcState = rec.webrtcState;
+                had.sources = rec.sources;
+                continue;
+            }
             const stream = keep.get(streamId) === p && !had ? await db.getStreamById(streamId).catch(() => null) : null;
             // A recording this process started meanwhile (the read above yields) is the newer one: it wins.
             if (stream && Number(stream.is_live) === 1 && !this.activeRecordings.has(streamId)) {
