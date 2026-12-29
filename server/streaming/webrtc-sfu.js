@@ -10,6 +10,7 @@
 const EventEmitter = require('events');
 const config = require('../config');
 const { subscribeInboundMediaPayload } = require('./rtp-trace');
+const mediaPlane = require('../media-plane/client');
 
 // Bound probing rather than tracing a padding-only producer for a whole broadcast. A persistent watch (late
 // track) may retry after a quiet interval; ordinary start waits close every probe as soon as they finish.
@@ -43,6 +44,7 @@ class WebRTCSFU extends EventEmitter {
     }
 
     async init() {
+        if (mediaPlane.enabled()) return this._attachPlane();
         if (!mediasoup) {
             console.warn('[WebRTC] Mediasoup not available, SFU disabled');
             return;
@@ -77,6 +79,79 @@ class WebRTCSFU extends EventEmitter {
     }
 
     /**
+     * LIVE_MEDIA_PLANE (docs/media-plane.md): the worker is the media plane's, in its own process. Its routers,
+     * transports, producers and consumers come back as rooms here, and the WHIP and WHEP sessions on them as sessions.
+     * A plane that is not there yet is asked again every 2 s; a lost connection is attached again.
+     */
+    async _attachPlane() {
+        let plane;
+        try { plane = new mediaPlane.Plane(); } catch (err) {
+            console.error(`[WebRTC] media plane: ${err.message}; WebRTC stays off`);
+            return;
+        }
+        try {
+            await plane.attach();
+        } catch (err) {
+            console.warn(`[WebRTC] media plane not attached (${err.message}); asking again in 2 s`);
+            setTimeout(() => this._attachPlane(), 2000).unref();
+            return;
+        }
+        plane.once('died', () => {
+            console.error('[WebRTC] media plane connection lost; attaching again');
+            this.ready = false;
+            this.worker = null;
+            this.rooms.clear();
+            setTimeout(() => this._attachPlane(), 500).unref();
+        });
+        this.worker = plane;
+        await this._adoptPlane(await plane.snapshot());
+        this.ready = true;
+        console.log(`[WebRTC] media plane attached (worker PID ${plane.pid}, ${this.rooms.size} room(s) carried on)`);
+    }
+
+    /** Rooms from what the plane holds. Only WHIP and WHEP connections outlive a Live; the rest closed with it. */
+    async _adoptPlane(objects) {
+        this.rooms.clear();
+        const byRouter = new Map(), byTransport = new Map();
+        for (const o of objects) {
+            if (o._t === 'router') {
+                if (!o.appData.roomId) { o.close(); continue; }
+                const room = this._newRoom(o);
+                this.rooms.set(o.appData.roomId, room);
+                byRouter.set(o.id, room);
+            } else if (o._t === 'transport') {
+                const room = byRouter.get(o._parent);
+                if (!room || !(o.appData.whip || o.appData.whep)) { o.close(); continue; }
+                room.transports.set(`${o.appData.peerId}-${o.id}`, o);
+                byTransport.set(o.id, { room, peerId: o.appData.peerId });
+            } else {
+                const at = byTransport.get(o._parent);
+                if (!at) continue;
+                const list = o._t === 'producer' ? at.room.producers : at.room.consumers;
+                list.set(o.id, { [o._t]: o, peerId: at.peerId, transportId: o._parent });
+                o.on('transportclose', () => list.delete(o.id));
+                if (o._t === 'consumer') o.on('producerclose', () => list.delete(o.id));
+            }
+        }
+        for (const [roomId, room] of this.rooms) {
+            if (!room.transports.size) { room.router.close(); this.rooms.delete(roomId); }
+        }
+        await require('./whip-handler').adoptPlaneSessions(this.rooms);
+        require('./whep-handler').adoptPlaneSessions(this.rooms);
+    }
+
+    _newRoom(router) {
+        return {
+            router,
+            producers: new Map(),
+            consumers: new Map(),
+            transports: new Map(),
+            plainRecordingTimers: new Map(),
+            plainRecordingTransportConsumers: new Map(),
+        };
+    }
+
+    /**
      * Create or get a room for a stream
      */
     async getOrCreateRoom(roomId) {
@@ -94,16 +169,10 @@ class WebRTCSFU extends EventEmitter {
         const opening = (async () => {
             const router = await this.worker.createRouter({
                 mediaCodecs: config.mediasoup.mediaCodecs,
+                appData: { roomId },   // a media plane names the room to the next Live (docs/media-plane.md)
             });
 
-            const room = {
-                router,
-                producers: new Map(),
-                consumers: new Map(),
-                transports: new Map(),
-                plainRecordingTimers: new Map(),
-                plainRecordingTransportConsumers: new Map(),
-            };
+            const room = this._newRoom(router);
 
             this.rooms.set(roomId, room);
             console.log(`[WebRTC] Room created: ${roomId}`);
@@ -141,6 +210,8 @@ class WebRTCSFU extends EventEmitter {
             // video within the first second instead of climbing from 1 Mbps. It still adapts
             // down under real congestion; this only raises the initial ceiling.
             initialAvailableOutgoingBitrate: 3000000,
+            // Who it is for: a media plane hands it back to the next Live with this (WHIP and WHEP add their session).
+            appData: { peerId, ...(options.appData || {}) },
         };
 
         // Allow callers (e.g. WHIP ingest) to override transport settings.
@@ -984,6 +1055,13 @@ class WebRTCSFU extends EventEmitter {
      * Close all rooms
      */
     closeAll() {
+        // A media plane keeps every connection for the next Live: let go of it, close nothing there.
+        if (this.worker instanceof mediaPlane.Plane) {
+            this.worker.close();
+            this.rooms.clear();
+            this.ready = false;
+            return;
+        }
         for (const roomId of this.rooms.keys()) {
             this.closeRoom(roomId);
         }

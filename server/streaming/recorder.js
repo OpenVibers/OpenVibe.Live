@@ -285,6 +285,11 @@ class StreamRecorder {
     }
 
     async startRecording(streamId, protocol, endpoint = {}, opts = {}) {
+        // The media plane carries no PlainRTP yet (docs/media-plane.md, step 2): no Media VOD is made that could get nothing.
+        if (protocol !== 'rtmp' && protocol !== 'jsmpeg' && this._onMediaPlane()) {
+            console.warn(`[VOD] Stream ${streamId} is not recorded by the server: the media plane has no recorder yet`);
+            return;
+        }
         const stillWanted = opts.stillWanted || (() => true);
         if (!stillWanted() || this.activeRecordings.has(streamId) || this._startClaims.has(streamId)) return;
         // All callers (produce, reconcile, WHIP/RTMP, disk retry) claim the same slot before either await.
@@ -751,6 +756,14 @@ class StreamRecorder {
         rec.mediaStartedAt = rec.startedAt;
         db.getStreamById(streamId).then((stream) => { if (stream) this._partStarted(stream, rec); }).catch(() => {});
         return rec;
+    }
+
+    /**
+     * Is LIVE_MEDIA_PLANE on (docs/media-plane.md)? Its client is already loaded by webrtc-sfu.js, so off this is main's
+     * path exactly; a client that cannot load counts as off, as an OpenRestream lookup that fails counts as "not elsewhere".
+     */
+    _onMediaPlane() {
+        try { return require('../media-plane/client').enabled(); } catch { return false; }
     }
 
     /** Does another service record this stream (OpenRestream owns its ingest)? */

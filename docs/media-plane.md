@@ -1,0 +1,270 @@
+# The media plane: a stream goes on while Live restarts
+
+Every deploy of Live restarts its Node process, and the mediasoup worker, a child of that process, dies with it.
+On 12-28 (07:33 and 07:38 UTC) a streamer on OBS over WHIP measured it on their own machine: the picture was gone
+for 5 to 8 seconds, viewers reconnected, and the recording got a seam. Until now the only answer was to restart
+Live at most once in 45 minutes while anybody streams.
+
+The media plane fixes this. The mediasoup worker runs in a process of its own, `server/media-plane/server.js`,
+under a unit of its own. A Live deploy leaves that process alone, and when Live starts again it attaches to the plane
+and finds its streams. The switch is `LIVE_MEDIA_PLANE`. It is off by default, and off means exactly today's path:
+Live starts its own worker.
+
+The test is `test/media-plane-restart.test.js`. A headless Chrome publishes a canvas over WHIP and watches it over
+WHEP, against both processes on one machine. Live is stopped (SIGTERM, like a deploy) and started again, then killed
+(SIGKILL, like a crash) and started again. In both cases:
+
+- the publisher's connection never leaves `connected`;
+- the viewer's decoded frames keep rising, with the longest gap 81 to 138 ms over eight runs (the limit is 500 ms);
+- the stream comes back as it was: live, publishing, one viewer, and both DELETEs still reach their sessions.
+
+With the switch off, the same run shows today's behaviour: the picture stops for 7 to 14 s and the publisher loses
+its session. The same file checks that, with the switch on, the recorder makes no Media VOD for a WebRTC stream.
+
+## What holds state today
+
+All of it is inside the Live process:
+
+| State | Where | Dies with a Live restart |
+|---|---|---|
+| mediasoup worker, one router per stream (`stream-<id>`) | `webrtc-sfu.js` (`worker`, `rooms`) | yes: the worker is Live's child process |
+| WHIP ingest: its WebRTC transport, its producers, the session (resource id, stream, ticket) | `whip-handler.js` `sessions` + the room | yes |
+| WHEP viewers: a transport and consumers per viewer | `whep-handler.js` `sessions` + the room | yes |
+| Site viewers (`/ws/broadcast`): recv transports and consumers | `broadcast-server.js` + the room | yes (the WebSocket too) |
+| Browser studio: send transport and producers | `broadcast-server.js` + the room | yes (the WebSocket too) |
+| Recording: PlainRTP consumers sending to Media's ffmpeg on 127.0.0.1:12000-12199 | `recorder.js` `activeRecordings` | yes: Media's ffmpeg gets nothing, so the recording has a seam |
+| Restreams: an ffmpeg child per destination, fed by PlainRTP consumers | `restream-manager.js` | yes: the children are in Live's cgroup |
+| Live thumbnails, AI frames, speech capture: short PlainRTP or direct consumers | `stills-to-media.js`, `ai/stream-audio.js` | yes |
+| The stream row (`streams.is_live`, heartbeat), agent stream state, curtains | PostgreSQL | no |
+| Chat | OpenVibe.Chat, its own process | no: a Live restart touches no chat socket |
+
+The database already outlives a restart. The boot refreshes every live stream's heartbeat (index.js, step 4e), so a
+publisher has five minutes to come back. What does not outlive a restart is the media and the sessions on top of it.
+
+## The cut
+
+**Media plane** (`openvibe-live-media.service`, `node server/media-plane/server.js`) holds:
+
+- the mediasoup worker and every router, transport, producer and consumer;
+- each object's `appData`, which is where Live writes what it needs to find the object again: the room id on a
+  router, and the peer id on a transport. A WHIP transport also carries its session (stream, resource id, user,
+  agent stream, ticket) and a WHEP transport its viewer session.
+
+The plane knows nothing about streams, users or the database. It does what Live asks and remembers what Live wrote.
+
+**Live** (`openvibe-live.service`) keeps everything else: HTTP (WHIP and WHEP signalling, auth, tickets, CORS), the
+database, the decisions (admitting an offer, the ICE grace, the sender-gone check, ending a stream), the
+heartbeat, the recorder, restreams, chat delivery, the site.
+
+The plane carries a narrow interface. In `server/media-plane/client.js`, Live gets stand-ins with the same shape as
+mediasoup's worker, router, transport, producer and consumer. Each call (`createRouter`, `createWebRtcTransport`,
+`connect`, `produce`, `consume`, `pause`, `resume`, `requestKeyFrame`, `getStats`, `enableTraceEvent`, `close`) goes
+to the plane. Each event (ICE and DTLS state, `transportclose`, `producerclose`, `routerclose`, `close`, RTP
+`trace`) comes back from it. `webrtc-sfu.js`, `whip-handler.js` and `whep-handler.js` therefore run unchanged on top
+of the plane. The only additions:
+
+- `webrtc-sfu.js` attaches at `init()` instead of starting a worker.
+- After the attach it builds its rooms from the plane's list (`_adoptPlane`).
+- At shutdown it lets go of the plane (`closeAll()` closes the socket, not the objects).
+- WHIP and WHEP put their session into the transport's `appData`. After an attach they rebuild their `sessions` from
+  it (`adoptPlaneSessions`).
+
+## The calls between them
+
+- A **unix socket**, never a network port: `LIVE_MEDIA_PLANE_SOCKET`, by default `<DATA_DIR>/media-plane.sock`, and
+  `/run/openvibe-live-media/plane.sock` in production. The plane makes it mode 0600 for the service user.
+- A **secret** from the env file: `LIVE_MEDIA_PLANE_SECRET`, at least 32 characters, the same line read by both
+  units. The first line a client sends must be `hello` with the secret. The plane compares hashes in constant time
+  and closes a connection with a wrong secret, or with anything before the hello, without answering. It also closes
+  one that sends 4 KB without a newline before its hello.
+- **The wire** is one JSON object per line:
+  - Live sends `{id, m, a}` and gets back `{id, r}` or `{id, e}`.
+  - The plane sends events as `{ev, id, …}`.
+  - The methods are `make` (router, WebRTC transport, producer, consumer), `call` (an allowlist per object kind:
+    nothing else on a mediasoup object can be reached) and `state` (every object, parents first).
+- **One Live at a time.** A newer hello takes over and closes the older connection. During a restart that is the
+  new Live taking over from the one draining. Events go to the attached Live only. While none is attached they are
+  not kept: `state` says where everything stands.
+
+## Restarts, crashes and versions
+
+**Live restarts (a deploy).** SIGTERM runs Live's shutdown. Its `webrtcSFU.closeAll()` closes the socket and
+nothing in the plane. The publisher's RTP keeps going to the plane's ports, and the plane keeps forwarding it to the
+WHEP viewers, so nobody notices. The new Live boots:
+
+1. It refreshes the heartbeats.
+2. It attaches.
+3. It asks `state` and rebuilds each room from its router's `roomId`.
+4. It keeps the WHIP and WHEP transports and closes every other one. Browser-studio and `/ws/broadcast` transports
+   lost their signalling socket with the old process, which is today's behaviour for them; see the next steps.
+5. It rebuilds the WHIP and WHEP sessions. Each WHIP session is watched again, ICE grace included (a transport that
+   is `disconnected` gets its 15 s again), and its heartbeat restarts.
+
+The stream stays live in the database, so its page, its viewer count and its agent-stream state are as before. The
+publisher's PATCH and DELETE reach their session again. While Live is down (a second or two), a WHIP POST gets
+nginx's queue on the systemd socket, as today.
+
+**Live crashes (SIGKILL, OOM).** The same: the plane sees its socket close and keeps everything.
+
+**The plane restarts or crashes.** Every connection it carried is gone, as a Live restart is today. Live sees its
+socket close, marks the SFU not ready and attaches again every 2 s. Once it is attached, every WHIP session that is
+no longer in the plane is cleaned up (`media_plane_lost`): its stream ends, its recording is finalised, its viewers
+are told. If the worker dies inside a running plane, the plane exits 1 and systemd starts a fresh one. While no
+plane is attached, a WHIP session reads as silent, so after 2 minutes its stream ends, as for a sender that left.
+
+**One side is a version behind.** The wire has a version, `PROTOCOL` in `client.js`, sent in the hello. A Live and a
+plane that differ refuse each other: the SFU stays off and `/api/ready` reports `sfu` degraded. Within one protocol
+version they mix freely: the plane is mediasoup plus a generic proxy, and all stream logic is Live's. So nearly every
+Live deploy needs no plane change. A change that needs one (a new method, a new event) adds to the protocol in a
+backward-compatible way where it can, and bumps `PROTOCOL` only when it cannot. A bump then waits for a plane
+upgrade (below).
+
+**Live starts with the switch on and no plane.** The SFU stays off (WHIP answers `503 sfu_unavailable`) and Live
+asks again every 2 s. RTMP, JSMPEG and the rest of the site are not affected. Without a secret, Live says so once and
+leaves WebRTC off.
+
+## Upgrading the plane itself
+
+The plane's code is small and changes rarely, and so does mediasoup. A plane restart drops every WebRTC connection,
+so it is done **only when nobody streams**:
+
+1. `curl -s https://openvibe.live/api/streams/live` shows no stream, or the plane's journal says
+   `holding 0 object(s)` at its last attach.
+2. Point `/opt/openvibe.live/media-plane` at the new release.
+3. `sudo systemctl restart openvibe-live-media`.
+4. Live attaches again by itself within 2 s.
+
+`ovhost` should do this as `ovhost restart live-media --wait-idle`, the same idle wait as `deploy live --wait-idle`
+(an OpenVibe.Host change, see the next steps). The plane runs from its own pinned release, never from `current`, so
+a Live deploy that switches `current` and prunes old releases never changes the plane's code under it.
+
+## Ports and memory
+
+- **RTP/ICE:** the same `MEDIASOUP_MIN_PORT`-`MEDIASOUP_MAX_PORT` range (UDP and TCP) and the same
+  `MEDIASOUP_LISTEN_IP` and `MEDIASOUP_ANNOUNCED_IP` as today, now bound by the plane. With the switch on, Live binds
+  none of them. The firewall does not change. While the switch is being turned on, the old in-process worker and the
+  plane can share the range for a moment (mediasoup takes a free port).
+- **Control:** the unix socket only. Nothing new on the network.
+- **Memory**, measured idle on this machine: the plane's Node process is about 75 MB and the worker 10 MB. Per
+  connection the cost is mediasoup's, as today, only in the other process. Live saves the worker it no longer starts.
+
+## The recorder's and the restreams' part
+
+Neither is carried over a restart in step 1.
+
+- **With the switch on, step 1 has no PlainRTP or direct transports.** The plane answers that it "carries no plain
+  RTP transport yet". The recorder therefore starts no server recording for a WebRTC stream, so no Media VOD is
+  made that would get nothing (`recorder.js` logs "not recorded by the server"). A browser studio's fallback
+  recorder starts after about 24 s; a WHIP stream has no replay. There are also no restreams, no live thumbnails
+  from the server and no AI frames or speech capture for it. Turn the switch on only for test slots until step 2
+  ships.
+- **Step 2, the recorder:** plain transports and their consumers move into the plane, and their `appData` carries the
+  recording (stream, VOD, part). Media's ffmpeg keeps receiving RTP while Live restarts, so the recording has no
+  seam. The new Live rebuilds `recorder.activeRecordings` from the plane, and its shutdown no longer stops a
+  recording the plane carries.
+- **Step 3, the restreams:** their ffmpeg children stop being Live's. The plane, which outlives Live, starts them
+  and holds them, and Live asks for them over the socket the way it asks for transports. Their RTP never leaves the
+  plane's host.
+
+## Setting it up on the server
+
+None of this is installed by the PR. These are the steps, in order, on the host (`ovhost` or by hand).
+
+### 1. Env lines
+
+In `/etc/openvibe/live.env`, which both units read:
+
+```
+LIVE_MEDIA_PLANE_SOCKET=/run/openvibe-live-media/plane.sock
+LIVE_MEDIA_PLANE_SECRET=<openssl rand -hex 32>
+# LIVE_MEDIA_PLANE=1 comes last, step 5
+```
+
+### 2. Pin the plane's release
+
+`sudo ln -sfn /opt/openvibe.live/releases/<the current release> /opt/openvibe.live/media-plane`.
+`ovhost` must not prune the release this link points at.
+
+### 3. The plane's unit
+
+Write `/etc/systemd/system/openvibe-live-media.service`:
+
+```ini
+[Unit]
+Description=OpenVibe.Live media plane (mediasoup; WHIP and WHEP connections that outlive a Live restart)
+After=network.target
+# No PartOf=/BindsTo=openvibe-live.service: a Live restart must never reach this unit.
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/openvibe.live/media-plane
+EnvironmentFile=/etc/openvibe/live.env
+Environment=NODE_ENV=production
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node /opt/openvibe.live/media-plane/server/media-plane/server.js
+Restart=always
+RestartSec=1
+RuntimeDirectory=openvibe-live-media
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 4. Live's drop-in
+
+Write `/etc/systemd/system/openvibe-live.service.d/media-plane.conf`. It uses `Wants`, not
+`Requires` or `PartOf`, so stopping either unit never stops the other:
+
+```ini
+[Unit]
+Wants=openvibe-live-media.service
+After=openvibe-live-media.service
+
+[Service]
+ReadWritePaths=/run/openvibe-live-media
+```
+
+Then `sudo systemctl daemon-reload && sudo systemctl enable --now openvibe-live-media`, and check the journal
+says `ready on /run/openvibe-live-media/plane.sock`.
+
+### 5. Turn the switch on when nobody is live
+
+Add `LIVE_MEDIA_PLANE=1`, then `sudo ovhost deploy live --restart --wait-idle`.
+This one restart still cuts, because the in-process worker goes. After it, `/api/ready` shows `sfu` ok and the
+journal says `media plane attached`.
+
+## The way back
+
+- **Quick:** remove `LIVE_MEDIA_PLANE=1` (or set it empty) and restart Live when nobody is live
+  (`ovhost deploy live --restart --wait-idle`). Live starts its own worker again: exactly today's path. Then
+  `sudo systemctl disable --now openvibe-live-media`. Leaving the plane running does no harm, but it holds no streams.
+- **Code:** reverting this PR removes the switch. With the switch off the plane is never contacted, so the revert
+  can land at any time.
+- No migration and no data: the plane keeps nothing on disk, and the database is untouched.
+
+## Steps
+
+1. **This step:** the separate process, WHIP ingest and WHEP viewing of a stream carried through a Live restart or
+   crash, and Live re-attaching. Behind `LIVE_MEDIA_PLANE`, off by default.
+2. **The recorder in the plane**, so the VOD has no seam (above).
+3. **Restreams in the plane**, so Twitch, YouTube and the rest stay up.
+4. **The site's own player and the browser studio.** `/ws/broadcast` is a socket into Live and goes with it. Its
+   transports can stay in the plane (tag them, keep them at the attach), and after the reconnect the player can take
+   its existing consumer back instead of building a new one. Then the restart notice can say "reconnect quietly".
+5. **Live thumbnails, AI frames and speech capture** on plane consumers.
+6. **`ovhost`**: the plane unit and drop-in, the pinned release kept from pruning, and
+   `ovhost restart live-media --wait-idle`. Then the 45-minute stopgap can go for streams the plane carries.
+
+Known today, outside the plane: a WHEP answer carries the router's payload types, because mediasoup consumers send
+on them. A viewer whose offer numbers VP8 differently (a Chrome offer gives VP8 96, the router 101) gets packets and
+decodes none. The test's viewer numbers its offer the router's way. WHEP for any offer needs a mapping per viewer, for
+example a router of its own with the offer's payload types, piped from the stream's router.
