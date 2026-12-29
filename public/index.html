@@ -70,6 +70,26 @@
             }
         } catch (_) { /* */ }
     })();
+    // The home below its first screen is folded until it comes near: public/js/home-fold.js says how and why.
+    (function () {
+        try {
+            var nav = performance.getEntriesByType('navigation')[0], el = document.documentElement;
+            if (location.pathname !== '/' || location.hash || (nav && nav.type !== 'navigate') || !window.IntersectionObserver || !window.ResizeObserver) return;
+            var kept = {}, css = '', k;
+            try { kept = JSON.parse(localStorage.getItem('ov_home_fold') || '{}')[innerWidth] || {}; } catch (_) { /* none kept */ }
+            for (k in kept) if (/^[a-z]{2,12}$/.test(k) && kept[k] >= 0 && kept[k] < 30000) css += 'html[data-home-fold] #page-home [data-fold="' + k + '"]:not([data-open]){min-height:' + Math.round(kept[k]) + 'px}';
+            var style = document.createElement('style');
+            style.id = 'ov-home-fold';
+            style.textContent = '@media screen{html[data-home-fold] #page-home [data-fold]:not([data-open])>*{display:none!important}' +
+                'html[data-home-fold] #page-home [data-fold]:not([data-open]){min-height:600px}' +
+                'html[data-home-fold] #page-home [data-fold=openvibe]:not([data-open]){min-height:2400px}' +
+                'html[data-home-fold] #page-home [data-fold],html[data-home-fold] #page-home .home-section-lazy{content-visibility:visible}' + css + '}';
+            document.head.appendChild(style);
+            el.setAttribute('data-home-fold', '');
+            // home-fold.js is deferred, so it has run by now: if it has not, nothing stays folded.
+            document.addEventListener('DOMContentLoaded', function () { if (!window.OVHomeFold) el.removeAttribute('data-home-fold'); });
+        } catch (_) { document.documentElement.removeAttribute('data-home-fold'); }
+    })();
     </script>
 
     <!-- Placeholder styling, inline on purpose.

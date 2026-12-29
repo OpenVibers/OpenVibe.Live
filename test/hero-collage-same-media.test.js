@@ -81,7 +81,7 @@ const fnSrc = (name) => {
     const at = src.indexOf(`function ${name}(`);
     return src.slice(at, src.indexOf('\n}\n', at) + 3);
 };
-vm.runInContext(`let _homePulseRequest = 0;\n${fnSrc('_homeMomentPickCards')}${fnSrc('homeMomentsWithhold')}${src.slice(pulseStart, pulseEnd)}`, ctx);
+vm.runInContext(`let _homePulseRequest = 0;\n${fnSrc('_homeMomentPickCards')}${fnSrc('homeMomentsWithhold')}${fnSrc('_homeLater')}${src.slice(pulseStart, pulseEnd)}`, ctx);
 (async () => {
     const loadPulse = vm.runInContext('loadHomePulse', ctx);
     await loadPulse();

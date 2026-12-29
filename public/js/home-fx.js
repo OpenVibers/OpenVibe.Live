@@ -260,8 +260,10 @@ self.onmessage = (e) => {
             if (r.matches && r.matches(REVEAL_SEL)) candidates.push(r);
             if (r.querySelectorAll) r.querySelectorAll(REVEAL_SEL).forEach(el => candidates.push(el));
         }
+        // Nothing inside a folded block (home-fold.js) is touched: it is taken up when the block opens.
+        const folded = (el) => window.OVHomeFold && !OVHomeFold.isOpen(el);
         candidates.forEach((el, i) => {
-            if (el.classList.contains('hfx-reveal') || el.dataset.hfxWait) return;
+            if (el.classList.contains('hfx-reveal') || el.dataset.hfxWait || folded(el)) return;
             if (!firstRevealPass) { el.dataset.hfxWait = '1'; lateIo.observe(el); return; }
             el.classList.add('hfx-reveal');
             el.style.setProperty('--d', `${(i % 6) * 60}ms`);
@@ -377,6 +379,7 @@ self.onmessage = (e) => {
         const apply = () => { if (onHome()) { rest(); startSparks(); attachReveal(); } else if (sparksStop) sparksStop(); };
         apply();
         const page = document.getElementById('page-home');
+        if (page) page.addEventListener('ov-home-fold-open', (e) => { if (onHome()) attachReveal([e.target]); });
         if (page && 'MutationObserver' in window) new MutationObserver(apply).observe(page, { attributes: true, attributeFilter: ['class'] });
         // New cards arrive as sections load — reveal them too.
         const container = page && page.querySelector('.container');

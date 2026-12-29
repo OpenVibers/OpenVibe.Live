@@ -1386,7 +1386,7 @@ function _headBlock(meta) {
  * streams are live, so the grid starts with that many placeholders (at most four) or with the panel itself, and says so
  * (data-live-now) so app-home.js adds none of its own. A count up to five minutes old (the page cache) only sizes them.
  */
-const LIVE_GRID_OPEN = '<div class="stream-grid" id="stream-grid-live">';
+const LIVE_GRID_OPEN = '<div class="stream-grid" id="stream-grid-live" data-fold="live">';
 const NO_LIVE_HIDDEN = '<div class="empty-state" id="no-live-streams" style="display:none">';
 function _liveGrid(html, liveNow) {
     const open = html.indexOf(LIVE_GRID_OPEN);
@@ -1397,7 +1397,7 @@ function _liveGrid(html, liveNow) {
     let kept = 0;
     const cards = html.slice(from, empty).split('\n').filter((line) => !line.includes('ovsk-card') || ++kept <= n).join('\n');
     const panel = n ? NO_LIVE_HIDDEN : '<div class="empty-state" id="no-live-streams">';
-    return `${html.slice(0, open)}<div class="stream-grid" id="stream-grid-live" data-live-now="${n}">${cards}${panel}${html.slice(empty + NO_LIVE_HIDDEN.length)}`;
+    return `${html.slice(0, open)}<div class="stream-grid" id="stream-grid-live" data-fold="live" data-live-now="${n}">${cards}${panel}${html.slice(empty + NO_LIVE_HIDDEN.length)}`;
 }
 
 // The page body below is visually hidden while the SPA boots (it removes it, public/js/app.js).

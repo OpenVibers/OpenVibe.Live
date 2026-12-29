@@ -1596,6 +1596,7 @@ async function loadDailyQuest() {
     let data;
     try { data = await api('/home/daily-quest?time_zone=' + encodeURIComponent(zone)); }
     catch { card.hidden = true; return; }
+    await _homeOpened(card);
     const quest = data && data.quest;
     if (!quest || !Array.isArray(quest.steps) || quest.steps.length !== 3) { card.hidden = true; return; }
     const mine = !!data.signed_in;
@@ -1997,9 +1998,14 @@ async function _heroAppsRow() {
     } catch { delete place.dataset.filled; }
 }
 
+/** The home's blocks below the first screen open when they come near (public/js/home-fold.js): what fills one waits for
+ *  it, its data kept as data (the latest call per key). Without home-fold.js every block is open. */
+function _homeLater(el, key, fn) { return typeof OVHomeFold !== 'undefined' ? OVHomeFold.later(el, key, fn) : fn; }
+function _homeOpened(el) { return typeof OVHomeFold !== 'undefined' ? OVHomeFold.opened(el) : Promise.resolve(); }
+
 async function loadHome() {
     _heroAppsRow();
-    initHomeNetwork();    // the OpenVibe network: every site, alive (no tabs: everything shows)
+    _homeLater('home-network', 'network', initHomeNetwork)();    // the OpenVibe network: every site, alive (no tabs: everything shows)
     demoteHomeIntroSections();
     void loadHomeChangelog();
     _initHomeAbout();
@@ -2036,12 +2042,16 @@ async function loadHome() {
             // instead of the biggest staying on top). The server's own order stays for its other readers.
             const streams = (liveData.streams || []).slice().sort((a, b) => (Date.parse(b.started_at) || 0) - (Date.parse(a.started_at) || 0));
             document.getElementById('live-count').textContent = streams.length;
-            const noLiveEl = document.getElementById('no-live-streams');
-            if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
-            renderStreamGrid('stream-grid-live', streams, true);
-            _homeTopicsSync(streams);
-            _homeFeaturedSync(streams.length > 0);
-            if (window.homeFeatured && homeFeatured.markGrid) homeFeatured.markGrid();
+            // The cards, the topics and the featured player (its video) wait for the grid to open; the two hidden
+            // blocks above it open with it.
+            _homeLater('stream-grid-live', 'live', () => {
+                const noLiveEl = document.getElementById('no-live-streams');
+                if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
+                renderStreamGrid('stream-grid-live', streams, true);
+                _homeTopicsSync(streams);
+                _homeFeaturedSync(streams.length > 0);
+                if (window.homeFeatured && homeFeatured.markGrid) homeFeatured.markGrid();
+            })();
         }, { ttl: 20000 });
     } catch (e) {
         console.error('Failed to load live streams', e);
@@ -2149,13 +2159,12 @@ function loadHomeFeedGlimpse() {
     scope.listen(wide, 'change', mount);
     scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
-    wait();
     const start = () => { if (!near && live()) { near = true; void mount(); } };
-    if (typeof IntersectionObserver !== 'function') { start(); return; }
+    if (typeof IntersectionObserver !== 'function') { wait(); start(); return; }
     const io = scope.observe(new IntersectionObserver((es) => {
         if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); }
     }, { rootMargin: '800px 0px' }));
-    io.observe(section);
+    _homeOpened(section).then(() => { if (!scope.disposed) { wait(); io.observe(section); } });
 }
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
@@ -2167,10 +2176,11 @@ async function loadHomePulse() {
     const latest = () => request === _homePulseRequest;
     const row = document.getElementById('home-moments-row');
     homeMomentsWithhold(row);
+    const draw = _homeLater('home-pulse-section', 'pulse', (p, at) => { if (latest()) _renderHomePulse(p, at); });
     try {
         await apiSWR('/home/pulse', (pulse, cached, at) => {
-            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: [] }, at);
-        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
+            if (cached && latest() && row?.dataset.picks === undefined) draw({ ...pulse, moments: [] }, at);
+        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => draw(pulse) });
     } catch { /* the picks stay withheld */ }
 }
 function _renderHomePulse(p, at = Date.now()) {
@@ -2641,6 +2651,7 @@ async function loadHomeDigest() {
     let d;
     try { d = await api(`/home/digest${since ? `?since=${encodeURIComponent(since)}` : ''}`); }
     catch { box.innerHTML = ''; box.style.display = 'none'; return; }
+    await _homeOpened(box);
     if (!d || typeof d.html !== 'string') { box.style.display = 'none'; return; }
     box.innerHTML = d.html;
     box.style.display = '';
@@ -2650,6 +2661,7 @@ async function loadHomeRecentOnline(opts) {
     const { offset, limit, append, rail } = homeRailRange('recent', opts, 'stream-grid-recent', 'loadHomeRecentOnline');
     try {
         const recentData = await api(`/streams/recently-online?limit=${limit}&offset=${offset}`);
+        await _homeOpened(rail.grid);
         renderRecentlyOnline('stream-grid-recent', recentData.streamers || [], append);
         if (window.OVDensity) {
             // Recently-online cards are wider than a thumbnail — avatar, name and last-seen line
@@ -2868,7 +2880,7 @@ async function loadHomeTrending() {
             if (window.OVDensity) OVDensity.attach(grid, { key: 'trending', header });
             homeRailArrows(grid);   // a rail with no pager: its arrows here
         };
-        await apiSWR('/content/feed?type=all&sort=top&window=week&limit=24', render, { ttl: 300000 });
+        await apiSWR('/content/feed?type=all&sort=top&window=week&limit=24', _homeLater('home-catchup', 'trending', render), { ttl: 300000 });
     } catch { /* the row stays hidden */ }
 }
 
@@ -2910,7 +2922,7 @@ async function loadHomeRecentVods(opts) {
             homeRailLoaded(rail, offset, vods.length, data.total);
             renderHomePagination('home-recent-vods-pagination', rail);
         };
-        await apiSWR(`/streams/recent-vods?limit=${limit}&offset=${offset}`, render, { ttl: 180000 });
+        await apiSWR(`/streams/recent-vods?limit=${limit}&offset=${offset}`, _homeLater('home-catchup', 'vods', render), { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -2950,7 +2962,7 @@ async function loadHomeClips(opts) {
         };
         // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail). spread=recording: at
         // most two clips of one recording in the first eight, the same order on every page (server/media-proxy/clip-spread.js).
-        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0&spread=recording`, render, { ttl: 180000 });
+        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0&spread=recording`, _homeLater('home-catchup', 'clips', render), { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -2992,7 +3004,7 @@ async function loadHomePastes(opts) {
             homeRailLoaded(rail, offset, data.raw_count || pastes.length, data.total);
             renderHomePagination('home-pastes-pagination', rail);
         };
-        await apiSWR(`/pastes?limit=${limit}&offset=${offset}&origin=user&dedupe=consecutive`, render, { ttl: 180000 });
+        await apiSWR(`/pastes?limit=${limit}&offset=${offset}&origin=user&dedupe=consecutive`, _homeLater('home-catchup', 'pastes', render), { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -3416,6 +3428,10 @@ async function refreshHomeLive() {
     if (!grid) return;
     const countEl = document.getElementById('live-count');
     if (countEl) countEl.textContent = streams.length;
+    // While the grid is folded the newest list waits for it (after the first load's, which draws the cards).
+    _homeLater(grid, 'refresh', _homeLiveApply)(grid, streams);
+}
+function _homeLiveApply(grid, streams) {
     const noLiveEl = document.getElementById('no-live-streams');
     if (noLiveEl) noLiveEl.style.display = streams.length ? 'none' : '';
 
@@ -3559,7 +3575,9 @@ function homeRailRange(key, opts, gridId, loaderName) {
     rail.loader = loaderName;
     if (opts && opts.more) return { offset: rail.shown, limit: opts.more, append: true, rail };
     rail.shown = 0;
-    const cols = _homeRailCols(rail.grid);
+    // A folded rail is not measured: two rows of a phone's or a wide screen's usual count, and its density control fills
+    // the last row once it is open.
+    const cols = typeof OVHomeFold !== 'undefined' && !OVHomeFold.isOpen(rail.grid) ? (_narrow ? 2 : 4) : _homeRailCols(rail.grid);
     return { offset: 0, limit: Math.max(4, cols * 2), append: false, rail };
 }
 /** Record what a load brought in, then fill the last row if it is short. */
@@ -3718,12 +3736,13 @@ async function loadHomeChangelog() {
     const container = document.getElementById('home-changelog');
     if (!container) return;
     const shipped = await loadShipped();
-    if (!shipped) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
+    if (!shipped) { await _homeOpened(container); container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
     shipped.scan(document);   // the hero one-liner
     try {
         const res = await fetch(`${shipped.API}?service=live&limit=40`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
         if (!res.ok) throw new Error(`changelog ${res.status}`);   // a failed read is "not available", never "no changes"
         const data = await res.json();
+        await _homeOpened(container);
         // Library bumps ("openvibe-sdk v0.243.0 (was v0.242.0)") are not news (the owner, 12-24): an entry the feed marks
         // internal, or whose whole title is a pin bot's (server/chat/deploy-notice.js BUMP_TITLE, the chat line's rule),
         // is left out. A title that goes on past the bump is a real change; /updates keeps every commit.
@@ -3734,6 +3753,7 @@ async function loadHomeChangelog() {
         container.classList.add('ov-shipped-log');
         shipped.appendDays(container, entries, false);
     } catch {
+        await _homeOpened(container);
         container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>';
     }
 }
@@ -3763,8 +3783,9 @@ function _starCountdown(ts) {
 }
 async function loadHomeStar() {
     if (!document.getElementById('home-star-section')) return;
-    try { await apiSWR('/home/star', (data) => _renderHomeStar(data), { ttl: 30 * 60 * 1000 }); }
-    catch { _renderHomeStar(null); }
+    const draw = _homeLater('home-star-section', 'star', _renderHomeStar);
+    try { await apiSWR('/home/star', (data) => draw(data), { ttl: 30 * 60 * 1000 }); }
+    catch { draw(null); }
 }
 function _renderHomeStar(data) {
     const sec = document.getElementById('home-star-section');
