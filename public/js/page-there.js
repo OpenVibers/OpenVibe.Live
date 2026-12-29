@@ -43,7 +43,7 @@
             + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src https://i.imgur.com http://i.imgur.com; style-src \'unsafe-inline\'">'
             + '<style>html,body{margin:0;background:rgb(44,44,50)}body{color:rgba(247,247,247,.7);font:' + (width > 400 ? 14 : 12)
             + 'px/1.5 Rubik,system-ui,sans-serif;text-align:center;overflow-wrap:anywhere}img{max-width:100%;max-height:1000px;vertical-align:top}'
-            + 'a{color:rgb(30,209,160)}</style></head><body>' + html + '</body></html>';
+            + 'a{color:inherit;text-decoration:none}</style></head><body>' + html + '</body></html>';
     }
     function drawPreview() {
         const wrap = $('.pt-frame-wrap'), frame = $('.pt-frame');
@@ -259,7 +259,7 @@
     function build() {
         const seg = (name, items, value, on) => el('div', { class: 'ovk-seg ovk-seg--fill', role: 'radiogroup' }, items.map(([v, label]) =>
             el('label', { class: 'ovk-seg-item' }, el('input', { type: 'radio', name, value: v, checked: v === value, on: { change: () => on(v) } }), el('span', { text: label }))));
-        const head = el('div', { class: 'ovk-sheet-head' }, el('h2', { text: 'Your page there' }),
+        const head = el('div', { class: 'ovk-sheet-head' }, el('h2', { text: 'Your RobotStreamer page' }),
             el('button', { type: 'button', class: 'ovk-icon-btn pt-close', 'aria-label': 'Close', text: '✕', on: { click: () => st.box.close() } }));
         const link = el('a', { href: `https://robotstreamer.com/robot/${encodeURIComponent(st.robotId)}`, target: '_blank', rel: 'noopener', text: `robot ${st.robotId}` });
         const page = el('div', { class: 'pt-tab-page' },
@@ -293,7 +293,7 @@
             el('div', { class: 'ovk-sheet-head' }, el('h2', { id: 'pt-part-title' }),
                 el('button', { type: 'button', class: 'ovk-icon-btn pt-close', 'aria-label': 'Close', text: '✕', on: { click: () => part.close() } })),
             el('div', { class: 'ovk-sheet-body' }));
-        return el('dialog', { id: 'ov-page-there', class: 'ovk-sheet pt-sheet', 'aria-label': 'Your page there' }, head, body, foot, part);
+        return el('dialog', { id: 'ov-page-there', class: 'ovk-sheet pt-sheet', 'aria-label': 'Your RobotStreamer page' }, head, body, foot, part);
     }
 
     /** Open the slot's page there: its owner only (the server answers 403 to anybody else). */
