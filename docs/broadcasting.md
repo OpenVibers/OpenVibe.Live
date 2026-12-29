@@ -160,6 +160,18 @@ The broadcast page includes an embedded chat sidebar with:
 - Automatic reconnection with exponential backoff (3s → 30s max)
 - Connection status indicator (protocol name when connected, status when not)
 
+**One page holds a stream.** A stream open in two studio pages (you left the browser and came back in another tab, or
+opened the studio on a second device) is sent by one of them: the newest thing you did decides which. Go live, Resume
+and Continue here take the stream over, and the other page stops: it lets go of its camera and microphone (on an
+iPhone only one page can hold them), says "Your stream goes on in another window" and offers Continue here, which takes
+it back with a fresh camera. The stream itself goes on and its viewers see no cut. A page that only reconnects by
+itself (after the background, a lost network) never takes the stream from a page that is still there: the server
+refuses it with close code 4011 (4010 tells a page that another page pressed in), and it stops the same way; if the
+other page is gone (closed, or silent past the 30 s ping), it takes the stream back as before. The same page connecting
+again (a network change) replaces itself. Should two pages still take the stream from each other more than 4 times in
+30 s, the server keeps the page last pressed in and logs one line. On a media plane (docs/media-plane.md) the send
+transport's key stays with the page it was given to.
+
 ### RTMP Preview
 When using RTMP, the page shows your stream's live thumbnail (`/api/thumbnails/stream-<id>-live.jpg`),
 checked every 10 seconds. Live thumbnails, the ones the live cards show too, are refreshed about every

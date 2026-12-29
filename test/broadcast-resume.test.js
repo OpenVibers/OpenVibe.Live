@@ -20,7 +20,7 @@ const fn = (name) => {
     return src.slice(start, i + 1);
 };
 
-function harness({ track, frames, mic, switchFails = false, streaming = true, micOnly = false }) {
+function harness({ track, frames, mic, switchFails = false, streaming = true, micOnly = false, elsewhere = false }) {
     const calls = { switched: [], recovery: [], signalling: 0, played: 0, mix: [], status: [], toasts: [] };
     const preview = { srcObject: {}, paused: true, offsetParent: {}, play: async () => { calls.played++; } };
     const env = {
@@ -30,7 +30,9 @@ function harness({ track, frames, mic, switchFails = false, streaming = true, mi
         console: { log() {}, warn() {} },
         _trackFrameCount: () => null,
         _getPreferredCameraId: () => 'cam-main',
-        connectSignaling: () => { calls.signalling++; },
+        // The new socket's answer (broadcast.js connectSignaling: the welcome, or a close). `elsewhere`: the server said the
+        // stream goes on in another page (4011), and this page let it go (its state is gone).
+        connectSignaling: () => { calls.signalling++; ss._answered = new Promise((r) => setTimeout(() => { if (elsewhere) gone = true; r(); }, 20)); },
         updateBroadcastStatus: (s) => calls.status.push(s),
         updateBroadcastStatusFromConnections: () => calls.status.push('from-connections'),
         _switchActiveCamera: async (id, opts) => { calls.switched.push([id, opts]); if (switchFails) throw new Error('NotReadableError'); },
@@ -46,7 +48,8 @@ function harness({ track, frames, mic, switchFails = false, streaming = true, mi
         signalingWs: { readyState: 3 }, signalingReconnectTimer: null, signalingIntentionalClose: false,
         _audioMix: { ctx: { state: 'running' }, mic: mic ? { stream: { getAudioTracks: () => [mic] } } : null },
     };
-    env.getActiveStreamState = () => ss;
+    let gone = false;
+    env.getActiveStreamState = () => (gone ? null : ss);
     // _bcFramesFlowing asks the preview for its next frame: answer as the test says.
     preview.requestVideoFrameCallback = (cb) => { if (frames) setTimeout(cb, 5); };
     const run = new Function(...Object.keys(env), `${fn('_bcFramesFlowing')}\n${fn('_bcResumeAfterBackground')}\nreturn _bcResumeAfterBackground;`)(...Object.values(env));
@@ -75,6 +78,14 @@ function harness({ track, frames, mic, switchFails = false, streaming = true, mi
     assert.strictEqual(h.calls.recovery.length, 0, 'no full restart');
     assert.strictEqual(h.calls.signalling, 1, 'a closed signalling socket reconnects at once');
     assert.strictEqual(h.calls.played, 1, 'the paused preview plays again');
+
+    // 12-29 (a stream open in two pages of an iPhone): back in front, the page first hears from the server. Told the stream
+    // goes on in another page, it opens neither the camera nor the microphone (the other page holds them on an iPhone).
+    h = harness({ elsewhere: true, track: { readyState: 'ended', enabled: true, getSettings: () => ({ deviceId: 'cam-back' }) }, frames: false,
+        mic: { readyState: 'ended', getSettings: () => ({ deviceId: 'mic-1' }) } });
+    assert.strictEqual(await h.run(20000), 'elsewhere');
+    assert.deepStrictEqual({ switched: h.calls.switched, mix: h.calls.mix, recovery: h.calls.recovery }, { switched: [], mix: [], recovery: [] },
+        'no camera, no microphone, no recovery');
 
     // Live but sending nothing (frozen): opened again too.
     h = harness({ track: { readyState: 'live', enabled: true, getSettings: () => ({ deviceId: 'cam-front' }) }, frames: false });
