@@ -14,7 +14,8 @@
  * and after and its longest gap. Exit 0 when every part is OK, 1 when one is not, 2 when it refused or cannot run here.
  *
  * It reads no env file, names no database it did not make, binds RTP only in a range clear of production's and free,
- * lets nothing in it connect past 127.0.0.1, and runs at nice 10. A watchdog in its own session ends everything it
+ * lets nothing in it connect anywhere but its own ports on 127.0.0.1, makes its directory only in an absolute TMPDIR
+ * outside the release and production, and runs at nice 10. A watchdog in its own session ends everything it
  * started and removes everything it wrote when it ends, crashes, is interrupted or loses its terminal, or after
  * 5 minutes or 1.5 GB. It finds what it started by a random mark in their environment, so it signals nothing else.
  */
@@ -35,27 +36,64 @@ const PARTS = ['publisher', 'viewer', 'player page', 'studio', 'recording', 'ffm
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hex = (n) => crypto.randomBytes(n).toString('hex');
 
-// Loaded with -r into the rehearsal's Live and plane (and the plane's relays): nothing leaves 127.0.0.1 or the run's
-// own directory, as nothing leaves a LIVE_DRILL instance. To Live every other service looks down.
-function guardOutside(dir) {
+// "40000-40199,3301" (OV_REHEARSAL_PORTS) → a test for a port: the run's RTP range and the ports of its own servers.
+function portSet(text) {
+    const spans = String(text || '').split(',').map((x) => /^(\d+)(?:-(\d+))?$/.exec(x.trim())).filter(Boolean)
+        .map(([, a, b]) => [Number(a), Number(b || a)]);
+    return (port) => Number.isInteger(port) && spans.some(([a, b]) => port >= a && port <= b);
+}
+
+// Where a dgram send() or connect() goes: { host, port }, or null for a send on a connected socket (its connect() was
+// checked, and Node refuses a port or address on it). The arguments are read as Node reads them:
+// send(msg, offset, length, port[, address][, cb]), send(msg, port[, address][, cb]), connect(port[, address][, cb]).
+// An { address|host, port } object in their place is read as well (Node refuses one, ERR_SOCKET_BAD_PORT; a wrapper
+// may not), and an address that is not a string is no host (never loopback).
+function udpTarget(fn, args, connected) {
+    const isOpts = (x) => !!x && typeof x === 'object' && !Array.isArray(x) && !ArrayBuffer.isView(x) && ('port' in x || 'address' in x || 'host' in x);
+    const rest = fn === 'send' ? args.slice(1) : args;
+    const opts = rest.find(isOpts);
+    if (opts) return { host: opts.address != null ? opts.address : opts.host, port: Number(opts.port) };
+    let port, address;
+    if (fn === 'connect') [port, address] = rest;
+    else if (connected) return null;
+    else {
+        const [offset, length, p, addr] = rest;
+        [port, address] = addr || (p && typeof p !== 'function') ? [p, addr] : [offset, length];
+    }
+    if (typeof address === 'function') address = undefined;
+    return { host: address == null ? undefined : address, port: Number(port) };
+}
+
+// Loaded with -r into the rehearsal's Live and plane (and the plane's relays): nothing leaves the run's own ports on
+// 127.0.0.1 (OV_REHEARSAL_PORTS) or its own directory, as nothing leaves a LIVE_DRILL instance. To Live every other
+// service looks down, also one whose default is a port on 127.0.0.1 (OpenVibe.AI's 4700, Chat's 4400 ...).
+function guardOutside(dir, ports = process.env.OV_REHEARSAL_PORTS) {
     const { isLoopbackHost } = require('../server/drill');
+    const ourPort = portSet(ports);
+    const ok = (host, port) => (host == null || host === '' || (typeof host === 'string' && isLoopbackHost(host))) && ourPort(port);
     const refuse = (what) => console.warn(`[rehearsal] refused ${what}`);
+    const refusal = () => Object.assign(new Error('connect ECONNREFUSED (rehearsal)'), { code: 'ECONNREFUSED' });
     const connect = net.Socket.prototype.connect;
     net.Socket.prototype.connect = function rehearsalConnect(...args) {
         const a = Array.isArray(args[0]) ? args[0][0] : args[0];
         const t = a && typeof a === 'object' ? a : typeof a === 'string' && !/^\d+$/.test(a) ? { path: a } : { port: a, host: args[1] };
-        if (t.path != null ? path.resolve(String(t.path)).startsWith(dir + path.sep) : isLoopbackHost(t.host || 'localhost')) return connect.apply(this, args);
-        refuse(`connection to ${t.path != null ? t.path : `${t.host}:${t.port}`}`);
-        process.nextTick(() => this.destroy(Object.assign(new Error('connect ECONNREFUSED (rehearsal)'), { code: 'ECONNREFUSED' })));
+        if (t.path != null ? path.resolve(String(t.path)).startsWith(dir + path.sep) : ok(t.host, Number(t.port))) return connect.apply(this, args);
+        refuse(`connection to ${t.path != null ? t.path : `${t.host || 'localhost'}:${t.port}`}`);
+        process.nextTick(() => this.destroy(refusal()));
         return this;
     };
     const dgram = require('node:dgram');
     for (const fn of ['send', 'connect']) {
         const orig = dgram.Socket.prototype[fn];
         dgram.Socket.prototype[fn] = function rehearsalUdp(...args) {
-            const host = args.slice(1).find((x) => typeof x === 'string');
-            if (host && !isLoopbackHost(host)) return refuse(`UDP to ${host}`);
-            return orig.apply(this, args);
+            let connected = false;
+            try { connected = fn === 'send' && !!this.remoteAddress(); } catch { /* not connected */ }
+            const t = udpTarget(fn, args, connected);
+            if (!t || ok(t.host, t.port)) return orig.apply(this, args);
+            refuse(`UDP to ${t.host || 'localhost'}:${t.port}`);
+            const cb = args[args.length - 1];
+            if (typeof cb === 'function') process.nextTick(cb, refusal());
+            return undefined;
         };
     }
 }
@@ -93,9 +131,16 @@ function refusals(opts, env = process.env) {
     const bound = boundPorts();
     if (opts.ports) out.push(...portProblems(opts.ports, bound, env));
     else if (!(opts.ports = pickPorts(bound, env))) out.push('no free range of 200 ports between 40000 and 60000');
+    // The run's directory is made in TMPDIR (and removed from it): an absolute one, outside the release and production.
+    const { PRODUCTION_ROOT, problems } = require('../server/drill');
+    // (os.tmpdir()'s order; a link into either counts as inside, as for a drill's DATA_DIR.)
+    const tmpdir = opts.tmpdir = String(env.TMPDIR || env.TMP || env.TEMP || '/tmp').replace(/(.)\/+$/, '$1');
+    if (!path.isAbsolute(tmpdir)) out.push(`TMPDIR ${tmpdir} is not an absolute path; run with one such as TMPDIR=/tmp`);
+    else if (problems({ DATA_DIR: tmpdir, HOST: '127.0.0.1', PORT: '1' }, { repoRoot: REPO, cwd: '/' }).length) {
+        out.push(`TMPDIR ${tmpdir} is inside the release (${REPO}) or ${PRODUCTION_ROOT}; the rehearsal makes and removes its directory there, so run with one such as TMPDIR=/tmp`);
+    }
     // Chrome's SingletonSocket (<run>/tmp/.com.google.Chrome.XXXXXX/SingletonSocket) must fit a unix socket's 108 bytes.
-    if (os.tmpdir().length > 40) out.push(`TMPDIR ${os.tmpdir()} is too long for the unix sockets under it; run with a shorter one, such as TMPDIR=/tmp`);
-    const { PRODUCTION_ROOT } = require('../server/drill');
+    if (tmpdir.length > 40) out.push(`TMPDIR ${tmpdir} is too long for the unix sockets under it; run with a shorter one, such as TMPDIR=/tmp`);
     if (opts.keepLogs && (opts.keepLogs + path.sep).startsWith(PRODUCTION_ROOT + path.sep)) out.push(`--keep-logs ${opts.keepLogs} is inside ${PRODUCTION_ROOT}`);
     return out;
 }
@@ -191,7 +236,9 @@ async function rehearse(opts, tmp, run, closers, say) {
         HOST: '127.0.0.1', PORT: String(port), DATA_DIR: path.join(tmp, 'data'), INDEXNOW_KEY: '', OV_OAUTH_CLIENT_SECRET: '', OV_CHAT_INTERNAL_URL: '',
         OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9', MEDIA_URL: media.url, VOD_AUDIO_WAIT_MS: '500', AI_HEAR_SEGMENT_SEC: '5',
         MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: String(lo), MEDIASOUP_MAX_PORT: String(mid - 1),
-        LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'plane.sock'), LIVE_MEDIA_PLANE_SECRET: hex(32), RS_API_TEST_ORIGIN: rs.origin };
+        LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'plane.sock'), LIVE_MEDIA_PLANE_SECRET: hex(32), RS_API_TEST_ORIGIN: rs.origin,
+        // The only ports its Live, plane and relays may reach (the guard): its RTP range, its Live and its fakes.
+        OV_REHEARSAL_PORTS: [`${lo}-${hi}`, port, new URL(media.url).port, new URL(dest.url).port, new URL(rs.origin).port, rs.sfuPort].join(',') };
     const unsafe = require('../server/drill').problems(env, { repoRoot: REPO, cwd: tmp });
     if (unsafe.length) throw Object.assign(new Error(unsafe.join('; ')), { refused: true });
     say(`release    ${REPO}`);
@@ -199,7 +246,7 @@ async function rehearse(opts, tmp, run, closers, say) {
     say(`plane      socket ${env.LIVE_MEDIA_PLANE_SOCKET}, secret: 64 random hex characters made now (not shown)`);
     say(`RTP ports  plane ${lo}-${mid - 1}, fake RobotStreamer ${mid}-${hi} (free; clear of ${TAKEN.map(([, a, b]) => `${a}-${b}`).join(', ')})`);
     say(`fakes      Media ${media.url}, restream destination ${dest.url}, RobotStreamer ${rs.origin}`);
-    say(`outside    no env file read; nothing connects past 127.0.0.1; limits: nice ${os.getPriority()}, 1.5 GB, 5 minutes`);
+    say(`outside    no env file read; nothing connects anywhere but ports ${env.OV_REHEARSAL_PORTS} on 127.0.0.1; limits: nice ${os.getPriority()}, 1.5 GB, 5 minutes`);
 
     const plane = spawn(process.execPath, ['-r', __filename, path.join(REPO, 'server', 'media-plane', 'server.js')], { cwd: tmp, env, stdio: ['ignore', 'pipe', 'pipe'] });
     closers.push(() => new Promise((resolve) => { if (plane.exitCode !== null) return resolve(); plane.once('exit', resolve); plane.kill('SIGTERM'); }));
@@ -294,7 +341,7 @@ async function rehearse(opts, tmp, run, closers, say) {
         speech: pidsWith(speech.spool, 'ffmpeg').join(' '), thumbnail: last.held };
     const refused = [planeLog, ...Array.from({ length: starts }, (_, k) => fs.readFileSync(path.join(logs, `live-${k}.log`), 'utf8'))]
         .join('').split('\n').filter((l) => l.startsWith('[rehearsal] refused')).length;
-    if (refused) say(`outside    ${refused} connection(s) past 127.0.0.1 refused (see the logs)`);
+    if (refused) say(`outside    ${refused} connection(s) past the run's own ports refused (see the logs)`);
     return PARTS.map((p) => {
         const same = before[p] && before[p] === after[p];
         const why = [...(same ? [] : ['not the same']), ...bad[p], ...(gap[p] > LIMIT_MS ? ['over 500 ms'] : [])];
@@ -324,7 +371,7 @@ async function main(argv) {
     if (missing.length) { console.error(`cannot rehearse here, nothing was rehearsed: no ${missing.join(', no ')}`); return 2; }
 
     if (os.getPriority() < 10) os.setPriority(10);
-    const run = hex(8), tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-rehearsal-'));
+    const run = hex(8), tmp = fs.mkdtempSync(path.join(opts.tmpdir, 'ov-rehearsal-'));
     fs.mkdirSync(path.join(tmp, 'logs'));
     spawn(process.execPath, [__filename, '--watchdog', String(process.pid), tmp, run, opts.keepLogs || ''], { detached: true, stdio: 'ignore' }).unref();
     process.env[MARK] = run;   // every process it starts from here on carries it (the watchdog does not: it outlives them)
@@ -338,7 +385,7 @@ async function main(argv) {
         for (const close of closers.reverse()) await Promise.race([Promise.resolve().then(close).catch(() => {}), sleep(5000)]);
         await sweep(run);
         try { keepLogs(tmp, opts.keepLogs); } catch (err) { say(`the logs could not be kept: ${err.message}`); }
-        process.chdir(os.tmpdir());
+        process.chdir(opts.tmpdir);
         fs.rmSync(tmp, { recursive: true, force: true });
         return code;
     })());
@@ -369,3 +416,4 @@ if (require.main === module) {
 } else if (process.env.OV_REHEARSAL_GUARD) {
     guardOutside(process.env.OV_REHEARSAL_GUARD);
 }
+module.exports = { refusals, portSet, udpTarget };

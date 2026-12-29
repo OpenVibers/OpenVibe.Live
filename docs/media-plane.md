@@ -625,7 +625,8 @@ On this PC, with two restarts, it took 45 s, and every gap was 0 to 122 ms.
   27100-27399, port 3000, or `MEDIASOUP_MIN_PORT`-`MAX_PORT` of the shell it runs in. Also any port in the range that
   is in use (`/proc/net`). Without `--ports` it takes the first free 200 between 40000 and 60000: half for the plane,
   half for the fake RobotStreamer.
-- a `TMPDIR` too long for the unix sockets under it, and `--keep-logs` inside `/opt/openvibe.live`.
+- a `TMPDIR` that is not an absolute path, that lies in the release or in `/opt/openvibe.live` (a link into either
+  counts), or that is too long for the unix sockets under it; and `--keep-logs` inside `/opt/openvibe.live`.
 - anything LIVE_DRILL refuses for its Live (`server/drill.js` `problems()`): a `DATA_DIR` inside the checkout or
   `/opt/openvibe.live`, port 3000, a HOST that is not loopback, a socket from systemd.
 
@@ -635,9 +636,12 @@ On this PC, with two restarts, it took 45 s, and every gap was 0 to 122 ms.
 - it runs them from its own directory, so no `.env` in the release is read.
 
 It binds nothing of production's: no socket, port range or directory of the running Live. It loads a guard into its
-Live, its plane and the plane's relays, as LIVE_DRILL does: no connection and no UDP leaves 127.0.0.1 or the run's
-directory. Each one refused is a `[rehearsal] refused …` line in the logs and is counted at the end. Here that was
-werift's default STUN server, which the RobotStreamer relay asks.
+Live, its plane and the plane's relays, as LIVE_DRILL does: a connection or a UDP packet reaches only the run's own
+ports on 127.0.0.1 (its RTP range, its Live and its fakes, `OV_REHEARSAL_PORTS`) or a socket in the run's directory,
+in every form of `net.connect`, dgram `send()` and dgram `connect()`. So a service whose default address is a port on
+127.0.0.1 (OpenVibe.AI's 4700, Chat's 4400) looks down to its Live, as every other service does. Each one refused is
+a `[rehearsal] refused …` line in the logs and is counted at the end. Here that was werift's default STUN server,
+which the RobotStreamer relay asks; a call of Live's to the Network (pointed at the dead 127.0.0.1:9) counts too.
 
 **Its limits.** The rehearsal runs at nice 10. A watchdog process in a session of its own checks every 500 ms:
 
@@ -653,7 +657,9 @@ so never anything they did not start.
 
 The test is `test/media-plane-rehearsal.test.js`:
 
-- the refusals (production's database, another database, production's ports, a port in use);
+- the refusals (production's database, another database, production's ports, a port in use, a relative `TMPDIR`
+  and one in the release or in production, each before it makes anything);
+- the guard: TCP and UDP to a port on 127.0.0.1 that is not the run's, or past 127.0.0.1, are refused;
 - a full run with two restarts, whose table is all OK, which leaves no process and no directory, and whose logs
   `--keep-logs` keeps;
 - a run killed with SIGKILL while its 14 processes ran, which leaves nothing either.
