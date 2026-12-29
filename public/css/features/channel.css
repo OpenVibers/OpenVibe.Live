@@ -1793,8 +1793,10 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     /* Open, the chat stands beside the picture, not over its right half, and the messages get the height (12-29, after the owner's
        "This interface is terrible on mobile.": head, goals and two rows of buttons left them 53 of 321 px). The coins, tip and
        subscribe buttons are back when the phone is turned, and under the picture. */
-    body.mobile-chat-visible #page-channel .video-container,
-    body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+    @media (max-width: 1180px) and (orientation: landscape) {
+        body.mobile-chat-visible #page-channel .video-container,
+        body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+    }
     #page-channel .stream-layout > .chat-sidebar { border-radius: 0; }
     #page-channel .chat-sidebar .chat-header { min-height: 0; padding-block: 0; }
     #page-channel .chat-sidebar .chat-header-actions > button { min-height: 40px; }
