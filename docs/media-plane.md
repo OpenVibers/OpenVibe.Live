@@ -518,6 +518,100 @@ Not built yet: Live falling back to its own worker for new streams while the pla
   can land at any time.
 - No migration and no data: the plane keeps nothing on disk, and the database is untouched.
 
+## The rehearsal
+
+`scripts/media-plane-rehearsal.js` runs a restart with every step on, beside production, before the switch is turned
+on there. From a release directory, as the service user:
+
+```
+cd /opt/openvibe.live/current && node scripts/media-plane-rehearsal.js [--restarts 2] [--keep-logs DIR] [--ports MIN-MAX]
+```
+
+It needs Chrome, ffmpeg, mediasoup's worker and PGlite (a dev dependency) in the release. It installs nothing and
+changes nothing on the server.
+
+**What it starts.** All of it is its own, under one fresh directory in `TMPDIR`:
+
+- a media plane with its own socket and a secret it makes;
+- a second Live (`test/helpers/media-plane-live.js`: Live's own SFU, WHIP, WHEP, `/ws/broadcast`, recorder, restream,
+  RobotStreamer, thumbnail and speech code) on a free port on 127.0.0.1, with its own `DATA_DIR` and an embedded
+  PGlite database it makes;
+- a fake Media, a fake restream destination (an RTMP ingest) and a fake RobotStreamer, all on 127.0.0.1;
+- headless Chrome. One page publishes a picture and a tone over WHIP and watches it over WHEP. A studio page and a
+  player page do the same over `/ws/broadcast`. The stream is recorded, restreamed to both fakes, its speech is
+  captured, and a thumbnail and an AI frame are taken.
+
+Then it stops its Live with SIGTERM, then SIGKILL (in turn, `--restarts` times), and starts it again each time.
+
+**What it prints.** First the settings it uses: the release, the port, `DATA_DIR`, the socket, the RTP ports, the
+fakes and the limits. No secret is printed: the plane's secret is made for the run and never shown. Then one line per
+restart, then the table:
+
+| Part | Before and after | Longest gap |
+|---|---|---|
+| publisher | WHIP session | 0 unless its connection left `connected` |
+| viewer | WHEP session | between two decoded frames |
+| player page | its consumer | between two decoded frames |
+| studio | its producer | between two sent frames |
+| recording | the VOD | between RTP packets at Media |
+| ffmpeg restream | FFmpeg's pid | between chunks at the destination |
+| RobotStreamer | the producer at RobotStreamer | between RTP packets there |
+| speech | the capture's FFmpeg pid | how late a 5 s segment came |
+| thumbnail | the still the plane holds | from Live's start until a grab that works began |
+
+A part is OK when it is the same before and after and its gap is at most 500 ms. The WHIP and WHEP sessions count
+as the same only if their DELETE still reaches them at the end. A thumbnail grab itself takes 5 to 7 s (ffmpeg's
+4 s probe), before a restart as after, so the rehearsal does not count that time as a gap.
+
+Exit codes:
+
+- 0: every part is OK.
+- 1: a part is not OK, or the run failed.
+- 2: it refused, or cannot run here (no Chrome, ffmpeg, mediasoup worker or PGlite). Then nothing was rehearsed.
+
+On this PC, with two restarts, it took 45 s, and every gap was 0 to 122 ms.
+
+**What it refuses**, before it makes anything:
+
+- `DATABASE_URL` or `DATABASE_DIRECT_URL` set at all. It names only the database, never the URL: either
+  production's `ov_live` or a database the rehearsal did not make.
+- `--ports` that overlap production's RTP range (10000-10100, as in `.env.example`), Media's 12000-12199, the stills'
+  27100-27399, port 3000, or `MEDIASOUP_MIN_PORT`-`MAX_PORT` of the shell it runs in. Also any port in the range that
+  is in use (`/proc/net`). Without `--ports` it takes the first free 200 between 40000 and 60000: half for the plane,
+  half for the fake RobotStreamer.
+- a `TMPDIR` too long for the unix sockets under it, and `--keep-logs` inside `/opt/openvibe.live`.
+- anything LIVE_DRILL refuses for its Live (`server/drill.js` `problems()`): a `DATA_DIR` inside the checkout or
+  `/opt/openvibe.live`, port 3000, a HOST that is not loopback, a socket from systemd.
+
+**What it never touches.** It reads no env file:
+
+- it hands its processes a fresh env, not its own;
+- it runs them from its own directory, so no `.env` in the release is read.
+
+It binds nothing of production's: no socket, port range or directory of the running Live. It loads a guard into its
+Live, its plane and the plane's relays, as LIVE_DRILL does: no connection and no UDP leaves 127.0.0.1 or the run's
+directory. Each one refused is a `[rehearsal] refused …` line in the logs and is counted at the end. Here that was
+werift's default STUN server, which the RobotStreamer relay asks.
+
+**Its limits.** The rehearsal runs at nice 10. A watchdog process in a session of its own checks every 500 ms:
+
+- whether the rehearsal is still there;
+- whether it has run under 5 minutes;
+- whether its processes use under 1.5 GB of proportional memory between them.
+
+Past a limit, the watchdog asks the rehearsal to stop. When the rehearsal ends in any way (normally, after Ctrl-C, a
+crash, SIGKILL or a lost terminal), the watchdog ends everything it left and removes its directory. It first copies
+the logs to `--keep-logs DIR` if that was given. Every process the rehearsal starts carries a random mark of the run
+in its environment, from its first instruction. The rehearsal and the watchdog signal only processes with that mark,
+so never anything they did not start.
+
+The test is `test/media-plane-rehearsal.test.js`:
+
+- the refusals (production's database, another database, production's ports, a port in use);
+- a full run with two restarts, whose table is all OK, which leaves no process and no directory, and whose logs
+  `--keep-logs` keeps;
+- a run killed with SIGKILL while its 14 processes ran, which leaves nothing either.
+
 ## Steps
 
 1. **Done:** the separate process, WHIP ingest and WHEP viewing of a stream carried through a Live restart or
@@ -532,9 +626,8 @@ Not built yet: Live falling back to its own worker for new streams while the pla
    as examples (`deploy/systemd/media-plane/`), and the take-back's two repairs (a transport with no consumer is
    refused; a take-back that cannot be sent builds again at once).
    **Next:** with the switch on and no plane, Live falls back to its own worker for new streams and says so in
-   `/api/ready`; a look at the plane that does not take over from Live (for the health check); and a rehearsal script
-   an operator runs against a second Live on another port of the same server (a test publisher, a viewer, a
-   recording, a restart, a table of the gaps; never a real person's slot, and it cleans up after itself).
+   `/api/ready`; and a look at the plane that does not take over from Live (for the health check). **Done:** the
+   rehearsal (above).
 6. **`ovhost`**: installs the plane unit and drop-in, keeps the pinned release from pruning, and
    `ovhost restart live-media --wait-idle`. Then the 45-minute stopgap can go for streams the plane carries.
 
