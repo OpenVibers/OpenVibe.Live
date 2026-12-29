@@ -2919,6 +2919,21 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 @media (max-width: 768px) and (orientation: portrait) {
     #page-channel.ch-is-live.ch-bot-presence-row .stream-layout:not(.has-vertical-video) #ch-bot-section.ch-bot-offline-folded:not([hidden]) { display: block !important; flex: none; margin: 0; }
 }
+/* Offline and folded: one line in the channel's menu instead (app-channel.js presenceUI). */
+#page-channel .stream-layout #ch-bot-section.ch-bot-away.ch-bot-away:not([hidden]) { display: none !important; }
+
+/* A phone's live channel: the room goes to the chat (the owner, 2026-12-28, the rows between picture and messages
+   circled: "waste of space"; 135 of 720 px were left for messages). With no robot to drive, the sheet's head is one
+   40 px row, its three icons without their words, the grip on its top edge; the goals' arrow sits on their faded end
+   instead of under it; who you chat as stands in the box you write in. */
+@media (max-width: 768px) and (orientation: portrait) {
+    #page-channel.ch-is-live:not(.ch-has-bot) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar .chat-header { min-height: 40px; padding-top: 0; padding-bottom: 0; }
+    #page-channel.ch-is-live:not(.ch-has-bot) .chat-sidebar .chat-header .chat-settings-btn { min-width: 44px; min-height: 40px; padding: 4px; }
+    #page-channel.ch-is-live:not(.ch-has-bot) .chat-sidebar .chat-header .ch-act-l { display: none; }
+    #page-channel.ch-is-live .chat-sidebar .ch-goal-widget.cgw-multi:not(.cgw-expanded) { padding-bottom: 0; }
+    #page-channel.ch-is-live .chat-sidebar .ch-goal-widget.cgw-multi:not(.cgw-expanded) .cgw-more { left: 50%; right: auto; width: 88px; margin-left: -44px; height: 22px; align-items: flex-end; }
+    #page-channel.ch-is-live .chat-sidebar .chat-messages > .chat-conn-note { display: none; }
+}
 
 /* Under the stream: use the actual content column, not the viewport (chat may take 400 px of it). */
 #page-channel .channel-below-fold > .container { container: channel-content / inline-size; }
