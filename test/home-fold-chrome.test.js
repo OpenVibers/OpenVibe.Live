@@ -21,6 +21,12 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('home-
 // The first frame that has the home's blocks, after the head's own frame callback: a ResizeObserver reports once layout
 // is done, before the paint.
 function recordFirstFrame() {
+    // Two parts of the last block change by themselves from visit to visit: the About text folds up once it was read (1,752 or
+    // 467 px at 1280), the tour is there as soon as its file is (960 px, at once from the cache). Held still here: this is
+    // about the place the fold keeps, not about what is in it.
+    const still = new CSSStyleSheet();
+    still.replaceSync('#home-tour-mount, #home-cta-banner .home-about-body { display: none !important; }');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, still];
     const record = () => {
         window.firstFrame = { fold: document.documentElement.hasAttribute('data-home-fold'), ih: innerHeight,
             blocks: [...document.querySelectorAll('#page-home [data-fold]')].map((b) => { const r = b.getBoundingClientRect(); return { name: b.dataset.fold, open: b.hasAttribute('data-open'),
