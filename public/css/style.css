@@ -9956,7 +9956,7 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
 .ov-conn-pill[data-state="offline"] .ov-conn-dot { background: var(--danger); }
 .ov-conn-pill[data-state="connected"] .ov-conn-dot { background: var(--success); }
 @keyframes ovConnPulse { 50% { transform: scale(0.55); opacity: 0.5; } }
-.chat-conn-status { font-style: italic; opacity: 0.85; }
+.chat-conn-status, .chat-stale-note { font-style: italic; opacity: 0.85; }
 .chat-conn-status[data-state="connected"] { color: var(--success-text, var(--success)); }
 html[data-ov-motion=off] .ov-conn-pill{transform: translate3d(-50%, 0, 0)}
 
