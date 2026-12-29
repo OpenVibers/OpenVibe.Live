@@ -8220,10 +8220,11 @@ function toggleChatSettings(btn) {
         container.prepend(panel);
     }
     syncSettingsPanelUI();
-    // Close when clicking outside
+    _voiceRow(panel.querySelector('[data-voice-row]'));
+    // Close when clicking outside (the voice picker opens in the page's top layer: inside too)
     setTimeout(() => {
         const closer = (e) => {
-            if (!panel.contains(e.target) && !e.target.closest('.chat-settings-btn')) {
+            if (!panel.contains(e.target) && !e.target.closest('.chat-settings-btn, .ovp, .ovp-veil')) {
                 panel.remove();
                 chatSettingsPanelOpen = false;
                 document.removeEventListener('click', closer);
@@ -8418,6 +8419,7 @@ function buildSettingsPanelHTML() {
         </div>
         <div class="csp-section">
             <div class="csp-title"><i class="fa-solid fa-volume-high"></i> Text-to-Speech</div>
+            <div class="csp-voice" data-voice-row></div>
             <!-- No "Enable TTS" row here — the speaker button under the chat input IS
                  that toggle; a second switch for the same thing just confused people. -->
             <label class="csp-row" title="Controls TTS in your own channel chat while you are live (plays in one tab only, synced across your tabs). Whether your own messages are read aloud is the speaker button under the chat input.">
@@ -8491,6 +8493,123 @@ function onChatSettingChange(el) {
     if (key === 'showFloatingChat') _fcwUpdateVisibility();
     if (key === 'showGlobalInStream' || key === 'showAllStreamsInStream') _syncGlobalFeed();
     if (key === 'friendlyGlobal') { _friendlyEnsureRules().then(() => { if (getChatEl().isGlobal) hydrateActiveChatHistory(chatStreamId).catch(() => { }); }); }
+}
+
+/* ── Your voice: the voice your messages are read in, a sample, and a picker (the library's, loaded when needed) ──
+   Free voices come from Chat (GET /api/tts/voices: free, kind, how it sounds; a sample at /voices/:id/sample), the
+   ones you have and what you wear from Live's /api/cosmetics/inventory, and a pick goes through PUT /api/cosmetics/voice
+   (Inventory is not reachable from this page). Chat's or Inventory's part missing: the voice, and a link instead. */
+const VOICE_INVENTORY_URL = 'https://openvibe.my/inventory';
+let _voicePickerLoad = null;
+let _voicePickNotReady = false;   // Inventory answered 404 to a pick: links from now on, on this page
+let _voiceAudio = null;
+let _voiceAudioSrc = '';
+function _voicePicker() {
+    if (window.OpenVibePicker) return Promise.resolve(window.OpenVibePicker);
+    if (!_voicePickerLoad) _voicePickerLoad = new Promise((ok, no) => {
+        const s = document.createElement('script');
+        s.src = '/shared/ov-picker.js';
+        s.onload = () => (window.OpenVibePicker ? ok(window.OpenVibePicker) : no(new Error('no picker')));
+        s.onerror = () => { _voicePickerLoad = null; s.remove(); no(new Error('the picker did not load')); };
+        document.head.appendChild(s);
+    });
+    return _voicePickerLoad;
+}
+function _voiceEl(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
+function _voiceStop() { if (_voiceAudio) { try { _voiceAudio.pause(); } catch { /* */ } _voiceAudio = null; } _voiceAudioSrc = ''; }
+
+async function _voiceRow(row) {
+    if (!row) return;
+    row.replaceChildren(_voiceEl('span', 'csp-voice-label', 'Your voice'));
+    if (!currentUser) {
+        const out = _voiceEl('div', 'csp-voice-line');
+        const link = _voiceEl('a', 'btn btn-small csp-voice-act', 'Sign in');
+        link.href = '/api/auth/sso/login?next=' + encodeURIComponent(location.pathname + location.search);
+        out.append(_voiceEl('span', 'csp-voice-name csp-voice-muted', 'A voice needs an account.'), link);
+        row.append(out);
+        return;
+    }
+    const name = _voiceEl('span', 'csp-voice-name', 'Loading…');
+    const line = _voiceEl('div', 'csp-voice-line');
+    const note = _voiceEl('p', 'csp-voice-note');
+    note.setAttribute('role', 'status');
+    line.append(name);
+    row.append(line, note);
+    const [mine, list] = await Promise.all([api('/cosmetics/inventory').catch(() => null), api('/tts/voices').catch(() => null)]);
+    if (!row.isConnected) return;
+    const voices = Array.isArray(list && list.voices) ? list.voices.filter((v) => v && typeof v.id === 'string') : [];
+    const chatReady = voices.some((v) => typeof v.free === 'boolean');
+    const byId = new Map(voices.map((v) => [v.id, v]));
+    const owned = ((mine && mine.categories && mine.categories.voice) || []).filter((c) => c && c.itemId);
+    const nameOf = (id) => (byId.get(id) && byId.get(id).name) || (owned.find((c) => c.itemId === id) || {}).name || id;
+    let current = (mine && mine.equipped && mine.equipped.voice) || null;
+
+    const draw = () => {
+        name.textContent = current ? nameOf(current) : mine ? 'Picked for your name' : 'Not loaded';
+        line.replaceChildren(name);
+        if (current && chatReady) {
+            const play = _voiceEl('button', 'csp-voice-play');
+            play.type = 'button';
+            play.setAttribute('aria-label', `Hear ${nameOf(current)}`);
+            play.innerHTML = '<i class="fa-solid fa-play" aria-hidden="true"></i>';
+            play.onclick = () => {
+                const v = byId.get(current);
+                const src = v && typeof v.sample === 'string' && /^\/api\/tts\//.test(v.sample) ? v.sample : `/api/tts/voices/${encodeURIComponent(current)}/sample`;
+                const again = !!_voiceAudio && _voiceAudioSrc === src;   // a second press stops it
+                _voiceStop();
+                if (again) return;
+                const a = new Audio(src);
+                a.volume = Math.max(0, Math.min(1, (Number(chatSettings.ttsVolume) || 0) / 100));
+                a.onended = () => { if (_voiceAudio === a) _voiceAudio = null; };
+                _voiceAudio = a; _voiceAudioSrc = src;
+                a.play().catch(() => { if (_voiceAudio === a) _voiceAudio = null; note.textContent = 'That sample could not play.'; });
+            };
+            line.append(play);
+        }
+        if (!chatReady || _voicePickNotReady || !mine) {
+            const link = _voiceEl('a', 'btn btn-small csp-voice-act', 'Change');
+            link.href = VOICE_INVENTORY_URL; link.target = '_blank'; link.rel = 'noopener';
+            link.setAttribute('aria-label', 'Change your voice in your inventory (opens openvibe.my)');
+            line.append(link);
+            return;
+        }
+        const change = _voiceEl('button', 'btn btn-small csp-voice-act', 'Change');
+        change.type = 'button';
+        change.setAttribute('aria-haspopup', 'dialog');
+        change.onclick = () => pick(change);
+        line.append(change);
+    };
+
+    const pick = async (anchor) => {
+        let P;
+        try { P = await _voicePicker(); } catch { note.textContent = 'The voice list did not load. Try again.'; return; }
+        if (!row.isConnected) return;
+        const have = new Set(owned.map((c) => c.itemId));
+        const sounds = (v) => String(v.sounds || v.description || v.kind || '').slice(0, 80);
+        const sections = [
+            { title: '', rows: [{ id: '', name: 'A voice picked for my name', line: 'Chat picks one from your name' }] },
+            { title: 'Yours', rows: owned.map((c) => ({ id: c.itemId, name: nameOf(c.itemId), line: byId.get(c.itemId) ? sounds(byId.get(c.itemId)) : String(c.desc || '') })) },
+            { title: 'Free', rows: voices.filter((v) => v.free === true && v.available !== false && !have.has(v.id)).map((v) => ({ id: v.id, name: v.name || v.id, line: sounds(v) })) },
+        ].filter((x) => x.rows.length);
+        P.open({
+            anchor, title: 'Your voice', intro: 'Chat reads your messages in this voice.', sections, value: current || '', search: true,
+            onPick: async (r) => {
+                const next = r && r.id ? r.id : null;
+                _voiceStop();
+                note.textContent = 'Saving…';
+                try {
+                    await api('/cosmetics/voice', { method: 'PUT', body: { voice: next } });
+                    current = next;
+                    note.textContent = `Your next message uses ${current ? nameOf(current) : 'a voice picked for your name'}.`;
+                } catch (err) {
+                    if (err && err.status === 404) { _voicePickNotReady = true; note.textContent = 'Picking here is not ready yet. Change it in your inventory.'; }
+                    else note.textContent = (err && err.message) || 'That did not save. Try again.';
+                }
+                if (row.isConnected) draw();
+            },
+        });
+    };
+    draw();
 }
 
 function resetChatSettings() {
@@ -8795,7 +8914,7 @@ const _origAddChatMessage = typeof addChatMessage === 'function' ? addChatMessag
     // every tap inside the offline chat (the input, the emote button…) count as "outside" and
     // slam the sheet shut. Anything chat-owned that renders outside the sheet (pickers, modals,
     // toasts) is inside too.
-    const INSIDE = ['#chat-sidebar', '#offline-global-chat', '#mobile-chat-toggle', '.emote-picker', '.emote-picker-panel', '.gif-picker', '.soundboard-panel', '.chat-picker', '.modal', '.modal-overlay', '.toast', '.tts-voice-picker', '.chat-context-menu'];
+    const INSIDE = ['#chat-sidebar', '#offline-global-chat', '#mobile-chat-toggle', '.emote-picker', '.emote-picker-panel', '.gif-picker', '.soundboard-panel', '.chat-picker', '.modal', '.modal-overlay', '.toast', '.tts-voice-picker', '.chat-context-menu', '.ovp', '.ovp-veil'];
     document.addEventListener('click', (e) => {
         if (!_mobileChatOpen || !isMobileChatLayout()) return;
         const t = e.target;

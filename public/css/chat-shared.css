@@ -491,6 +491,19 @@ html.chat-hide-held .chat-msg.chat-msg-held { display: none; }
 .csp-info-btn:hover, .csp-info-btn[aria-expanded="true"] { color: var(--accent-light, #a78bfa); }
 .csp-info-text { margin: 2px 0 8px; padding: 8px 10px; border-radius: 8px; font-size: .75rem; line-height: 1.45; color: var(--text-secondary); background: color-mix(in srgb, var(--accent, #8b5cf6) 9%, transparent); }
 
+/* Settings: "Your voice" (chat.js _voiceRow): the voice's name, a sample, Change; the picker is the library's. */
+.csp-voice { display: flex; flex-direction: column; gap: 2px; padding: 4px 0 8px; color: var(--text-secondary); }
+.csp-voice-label { font-weight: 600; color: var(--text-primary); }
+.csp-voice-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.csp-voice-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.csp-voice-muted { color: var(--text-muted); }
+.csp-voice-play { flex-shrink: 0; display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 50%; background: var(--bg-input); color: var(--text-primary); cursor: pointer; }
+.csp-voice-play:hover { border-color: var(--accent); }
+.csp-voice-act { flex-shrink: 0; min-height: 32px; display: inline-flex; align-items: center; text-decoration: none; }
+.csp-voice-note { margin: 0; font-size: .75rem; color: var(--text-muted); }
+.csp-voice-note:empty { display: none; }
+@media (pointer: coarse) { .csp-voice-play { width: 44px; height: 44px; } .csp-voice-act { min-height: 44px; padding: 0 14px; } }
+
 /* Spoilers (||text|| or /spoiler): hidden until clicked; emotes and links inside stay hidden too. */
 .chat-spoiler {
     background: var(--text-muted, #6b7280);
