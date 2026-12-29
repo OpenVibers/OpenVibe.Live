@@ -1,0 +1,56 @@
+# An example, not installed by any deploy (docs/media-plane.md, "Setting it up on the server").
+# Copy to /etc/systemd/system/openvibe-live-media.service, then daemon-reload and enable --now.
+#
+# The media plane: mediasoup's worker in a process of its own, so a Live deploy (which restarts
+# openvibe-live.service) leaves every WebRTC connection, recording, restream, held still and speech
+# capture it carries alone. Live attaches to it over the unix socket below.
+[Unit]
+Description=OpenVibe.Live media plane (mediasoup: WebRTC connections that outlive a Live restart)
+After=network.target
+# No PartOf=, BindsTo= or Requires= on openvibe-live.service: a Live restart must never reach this unit.
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+# Its own pinned release, never `current`: a Live deploy that switches `current` or prunes releases
+# never changes the plane's code under it. It moves only when nobody is live (docs/media-plane.md).
+WorkingDirectory=/opt/openvibe.live/media-plane
+# The same env file as Live: LIVE_MEDIA_PLANE_SECRET, LIVE_MEDIA_PLANE_SOCKET, DATA_DIR and the
+# MEDIASOUP_* lines (the RTP port range, the listen and announced IPs).
+EnvironmentFile=/etc/openvibe/live.env
+Environment=NODE_ENV=production
+# ffmpeg for restreams and speech capture (step 3, step 5) is found here.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node /opt/openvibe.live/media-plane/server/media-plane/server.js
+# The plane exits 1 when its mediasoup worker dies; systemd starts a fresh one and Live attaches again.
+Restart=always
+RestartSec=1
+# The socket's directory (mode 0700; the socket itself is 0600). Kept over a restart of this unit so a
+# Live that is attaching finds the same path.
+RuntimeDirectory=openvibe-live-media
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+# Every RTP port of MEDIASOUP_MIN_PORT-MEDIASOUP_MAX_PORT is a socket, and each restream ffmpeg has a few.
+LimitNOFILE=65536
+# Measured idle: Node about 75 MB, the worker 10 MB; each restream's ffmpeg encodes here (step 3), up to
+# a few hundred MB on a busy night. High throttles before the hard limit; the hard limit ends the plane
+# (and every connection with it), so it sits well above what it uses.
+MemoryHigh=1536M
+MemoryMax=2G
+# Encoding for restreams keeps its place behind Live's request handling.
+CPUWeight=90
+# Sandbox: the plane writes only the speech capture's spool (step 5) and its own /tmp (SDP files).
+# The spool must exist before the first start, owned by the service user:
+#   sudo install -d -o ubuntu -g ubuntu /opt/openvibe.live/shared/data/asr
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/opt/openvibe.live/shared/data/asr
+
+[Install]
+WantedBy=multi-user.target

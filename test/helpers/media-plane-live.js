@@ -11,6 +11,8 @@
  * Step 4: /ws/broadcast (broadcast-server.js, upgraded as server/index.js does) for the browser studio and the site's
  * player, and SEED also makes user n+100 a live browser-studio stream and a `stream` API token to go live with. On
  * SIGTERM the restart notice and broadcastServer.close() come first, as in server/index.js.
+ * Step 5: /fixture/stills/:id grabs a live thumbnail and an AI frame of the agent stream, /fixture/speech/:id starts its
+ * speech capture (what the timeline job's tick does), and SIGTERM stops the captures as the shutdown does.
  */
 process.env.NODE_ENV = 'test';
 const express = require('express');
@@ -23,6 +25,7 @@ const recorder = require('../../server/streaming/recorder');
 const restreams = require('../../server/streaming/restream-manager');
 const service = require('../../server/agent-streams/service');
 const broadcast = require('../../server/streaming/broadcast-server');
+const audio = require('../../server/ai/stream-audio');
 const robotStreamer = require('../../server/integrations/robotstreamer-service');
 const rsRelay = require('../../server/integrations/rs-passthrough-relay');
 
@@ -93,6 +96,24 @@ async function main() {
         });
     });
 
+    // A live thumbnail and an AI frame of the agent stream, as the thumbnail refresh and the AI's look take them.
+    app.post('/fixture/stills/:id', async (req, res) => {
+        const agent = await service.getByPublicId(req.params.id);
+        const live = agent && await service.liveSession(agent.managed_stream_id);
+        if (!live) return res.json({ thumb: false, frame: false });
+        const thumb = await require('../../server/media-proxy/live-thumbs').generateWebrtcThumbnail(live.id, { minAgeMs: 0 });
+        const frame = await require('../../server/ai/stream-vision').captureFrame({ ...live, protocol: 'webrtc' });
+        res.json({ thumb: !!thumb, frame: typeof frame === 'string' && frame.startsWith('data:image/jpeg') });
+    });
+    // The timeline job's tick for the agent stream: start its speech capture unless it runs.
+    app.post('/fixture/speech/:id', async (req, res) => {
+        const agent = await service.getByPublicId(req.params.id);
+        const live = agent && await service.liveSession(agent.managed_stream_id);
+        const was = !!live && audio.isCapturing(live.id);
+        const started = !!live && (was || await audio.startContinuousCapture(live));
+        res.json({ was, capturing: started, spool: live ? audio.spoolDir(live.id) : null });
+    });
+
     // The browser studio's stream and its watchers: the row, the producers in its room and the viewer count.
     app.get('/fixture/studio/:id', async (req, res) => {
         const id = Number(req.params.id);
@@ -116,6 +137,7 @@ async function main() {
     process.once('SIGTERM', async () => {
         try { broadcast.announceRestart({ reconnectInMs: 500 }); } catch { /* as server/index.js */ }
         await new Promise((r) => setTimeout(r, 300));
+        try { audio.stopAllCaptures(); } catch { /* as server/index.js (timeline-job stopAll) */ }
         try { rsRelay.stopAll(); } catch { /* as server/index.js */ }
         try { restreams.stopAll(); } catch { /* as server/index.js */ }
         try { recorder.stopAll(); } catch { /* as server/index.js */ }

@@ -26,8 +26,9 @@ const FIELDS = ['kind', 'type', 'paused', 'producerId', 'rtpParameters', 'rtpCap
     'iceParameters', 'iceCandidates', 'iceState', 'dtlsParameters', 'dtlsState', 'tuple', 'rtcpTuple', 'appData'];
 // What this plane carries beyond WHIP and WHEP (step 2: the recorder's plain RTP transports; step 3: the restreams'
 // ffmpeg; step 4: the site's player and the browser studio, whose transports Live tags and takes back after its start;
-// step 3b: the RobotStreamer passthrough). Live asks for no more.
-const CAN = ['plain', 'restream', 'broadcast', 'rs-relay'];
+// step 3b: the RobotStreamer passthrough; step 5: `stills`, one held video consumer per stream for thumbnails and AI
+// frames, and `capture`, the speech capture's ffmpeg). Live asks for no more.
+const CAN = ['plain', 'restream', 'broadcast', 'rs-relay', 'stills', 'capture'];
 // A restream's ffmpeg, as the plane lists it. Its arguments hold the destination's address and key: never listed,
 // tagged or logged here (docs/media-plane.md, step 3).
 const PROCESS_FIELDS = ['pid', 'state', 'startedAt', 'sendingAt', 'exitCode', 'signalCode', 'appData'];
@@ -36,6 +37,11 @@ const RELAY_FIELDS = ['pid', 'state', 'startedAt', 'status', 'appData'];
 const RELAY_RESPAWN_MS = 3000;   // a relay process that died is started again after this, at most RELAY_RESPAWNS times
 const RELAY_RESPAWNS = 5;
 const SIGNALS = ['SIGTERM', 'SIGKILL', 'SIGINT'];
+// A speech capture's spool (step 5): Live drops the oldest segments past AI_HEAR_MAX_SPOOL as it reads them
+// (stream-audio.js pendingSegments). With no Live attached nobody reads them, so the plane keeps the same cap.
+const SPOOL_CAP = Math.max(4, parseInt(process.env.AI_HEAR_MAX_SPOOL, 10) || 40);
+const SPOOL_CHECK_MS = 5000;
+const SEGMENT = /^seg-\d{6}\.wav$/;
 // What Live may ask of each kind of object (nothing else is reachable from the socket).
 const CALLS = {
     router: ['close'],
@@ -114,7 +120,8 @@ function spawnProcess({ id, program, args, sdp, appData }) {
         appData: appData && typeof appData === 'object' ? { ...appData } : {},
     });
     objects.set(id, { o, t: 'process', parent: null });
-    const what = o.appData.restream ? `stream ${o.appData.restream.streamId} to destination ${o.appData.restream.destId}` : 'a process';
+    const what = o.appData.restream ? `stream ${o.appData.restream.streamId} to destination ${o.appData.restream.destId}`
+        : o.appData.capture ? `speech capture of stream ${o.appData.capture.streamId}` : 'a process';
     console.log(`[MediaPlane] ffmpeg ${o.pid} started (${what})`);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (d) => {
@@ -127,10 +134,12 @@ function spawnProcess({ id, program, args, sdp, appData }) {
     });
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (d) => emit({ ev: 'out', id, s: 'stderr', d: redactUrl(d) }));
+    const spool = o.appData.capture ? capSpool(o, args) : null;
     let ended = false;
     const end = (code, signal, error) => {
         if (ended) return;
         ended = true;
+        if (spool) clearInterval(spool);
         if (file) fs.unlink(file, () => {});
         Object.assign(o, { state: 'ended', exitCode: code === undefined ? null : code, signalCode: signal || null });
         console.log(`[MediaPlane] ffmpeg ${o.pid} ended (${error ? 'could not start' : signal || `code ${code}`})`);
@@ -148,6 +157,27 @@ function spawnProcess({ id, program, args, sdp, appData }) {
         setTimeout(() => { if (!ended) child.kill('SIGKILL'); }, 5000).unref();
     };
     return describe(o, 'process', null);
+}
+
+/**
+ * While no Live is attached, a speech capture's spool keeps its newest SPOOL_CAP segments (and the one being written):
+ * a Live away for days no longer fills the disk (about 115 MB an hour a stream). Only seg-NNNNNN.wav files in the
+ * directory of the capture's own output pattern are removed. → its timer.
+ */
+function capSpool(o, args) {
+    const out = args.find((a) => path.isAbsolute(a) && path.basename(a) === 'seg-%06d.wav');
+    if (!out) return null;
+    const dir = path.dirname(out);
+    const timer = setInterval(() => {
+        if (live) return;   // Live reads the spool and keeps its cap itself
+        let names;
+        try { names = fs.readdirSync(dir).filter((n) => SEGMENT.test(n)).sort(); } catch { return; }
+        const over = names.length - 1 - SPOOL_CAP;
+        for (let i = 0; i < over; i++) fs.rmSync(path.join(dir, names[i]), { force: true });
+        if (over > 0) console.warn(`[MediaPlane] speech capture of stream ${o.appData.capture.streamId}: no Live reads it, dropped ${over} oldest segment(s)`);
+    }, SPOOL_CHECK_MS);
+    timer.unref();
+    return timer;
 }
 
 /** The room (Live's roomId on a router) a transport or a producer's transport is in. */

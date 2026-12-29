@@ -9,7 +9,8 @@
  * the next Live finds it, sending. Live stops it and hears it end; one that ends while no Live is attached is listed as
  * ended, with its exit code, until Live closes it. The plane runs nothing but its own ffmpeg (Live names the program,
  * never a path), writes the SDP itself and removes
- * it, and the stream key is in nothing it prints or answers. The full restart, from a real WHIP publisher through
+ * it, and the stream key is in nothing it prints or answers. A speech capture's spool stays at its cap while no Live
+ * reads it. The full restart, from a real WHIP publisher through
  * Live's restream manager, is test/media-plane-restart.test.js.
  */
 const assert = require('node:assert/strict');
@@ -28,7 +29,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     if (spawnSync('ffmpeg', ['-hide_banner', '-version'], { stdio: 'ignore' }).status !== 0) return console.log('media-plane-restream: skipped (no ffmpeg)');
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-plane-restream-'));
     const env = { ...process.env, DATA_DIR: tmp, LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'plane.sock'),
-        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex') };
+        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'), AI_HEAR_MAX_SPOOL: '4' };
     const key = `live_${crypto.randomBytes(12).toString('hex')}`;
     const dest = await fakeDestination(key);
     const planeProc = spawn(process.execPath, ['-r', path.join(__dirname, 'helpers', 'media-plane-no-worker.js'), path.join(REPO, 'server', 'media-plane', 'server.js')],
@@ -119,6 +120,33 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         await readerEnded;
         await sleep(100);
         assert.equal(fs.existsSync(file), false, 'the SDP is removed when FFmpeg ends');
+
+        // A speech capture's spool while no Live reads it (step 5, review of #2129): the plane keeps the newest
+        // AI_HEAR_MAX_SPOOL (4 here) segments and the one being written, checking every 5 s, and touches nothing else;
+        // while a Live is attached it removes nothing (Live keeps the cap as it reads them).
+        const spool = path.join(tmp, 'asr', '7');
+        fs.mkdirSync(spool, { recursive: true });
+        fs.writeFileSync(path.join(spool, 'notes.txt'), 'not a segment');
+        const segs = () => fs.readdirSync(spool).filter((n) => /^seg-\d{6}\.wav$/.test(n)).sort();
+        live.spawn({ program: 'ffmpeg', appData: { capture: { streamId: 7, kind: 'speech' } }, args: ['-hide_banner', '-loglevel', 'error', '-re',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=16000', '-ac', '1', '-f', 'segment', '-segment_time', '0.25',
+            '-segment_format', 'wav', path.join(spool, 'seg-%06d.wav')] });
+        await sleep(5600);
+        const attached = segs();
+        assert.ok(attached.length >= 15, `with a Live attached the plane removes no segment: ${attached.length}`);
+        live.close();
+        await sleep(10600);
+        const away = segs();
+        assert.ok(away.length >= 5 && away.length <= 30, `with no Live the spool stays near the cap (4, and at most 5 s of new ones): ${away.length}`);
+        assert.ok(!away.includes(attached[0]) && away[away.length - 1] > attached[attached.length - 1], `the oldest go, the capture goes on: ${away.join(' ')}`);
+        assert.ok(fs.existsSync(path.join(spool, 'notes.txt')), 'nothing but segments is removed');
+        assert.match(out, /speech capture of stream 7: no Live reads it, dropped \d+ oldest segment/);
+        live = await attach();
+        const [speech] = await held(live);
+        speech.release();
+        const speechEnded = new Promise((resolve) => speech.once('close', resolve));
+        speech.kill('SIGKILL');
+        await speechEnded;
 
         live.close();
         assert.equal(out.includes(key), false, 'the key is in no line the plane printed');

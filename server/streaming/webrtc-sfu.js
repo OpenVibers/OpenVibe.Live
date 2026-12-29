@@ -12,6 +12,7 @@ const EventEmitter = require('events');
 const config = require('../config');
 const { subscribeInboundMediaPayload } = require('./rtp-trace');
 const mediaPlane = require('../media-plane/client');
+const { allocateRtpPair, holdRtpPair } = require('./rtp-ports');
 
 // Bound probing rather than tracing a padding-only producer for a whole broadcast. A persistent watch (late
 // track) may retry after a quiet interval; ordinary start waits close every probe as soon as they finish.
@@ -120,11 +121,12 @@ class WebRTCSFU extends EventEmitter {
         this.rooms.clear();
         this._dropHeld();
         const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [], relays = [];
+        const captures = new Map(), captureRuns = [], stills = [];
         for (const o of objects) {
             if (o._t === 'relay') {
                 relays.push(o);   // its plain consumers are the relay's own in the plane, not in this list
             } else if (o._t === 'process') {
-                processes.push(o);
+                (o.appData.capture ? captureRuns : processes).push(o);
             } else if (o._t === 'router') {
                 if (!o.appData.roomId) { o.close(); continue; }
                 const room = this._newRoom(o);
@@ -132,12 +134,15 @@ class WebRTCSFU extends EventEmitter {
                 byRouter.set(o.id, room);
             } else if (o._t === 'transport') {
                 const room = byRouter.get(o._parent);
-                if (room && (o.appData.recording || o.appData.restream)) {
+                if (room && (o.appData.recording || o.appData.restream || o.appData.capture || o.appData.still)) {
                     const carried = { ...(o.appData.recording || {}), mediaStartedAt: o.appData.mediaStartedAt || null,
                         roomId: room.router.appData.roomId, transport: o, consumer: null };
                     room.transports.set(`plain-${o.id}`, o);
                     byTransport.set(o.id, { room, plain: carried });
-                    if (o.appData.recording) recordings.push(carried); else restreams.set(o.id, carried);
+                    if (o.appData.recording) recordings.push(carried);
+                    else if (o.appData.restream) restreams.set(o.id, carried);
+                    else if (o.appData.capture) captures.set(o.id, carried);
+                    else stills.push(carried);
                     continue;
                 }
                 if (room && o.appData.broadcast) {
@@ -154,7 +159,7 @@ class WebRTCSFU extends EventEmitter {
                 if (at.plain) {
                     if (o._t !== 'consumer' || at.plain.consumer) { o.close(); continue; }
                     at.plain.consumer = o;
-                    this._trackPlainConsumer(at.room, at.plain.roomId, at.plain.transport, o,
+                    at.plain.info = this._trackPlainConsumer(at.room, at.plain.roomId, at.plain.transport, o,
                         { keyframeEverySec: at.plain.keyframeEverySec });
                     continue;
                 }
@@ -165,9 +170,11 @@ class WebRTCSFU extends EventEmitter {
                 if (o._t === 'consumer') o.on('producerclose', () => list.delete(o.id));
             }
         }
+        for (const still of stills) this._keepStill(still);
         for (const [roomId, room] of this.rooms) {
             if (!room.transports.size) { room.router.close(); this.rooms.delete(roomId); }
         }
+        require('../ai/stream-audio').adoptPlaneCaptures(captureRuns, captures);
         await require('./whip-handler').adoptPlaneSessions(this.rooms);
         require('./whep-handler').adoptPlaneSessions(this.rooms);
         await require('./recorder').adoptPlaneRecordings(recordings);
@@ -278,6 +285,89 @@ class WebRTCSFU extends EventEmitter {
             if (entry.transportId !== transport.id) continue;
             entry.consumer.on('producerclose', () => this.emit('consumer-closed', { roomId, consumerId: entry.consumer.id, peerId: entry.peerId, kind: entry.consumer.kind, reason: 'producerclose' }));
         }
+    }
+
+    /** The media plane is attached and says it carries `what` (`can` in its hello). Off, or Live's own worker: false. */
+    planeCan(what) {
+        const w = this.worker;
+        return !!(mediaPlane.enabled() && w && w.attached && Array.isArray(w.can) && w.can.includes(what));
+    }
+
+    /**
+     * Thumbnails and AI frames on a media plane that says `stills` (docs/media-plane.md, step 5): one paused plain video
+     * consumer per stream, tagged `appData.still`, which each grab borrows in turn and the next Live takes back, instead
+     * of one more consumer per grab. → { info (as createPlainConsumer's), rtpPort, rtcpPort, start(), release(ok) }, or
+     * null (switch off, an older plane, no room: the caller makes its own consumer, as today). start() resumes it (a
+     * video consumer that resumes asks for a keyframe); release() pauses it again, and closes it after a failed grab.
+     */
+    async borrowStill(roomId, producerId) {
+        const room = this.rooms.get(roomId);
+        if (!room || !producerId || !this.planeCan('stills')) return null;
+        let done;
+        const mine = new Promise((resolve) => { done = resolve; });
+        const before = room.stillTurn || Promise.resolve();
+        room.stillTurn = before.then(() => mine);
+        await before;
+        const guard = setTimeout(() => done(), 30000);   // a grab that never says it is done
+        if (guard.unref) guard.unref();
+        let still = room.still;
+        try {
+            if (still && (still.consumer.closed || still.transport.closed || still.consumer.producerId !== producerId)) {
+                this.closePlainConsumer(roomId, still.transport.id);
+                if (room.still === still) room.still = null;   // gone now, not once its transport's close is heard
+                still = null;
+            }
+            if (!still) {
+                const { rtpPort, rtcpPort } = await allocateRtpPair(27100);
+                const info = await this.createPlainConsumer(roomId, producerId, '127.0.0.1', rtpPort, rtcpPort,
+                    { paused: true, appData: { still: { rtpPort, rtcpPort } } });
+                const transport = room.transports.get(`plain-${info.transportId}`);
+                still = this._keepStill({ roomId, transport, consumer: room.consumers.get(info.consumerId)?.consumer, info });
+                if (!still) throw new Error(`room ${roomId} closed while its still was made`);
+            }
+        } catch (err) { clearTimeout(guard); done(); throw err; }
+        let out = false;
+        const { consumer, transport } = still;
+        return {
+            info: still.info, rtpPort: still.rtpPort, rtcpPort: still.rtcpPort,
+            start: async () => {
+                if (out) return;
+                out = true;
+                await this.setPlainConsumerPaused(roomId, transport.id, false);
+                // As a fresh consumer's ladder (_trackPlainConsumer): the resume's keyframe may come before ffmpeg listens.
+                for (const ms of [500, 1500, 3000]) {
+                    const t = setTimeout(() => { if (out && !consumer.closed && !consumer.paused) consumer.requestKeyFrame().catch(() => {}); }, ms);
+                    if (t.unref) t.unref();
+                }
+            },
+            release: async (ok) => {
+                out = false;
+                clearTimeout(guard);
+                try {
+                    if (!ok) this.closePlainConsumer(roomId, transport.id);
+                    else if (!consumer.closed) await consumer.pause();
+                } catch { /* gone: the next grab makes another */ }
+                done();
+            },
+        };
+    }
+
+    /** A still consumer, made or taken back from the plane: kept in its room, its port pair held while it lives. */
+    _keepStill({ roomId, transport, consumer, info }) {
+        const room = this.rooms.get(roomId);
+        const other = room && room.still && room.still.transport !== transport && !room.still.transport.closed && !room.still.consumer.closed;
+        if (!room || !consumer || transport.closed || other) {
+            this.closePlainConsumer(roomId, transport.id);   // nothing reads it, or the room has its still already
+            return null;
+        }
+        // One before it whose close is not heard yet (its consumer went first): closed now, the fresh one is the room's.
+        if (room.still && room.still.transport !== transport) this.closePlainConsumer(roomId, room.still.transport.id);
+        const { rtpPort, rtcpPort } = transport.appData.still;
+        const still = room.still = { transport, consumer, info, rtpPort, rtcpPort };
+        holdRtpPair(rtpPort, true);
+        transport.observer.once('close', () => { if (room.still === still) room.still = null; holdRtpPair(rtpPort, false); });
+        if (!consumer.paused) consumer.pause().catch(() => {});   // the Live before stopped in the middle of a grab
+        return still;
     }
 
     _newRoom(router) {

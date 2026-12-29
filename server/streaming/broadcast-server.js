@@ -1275,6 +1275,12 @@ class BroadcastServer extends EventEmitter {
         const roomId = `stream-${client.streamId}`;
         const got = webrtcSFU.claimTransport(roomId, msg.transportId, msg.key, 'studio', `sfu-${client.peerId}`);
         if (!got) return this.safeSend(ws, { type: 'sfu-resumed', ok: false });
+        // A send transport with no producer left sends nothing: let it go and say no, so the page produces again at once
+        // (as the player's viewer transport with no consumer, below).
+        if (!got.producers.length) {
+            webrtcSFU.closeTransport(roomId, `sfu-${client.peerId}`, got.transport.id);
+            return this.safeSend(ws, { type: 'sfu-resumed', ok: false });
+        }
         console.log(`[Broadcast] stream ${client.streamId}: the studio took its send transport ${got.transport.id} back (${got.producers.length} producer(s))`);
         this.safeSend(ws, { type: 'sfu-resumed', ok: true, transportId: got.transport.id, producers: got.producers.map((p) => ({ id: p.id, kind: p.kind })) });
         this._notifyPendingWatchers(client.streamId);
@@ -1290,6 +1296,12 @@ class BroadcastServer extends EventEmitter {
         const got = !client._sfuViewerTransportId && !client._sfuViewerCreating
             && webrtcSFU.claimTransport(roomId, msg.transportId, msg.key, 'viewer', client.peerId);
         if (!got) return this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: false });
+        // A transport with no consumer left (its producer went while Live was away) shows nothing: let it go and say no,
+        // so the player watches again at once instead of a black picture until its health check notices (about 10 s).
+        if (!got.consumers.length) {
+            webrtcSFU.closeTransport(roomId, client.peerId, got.transport.id);
+            return this.safeSend(ws, { type: 'sfu-viewer-resumed', ok: false });
+        }
         const now = Date.now();
         Object.assign(client, {
             _sfuViewerTransportId: got.transport.id, _sfuViewerRoomId: roomId, _sfuViewerRoom: webrtcSFU.rooms.get(roomId),
