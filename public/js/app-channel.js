@@ -1288,6 +1288,8 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         const rsRestream = data.rs_restream || {};
         const restreamLinks = data.restream_links || null;
         const externalViewers = data.external_viewers || null;
+        // The player's buttons: the shared player's when the channel answer says so (LIVE_SHARED_PLAYER, stream-player.js)
+        window.OV_LIVE_SHARED_PLAYER = data.shared_player === true;
 
         // Populate managed streams for the VOD filter bar and resolve managedStreamRef → filter ID
         currentChannelManagedStreams = managedStreams;
