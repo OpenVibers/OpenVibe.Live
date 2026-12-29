@@ -180,6 +180,17 @@ see it. Before, that end reached a stand-in nobody listened to, and the session 
 stream ended (review of #2126). The list's stand-ins are built as the answer arrives, so an event right behind it on the
 wire is not lost either.
 
+Steps 6 to 8 read the stream, the restream's destination and the RobotStreamer setting. **A read that fails (a
+database hiccup) is not an answer** (`server/media-plane/ask-again.js`, review of #2133). The FFmpeg, the relay or the
+recording goes on untouched, and the read is tried again after 1 s, 2 s, 4 s, then every 5 s, until the database
+answers. Then the usual rules decide. The attach does not wait for these retries. Meanwhile:
+- a recording counts as the stream's recording (no second VOD, the Clip button works);
+- a start for that restream or relay (the boot's resume or restore, a Retry) waits and starts no second one;
+- a stop (the stream ends, Stop is pressed) is an answer and stops it at once.
+
+The journal gets two lines per object: `no answer from the database at the attach (…)` and `the database answered after
+N s`. The plane reads its own release (`planeRelease`) with git in the background, so its start never waits for git.
+
 The stream stays live in the database, so its page, its viewer count and its agent-stream state are as before. The
 publisher's PATCH and DELETE reach their session again. While Live is down (a second or two), a WHIP POST gets
 nginx's queue on the systemd socket, as today.

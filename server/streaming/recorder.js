@@ -794,6 +794,7 @@ class StreamRecorder {
      * @param {Array<{ roomId, transport, consumer, streamId, vodId, part, mode, kind, mediaStartedAt }>} carried
      */
     async adoptPlaneRecordings(carried = []) {
+        const { readOnce, askAgain } = require('../media-plane/ask-again');
         const parts = new Map();
         for (const c of carried) {
             if (!c.vodId || !Number(c.streamId)) { try { c.transport.close(); } catch { /* gone */ } continue; }
@@ -834,14 +835,28 @@ class StreamRecorder {
                 had.sources = rec.sources;
                 continue;
             }
-            const stream = keep.get(streamId) === p && !had ? await db.getStreamById(streamId).catch(() => null) : null;
+            const read = () => db.getStreamById(streamId);
+            const answer = keep.get(streamId) === p && !had ? await readOnce(read) : { value: null };
+            // A failed read is no answer: the part that sends goes on as the stream's recording (no second VOD, the Clip
+            // button works), and is finished only if the database, asked again, says the stream ended meanwhile.
+            const unsure = 'error' in answer, stream = answer.value;
             // A recording this process started meanwhile (the read above yields) is the newer one: it wins.
-            if (stream && Number(stream.is_live) === 1 && !this.activeRecordings.has(streamId)) {
+            if ((unsure || (stream && Number(stream.is_live) === 1)) && !this.activeRecordings.has(streamId)) {
                 if (!rec.mediaStartedAt) rec.mediaStartedAt = rec.startedAt;
                 this.activeRecordings.set(streamId, rec);
                 this._installProducerWatch();
                 this._watchForSending(streamId, rec);
                 console.log(`[VOD] Recording of stream ${streamId} carried on by the media plane (vod ${rec.vodId}, part ${rec.part})`);
+                if (unsure) {
+                    const current = () => this.activeRecordings.get(streamId) === rec;
+                    askAgain(read, { label: `[VOD] Recording of stream ${streamId}`, firstError: answer.error, stillAsking: current })
+                        .then((again) => {
+                            if (!again || !current() || Number(again.value?.is_live) === 1) return;
+                            console.log(`[VOD] Stream ${streamId} ended while Live was away: its recording is finished (vod ${rec.vodId})`);
+                            this.stopRecording(streamId);
+                        })
+                        .catch((err) => console.warn(`[VOD] Stream ${streamId}: attach check failed:`, err && err.message));
+                }
             } else if (p.began) {
                 this._finishPart(streamId, rec);
             } else {
