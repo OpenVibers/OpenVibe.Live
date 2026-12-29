@@ -43,6 +43,12 @@ for (const line of [/^NoNewPrivileges=true$/m, /^PrivateTmp=true$/m, /^ProtectSy
     /^WorkingDirectory=\/opt\/openvibe\.live\/media-plane$/m]) {
     assert.match(planeService, line, `the plane's unit says ${line}`);
 }
+// A plane that dies or stops lets go at once: whatever it left in the unit is ended too, within 5 s, not the default 90 s
+// in which an FFmpeg that ignores SIGTERM held its destination's one publish slot.
+assert.match(planeService, /^KillMode=control-group$/m, 'the rest of the unit ends with the plane');
+const stopSec = /^TimeoutStopSec=(\d+)s?$/m.exec(planeService);
+assert.ok(stopSec && Number(stopSec[1]) > 0 && Number(stopSec[1]) <= 6, `the plane's unit sends SIGKILL within 6 s of SIGTERM: ${stopSec && stopSec[0]}`);
+assert.ok(!/^(SendSIGKILL=no|KillSignal=SIGKILL)$/m.test(planeService), 'the plane still gets its SIGTERM first, and SIGKILL follows');
 assert.doesNotMatch(plane, /\/current\//, 'the plane runs its own pinned release, never current');
 const dropIn = read('media-plane', 'openvibe-live.service.d-media-plane.conf.example');
 assert.match(section(dropIn, 'Unit'), /^Wants=openvibe-live-media\.service$/m, 'Live wants the plane');

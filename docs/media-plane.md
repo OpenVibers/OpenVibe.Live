@@ -55,7 +55,8 @@ running and the next Live takes it back. It checks the restreams the same way (b
 installed. A real plane runs a real FFmpeg pushing to the fake destination. Live lets go of the plane and then vanishes
 without a word. The FFmpeg goes on with the same pid (longest gap 35 to 38 ms over three runs), and the next Live
 finds it, sending. Live stops it and hears it end. One that ends while no Live is attached is listed with its exit code
-until Live closes it. The stream key is in nothing the plane prints or answers.
+until Live closes it. The stream key is in nothing the plane prints or answers. Then the plane is killed (SIGKILL)
+while its FFmpeg pushes: that FFmpeg is gone within 0 to 1 ms by itself, and the destination's publish slot is free.
 
 `test/media-plane-rs-relay.test.js` needs mediasoup's worker but no browser: the test sends a VP8 source into a real
 plane, and the plane's relay sends it to the fake RobotStreamer. Live lets go and then vanishes: the same relay goes
@@ -513,6 +514,9 @@ The example is `deploy/systemd/media-plane/openvibe-live-media.service.example`.
   file as Live.
 - **Restarts:** `Restart=always`, `RestartSec=1`, and no `PartOf=`, `BindsTo=` or `Requires=` on Live's unit, so a
   Live restart never reaches it.
+- **Letting go at once:** `KillMode=control-group` and `TimeoutStopSec=5`. When the plane dies or stops, whatever is
+  left in the unit gets SIGTERM and, 5 s later, SIGKILL (the default waited 90 s, and a restart waits for it too). The
+  plane's FFmpeg do not need it: they end with the plane by themselves (When the plane is away). This is the net under that.
 - **mediasoup's worker** is the plane's child; the RTP range, listen and announced IPs come from the env file.
 - **Ports:** the RTP/ICE range only, and the unix socket in `RuntimeDirectory=openvibe-live-media` (0700, kept over a
   restart of the unit).
@@ -575,9 +579,17 @@ stream for it:
   speech captures count as ended, so their restart rules run on Live's worker, and a speech capture starts again at
   the next tick with no pause (it did not fail by itself); the recorder moves to the new producer as at a reconnect.
   Nothing waits for the plane.
-- The plane's own FFmpeg and relays must end with it, or the old FFmpeg keeps the destination's one publish slot. Under
-  systemd they do: its default `KillMode=control-group` ends the rest of the unit when the main process dies (an
-  FFmpeg whose input stopped ignores the SIGTERM and ends on the SIGKILL that follows). Keep that default in the unit.
+- The plane's own FFmpeg and relays end with it, or the old FFmpeg keeps the destination's one publish slot and the
+  restream Live starts again is refused. Each FFmpeg runs under `setpriv --pdeathsig KILL` (util-linux; it then execs
+  ffmpeg in the same process, so the pid is ffmpeg's), so the kernel ends it the moment the plane ends, however it ends.
+  A relay stops when its IPC channel to the plane closes, and RobotStreamer hears it at once. Under systemd the unit's
+  `KillMode=control-group` and `TimeoutStopSec=5` end anything left within 5 s. Before, an FFmpeg whose input stopped
+  ignored systemd's SIGTERM until the SIGKILL 90 s later. A plane with no `setpriv` says so in its journal at its start.
+- The held stills' port pairs (127.0.0.1:27100-27399) of the plane's rooms are given back when Live drops those rooms
+  (the plane died, or an attach lists what it holds now). Before, each plane that died kept one pair held for the life
+  of that Live.
+- A RobotStreamer relay that ended with the plane starts again at once, on Live's own worker, where it waits for its
+  source (before, 3 s for nothing: a studio is back in under 1 s).
 - `/api/ready` says `degraded` with the reason (above), and the journal says it once.
 - **Draining** (`LIVE_MEDIA_PLANE=drain`, The way back): if Live's own worker dies, the next new stream starts it again;
   new streams never go back to the plane.
@@ -646,9 +658,10 @@ changes nothing on the server.
   captured, and a thumbnail and an AI frame are taken.
 
 Then it stops its Live with SIGTERM, then SIGKILL (in turn, `--restarts` times), and starts it again each time.
-Then, as its third act, it kills the plane (SIGKILL) with everything running, and its FFmpeg and relays with it, as
-systemd does. Its publisher sends a new offer once its connection leaves `connected` (as an encoder does), and the
-studio page and player page do what Live asks of them.
+Then, as its third act, it kills the plane (SIGKILL) with everything running. It ends none of the plane's FFmpeg and
+relays itself: they must end with the plane by themselves (When the plane is away), and one still running after 2 s is
+ended and marks the restream row not OK. Its publisher sends a new offer once its connection leaves `connected` (as an
+encoder does), and the studio page and player page do what Live asks of them.
 
 **What it prints.** First the settings it uses: the release, the port, `DATA_DIR`, the socket, the RTP ports, the
 fakes and the limits. No secret is printed: the plane's secret is made for the run and never shown. Then one line per
@@ -679,13 +692,19 @@ Exit codes:
 
 On this PC, with two restarts, it took 45 s, and every gap was 0 to 122 ms.
 
-Then a second table, for the plane killed: for each part, how long it was away (from the kill until it worked again)
-and where it is now. A part is OK when it came back within 30 s on Live's own worker: a WebRTC connection whose media
-port is in Live's half, an FFmpeg that Live started, and the rest because `/api/ready` counts every stream on Live's
-worker. On this PC, over three runs: the studio 0.1 s, the player page 1.6 s, the publisher 6.4 to 7.2 s and the
-viewer 6.6 to 8.5 s (the time Chrome takes to see a dead connection), the recording 6.7 to 7.6 s, the restream and
-speech 9.5 to 10.3 s, RobotStreamer 11.9 to 12.7 s (its 3 s restart rule after the publisher), and the thumbnail at
-the first grab after that (the same, an upper bound). The two tables take about 75 s together.
+Then a second table, for the plane killed: for each part, how long it was away (from the kill until it worked again),
+how long after its source came back (for the parts fed by the WHIP stream: from the publisher's new offer) and where it
+is now. A part is OK when it came back within 30 s on Live's own worker (a WebRTC connection whose media port is in
+Live's half, an FFmpeg that Live started, and the rest because `/api/ready` counts every stream on Live's worker), and
+within 6 s of its source. The publisher's own time is the encoder's: Chrome seeing a dead connection. Thumbnails are
+grabbed from the moment the source is back. On this PC, over three runs (12-29): the studio 0.1 s, the player page
+1.6 s, the publisher 7.2 to 7.3 s; after their source the viewer 0.05 to 2.1 s, the recording 0.3 to 0.5 s,
+RobotStreamer 0.5 to 0.6 s, the restream 3.1 s (0.8 s to see which producer sends, then FFmpeg's probe and the
+destination's RTMP) and speech 3.0 to 3.2 s (the next tick, then its first segment); the first thumbnail grab after the
+source worked. The plane's 4 FFmpeg and relay processes ended within 52 ms of it. Before, RobotStreamer was back 5.5 to
+5.6 s after its source (12.6 to 13.5 s after the kill): werift's STUN query, which the guard dropped, took its 5 s
+timeout. The thumbnail was grabbed only after every other part, so it showed the same time. The two tables take about
+75 s together.
 
 **What it refuses**, before it makes anything:
 
@@ -710,8 +729,11 @@ Live, its plane and the plane's relays, as LIVE_DRILL does: a connection or a UD
 ports on 127.0.0.1 (its RTP range, its Live and its fakes, `OV_REHEARSAL_PORTS`) or a socket in the run's directory,
 in every form of `net.connect`, dgram `send()` and dgram `connect()`. So a service whose default address is a port on
 127.0.0.1 (OpenVibe.AI's 4700, Chat's 4400) looks down to its Live, as every other service does. Each one refused is
-a `[rehearsal] refused …` line in the logs and is counted at the end. Here that was werift's default STUN server,
-which the RobotStreamer relay asks; a call of Live's to the Network (pointed at the dead 127.0.0.1:9) counts too.
+a `[rehearsal] refused …` line in the logs and is counted at the end; a call of Live's to the Network (pointed at the
+dead 127.0.0.1:9) counts too. One kind is answered instead: a STUN binding request (werift's server-reflexive query,
+which the RobotStreamer relay makes at each start, to `stun.l.google.com` unless told otherwise). The guard answers it
+in the process with the socket's own address, as the server would, and nothing leaves (`[rehearsal] answered a STUN
+binding request …`). Dropped, it cost each relay start werift's 5 s STUN timeout, a wait production does not have.
 
 **Its limits.** The rehearsal runs at nice 10. A watchdog process in a session of its own checks every 500 ms:
 
@@ -729,9 +751,11 @@ The test is `test/media-plane-rehearsal.test.js`:
 
 - the refusals (production's database, another database, production's ports, a port in use, a relative `TMPDIR`
   and one in the release or in production, each before it makes anything);
-- the guard: TCP and UDP to a port on 127.0.0.1 that is not the run's, or past 127.0.0.1, are refused;
-- a full run with two restarts, whose table is all OK, then the plane killed, whose second table has every part back
-  on Live's own worker; it leaves no process and no directory, and `--keep-logs` keeps its logs;
+- the guard: TCP and UDP to a port on 127.0.0.1 that is not the run's, or past 127.0.0.1, are refused, and a STUN
+  binding request for a server outside is answered in the process with the socket's own address;
+- a full run with two restarts, whose table is all OK, then the plane killed, whose FFmpeg and relays end by
+  themselves and whose second table has every part back on Live's own worker, within 6 s of its source; it leaves no
+  process and no directory, and `--keep-logs` keeps its logs;
 - a run killed with SIGKILL while its 14 processes ran, which leaves nothing either.
 
 ## Steps
@@ -753,7 +777,9 @@ The test is `test/media-plane-rehearsal.test.js`:
    on another port of the same server; with the switch on and no plane, Live falls back to its own worker for new
    streams and says so in `/api/ready` (When the plane is away), and `LIVE_MEDIA_PLANE=drain` turns it off while
    streams run (The way back); the studio produces again at once when the plane dies, checked in real Chrome with the
-   studio's and the player's own code; `drain` with processes; and the rehearsal's third act, the plane killed.
+   studio's and the player's own code; `drain` with processes; and the rehearsal's third act, the plane killed. Then a
+   plane that dies lets go at once: its FFmpeg end with it, its unit ends what is left in 5 s, the held stills' ports
+   are given back, and RobotStreamer is back within a second of its source.
 6. **`ovhost`**: installs the plane unit and drop-in, keeps the pinned release from pruning, and
    `ovhost restart live-media --wait-idle`. Then the 45-minute stopgap can go for streams the plane carries.
 

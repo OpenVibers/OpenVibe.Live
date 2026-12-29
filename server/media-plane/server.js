@@ -39,6 +39,16 @@ const RELAY_FIELDS = ['pid', 'state', 'startedAt', 'status', 'appData'];
 const RELAY_RESPAWN_MS = 3000;   // a relay process that died is started again after this, at most RELAY_RESPAWNS times
 const RELAY_RESPAWNS = 5;
 const SIGNALS = ['SIGTERM', 'SIGKILL', 'SIGINT'];
+// An FFmpeg of the plane ends the moment the plane does, however it ends (a crash, a worker death, SIGKILL): it runs
+// under util-linux's setpriv with the kernel's parent-death signal (prctl PR_SET_PDEATHSIG), then execs ffmpeg in the same
+// process. Before, an FFmpeg whose input stopped ignored systemd's SIGTERM until the SIGKILL 90 s later and held the
+// destination's one publish slot meanwhile, so the restream Live started again was refused (docs/media-plane.md).
+// Without setpriv the plane runs ffmpeg as before and the unit's KillMode and TimeoutStopSec end it.
+const SETPRIV = ['/usr/bin/setpriv', '/bin/setpriv'].find((p) => { try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; } }) || null;
+/** [command, args] that run `bin` with `args`, ending with the plane. */
+function withPlane(bin, args) {
+    return SETPRIV ? [SETPRIV, ['--pdeathsig', 'KILL', '--', bin, ...args]] : [bin, args];
+}
 // A speech capture's spool (step 5): Live drops the oldest segments past AI_HEAR_MAX_SPOOL as it reads them
 // (stream-audio.js pendingSegments). With no Live attached nobody reads them, so the plane keeps the same cap.
 const SPOOL_CAP = Math.max(4, parseInt(process.env.AI_HEAR_MAX_SPOOL, 10) || 40);
@@ -150,7 +160,7 @@ function spawnProcess({ id, program, bin: asked, args, sdp, appData }) {
     if (program === 'ffmpeg-openssl' && bin === 'ffmpeg') console.warn('[MediaPlane] no OpenSSL FFmpeg here: system ffmpeg for an RTMPS restream');
     const file = typeof sdp === 'string' ? path.join(os.tmpdir(), `openvibe-plane-${id}.sdp`) : null;
     if (file) fs.writeFileSync(file, sdp, { mode: 0o600 });
-    const child = spawn(bin, args.map((a) => (a === SDP_ARG && file ? file : a)), { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(...withPlane(bin, args.map((a) => (a === SDP_ARG && file ? file : a))), { stdio: ['pipe', 'pipe', 'pipe'] });
     const o = Object.assign(new EventEmitter(), {
         id, child, pid: child.pid || null, state: 'started', startedAt: Date.now(), sendingAt: null, exitCode: null, signalCode: null,
         appData: appData && typeof appData === 'object' ? { ...appData } : {},
@@ -422,6 +432,7 @@ async function main() {
     await new Promise((resolve, reject) => server.once('error', reject).listen(file, resolve));
     process.umask(umask);
     console.log(`[MediaPlane] mediasoup worker ${worker.pid} ready on ${file} (RTP ${ports.min}-${ports.max}, release ${release || 'unknown'})`);
+    if (!SETPRIV) console.warn('[MediaPlane] no setpriv (util-linux): an FFmpeg of this plane outlives a crash of it until systemd ends it (TimeoutStopSec)');
     const stop = (signal) => {
         console.log(`[MediaPlane] ${signal}: closing ${objects.size} object(s)`);
         for (const { o, t } of objects.values()) if (t === 'process') o.kill('SIGTERM'); else if (t === 'relay') o.close();
