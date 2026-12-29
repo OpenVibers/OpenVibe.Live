@@ -193,12 +193,14 @@ async function equip(subject, kind, slot, instanceId) {
 }
 
 /**
- * Wear an item by its alias (inventory.equip-request@1's alias form): Inventory finds the person's instance, or gives
+ * Wear an item without knowing the instance (inventory.equip-request@1's definition_id): Inventory finds the person's own, or gives
  * them a free one (the free voices). An Inventory without that form answers as if nothing were owned.
  */
 async function equipAlias(subject, kind, slot, alias) {
     forget(subject);
-    const r = await call('PUT', '/me/equipped', { subject, body: { kind, slot, alias } });
+    const d = (await catalog()).byAlias.get(alias);
+    if (!d) throw Object.assign(new Error('Inventory does not know this item'), { status: 404, code: 'inventory.no_definition' });
+    const r = await call('PUT', '/me/equipped', { subject, body: { kind, slot, definition_id: d.id } });
     forget(subject);
     return r;
 }

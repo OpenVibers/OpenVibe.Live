@@ -17,7 +17,7 @@ const GARY = { id: 'itd_01JZ00000000000000000001V1', kind: 'live.voice', aliases
 const KAREN = { id: 'itd_01JZ00000000000000000001V2', kind: 'live.voice', aliases: ['karen'] };
 const HAT = { id: 'itd_01JZ00000000000000000001H1', kind: 'live.hat', aliases: ['hat_crown'] };
 const KAREN_INST = 'inv_01JZ0000000000000000000K01';
-const state = { aliasForm: false, puts: [] };
+const state = { givesFree: false, puts: [] };
 
 const inventory = http.createServer((req, res) => {
     let raw = '';
@@ -32,8 +32,8 @@ const inventory = http.createServer((req, res) => {
         if (u.pathname === '/api/v1/me/equipped' && req.method === 'PUT') {
             state.puts.push({ subject: req.headers['x-ov-subject'], body });
             if (body.instance_id === null || body.instance_id === KAREN_INST) return json(200, { subject: A, slots: {}, updated_at: '2026-12-28T00:00:00Z' });
-            // Today's Inventory reads only instance_id: an alias alone is "not owned".
-            if (!state.aliasForm) return json(409, { code: 'inventory.not_owned', detail: 'you do not own that item (or it was used up)' });
+            // An Inventory from before the free voices reads only instance_id: "not owned".
+            if (!state.givesFree) return json(409, { code: 'inventory.not_owned', detail: 'you do not own that item (or it was used up)' });
             return json(200, { subject: A, slots: {}, updated_at: '2026-12-28T00:00:00Z' });
         }
         return json(404, { code: 'route.not_found' });
@@ -70,16 +70,16 @@ const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.addr
         assert.deepStrictEqual([r.status, r.body.voice], [200, 'karen']);
         assert.deepStrictEqual(state.puts.pop(), { subject: A, body: { kind: 'live.voice', slot: 'voice', instance_id: KAREN_INST } });
 
-        // A free voice while Inventory has no alias form yet: a 404 that names the inventory.
+        // A free voice while Inventory cannot give one yet: a 404 that names the inventory.
         r = await put({ voice: 'gary' });
         assert.deepStrictEqual([r.status, r.body.inventory], [404, 'https://openvibe.my/inventory']);
-        assert.deepStrictEqual(state.puts.pop().body, { kind: 'live.voice', slot: 'voice', alias: 'gary' });
+        assert.deepStrictEqual(state.puts.pop().body, { kind: 'live.voice', slot: 'voice', definition_id: GARY.id });
 
-        // Once Inventory takes an alias, the same pick is worn.
-        state.aliasForm = true;
+        // Once it can, the same pick is worn (inventory.equip-request@1: definition_id).
+        state.givesFree = true;
         r = await put({ voice: 'gary' });
         assert.deepStrictEqual([r.status, r.body.success, r.body.voice], [200, true, 'gary']);
-        assert.deepStrictEqual(state.puts.pop().body, { kind: 'live.voice', slot: 'voice', alias: 'gary' });
+        assert.deepStrictEqual(state.puts.pop().body, { kind: 'live.voice', slot: 'voice', definition_id: GARY.id });
 
         // A voice picked for her name: the slot cleared.
         r = await put({ voice: null });

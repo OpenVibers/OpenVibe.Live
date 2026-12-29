@@ -106,7 +106,7 @@ router.post('/unequip', requireAuth, async (req, res) => {
 });
 
 // ── Your voice (chat settings) ───────────────────────────────
-// 404 while Inventory cannot equip by alias yet: the row links to the inventory instead.
+// 404 while Inventory cannot give a free one: the row links to the inventory instead.
 router.put('/voice', requireAuth, async (req, res) => {
     const voice = req.body ? req.body.voice : undefined;
     if (voice !== null && (typeof voice !== 'string' || !/^[a-z0-9_]{1,64}$/.test(voice))) return res.status(400).json({ error: 'voice: a voice id, or null' });
