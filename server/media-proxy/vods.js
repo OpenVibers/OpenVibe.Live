@@ -343,6 +343,24 @@ router.get('/stream/:streamId/live', optionalAuth, async (req, res) => {
     }
 });
 
+// The DVR bar's hover pictures come from the stream's own thumbnails
+// (server/streaming/live-dvr-frames.js), never Media's object timeline: the
+// rows carry no object_id and the timeline service is off. Same-origin, so the
+// bar fetches the index with its own credentials; null unless the reader may
+// see this stream's pictures (same gate as the picture route itself).
+async function liveDvrFramesUrl(req, vod, recording) {
+    try {
+        if (!recording || require('../drill').enabled) return null;
+        const streamId = Number(vod.stream_id);
+        if (!Number.isSafeInteger(streamId) || streamId <= 0) return null;
+        const frames = require('../streaming/live-dvr-frames');
+        const checked = await frames.checkAccess(req, streamId, { vod });
+        if (checked.denied || String(checked.rec.vodId) !== String(vod.id)) return null;
+        // The part's own index: a new part is a new URL, so the bar drops the old part's pictures.
+        return new URL(frames.indexUrl(streamId, checked.rec.vodId), `${req.protocol}://${req.get('host')}`).href;
+    } catch { return null; }   // optional discovery never breaks ordinary DVR playback
+}
+
 router.get('/:id/live-info', optionalAuth, async (req, res) => {
     try {
         const vod = await loadVisibleVod(req, res, req.params.id);
@@ -391,9 +409,10 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
             // no copy of the recording per pass. Public and unlisted only: an HLS player sends no credentials.
             dvr_hls: recording && /\.mp4$/i.test(String(vod.file_path || '')) && publicVod
                 ? media.vodDvrPlaylistUrl(vod.id) : null,
-            // Hover-preview frames index (M24): only when Media's row names the object (the endpoint lands with D15).
-            frames_url: recording && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(vod.object_id || '')) && publicVod
-                ? media.vodTimelineUrl(vod.object_id) : null,
+            // Hover-preview frames index: the stream's own thumbnails (per-part,
+            // access-checked). The old Media object timeline stays out of it:
+            // rows carry no object_id and the timeline service is off.
+            frames_url: await liveDvrFramesUrl(req, vod, recording),
             marker_feed: markerFeed,
         });
     } catch (err) {
@@ -965,6 +984,8 @@ async function relatedOf(vod, viewerId = null) {
     const found = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
     const alone = vod.stream_id ? await onlyRecording(vod) : true;
     const clips = found.filter((c) => (c.vod_id == null ? alone : Number(c.vod_id) === Number(vod.id)));
+    // Those that name no recording and stay with the stream, counted so the sheet can say so.
+    const unnamed = alone ? 0 : found.filter((c) => c.vod_id == null).length;
     const theirs = (c) => !(c.auto_generated === true || Number(c.auto_generated) === 1) && !(ownerId && Number(c.user_id) === ownerId);
     const mine = clips.filter((c) => !theirs(c));
     let moments = 0;
@@ -978,7 +999,7 @@ async function relatedOf(vod, viewerId = null) {
     // The stream's pastes go with the stream's last recording only, and only when its streamer deletes it.
     const pastes = vod.stream_id && ownerId && Number(viewerId) === ownerId && alone
         ? await streamPastesOf(vod.stream_id, ownerId) : [];
-    return { mine, others: clips.length - mine.length, moments, ai, pastes, ownerId };
+    return { mine, others: clips.length - mine.length, unnamed, moments, ai, pastes, ownerId };
 }
 /** Whether Media says this is the stream's one recording: later parts and one still being made are asked for too, and an
  *  answer that does not name this recording proves nothing. */
@@ -1030,7 +1051,8 @@ router.get('/:id/related', requireAuth, async (req, res) => {
     const [r, preview] = await Promise.all([relatedOf(vod, req.user.id), ownerIdOf(vod).then((ownerId) => deletionPreviewOf(vod, ownerId))]);
     res.json({
         title: vod.title || null,
-        clips: { yours: r.mine.length, others: r.others },
+        // unnamed: the stream's clips that name no recording and stay, whatever is chosen (another recording of it is left).
+        clips: { yours: r.mine.length, others: r.others, unnamed: r.unnamed },
         moments: r.moments,
         pastes: r.pastes.length,
         // Always removed with it (server/media-proxy/purge.js).
@@ -1078,9 +1100,12 @@ router.delete('/:id', requireAuth, async (req, res) => {
                 .catch((err) => console.warn('[VOD] could not note the deleted replay on its stream:', err.message));
         }
         const removed = {};
-        if (related && wanted.has('clips') && related.mine.length) {
+        // 'keep:unnamed': the sheet told them the stream's clips that name no recording stay (Media could not say then that
+        // this was the stream's only recording, or another tab has since deleted the other part), so they stay.
+        const goes = related ? related.mine.filter((c) => !(wanted.has('keep:unnamed') && c.vod_id == null)) : [];
+        if (related && wanted.has('clips') && goes.length) {
             let n = 0;
-            for (const c of related.mine.slice(0, 500)) {
+            for (const c of goes.slice(0, 500)) {
                 try { await media.deleteClip(c.id); await purge.afterDelete('clip', c.id); n++; } catch { /* one clip that will not go does not stop the rest */ }
             }
             removed.clips = n;

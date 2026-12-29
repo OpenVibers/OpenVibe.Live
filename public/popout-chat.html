@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="/css/cosmetics.css">
     <link rel="stylesheet" href="/css/features/money.css">
     <link rel="stylesheet" href="/css/popout-guests.css">
+    <link rel="stylesheet" href="/css/popout-stage.css">
     <style>
         html, body { height: 100%; margin: 0; overflow: hidden; }
         body { display: flex; flex-direction: column; background: var(--bg-primary, #0d0d1a); }
@@ -106,6 +107,8 @@
         .pc-header-left > i { color: var(--accent, #3b82f6); }
         #pc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .pc-hbtn { width: 38px; height: 38px; display: inline-grid; place-items: center; border-radius: 10px; font-size: 0.95rem; }
+        /* Its display beats the browser's own [hidden] rule: a button put away (the stream's, with no room for it) stays away. */
+        .pc-hbtn[hidden] { display: none; }
         .pc-conn-dot { box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 0%, transparent); }
         .pc-conn-dot.connected { box-shadow: 0 0 0 3px color-mix(in srgb, var(--success, #22c55e) 25%, transparent); }
         .pc-body { position: relative; }
@@ -130,6 +133,9 @@
             <span id="pc-title">Chat</span>
         </div>
         <div class="pc-header-btns">
+            <button class="pc-hbtn" id="pc-btn-stage" type="button" title="Show the stream beside the chat" aria-label="Show the stream beside the chat" hidden>
+                <i class="fa-solid fa-tv"></i>
+            </button>
             <button class="pc-hbtn" id="pc-btn-users" title="Who is in the chat" aria-label="Who is in the chat">
                 <i class="fa-solid fa-users"></i>
             </button>
@@ -142,7 +148,7 @@
 
     <div class="pc-body">
         <div class="pc-chat-col">
-            <div class="pc-messages" id="pc-msgs"></div>
+            <div class="pc-messages chat-rows" id="pc-msgs"></div>
             <div class="pc-input-area chat-input-area">
                 <!-- Emote / GIF Picker (unprefixed ids → wired to pc-input via getPickerEls) -->
                 <div id="emote-picker" class="emote-picker" style="display:none">
@@ -213,7 +219,6 @@
     <script src="/js/channel-uploads.js"></script>
     <script src="/js/vibes.js"></script>
     <script src="/js/opencoins.js"></script>
-    <script src="/js/cosmetics-ui.js"></script>
     <script src="/js/lang-detect.js"></script>
     <!-- OpenVibeChat (user menus, linkify, TTS link text): chat.js needs it, as on the main page. Without it every
          name clicked in the popout stayed on "Loading..." (OpenVibeChat is not defined). -->
@@ -225,6 +230,7 @@
     <script src="/js/chat.js"></script>
     <script src="/js/chat-autocomplete.js"></script>
     <script src="/js/popout-guests.js"></script>
+    <script src="/js/popout-stage.js"></script>
     <script>
     'use strict';
 
@@ -235,6 +241,7 @@
     let mode = 'global';          // 'global' | 'channel' (username-scoped, live-following)
     let channelName = null;       // streamer username
     let channelUserId = null;     // resolved streamer user id
+    let channelMature = false;    // the channel's own 18+ switch, as of the last live check
     let pinnedStreamId = null;    // requested stream id (only honored while it's live)
     // The slot's name (?slot=), from a page at /@name/<slot>: a named unlisted stream is found by it only, not by its number.
     const pinnedSlot = String(params.get('slot') || '').slice(0, 80) || null;
@@ -275,6 +282,14 @@
         document.getElementById('pc-title').textContent = label;
     }
     syncTitle();
+
+    // The stream beside the chat on a wide window (popout-stage.js): told after every live check.
+    function syncStage(live) {
+        const stage = window.OvPopoutStage;
+        if (!stage) return;
+        const stream = (live || []).find((s) => Number(s.id) === Number(activeStreamId)) || null;
+        stage.update({ mode, name: channelName, slot: !stream ? null : pinnedSlot && Number(stream.id) === Number(pinnedStreamId) ? pinnedSlot : stream.managed_stream_slug || stream.managed_stream_id || null, stream, mature: channelMature });
+    }
 
     // ── Settings: entirely the shared chat.js settings panel (toggleChatSettings) ──
     // chat.js already called loadChatSettings() on boot, and the panel renders with
@@ -343,10 +358,11 @@
         else initChat(null);
     }
 
-    // A locally-rendered notice (never sent to the server). initChat's history
-    // hydrate clears the container shortly after a swap, so post it after settle.
-    function localNotice(text) {
-        setTimeout(() => { try { if (typeof addSystemMessage === 'function') addSystemMessage(text); } catch { /* */ } }, 1600);
+    // A switch is one quiet divider in the chat (never sent to the server): "Stream restarted", "Stream ended", "Live now";
+    // the studio's "back after N s" folds into it (chat.js addChatDivider). Posted once the swap has settled.
+    function switchDivider(kind) {
+        const at = Date.now();
+        setTimeout(() => { try { if (typeof addChatDivider === 'function') addChatDivider(kind, { at }); } catch { /* */ } }, 1600);
     }
 
     async function fetchLiveState() {
@@ -362,8 +378,12 @@
         if (data.channel) {
             channelUserId = data.channel.user_id || channelUserId;
             channelName = data.channel.username || channelName;
+            channelMature = !!Number(data.channel.is_nsfw);
             if (data.channel.chat_limits) applyChatLimits(data.channel.chat_limits);
         }
+        // "Also live" above the chat names only the channel's other streams that are live now.
+        window.ovChatLiveStreamIds = (data.streams || []).map((s) => Number(s.id));
+        try { if (typeof renderChatStreamHops === 'function') renderChatStreamHops(); } catch { /* */ }
         return data.streams || [];
     }
 
@@ -391,14 +411,9 @@
                 joinTarget();
                 syncUrl();
                 syncTitle(live.find(s => Number(s.id) === want)?.title);
-                if (want == null) {
-                    localNotice(`🔀 The stream ended — you're now in ${channelName}'s channel chat. You'll hop back in automatically when they go live.`);
-                } else if (wasStream) {
-                    localNotice(`🔀 That stream ended — switched you to ${channelName}'s current live stream.`);
-                } else {
-                    localNotice(`🔴 ${channelName} just went live — switched you to the live stream chat.`);
-                }
+                switchDivider(want == null ? 'ended' : wasStream ? 'restarted' : 'live');
             }
+            syncStage(live);
         } catch { /* transient — retry next tick */ }
         _watchTimer = setTimeout(watchLiveState, 20000);
     }
@@ -422,6 +437,7 @@
                     if (activeStreamId == null) pinnedStreamId = null;
                     syncUrl();   // upgrades legacy URLs to /chat/<user>[/<id>] too
                     syncTitle(live.find(s => Number(s.id) === activeStreamId)?.title);
+                    syncStage(live);
                 }
             } catch { /* boot with whatever we parsed */ }
         }

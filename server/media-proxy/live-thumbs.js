@@ -77,6 +77,10 @@ async function _replaceThumb(streamId, filename) {
     const thumbUrl = `/api/thumbnails/${filename}`;
     await db.run('UPDATE streams SET thumbnail_url = ? WHERE id = ?', [thumbUrl, streamId]);
     keepFirstThumb(streamId, filename);
+    // A fresh still for the DVR hover pictures too (live-dvr-frames.js keeps a
+    // small copy for the length of the stream). Fire and forget: a frame the
+    // hook drops only means one fewer hover tile, never a broken thumbnail.
+    try { require('../streaming/live-dvr-frames').noteThumbnail(streamId, path.join(THUMB_DIR, filename)).catch(() => {}); } catch { /* never break thumbnails */ }
     return thumbUrl;
 }
 
@@ -182,21 +186,24 @@ function generateWebrtcThumbnail(streamId, opts = {}) {
         const producer = (() => { try { return sfu.findProducerByKind(roomId, 'video'); } catch { return null; } })();
         if (!producer) return resolve(await openreThumbnail(streamId));
         activeLiveThumbnailJobs.add(jobKey);
-        const port = _nextRtpPort();
+        // A media plane that carries stills lends the stream's one held consumer (webrtc-sfu.js borrowStill).
+        const held = sfu.borrowStill ? await sfu.borrowStill(roomId, producer.id).catch(() => null) : null;
+        const port = held ? held.rtpPort : _nextRtpPort();
         const filename = `stream-${streamId}-${Date.now()}.jpg`;
         const outPath = path.join(THUMB_DIR, filename);
         const sdpPath = path.join(require('os').tmpdir(), `openvibe-thumb-${streamId}-${port}.sdp`);
-        let consumer = null;
+        let consumer = held ? held.info : null;
         const finish = async (ok) => {
             activeLiveThumbnailJobs.delete(jobKey);
-            try { if (consumer) sfu.closePlainConsumer(roomId, consumer.transportId); } catch { /* */ }
+            const good = ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 2000;
+            try { if (held) await held.release(good); else if (consumer) sfu.closePlainConsumer(roomId, consumer.transportId); } catch { /* */ }
             try { fs.unlinkSync(sdpPath); } catch { /* */ }
-            if (ok && fs.existsSync(outPath) && fs.statSync(outPath).size > 2000) return resolve(await _replaceThumb(streamId, filename));
+            if (good) return resolve(await _replaceThumb(streamId, filename));
             try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch { /* */ }
             resolve(null);
         };
         try {
-            consumer = await sfu.createPlainConsumer(roomId, producer.id, '127.0.0.1', port, port + 1);
+            if (!consumer) consumer = await sfu.createPlainConsumer(roomId, producer.id, '127.0.0.1', port, port + 1);
         } catch (e) { console.warn(`[Thumbnails] webrtc grab: consumer failed for stream ${streamId}:`, e.message); return await finish(false); }
         const pt = consumer.payloadType, codec = (consumer.mimeType || 'video/VP8').split('/')[1];
         const fmtp = consumer.codecParameters ? Object.entries(consumer.codecParameters).map(([k, v]) => `${k}=${v}`).join(';') : '';
@@ -216,6 +223,7 @@ function generateWebrtcThumbnail(streamId, opts = {}) {
             '-fflags', '+discardcorrupt', '-skip_frame', 'nokey', '-err_detect', 'crccheck+bitstream+buffer',
             '-i', sdpPath, '-vsync', '0', '-frames:v', '2', '-vf', `scale=${THUMB_WIDTH}:-1`, '-q:v', String(THUMB_QUALITY), outPath.replace(/\.jpg$/, '-%d.jpg'),
         ], { stdio: 'ignore' });
+        if (held) held.start().catch(() => {});
         const killTimer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch { /* */ } }, 16000);
         const pick = () => {
             // Prefer the 2nd keyframe-decoded frame; accept the 1st; nothing → fail.

@@ -65,20 +65,26 @@
         prev.addEventListener('click', () => page(-1));
         next.addEventListener('click', () => page(1));
 
-        let raf = 0;
+        let queued = 0;
         const setDisabled = (b, off) => {
             // A focused button that disables itself would drop keyboard focus onto <body>.
             if (off && document.activeElement === b) track.focus({ preventScroll: true });
             b.disabled = off;
         };
-        const update = () => {
-            raf = 0;
-            const max = track.scrollWidth - track.clientWidth;
+        // Read, then write: every rail's sizes are read in the Frame's beat (OpenVibeFrame.measure, navbar.js) before any
+        // rail writes (12-29: each rail read its sizes in its own frame callback, right after the one before had written,
+        // a layout forced per rail on the home). A page without the Frame does both in one frame callback.
+        const read = () => {
+            queued = 0;
+            const width = track.clientWidth, max = track.scrollWidth - width;
             const scrollable = max > 2;
             const x = Math.min(max, Math.max(0, track.scrollLeft));
             // A few pixels of slack: snapping to the first card can leave scrollLeft at 2-4px.
             const atStart = !scrollable || x <= 8;
             const atEnd = !scrollable || x >= max - 8;
+            return () => write(scrollable, atStart, atEnd, Math.max(10, Math.min(100, (width / (max + width)) * 100)), x / max);
+        };
+        const write = (scrollable, atStart, atEnd, size, at) => {
             rail.classList.toggle('is-scrollable', scrollable);
             rail.classList.toggle('is-start', atStart);
             rail.classList.toggle('is-end', atEnd);
@@ -86,13 +92,18 @@
             setDisabled(next, atEnd);
             bar.hidden = !scrollable;
             if (scrollable) {
-                const size = Math.max(10, Math.min(100, (track.clientWidth / track.scrollWidth) * 100));
                 thumb.style.width = `${size}%`;
                 // translateX(%) is relative to the thumb itself: travel = (100 - size)% of the bar.
-                thumb.style.transform = `translateX(${((x / max) * (100 - size) / size) * 100}%)`;
+                thumb.style.transform = `translateX(${(at * (100 - size) / size) * 100}%)`;
             }
         };
-        const refresh = () => { if (!raf) raf = requestAnimationFrame(update); };
+        const refresh = () => {
+            if (queued) return;
+            queued = 1;
+            const F = window.OpenVibeFrame;
+            if (F && F.measure) F.measure(track, read);
+            else requestAnimationFrame(() => read()());
+        };
         track.addEventListener('scroll', refresh, { passive: true });
         if (window.ResizeObserver) new ResizeObserver(refresh).observe(track);
         if (window.MutationObserver) new MutationObserver(refresh).observe(track, { childList: true });

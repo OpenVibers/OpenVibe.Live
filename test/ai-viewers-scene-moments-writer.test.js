@@ -134,8 +134,12 @@ function deferred() {
         const sceneMoments = require('../server/ai/viewers/scene-moments');
         await db.run("INSERT INTO users (id,username,password_hash) OVERRIDING SYSTEM VALUE VALUES (4410,'scene-writer-fixture','x')");
         await db.run("INSERT INTO channels (user_id, ai_derivation_enabled) VALUES (4410,1)");
-        await db.run("INSERT INTO streams (id,user_id,is_live,started_at) OVERRIDING SYSTEM VALUE SELECT i,4410,1,? FROM generate_series(4411,4440) i", [iso(now - 60000)]);
-        const stream = id => ({ id, user_id: 4410, is_live: 1 });
+        // A capture also needs its stream's current publication (stream-memory-job _publicationGuard, #1659): media has
+        // reached ingest (media_seen_at) and the caller's snapshot names the part's start, as a queued task's row does.
+        const started = new Map(), slotOf = new Map();
+        await db.run("INSERT INTO streams (id,user_id,is_live,started_at,media_seen_at) OVERRIDING SYSTEM VALUE SELECT i,4410,1,?,? FROM generate_series(4411,4440) i", [iso(now - 60000), iso(now - 60000)]);
+        for (let id = 4411; id <= 4440; id++) started.set(id, iso(now - 60000));
+        const stream = id => ({ id, user_id: 4410, is_live: 1, started_at: started.get(id), ...(slotOf.has(id) ? { managed_stream_id: slotOf.get(id) } : {}) });
         const stop = async id => await db.run('UPDATE streams SET is_live=0, ended_at=? WHERE id=?', [iso(now), id]);
         const memoryCount = async id => Number((await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ?', [id])).n);
         const memoryNamed = async (id, description) => Number((await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ? AND description = ?', [id, description])).n);
@@ -380,6 +384,7 @@ function deferred() {
         // prevents the resulting JPEG from becoming public.
         const slot = await db.get("INSERT INTO managed_streams (user_id, slug, stream_key) VALUES (4410, 'frame-handoff-slot', 'inert-frame-handoff') RETURNING id");
         await db.run('UPDATE streams SET managed_stream_id = ? WHERE id = ?', [slot.id, 4434]);
+        slotOf.set(4434, slot.id);
         const successor = (await db.createStream({ user_id: 4410, managed_stream_id: slot.id, protocol: 'rtmp', awaitOpenrePublication: true })).lastInsertRowid;
         for (const [id, change] of [
             [4430, () => stop(4430)],
@@ -536,16 +541,15 @@ function deferred() {
             await db.updateChannel(4410, { ai_derivation_enabled: enabled });
             const description = 'Worthy frame ' + id;
             output = { description, tags: ['legacy'], scene_tags_status: 'valid', scene_tags: [], worthy: true, title: 'Worthy moment' };
-            assert.equal(await job.captureMemoryNow(stream(id)), true);
-            assert.equal(await memoryNamed(id, description), 1);
+            // An opted-out channel is no AI publication (#1659): its frame is not looked at, so nothing is stored.
+            assert.equal(await job.captureMemoryNow(stream(id)), enabled === 1);
+            assert.equal(await memoryNamed(id, description), enabled);
             assert.equal(pasteCalls, 0, 'no automatic send or retry even with the old setting enabled');
-            const memory = await db.getLatestStreamMemory(id);
             if (enabled) {
+                const memory = await db.getLatestStreamMemory(id);
                 assert.equal((await sharp(framePath(memory.thumbnail_url)).metadata()).format, 'jpeg');
             } else {
-                assert.equal(memory.thumbnail_url, null);
-                assert.equal(memory.scene_tags, null);
-                assert.deepEqual(folders(id), [], 'refused publication empties only its own private staging');
+                assert.deepEqual(folders(id), [], 'an opted-out channel keeps no frame, staged or public');
             }
         }
 
@@ -553,7 +557,8 @@ function deferred() {
         // an AI viewer's worker) is not trusted: the part read before the grab refuses, and a slot made unlisted while
         // the vision call ran stores nothing.
         await db.run("INSERT INTO managed_streams (id, user_id, slug, stream_key) OVERRIDING SYSTEM VALUE VALUES (44410, 4410, 'scene-writer-unlisted', 'scene-writer-unlisted-key')");
-        await db.run("INSERT INTO streams (id,user_id,managed_stream_id,is_live,started_at) OVERRIDING SYSTEM VALUE VALUES (4441,4410,44410,1,?)", [iso(now - 60000)]);
+        await db.run("INSERT INTO streams (id,user_id,managed_stream_id,is_live,started_at,media_seen_at) OVERRIDING SYSTEM VALUE VALUES (4441,4410,44410,1,?,?)", [iso(now - 60000), iso(now - 60000)]);
+        started.set(4441, iso(now - 60000)); slotOf.set(4441, 44410);
         await db.run('UPDATE managed_streams SET unlisted = true WHERE id = 44410');
         now += 10000;
         output = { description: 'Unlisted frame', tags: [], scene_tags_status: 'valid', scene_tags: [] };

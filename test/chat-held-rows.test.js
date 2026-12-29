@@ -15,6 +15,8 @@ class El {
     querySelector() { return this.kids.find((k) => k.className === 'chat-held-bar') || null; }
     querySelectorAll() { return this.kids.filter((k) => k.tag === 'button'); }
 }
+// Both ways a line is drawn carry its marks: the room's own, and one from another stream (12-27: the popout chat).
+for (const draws of ['buildChatMessageEl', '_buildCrossfeedEl']) assert.match(from(draws), /if \(msg\.held && msg\.held\.why\) _chatMarkHeld\(el, msg\.held\.why\);/, draws);
 const calls = [];
 let refuse = false;
 const make = new Function('document', 'api', 'toast', `${chat.slice(chat.indexOf('const _HELD_WHY'), chat.indexOf('function _chatMarkHeld('))}${from('_chatMarkHeld')} return _chatMarkHeld;`);
@@ -24,7 +26,7 @@ const mark = make({ createElement: (t) => new El(t) }, async (p, o) => { calls.p
     const row = new El('div'); row.dataset.msgId = '77';
     mark(row, 'word');
     assert.ok(row.classList.contains('chat-msg-held'));
-    assert.match(row.kids[0].kids[0].textContent, /^Hidden from viewers: racist or hateful words$/);
+    assert.match(row.kids[0].kids[0].textContent, /^Hidden from viewers: Anti-Slur Nudge$/);
     mark(row, 'sender');
     assert.strictEqual(row.kids.length, 1, 'marked again: one bar');
     mark(row, 'word');

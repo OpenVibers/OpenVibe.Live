@@ -108,8 +108,11 @@ function installFixture(scheme, documentId) {
         },
         delays: () => [...scheduled.values()].map(t => t.delay),
         intervals: () => [...rotations.values()].map(t => t.delay).sort((a, b) => a - b),
-        // Advance both tracks on one clock while leaving real browser animations intact.
-        advance(ms) {
+        // Advance both tracks on one clock while leaving real browser animations intact. The time passes with someone at the
+        // page, so a pointer moves first: left untouched for 8 s of real time the hero rests (home-rest.js) and turns no
+        // headline, and this test takes longer than that. { untouched: true } moves the clock without them.
+        advance(ms, { untouched = false } = {}) {
+            if (!untouched) window.dispatchEvent(new Event('pointermove'));
             const end = elapsed + ms;
             for (;;) {
                 const next = [...rotations.values()].sort((a, b) => a.due - b.due)[0];
@@ -256,6 +259,8 @@ const read = `(() => {
                 patterns: fullStyles.map(url => ({ urlPattern: srv.base + url + '*' })),
             });
             const expect = async (generated, label, audience = 'copper radio makers') => {
+                // What the next frame draws: the headline's sizes and room are written in the Frame's beat (app-home.js _measureHeroCopy).
+                await page.evaluate('new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))');
                 // Query all static text in this document, including any duplicate copy outside the hero.
                 documentRoot ??= (await page.send('DOM.getDocument', { depth: 0 })).root.backendNodeId;
                 const [found, ax] = await Promise.all([
@@ -329,8 +334,9 @@ const read = `(() => {
             assert.strictEqual(loaded.buttonTop, shown.buttonTop, 'late styles do not move Go Live');
             if (width === 390) assert.ok(loaded.buttonUncovered && loaded.appBarTop !== null && loaded.buttonBottom <= loaded.appBarTop,
                 scheme + ': late styles keep Go Live above the appbar');
-            const turning = await page.evaluate(`(() => {
+            const turning = await page.evaluate(`(async () => {
                 heroFixture.advance(5200);
+                await new Promise((ok) => requestAnimationFrame(ok));   // the copies are laid over the line in the Frame's beat
                 const copies = [...document.querySelectorAll('.hero-ghost')], line = document.getElementById('hero-tagline-generated');
                 const at = line.getBoundingClientRect(), drawn = copies.map((c) => c.getBoundingClientRect());
                 return { copies: copies.length, words: copies.map((c) => c.querySelectorAll('.hero-w').length), last: copies[1]?.textContent.includes('weekend astronomy clubs'),
@@ -350,7 +356,11 @@ const read = `(() => {
             assert.deepEqual([off.motion, off.pause, await page.evaluate('heroFixture.intervals()')], ['off', false, []]);
             await mode('reduced');
             assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [10400], 'Calm rotates at half pace');
-            await page.evaluate('heroFixture.advance(10400)');
+            // While the hero rests (data-fx-rest, nobody there) the turn waits; with someone back the next one swaps.
+            const resting = on => "document.querySelector('#page-home .hero').toggleAttribute('data-fx-rest', " + on + ')';
+            await page.evaluate(resting(true) + "; heroFixture.advance(10400, { untouched: true })");
+            await expect(true, 'a resting hero turns no headline', 'weekend astronomy clubs with handheld telescopes');
+            await page.evaluate(resting(false) + '; heroFixture.advance(10400)');
             await expect(true, 'Calm swaps without animation', 'wooden boat builders');
             assert.equal(await page.evaluate("document.getElementById('hero-rotate').getAnimations().length"), 0);
             // A previous release wrote the full hero response into this cache. It must not reveal
@@ -463,6 +473,7 @@ const read = `(() => {
                     startSloganCountdown(_heroSloganView, nextAt);
                     for (const motion of ['full', 'off']) {
                         await OpenVibeThemeLoader.display.set({ motion }, { local: true, noRepaint: true });
+                        await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));   // as the frame draws it
                         states.push({ timer, motion, state: ${read} });
                     }
                 }

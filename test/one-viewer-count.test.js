@@ -19,14 +19,17 @@ const path = require('path');
     restream.getExternalViewerCountsForUser = async (userId) => (userId === 1
         ? { total: 4, breakdown: [{ platform: 'twitch', count: 3 }, { platform: 'kick', count: 1 }] }
         : { total: 0, breakdown: [] });
-    rs.setRsViewerCount(1, 2, 11);                    // RobotStreamer's own answers, just now, per slot
-    rs.setRsViewerCount(2, 5, 12);
+    rs.setRsViewerCount(2, 5, 12);                    // RobotStreamer's own answer for slot 12, just now
     rs.chatBridges = new Map([[3407, {}]]);          // stream 3407's RobotStreamer bridge is on; stream 9's is not
     rs._activePublish = new Set();
     bs.getViewerCount = (id) => (id === 3407 ? 7 : 0);
 
     const vt = require('../server/streaming/viewer-totals');
-    const a = { id: 3407, user_id: 1, managed_stream_id: 11, viewer_count: 6 };
+    const a = { id: 3407, user_id: 1, managed_stream_id: 11, viewer_count: 6, started_at: new Date(Date.now() - 1000) };
+    rs.getIntegrationForStream = async () => ({ enabled: true, token: 'fixture', robot_id: '1' });
+    rs.setRsViewerCount(1, 2, 11, {
+        streamId: a.id, sampledAt: Date.now(), count: 2, token: 'fixture', robotId: '1',
+    });
     const b = { id: 9, user_id: 2, managed_stream_id: 12, viewer_count: 3 };
     assert.deepStrictEqual(await vt.forStream(a), { native: 7, external: 6, ai: 0, total: 13, complete: true },
         'OpenVibe: the larger of 6 stored and 7 players; Twitch 3 + Kick 1 + RobotStreamer 2');
@@ -56,8 +59,10 @@ const path = require('path');
     rs._rsViewerCounts.delete('1:11');
     assert.strictEqual((await vtRs.forStream(a)).complete, false, 'rs-unknown: no RobotStreamer count yet is a floor');
     rs.setRsViewerCount(1, 0, 11);
+    assert.strictEqual((await vtRs.forStream(a)).complete, false, 'rs-unknown: a 0 with no measurement of this broadcast is a floor');
+    rs.setRsViewerCount(1, 0, 11, { streamId: a.id, sampledAt: Date.now(), count: 0, token: 'fixture', robotId: '1' });
     assert.deepStrictEqual(await vtRs.forStream(a), { native: 7, external: 4, ai: 0, total: 11, complete: true }, 'rs-unknown: RobotStreamer answering 0 is a count');
-    rs.setRsViewerCount(1, 2, 11);
+    rs.setRsViewerCount(1, 2, 11, { streamId: a.id, sampledAt: Date.now(), count: 2, token: 'fixture', robotId: '1' });
 
     // The five-minute sample stores the caller's count, so "Watching" is compared with a like baseline.
     const db = require('../server/db/database');

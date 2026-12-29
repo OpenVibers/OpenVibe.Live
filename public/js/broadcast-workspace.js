@@ -3223,9 +3223,25 @@ function _wsDiscardChanges() {
     if (_wsState.selectedId) _wsSelectStream(_wsState.selectedId);
 }
 
+/**
+ * Show a studio window in the browser's top layer (app.js `ovTopLayer`). On a phone the site's bar and the app bar lie over every
+ * z-index a page can give: the restream window's title was under one and its Save button under the other (the owner, 12-27: "I don't
+ * see a save button on this interface").
+ */
+function _wsShowOverlay(overlay) {
+    overlay.setAttribute('data-ov-top', '');
+    document.body.appendChild(overlay);
+    if (typeof ovTopLayer === 'function') ovTopLayer(overlay, true);
+}
+function _wsHideOverlay(overlay) {
+    if (typeof ovTopLayer === 'function') ovTopLayer(overlay, false);
+    overlay.remove();
+}
+
 /* ── Custom confirm modal (replaces browser confirm()) ───────── */
 
-function _wsConfirmUnsaved(message) {
+/** Save, Discard or Cancel. `canSave: false`: what is there cannot be saved yet, so Save is not offered. */
+function _wsConfirmUnsaved(message, { canSave = true } = {}) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');
         overlay.className = 'bc-ws-confirm-overlay';
@@ -3234,24 +3250,32 @@ function _wsConfirmUnsaved(message) {
                 <h3><i class="fa-solid fa-triangle-exclamation" style="color:var(--warning-text, var(--warning))"></i> Unsaved Changes</h3>
                 <p>${esc(message || 'You have unsaved changes.')}</p>
                 <div class="bc-ws-confirm-actions">
-                    <button class="btn btn-small" id="bc-ws-confirm-cancel">Cancel</button>
+                    <button class="btn btn-small" id="bc-ws-confirm-cancel">${canSave ? 'Cancel' : 'Keep editing'}</button>
                     <button class="btn btn-small btn-outline" id="bc-ws-confirm-discard">Discard</button>
-                    <button class="btn btn-small btn-primary" id="bc-ws-confirm-save">
+                    ${canSave ? `<button class="btn btn-small btn-primary" id="bc-ws-confirm-save">
                         <i class="fa-solid fa-floppy-disk"></i> Save
-                    </button>
+                    </button>` : ''}
                 </div>
             </div>
         `;
-        document.body.appendChild(overlay);
+        _wsShowOverlay(overlay);
 
         const cleanup = (result) => {
-            overlay.remove();
+            _wsHideOverlay(overlay);
             resolve(result);
         };
         overlay.querySelector('#bc-ws-confirm-cancel').onclick = () => cleanup('cancel');
         overlay.querySelector('#bc-ws-confirm-discard').onclick = () => cleanup('discard');
-        overlay.querySelector('#bc-ws-confirm-save').onclick = () => cleanup('save');
+        if (canSave) overlay.querySelector('#bc-ws-confirm-save').onclick = () => cleanup('save');
         overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup('cancel'); });
+        // The keyboard is in the question while it is asked: Tab goes round its buttons, Escape is Cancel.
+        const buttons = [...overlay.querySelectorAll('button')];
+        overlay.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') { e.stopPropagation(); cleanup('cancel'); }
+            const end = e.shiftKey ? buttons[0] : buttons.at(-1);
+            if (e.key === 'Tab' && document.activeElement === end) { e.preventDefault(); (e.shiftKey ? buttons.at(-1) : buttons[0]).focus(); }
+        });
+        overlay.querySelector(canSave ? '#bc-ws-confirm-save' : '#bc-ws-confirm-cancel').focus({ preventScroll: true });
     });
 }
 
@@ -3270,10 +3294,10 @@ function _wsConfirmAction(message, { title = 'Are you sure?', okLabel = 'Confirm
                 </div>
             </div>
         `;
-        document.body.appendChild(overlay);
+        _wsShowOverlay(overlay);
 
         const cleanup = (result) => {
-            overlay.remove();
+            _wsHideOverlay(overlay);
             resolve(result);
         };
         overlay.querySelector('#bc-ws-confirm-cancel').onclick = () => cleanup(false);
@@ -4840,6 +4864,7 @@ const _wsRestreamPlatforms = {
 
 let _wsRestreamDests = []; // cached for current slot
 let _wsSlotRsIntegration = null; // slot-specific RobotStreamer config (null = none for this slot)
+let _wsSlotRsPageThere = false;   // "Your page there" (public/js/page-there.js): the server says LIVE_PAGES_ELSEWHERE is on
 
 async function _wsLoadRestreamDests(managedStreamId) {
     const container = document.getElementById('bc-ws-restream-list');
@@ -4854,6 +4879,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
         if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
         _wsRestreamDests = data.destinations || [];
         _wsSlotRsIntegration = (rsData && rsData.exists) ? rsData.integration : null;
+        _wsSlotRsPageThere = !!(rsData && rsData.page_there);
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
     } catch (err) {
@@ -4950,6 +4976,7 @@ function _wsRenderSlotRsCard() {
             <span class="muted" style="font-size:0.78rem">RobotStreamer WebSocket · Robot ${esc(rs.robot_id || '?')}${rs.owner_name ? ` · ${esc(rs.owner_name)}` : ''}</span>
             <span class="muted" style="font-size:0.78rem">${rs.has_token ? 'Token saved for this slot' : 'No token — will inherit account default'}</span>
         </div>
+        ${_wsSlotRsPageThere && rs.robot_id && window.ovPageThere ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" data-robot="${esc(String(rs.robot_id))}" onclick="ovPageThere.open(_wsState.selectedId, this.dataset.robot)">Your RobotStreamer page: name, description, buttons</button>` : ''}
     </div>`;
 }
 
@@ -4984,6 +5011,12 @@ function _wsRenderRestreamList(container) {
                 <span><i class="fa-solid fa-triangle-exclamation"></i> ${esc(oauthSt.live_message || (oauthSt.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.'))}</span>
                 <button class="btn btn-small btn-primary" onclick="_wsRetryPlatform('${d.platform}', ${d.id})"><i class="fa-solid fa-rotate-right"></i> Retry</button>
             </div>` : '';
+        // The title kept there too (keep_title): what the site said the last time, and Link again when it needs a permission.
+        const pageNote = d.keep_title ? `
+            <div class="bc-ws-restream-page-note${d.page_error ? ' is-error' : ''}" role="status">
+                <span>${d.page_error ? esc(d.page_error) : `Your title is kept on ${esc(plat.name)}.`}</span>
+                ${d.page_relink_scope ? `<button type="button" class="btn btn-small btn-outline" onclick="_wsConnectPlatform('${d.platform}', '${esc(d.page_relink_scope)}')">Link again</button>` : ''}
+            </div>` : '';
         return `
         <div class="bc-ws-restream-card${statusClass}${coolMs > 0 ? ' cooling' : ''}" data-restreamid="${d.id}">
             <div class="bc-ws-restream-card-hd">
@@ -5010,7 +5043,8 @@ function _wsRenderRestreamList(container) {
                 <span class="muted" style="font-size:0.78rem">${esc(d.server_url || '')} · ${d.transport === 'srt' ? 'Stream ID' : 'Key'}: ****${esc(d.stream_key ? d.stream_key.slice(-4) : '')}</span>
                 <span class="muted" style="font-size:0.78rem">${d.transport === 'srt' ? `SRT · ${d.srt_latency_ms || 120} ms latency${d.has_srt_passphrase ? ' · encrypted' : ''} · ` : ''}Quality: ${esc(d.quality_preset || 'auto')}${d.custom_encoder_preset ? ` · ${esc(d.custom_encoder_preset)}` : ''}</span>
             </div>
-            ${coolBanner}${liveBanner}
+            ${coolBanner}${liveBanner}${pageNote}
+            ${d.page_there && window.ovPageThere && window.ovPageThere.titles[d.platform] ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" onclick="ovPageThere.openSite(_wsState.selectedId, '${d.platform}')">${esc(window.ovPageThere.titles[d.platform])}</button>` : ''}
         </div>`;
     }).join('');
 }
@@ -5269,6 +5303,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     <div class="bc-ws-confirm-dialog bc-restream-sheet" role="dialog" aria-modal="true" aria-labelledby="ws-rs-title" tabindex="-1">
         <header class="bc-restream-sheet-header">
             <h3 id="ws-rs-title">${isEdit || isRsEdit ? 'Edit' : 'Add'} Restream Destination</h3>
+            <button type="button" class="bc-restream-close" id="ws-rs-close" aria-label="Close"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
         </header>
         <div class="bc-restream-sheet-body">
             <input type="hidden" id="ws-rs-platform" value="${esc(selPlatform)}">
@@ -5366,6 +5401,11 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                             <input type="checkbox" id="ws-rs-chat-relay" ${existing?.chat_relay ? 'checked' : ''}>
                             <i class="fa-solid fa-comments"></i><span>Chat relay</span>
                         </label>
+                        ${existing && existing.connection_id != null && ['twitch', 'youtube', 'kick'].includes(existing.platform) ? `
+                        <label class="bc-toggle-label bc-ws-toggle-chip" title="Send the title you save here to this site too">
+                            <input type="checkbox" id="ws-rs-keep-title" ${existing.keep_title ? 'checked' : ''}>
+                            <i class="fa-solid fa-heading"></i><span>Keep title</span>
+                        </label>` : ''}
                     </div>
                 </div>
                 <div class="bc-ws-toggle-group bc-ws-pc-only">
@@ -5416,7 +5456,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         </footer>
     </div>`;
 
-    document.body.appendChild(overlay);
+    _wsShowOverlay(overlay);
     const field = (id) => document.getElementById(id);
     const platformField = field('ws-rs-platform');
     const login = field('ws-rs-rs-login');
@@ -5463,14 +5503,30 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     };
     const close = () => {
         loginController.abort();
-        overlay.remove();
+        _wsHideOverlay(overlay);
         restoreTrigger();
+    };
+    // Closing it any other way than Cancel asks first when something was changed: a tap beside the window used to drop it without a word.
+    let changed = false, asking = false;
+    const leave = async () => {
+        if (!changed) return close();
+        if (asking) return;
+        asking = true;
+        const canSave = !save.disabled;
+        const answer = await _wsConfirmUnsaved(canSave ? 'Your changes to this restream are not saved yet.'
+            : 'Your changes to this restream cannot be saved yet: something it needs is still empty.', { canSave });
+        asking = false;
+        if (!overlay.isConnected) return;
+        if (answer === 'discard') return close();
+        dialog.focus({ preventScroll: true });
+        if (answer === 'save') save.click();
     };
     const tiles = overlay.querySelectorAll('[data-restream-platform]');
     tiles.forEach(tile => tile.addEventListener('click', () => {
         const previous = platformField.value;
         const next = tile.dataset.restreamPlatform;
         if (previous === next || saving || login.disabled) return;
+        if (isEdit || isRsEdit) changed = true;   // in a new destination, looking through the platforms changes nothing yet
         const previousPlatform = _wsRestreamPlatforms[previous];
         if (!isEdit && field('ws-rs-name').value === previousPlatform?.name) field('ws-rs-name').value = '';
         if (!isEdit && field('ws-rs-server-url').value === previousPlatform?.defaultUrl) field('ws-rs-server-url').value = '';
@@ -5499,17 +5555,19 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             }
         }
     });
-    overlay.addEventListener('input', syncSave);
+    overlay.addEventListener('input', () => { changed = true; syncSave(); });
     overlay.addEventListener('change', (event) => {
+        changed = true;
         if (event.target.name === 'ws-rs-rs-robot') field('ws-rs-rs-robot-input').value = '';
         syncSave();
     });
     cancel.onclick = close;
-    overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
+    field('ws-rs-close').onclick = leave;
+    overlay.addEventListener('click', event => { if (event.target === overlay) leave(); });
     overlay.addEventListener('keydown', event => {
         if (event.key === 'Escape') {
             event.stopPropagation();
-            close();
+            leave();
         }
         if (event.key !== 'Tab') return;
         const focusable = Array.from(overlay.querySelectorAll('button, input, select, summary'))
@@ -5554,7 +5612,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                 _wsRenderRestreamList();
             }
             if (overlay.isConnected) close();
-            toast('RobotStreamer configured for this stream slot', 'success');
+            toast(body.enabled ? 'Saved: this slot goes to RobotStreamer when you are live' : 'Saved: auto-restream to RobotStreamer is off for this slot', 'success');
             return;
         }
 
@@ -5577,6 +5635,8 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             srt_latency_ms: parseInt(document.getElementById('ws-rs-srt-latency')?.value) || null,
         };
         if (!isEdit) body.managed_stream_id = slot;
+        const keepTitle = document.getElementById('ws-rs-keep-title');
+        if (keepTitle) body.keep_title = keepTitle.checked;
         // Passphrase: blank keeps the saved one; the checkbox removes it; text replaces it.
         const passEl = document.getElementById('ws-rs-srt-passphrase');
         if (document.getElementById('ws-rs-srt-clear-pass')?.checked) body.srt_passphrase = '';
@@ -5632,13 +5692,31 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
 
 let _wsOAuthStatus = null; // { platform: { configured, connected, username, providesKey, ... } }
 let _wsRestreamEditDestId = null; // the destination the edit form is changing, for Retry
+const _wsRestreamLinkProof = {}; // platform → proof of a sign-in that came back in this page (restream-link-proof.js)
+let _wsOAuthStatusFor; // the account _wsOAuthStatus was loaded for
+let _wsOAuthStatusFeed = null; // keeps an older /oauth/status answer from replacing a newer one (restream-link-proof.js)
+
+/** "Signed in as … at 14:02" for a sign-in that came back now; '' for a link saved earlier. */
+function _wsFreshLinkLine(platform, st) {
+    const L = window.OVRestreamLink;
+    const p = L ? L.current(_wsRestreamLinkProof[platform], st, currentUser?.id) : null;
+    if (!p) return '';
+    const when = L.timeText(p);
+    return `<p class="ws-rs-fresh" style="font-size:0.78rem;margin:6px 0 0;color:var(--success-text, var(--success))"><i class="fa-solid fa-circle-check"></i> Signed in${p.username ? ' as ' + esc(p.username) : ''}${when ? ' at ' + esc(when) : ''}.</p>`;
+}
 
 // ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
 async function _wsLoadOAuthStatus() {
+    const L = window.OVRestreamLink;
+    if (!_wsOAuthStatusFeed && L && L.statusFeed) _wsOAuthStatusFeed = L.statusFeed();
+    const ticket = _wsOAuthStatusFeed ? _wsOAuthStatusFeed.ask(currentUser?.id) : null;
     try {
         const data = await api('/restream/oauth/status');
+        const taken = _wsOAuthStatusFeed ? _wsOAuthStatusFeed.take(ticket, data, currentUser?.id) : { statusFor: currentUser?.id ?? null };
+        if (!taken) return _wsOAuthStatus; // an answer asked for later is already shown
         _wsOAuthStatus = {};
         (data.platforms || []).forEach(p => { _wsOAuthStatus[p.platform] = p; });
+        _wsOAuthStatusFor = taken.statusFor;
     } catch (err) {
         _wsOAuthStatus = _wsOAuthStatus || {};
     }
@@ -5673,23 +5751,27 @@ function _wsRenderRestreamConnect(platform) {
                 <span style="color:${plat.color};font-weight:600"><i class="${plat.icon}"></i> Linked${st.username ? ' as ' + esc(st.username) : ''}</span>
                 <span style="flex:1"></span>
                 <button class="btn btn-small btn-primary" type="button" onclick="_wsRetryPlatform('${platform}', ${Number(_wsRestreamEditDestId) || 'null'})" title="Fetch the stream key again"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+                <button class="btn btn-small btn-outline" type="button" onclick="_wsConnectPlatform('${platform}')"><i class="fa-solid fa-right-to-bracket"></i> Sign in again</button>
                 <button class="btn btn-small btn-outline" type="button" style="color:var(--danger-text, var(--danger))" onclick="_wsDisconnectPlatform('${platform}')"><i class="fa-solid fa-link-slash"></i> Disconnect</button>
             </div>
+            ${_wsFreshLinkLine(platform, st)}
             <p class="muted" style="font-size:0.78rem;margin:6px 0 0">${esc(st.live_message || (st.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.'))}</p>
         </div>`;
         return;
     }
 
     if (st.connected) {
+        // A link saved earlier says "Linked"; only a sign-in that came back in this page says when it happened.
+        const fresh = _wsFreshLinkLine(platform, st);
         box.innerHTML = `
         <div style="background:rgba(83,252,24,0.08);border:1px solid rgba(83,252,24,0.35);border-radius:8px;padding:10px 12px;margin:0 0 12px">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <span style="color:${plat.color};font-weight:600"><i class="${plat.icon}"></i> Connected${st.username ? ' as ' + esc(st.username) : ''}</span>
-                <i class="fa-solid fa-circle-check" style="color:#53fc18"></i>
+                <span style="color:${plat.color};font-weight:600"><i class="${plat.icon}"></i> Linked${st.username ? ' as ' + esc(st.username) : ''}</span>
                 <span style="flex:1"></span>
-                <button class="btn btn-small btn-outline" type="button" onclick="_wsConnectPlatform('${platform}')" title="Reconnect"><i class="fa-solid fa-rotate"></i></button>
+                <button class="btn btn-small btn-outline" type="button" onclick="_wsConnectPlatform('${platform}')"><i class="fa-solid fa-right-to-bracket"></i> Sign in again</button>
                 <button class="btn btn-small btn-outline" type="button" style="color:var(--danger-text, var(--danger))" onclick="_wsDisconnectPlatform('${platform}')"><i class="fa-solid fa-link-slash"></i> Disconnect</button>
             </div>
+            ${fresh || '<p class="muted ws-rs-earlier" style="font-size:0.75rem;margin:6px 0 0">Linked before. Sign in again to check it still works.</p>'}
             <p class="muted" style="font-size:0.75rem;margin:6px 0 0">${providesKey
                 ? 'Your ingest URL &amp; stream key are filled in automatically — just save.'
                 : 'Account linked for chat &amp; viewer counts. Kick doesn’t expose stream keys via API, so paste your key below.'}</p>
@@ -5718,9 +5800,10 @@ function _wsRenderRestreamConnect(platform) {
 }
 
 /** Open the OAuth popup and finish setup when it reports back. */
-function _wsConnectPlatform(platform) {
+function _wsConnectPlatform(platform, scope) {
     const slot = _wsState.selectedId;
-    const url = `/api/restream/oauth/${platform}/start?managed_stream_id=${encodeURIComponent(slot)}`;
+    // scope: one more permission a switched-on field needs (Keep title); the link keeps working without it.
+    const url = `/api/restream/oauth/${platform}/start?managed_stream_id=${encodeURIComponent(slot)}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`;
     const w = 620, h = 800;
     const left = window.screenX + Math.max(0, (window.outerWidth - w) / 2);
     const top = window.screenY + Math.max(0, (window.outerHeight - h) / 2);
@@ -5733,11 +5816,14 @@ function _wsConnectPlatform(platform) {
     };
     if (!popup) { showError('Allow popups to connect your account.'); return; }
 
-    // Snapshot the current connection so polling only finalizes on a real change
-    // (avoids prematurely finishing when the user is already connected).
+    // Snapshot the current connection so only this sign-in's answer finishes it (an already linked account,
+    // or an earlier window's late answer, never counts as a new sign-in).
+    const L = window.OVRestreamLink;
     const startState = (_wsOAuthStatus && _wsOAuthStatus[platform]) || {};
     const startConnected = !!startState.connected;
     const startUsername = startState.username || '';
+    const attempt = L ? L.start({ platform, ...startState }, currentUser?.id, _wsOAuthStatusFor ?? null) : null;
+    delete _wsRestreamLinkProof[platform];
 
     // Show a live "connecting…" hint in the connect container.
     const box = document.getElementById('ws-rs-connect');
@@ -5763,10 +5849,14 @@ function _wsConnectPlatform(platform) {
     // Update the open form's connect container in place (and reload destinations),
     // then reopen it in edit mode bound to the freshly-provisioned destination so
     // the "Connected" state + auto-filled key show without a manual close/reopen.
-    const finalize = async (payload) => {
+    const finalize = async (payload, polled = null) => {
         if (finished) return;
+        const verdict = payload && L ? L.fromCallback(attempt, payload) : null;
+        if (verdict && verdict.kind === 'stale') return; // an earlier window's answer: keep waiting for this one
         finished = true;
         cleanup();
+        const proof = (verdict && verdict.proof) || polled;
+        if (proof) _wsRestreamLinkProof[platform] = proof;
         if (payload && payload.ok === false) {
             showError(payload.error || 'Connection failed');
             _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
@@ -5786,7 +5876,7 @@ function _wsConnectPlatform(platform) {
         const uname = (payload && payload.username) || oauthNow.username || '';
         const needsKey = payload ? payload.needsManualKey : !!(dest && !dest.stream_key);
         document.querySelectorAll('.bc-ws-confirm-overlay').forEach(o => o.remove());
-        toast(`Connected ${platform}${uname ? ' as ' + uname : ''}${needsKey ? ' — add your stream key to finish' : ''}`, needsKey ? 'info' : 'success');
+        toast(`Signed in to ${platform}${uname ? ' as ' + uname : ''}${needsKey ? ' — add your stream key to finish' : ''}`, needsKey ? 'info' : 'success');
         if (dest) _wsShowRestreamForm(dest);
         else _wsRenderRestreamConnect(platform);
     };
@@ -5817,14 +5907,18 @@ function _wsConnectPlatform(platform) {
     // 3) Polling fallback — the guaranteed path: re-check server status on a timer.
     pollTimer = setInterval(async () => {
         polls++;
-        let nowConnected = false, uname = '';
+        let nowConnected = false, uname = '', st = null;
         try {
             await _wsLoadOAuthStatus();
-            const st = _wsOAuthStatus && _wsOAuthStatus[platform];
+            st = _wsOAuthStatus && _wsOAuthStatus[platform];
             if (st && st.connected) { nowConnected = true; uname = st.username || ''; }
         } catch { /* keep polling */ }
-        // Finalize only on a genuine change (newly connected or a different account).
-        if (nowConnected && (!startConnected || uname !== startUsername)) {
+        if (finished) return;
+        // Finalize only on a genuine change: a newer sign-in (its generation went up), or, from a server that
+        // reports no generation, a newly connected or different account.
+        const polled = L && st ? L.fromPoll(attempt, { platform, ...st }) : null;
+        if (polled) { finalize(null, polled); return; }
+        if (nowConnected && (!L || attempt.unknown || st.generation == null) && (!startConnected || uname !== startUsername)) {
             finalize(null);
             return;
         }

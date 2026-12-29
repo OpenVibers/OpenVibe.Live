@@ -132,6 +132,8 @@ Browser → mediasoup Router → Consumers → Viewers     (viewer sockets only 
 ```
 OBS / browser → POST /whip/:slot (slot key) → werift → mediasoup → Viewers
 ```
+With `LIVE_MEDIA_PLANE` on, mediasoup runs in its own process and Live drives it over a unix socket, so WHIP ingest and
+WHEP viewers go on while Live restarts: see [media-plane.md](media-plane.md).
 
 ### RTMP
 ```

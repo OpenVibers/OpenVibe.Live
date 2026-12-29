@@ -17,6 +17,7 @@ const { viewTotal } = require('../media-proxy/views-shape');
 
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
+const { isPublic } = require('../media-proxy/lookups');
 
 const MIN_DURATION_SEC = 8 * 60;          // shorter streams don't get a report
 const LOOKBACK_HOURS = 12;                // job only looks at streams that ended this recently
@@ -114,42 +115,49 @@ async function gather(streamId) {
     const viewersAvg = curve.length ? Math.round(curve.reduce((n, p) => n + Number(p.v || 0), 0) / curve.length * 10) / 10 : null;
     const peakAt = curve.length ? curve.reduce((best, p) => (Number(p.v) > Number(best.v) ? p : best), curve[0]) : null;
 
-    // Chat: totals and top chatters from OpenVibe.Chat (Live's own tables when Live runs chat). A resumed broadcast
-    // reports one window of the channel's conversation so repeat chatters count once and sounds sum across parts.
-    let chat = { messages: 0, chatters: 0, sounds: 0 };
-    let topChatters = [];
-    if (!multi) {
-        chat = (await chatReads.streamStats(stream.id)) || chat;
-        topChatters = ((await chatReads.topChatters({ streamId: stream.id, limit: 5 })) || []);
-    } else {
-        const per = await Promise.all(ids.map(async (id) => {
-            try { return (await chatReads.streamStats(id)) || null; } catch { return null; }
-        }));
-        const sum = per.reduce((o, s) => ({
-            messages: o.messages + Number(s?.messages || 0),
-            chatters: o.chatters + Number(s?.chatters || 0),
-            sounds: o.sounds + Number(s?.sounds || 0),
-        }), { messages: 0, chatters: 0, sounds: 0 });
-        chat = sum;
-        if (typeof chatReads.windowStats === 'function') {
-            try {
-                const w = await chatReads.windowStats({ since: startMs, until: endMs, channelUserId: stream.user_id });
-                if (w) chat = { messages: Number(w.messages) || sum.messages, chatters: Number(w.chatters) || 0, sounds: sum.sounds };
-            } catch { /* keep the summed per-part stats */ }
+    // Chat: totals and top chatters from OpenVibe.Chat. A resumed broadcast reports one window of the channel's
+    // conversation so repeat chatters count once and sounds sum across parts. Read strictly: when Chat cannot answer
+    // there is no report yet (one stored with zero messages would stay, since pending() skips a stream that has one),
+    // and the job asks again on a later tick within the lookback.
+    let chat, topChatters;
+    try {
+        if (!multi) {
+            [chat, topChatters] = await Promise.all([
+                chatReads.streamStats(stream.id, { strict: true }),
+                chatReads.topChatters({ streamId: stream.id, limit: 5, strict: true }),
+            ]);
+        } else {
+            const [per, w, top] = await Promise.all([
+                Promise.all(ids.map((id) => chatReads.streamStats(id, { strict: true }))),
+                chatReads.windowStats({ since: startMs, until: endMs, channelUserId: stream.user_id, strict: true }),
+                chatReads.topChatters({ since: startMs, until: endMs, channelUserId: stream.user_id, limit: 5, strict: true }),
+            ]);
+            const sum = per.reduce((o, s) => ({
+                messages: o.messages + Number(s?.messages || 0),
+                chatters: o.chatters + Number(s?.chatters || 0),
+                sounds: o.sounds + Number(s?.sounds || 0),
+            }), { messages: 0, chatters: 0, sounds: 0 });
+            chat = w ? { messages: Number(w.messages) || sum.messages, chatters: Number(w.chatters) || 0, sounds: sum.sounds } : sum;
+            topChatters = top;
         }
-        if (typeof chatReads.topChatters === 'function') {
-            try { topChatters = (await chatReads.topChatters({ since: startMs, until: endMs, channelUserId: stream.user_id, limit: 5 })) || []; }
-            catch { topChatters = []; }
-        }
+    } catch (e) {
+        console.warn(`[Recap] stream ${stream.id}: Chat's numbers could not be read (${e.message}); the report waits`);
+        return null;
     }
-    topChatters = topChatters
+    chat = chat || { messages: 0, chatters: 0, sounds: 0 };
+    topChatters = (Array.isArray(topChatters) ? topChatters : [])
         .filter(r => r.username && (r.user_id == null || Number(r.user_id) !== Number(stream.user_id)))
         .slice(0, 5);
     const busiest = curve.length ? curve.reduce((best, p) => (Number(p.c) > Number(best.c) ? p : best), curve[0]) : null;
 
-    // The Rundown's best takes on this broadcast (server/rundown), each with its quote when it has one.
+    // The Rundown's best takes on this broadcast (server/rundown), each with its quote when it has one. Only takes the
+    // Rundown still keeps (KEPT: no opt-out, no episode staff hid). The report is read by whom the last part's episode
+    // lets in, so that part's takes follow it; a take of an earlier part only when everyone may see it (TAKE_SHOWN), as
+    // that part's own episode may be narrower. A topic staff hid is not named.
+    const { KEPT, TAKE_SHOWN } = require('../rundown/read');
     const takes = await safe(async () => (await db.all(`SELECT s.title, s.quotes_json, s.start_sec, s.vod_id, s.stream_id, t.title AS topic, t.slug FROM rundown_segments s
-        LEFT JOIN rundown_topics t ON t.id = s.topic_id WHERE s.stream_id IN (${inSql(ids)}) AND s.status = 'live' ORDER BY s.score DESC, s.start_sec ASC LIMIT 4`, ids)).map((s) => {
+        LEFT JOIN rundown_topics t ON t.id = s.topic_id AND t.status = 'live' WHERE s.stream_id IN (${inSql(ids)}) AND s.status = 'live' AND ${KEPT('s')}
+        AND (s.stream_id = ? OR ${TAKE_SHOWN('s')}) ORDER BY s.score DESC, s.start_sec ASC LIMIT 4`, [...ids, Number(stream.id)])).map((s) => {
         let q = null; try { q = JSON.parse(s.quotes_json || '[]')[0] || null; } catch { q = null; }
         const skew = Number(deltaByStream.get(Number(s.stream_id)) || 0);
         return { title: s.title, text: q ? q.text : null, en: q ? q.en || null : null, sec: (q ? Number(q.sec) || 0 : Number(s.start_sec) || 0) + skew, vod_id: s.vod_id || null, topic: s.topic || null, slug: s.slug || null };
@@ -159,7 +167,7 @@ async function gather(streamId) {
     // Tips from channel_tips: on-site Vibes, PowerChat and OpenVibe.Tips (a hidden amount counts as a tip, adds nothing).
     const { SUPPORTER_KEY } = require('../monetization/channel-tips');
     const tips = await safe(async () => await db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0)::bigint AS total FROM channel_tips WHERE (stream_id IN (${inSql(ids)})) OR (to_user_id = ? AND created_at BETWEEN ? AND ?)`, [...ids, stream.user_id, start, end]), { n: 0, total: 0 });
-    const topTipper = await safe(async () => await db.get(`SELECT MAX(u.username) AS username, MAX(COALESCE(u.display_name, u.username, t.username)) AS display_name, SUM(t.amount)::bigint AS total
+    const topTipper = await safe(async () => await db.get(`SELECT MAX(t.from_user_id) AS user_id, MAX(u.username) AS username, MAX(COALESCE(u.display_name, u.username, t.username)) AS display_name, SUM(t.amount)::bigint AS total
         FROM channel_tips t LEFT JOIN users u ON u.id = t.from_user_id
         WHERE t.amount IS NOT NULL AND ((t.stream_id IN (${inSql(ids)})) OR (t.to_user_id = ? AND t.created_at BETWEEN ? AND ?)) GROUP BY ${SUPPORTER_KEY} ORDER BY total DESC LIMIT 1`, [...ids, stream.user_id, start, end]), null);
     const follows = await safe(async () => (await db.get(`SELECT COUNT(*) AS n FROM follows WHERE streamer_id = ? AND created_at BETWEEN ? AND ?`, [stream.user_id, start, end])).n, 0);
@@ -227,7 +235,8 @@ async function gather(streamId) {
         const seenC = new Set();
         const clipRows = [];
         for (const co of cOuts) for (const c of (co?.clips || (Array.isArray(co) ? co : []))) {
-            if (!c || seenC.has(c.id) || !(c.is_public == null || Number(c.is_public) === 1)) continue;
+            // Listed for everyone now (its share audience too): a link-only or people-only clip is not in the report.
+            if (!c || seenC.has(c.id) || !isPublic(c)) continue;
             seenC.add(c.id); clipRows.push(c);
         }
         clips = clipRows.sort((a, b) => viewTotal(b) - viewTotal(a)).slice(0, 6)
@@ -238,18 +247,128 @@ async function gather(streamId) {
     // slot and channel included, which the chain's raw streams rows cannot (an old slot's copied 'irl' is no pick).
     const shownRow = Number(stream.id) === Number(requested.id) ? requested : ((await db.getStreamById(Number(stream.id))) || stream);
     const peakViewers = Math.max(...chain.map(s => Number(s.peak_viewers) || 0), peakAt ? Number(peakAt.v) || 0 : 0);
-    return {
+    // Only people whose account still stands are named: the write-up below is made from what is left.
+    const g = {
         stream: { id: stream.id, title: stream.title || first.title || 'Untitled stream', category: require('../streaming/category').shownCategory(shownRow).category, protocol: stream.protocol || null, started_at: multi ? first.started_at : stream.started_at, ended_at: stream.ended_at || end, duration_seconds: durationSec, peak_viewers: peakViewers, ai_overview: (multi ? (stream.ai_overview_short || stream.ai_overview || first.ai_overview_short || first.ai_overview) : (stream.ai_overview_short || stream.ai_overview)) || null },
         streamer: { id: user.id, username: user.username, display_name: user.display_name || user.username, avatar_url: user.avatar_url || null, profile_color: user.profile_color || null },
         viewers: { avg: viewersAvg, peak_at: peakAt ? peakAt.t : null, curve: curve.map(p => [p.t, Number(p.v) || 0, Number(p.c) || 0]) },
-        chat: { messages: Number(chat.messages) || 0, chatters: Number(chat.chatters) || 0, top: topChatters.map(r => ({ username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url || null, profile_color: r.profile_color || null, n: Number(r.count) })), busiest_at: busiest && Number(busiest.c) > 0 ? busiest.t : null, busiest_n: busiest ? Number(busiest.c) : 0, sounds: Number(chat.sounds) || 0 },
+        chat: { messages: Number(chat.messages) || 0, chatters: Number(chat.chatters) || 0, top: topChatters.map(r => ({ user_id: personId(r.user_id), username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url || null, profile_color: r.profile_color || null, n: Number(r.count) })), busiest_at: busiest && Number(busiest.c) > 0 ? busiest.t : null, busiest_n: busiest ? Number(busiest.c) : 0, sounds: Number(chat.sounds) || 0 },
         takes,
         mic: [],   // the Arena's mic lines are gone; an open tab of the previous release still reads mic.length
-        love: { tips: Number(tips.n) || 0, tips_total: Number(tips.total) || 0, top_tipper: topTipper ? { username: topTipper.username, display_name: topTipper.display_name || topTipper.username, total: Number(topTipper.total) } : null, follows, followers_now: followersNow },
+        love: { tips: Number(tips.n) || 0, tips_total: Number(tips.total) || 0, top_tipper: topTipper ? { user_id: personId(topTipper.user_id), username: topTipper.username, display_name: topTipper.display_name || topTipper.username, total: Number(topTipper.total) } : null, follows, followers_now: followersNow },
         speech: { lines: speech.length, sample: speechSample },
         health,
         vod, clips,
     };
+    return await withoutErased(g);
+}
+
+// ── People named in a report ─────────────────────────────────
+// A report names its top chatters and its top tipper. Each entry keeps the person's Live user id (null: a guest or a
+// relayed name), so one who deletes their account is left out whenever the report is read (withoutErased), and
+// eraseUsers takes them out of the stored report (forgetPerson). An entry from before the ids were kept has no
+// user_id at all: it is named only while an account that still stands holds that handle and held it when the report
+// was made (an erased person's handle is freed, and may be someone else's by now). The erase matches such an entry by
+// every handle the person held, each only for the time they held it.
+const personId = (v) => { const n = Number(v); return v != null && Number.isSafeInteger(n) && n > 0 ? n : null; };
+/** An entry written before the ids were kept (no user_id key); one with `user_id: null` is a guest's. */
+const beforeIds = (e) => !Object.prototype.hasOwnProperty.call(e, 'user_id');
+const handleOf = (e) => (typeof e.username === 'string' && e.username.trim() ? e.username.trim().toLowerCase() : null);
+/** When the report was made (ms), or NaN. */
+const reportTime = (r, fallback) => { const t = parseTs(r && r.generated_at); return Number.isFinite(t) ? t : parseTs(fallback); };
+const reEscape = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** The people a report names: the entries of chat.top and love.top_tipper. */
+function namedPeople(r) {
+    const out = [];
+    for (const e of (r && r.chat && Array.isArray(r.chat.top) ? r.chat.top : [])) if (e && typeof e === 'object') out.push(e);
+    if (r && r.love && r.love.top_tipper && typeof r.love.top_tipper === 'object') out.push(r.love.top_tipper);
+    return out;
+}
+/**
+ * Take these entries out of the report, and their names out of its write-up (a chatter it led with, a name the AI
+ * used): each name becomes "a viewer". Mutates `r`; → whether anything changed.
+ */
+function dropPeople(r, gone) {
+    if (!r || !gone.length) return false;
+    const drop = new Set(gone);
+    if (r.chat && Array.isArray(r.chat.top)) r.chat.top = r.chat.top.filter((e) => !drop.has(e));
+    if (r.love && drop.has(r.love.top_tipper)) r.love.top_tipper = null;
+    const names = [...new Set(gone.flatMap((e) => [e.display_name, e.username]).filter((x) => typeof x === 'string' && x.trim().length >= 2).map((x) => x.trim()))]
+        .sort((a, b) => b.length - a.length);
+    if (names.length && r.write && typeof r.write === 'object') {
+        const re = new RegExp(`(^|[^\\p{L}\\p{N}_])(?:${names.map(reEscape).join('|')})(?![\\p{L}\\p{N}_])`, 'giu');
+        for (const k of ['headline', 'summary', 'moment']) {
+            if (typeof r.write[k] === 'string') r.write[k] = r.write[k].replace(re, (m, pre) => `${pre}a viewer`);
+        }
+    }
+    return true;
+}
+/**
+ * Leave out of these reports the named people whose account is deleted (users.deleted_at) or gone, and the entries
+ * from before the ids whose handle no standing account held when the report was made. A failed lookup leaves out
+ * every entry it was to check: it is not read as "nobody deleted". Guests (user_id null) stay. `lock`: inside a
+ * transaction, hold the people's rows (FOR SHARE) until it ends, so an erase either waits for the write or is seen by
+ * it. Mutates and returns `reports`.
+ */
+async function withoutErasedAll(reports, { lock = false } = {}) {
+    const list = (Array.isArray(reports) ? reports : []).filter((r) => r && typeof r === 'object');
+    const byId = [], byHandle = [];
+    for (const r of list) {
+        for (const e of namedPeople(r)) {
+            if (personId(e.user_id) != null) byId.push([r, e]);
+            else if (beforeIds(e)) byHandle.push([r, e]);
+        }
+    }
+    const gone = new Map();
+    const drop = (r, e) => { if (!gone.has(r)) gone.set(r, []); gone.get(r).push(e); };
+    if (byId.length) {
+        let standing;
+        try {
+            const ids = [...new Set(byId.map(([, e]) => personId(e.user_id)))];
+            standing = new Set((await db.all(`SELECT id FROM users WHERE id = ANY(?) AND deleted_at IS NULL${lock ? ' FOR SHARE' : ''}`, [ids]) || []).map((u) => Number(u.id)));
+        } catch { standing = new Set(); }
+        for (const [r, e] of byId) if (!standing.has(personId(e.user_id))) drop(r, e);
+    }
+    if (byHandle.length) {
+        let holders;
+        try {
+            const handles = [...new Set(byHandle.map(([, e]) => handleOf(e)).filter(Boolean))];
+            // Since when each standing holder has had the handle: its account's start, or the latest time it took the handle by a change of name.
+            holders = new Map((handles.length ? await db.all(`SELECT lower(u.username) AS handle, u.created_at,
+                    (SELECT MAX(h.changed_at) FROM username_history h WHERE h.user_id = u.id AND lower(h.new_username) = lower(u.username)) AS got_at
+                FROM users u WHERE lower(u.username) = ANY(?) AND u.deleted_at IS NULL`, [handles]) || [] : [])
+                .map((u) => [u.handle, Math.max(parseTs(u.created_at) || 0, parseTs(u.got_at) || 0)]));
+        } catch { holders = new Map(); }
+        for (const [r, e] of byHandle) {
+            const since = holders.get(handleOf(e));
+            const at = reportTime(r);
+            if (since == null || !Number.isFinite(at) || since > at) drop(r, e);
+        }
+    }
+    for (const [r, entries] of gone) dropPeople(r, entries);
+    return reports;
+}
+/** withoutErasedAll for one report → the report. */
+async function withoutErased(r, opts) {
+    await withoutErasedAll([r], opts);
+    return r;
+}
+/**
+ * A person being erased (account-data.js eraseUsers, before their row becomes a tombstone): their entries in this
+ * report, by user id, or, in an entry from before the ids, by a handle they held when the report was made. `handles`:
+ * [{ handle, from, to }] (ms; NaN = open); `username`: one handle held throughout. `madeAt`: the report row's
+ * created_at, when the report has no generated_at. Mutates `r`; → whether it changed.
+ */
+function forgetPerson(r, { userId, username = null, handles = [], madeAt = null }) {
+    const id = personId(userId);
+    const held = [...(Array.isArray(handles) ? handles : []), ...(typeof username === 'string' && username ? [{ handle: username, from: NaN, to: NaN }] : [])]
+        .filter((h) => h && typeof h.handle === 'string' && h.handle).map((h) => ({ ...h, handle: h.handle.toLowerCase() }));
+    const at = reportTime(r, madeAt);
+    const heldThen = (handle) => held.some((h) => h.handle === handle && (!Number.isFinite(at)
+        || ((!Number.isFinite(h.from) || at >= h.from) && (!Number.isFinite(h.to) || at < h.to))));
+    const gone = namedPeople(r).filter((e) => (id != null && personId(e.user_id) === id)
+        || (beforeIds(e) && handleOf(e) && heldThen(handleOf(e))));
+    return dropPeople(r, gone);
 }
 
 // ── The write-up ─────────────────────────────────────────────
@@ -296,8 +415,15 @@ async function buildRecap(streamId, { ai = true } = {}) {
     const usedAi = !!write;
     if (!write) write = templateWriteup(g);
     const recap = { ...g, write, ai: usedAi, generated_at: new Date().toISOString() };
-    await db.run(`INSERT INTO stream_recaps (stream_id, user_id, json, ai, created_at) VALUES (?, ?, ?, ?, ov_now())
+    // The people it names are checked again right before the write: one erased while the write-up was made (the AI
+    // call takes seconds) is not stored, since the channel list, the feed and chat read the stored headline as it is.
+    // Their rows are held until the write commits: an erase running now either waits for it and then finds the row,
+    // or erased first and is seen here.
+    await db.tx(async () => {
+        await withoutErased(recap, { lock: true });
+        await db.run(`INSERT INTO stream_recaps (stream_id, user_id, json, ai, created_at) VALUES (?, ?, ?, ?, ov_now())
             ON CONFLICT(stream_id) DO UPDATE SET json = excluded.json, ai = excluded.ai, created_at = ov_now()`, [reportId, g.streamer.id, JSON.stringify(recap), usedAi ? 1 : 0]);
+    });
     return recap;
 }
 
@@ -305,8 +431,34 @@ async function getRecap(streamId) {
     const id = await terminalId(streamId);
     const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [id]);
     if (!row) return null;
-    try { return JSON.parse(row.json); } catch { return null; }
+    let r;
+    try { r = JSON.parse(row.json); } catch { return null; }
+    return await withoutErased(r);
 }
+
+/**
+ * The stored report's clips Media lists as public now, for the report as it is served: a clip deleted, made private,
+ * link-only or people-only after the report was written is left out. One public clip list per part of the broadcast,
+ * matched by id; a part Media does not answer for leaves no clip it cannot vouch for.
+ */
+async function publicClipsNow(r) {
+    const stored = Array.isArray(r && r.clips) ? r.clips : [];
+    if (!stored.length || !r.stream || r.stream.id == null) return [];
+    try {
+        const { chain, complete } = await broadcastChain(r.stream.id);
+        if (!complete || !chain.length) return [];
+        const media = require('../media-client');
+        const outs = await Promise.all(chain.map((s) => media.listClips({ stream_id: Number(s.id), limit: 500 }, { timeoutMs: CLIP_CHECK_MS })));
+        const listed = new Set();
+        for (const out of outs) {
+            const rows = Array.isArray(out) ? out : (out && Array.isArray(out.clips) ? out.clips : null);
+            if (!rows) return [];
+            for (const c of rows) if (c && c.id != null && isPublic(c)) listed.add(String(c.id));
+        }
+        return stored.filter((c) => c && c.id != null && listed.has(String(c.id)));
+    } catch { return []; }
+}
+const CLIP_CHECK_MS = 5000;
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
@@ -371,8 +523,12 @@ const lookAt = (limit) => Math.min(60, limit * 4 + 12);
 
 /** Latest recaps for a channel (for the channel page / "more nights like this"), for the streamer: see everyoneOnly. */
 async function listRecaps(userId, limit = 6) {
-    return (await db.all('SELECT stream_id, json, ai, created_at FROM stream_recaps WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]) || []).map(r => {
-        try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
+    const rows = (await db.all('SELECT stream_id, json, ai, created_at FROM stream_recaps WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]) || [])
+        .map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
+    // The headline may name a top chatter or tipper: only people who still have an account (withoutErasedAll).
+    await withoutErasedAll(rows.map((x) => x.j));
+    return rows.map(({ r, j }) => {
+        try { return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
     }).filter(Boolean);
 }
 
@@ -381,7 +537,9 @@ async function listRecentRecaps(limit = 6, excludeUserId = null) {
     const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
         ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
-    return (await everyoneOnly(rows, limit)).map(r => { try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
+    const shown = (await everyoneOnly(rows, limit)).map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
+    await withoutErasedAll(shown.map((x) => x.j));
+    return shown.map(({ r, j }) => { try { return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
 }
 
 /** Streams that ended recently, ran long enough, and have no recap yet. */
@@ -434,6 +592,9 @@ async function announce(recap, tickState = null) {
     try {
         if (tickState && tickState.chatDown) return false;
         if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
+        // Anybody reads that chat: the headline names only people who still have an account, checked now (one
+        // erased while the audience was asked is not sent).
+        await withoutErased(recap);
         const delivery = require('../chat/chat-delivery');
         const g = recap.write.grade;
         const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
@@ -474,5 +635,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

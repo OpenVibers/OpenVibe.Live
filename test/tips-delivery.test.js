@@ -164,6 +164,56 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     assert.strictEqual(reached.key, 'tips:tint_r:chat_line:goal');
     assert.ok(events.some((e) => e.ev.type === 'alert' && e.ev.kind === 'goal'), 'the goal sound');
 
+    // A media request paid with a tip joins the queue at cost 0, requested by the supporter's own Live account.
+    await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (502, 'fan', 'Fan', 'x')").run();
+    const FAN = 'usr_01J0000000000000000000000F';
+    await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (502, 'network', '78', ?)").run(FAN);
+    const mq = require('../server/media/media-queue');
+    mq.broadcastQueueUpdate = async () => {};
+    mq.normalizeInput = async (url) => ({ canonical_url: url, embed_url: null, provider: 'video', title: 'clip', thumbnail_url: null, duration_seconds: 30, isLive: false });
+    const media = { ...job, effect: 'media_request', supporter: { name: 'Fan', subject: FAN }, interaction: { ...job.interaction, id: 'tint_m' }, media: { url: 'https://media.example/tip.mp4' } };
+    const m = await post(media, { key: 'tint_m:media_request' });
+    assert.strictEqual(m.status, 200, JSON.stringify(m.json));
+    const queued = await db.getMediaRequestById(m.json.ref.media_request_id);
+    assert.deepStrictEqual([queued.streamer_id, queued.user_id, queued.status, Number(queued.cost), queued.currency], [501, 502, 'pending', 0, 'free']);
+    assert.strictEqual((await post(media, { key: 'tint_m:media_request' })).json.ref.media_request_id, queued.id, 'a retry answers the same request');
+    // The same video again while it is queued: not queued twice, and the key is given back.
+    const again = await post({ ...media, interaction: { ...media.interaction, id: 'tint_m2' } }, { key: 'tint_m2:media_request' });
+    assert.strictEqual(again.status, 422);
+    assert.strictEqual(again.json.error, 'That media is already in the queue');
+    assert.strictEqual((await d.prepare("SELECT COUNT(*) AS n FROM media_requests WHERE canonical_url = 'https://media.example/tip.mp4'").get()).n, 1);
+    // A supporter with no Live account: nothing is queued, the answer says why.
+    const guest = await post({ ...media, supporter: { name: 'Guest' }, interaction: { ...media.interaction, id: 'tint_m3' }, media: { url: 'https://media.example/guest.mp4' } }, { key: 'tint_m3:media_request' });
+    assert.strictEqual(guest.status, 422);
+    assert.strictEqual((await d.prepare("SELECT COUNT(*) AS n FROM media_requests WHERE canonical_url = 'https://media.example/guest.mp4'").get()).n, 0);
+    // Tips names the supporter as a SubjectRef ({ type: 'user', id }, OpenVibe.Tips server/domain/effects.js): the same
+    // Live account requests it, and a tip's chat line is recorded as theirs in the tip history.
+    const ref = { type: 'user', id: FAN };
+    const byRef = await post({ ...media, supporter: { name: 'Fan', subject: ref }, interaction: { ...media.interaction, id: 'tint_m4' }, media: { url: 'https://media.example/ref.mp4' } }, { key: 'tint_m4:media_request' });
+    assert.strictEqual(byRef.status, 200, JSON.stringify(byRef.json));
+    assert.strictEqual((await db.getMediaRequestById(byRef.json.ref.media_request_id)).user_id, 502);
+    assert.strictEqual((await post({ ...job, supporter: { name: 'Fan', subject: ref }, interaction: { ...job.interaction, id: 'tint_fan' } }, { key: 'tint_fan:chat_line' })).status, 200);
+    assert.strictEqual((await d.prepare("SELECT from_user_id FROM channel_tips WHERE ref = 'tips:tint_fan:chat_line'").get()).from_user_id, 502);
+    // The channel's own media settings hold for a tip too: nothing is queued while requests are off, a live stream
+    // while live requests are off, or past the per-viewer limit.
+    const tipMedia = (id, url) => post({ ...media, supporter: { name: 'Fan', subject: ref }, interaction: { ...media.interaction, id }, media: { url } }, { key: `${id}:media_request` });
+    const queuedFor = async (url) => Number((await d.prepare('SELECT COUNT(*) AS n FROM media_requests WHERE canonical_url = ?').get(url)).n);
+    await mq.updateSettings(501, { enabled: 0 });
+    let off = await tipMedia('tint_off', 'https://media.example/off.mp4');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Media requests are disabled for this channel']);
+    assert.strictEqual(await queuedFor('https://media.example/off.mp4'), 0);
+    await mq.updateSettings(501, { enabled: 1, allow_live: 0 });
+    const plain = mq.normalizeInput;
+    mq.normalizeInput = async (url) => ({ ...(await plain(url)), isLive: true, duration_seconds: null });
+    off = await tipMedia('tint_live', 'https://media.example/live.m3u8');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Live stream requests are disabled for this channel']);
+    assert.strictEqual(await queuedFor('https://media.example/live.m3u8'), 0);
+    mq.normalizeInput = plain;
+    await mq.updateSettings(501, { max_per_user: 2 });   // the fan has two queued now
+    off = await tipMedia('tint_max', 'https://media.example/third.mp4');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'You already have 2 active request(s) in queue']);
+    assert.strictEqual(await queuedFor('https://media.example/third.mp4'), 0);
+
     // Unknown creator: permanent refusal.
     const u = await post({ ...job, creator: { type: 'user', id: 'usr_01J0000000000000000000000Y' } }, { key: 'tint_2:chat_line' });
     assert.strictEqual(u.status, 404);

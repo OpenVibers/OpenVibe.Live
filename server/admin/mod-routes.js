@@ -32,6 +32,7 @@ const express = require('express');
 const db = require('../db/database');
 const { requireAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
+const usernames = require('../auth/usernames');
 const delivery = require('../chat/chat-delivery');
 const chatReads = require('../chat/chat-reads');
 const ipUtils = require('./ip-utils');
@@ -216,6 +217,9 @@ router.post('/global-ban', permissions.requireGlobalMod, async (req, res) => {
     } catch (err) {
         console.error('[Mod] Global ban error:', err.message);
         res.status(500).json({ error: 'Failed to ban user' });
+    } finally {
+        // The banned account and its alts leave every warm channel page and the sitemap, even after a failure part way.
+        usernames.invalidateChannels();
     }
 });
 
@@ -228,6 +232,8 @@ router.post('/users/:id/ban', permissions.requireGlobalMod, async (req, res) => 
     } catch (err) {
         console.error('[Mod] User ban error:', err.message);
         res.status(500).json({ error: 'Failed to ban user' });
+    } finally {
+        usernames.invalidateChannels();
     }
 });
 
@@ -239,6 +245,7 @@ router.delete('/users/:id/ban', permissions.requireOwner, async (req, res) => {
         if (!targetUser) return res.status(404).json({ error: 'User not found' });
 
         await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [userId]);
+        usernames.invalidateChannels();
         await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
 
         await delivery.disconnect({ userId });
@@ -346,32 +353,61 @@ router.post('/stream-ban', async (req, res) => {
 });
 
 // ── Unban ────────────────────────────────────────────────────
+// performGlobalBan writes, beside each account row, one standalone address row on the same address, by the same
+// moderator, reasoned `<reason> (IP of <handle>)`. Lifting an account's site ban lifts every one of its account rows
+// and exactly those companions: another person banned by the same moderator with the same reason stays banned.
+// The handle is the one the account had then: Network may have renamed it since (username_history), or changed only
+// its case (syncUsername writes no history for that), so every handle it has had counts, compared without case.
+async function liftSiteAccountBans(userId) {
+    const rows = await db.all('SELECT id, ip_address, reason, banned_by FROM bans WHERE user_id = ? AND stream_id IS NULL FOR UPDATE', [userId]);
+    const ips = [...new Set(rows.map((r) => r.ip_address).filter(Boolean))];
+    let companions = [];
+    if (ips.length) {
+        const user = await db.get('SELECT username FROM users WHERE id = ?', [userId]);
+        const names = new Set(user ? [String(user.username).toLowerCase()] : []);
+        for (const h of await db.all('SELECT old_username, new_username FROM username_history WHERE user_id = ?', [userId])) {
+            for (const n of [h.old_username, h.new_username]) if (n) names.add(String(n).toLowerCase());
+        }
+        const actor = (v) => (v == null ? '' : String(v));
+        const isCompanion = (c, r) => {
+            if (c.ip_address !== r.ip_address || actor(c.banned_by) !== actor(r.banned_by)) return false;
+            const head = (r.reason || '') + ' (IP of ';
+            const reason = String(c.reason || '');
+            return reason.startsWith(head) && reason.endsWith(')') && names.has(reason.slice(head.length, -1).toLowerCase());
+        };
+        companions = (await db.all(`SELECT id, ip_address, reason, banned_by FROM bans
+                                    WHERE user_id IS NULL AND stream_id IS NULL AND ip_address = ANY(?::text[]) FOR UPDATE`, [ips]))
+            .filter((c) => rows.some((r) => isCompanion(c, r)));
+    }
+    await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [userId]);
+    await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
+    if (companions.length) await db.run('DELETE FROM bans WHERE id = ANY(?::bigint[])', [companions.map((c) => c.id)]);
+}
+
 router.delete('/ban/:id', async (req, res) => {
     try {
         const ban = await db.get('SELECT * FROM bans WHERE id = ?', [req.params.id]);
         if (!ban) return res.status(404).json({ error: 'Ban not found' });
 
-        // Permission check: global bans require global_mod+, stream bans require stream mod
+        // Permission check: a site-wide ban is lifted by the owner only (2026-11-13); a stream's own ban stays with its
+        // moderators.
         if (!ban.stream_id) {
-            // A site-wide ban is lifted by the owner only (2026-11-13); a stream's own ban stays with its moderators.
             if (!permissions.isOwner(req.user)) {
                 return res.status(403).json({ error: 'Only the owner can lift a site-wide ban' });
             }
-            // Clear is_banned flag if this was a global user ban
-            if (ban.user_id) {
-                await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [ban.user_id]);
-                // Remove ALL global bans for this user (user + IP entries)
-                await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [ban.user_id]);
-                await db.run('DELETE FROM bans WHERE ip_address IS NOT NULL AND banned_by = ? AND stream_id IS NULL AND reason ILIKE ?',
-                    [ban.banned_by, '%' + (ban.reason || '') + '%']);
-            }
-        } else {
-            if (!(await permissions.canModerateStream(req.user, ban.stream_id))) {
-                return res.status(403).json({ error: 'You cannot moderate this stream' });
-            }
+        } else if (!(await permissions.canModerateStream(req.user, ban.stream_id))) {
+            return res.status(403).json({ error: 'You cannot moderate this stream' });
         }
 
-        await db.run('DELETE FROM bans WHERE id = ?', [req.params.id]);
+        // One transaction: a failure part way leaves every row in place, so the same id can be lifted again.
+        await db.tx(async () => {
+            if (!ban.stream_id && ban.user_id) await liftSiteAccountBans(ban.user_id);
+            await db.run('DELETE FROM bans WHERE id = ?', [ban.id]);
+        });
+        if (!ban.stream_id) {
+            db.invalidateIpBanCache();
+            if (ban.user_id) usernames.invalidateChannels();
+        }
 
         await delivery.logModeration({
             scope_type: ban.stream_id ? 'stream' : 'site',
@@ -880,11 +916,17 @@ router.post('/ip/ban-all', permissions.requireGlobalMod, async (req, res) => {
             ? new Date(Date.now() + parseInt(duration_hours) * 3600000).toISOString()
             : null;
 
-        const bannedIds = await db.banAllAccountsOnIp(ip, {
-            reason: banReason,
-            bannedBy: req.user.id,
-            expires,
-        });
+        let bannedIds;
+        try {
+            bannedIds = await db.banAllAccountsOnIp(ip, {
+                reason: banReason,
+                bannedBy: req.user.id,
+                expires,
+            });
+        } finally {
+            // Every account the sweep banned leaves the warm channel pages and the sitemap.
+            usernames.invalidateChannels();
+        }
 
         // Disconnect all clients on this IP
         await delivery.disconnect({ ip });

@@ -18,7 +18,7 @@ for (const page of ['moments', 'content']) {
 }
 const features = JSON.parse(read('public/features.json'));
 const feeds = (features.features || features).feeds;
-assert.deepStrictEqual(feeds.js, ['/shared/kit-web.js', '/js/content-feed.js'], 'the feed loads the kit first');
+assert.deepStrictEqual(feeds.js, ['/shared/kit-web.js', '/js/card-preview-live.js', '/js/content-feed.js'], 'the feed loads the kit first');
 assert.ok(/window\.OpenVibeKitWeb\.enhance\(wrap\)/.test(read('public/js/content-feed.js')), 'and enhances its rail when the page opens');
 assert.ok(/\.cf-chips\.is-more-end \{ -webkit-mask-image: linear-gradient\(90deg, #000 calc\(100% - 32px\), transparent\)/.test(css), 'the edge fades where more is hidden');
 assert.ok(/\.cf-chips\.is-more-start\.is-more-end \{/.test(css), 'both edges in the middle');

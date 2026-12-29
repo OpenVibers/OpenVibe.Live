@@ -43,6 +43,7 @@ const MIN_SCORE = 3;            // a 1-2 is filler ("heading out for coffee", a 
 const PER_STREAM_TOPIC = 2;     // a stream keeps its best 2 takes on one topic (and 2 with no topic): more is play-by-play
 const ANNOUNCE_PER_HOUR = 3;
 const ANNOUNCE_WITHIN_H = 6;
+const ANNOUNCE_LATE_H = 24;   // made public after it was written (opened, below): news for a day
 
 let _calls = [];
 let _fails = new Map();          // stream id → { at: read_to_sec, n }
@@ -512,9 +513,9 @@ async function applyEpisode(streamId, ctx, out) {
 }
 
 /** A fresh episode (its stream ended within ANNOUNCE_WITHIN_H hours) goes to global chat, at most ANNOUNCE_PER_HOUR an hour. */
-async function announce(stream, user, title) {
+async function announce(stream, user, title, { withinH = ANNOUNCE_WITHIN_H } = {}) {
     const ended = toMs(stream.ended_at);
-    if (!ended || Date.now() - ended > ANNOUNCE_WITHIN_H * 3600_000) return false;
+    if (!ended || Date.now() - ended > withinH * 3600_000) return false;
     // Global chat is read by everyone, so only an episode everyone may read is announced. Its recording decides first
     // (server/rundown/visibility.js), and what Live last heard about it is not enough: the owner may have made the
     // recording private a moment ago, with Media's event still on its way. So a recording is asked of Media itself,
@@ -546,6 +547,23 @@ async function announce(stream, user, title) {
     const url = `${base}/rundown/e/${stream.id}`;
     await require('../chat/chat-delivery').message({ username: 'THE RUNDOWN', user_id: null, message: `📰 ${user.display_name || user.username}: “${title}” at ${url}`.slice(0, 480), message_type: 'system', key: `rundown:episode:${stream.id}`, metadata: { rundown_episode: stream.id, url, picture_url: `${base}/api/rundown/e/${stream.id}/picture` }, is_global: true });
     return true;
+}
+
+/**
+ * A stream's episode is everyone's now, and was not when it was written (its recording was made public: visibility.js, or
+ * its own setting on the Share sheet: sharing.js). Its takes were recorded as passed over on their topics' pages
+ * (saveTopicCoverage); they count as new ones now, so those pages are due as after any new take. The episode goes to
+ * global chat as a fresh one does, once ever (the message's key), while its stream ended within a day.
+ */
+async function opened(streamId) {
+    const id = Number(streamId);
+    const freed = await db.run(`DELETE FROM rundown_topic_summary_takes c USING rundown_segments s
+        WHERE c.take_id = s.id AND s.stream_id = ? AND s.status = 'live' AND NOT c.included`, [id]);
+    const episode = await db.get("SELECT title FROM rundown_episodes WHERE stream_id = ? AND status = 'live'", [id]);
+    const stream = episode && await db.get('SELECT * FROM streams WHERE id = ?', [id]);
+    const user = stream && !Number(stream.is_live) && await db.get('SELECT id, username, display_name FROM users WHERE id = ?', [stream.user_id]);
+    const announced = user ? await announce(stream, user, episode.title, { withinH: ANNOUNCE_LATE_H }) : false;
+    return { takes: (freed && freed.changes) || 0, announced };
 }
 
 // ── Topic pages ──────────────────────────────────────────────
@@ -893,4 +911,4 @@ function start() {
 }
 function stop() { if (typeof _job === 'function') _job(); _job = null; }
 
-module.exports = { start, stop, tick, candidates, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); _unanswered = new Map(); } } };
+module.exports = { start, stop, tick, opened, candidates, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); _unanswered = new Map(); } } };

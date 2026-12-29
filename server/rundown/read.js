@@ -62,12 +62,14 @@ const KEPT = (a) => `NOT EXISTS (SELECT 1 FROM arena_opt_outs ko WHERE ko.user_i
 
 /**
  * Who may see an item on a gathered page: the reader's own items, or items that are Everyone. "Everyone" means the
- * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first). An
+ * episode's own setting is Everyone, the recording is not stricter than that (the recording decides first), and the
+ * stream is no agent stream kept off Everyone (visibility.AGENT_OPEN_SQL, as the episode page asks agentAudience). An
  * episode with no share row yet (its registration failed) has its streamer's default audience
  * (visibility.DEFAULT_SQL), never Everyone by default. Either way only an item still KEPT: nobody, its streamer
  * included, sees what an opt-out or a staff hide took down.
  */
-const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, ${visibility.DEFAULT_SQL(`${alias}.user_id`)}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public')))`;
+const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, ${visibility.DEFAULT_SQL(`${alias}.user_id`)}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
+    AND ${visibility.AGENT_OPEN_SQL(`${alias}.stream_id`)})))`;
 const AUDIENCE_JOINS = (alias) => `LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${alias}.stream_id AS text)
     LEFT JOIN rundown_visibility v ON v.stream_id = ${alias}.stream_id`;
 
@@ -87,7 +89,8 @@ const TAKE_SHOWN = (a) => `${TAKE_OWN_SHOWN(a)}
 function TAKE_OWN_SHOWN(a) {
     return `${a}.status = 'live'
     AND ${KEPT(a)}
-    AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'`;
+    AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'
+    AND ${visibility.AGENT_OPEN_SQL(`${a}.stream_id`)}`;
 }
 
 /**
@@ -355,17 +358,42 @@ const SEGMENT_COLS = 's.id, s.stream_id, s.user_id, s.topic_id, s.start_sec, s.t
 const EPISODE_COLS = 'r.stream_id, r.user_id, r.title, r.logline, r.recap, r.chapters_json, r.vod_id, r.minutes, r.aired_at, (SELECT p.media_url FROM rundown_pictures p WHERE p.stream_id = r.stream_id AND p.media_url IS NOT NULL AND p.status <> \'refused\''
     + ' AND NOT EXISTS (SELECT 1 FROM streams st LEFT JOIN channels ch ON ch.user_id = st.user_id WHERE st.id = r.stream_id AND (COALESCE(st.is_nsfw, 0) <> 0 OR COALESCE(ch.force_nsfw, 0) <> 0))) AS picture_url';
 
+/**
+ * stream id → what it is talking about now, for a card everybody reads (the Rundown's on-air row, the home card's "Now:"):
+ * the title of its latest take everyone may see (TAKE_SHOWN) and the topic of its latest such take whose topic is live.
+ * An Only me episode, one staff hid, a hidden take or a hidden topic gives nothing here; a stream with none is left out.
+ */
+async function talkingNow(streamIds) {
+    const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    if (!ids.length) return new Map();
+    const rows = await db.all(`SELECT s.id AS stream_id,
+            (SELECT g.title FROM rundown_segments g WHERE g.stream_id = s.id AND ${TAKE_SHOWN('g')} ORDER BY g.start_sec DESC, g.id DESC LIMIT 1) AS talking_about,
+            tp.slug AS topic_slug, tp.title AS topic_title
+        FROM streams s LEFT JOIN LATERAL (SELECT t.slug, t.title FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id AND t.status = 'live'
+            WHERE g.stream_id = s.id AND ${TAKE_SHOWN('g')} ORDER BY g.start_sec DESC, g.id DESC LIMIT 1) tp ON true
+        WHERE s.id = ANY(?)`, [ids]);
+    const out = new Map();
+    for (const r of rows) {
+        if (!r.talking_about && !r.topic_title) continue;
+        out.set(Number(r.stream_id), { talking_about: r.talking_about || null, topic: r.topic_title ? { slug: r.topic_slug || null, title: r.topic_title } : null });
+    }
+    return out;
+}
+
 async function onAir() {
     const rows = await db.all(`SELECT s.id AS stream_id, s.user_id, s.title AS stream_title, s.is_nsfw, s.thumbnail_url,
-            COALESCE(c.force_nsfw, 0) AS channel_force_nsfw,
-            (SELECT g.title FROM rundown_segments g WHERE g.stream_id = s.id AND g.status = 'live' ORDER BY g.start_sec DESC LIMIT 1) AS talking_about,
-            (SELECT t.slug FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id WHERE g.stream_id = s.id AND g.status = 'live' ORDER BY g.start_sec DESC LIMIT 1) AS topic_slug,
-            (SELECT t.title FROM rundown_segments g JOIN rundown_topics t ON t.id = g.topic_id WHERE g.stream_id = s.id AND g.status = 'live' ORDER BY g.start_sec DESC LIMIT 1) AS topic_title
+            COALESCE(c.force_nsfw, 0) AS channel_force_nsfw
         FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id
         WHERE s.is_live = 1 AND ${db.listedSql('s')} AND s.user_id NOT IN (SELECT user_id FROM arena_opt_outs) ORDER BY s.viewer_count DESC NULLS LAST LIMIT 12`);
-    const ppl = await people(rows.map((r) => r.user_id));
-    const thumbs = await thumbnailsFor(rows.map((r) => ({ stream_id: r.stream_id, is_live: 1, is_nsfw: r.is_nsfw, channel_force_nsfw: r.channel_force_nsfw, thumbnail_url: r.thumbnail_url })));
-    return rows.map((r) => ({ stream_id: Number(r.stream_id), user: ppl.get(Number(r.user_id)) || null, stream_title: r.stream_title || null, thumbnail_url: thumbs.get(Number(r.stream_id)) || null, talking_about: r.talking_about || null, topic: r.topic_slug ? { slug: r.topic_slug, title: r.topic_title } : null })).filter((r) => r.user);
+    const [ppl, thumbs, now] = await Promise.all([
+        people(rows.map((r) => r.user_id)),
+        thumbnailsFor(rows.map((r) => ({ stream_id: r.stream_id, is_live: 1, is_nsfw: r.is_nsfw, channel_force_nsfw: r.channel_force_nsfw, thumbnail_url: r.thumbnail_url }))),
+        talkingNow(rows.map((r) => r.stream_id)),
+    ]);
+    return rows.map((r) => {
+        const n = now.get(Number(r.stream_id));
+        return { stream_id: Number(r.stream_id), user: ppl.get(Number(r.user_id)) || null, stream_title: r.stream_title || null, thumbnail_url: thumbs.get(Number(r.stream_id)) || null, talking_about: n ? n.talking_about : null, topic: n ? n.topic : null };
+    }).filter((r) => r.user);
 }
 
 /** Trending topics: only what everyone may see is counted. */
@@ -438,8 +466,11 @@ async function voices(days = 7) {
         FROM rundown_segments s ${AUDIENCE_JOINS('s')}
         WHERE s.status = 'live' AND s.said_at >= @since AND ${VISIBLE('s')} GROUP BY s.user_id ORDER BY MAX(s.said_at) DESC LIMIT 16`, { since: daysAgo(days), viewer: null });
     const ppl = await people(rows.map((r) => r.user_id));
+    // Their top topics are counted from the same takes: an Only me or staff-hidden episode adds none.
     const tops = rows.length ? await db.all(`SELECT s.user_id, t.slug, t.title, COUNT(*) AS n FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id
-        WHERE s.status = 'live' AND t.status = 'live' AND s.said_at >= @since AND s.user_id = ANY(@users) GROUP BY s.user_id, t.slug, t.title ORDER BY COUNT(*) DESC`, { since: daysAgo(days), users: rows.map((r) => Number(r.user_id)) }) : [];
+        ${AUDIENCE_JOINS('s')}
+        WHERE s.status = 'live' AND t.status = 'live' AND s.said_at >= @since AND s.user_id = ANY(@users) AND ${VISIBLE('s')}
+        GROUP BY s.user_id, t.slug, t.title ORDER BY COUNT(*) DESC`, { since: daysAgo(days), users: rows.map((r) => Number(r.user_id)), viewer: null }) : [];
     const byUser = new Map();
     for (const t of tops) { const l = byUser.get(Number(t.user_id)) || []; if (l.length < 3) l.push({ slug: t.slug, title: t.title }); byUser.set(Number(t.user_id), l); }
     return rows.map((r) => ({ user: ppl.get(Number(r.user_id)) || null, segments: Number(r.segments), topics: Number(r.topics), last_seen: r.last_seen, top_topics: byUser.get(Number(r.user_id)) || [] })).filter((v) => v.user);
@@ -539,8 +570,11 @@ async function topic(slug, { viewer = null } = {}) {
     if (!rows.length) return null;   // every take on it is non-public: the topic is not there for this reader
     const counts = await db.get(`SELECT COUNT(*) AS takes, COUNT(DISTINCT s.user_id) AS streamers FROM rundown_segments s ${AUDIENCE_JOINS('s')}
         WHERE s.topic_id = @topic AND s.status = 'live' AND ${VISIBLE('s')}`, { topic: t.id, viewer: v.userId });
-    const related = await db.all(`SELECT DISTINCT t2.slug, t2.title, t2.last_seen_at FROM rundown_segments s JOIN rundown_segments s2 ON s2.stream_id = s.stream_id AND s2.topic_id <> s.topic_id
-        JOIN rundown_topics t2 ON t2.id = s2.topic_id AND t2.status = 'live' WHERE s.topic_id = @topic ORDER BY t2.last_seen_at DESC LIMIT 8`, { topic: t.id });
+    // Related: topics that came up beside this one in an episode everyone may see, from a take everyone may see.
+    const related = await db.all(`SELECT DISTINCT t2.slug, t2.title, t2.last_seen_at FROM rundown_segments s ${AUDIENCE_JOINS('s')}
+        JOIN rundown_segments s2 ON s2.stream_id = s.stream_id AND s2.topic_id <> s.topic_id
+        JOIN rundown_topics t2 ON t2.id = s2.topic_id AND t2.status = 'live'
+        WHERE s.topic_id = @topic AND s.status = 'live' AND ${VISIBLE('s')} AND ${TAKE_SHOWN('s2')} ORDER BY t2.last_seen_at DESC LIMIT 8`, { topic: t.id, viewer: null });
     return { topic: { slug: t.slug, title: t.title, kind: t.kind, headline: t.headline || null, summary: t.summary || null, takes: Number(counts.takes), streamers: Number(counts.streamers), first_seen_at: t.first_seen_at, last_seen_at: t.last_seen_at },
         takes: await segmentsOut(rows, v.key), related: related.map((r) => ({ slug: r.slug, title: r.title })) };
 }
@@ -787,5 +821,5 @@ async function setOptOut(userId, out) {
 
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
-module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
+module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, talkingNow, audiencesFor, countedFor, viewRef, viewRefsFor, stillCounted, who, REACTIONS, KINDS, person,
     forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, TAKE_OWN_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };

@@ -141,6 +141,9 @@ the feed; until it exists (or when it is refused) the card has no picture rather
   that mentions a minor (a baby's cameo, a kid on the call) gets the stream's own frames and no AI art: nothing is drawn
   of a child (12-12; it was refused outright before, and six episodes had no picture). The prompt itself also forbids a real person's likeness, text/letters/logos,
   sexual content, minors, gore, drugs and firearms; it asks for symbolic, cartoonish objects rather than faces.
+  The words sent are the episode's words as they are when the job runs, never the copy queued with the row: a take or
+  topic staff took down, or a streamer kept out, is not in them. They are read again right before each ask; when they
+  changed meanwhile nothing is sent, and the next turn reads them again (not a try).
 - **One per episode.** `rundown_pictures` (migration `0042`) has the stream id as its key. The desk queues a row when
   it writes an episode; a second write never makes a second picture, and an episode deleted with its write-up takes
   its row with it.
@@ -213,7 +216,7 @@ Live's API, owner-only:
 |---|---|---|
 | GET | `/api/admin/rundown` | `settings`, this month's `spend` (`usd`, `cap_usd`, `remaining_usd`, `pictures`, and of `usd`: `measured_usd`, `open_usd`, `unmeasured_usd`) and the recent pictures with their status, cost and error |
 | PUT | `/api/admin/rundown/settings` | `{settings: {enabled, model, size, style, monthly_cap_usd}}`; validated before one configuration revision is written; an empty cap means no cap |
-| POST | `/api/admin/rundown/episodes/:streamId/remake` | "Remake this episode's picture": a fresh attempt (a refusal is re-judged), started at once in the background |
+| POST | `/api/admin/rundown/episodes/:streamId/remake` | "Remake this episode's picture": a fresh attempt (a refusal is re-judged), started at once in the background; 409 while the picture is being made |
 
 ## Who sees it
 
@@ -232,6 +235,7 @@ The pages that put many people's items together show Everyone items and nothing 
 
 - the front page and stream by stream, the topics index, topic pages, trending, who's been talking, the streamer list, and the "more from the streamer" on an episode page;
 - the counts ("789 takes", "4 streamers") count Everyone items only;
+- a session of an agent stream that is not public (or of an agent slot with no agent stream row) is not Everyone there, whatever its episode and recording say, as on its episode page (`visibility.AGENT_OPEN_SQL`; the day page and the topic pages ask it too); its streamer still sees it;
 - a topic whose takes are all non-public disappears from those pages, and its page answers 404;
 - a topic's page (headline and summary) is written from its Everyone takes only: a take of a non-public episode or recording, or of a streamer who keeps themself out, is never sent to AI for it (a topic with none left has no page);
 - **the after-show report follows the same setting** (`/recap/:streamId`, `server/recap/routes.js`): a list of reports shows Everyone ones plus the streamer's own, and `GET /api/recap/:streamId` answers 404 to a reader the episode is not shared with.
@@ -288,7 +292,7 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
 ## Pages
 
 - `/rundown`, the front page:
-  - the masthead (date, counts) and the "On air now" strip, showing who is live and what they are talking about;
+  - the masthead (date, counts) and the "On air now" strip, showing who is live and what they are talking about (their latest take everyone may see, and its topic; nothing from an Only me episode or one staff hid);
   - **Today's rundown:** one AI-written card from today's takes: a headline, the day in a few sentences and up to three highlights, each linking to the take it came from (rewritten at most every 30 minutes while new takes arrive);
   - **Top take:** the best take of the last day (else the week), its quote set large;
   - **Stream by stream:** each stream the desk wrote about, newest first, with its episode title and logline (or, live, a Live now tag) and its 3 best takes on a timeline: the moment's timestamp (▶ to the VOD), the topic, the headline, the quote (else what they talked about), the desk's quip and reactions. "Read the episode" opens the rest. 8 streams a page (`/api/rundown/streams?before=`);
@@ -325,8 +329,10 @@ Deleting). `null` means no card yet (too few takes, AI off, or the job has not r
 The older `summary` (sentences with citations) is owner-switch controlled by the owner-only site setting
 `ai_rundown_day_summary_enabled` (default off), is written from the day's public takes only (it is cached once for
 everyone), is cached per UTC day while every take it read is still public, refreshes at most hourly while that day is
-live and remains fixed after it ends. Days with fewer than three visible takes return `summary.status:
-"too_few_takes"`. Each generated sentence carries `take_ids`, each one of the (at most 30) takes the model read and `source_ids` lists; sentences without valid take citations or which fail
+live and remains fixed after it ends. An answer with no cited sentence, or a call that failed, is stored too and
+served as `summary.status: "unavailable"` for an hour, then asked again; requests at the same moment share one run.
+Only the first page (`offset` 0) carries `summary`; later pages answer `summary: null`. Days with fewer than three
+visible takes return `summary.status: "too_few_takes"`. Each generated sentence carries `take_ids`, each one of the (at most 30) takes the model read and `source_ids` lists; sentences without valid take citations or which fail
 the existing explicit-content check are omitted; each sentence also includes `channel_ids` for channel links. When
 `today` is ready the page draws that card in place of the sentences; the sentences remain as the fallback.
 

@@ -39,6 +39,10 @@ const SERVER_DRAWN = { 'features/home.css': [
     // With a ready batch the server draws the AI mark, the countdown and Pause (server/seo/pages.js _homeHero). Without
     // these, Pause painted as the browser's grey button until the full home.css came (12-22, the recheck of #1699).
     '.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-copy-pause:is(:hover, :focus-visible)',
+    // The Shipped card's kept place (12-23, Ask 23): empty until shipped.js fills it, hidden when the feed fails or has
+    // nothing. A run with the feed up sees neither, and without them a feed that failed before the full home.css came
+    // took the place away (1280 px: the stats rose 68 px, then fell back).
+    '.hero-latest:empty', '#page-home .hero .hero-latest:empty', '#page-home .hero .hero-latest[hidden]',
     // The server-drawn stat tiles' number and label box is display: contents at the measured widths, so it has no box to see.
     // The board's own rule must come too: it outranks the strip's 1024-1279 px flex row, which without it set the number
     // and label side by side until the full home.css stacked them (12-22, the review of #1802).
@@ -54,6 +58,9 @@ const SERVER_DRAWN = { 'features/home.css': [
     '.hero-apps',
     // Only the generated headline has it, and a run may see the authored one.
     '.hero-rotate',
+    // The headline's measuring copies (app-home.js _measureHeroCopy) are there for a moment between two frames: unstyled
+    // until the full home.css came, they sat in the flow and the room kept for the headline was measured wrong.
+    '.hero .hero-ruler',
     '#page-home .hero-stats.is-swapping',
     'html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home',
     'html[data-ov-contrast=more] #page-home',

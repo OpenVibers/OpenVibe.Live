@@ -166,7 +166,6 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 }
 .streamer-group-stream:hover { background: var(--bg-hover); }
 .streamer-group-stream-thumb-img { width: 100%; height: 100%; object-fit: cover; }
-.streamer-group-stream-thumb-placeholder { color: var(--text-muted); font-size: 1rem; }
 .sg-live { color: var(--danger-text, #ef4444); font-weight: 700; }
 .sg-live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #ef4444; margin-right: 2px; vertical-align: middle; animation: sg-pulse 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes sg-pulse { 50% { opacity: .35; } }
@@ -1792,6 +1791,14 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 #page-home .home-feed-glimpse .ovfd-card > .ovfd-media {
     width: 100%; min-height: 136px; margin: 0; border-radius: 12px;
 }
+/* Several streams as one picture: Shared keeps it low in the long feed; a tile here has the room for a whole one. */
+#page-home .home-feed-glimpse .ovfd-card > .ovfd-lives-hero { aspect-ratio: 16 / 9; }
+/* One column has no row to line up with: the room for a site's counter line stays only where there is one. */
+@media (max-width: 699px) { #page-home .home-feed-glimpse .ovfd-card > .ovfd-head:not(:has(.ovfd-line)) { min-height: 0; } }
+@media (min-width: 700px) {
+    /* A taller neighbour makes the row: the picture takes what is left, so no tile is half empty. */
+    #page-home .home-feed-glimpse .ovfd-card > .ovfd-media { flex: 1 0 auto; }
+}
 #page-home .home-feed-glimpse .ovfd-group.is-deals { gap: 5px; }
 #page-home .home-feed-glimpse .ovfd-group.is-deals:not(.is-coupons) {
     --home-fg-deal-tracks: repeat(var(--home-fg-deal-rows, 4), minmax(62px, 1fr));
@@ -2048,6 +2055,12 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero .hero-ghost { position: absolute; margin: 0; pointer-events: none; --hw: var(--text-primary); }
 .hero-ghost .hero-rotate { --hw: var(--accent-light); }
 #page-home .hero .hero-ghost .hero-activity[data-compact] { font-size: .68em; }
+/* The lines' measuring copies (app-home.js _measureHeroCopy): laid out in the line's own place, never seen, gone before the frame
+   is drawn. A tagline copy keeps the tagline's two free lines as its own height. */
+.hero .hero-ruler {
+    position: absolute; inset: 0 0 auto; display: block; height: 0; margin: 0; overflow: hidden;
+    visibility: hidden; pointer-events: none; contain: layout paint;
+}
 .hero-w {
     display: inline-block; padding: 0 .04em .16em; margin: 0 -.04em -.16em; will-change: transform, opacity, filter;
     color: transparent; -webkit-background-clip: text; background-clip: text; background-repeat: no-repeat;
@@ -2059,7 +2072,7 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 }
 /* A longer activity can now use the same 60-character budget as first paint.
    Keep the full wording without pushing Go live down on narrow screens. */
-#page-home .hero #hero-tagline-generated .hero-activity[data-compact] { font-size: .68em; }
+#page-home .hero #hero-tagline-generated .hero-activity[data-compact], #page-home .hero .hero-ruler .hero-activity[data-compact] { font-size: .68em; }
 .hero .hero-quip {
     width: 100%; margin: 0; font-size: inherit; font-weight: 500; line-height: 1.3;
     color: var(--text-primary); overflow-wrap: anywhere; text-wrap: balance;

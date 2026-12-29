@@ -183,6 +183,16 @@ function viewVia(row, isOwner, previous) {
     return row.visibility === 'unlisted' ? 'link' : 'share';
 }
 
+/**
+ * The person a view ticket is minted for. A guest's renewal continues its chain's person: the embed reads and renews a
+ * ticket minted for a person on the share with no cookies, and the sharing system is asked about that person
+ * (tickets.issueView), whose taking off then ends the whole chain (tickets.expireEndedShares). Otherwise the caller.
+ */
+async function viewSubject(req, isOwner, previous) {
+    if (!isOwner && previous && previous.via === 'share' && previous.subject) return previous.subject;
+    return req.viewer ? await auth.viewerSubject(req.viewer) : null;
+}
+
 // Who may clip a private or unlisted stream: its owner only (service.clipClosedTo; POST /api/vods/clips asks the same).
 const clipClosedTo = (row, viewer) => service.clipClosedTo(row, viewer);
 
@@ -377,7 +387,7 @@ router.get('/:id', auth.viewer, async (req, res) => {
         // and the same four-hour ceiling, never a fresh one.
         const view = (isOwner || row.visibility !== 'public')
             ? await tickets.issueView(row.managed_stream_id, {
-                subject: req.viewer ? await auth.viewerSubject(req.viewer) : null,
+                subject: await viewSubject(req, isOwner, presented),
                 via: viewVia(row, isOwner, presented),
                 renewsUntil: presented && !isOwner ? presented.renews_until : null,
                 stream: row,
@@ -935,7 +945,7 @@ router.post('/:id/view-ticket', auth.viewer, async (req, res) => {
             if (!allowed) return fail(res, 403, 'view_not_allowed', 'This stream is not shared with you');
         }
         const view = await tickets.issueView(row.managed_stream_id, {
-            subject: req.viewer ? await auth.viewerSubject(req.viewer) : null,
+            subject: await viewSubject(req, isOwner, previous),
             via: viewVia(row, isOwner, previous),
             renewsUntil: previous ? previous.renews_until : null,
             stream: row,
@@ -1072,7 +1082,11 @@ router.get('/:id/lines', auth.viewer, async (req, res) => {
         const row = await load(req, res);
         if (!row) return;
         if (!await watchable(req, row)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
-        const lines = await voice.linesAfter(row.managed_stream_id, req.query.after, 50);
+        // A page that has just opened asks without `after`: it gets the newest lines, so its caption starts now.
+        const after = req.query.after;
+        const lines = after === undefined || after === ''
+            ? await voice.newestLines(row.managed_stream_id, 50)
+            : await voice.linesAfter(row.managed_stream_id, after, 50);
         res.set('Cache-Control', 'no-store');
         res.json({ lines, voice: voice.voiceState(row) });
     } catch (err) {

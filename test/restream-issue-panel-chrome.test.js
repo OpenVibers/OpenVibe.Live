@@ -24,6 +24,9 @@ const workspace = read('js/broadcast-workspace.js');
 const editor = section(workspace, 'const _wsRestreamPlatforms', '// ── Per-platform OAuth')
     + section(workspace, 'function _wsRenderRestreamConnect', '/** Open the OAuth popup')
     + section(workspace, 'function _wsShowSlotRsRosterStatus(', 'function _wsCopyOverlayUrl()');
+// The studio's windows and their questions, and app.js's way into the browser's top layer.
+const windows = section(read('js/app.js'), 'function ovTopLayer(', '/**\n * Each open and each close')
+    + section(workspace, 'function _wsShowOverlay(', '/**\n * Keep a quality change made while live');
 const original = { id: 22, managed_stream_id: 2, platform: 'custom', name: 'Go Live destination', enabled: 1,
     server_url: 'rtmps://ingest.example.test/live', stream_key: '****1234', has_key: true };
 const different = { ...original, id: 11, managed_stream_id: 1, name: 'Studio destination' };
@@ -60,6 +63,7 @@ const retryAt = Date.now() + 45000;
 document.addEventListener('ov-restream-issue-action', (e) => actions.push(e.detail));
 const getActiveStreamState = () => ({ streamData: { managed_stream_id: currentSlot } });
 function canUseRobotStreamerRestream() { return false; }
+function _ovRaiseToasts() {}
 function updateRsRestreamSlotUI() {}
 function _glSyncRestreams() {}
 function toast(text, tone) { notices.push([text, tone]); }
@@ -105,6 +109,7 @@ async function api(url, opts) {
 }
 </script><script src="/issue.js"></script><script>
 ${panel}
+${windows}
 ${editor}
 _wsRestreamDests = [studio, studioPaused];
 _wsRenderRestreamList();
@@ -239,6 +244,8 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             })()`);
             const active = () => p.evaluate('document.activeElement.id');
             const escape = () => p.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+            // Escape with a change in the window asks first; these cases are about the window, so the answer is Discard.
+            const drop = async () => { await escape(); await p.evaluate("document.getElementById('bc-ws-confirm-discard')?.click()"); await h.eventually(async () => assert.equal(await p.evaluate("!!document.getElementById('ws-rs-save')"), false)); };
             const openRobot = () => p.evaluate(`_wsShowRestreamForm(); document.querySelector('[data-restream-platform=robotstreamer]').click()`);
             const status = () => p.evaluate("document.getElementById('ws-rs-rs-status').textContent");
             const rosterStatus = () => p.evaluate("document.getElementById('ws-rs-rs-roster-status').textContent");
@@ -300,7 +307,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             assert.equal(await p.evaluate(selected), '90');
             assert.equal(await p.evaluate("document.activeElement.value"), '90', 'late roster preserves the selected card focus');
             assert.equal(await p.evaluate("document.getElementById('ws-rs-rs-mirror-chat').checked"), false, 'late roster leaves a changed preference alone');
-            await escape();
+            await drop();
 
             for (const fixture of [{ robots: [] }, { down: true }]) {
                 await p.evaluate(`rosterFixture = ${JSON.stringify(fixture)}; _wsLoadRestreamDests(1)`);
@@ -359,7 +366,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
                             assert.equal(await status(), 'RobotStreamer is temporarily busy', label + ': a refused Save keeps its error');
                             assert.equal(await rosterStatus(), rosterLines[kind], label);
                             assert.equal(await p.evaluate("document.getElementById('ws-rs-save').disabled"), false, label);
-                            await escape();
+                            await drop();
                         } else {
                             await h.eventually(async () => assert.ok(await p.evaluate("!document.getElementById('ws-rs-save')")), label);
                             if (!rosterFirst) await releaseRoster(false);
@@ -369,6 +376,51 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
                     }
                 }
             }
+            // The owner, 12-27, on a phone: "I don't see a save button on this interface … it doesn't change when I close the interface, and
+            // there's no also close button". The site's bar lay over the title and the app bar over Save.
+            await p.evaluate(`['top', 'bottom'].forEach((side) => { const bar = document.createElement('div'); bar.className = 'fake-bar';
+                bar.style.cssText = 'position:fixed;left:0;right:0;height:64px;z-index:2147483000;background:#000;' + side + ':0'; document.body.append(bar); });
+                window.robotRow = '#bc-ws-restream-list [data-restreamid="rs"] button[title="Edit"]'; document.querySelector(robotRow).click();`);
+            const onTop = (id) => p.evaluate(`(() => { const el = document.getElementById('${id}'), r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); })()`);
+            const beside = () => p.evaluate("document.querySelector('.bc-restream-overlay').click()");
+            const question = () => p.evaluate("!!document.getElementById('bc-ws-confirm-discard')");
+            const windowOpen = () => p.evaluate("!!document.getElementById('ws-rs-save')");
+            assert.deepEqual([await onTop('ws-rs-save'), await onTop('ws-rs-close'), await onTop('ws-rs-title')], [true, true, true], 'the title, Close and Save lie above both bars');
+            assert.ok(await p.evaluate("(() => { const r = document.getElementById('ws-rs-close').getBoundingClientRect(); return r.width >= 44 && r.height >= 44; })()"), 'Close is a full tap target');
+            await beside();
+            assert.deepEqual([await windowOpen(), await question()], [false, false], 'nothing changed: it just closes');
+            const autoOff = () => p.evaluate("document.querySelector(robotRow).click(); document.getElementById('ws-rs-rs-enabled').checked || document.getElementById('ws-rs-rs-enabled').click(); document.getElementById('ws-rs-rs-enabled').click(); window.robotPuts = calls.filter(x => x.method === 'PUT').length;");
+            const puts = () => p.evaluate("calls.filter(x => x.method === 'PUT').slice(robotPuts).map(x => x.body.enabled)");
+            await autoOff(); await beside();
+            assert.deepEqual([await windowOpen(), await question()], [true, true], 'a change is not dropped without a word');
+            assert.equal(await onTop('bc-ws-confirm-save'), true, 'the question lies above the window');
+            assert.equal(await active(), 'bc-ws-confirm-save', 'the keyboard is in the question');
+            await escape();
+            assert.deepEqual([await windowOpen(), await question()], [true, false], 'Escape in the question goes back to the window');
+            await beside();
+            await p.evaluate("document.getElementById('bc-ws-confirm-discard').click()");
+            await h.eventually(async () => assert.equal(await windowOpen(), false));
+            assert.deepEqual(await puts(), [], 'Discard saves nothing');
+            await p.evaluate("document.querySelector(robotRow).click(); document.querySelector('[data-restream-platform=twitch]').click(); document.getElementById('ws-rs-close').click()");
+            assert.equal(await question(), true, 'another platform on a saved destination is a change');
+            await p.evaluate("document.getElementById('bc-ws-confirm-discard').click()");
+            await h.eventually(async () => assert.equal(await windowOpen(), false));
+            // Something it needs is empty: Save is not offered, for it would do nothing.
+            await p.evaluate(`${q(studioEdit)}.click(); document.getElementById('ws-rs-name').value = '';
+                document.getElementById('ws-rs-name').dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('ws-rs-close').click()`);
+            assert.deepEqual(await p.evaluate("Array.from(document.querySelectorAll('[id^=bc-ws-confirm-]'), b => b.textContent.trim())"), ['Keep editing', 'Discard']);
+            assert.equal(await active(), 'bc-ws-confirm-cancel');
+            await p.evaluate("document.getElementById('bc-ws-confirm-cancel').click()");
+            assert.equal(await windowOpen(), true, 'Keep editing goes back to the window');
+            await p.evaluate("document.getElementById('ws-rs-close').click(); document.getElementById('bc-ws-confirm-discard').click()");
+            await h.eventually(async () => assert.equal(await windowOpen(), false));
+            await autoOff(); await p.evaluate("document.getElementById('ws-rs-close').click()");
+            await h.eventually(async () => assert.equal(await question(), true));
+            await p.evaluate("document.getElementById('bc-ws-confirm-save').click()");
+            await h.eventually(async () => assert.equal(await windowOpen(), false));
+            assert.deepEqual(await puts(), [false], 'Save from the question turns auto-restream off');
+            assert.equal(await p.evaluate('notices.at(-1)[0]'), 'Saved: auto-restream to RobotStreamer is off for this slot');
+            await p.evaluate("document.querySelectorAll('.fake-bar').forEach(x => x.remove())");
             assert.equal(await p.evaluate("document.documentElement.scrollWidth"), width);
             assert.deepEqual(p.state.errors.filter((e) => e.source === 'exception'), []);
             await p.close();

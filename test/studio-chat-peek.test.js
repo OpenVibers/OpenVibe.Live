@@ -66,7 +66,7 @@ const tap = () => c.peek({ clientX: 112, clientY: 100 });
         window: { requestIdleCallback: true }, requestIdleCallback: fn => pages.push(fn),
         _fetchHistoryPayload: () => new Promise(resolve => { fetched = resolve; }),
         chatChannelUserId: 7, _chatHydrateGen: 0, _chatHydrateRoom: null, _chatHydrating: false,
-        _loadingHistory: false, _chatPinned: true,
+        _loadingHistory: false, _fcwGen: 0, _chatPinned: true,
         _watchChatPin() {}, renderChatStreamHops() {}, _chatCacheWrite() {},
         applyChatSettings() {}, scrollChatToBottom() {}, _fcwScrollToBottom() {},
     });

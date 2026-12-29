@@ -7,9 +7,12 @@
  * Also provides PlainRtpTransport-based consumers for extracting RTP
  * from the SFU — used by the restream manager to pipe WebRTC → FFmpeg → RTMP.
  */
+const crypto = require('crypto');
 const EventEmitter = require('events');
 const config = require('../config');
 const { subscribeInboundMediaPayload } = require('./rtp-trace');
+const mediaPlane = require('../media-plane/client');
+const { allocateRtpPair, holdRtpPair } = require('./rtp-ports');
 
 // Bound probing rather than tracing a padding-only producer for a whole broadcast. A persistent watch (late
 // track) may retry after a quiet interval; ordinary start waits close every probe as soon as they finish.
@@ -38,11 +41,14 @@ class WebRTCSFU extends EventEmitter {
         this._recorderTransportEpoch = new WeakMap();   // invalidate pre-disconnect RTP observations
         this._recorderProducerEpoch = new WeakMap();
         this._recorderEvidence = new WeakMap();
-        this.worker = null;
+        this.worker = null;   // where a new room goes: Live's own worker, or with LIVE_MEDIA_PLANE the plane when attached
+        this.local = null;    // Live's own worker under LIVE_MEDIA_PLANE: new streams go to it while no plane is attached
         this.ready = false;
+        this._planeState = { attached: false, since: Date.now(), reason: 'starting' };
     }
 
     async init() {
+        if (mediaPlane.enabled()) return this._attachPlane();
         if (!mediasoup) {
             console.warn('[WebRTC] Mediasoup not available, SFU disabled');
             return;
@@ -77,6 +83,427 @@ class WebRTCSFU extends EventEmitter {
     }
 
     /**
+     * LIVE_MEDIA_PLANE (docs/media-plane.md): the worker is the media plane's, in its own process. Its routers,
+     * transports, producers and consumers come back as rooms here, and the WHIP and WHEP sessions on them as sessions.
+     * A plane that is not there yet is asked again every 2 s; a lost connection is attached again.
+     */
+    async _attachPlane() {
+        if (this._closed) return;
+        let plane;
+        try { plane = new mediaPlane.Plane(); } catch (err) {
+            console.error(`[WebRTC] media plane: ${err.message}`);
+            return this._planeAway('no_secret');   // no secret comes without a restart: Live's own worker it is
+        }
+        try {
+            await plane.attach();
+        } catch (err) {
+            await this._planeAway(mediaPlane.awayReason(err));
+            setTimeout(() => this._attachPlane(), 2000).unref();
+            return;
+        }
+        plane.once('died', () => this._planeLost(plane));
+        this.worker = plane;
+        await this._adoptPlane(await plane.snapshot());
+        if (this.worker !== plane) return;   // it died meanwhile: _planeLost has said so and asks again
+        this.ready = true;
+        this._planeState = { attached: true, since: Date.now() };
+        const own = [...this.rooms.values()].filter((r) => r.local).length;
+        const drain = mediaPlane.draining() && await this._startLocal();
+        console.log(`[WebRTC] media plane attached (release ${plane.release || 'unknown'}, worker PID ${plane.pid}, ${this.rooms.size - own} room(s) carried on${own ? `, ${own} stay on Live's own worker until they end` : ''}); new streams go to ${drain ? 'Live\'s own worker (draining)' : 'the plane'}`);
+        this._retireLocal();
+    }
+
+    /**
+     * No plane attached (not running, refused, a version apart, or it died): new streams start on Live's own worker at
+     * once, on the upper half of the RTP range. One log line when the reason changes, not one per try.
+     */
+    async _planeAway(reason) {
+        if (this._closed) return;   // Live is shutting down: no worker is started for it
+        const was = this._planeState;
+        const went = was.attached || was.reason === 'starting';
+        if (went || was.reason !== reason) {
+            this._planeState = { attached: false, since: went ? Date.now() : was.since, reason };
+            // A plane that died is `lost` and then `not_running` while systemd starts it again: one line, not two.
+            if (went || was.reason !== 'lost') console.warn(`[WebRTC] media plane away (${reason}): new streams start on Live's own mediasoup worker${reason === 'no_secret' ? '' : '; asking the plane again every 2 s'}`);
+        }
+        const local = await this._startLocal();
+        if (local && !(this.worker && this.worker.attached)) { this.worker = local; this.ready = true; }
+    }
+
+    _startLocal() {
+        if (this.local || !mediasoup) return Promise.resolve(this.local);
+        if (!this._localStarting) {
+            const { min, max } = config.mediasoup.splitPorts().live;
+            this._localStarting = mediasoup.createWorker({ logLevel: 'warn', rtcMinPort: min, rtcMaxPort: max }).then((worker) => {
+                this.local = worker;
+                worker.on('died', () => this._localDied(worker));
+                console.log(`[WebRTC] Live's own mediasoup worker started (PID ${worker.pid}, RTP ${min}-${max})`);
+                return worker;
+            }, (err) => {
+                if (!this._localFailed) console.error(`[WebRTC] Live's own mediasoup worker did not start: ${err.message}`);
+                this._localFailed = true;
+                return null;
+            }).finally(() => { this._localStarting = null; });
+        }
+        return this._localStarting;
+    }
+
+    /**
+     * Live's own worker died under the switch: its rooms close as today's worker death closes them. Draining, the next
+     * new stream starts it again (getOrCreateRoom), so new streams never go back to the plane meanwhile.
+     */
+    _localDied(worker) {
+        if (this.local !== worker) return;
+        console.error('[WebRTC] Live\'s own mediasoup worker died');
+        this.local = null;
+        for (const [roomId, room] of [...this.rooms]) if (room.local) { try { this.closeRoom(roomId); } catch { /* closing */ } }
+        if (this.worker === worker) {
+            this.worker = null;
+            this.ready = false;
+            setTimeout(() => this._planeAway(this._planeState.reason || 'lost'), 2000).unref();
+        }
+    }
+
+    /** The plane is attached and Live's own worker holds no stream any more: it stops. */
+    _retireLocal() {
+        const w = this.local;
+        // A room still opening on it (a stream that began just before the attach) keeps it too: it is local once made.
+        if (!w || this._closed || this.worker === w || mediaPlane.draining() || this._localOpening
+            || [...this.rooms.values()].some((r) => r.local)) return;
+        this.local = null;
+        w.close();
+        console.log('[WebRTC] Live\'s own mediasoup worker stopped: every stream is on the media plane');
+    }
+
+    /**
+     * The plane died with streams on it. They carry on as after a restart of Live, onto Live's own worker: their WHIP
+     * and WHEP sessions are dropped (each stream stays live; its publisher comes back with a new offer), their pages are
+     * told the source is gone and the studio is asked to produce again, and nothing waits for the plane.
+     */
+    _planeLost(plane) {
+        if (this.worker === plane) { this.worker = null; this.ready = false; }
+        this._dropHeld();   // what the plane still holds is unknown until the next attach lists it
+        const lost = [];
+        for (const [roomId, room] of [...this.rooms]) {
+            if (room.local) continue;
+            this._forgetPlaneRoom(roomId, room);
+            lost.push(roomId);
+            for (const { producer } of room.producers.values()) this.emit('producer-removed', { roomId, producerId: producer.id, kind: producer.kind });
+        }
+        const away = this._planeAway('lost');
+        require('./whip-handler').dropPlaneSessions(lost).catch((err) => console.warn(`[WebRTC] media plane: sessions not dropped: ${err.message}`));
+        require('./whep-handler').dropPlaneSessions(lost);
+        away.then(() => this.emit('plane-lost', { roomIds: lost }));
+        setTimeout(() => this._attachPlane(), 500).unref();
+    }
+
+    /**
+     * A room on Live's own worker while the switch is on (it stays there until it ends). One that is not there yet is
+     * asked about too (a RobotStreamer relay starts at go-live, before the studio produces): draining, it will be.
+     */
+    onLocal(roomId) {
+        const room = roomId && this.rooms.get(roomId);
+        return room ? !!room.local : !!roomId && mediaPlane.enabled() && mediaPlane.draining();
+    }
+
+    /** For /api/ready: the switch, whether the plane is attached and since when (or why not), and the streams on each. */
+    mediaPlaneStatus() {
+        if (!mediaPlane.enabled()) return { switch: 'off', streams: { live: this.rooms.size } };
+        // Draining: before the plane is stopped, streams.plane is 0 (docs/media-plane.md, the way back).
+        const own = [...this.rooms.values()].filter((r) => r.local).length;
+        const { attached, since, reason } = this._planeState;
+        return { switch: mediaPlane.draining() ? 'drain' : 'on', attached, since: new Date(since).toISOString(), ...(attached ? {} : { reason }),
+            streams: { plane: this.rooms.size - own, live: own } };
+    }
+
+    /**
+     * Rooms from what the plane holds. WHIP and WHEP connections, the recorder's plain transports, the restreams'
+     * (with their FFmpeg), the site's player's and the browser studio's (held for their pages) and the RobotStreamer
+     * passthroughs outlive a Live; the rest closed with it.
+     */
+    async _adoptPlane(objects) {
+        for (const [roomId, room] of [...this.rooms]) if (!room.local) this._forgetPlaneRoom(roomId, room);   // Live's own rooms stay
+        this._dropHeld();
+        const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [], relays = [];
+        const captures = new Map(), captureRuns = [], stills = [];
+        for (const o of objects) {
+            if (o._t === 'relay') {
+                relays.push(o);   // its plain consumers are the relay's own in the plane, not in this list
+            } else if (o._t === 'process') {
+                (o.appData.capture ? captureRuns : processes).push(o);
+            } else if (o._t === 'router') {
+                if (!o.appData.roomId) { o.close(); continue; }
+                // The same stream on Live's own worker meanwhile: the one with a source keeps it.
+                const own = this.rooms.get(o.appData.roomId);
+                if (own && own.producers.size) { o.close(); continue; }
+                if (own) this.closeRoom(o.appData.roomId);
+                const room = this._newRoom(o);
+                this.rooms.set(o.appData.roomId, room);
+                byRouter.set(o.id, room);
+            } else if (o._t === 'transport') {
+                const room = byRouter.get(o._parent);
+                if (room && (o.appData.recording || o.appData.restream || o.appData.capture || o.appData.still)) {
+                    const carried = { ...(o.appData.recording || {}), mediaStartedAt: o.appData.mediaStartedAt || null,
+                        roomId: room.router.appData.roomId, transport: o, consumer: null };
+                    room.transports.set(`plain-${o.id}`, o);
+                    byTransport.set(o.id, { room, plain: carried });
+                    if (o.appData.recording) recordings.push(carried);
+                    else if (o.appData.restream) restreams.set(o.id, carried);
+                    else if (o.appData.capture) captures.set(o.id, carried);
+                    else stills.push(carried);
+                    continue;
+                }
+                if (room && o.appData.broadcast) {
+                    const peerId = this._holdForClaim(room, o);
+                    byTransport.set(o.id, { room, peerId, held: this._held.get(o.id) });
+                    continue;
+                }
+                if (!room || !(o.appData.whip || o.appData.whep)) { o.close(); continue; }
+                room.transports.set(`${o.appData.peerId}-${o.id}`, o);
+                byTransport.set(o.id, { room, peerId: o.appData.peerId });
+            } else {
+                const at = byTransport.get(o._parent);
+                if (!at) continue;
+                if (at.plain) {
+                    if (o._t !== 'consumer' || at.plain.consumer) { o.close(); continue; }
+                    at.plain.consumer = o;
+                    at.plain.info = this._trackPlainConsumer(at.room, at.plain.roomId, at.plain.transport, o,
+                        { keyframeEverySec: at.plain.keyframeEverySec });
+                    continue;
+                }
+                const list = o._t === 'producer' ? at.room.producers : at.room.consumers;
+                list.set(o.id, { [o._t]: o, peerId: at.peerId, transportId: o._parent });
+                if (o._t === 'producer' && at.held) at.held.producers.push(o);
+                o.on('transportclose', () => list.delete(o.id));
+                if (o._t === 'consumer') o.on('producerclose', () => list.delete(o.id));
+            }
+        }
+        for (const still of stills) this._keepStill(still);
+        for (const [roomId, room] of this.rooms) {
+            if (!room.local && !room.transports.size) { room.router.close(); this.rooms.delete(roomId); }
+        }
+        require('../ai/stream-audio').adoptPlaneCaptures(captureRuns, captures);
+        const onPlane = new Map([...this.rooms].filter(([, r]) => !r.local));
+        await require('./whip-handler').adoptPlaneSessions(onPlane);
+        require('./whep-handler').adoptPlaneSessions(onPlane);
+        await require('./recorder').adoptPlaneRecordings(recordings);
+        await require('./restream-manager').adoptPlaneRestreams(processes, restreams);
+        await require('../integrations/rs-passthrough-relay').adoptPlaneRelays(relays);
+    }
+
+    /**
+     * The site's player and the browser studio (/ws/broadcast) on a media plane that knows them (`can: ['broadcast']`):
+     * a transport made for one carries `appData.broadcast` (who it is for, and the hash of a random key given to that
+     * page alone). → { appData, key }, or null with the switch off or on an older plane (then nothing is tagged).
+     */
+    holdTag(role, roomId) {
+        if (!mediaPlane.enabled() || !this.worker || !Array.isArray(this.worker.can) || !this.worker.can.includes('broadcast') || this.onLocal(roomId)) return null;
+        const key = crypto.randomBytes(24).toString('base64url');
+        return { key, appData: { broadcast: { role, keyHash: crypto.createHash('sha256').update(key).digest('hex') } } };
+    }
+
+    /**
+     * At the attach: a tagged /ws/broadcast transport waits for its page under a peer id of its own. Unclaimed in
+     * LIVE_MEDIA_PLANE_CLAIM_MS, or gone in the plane meanwhile, it is let go with all that was kept for it (_releaseHeld).
+     */
+    _holdForClaim(room, transport) {
+        const peerId = `${transport.appData.broadcast.role === 'studio' ? 'sfu-' : ''}held-${transport.id}`;
+        room.transports.set(`${peerId}-${transport.id}`, transport);
+        const limitMs = Math.max(1, Number(process.env.LIVE_MEDIA_PLANE_CLAIM_MS) || 30000);
+        const held = { room, roomId: room.router.appData.roomId, transport, peerId, producers: [], limitMs };
+        held.timer = setTimeout(() => this._releaseHeld(held), limitMs);
+        if (held.timer.unref) held.timer.unref();
+        // A held transport the plane closes on its own (its DTLS died during the restart): let go of it now, not later.
+        if (transport.observer) transport.observer.once('close', () => this._releaseHeld(held));
+        this._held.set(transport.id, held);
+        return peerId;
+    }
+
+    /**
+     * A held transport nobody took back: it closes, and so does everything kept for it here. Its producers and
+     * consumers leave the room (a studio's viewers learn the source is gone: broadcast-server 'producer-removed'), and
+     * a room left with no transport closes its router, as at the attach.
+     */
+    _releaseHeld(held) {
+        if (!this._held || this._held.get(held.transport.id) !== held) return;   // taken back, or a later attach
+        clearTimeout(held.timer);
+        this._held.delete(held.transport.id);
+        const { room, roomId, transport, peerId } = held;
+        const key = `${peerId}-${transport.id}`;
+        if (room.transports.get(key) === transport) room.transports.delete(key);
+        if (!transport.closed) {
+            console.log(`[WebRTC] media plane: ${transport.appData.broadcast.role} transport ${transport.id} not taken back in ${held.limitMs} ms, closed`);
+            transport.close();
+        }
+        for (const list of [room.producers, room.consumers]) {
+            for (const [id, entry] of list) if (entry.transportId === transport.id) list.delete(id);
+        }
+        for (const p of held.producers) this.emit('producer-removed', { roomId, producerId: p.id, kind: p.kind });
+        if (this.rooms.get(roomId) === room && !room.transports.size) {
+            room.router.close();
+            this.rooms.delete(roomId);
+            console.log(`[WebRTC] media plane: room ${roomId} closed (nothing left in it after the restart)`);
+        }
+    }
+
+    _dropHeld() {
+        for (const { timer } of (this._held || new Map()).values()) clearTimeout(timer);
+        this._held = new Map();
+    }
+
+    /**
+     * The page that made a held transport takes it back after its socket reconnects: the same room, the same role and
+     * its key (never the id alone). It moves to the page's new peer id, with its producers or consumers.
+     * → { transport, producers, consumers }, or null (not held, already taken, closed, or not this page's).
+     */
+    claimTransport(roomId, transportId, key, role, peerId) {
+        const held = this._held && this._held.get(String(transportId || ''));
+        const tag = held && held.transport.appData.broadcast;
+        if (!held || held.roomId !== roomId || held.transport.closed || !tag || tag.role !== role || typeof key !== 'string' || !key) return null;
+        const want = Buffer.from(String(tag.keyHash || ''), 'hex');
+        const got = crypto.createHash('sha256').update(key).digest();
+        if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) return null;
+        clearTimeout(held.timer);
+        this._held.delete(held.transport.id);
+        const { room, transport } = held;
+        room.transports.delete(`${held.peerId}-${transport.id}`);
+        room.transports.set(`${peerId}-${transport.id}`, transport);
+        const on = (list) => [...list.values()].filter((e) => e.transportId === transport.id);
+        for (const e of [...on(room.producers), ...on(room.consumers)]) e.peerId = peerId;
+        // The next Live finds it under this page's peer id (a second restart).
+        if (typeof transport.tag === 'function') transport.tag({ peerId }).catch(() => { /* the plane went: nothing to carry on */ });
+        this._watchClaimed(room, roomId, transport, peerId);
+        return { transport, producers: on(room.producers).map((e) => e.producer), consumers: on(room.consumers).map((e) => e.consumer) };
+    }
+
+    /** What createTransport and consume watch on a transport they made, for one taken back. */
+    _watchClaimed(room, roomId, transport, peerId) {
+        transport.on('dtlsstatechange', (state) => { if (state === 'closed' || state === 'failed') transport.close(); });
+        if (peerId.startsWith('sfu-')) {
+            for (const entry of room.producers.values()) {
+                if (entry.transportId !== transport.id) continue;
+                entry.producer.on('transportclose', () => this.emit('producer-removed', { roomId, producerId: entry.producer.id, kind: entry.producer.kind }));
+            }
+            transport.on('icestatechange', (iceState) => {
+                if (iceState === 'connected' || iceState === 'completed') this.emit('sfu-ice-connected', { roomId, peerId, transportId: transport.id });
+                else if (iceState === 'disconnected' || iceState === 'failed') this.emit('sfu-ice-down', { roomId, peerId, transportId: transport.id, iceState });
+            });
+            return;
+        }
+        for (const entry of room.consumers.values()) {
+            if (entry.transportId !== transport.id) continue;
+            entry.consumer.on('producerclose', () => this.emit('consumer-closed', { roomId, consumerId: entry.consumer.id, peerId: entry.peerId, kind: entry.consumer.kind, reason: 'producerclose' }));
+        }
+    }
+
+    /** The media plane is attached and says it carries `what` (`can` in its hello). Off, or Live's own worker: false. */
+    planeCan(what, roomId) {
+        const w = this.worker;
+        return !!(mediaPlane.enabled() && w && w.attached && Array.isArray(w.can) && w.can.includes(what)) && !this.onLocal(roomId);
+    }
+
+    /**
+     * Thumbnails and AI frames on a media plane that says `stills` (docs/media-plane.md, step 5): one paused plain video
+     * consumer per stream, tagged `appData.still`, which each grab borrows in turn and the next Live takes back, instead
+     * of one more consumer per grab. → { info (as createPlainConsumer's), rtpPort, rtcpPort, start(), release(ok) }, or
+     * null (switch off, an older plane, no room: the caller makes its own consumer, as today). start() resumes it (a
+     * video consumer that resumes asks for a keyframe); release() pauses it again, and closes it after a failed grab.
+     */
+    async borrowStill(roomId, producerId) {
+        const room = this.rooms.get(roomId);
+        if (!room || !producerId || !this.planeCan('stills', roomId)) return null;
+        let done;
+        const mine = new Promise((resolve) => { done = resolve; });
+        const before = room.stillTurn || Promise.resolve();
+        room.stillTurn = before.then(() => mine);
+        await before;
+        const guard = setTimeout(() => done(), 30000);   // a grab that never says it is done
+        if (guard.unref) guard.unref();
+        let still = room.still;
+        try {
+            if (still && (still.consumer.closed || still.transport.closed || still.consumer.producerId !== producerId)) {
+                this.closePlainConsumer(roomId, still.transport.id);
+                if (room.still === still) room.still = null;   // gone now, not once its transport's close is heard
+                still = null;
+            }
+            if (!still) {
+                const { rtpPort, rtcpPort } = await allocateRtpPair(27100);
+                const info = await this.createPlainConsumer(roomId, producerId, '127.0.0.1', rtpPort, rtcpPort,
+                    { paused: true, appData: { still: { rtpPort, rtcpPort } } });
+                const transport = room.transports.get(`plain-${info.transportId}`);
+                still = this._keepStill({ roomId, transport, consumer: room.consumers.get(info.consumerId)?.consumer, info });
+                if (!still) throw new Error(`room ${roomId} closed while its still was made`);
+            }
+        } catch (err) { clearTimeout(guard); done(); throw err; }
+        let out = false;
+        const { consumer, transport } = still;
+        return {
+            info: still.info, rtpPort: still.rtpPort, rtcpPort: still.rtcpPort,
+            start: async () => {
+                if (out) return;
+                out = true;
+                await this.setPlainConsumerPaused(roomId, transport.id, false);
+                // As a fresh consumer's ladder (_trackPlainConsumer): the resume's keyframe may come before ffmpeg listens.
+                for (const ms of [500, 1500, 3000]) {
+                    const t = setTimeout(() => { if (out && !consumer.closed && !consumer.paused) consumer.requestKeyFrame().catch(() => {}); }, ms);
+                    if (t.unref) t.unref();
+                }
+            },
+            release: async (ok) => {
+                out = false;
+                clearTimeout(guard);
+                try {
+                    if (!ok) this.closePlainConsumer(roomId, transport.id);
+                    else if (!consumer.closed) await consumer.pause();
+                } catch { /* gone: the next grab makes another */ }
+                done();
+            },
+        };
+    }
+
+    /**
+     * A plane room this Live lets go of without closing anything there (the plane died, or an attach lists what it holds
+     * now). Its still's port pair is given back here: the stand-ins of a lost connection never hear their close, so the
+     * pair stayed held for the life of this Live, and each plane that died took one more of the stills' 150 pairs.
+     * At an attach the still the plane still holds is taken back and held again (_keepStill).
+     */
+    _forgetPlaneRoom(roomId, room) {
+        if (this.rooms.get(roomId) === room) this.rooms.delete(roomId);
+        const still = room.still;
+        room.still = null;
+        if (still && still.rtpPort) holdRtpPair(still.rtpPort, false);
+    }
+
+    /** A still consumer, made or taken back from the plane: kept in its room, its port pair held while it lives. */
+    _keepStill({ roomId, transport, consumer, info }) {
+        const room = this.rooms.get(roomId);
+        const other = room && room.still && room.still.transport !== transport && !room.still.transport.closed && !room.still.consumer.closed;
+        if (!room || !consumer || transport.closed || other) {
+            this.closePlainConsumer(roomId, transport.id);   // nothing reads it, or the room has its still already
+            return null;
+        }
+        // One before it whose close is not heard yet (its consumer went first): closed now, the fresh one is the room's.
+        if (room.still && room.still.transport !== transport) this.closePlainConsumer(roomId, room.still.transport.id);
+        const { rtpPort, rtcpPort } = transport.appData.still;
+        const still = room.still = { transport, consumer, info, rtpPort, rtcpPort };
+        holdRtpPair(rtpPort, true);
+        transport.observer.once('close', () => { if (room.still === still) room.still = null; holdRtpPair(rtpPort, false); });
+        if (!consumer.paused) consumer.pause().catch(() => {});   // the Live before stopped in the middle of a grab
+        return still;
+    }
+
+    _newRoom(router) {
+        return {
+            router,
+            producers: new Map(),
+            consumers: new Map(),
+            transports: new Map(),
+            plainRecordingTimers: new Map(),
+            plainRecordingTransportConsumers: new Map(),
+        };
+    }
+
+    /**
      * Create or get a room for a stream
      */
     async getOrCreateRoom(roomId) {
@@ -92,22 +519,26 @@ class WebRTCSFU extends EventEmitter {
         if (!this._roomsOpening) this._roomsOpening = new Map();
         if (this._roomsOpening.has(roomId)) return this._roomsOpening.get(roomId);
         const opening = (async () => {
-            const router = await this.worker.createRouter({
-                mediaCodecs: config.mediasoup.mediaCodecs,
-            });
+            // Draining (LIVE_MEDIA_PLANE=drain): a new stream goes to Live's own worker even with the plane attached,
+            // started again if it died; the plane only when it cannot start.
+            const worker = (mediaPlane.draining() && (this.local || await this._startLocal())) || this.worker;
+            const own = !!worker && worker === this.local;
+            if (own) this._localOpening = (this._localOpening || 0) + 1;   // _retireLocal waits for it
+            try {
+                const router = await worker.createRouter({
+                    mediaCodecs: config.mediasoup.mediaCodecs,
+                    appData: { roomId },   // a media plane names the room to the next Live (docs/media-plane.md)
+                });
 
-            const room = {
-                router,
-                producers: new Map(),
-                consumers: new Map(),
-                transports: new Map(),
-                plainRecordingTimers: new Map(),
-                plainRecordingTransportConsumers: new Map(),
-            };
+                const room = this._newRoom(router);
+                if (own) room.local = true;   // made on Live's own worker: it stays there until it ends
 
-            this.rooms.set(roomId, room);
-            console.log(`[WebRTC] Room created: ${roomId}`);
-            return room;
+                this.rooms.set(roomId, room);
+                console.log(`[WebRTC] Room created: ${roomId}`);
+                return room;
+            } finally {
+                if (own) { this._localOpening--; this._retireLocal(); }
+            }
         })();
         this._roomsOpening.set(roomId, opening);
         try { return await opening; } finally { this._roomsOpening.delete(roomId); }
@@ -141,6 +572,8 @@ class WebRTCSFU extends EventEmitter {
             // video within the first second instead of climbing from 1 Mbps. It still adapts
             // down under real congestion; this only raises the initial ceiling.
             initialAvailableOutgoingBitrate: 3000000,
+            // Who it is for: a media plane hands it back to the next Live with this (WHIP and WHEP add their session).
+            appData: { peerId, ...(options.appData || {}) },
         };
 
         // Allow callers (e.g. WHIP ingest) to override transport settings.
@@ -390,8 +823,9 @@ class WebRTCSFU extends EventEmitter {
      * @param {string} remoteIp - Where to send RTP (FFmpeg listen address)
      * @param {number} remoteRtpPort - FFmpeg RTP listen port
      * @param {number} remoteRtcpPort - FFmpeg RTCP listen port
-     * @param {{ keyframeEverySec?: number, paused?: boolean }} [opts] - keyframeEverySec: keep asking the source for a keyframe this often
-     *   (a recording: see RECORDING_KEYFRAME_SEC in recorder.js)
+     * @param {{ keyframeEverySec?: number, paused?: boolean, appData?: object }} [opts] - keyframeEverySec: keep asking the source for a keyframe this often
+     *   (a recording: see RECORDING_KEYFRAME_SEC in recorder.js); appData: the transport's tag, which a media plane hands
+     *   to the next Live (the recorder's `recording`, docs/media-plane.md)
      * @returns {{ transportId, consumerId, kind, rtpParameters, payloadType, ssrc, clockRate }}
      */
     async createPlainConsumer(roomId, producerId, remoteIp, remoteRtpPort, remoteRtcpPort, opts = {}) {
@@ -411,6 +845,7 @@ class WebRTCSFU extends EventEmitter {
                 listenIp: { ip: '127.0.0.1' },
                 rtcpMux: false,
                 comedia: false,
+                ...(opts.appData ? { appData: { peerId: '__restream__', ...opts.appData } } : {}),
             });
         } catch (err) {
             console.error(`[WebRTC] createPlainTransport failed in room ${roomId} ` +
@@ -432,7 +867,11 @@ class WebRTCSFU extends EventEmitter {
             throw err;
         }
 
-        // Track for cleanup
+        return this._trackPlainConsumer(room, roomId, transport, consumer, opts);
+    }
+
+    /** A plain consumer and its transport, kept in the room with their cleanup and keyframe timers (made, or carried on by a media plane). */
+    _trackPlainConsumer(room, roomId, transport, consumer, opts = {}) {
         const key = `plain-${transport.id}`;
         room.transports.set(key, transport);
         room.consumers.set(consumer.id, { consumer, peerId: '__restream__' });
@@ -516,6 +955,12 @@ class WebRTCSFU extends EventEmitter {
             rtcpFeedback: codec?.rtcpFeedback || [],
             headerExtensions: consumer.rtpParameters.headerExtensions || [],
         };
+    }
+
+    /** Write down on a plain transport what the next Live needs to carry it on (a media plane's tag; nothing in-process). */
+    async tagPlainTransport(roomId, transportId, appData) {
+        const transport = this.rooms.get(roomId)?.transports.get(`plain-${transportId}`);
+        if (transport && typeof transport.tag === 'function') await transport.tag(appData);
     }
 
     /** Pause the old RTP output before any prepared replacement can send to Media. */
@@ -712,6 +1157,21 @@ class WebRTCSFU extends EventEmitter {
         const entry = evidence && room?.producers.get(candidate.id);
         return !!entry && entry.producer === evidence.producer && !entry.producer.closed &&
             !this._recorderTransportDead(room.transports.get(`${entry.peerId}-${entry.transportId}`));
+    }
+
+    /**
+     * A recording's source that a media plane carried through Live's restart (recorder.adoptPlaneRecordings): the plane
+     * was sending its RTP to Media all along, so it gets the evidence a fresh payload would give, bound to the producer
+     * and transport as they are now. A transport that is not up gets none.
+     */
+    adoptSourceEvidence(roomId, candidate) {
+        const room = this.rooms.get(roomId);
+        const entry = candidate && room?.producers.get(candidate.id);
+        const transport = entry && room.transports.get(`${entry.peerId}-${entry.transportId}`);
+        if (!entry || entry.producer.closed || entry.producer.paused || !this._recorderTransportUp(transport)) return false;
+        this._recorderEvidence.set(candidate, { producer: entry.producer, transport,
+            epoch: this._recorderTransportEpoch.get(transport), producerEpoch: this._recorderProducerEpoch.get(entry.producer) });
+        return true;
     }
 
     /** A selection remains usable only while this exact producer and its observed transport epoch are healthy. */
@@ -978,12 +1438,25 @@ class WebRTCSFU extends EventEmitter {
         room.router.close();
         this.rooms.delete(roomId);
         console.log(`[WebRTC] Room closed: ${roomId}`);
+        if (room.local) this._retireLocal();
     }
 
     /**
      * Close all rooms
      */
     closeAll() {
+        // A media plane keeps every connection for the next Live: let go of it, close nothing there.
+        if (mediaPlane.enabled()) {
+            this._closed = true;
+            // Rooms on Live's own worker end with Live, as with the switch off.
+            for (const [roomId, room] of [...this.rooms]) if (room.local) this.closeRoom(roomId);
+            if (this.local) { this.local.close(); this.local = null; }
+            if (this.worker instanceof mediaPlane.Plane) this.worker.close();
+            this.worker = null;
+            this.rooms.clear();
+            this.ready = false;
+            return;
+        }
         for (const roomId of this.rooms.keys()) {
             this.closeRoom(roomId);
         }

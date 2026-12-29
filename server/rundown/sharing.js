@@ -128,13 +128,18 @@ function watchShareWrite(req, res) {
     if (!req || !res || req.method === 'GET' || req.method === 'HEAD') return false;
     let path;
     try { path = new URL(req.url, 'http://share.local').pathname; } catch { return false; }
-    const m = /^\/api\/v1\/([^/]+)\/[^/]+\/share(?:\/|$)/.exec(path);
+    const m = /^\/api\/v1\/([^/]+)\/([^/]+)\/share(?:\/|$)/.exec(path);
     if (!m) return false;
     let kind;
     try { kind = decodeURIComponent(m[1]); } catch { return false; }   // the router refuses it too: nothing changed
     if (kind !== KIND) return false;
     let done = false;
-    const drop = () => { if (!done) { done = true; forgetRenderedPages(); } };
+    // Everyone's from this write on: the desk takes it up as it does a recording made public (desk.opened).
+    const id = /^\d{1,12}$/.test(m[2]) ? Number(m[2]) : null;
+    const audienceNow = () => require('./visibility').effective(id).then((e) => e.audience, () => null);
+    const was = id ? audienceNow() : null;
+    const taken = async () => { if (id && res.statusCode < 300 && await was !== 'public' && await audienceNow() === 'public') await require('./desk').opened(id); };
+    const drop = () => { if (!done) { done = true; forgetRenderedPages(); taken().catch((e) => console.warn(`[Rundown] episode ${id} is public now, but it was not taken up:`, e.message)); } };
     res.once('finish', drop);
     res.once('close', drop);
     return true;

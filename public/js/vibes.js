@@ -113,7 +113,8 @@ async function _initSubscribe() {
         await window.ovVibes.ready();
         window.ovVibes.learn(bal && bal.scale);
     }
-    html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes: ${_usd(price)} a month${rate ? ` (${vibesText(inVibes)} Vibes)` : ''}</button>`;   // the button names what it takes: closed, no other line does
+    const count = rate && window.ovVibes.known ? ` (${vibesText(inVibes)} Vibes)` : '';   // no scale known, no count: 500 units are never "500 Vibes" beside a wallet's 5.00
+    html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes: ${_usd(price)} a month${count}</button>`;   // the button names what it takes: closed, no other line does
     // Non-card methods can't be re-charged by the processor, so renewal draws from the
     // Vibes balance — this toggle covers the Vibes and PowerChat buttons.
     html += `<label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.85rem;cursor:pointer">

@@ -58,9 +58,8 @@ class OpenCoins {
     async awardWatch(userId, streamId) {
         if (!userId || !streamId) return null;
 
-        // Update watch time
-        await db.upsertWatchTime(userId, streamId);
-        const wt = await db.getWatchTime(userId, streamId);
+        // Count this minute: nothing when the last one was counted under a minute ago or the stream is not live.
+        const wt = await db.upsertWatchTime(userId, streamId);
         if (!wt) return null;
 
         // Channel points are per-streamer — resolve the streamer + their earn config.

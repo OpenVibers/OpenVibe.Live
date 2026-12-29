@@ -45,6 +45,14 @@ function drawWarm(cfg) {
     assert.ok(ranks.indexOf('chat') < ranks.indexOf('community'), 'the warm Frame ranks Chat first');
 }
 
+/** The options a second init() leaves, merged as openvibe-shared's init() merges them (4.556.0, withDefaults): a key
+ *  passed as undefined keeps the value it had, so only null (or a value) replaces it. */
+function initMerge(had, given) {
+    const out = { ...had };
+    for (const [k, v] of Object.entries(given || {})) if (v !== undefined) out[k] = v;
+    return out;
+}
+
 /** footer-live.js run as the browser runs it, against a footer that records each init(). */
 function boot({ drawn, pathname = '/' }) {
     const inits = [], later = [];
@@ -88,8 +96,8 @@ function boot({ drawn, pathname = '/' }) {
     b.flush();
     assert.strictEqual(b.inits.length, 2, 'the first route change to another page draws the footer again');
     const next = b.inits[1];
-    assert.ok('_frame' in next && next._frame === undefined, 'the route change lets the cached Frame rank the sites');
-    const ranks = order(drawWarm({ ...first, ...next }));
+    assert.ok('_frame' in next && next._frame === null, 'the route change lets the cached Frame rank the sites');
+    const ranks = order(drawWarm(initMerge(first, next)));
     assert.ok(ranks.indexOf('chat') < ranks.indexOf('community'), 'from the next page on, the Frame\'s ranking shows');
 
     b.history.pushState({}, '', '/content');

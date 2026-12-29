@@ -238,8 +238,9 @@ async function run() {
             assert.deepEqual(stat(recovered, 'chatMessages'), ['', '0']);
             assert.deepEqual(stat(recovered, 'weeklyActive'), ['', '123']);
             // app-home.js keeps these as the last confirmed counts when the first hero answer reports a Chat outage.
+            // The icon is drawn in the first paint (document-response.js finishHtml), so the <i> holds its svg.
             for (const [key, n] of [['chatMessages', 0], ['weeklyActive', 123]]) {
-                assert.match(recovered, new RegExp(`data-stat="${key}"><i [^>]*></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${n}" style="line-height:1.25em">`),
+                assert.match(recovered, new RegExp(`data-stat="${key}"><i [^>]*>(?:<svg [^>]*>[^]*?</svg>)?</i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${n}">`),
                     `the server-drawn board carries the confirmed ${key} count`);
             }
         }
