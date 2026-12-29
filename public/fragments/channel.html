@@ -196,6 +196,7 @@
                                 <div class="ch-more-menu">
                                     <a class="ch-more-item ch-watch-alert" id="ch-watch-offline" href="https://openvibe.watch/" target="_blank" rel="noopener" hidden><i class="fa-solid fa-bell" aria-hidden="true"></i>Get an alert</a>
                                     <button class="ch-more-item" type="button" data-ch-action="stats" id="ch-menu-stats" hidden><i class="fa-solid fa-gauge-high" aria-hidden="true"></i>Stream stats</button>
+                                    <button class="ch-more-item" type="button" id="ch-menu-robot" aria-controls="ch-bot-container" hidden><i class="fa-solid fa-robot" aria-hidden="true"></i><span></span></button>
                                     <button class="ch-more-item" type="button" data-ch-action="copy"><i class="fa-solid fa-link" aria-hidden="true"></i>Copy channel link</button>
                                     <a class="ch-more-item" id="ch-report" href="mailto:Contact@OpenVibe.Network"><i class="fa-solid fa-flag" aria-hidden="true"></i>Report</a>
                                     <button class="ch-more-item" id="btn-cam" type="button" style="display:none"><i class="fa-solid fa-camera" aria-hidden="true"></i>Take a still</button>
@@ -246,7 +247,7 @@
                     </div>
                     <div class="chat-users-panel"></div>
                     <div class="ch-goal-widget" id="ch-goal-widget" style="display:none"></div>
-                    <div class="chat-messages" id="chat-messages" role="region" aria-label="Chat messages" tabindex="0"></div>
+                    <div class="chat-messages chat-rows" id="chat-messages" role="region" aria-label="Chat messages" tabindex="0"></div>
                     <div class="chat-input-area">
                         <!-- Emote Picker -->
                         <div id="emote-picker" class="emote-picker" style="display:none">
@@ -371,7 +372,7 @@
                 </div>
                 <div class="chat-users-panel"></div>
                 <div class="ch-goal-widget" id="ch-goal-widget-offline" style="display:none"></div>
-                <div class="chat-messages" id="offline-chat-messages"></div>
+                <div class="chat-messages chat-rows" id="offline-chat-messages"></div>
                 <div class="chat-input-area">
                     <!-- Emote Picker -->
                     <div id="oc-emote-picker" class="emote-picker" style="display:none">

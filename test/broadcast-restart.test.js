@@ -151,6 +151,7 @@ function scoped(fixtures, body) {
     const opened = scoped({
         console: { log() {}, warn() {} }, _goLiveMarkOnce() {}, _bcHealthObserve() {}, _bcHealthReconnect() {},
         _bcObserveEvents() {}, _sfuProduceStates: new Map(), _cleanupSfuProduce() {}, _ensureSfuBroadcastReady() {},
+        _sfuTakeBackOnReconnect: () => false,   // no media plane here: nothing to take back (media-plane-restart.test.js)
         broadcastState: { activeStreamId: 5 }, updateBroadcastStatus: (s) => statuses.push(s),
     }, `${extract(bc, '_bcSignalingOpened')}\nreturn _bcSignalingOpened;`);
     const socketA = { name: 'old' }, socketB = { name: 'new' };
@@ -164,8 +165,9 @@ function scoped(fixtures, body) {
 
     // Delayed frames from the replaced socket are ignored; the current socket's welcome ends the update ladder.
     const statuses2 = [];
+    const pressed = new Set([5]);   // Resume was tapped (docs/broadcasting.md, one page holds a stream)
     const handle = scoped({
-        getStreamState: () => live, broadcastState: { activeStreamId: 5 }, window: {},
+        getStreamState: () => live, broadcastState: { activeStreamId: 5 }, window: {}, _bcPressedFor: pressed,
         updateBroadcastStatus: (s) => statuses2.push(s), console: { log() {}, warn() {} },
     }, `${extract(bc, '_bcServerRestarting')}\n${extract(bc, 'handleSignalingMessage')}\nreturn handleSignalingMessage;`);
     await handle(5, { type: 'server-restarting', reconnectInMs: 2000 }, socketA);
@@ -173,12 +175,14 @@ function scoped(fixtures, body) {
     assert.strictEqual(live._serverRestartReconnectMs, 500);
     await handle(5, { type: 'welcome', captions: false }, socketA);
     assert.strictEqual(live._serverRestartAt, 1234, 'stale welcome did not clear the active update');
+    assert.strictEqual(pressed.has(5), true, 'nor the press');
     await handle(5, { type: 'server-restarting', reconnectInMs: 800 }, socketB);
     assert.ok(live._serverRestartAt > 1234 && live._serverRestartReconnectMs === 800, 'current restart frame changes the schedule');
     assert.strictEqual(statuses2.at(-1), 'checking');
     await handle(5, { type: 'welcome', captions: false }, socketB);
     assert.strictEqual(live._serverRestartAt, 0, 'authenticated welcome ends the fast ladder');
     assert.strictEqual(live._serverRestartReconnectMs, 0);
+    assert.strictEqual(pressed.has(5), false, 'the welcome ends a press: a later reconnect of this page is an automatic one');
 
     // Wiring checks for the socket handlers and the welcome rule.
     assert.match(bc, /ws\.onopen = \(\) => \{ _bcSignalingOpened\(ss, ws, streamId\); \};/, 'onopen goes through the socket-identity guard');

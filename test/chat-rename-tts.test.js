@@ -20,7 +20,7 @@ const tab = vm.createContext({
     currentUser: { id: 15, username: 'oldname', display_name: 'OldName' },
     chatSettings: { ttsHearWatching: true, ttsHearOwn: false },
     chatSlurPolicy: {}, CHAT_SELF_DELETE_MINUTES: 5,
-    _friendlyNoteNewcomer: noop, _syncOwnTtsLeadership: noop, _updateTranslateHint: noop,
+    _friendlyNoteNewcomer: noop, _syncOwnTtsLeadership: noop, _chatComposerNamesYou: noop, _updateTranslateHint: noop,
     addRichSystemMessage: (text) => notice.push(text), esc: (s) => s,
     applyChannelEmoteScale: noop, syncSettingsPanelUI: noop, addSystemMessage: noop,
     addChatMessage: noop, _isViewingOwnBroadcastChat: () => false, _isOwnChannelChat: () => false,

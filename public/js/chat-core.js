@@ -64,6 +64,7 @@ const CHAT_SETTINGS_DEFAULTS = {
     // Behavior
     showDeletedMessages: false,   // Show <deleted> instead of hiding
     showSystemMessages: true,     // Join/part/system messages
+    showHeldMessages: true,       // Admins: lines hidden from viewers stand in your own chat too, in red
     showStreamEvents: true,       // Broadcast timeline cards (device/orientation/source/reconnect)
     chatTermChips: true,          // OpenVibe site names and features as light chips in live chat
     mentionHighlight: true,       // Highlight messages containing your @name

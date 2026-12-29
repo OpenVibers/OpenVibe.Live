@@ -228,11 +228,13 @@ const unavailable = (r, after) => {
         await assert.rejects(actualRelay._rtcSfuUrl(relaySession), (err) => err.code === 'robotstreamer.capacity' && err.retryAfter === 60);
         actualRelay._sourceLiveOverride = async () => true;
         Object.assign(relaySession, { stopped: false, restarts: 0 });
-        await actualRelay._scheduleRestart(relaySession, 'fixture capacity', 60000);
+        // Main's #2128 review: only the stream's own session restarts, so the fixture session is the stream's.
+        actualRelay.sessions.set(relaySession.streamId, relaySession);
+        await actualRelay._scheduleRestart(relaySession, 'fixture capacity', { wait: 60000 });
         try {
             assert.equal(relaySession.nextRestartAt, now + 60000);
             assert.equal(relaySession.restarts, 0, 'only a real restart attempt counts, not a capacity wait');
-        } finally { clearTimeout(relaySession.restartTimer); }
+        } finally { clearTimeout(relaySession.restartTimer); relaySession.restartTimer = null; actualRelay.sessions.delete(relaySession.streamId); }
     }
     assert.equal((await call('POST', '/restream/start', { stream_id: 92 })).status, 200, 'a saved chat endpoint can start at capacity');
     assert.equal((await call('POST', '/restream/start', { stream_id: 92 })).status, 200, 'a repeated Start uses the existing bridge');

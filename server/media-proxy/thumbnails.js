@@ -160,7 +160,9 @@ router.get('/generate/clip/:id', _generateRedirect('clip'));
 async function pictureAccess(req, streamId) {
     const s = await db.getStreamPictureGate(streamId);
     if (!s) return null;
-    if (db.picturePublic(s)) return 'public';
+    // A stream whose recording was deleted keeps no picture for strangers either (the owner, 12-28).
+    const deleted = !!s.replay_removed_at && Number(s.is_live) !== 1;
+    if (db.picturePublic(s) && !deleted) return 'public';
     // Signed in only when it matters: optionalAuth reads the request and always calls next().
     if (!req.user) await new Promise((resolve) => optionalAuth(req, {}, resolve));
     const u = req.user;
@@ -245,7 +247,7 @@ router.get('/:filename', async (req, res) => {
         const id = Number(first[1]);
         const file = liveThumbs.firstThumbPath(id);
         if (fs.existsSync(file)) {
-            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(file).size, 'Cache-Control': cache('public, max-age=86400') });
+            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(file).size, 'Cache-Control': cache('public, max-age=600') });   // 10 minutes: it goes when the recording is deleted
             return pipeline(fs.createReadStream(file), res, () => {});
         }
         res.set('Cache-Control', cache('no-cache'));

@@ -99,6 +99,37 @@ const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
     assert.ok(!JSON.stringify(relay.status(stream.id)).includes('t-1'), 'token not in status');
     relay.stop(stream.id);
 
+    // 9. A relay the media plane ran ended with the plane (`lost`, docs/media-plane.md): it starts again at once, on Live's
+    //    own worker, where it waits for its source (a studio is back in under 1 s). One that ended by itself keeps the back-off.
+    {
+        const EventEmitter = require('events');
+        await relay.start(stream, integration);
+        await tick();
+        const s9 = relay.sessions.get(stream.id);
+        clearTimeout(s9.restartTimer); s9.restartTimer = null; s9.restarts = 0;
+        const launch = relay._launch, launched = [];
+        relay._launch = () => launched.push(Date.now());
+        try {
+            const withPlane = Object.assign(new EventEmitter(), { lost: true });
+            relay._watchRemote(s9, withPlane);
+            const t = Date.now();
+            withPlane.emit('exit');
+            await tick(50);
+            assert.strictEqual(launched.length, 1, 'a relay that ended with the plane starts again at once');
+            assert.ok(launched[0] - t < 50, `within ${launched[0] - t} ms, not after the 3 s back-off`);
+            assert.ok(/media plane went away/.test(s9.lastRestartReason), s9.lastRestartReason);
+            const byItself = new EventEmitter();
+            relay._watchRemote(s9, byItself);
+            byItself.emit('exit');
+            await tick(50);
+            assert.strictEqual(launched.length, 1, 'one that ended by itself waits its back-off');
+            assert.ok(s9.nextRestartAt - Date.now() > 1000, 'the back-off is armed');
+        } finally {
+            relay._launch = launch;
+            relay.stop(stream.id);
+        }
+    }
+
     delete relay._sourceLiveOverride;
     console.log = quiet;
     console.log('rs-passthrough lifecycle: all checks passed');

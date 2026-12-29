@@ -273,6 +273,11 @@ async function senderGone(session, now = Date.now()) {
         const stats = transport && typeof transport.getStats === 'function' ? await transport.getStats() : null;
         if (stats && stats[0] && Number.isFinite(Number(stats[0].bytesReceived))) bytes = Number(stats[0].bytesReceived);
     } catch { /* closing, or a worker that is restarting */ }
+    // No media plane attached: nothing can be read, and nothing arrives here either (it ends at the next attach).
+    if (bytes === null && webrtcSFU.worker === null && require('../media-plane/client').enabled()) {
+        if (!session.receivedAt) session.receivedAt = now;
+        return now - session.receivedAt >= _WHIP_GONE_MS;
+    }
     if (bytes === null || bytes !== session.receivedBytes) {
         session.receivedBytes = bytes;
         session.receivedAt = now;
@@ -1168,7 +1173,7 @@ async function runWhipOffer(req, res, { stream, userId, agent = null, ticket = n
             // Disable ICE consent timeout for WHIP ingest — OBS/libdatachannel
             // WHIP clients do not respond to RFC 7675 consent freshness checks,
             // causing mediasoup to mark ICE as disconnected after 30 s (the default).
-            transportInfo = await webrtcSFU.createTransport(roomId, peerId, { iceConsentTimeout: 0 });
+            transportInfo = await webrtcSFU.createTransport(roomId, peerId, { iceConsentTimeout: 0, appData: { whip: planeRecord(session) } });
         } catch (err) {
             console.warn('[WHIP] Transport creation failed for stream', streamId, err.message);
             await cleanupSession(resourceId);
@@ -1280,76 +1285,7 @@ async function runWhipOffer(req, res, { stream, userId, agent = null, ticket = n
         }
         logWhipStage('answer_generation', streamId, { producers: session.producerIds.length });
 
-        transport.on('dtlsstatechange', async (state) => {
-            console.log(`[WHIP] stream=${streamId} session=${resourceId} transport=${transportInfo.id} DTLS: ${state}`);
-            if (state === 'closed' || state === 'failed') {
-                if (_iceGraceTimer) { clearTimeout(_iceGraceTimer); _iceGraceTimer = null; }
-                await cleanupSession(resourceId);
-            }
-        });
-
-        // ICE state monitoring — clean up stale WHIP sessions when ingest connectivity is lost.
-        // ICE 'disconnected' is transient (network blip); 'failed' is permanent.
-        // Grace timeout gives ICE restart 15 s to recover before tearing down producers.
-        let _iceGraceTimer = null;
-        transport.on('icestatechange', async (state) => {
-            console.log(`[WHIP] stream=${streamId} session=${resourceId} transport=${transportInfo.id} ICE: ${state}`);
-            if (state === 'failed') {
-                if (_iceGraceTimer) { clearTimeout(_iceGraceTimer); _iceGraceTimer = null; }
-                console.warn(`[WHIP] ICE failed for stream ${streamId} (session ${resourceId}) — cleaning up`);
-                await cleanupSession(resourceId);
-            } else if (state === 'disconnected') {
-                if (!_iceGraceTimer) {
-                    console.warn(`[WHIP] ICE disconnected for stream ${streamId} (session ${resourceId}) — starting 15 s grace timer`);
-                    _iceGraceTimer = setTimeout(async () => {
-                        _iceGraceTimer = null;
-                        if (!sessions.has(resourceId)) return; // already cleaned up by DTLS or DELETE
-                        console.warn(`[WHIP] ICE grace expired for stream ${streamId} (session ${resourceId}) — removing stale session`);
-                        await cleanupSession(resourceId);
-                    }, 15000);
-                }
-            } else if (state === 'connected' || state === 'completed') {
-                if (_iceGraceTimer) {
-                    clearTimeout(_iceGraceTimer);
-                    _iceGraceTimer = null;
-                    console.log(`[WHIP] ICE recovered to '${state}' for stream ${streamId} (session ${resourceId}) — grace timer canceled`);
-                }
-                if (!session.iceReady) {
-                    session.iceReady = true;
-                    await touchWhipHeartbeat(streamId, 'whip_ice_connected');
-                    ensureWhipHeartbeatTimer(session);
-                    webrtcSFU.emit('whip-ice-connected', { streamId, roomId, resourceId });
-                    console.log(`[WHIP] ICE connected for stream ${streamId} — notifying broadcast server`);
-
-                    // Media is flowing — start the RS integration (chat mirror +
-                    // native video publish) and ALL enabled restream destinations.
-                    // WHIP broadcasters have no browser session to start these
-                    // manually, so an enabled destination means "run it when live".
-                    const liveStream = await db.getStreamById(streamId);
-                    if (liveStream?.is_live) {
-                        if (robotStreamerService) {
-                            // We're in the WHIP ICE-connected handler → this is a browserless
-                            // WHIP ingest. Tell RS to publish natively regardless of the
-                            // stored streaming_method (which can be stale/misconfigured).
-                            robotStreamerService.startForStream(liveStream, { ingest: 'whip' }).catch((err) => {
-                                console.warn(`[WHIP] RS start failed for stream ${streamId}:`, err.message);
-                            });
-                        }
-                        try {
-                            const restreamManager = require('./restream-manager');
-                            restreamManager.resumeForStream(streamId, liveStream.user_id, {
-                                protocol: 'webrtc',
-                                streamKey: liveStream.managed_stream_key,
-                            }).catch((err) => {
-                                console.warn(`[WHIP] Restream resume failed for stream ${streamId}:`, err.message);
-                            });
-                        } catch (err) {
-                            console.warn(`[WHIP] Restream resume error for stream ${streamId}:`, err.message);
-                        }
-                    }
-                }
-            }
-        });
+        watchWhipTransport(session, transport);
 
         console.log(`[WHIP] Session ${resourceId} created for stream ${streamId} (${session.producerIds.length} producer(s))`);
         logWhipStage('response_send', streamId, { resourceId, status: 201 });
@@ -1372,6 +1308,85 @@ async function runWhipOffer(req, res, { stream, userId, agent = null, ticket = n
         console.error('[WHIP] POST error:', err.message || err);
         sendWhipError(res, 500, 'internal_server_error', 'WHIP negotiation failed');
     }
+}
+
+/**
+ * The ICE and DTLS of a WHIP session's transport: a failed or closed one ends the session, a disconnected one gets 15 s
+ * to come back, and the first connection starts the heartbeat and what hangs off a live ingest. Called when the session
+ * is made, and again for a session a media plane carried over a Live restart (adoptPlaneSessions).
+ */
+function watchWhipTransport(session, transport) {
+    const { streamId, resourceId, roomId, transportId } = session;
+    transport.on('dtlsstatechange', async (state) => {
+        console.log(`[WHIP] stream=${streamId} session=${resourceId} transport=${transportId} DTLS: ${state}`);
+        if (state === 'closed' || state === 'failed') {
+            if (_iceGraceTimer) { clearTimeout(_iceGraceTimer); _iceGraceTimer = null; }
+            await cleanupSession(resourceId);
+        }
+    });
+
+    // ICE state monitoring — clean up stale WHIP sessions when ingest connectivity is lost.
+    // ICE 'disconnected' is transient (network blip); 'failed' is permanent.
+    // Grace timeout gives ICE restart 15 s to recover before tearing down producers.
+    let _iceGraceTimer = null;
+    transport.on('icestatechange', async (state) => {
+        console.log(`[WHIP] stream=${streamId} session=${resourceId} transport=${transportId} ICE: ${state}`);
+        if (state === 'failed') {
+            if (_iceGraceTimer) { clearTimeout(_iceGraceTimer); _iceGraceTimer = null; }
+            console.warn(`[WHIP] ICE failed for stream ${streamId} (session ${resourceId}) — cleaning up`);
+            await cleanupSession(resourceId);
+        } else if (state === 'disconnected') {
+            if (!_iceGraceTimer) {
+                console.warn(`[WHIP] ICE disconnected for stream ${streamId} (session ${resourceId}) — starting 15 s grace timer`);
+                _iceGraceTimer = setTimeout(async () => {
+                    _iceGraceTimer = null;
+                    if (!sessions.has(resourceId)) return; // already cleaned up by DTLS or DELETE
+                    console.warn(`[WHIP] ICE grace expired for stream ${streamId} (session ${resourceId}) — removing stale session`);
+                    await cleanupSession(resourceId);
+                }, 15000);
+            }
+        } else if (state === 'connected' || state === 'completed') {
+            if (_iceGraceTimer) {
+                clearTimeout(_iceGraceTimer);
+                _iceGraceTimer = null;
+                console.log(`[WHIP] ICE recovered to '${state}' for stream ${streamId} (session ${resourceId}) — grace timer canceled`);
+            }
+            if (!session.iceReady) {
+                session.iceReady = true;
+                await touchWhipHeartbeat(streamId, 'whip_ice_connected');
+                ensureWhipHeartbeatTimer(session);
+                webrtcSFU.emit('whip-ice-connected', { streamId, roomId, resourceId });
+                console.log(`[WHIP] ICE connected for stream ${streamId} — notifying broadcast server`);
+
+                // Media is flowing — start the RS integration (chat mirror +
+                // native video publish) and ALL enabled restream destinations.
+                // WHIP broadcasters have no browser session to start these
+                // manually, so an enabled destination means "run it when live".
+                const liveStream = await db.getStreamById(streamId);
+                if (liveStream?.is_live) {
+                    if (robotStreamerService) {
+                        // We're in the WHIP ICE-connected handler → this is a browserless
+                        // WHIP ingest. Tell RS to publish natively regardless of the
+                        // stored streaming_method (which can be stale/misconfigured).
+                        robotStreamerService.startForStream(liveStream, { ingest: 'whip' }).catch((err) => {
+                            console.warn(`[WHIP] RS start failed for stream ${streamId}:`, err.message);
+                        });
+                    }
+                    try {
+                        const restreamManager = require('./restream-manager');
+                        restreamManager.resumeForStream(streamId, liveStream.user_id, {
+                            protocol: 'webrtc',
+                            streamKey: liveStream.managed_stream_key,
+                        }).catch((err) => {
+                            console.warn(`[WHIP] Restream resume failed for stream ${streamId}:`, err.message);
+                        });
+                    } catch (err) {
+                        console.warn(`[WHIP] Restream resume error for stream ${streamId}:`, err.message);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /**
@@ -1493,6 +1508,59 @@ async function endWhipStreamForSession(session, reason) {
 // createSfuViewerOffer, handleSfuViewerAnswer, cleanupSfuViewer) has been
 // removed in favor of proper Device/RecvTransport on the viewer client.
 
+// ── Media plane (LIVE_MEDIA_PLANE, docs/media-plane.md) ──────
+
+const PLANE_FIELDS = ['streamId', 'resourceId', 'userId', 'createdAt', 'agentStreamId', 'agentManagedStreamId', 'ticketId'];
+/** What a media plane keeps of a session (the transport's appData), for the next Live to carry it on. */
+function planeRecord(session) {
+    return Object.fromEntries(PLANE_FIELDS.map((k) => [k, session[k] === undefined ? null : session[k]]));
+}
+
+/**
+ * After Live (re)attaches to a media plane: every WHIP session the plane still carries is a session again, watched
+ * as when it was made, its heartbeat going (the stream stays live; the publisher never noticed). A session this
+ * process knew that the plane no longer has (the plane itself restarted) is cleaned up, which ends its stream.
+ */
+async function adoptPlaneSessions(rooms) {
+    const carried = new Set();
+    for (const [roomId, room] of rooms) {
+        for (const transport of room.transports.values()) {
+            const record = transport.appData && transport.appData.whip;
+            if (!record || !record.resourceId) continue;
+            const old = sessions.get(record.resourceId);
+            if (old && old.heartbeatTimer) clearInterval(old.heartbeatTimer);
+            const session = {
+                ...record, roomId, peerId: transport.appData.peerId, transportId: transport.id, heartbeatTimer: null,
+                producerIds: [...room.producers].filter(([, e]) => e.transportId === transport.id).map(([id]) => id),
+                iceReady: ['connected', 'completed'].includes(transport.iceState),
+            };
+            sessions.set(record.resourceId, session);
+            carried.add(record.resourceId);
+            for (const pid of session.producerIds) {
+                const { producer } = room.producers.get(pid);
+                producer.on('transportclose', () => webrtcSFU.emit('producer-removed', { roomId, producerId: pid, kind: producer.kind }));
+            }
+            watchWhipTransport(session, transport);
+            ensureWhipHeartbeatTimer(session);
+            if (transport.iceState === 'disconnected') transport.emit('icestatechange', 'disconnected');   // its 15 s grace
+            console.log(`[WHIP] Session ${record.resourceId} carried on by the media plane (stream ${session.streamId}, ICE ${transport.iceState})`);
+        }
+    }
+    for (const [resourceId, session] of [...sessions]) {
+        if (!carried.has(resourceId) && !webrtcSFU.onLocal?.(session.roomId)) await cleanupSession(resourceId, { reason: 'media_plane_lost' });
+    }
+}
+
+/**
+ * The media plane died with these rooms: their sessions go as a restart of Live drops them. The stream stays live (its
+ * heartbeat gives the publisher time to come back with a new offer, which lands on Live's own worker).
+ */
+async function dropPlaneSessions(roomIds) {
+    for (const [resourceId, session] of [...sessions]) {
+        if (roomIds.includes(session.roomId)) await cleanupSession(resourceId, { endStreamIfNoActiveSessions: false, reason: 'media_plane_lost' });
+    }
+}
+
 /**
  * Check if SFU has producers for a given stream.
  */
@@ -1517,6 +1585,8 @@ module.exports = {
     buildWhipResponseHeaders,
     hasSfuProducers,
     hasActiveSessionsForStream,
+    adoptPlaneSessions,
+    dropPlaneSessions,
     sessions,
     cleanupSession,
     endSessionsForStream,

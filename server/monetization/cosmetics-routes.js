@@ -6,6 +6,7 @@
  * GET    /api/cosmetics/equipped/:userId - Public: get equipped cosmetics for a user
  * POST   /api/cosmetics/equip           - Equip a cosmetic
  * POST   /api/cosmetics/unequip         - Unequip a slot
+ * PUT    /api/cosmetics/voice           - The chat's "Your voice": { voice: alias | null } (null: one picked for your name)
  */
 const express = require('express');
 const { requireAuth } = require('../auth/auth');
@@ -99,6 +100,18 @@ router.post('/unequip', requireAuth, async (req, res) => {
     const { slot } = req.body;
     if (!slot) return res.status(400).json({ error: 'slot required (name_effect, particle, hat, voice)' });
     const result = await cosmetics.unequipSlot(req.user.id, slot);
+    if (result.error) return res.status(400).json(result);
+    announceDecor(req.user.id);
+    res.json(result);
+});
+
+// ── Your voice (chat settings) ───────────────────────────────
+// 404 while Inventory cannot give a free one: the row links to the inventory instead.
+router.put('/voice', requireAuth, async (req, res) => {
+    const voice = req.body ? req.body.voice : undefined;
+    if (voice !== null && (typeof voice !== 'string' || !/^[a-z0-9_]{1,64}$/.test(voice))) return res.status(400).json({ error: 'voice: a voice id, or null' });
+    const result = await cosmetics.chooseVoice(req.user.id, voice);
+    if (result.notReady) return res.status(404).json({ error: 'Voices cannot be picked here yet', inventory: 'https://openvibe.my/inventory' });
     if (result.error) return res.status(400).json(result);
     announceDecor(req.user.id);
     res.json(result);

@@ -130,6 +130,23 @@ const observability = require('../server/web/observability');
     const b3 = await r3.run();
     assert.deepStrictEqual(b3.degraded, ['media'], 'Media unreachable is degraded, not down');
 
+    // The media plane (docs/media-plane.md): off says so and verifies nothing; attached says since when and the streams
+    // on each worker; away (new streams on Live's own worker) is degraded with its reason, never down.
+    let plane = { switch: 'off', streams: { live: 2 } };
+    const rp = observability.createLiveReadiness({ release, bootComplete: () => true, dbQuery, sfuReady: () => true, mediaPlane: () => plane, mediaUrl: null, networkKey: () => key });
+    let bp = await rp.run();
+    assert.deepStrictEqual([bp.checks.media_plane.status, bp.checks.media_plane.reason, bp.checks.media_plane.detail], ['skipped', 'switch off', plane]);
+    assert.ok(!bp.degraded.includes('media_plane'), 'switch off: not degraded');
+    plane = { switch: 'on', attached: true, since: '2026-12-29T10:00:00.000Z', streams: { plane: 3, live: 1 } };
+    bp = await rp.run();
+    assert.deepStrictEqual([bp.checks.media_plane.status, bp.checks.media_plane.detail], ['ok', plane]);
+    assert.ok(!bp.degraded.includes('media_plane'));
+    plane = { switch: 'on', attached: false, since: '2026-12-29T10:05:00.000Z', reason: 'lost', streams: { plane: 0, live: 4 } };
+    bp = await rp.run();
+    assert.strictEqual(bp.ready, true, 'the plane away is never down');
+    assert.ok(bp.degraded.includes('media_plane'), 'the plane away is degraded');
+    assert.deepStrictEqual([bp.checks.media_plane.error, bp.checks.media_plane.detail], ['away: lost', plane]);
+
     // ── metrics ──
     await get('/api/vods/12345?token=secret');
     await get('/api/vods/67890');

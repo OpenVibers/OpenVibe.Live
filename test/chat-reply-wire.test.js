@@ -22,12 +22,11 @@ const plain = o => JSON.parse(JSON.stringify(o));
 assert.deepEqual(plain(newServer),{message:fixture.answer,reply_ref:fixture.event});
 assert.deepEqual(plain(oldServer),{message:fixture.plain,reply_ref:fixture.event});
 assert.deepEqual(plain(legacy),{message:fixture.answer,...fixture.legacy});
-for (const [answer,limit,deny,expected] of [
-    ['x'.repeat(500),500,()=>false,'x'.repeat(500)],
-    [fixture.answer,fixture.plain.length,()=>false,fixture.plain],
-    [fixture.answer,fixture.plain.length-1,()=>false,fixture.answer],
-    [fixture.answer,500,s=>s.includes(fixture.event.title),fixture.answer],
-]) { const out={message:answer};ctx._chatAttachReply(out,reply,false,limit,deny);assert.equal(out.message,expected);assert.deepEqual(plain(out.reply_ref),fixture.event); }
+for (const [answer,limit,expected] of [
+    ['x'.repeat(500),500,'x'.repeat(500)],
+    [fixture.answer,fixture.plain.length,fixture.plain],
+    [fixture.answer,fixture.plain.length-1,fixture.answer],
+]) { const out={message:answer};ctx._chatAttachReply(out,reply,false,limit);assert.equal(out.message,expected);assert.deepEqual(plain(out.reply_ref),fixture.event); }
 const quote=ctx._chatNewQuote(fixture.reply_to);
 assert.equal(quote.dataset.replyEvent,fixture.event.id);
 assert.equal(quote.dataset.replyUrl,fixture.event.url);

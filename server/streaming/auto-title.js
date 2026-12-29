@@ -77,23 +77,37 @@ async function saveSettings(msId, userId, patch) {
     return { ...next, managed_stream_id: msId };
 }
 
-/** Keep a title in the slot's history (not twice in a row). */
+/** Keep a title in the slot's history (not twice in a row). A slot's title is kept only while its owner's slot is
+ * there, under the slot's lock (as db.deleteManagedStream and manual-title-write take it): a save that read the slot
+ * before it was deleted writes nothing after, else a hidden slot's title with no stream would stay on the public list. */
 async function record({ userId, msId = null, streamId = null, title, source }) {
     const t = clean(title);
     if (!t || !userId) return false;
-    const last = msId ? await db().get('SELECT title FROM stream_title_history WHERE managed_stream_id = ? ORDER BY id DESC LIMIT 1', [msId]) : null;
-    if (last && last.title === t) return false;
-    await db().run('INSERT INTO stream_title_history (user_id, managed_stream_id, stream_id, title, source) VALUES (?, ?, ?, ?, ?)', [userId, msId, streamId, t, source]);
-    return true;
+    const keep = async () => {
+        if (msId && !await db().get('SELECT id FROM managed_streams WHERE id = ? AND user_id = ? FOR UPDATE', [msId, userId])) return false;
+        const last = msId ? await db().get('SELECT title FROM stream_title_history WHERE managed_stream_id = ? ORDER BY id DESC LIMIT 1', [msId]) : null;
+        if (last && last.title === t) return false;
+        await db().run('INSERT INTO stream_title_history (user_id, managed_stream_id, stream_id, title, source) VALUES (?, ?, ?, ?, ?)', [userId, msId, streamId, t, source]);
+        return true;
+    };
+    return msId ? await db().tx(keep) : await keep();
 }
 
 async function historyOf({ userId = null, msId = null, limit = 30 }) {
     const n = Math.max(1, Math.min(200, Number(limit) || 30));
     const rows = msId
         ? await db().all('SELECT title, source, created_at, stream_id FROM stream_title_history WHERE managed_stream_id = ? ORDER BY id DESC LIMIT ?', [msId, n])
-        // The channel's titles (public): an unlisted slot's are told to nobody (migration 0078).
+        // The channel's titles (public): a hidden slot's (unlisted, or a private agent stream) are told to nobody
+        // (migration 0078), nor are the titles of a stream on no list (one kept unlisted after its slot was deleted).
+        // A hidden slot's deletion removes its titles (db.deleteManagedStream); one deleted before that did leaves rows
+        // with its old id, and a stream of that slot kept unlisted marks them all, the ones with no stream too.
         : await db().all(`SELECT title, source, created_at, stream_id FROM stream_title_history h WHERE user_id = ?
-            AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = h.managed_stream_id AND unl.unlisted) ORDER BY id DESC LIMIT ?`, [userId, n]);
+            AND NOT EXISTS (SELECT 1 FROM managed_streams hs WHERE hs.id = h.managed_stream_id AND ${db().hiddenSlotSql('hs')})
+            AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.id = h.stream_id AND NOT ${db().listedSql('s')})
+            AND NOT (h.managed_stream_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM managed_streams g WHERE g.id = h.managed_stream_id)
+                AND EXISTS (SELECT 1 FROM stream_title_history k JOIN streams ks ON ks.id = k.stream_id
+                    WHERE k.managed_stream_id = h.managed_stream_id AND k.user_id = h.user_id AND ks.kept_unlisted))
+            ORDER BY id DESC LIMIT ?`, [userId, n]);
     return rows.map((r) => ({ title: r.title, source: r.source, at: r.created_at ? `${String(r.created_at).replace(' ', 'T')}Z` : null, stream_id: r.stream_id == null ? null : Number(r.stream_id) }));
 }
 
@@ -208,6 +222,8 @@ async function apply({ stream, slot, title, source }) {
         const rs = await d.getRobotStreamerIntegrationForStream(slot.user_id, slot.id);
         if (rs && rs.token && rs.robot_id) require('../integrations/robotstreamer-service').syncRobotName(rs, title).catch(() => {});
     } catch { /* non-critical */ }
+    // The owner's own Auto title: theirs to send where they switched Keep title on.
+    require('../profiles-elsewhere').keepTitle(slot, title, { by: slot.user_id }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
     await record({ userId: slot.user_id, msId: slot.id, streamId: stream.id, title, source });
     console.log(`[AutoTitle] stream ${stream.id}: ${source} title "${title}"`);
     return 'written';

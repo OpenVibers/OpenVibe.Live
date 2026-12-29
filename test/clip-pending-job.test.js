@@ -189,7 +189,7 @@ async function check(name, fn) {
         await w.step(45 * 60 * 1000);             // the clock moves on 45 minutes: a plain cut would be given up
         assert.ok(w.timers.length === 1, 'still followed after 45 minutes');
         assert.deepStrictEqual(plain(w.OVClipJobs.pending()).map((e) => [e.jobId, e.pending]), [[JOB, true]], 'kept, as pending');
-        script.push({ job: { status: 'succeeded', attempts: 3 }, clip: { id: 70, status: 'ready' } });
+        script.push({ outcome: 'ready', job: { status: 'succeeded', attempts: 3 }, clip: { id: 70, status: 'ready' } });
         await w.step();
         assert.deepStrictEqual(seen, [['ready', 70]], 'ready, and no "attempt 2 of 10" on the way');
         assert.deepStrictEqual(plain(w.OVClipJobs.pending()), [], 'forgotten once ready');
@@ -203,7 +203,7 @@ async function check(name, fn) {
         await first.settle();
         now += 2 * 60 * 60 * 1000;                // the page is gone; two hours later another opens
         const seen = [];
-        const again = page([{ job: { status: 'failed', attempts: 10, error: 'A part of the recording could not be prepared' } }]);
+        const again = page([{ outcome: 'failed', job: { status: 'failed', attempts: 10, error: 'A part of the recording could not be prepared' } }]);
         assert.deepStrictEqual(plain(again.OVClipJobs.pending()).map((e) => [e.jobId, e.pending, e.at]), [[JOB, true, asked]]);
         again.OVClipJobs.resume({ onFailed: (m) => seen.push(m) });
         await again.settle();

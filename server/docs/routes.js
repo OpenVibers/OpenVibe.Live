@@ -18,6 +18,7 @@ const path = require('path');
 const cache = require('openvibe-shared/cache-policy');
 const agentLayer = require('openvibe-shared/agent-layer');
 const social = require('openvibe-shared/social');
+const brandFamily = require('../web/brand-family');
 
 const router = express.Router();
 // Through OV_APP_ROOT (the `current` release symlink) when set, so doc edits go live without a restart.
@@ -291,7 +292,7 @@ function renderPage({ name, title, html, headings }) {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(pageTitle)}</title>
-    <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
+    ${brandFamily.head()}
     <script src="/shared/theme-loader.js"></script>
     <link rel="canonical" href="${escapeHtml(canonical)}">
     <link rel="alternate" type="application/rss+xml" title="OpenVibe.Live — new content" href="${escapeHtml(`${publicBase()}/feed.xml`)}">

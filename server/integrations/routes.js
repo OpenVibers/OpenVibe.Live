@@ -240,6 +240,8 @@ router.get('/integration', requireAuth, async (req, res) => {
         res.set('Cache-Control', 'no-store').json({
             integration: robotStreamerService.sanitizeIntegration(row, extras),
             exists: !!row,
+            // "Your page there" in the slot's settings (server/profiles-elsewhere, LIVE_PAGES_ELSEWHERE, off by default).
+            page_there: process.env.LIVE_PAGES_ELSEWHERE === '1' && !!row?.token,
         });
     } catch (err) {
         if (!sendStaleSettings(res, err)) res.status(500).json({ error: 'Failed to load RobotStreamer settings' });

@@ -30,6 +30,31 @@ assert.ok(!/^NonBlocking=/m.test(section(socket, 'Socket')), 'NonBlocking= is a 
 assert.ok(!/^PartOf=/m.test(section(socket, 'Unit')), 'no PartOf=: the socket outlives every restart');
 assert.match(section(read('openvibe-live.service.d', 'socket.conf'), 'Service'), /^NonBlocking=true$/m);
 
+// The media plane's example unit and Live's drop-in (docs/media-plane.md): the plane outlives every Live restart and
+// starts again by itself; neither unit stops the other; it runs sandboxed as the service user, writing only the speech
+// spool; its memory is bounded.
+const plane = read('media-plane', 'openvibe-live-media.service.example');
+const planeService = section(plane, 'Service');
+assert.ok(!/^(PartOf|BindsTo|Requires|Requisite)=.*openvibe-live\.service/m.test(plane), 'nothing ties the plane to Live\'s unit');
+assert.match(planeService, /^Restart=always$/m, 'the plane starts again by itself');
+assert.match(planeService, /^User=ubuntu$/m, 'as the service user, not root');
+for (const line of [/^NoNewPrivileges=true$/m, /^PrivateTmp=true$/m, /^ProtectSystem=strict$/m, /^ProtectHome=read-only$/m, /^MemoryMax=\S+$/m,
+    /^RuntimeDirectory=openvibe-live-media$/m, /^RuntimeDirectoryPreserve=yes$/m, /^ReadWritePaths=\/opt\/openvibe\.live\/shared\/data\/asr$/m,
+    /^WorkingDirectory=\/opt\/openvibe\.live\/media-plane$/m]) {
+    assert.match(planeService, line, `the plane's unit says ${line}`);
+}
+// A plane that dies or stops lets go at once: whatever it left in the unit is ended too, within 5 s, not the default 90 s
+// in which an FFmpeg that ignores SIGTERM held its destination's one publish slot.
+assert.match(planeService, /^KillMode=control-group$/m, 'the rest of the unit ends with the plane');
+const stopSec = /^TimeoutStopSec=(\d+)s?$/m.exec(planeService);
+assert.ok(stopSec && Number(stopSec[1]) > 0 && Number(stopSec[1]) <= 6, `the plane's unit sends SIGKILL within 6 s of SIGTERM: ${stopSec && stopSec[0]}`);
+assert.ok(!/^(SendSIGKILL=no|KillSignal=SIGKILL)$/m.test(planeService), 'the plane still gets its SIGTERM first, and SIGKILL follows');
+assert.doesNotMatch(plane, /\/current\//, 'the plane runs its own pinned release, never current');
+const dropIn = read('media-plane', 'openvibe-live.service.d-media-plane.conf.example');
+assert.match(section(dropIn, 'Unit'), /^Wants=openvibe-live-media\.service$/m, 'Live wants the plane');
+assert.ok(!/^(Requires|BindsTo|PartOf)=/m.test(dropIn), 'and stopping either never stops the other');
+assert.match(section(dropIn, 'Service'), /^ReadWritePaths=\/run\/openvibe-live-media$/m, 'Live reaches the plane\'s socket');
+
 // The fallback bind when there is no LISTEN_FDS.
 const load = (env) => {
     const keep = { ...process.env };

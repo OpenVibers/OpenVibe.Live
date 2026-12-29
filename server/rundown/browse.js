@@ -224,9 +224,15 @@ async function dailyStats(st, { users, topicId, prefix, viewer }) {
     return { takes: shape(takes), topics: shape(topics), episodes: shape(episodes) };
 }
 
-/** The topics whose names are closest to what was searched: the way out of an empty search. */
+/**
+ * The topics whose names are closest to what was searched: the way out of an empty search. Picked from the topics a
+ * take everyone may see is on (the same rule as read.topics), each with the count of those takes only.
+ */
 async function closestTopics(st, { topicId }) {
-    const rows = await db.all("SELECT slug, title, kind, takes FROM rundown_topics WHERE status = 'live' ORDER BY last_seen_at DESC LIMIT 200");
+    const rows = await db.all(`SELECT t.slug, t.title, t.kind, COUNT(s.id) AS takes
+        FROM rundown_topics t JOIN rundown_segments s ON s.topic_id = t.id AND s.status = 'live' ${AUDIENCE_JOINS('s')}
+        WHERE t.status = 'live' AND ${VISIBLE('s')}
+        GROUP BY t.id ORDER BY t.last_seen_at DESC LIMIT 200`, { viewer: null });
     const words = new Set(String(st.q || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 2));
     const scored = rows.map((r) => {
         const title = String(r.title || '').toLowerCase();

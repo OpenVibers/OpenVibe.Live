@@ -7,7 +7,7 @@ const root = path.join(__dirname, '..');
 const output = path.join(root, 'docs', 'shots');
 fs.mkdirSync(output, { recursive: true });
 const css = fs.readFileSync(path.join(root, 'public/css/features/broadcast.css'), 'utf8');
-const logo = `data:image/svg+xml;base64,${fs.readFileSync(path.join(root, 'public/assets/logo.svg')).toString('base64')}`;
+const logo = `data:image/svg+xml;base64,${Buffer.from(require('openvibe-shared/app-icon').favicon({ site: 'live' })).toString('base64')}`;
 
 function html(mode) {
     const preview = mode === 'ready' ? `<div class="gl-preview is-allowed" data-state="on"><div class="shot-feed"></div><div class="gl-pv-chips"><span class="gl-pv-chip">Front camera</span><span class="gl-pv-chip">Mic level ▰▰▱</span><span class="gl-pv-chip gl-pv-net is-ok">Good network</span></div><div class="gl-pv-controls"><button aria-label="Flip camera">⟳</button><button aria-label="Choose lens">◎</button><button aria-label="Choose microphone">♩</button><button aria-label="More camera settings">⋯</button></div></div>` : '';

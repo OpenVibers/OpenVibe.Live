@@ -611,6 +611,9 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview.is-small { width: 128px; margin-left: -64px; }
 .dvr-preview.is-small .dvr-preview-thumb { height: 72px; }
 .dvr-preview.is-small .dvr-preview-t { padding: 4px 8px 5px; }
+/* Its two lines stay one line each, whatever the font or the words ("−1:01:35 behind live", a marker's label): a
+   wrapped line made the card too tall for the player, and the picture went. */
+.dvr-preview.is-small .dvr-preview-t b, .dvr-preview.is-small .dvr-preview-t span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dvr-preview.is-tight .dvr-preview-thumb { display: none; }
 .dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
 .dvr-preview-thumb:not(.is-empty) svg { display: none; }
@@ -1787,6 +1790,29 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
        own 58 px, which won over this one, so the corner kept the upright phone's size), and its number stands whole, 3 px
        from both edges of the screen. */
     #page-channel .mobile-chat-toggle.ch-fab .mobile-chat-badge { top: -7px; right: -7px; min-width: 20px; height: 20px; padding: 0 5px; border-width: 2px; font-size: .72rem; }
+    /* Open, the chat stands beside the picture, not over its right half, and the messages get the height (12-29, after the owner's
+       "This interface is terrible on mobile.": head, goals and two rows of buttons left them 53 of 321 px). The coins, tip and
+       subscribe buttons are back when the phone is turned, and under the picture. */
+    @media (max-width: 1180px) and (orientation: landscape) {
+        body.mobile-chat-visible #page-channel .video-container,
+        body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+        /* The picture is then 492 px wide (878x321) or 414 (740x300), and Live's row ran 4 px past its edge. Both rows, Live's
+           own and the shared one (its slot is .video-controls too), leave out the time live, the least used and the first a
+           narrow phone leaves out, and wrap rather than run over. Full screen has the whole width again. */
+        body.mobile-chat-visible #page-channel .video-container:not(:fullscreen) .video-controls .uptime-badge { display: none; }
+        body.mobile-chat-visible #page-channel .video-container:not(:fullscreen) :is(.video-overlay > .video-controls, .ov-player-row) { flex-wrap: wrap; }
+    }
+    #page-channel .stream-layout > .chat-sidebar { border-radius: 0; }
+    #page-channel .chat-sidebar .chat-header { min-height: 0; padding-block: 0; }
+    #page-channel .chat-sidebar .chat-header-actions > button { min-height: 40px; }
+    #page-channel .chat-sidebar .chat-header-actions > .mobile-chat-close { display: grid; place-items: center; width: 44px; height: 40px; padding: 0; line-height: 1; }
+    #page-channel .chat-sidebar .ch-goal-widget:is(.cgw-multi, :not(.cgw-multi)):not(.cgw-expanded) { padding: 3px 8px; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) :is(.cgw-viewport, .cgw-goal) { height: 24px; max-height: 24px; -webkit-mask-image: none; mask-image: none; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-goal * { font-size: .75rem; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-body { min-height: 0; padding-block: 0; align-items: center; }
+    #page-channel .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-more,
+    #page-channel .chat-sidebar .chat-tools-row { display: none; }
+    #page-channel .chat-sidebar .chat-input-area { padding-block: 4px; }
 }
 
 /* The next scheduled stream, from OpenVibe.Today (offline header). */
@@ -1922,6 +1948,11 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg {
         width: fit-content; max-width: 100%; margin: 2px 0; padding: 3px 9px; border-radius: 12px; background: rgba(0, 0, 0, .42);
     }
+    /* The picture's gutter of the rows (style.css .chat-rows), inside each shade. */
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg[data-author] { padding-left: 34px; }
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg > .chat-avatar-wrap { left: 8px; }
+    html.chat-hide-avatars #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg[data-author],
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-rows > .chat-msg.is-cont { padding-left: 9px; }
     /* A card takes the line's width (it measures its own width, so fit-content left it 30 px wide with its words at 0 px,
        12-16), keeps its own shape and padding, and a darker backing over the picture. */
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg.chat-ev { width: min(100%, 340px); padding: 3px 5px 3px 4px; border-radius: 999px; background: rgba(0, 0, 0, .55); }
@@ -2224,6 +2255,21 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
     background: rgba(0, 0, 0, .42); border: 1px solid rgba(255, 255, 255, .14); color: #fff; }
 .video-controls .viewer-badge i, .video-controls .uptime-badge i { font-size: 12px; color: rgba(255, 255, 255, .75); }
 @media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 7px; max-width: 88px; overflow: hidden; } .video-controls .viewer-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .video-controls { padding: 4px 6px 6px; flex-wrap: wrap; } .video-controls .dvr-live-btn { padding: 0 8px 0 7px !important; gap: 5px; letter-spacing: .04em; } }
+/* The shared player's row (LIVE_SHARED_PLAYER, stream-player.js _spSharedRow): openvibe-shared player.js in place in the
+   overlay, where Live's row was, the same height, shown and faded with the overlay (never on its own idle). Live's
+   picture, loader, sound pill and rewind bar stay, so the shared layer keeps only its row; its time, speed and picture
+   in picture wait for the shared rewind bar. Live's own buttons sit in its slot (.video-controls: their look above). */
+#video-container.ov-shared-row .video-overlay > .video-controls { display: none; }
+#video-overlay > .ov-player.is-in-place { position: relative; inset: auto; z-index: auto; height: auto; overflow: visible; isolation: auto; font: inherit; cursor: auto; }
+#video-overlay > .ov-player.is-in-place > :not(.ov-player-bar),
+#video-overlay > .ov-player .ov-player-scrub, #video-overlay > .ov-player :is(.ov-player-time, .ov-player-speed, .ov-player-pip) { display: none; }
+#video-overlay > .ov-player .ov-player-bar, #video-overlay > .ov-player.is-idle .ov-player-bar, #video-overlay > .ov-player.is-idle .ov-player-bar > * {
+    position: relative; padding: 0; background: none; opacity: 1; transform: none; pointer-events: auto; }
+#video-overlay > .ov-player .ov-player-row { min-height: 52px; margin: 0; padding: 4px 10px 6px; gap: 4px; }
+#video-overlay > .ov-player .ov-player-slot.video-controls { display: contents; }
+#video-overlay > .ov-player :is(.ov-player-play, .ov-player-volume) { order: -2; }
+#video-overlay > .ov-player #dvr-time-display { order: -1; flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 480px) { #video-overlay > .ov-player .ov-player-row { padding: 4px 6px 6px; } }
 /* ── A portrait stream on a phone, put right (11-10) ─────────────────────────────────────────────────────────────
    The owner, watching Maticus: the channel's whole header (chips, the title, a row of wide buttons) lay over the top
    of the picture and under the player's own controls, and the chat could not be folded. The rules of 11-08 and 11-09
@@ -2910,6 +2956,21 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 #ch-bot-section.ch-bot-offline-folded > #ch-bot-container, #ch-bot-section.ch-bot-offline-folded > .ch-bot-head { display: none !important; }
 @media (max-width: 768px) and (orientation: portrait) {
     #page-channel.ch-is-live.ch-bot-presence-row .stream-layout:not(.has-vertical-video) #ch-bot-section.ch-bot-offline-folded:not([hidden]) { display: block !important; flex: none; margin: 0; }
+}
+/* Offline and folded: one line in the channel's menu instead (app-channel.js presenceUI). */
+#page-channel .stream-layout #ch-bot-section.ch-bot-away.ch-bot-away:not([hidden]) { display: none !important; }
+
+/* A phone's live channel: the room goes to the chat (the owner, 2026-12-28, the rows between picture and messages
+   circled: "waste of space"; 135 of 720 px were left for messages). With no robot to drive, the sheet's head is one
+   40 px row, its three icons without their words, the grip on its top edge; the goals' arrow sits on their faded end
+   instead of under it; who you chat as stands in the box you write in. */
+@media (max-width: 768px) and (orientation: portrait) {
+    #page-channel.ch-is-live:not(.ch-has-bot) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar .chat-header { min-height: 40px; padding-top: 0; padding-bottom: 0; }
+    #page-channel.ch-is-live:not(.ch-has-bot) .chat-sidebar .chat-header .chat-settings-btn { min-width: 44px; min-height: 40px; padding: 4px; }
+    #page-channel.ch-is-live:not(.ch-has-bot) .chat-sidebar .chat-header .ch-act-l { display: none; }
+    #page-channel.ch-is-live .chat-sidebar .ch-goal-widget.cgw-multi:not(.cgw-expanded) { padding-bottom: 0; }
+    #page-channel.ch-is-live .chat-sidebar .ch-goal-widget.cgw-multi:not(.cgw-expanded) .cgw-more { left: 50%; right: auto; width: 88px; margin-left: -44px; height: 22px; align-items: flex-end; }
+    #page-channel.ch-is-live .chat-sidebar .chat-messages > .chat-conn-note { display: none; }
 }
 
 /* Under the stream: use the actual content column, not the viewport (chat may take 400 px of it). */

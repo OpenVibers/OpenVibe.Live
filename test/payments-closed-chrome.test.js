@@ -18,6 +18,10 @@ const app = read('public/js/app.js');
 const back = app.split('\n').find((l) => l.includes('showCheckoutOutcome()'));
 assert.ok(back, 'app.js loads the money feature when a checkout comes back');
 assert.ok(app.indexOf(back) > app.lastIndexOf("document.addEventListener('DOMContentLoaded'"), 'when the page starts, not from a file that is not loaded yet');
+// The page's own Vibes scale (app.js), asked at boot as the site does: a stand-in that always learns 2 hides a failed question.
+const vibesAt = app.indexOf('window.ovVibes = (function () {');
+const vibesScale = app.slice(vibesAt, app.indexOf('}());\n', vibesAt) + 6);
+assert.ok(vibesAt > 0 && vibesScale.endsWith('}());\n'), 'window.ovVibes is in app.js');
 
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <script src="/theme-loader.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/money.css"></head>
@@ -27,13 +31,13 @@ const said = [], S = { config: {}, channel: {}, balance: 0, direct: false, wait:
 window._appendTiers = (box) => { const n = document.createElement('p'); n.className = 'vip-tiers'; box.append(n); };
 var currentUser = { id: 1 };
 const toast = (text, type) => said.push([type, text]);
-window.ovVibes = { scale: 0, ready: async () => { if (!S.noBoot) window.ovVibes.scale = 2; }, text: (n) => (window.ovVibes.scale === 2 ? (n / 100).toFixed(2) : String(n)), format: String, units: Number, learn(v) { if (v === 0 || v === 2) window.ovVibes.scale = v; }, seen() {}, set() {} };
+${vibesScale}window.ovVibes.ready();
 window.OpenVibeNavbar = { openWallet: () => said.push(['wallet', '']), refreshWallet() {} };
 async function api(p) {
     if (p === '/payments/config' && S.wait) { const config = S.config; await new Promise((go) => S.wait.push(go)); return config; }
     if (p === '/payments/config') { if (!S.config) throw new Error('away'); return S.config; }
     if (p.startsWith('/payments/channel/')) return S.channel;
-    if (p === '/funds/balance') return { balance: S.balance, scale: 2 };
+    if (p === '/funds/balance') return S.balanceScale === null ? { balance: S.balance } : { balance: S.balance, scale: 2 };
     if (p.startsWith('/powerchat/donate-link')) return { mode: S.direct ? 'direct' : 'none' };
     return {};
 }
@@ -44,8 +48,12 @@ const files = {
     '/theme-loader.js': ['text/javascript', () => fs.readFileSync(shared.path('theme-loader.js'))], '/vibes.js': ['text/javascript', () => read('public/js/vibes.js')],
     '/style.css': ['text/css', () => read('public/css/style.css')], '/money.css': ['text/css', () => read('public/css/features/money.css')],
 };
+let scaleFails = false;   // the question about the Vibes scale fails (Billing away at that moment)
+let scaleAsked = 0;
 const server = http.createServer((req, res) => {
-    const f = files[new URL(req.url, 'http://x').pathname];
+    const at = new URL(req.url, 'http://x').pathname;
+    if (at === '/api/payments/vibes-scale') { scaleAsked++; res.writeHead(scaleFails ? 503 : 200, { 'content-type': 'application/json' }); res.end(scaleFails ? '{"error":"away"}' : '{"scale":2}'); return; }
+    const f = files[at];
     res.writeHead(200, { 'content-type': f ? f[0] : 'text/html' }); res.end(f ? f[1]() : page);
 });
 
@@ -100,11 +108,30 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 assert.deepStrictEqual(own.says, ['Subscribe with Vibes: $5 a month (5.00 Vibes)'], at + 'and the button says what it takes');
                 assert.strictEqual(own.units, '500', at + 'which is what goes with the press');
             }
-            // The question at boot failed: the balance itself says what its units are.
-            await p.evaluate('S.noBoot = true; window.ovVibes.scale = 0;');
+            // The question at boot failed, and asked again it still fails: nothing has said the scale, so the button names no
+            // count (500 units are never "500 Vibes" beside a wallet that says 5.00), and the press still sends the 500.
+            const bootFails = async () => {
+                scaleFails = true;
+                await p.goto(`${base}/?ov-try=${theme}`);
+                await p.evaluate(`ov.load('money').then(() => window.ovVibes.ready()).then(() => { said.length = 0; })`);
+            };
+            await bootFails();
+            const blind = await subscribe({ config: { ...SELLS, payments: { open: true } }, channel: CHANNEL, balance: 0 });
+            assert.deepStrictEqual([blind.says.at(-1), blind.units], ['Subscribe with Vibes: $5 a month', '500'], at + 'open, no scale known: no count');
+            const mute = await subscribe({ config: { ...SELLS, payments: CLOSED }, channel: CHANNEL, balance: 500, balanceScale: null });
+            assert.deepStrictEqual(mute.says, ['Subscribe with Vibes: $5 a month'], at + 'a balance that does not say its scale: no count');
+            // Billing answers again: the next sheet asks once more, and names the count as the wallet does.
+            scaleFails = false;
+            const asked = scaleAsked;
+            const again = await subscribe({ config: { ...SELLS, payments: { open: true } }, channel: CHANNEL, balance: 0, balanceScale: 2 });
+            assert.deepStrictEqual([again.says.at(-1), scaleAsked - asked], ['Subscribe with Vibes: $5 a month (5.00 Vibes)', 1], at + 'asked again once');
+            await subscribe({ config: { ...SELLS, payments: { open: true } }, channel: CHANNEL, balance: 0 });
+            assert.strictEqual(scaleAsked - asked, 1, at + 'and not again once known');
+            // Closed: the balance itself says what its units are.
+            await bootFails();
             const late = await subscribe({ config: { ...SELLS, payments: CLOSED }, channel: CHANNEL, balance: 500 });
             assert.deepStrictEqual(late.says, ['Subscribe with Vibes: $5 a month (5.00 Vibes)'], at + 'never "500 Vibes"');
-            await p.evaluate('S.noBoot = false;');
+            scaleFails = false;
             // Closed and the price not confirmed: enough Vibes or not, there is no price to subscribe at, so only the words.
             const noPrice = await subscribe({ config: { ...SELLS, payments: CLOSED }, channel: { ...CHANNEL, priceConfirmed: false, priceCents: null }, balance: 5000 });
             assert.deepStrictEqual([noPrice.pays, noPrice.title, noPrice.vip], [[], CLOSED.title, 0], at + JSON.stringify(noPrice));

@@ -413,7 +413,8 @@ app.use(helmet({
             // i.ytimg.com / i.vimeocdn.com carry media-request thumbnails. Without them
             // every queued item renders as a broken image, which is what the media
             // request tab was doing for every YouTube link.
-            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
+            // https://i.imgur.com: the preview of your RobotStreamer page (public/js/page-there.js), whose pictures must be there.
+            imgSrc: ["'self'", "data:", "blob:", "image.tmdb.org", "https://i.imgur.com", "https://openvibe.network", "https://openvibe.media", "cdn.frankerfacez.com", "cdn.betterttv.net", "cdn.7tv.app", "https://files.kick.com", "https://i.ytimg.com", "https://img.youtube.com", "https://i.vimeocdn.com", "https://openvibe.community", "https://static.klipy.com", "https://*.tenor.com", "https://*.giphy.com", "https://lh3.googleusercontent.com", "https://avatars.githubusercontent.com", "https://static-cdn.jtvnw.net"],   // paste screenshots (OpenVibe.Community owns pastes); KLIPY's GIFs (12-07); the pictures of people who sign in with Google, GitHub or Twitch, as the shared bar, feed and footer draw them (Codex's recheck of 12-09: four refused on the home after the Network's feed loaded)
             // https://cloudflareinsights.com is where Cloudflare Web Analytics' beacon (script-src static.cloudflareinsights.com) reports.
             // https://openvibe.chat: the channel chat's feed card asks Chat which feed a slot shows (public/js/chat.js).
             connectSrc: ["'self'", "wss:", "https://openvibe.design/api/v1/overlays/lint", "https://openvibe.network", "https://openvibe.chat", "https://openvibe.quest", "https://openvibe.events", "https://openvibe.media", "https://openvibe.games", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "https://cloudflareinsights.com", whipConnectSrc],
@@ -718,6 +719,9 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
     // never the entire package, each with its own Content-Type.
     // The tab icons Shared serves by itself (server/web/shared-favicon.js), before the file list below.
     require('./web/shared-favicon').register(app);
+    // The app icons and manifest Shared builds (/shared/icons, /shared/manifest), and the old brand addresses that now
+    // answer Shared's bytes (server/web/brand-family.js): before the file list below and before the public/ files.
+    require('./web/brand-family').register(app);
     app.use('/shared', (req, res, next) => {
         const fileName = path.basename(req.path);
         const type = sharedFiles.typeOf(fileName);
@@ -923,6 +927,8 @@ app.use('/api/me/elements', require('./elements/routes').ownerRouter);   // the 
 app.use('/api/bench-stream', require('./bench-stream/routes'));
 // Channel ↔ OpenVibe.Bot robot binding (LIVE_BOT_EMBED, off by default: the route answers 404).
 app.use('/api/streams', require('./bot/routes'));
+// Your page on other sites (LIVE_PAGES_ELSEWHERE, off by default: the routes answer 404).
+app.use('/api/streams', require('./profiles-elsewhere/routes'));
 // Agent streams (Agent Streams S1): /api/streams/agent/* — the resource, its tickets, the curtain, the frames. Mounted
 // before the slot/stream router so its paths are never read as a stream id.
 app.use('/api/streams/agent', require('./agent-streams/routes'));
@@ -1120,6 +1126,7 @@ const readiness = observability.createLiveReadiness({
     bootComplete: () => _bootComplete,
     dbQuery: async () => await db.get('SELECT 1 AS ok'),
     sfuReady: () => webrtcSFU.ready === true && !!webrtcSFU.worker,
+    mediaPlane: () => webrtcSFU.mediaPlaneStatus(),
     // A drill asks no other service anything, Media's health included.
     mediaUrl: drill.enabled ? null : mediaClient.MEDIA_URL,
     networkKey: () => require('./auth/auth').networkKeysLoaded(),

@@ -24,6 +24,7 @@ function makeContainer() {
     return {
         renderedEvents: new Set(['5']),       // an event from the previous stream is on screen
         renderedMessages: new Set(['10']),    // its chat rows are on screen too
+        dataset: {},
         querySelector(sel) {
             let m = /data-stream-ev-id="([^"]+)"/.exec(sel);
             if (m) return this.renderedEvents.has(m[1]) ? {} : null;
@@ -55,7 +56,18 @@ function makeContainer() {
         _loadingHistory: false,
         _chatPinned: true,
         scrollChatToBottom: () => {},
-        api: () => (deferred ? deferred.promise : Promise.resolve(payload)),
+        asked: [],
+        api: (url) => { state.asked.push(url); return state.down ? Promise.reject(new Error('offline')) : deferred ? deferred.promise : Promise.resolve(payload); },
+        chatChannelUserId: 7,
+        newest: null,
+        _chatNewestId: () => state.newest,
+        _chatRoomKey: (id) => (id ? `s${id}` : 'c7'),
+        stale: 0, fresh: 0, removed: [], hydrated: [],
+        _chatStaleLater: () => { state.stale++; },
+        _chatStaleDone: () => { state.fresh++; },
+        renderChatStreamHops: () => {},
+        removeMessagesFromDom: (ids) => { state.removed.push(...ids); },
+        hydrateActiveChatHistory: (id) => { state.hydrated.push(id); return Promise.resolve(); },
         renderStreamEventCard: (ev) => {
             state.container.renderedEvents.add(String(ev.id));
             state.container._events = (state.container._events || 0) + 1;
@@ -77,6 +89,8 @@ function makeContainer() {
         ],
     };
     await vm.runInContext('_catchUpRejoinedStream(502, container)', state);
+    assert.deepStrictEqual(state.asked, ['/chat/502/history?limit=500'], 'no line on screen: the newest page');
+    assert.deepStrictEqual([state.container.dataset.room, state.container.dataset.channel, state.fresh], ['s502', '7', 1], 'the pane is the new stream\'s, of the same channel, and up to date');
     assert.deepStrictEqual(drawnEvents, [6], 'the new part’s resume event is caught up once');
     assert.deepStrictEqual(drawnMessages, [11], 'old message id 10 is not duplicated; new row 11 is added');
     assert.strictEqual(state._loadingHistory, false, 'history-loading flag restored');
@@ -165,6 +179,24 @@ function makeContainer() {
         assert.strictEqual(nodes.at(-1).dataset.msgId, '24');
         assert.strictEqual(spoken.length, 2, 'a live goal-reached card still speaks');
     }
+
+    // 12-28: the lines on screen stay and only newer ones are read; a failed read is tried again, a gap too big for
+    // one read is drawn as the newest page.
+    state.asked = []; state.newest = 12; state.chatStreamId = 503; deferred = null;
+    payload = { messages: [{ id: 13, timestamp: '2026-12-18T10:03:00Z' }], complete: true, deleted_ids: [11], events: [] };
+    await vm.runInContext('_catchUpRejoinedStream(503, container)', state);
+    assert.deepStrictEqual(state.asked, ['/chat/503/history?after_id=12&limit=500'], 'the read starts after the newest id on screen');
+    assert.deepStrictEqual(state.removed, [11], 'a line deleted meanwhile goes');
+    assert.strictEqual(drawnMessages.at(-1), 13, 'the newer line is added');
+    state.chatStreamId = null; state.asked = [];
+    await vm.runInContext('_catchUpRejoinedStream(null, container)', state);
+    assert.deepStrictEqual(state.asked, ['/chat/channel/7/history?after_id=12&limit=500'], 'with no stream, the channel\'s history');
+    state.chatStreamId = 504; state.down = true;
+    await vm.runInContext('_catchUpRejoinedStream(504, container)', state);
+    assert.deepStrictEqual([state.stale, state.container.dataset.room], [1, 'c7'], 'a failed read is tried again, and the pane is not called the new stream\'s');
+    state.down = false; payload = { messages: [], complete: false, events: [] };
+    await vm.runInContext('_catchUpRejoinedStream(504, container)', state);
+    assert.deepStrictEqual([state.hydrated, state.container.dataset.room], [[504], 's504'], 'more than one read brings: the newest page');
 
     console.log('chat rejoin catch-up: new part history/events merged, deduped by event and message IDs');
 })().catch((e) => { console.error(e); process.exit(1); });

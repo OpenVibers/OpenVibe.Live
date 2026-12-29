@@ -14,28 +14,13 @@ const sameRobot = (row, token, robotId) => !!row && row.token === token && Strin
 const delivery = require('../chat/chat-delivery');
 const { authenticateWs, wsTokenAllows } = require('../auth/auth');
 
-const RS_OUTBOUND_WINDOW_MS = 60 * 1000;
-const RS_OUTBOUND_MAX = 30;
-const RS_CAPACITY_CODE = 'robotstreamer.capacity';
-const rsOutboundHits = [];
-function rsCapacityError(now) {
-    const err = new Error('RobotStreamer is busy — too many outbound calls. Try again shortly.');
-    err.code = RS_CAPACITY_CODE;
-    err.retryAfter = Math.max(1, Math.ceil((rsOutboundHits[0] + RS_OUTBOUND_WINDOW_MS - now) / 1000));
-    return err;
-}
+const rsOutbound = require('./rs-outbound-cap');
+const RS_CAPACITY_CODE = rsOutbound.CODE;
 function knownViewerCount(value) {
     if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return null;
     const count = Number(value);
     return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
-function rsOutboundAllowed(now = Date.now()) {
-    while (rsOutboundHits.length && now - rsOutboundHits[0] >= RS_OUTBOUND_WINDOW_MS) rsOutboundHits.shift();
-    if (rsOutboundHits.length >= RS_OUTBOUND_MAX) return false;
-    rsOutboundHits.push(now);
-    return true;
-}
-
 const API_HOST = 'api.robotstreamer.com';
 const API_PORT = 443;
 const RS_ORIGIN = 'https://robotstreamer.com';
@@ -188,75 +173,18 @@ class RobotStreamerService {
     }
 
     /**
-     * Sync a OpenVibe.Live stream title to the RobotStreamer robot's name. Best-effort and
-     * non-blocking: fetches the account's current settings, changes only the target robot's
-     * robot_name, and echoes everything else back to /v2/set_user_settings (RS's save takes
-     * the whole account payload + robots-as-objects; omitting a robot would delete it).
+     * Sync a OpenVibe.Live stream title to the RobotStreamer robot's name. Best-effort and non-blocking: through
+     * server/profiles-elsewhere (read the whole account, change only this robot's robot_name, write everything back,
+     * read again), one write at a time per account. True when the robot has the title, also when it had it already.
      */
     async syncRobotName(integration, newTitle) {
+        const title = String(newTitle || '').trim();
+        if (!integration?.token || !integration?.robot_id || !title) return false;
         try {
-            const token = integration?.token;
-            const robotId = integration?.robot_id;
-            // owner_name may be blank if the integration was set up by pasting a token —
-            // fall back to the user_name embedded in the JWT.
-            const userName = integration?.owner_name || this.decodeToken(token)?.user_name;
-            const title = String(newTitle || '').trim();
-            if (!token || !robotId || !userName || !title) return false;
-
-            const settings = await this._rsApiPost('/v1/get_user_settings', { user_name: userName, token });
-            if (!settings || (settings.status && settings.status !== 'ok' && settings.status !== true)) return false;
-
-            const robots = (settings.robots || [])
-                .map(r => (typeof r === 'string' ? safeJsonParse(r, null) : r))
-                .filter(Boolean);
-            if (!robots.some(r => String(r.robot_id) === String(robotId))) return false;   // robot not on this account
-
-            const sendRobots = robots.map(r => ({
-                robot_id: r.robot_id,
-                robot_name: String(r.robot_id) === String(robotId) ? title : r.robot_name,
-                robot_desc: r.robot_desc || '',
-                tts_price: r.tts_price != null ? r.tts_price : '0',
-                pip_camera_id: r.pip_camera_id || '',
-                control_filter: r.control_filter || 'all',
-                control_enabled: r.control_enabled != null ? r.control_enabled : 'true',
-                panels: (typeof r.panels === 'string' ? safeJsonParse(r.panels, r.panels) : r.panels) || [],
-                robot_delete: false,
-            }));
-
-            // Build the EXACT body /v2/set_user_settings expects. get_user_settings uses
-            // DIFFERENT field names for some values (chat_filter_type → filter_type_chat,
-            // chat_filter_enabled → filter_enable), so spreading it verbatim breaks the save.
-            const body = {
-                user_name: userName,
-                token,
-                email: settings.email || '',
-                avatar: settings.avatar || '',
-                over18: !!settings.over18,
-                nsfw_broadcaster: !!settings.nsfw_broadcaster,
-                stream_key: settings.stream_key || '',
-                filter_type_chat: settings.chat_filter_type || 'all',
-                filter_enable: !!settings.chat_filter_enabled,
-                chat_ip_throttling: !!settings.chat_ip_throttling,
-                record_streams: settings.record_streams !== false,
-                clip_streams: settings.clip_streams !== false,
-                chat_filter_words: Array.isArray(settings.chat_filter_words) ? settings.chat_filter_words : [''],
-                chat_limit: String(settings.chat_limit || '500'),
-                subscription_icon: settings.subscription_icon || '',
-                viewer_tags_enabled: settings.viewer_tags_enabled !== false,
-                robots: sendRobots,
-            };
-
-            const res = await this._rsApiPost('/v2/set_user_settings', body);
-            // RS returns status:true on save even when a non-blocking field warning (e.g. an
-            // empty stream_key) is present in the error array. A title error would name field
-            // "robot_name". Treat status:true as success unless the error array flags robots.
-            const errs = Array.isArray(res?.error) ? res.error : [];
-            const robotErr = errs.some(e => /robot|name/i.test(e?.field || '') || /robot|name/i.test(e?.error || ''));
-            const ok = !!res && (res.status === true || res.status === 'ok') && !robotErr;
-            if (!ok) console.warn('[RS] Title sync not confirmed:', JSON.stringify(res?.error || res?.status_readable || res || ''));
-            return ok;
+            await require('../profiles-elsewhere').mirrorTitle('robotstreamer', integration, title);
+            return true;
         } catch (err) {
-            console.warn('[RS] Title sync failed:', err.message);
+            console.warn('[RS] Title sync not confirmed:', err.message);
             return false;
         }
     }
@@ -476,11 +404,10 @@ class RobotStreamerService {
         return endpoints;
     }
 
-    async robotPageLoad(token, robotId, { signal, userAgent } = {}) {
+    async robotPageLoad(token, robotId, { signal } = {}) {
         // Global outbound cap (plan-restream-accounts §4): robot_page_load calls across every
         // person share one bucket, so a busy hour cannot pound robotstreamer.com.
-        const now = Date.now();
-        if (!rsOutboundAllowed(now)) throw rsCapacityError(now);
+        rsOutbound.take();
         const body = JSON.stringify({
             token,
             robot_id: robotId,
@@ -499,7 +426,6 @@ class RobotStreamerService {
                     'Content-Length': Buffer.byteLength(body),
                     'Origin': RS_ORIGIN,
                     'Referer': `${RS_ORIGIN}/`,
-                    ...(userAgent ? { 'User-Agent': userAgent } : {}),
                 },
                 timeout: 15000,
             }, (res) => {
@@ -853,7 +779,11 @@ class RobotStreamerService {
             console.warn(`[RS] Passthrough relay unavailable — RobotStreamer video restream disabled for stream ${stream.id} (chat mirror still active). Install werift or unset RS_PASSTHROUGH=0.`);
         }
 
-        if (!current() || integration.mirror_chat === 0) return null;
+        if (!current()) return null;
+        // Presses on the robot's buttons, when its owner turned them on (rs-presses.js; off by default, never in a drill).
+        require('./rs-presses').start(stream, integration).catch((err) => console.warn(`[RS] Button presses for stream ${stream.id}:`, err.message));
+
+        if (integration.mirror_chat === 0) return null;
         if (existingBridge) return existingBridge;
         // Main's #1669: a bridge left from another robot or token is replaced, never reused.
         if (this.chatBridges.has(stream.id)) this.stopChatBridge(stream.id);
@@ -1030,6 +960,7 @@ class RobotStreamerService {
     stopForStream(streamId) {
         this.clearStreamViewerCount(streamId);
         this.stopChatBridge(streamId);
+        require('./rs-presses').stop(streamId);
         try { require('./rs-passthrough-relay').stop(streamId); } catch { /* ignore */ }
     }
 
@@ -1320,5 +1251,5 @@ class RobotStreamerService {
 }
 
 module.exports = new RobotStreamerService();
-module.exports._rsOutbound = { hits: rsOutboundHits, allowed: rsOutboundAllowed, MAX: RS_OUTBOUND_MAX };
+module.exports._rsOutbound = rsOutbound;
 module.exports.RS_CAPACITY_CODE = RS_CAPACITY_CODE;

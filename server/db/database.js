@@ -376,7 +376,7 @@ async function getRecentStreams(limit = 20) {
  * kind and agent_streams.visibility of its slot. null: no such stream.
  */
 async function getStreamPictureGate(streamId) {
-    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, s.is_live, s.replay_removed_at, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
             COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
         FROM streams s
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
@@ -607,7 +607,10 @@ function pingStreamStarted(userId) {
  * Keep the reservation's origin even after publication (also used for ancestry).
  */
 async function confirmOpenrePublication(streamId, { native = false, afterPublication } = {}) {
-    const won = await get(`UPDATE stream_openre_reservations AS r SET published_at = ov_now()
+    // Native media publishes at the instant it was stamped (media_seen_at, the statement before): ov_now() here could
+    // read the next second, and the resume card's gap (from published_at) would then be a second off the stream's start.
+    const stamp = native ? 'COALESCE(s.media_seen_at, ov_now())' : 'ov_now()';
+    const won = await get(`UPDATE stream_openre_reservations AS r SET published_at = ${stamp}
         FROM streams s WHERE s.id = r.stream_id AND r.stream_id = ? AND r.published_at IS NULL
           AND s.is_live = 1 AND s.ended_at IS NULL
           AND (s.media_seen_at IS NOT NULL OR EXISTS (
@@ -2614,12 +2617,24 @@ async function getPipCandidateSlots(userId, excludeId = null) {
 }
 
 async function deleteManagedStream(managedStreamId, userId) {
-    // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
-    // (migration 0079), and so do a private or unlisted agent stream's: without the slot they would read as listed and
-    // come back onto the lists.
-    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ${hiddenSlotSql('ms')} FROM managed_streams ms WHERE ms.id = ?), false),
-        managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
-    return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
+    return await tx(async () => {
+        // The slot is locked first, as the title writers lock it (manual-title-write, auto title v2's finish): a title
+        // written meanwhile is either in the history removed below or finds no slot. An agent stream's visibility is on
+        // its agent_streams row, which the slot's lock does not hold: it is share-locked too (the order the delete's
+        // cascade takes), so a change to private saved at the same moment is waited for and read below, not missed.
+        const owned = await get('SELECT id FROM managed_streams WHERE id = ? AND user_id = ? FOR UPDATE', [managedStreamId, userId]);
+        if (owned) await get('SELECT managed_stream_id FROM agent_streams WHERE managed_stream_id = ? FOR SHARE', [managedStreamId]);
+        const slot = owned ? await get(`SELECT ${hiddenSlotSql('ms')} AS hidden FROM managed_streams ms WHERE ms.id = ?`, [managedStreamId]) : null;
+        // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
+        // (migration 0079), and so do a private or unlisted agent stream's: without the slot they would read as listed and
+        // come back onto the lists.
+        await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ${hiddenSlotSql('ms')} FROM managed_streams ms WHERE ms.id = ?), false),
+            managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
+        // A hidden slot's titles go with it: its history rows keep the slot's id and nothing else says they were hidden,
+        // and some have no stream (a slot title changed off air), so the channel's public titles would list them.
+        if (slot && slot.hidden) await run('DELETE FROM stream_title_history WHERE managed_stream_id = ? AND user_id = ?', [managedStreamId, userId]);
+        return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
+    });
 }
 
 async function getManagedStreamBroadcastSettings(managedStreamId, userId) {
@@ -3602,6 +3617,7 @@ async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = 
         'stream_name',
         'owner_name',
         'last_validated_at',
+        'button_presses',
     ]);
     // RobotStreamer is configured per stream slot; account-level rows are no longer written.
     const slotId = managedStreamId || null;
@@ -3689,7 +3705,7 @@ async function createRestreamDestination(userId, fields) {
 async function updateRestreamDestination(id, fields, expectedRevision = null) {
     const allowed = new Set(['name', 'server_url', 'stream_key', 'enabled', 'auto_start', 'quality_preset',
         'custom_video_bitrate', 'custom_audio_bitrate', 'custom_fps', 'custom_encoder_preset', 'srt_latency_ms', 'srt_passphrase',
-        'channel_url', 'chat_relay', 'powerchat_relay', 'powerchat_count_views', 'managed_stream_id', 'connection_id']);
+        'channel_url', 'chat_relay', 'powerchat_relay', 'powerchat_count_views', 'managed_stream_id', 'connection_id', 'keep_title']);
     const filtered = Object.entries(fields || {}).filter(([key]) => allowed.has(key));
     if (!filtered.length) return await getRestreamDestinationById(id);
 
@@ -3705,6 +3721,11 @@ async function updateRestreamDestination(id, fields, expectedRevision = null) {
     const res = await run(`UPDATE restream_destinations SET ${updates.join(', ')} WHERE ${where}`, params);
     if (expectedRevision != null && !res.changes) return null;
     return await getRestreamDestinationById(id);
+}
+
+/** What the site said the last time a title was sent to it (null: it took it). Not an edit: the revision stays. */
+async function setRestreamDestinationPageError(id, text) {
+    await run('UPDATE restream_destinations SET page_error = ? WHERE id = ?', [text == null ? null : String(text).slice(0, 300), id]);
 }
 
 async function deleteRestreamDestination(id) {
@@ -5614,7 +5635,7 @@ module.exports = {
     // Restream destinations
     getRestreamDestinationsByUserId, getRestreamDestinationById,
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,
-    createRestreamDestination, updateRestreamDestination, deleteRestreamDestination,
+    createRestreamDestination, updateRestreamDestination, setRestreamDestinationPageError, deleteRestreamDestination,
     getPlatformConnection, getPlatformConnectionById, getPlatformConnectionsByUserId,
     upsertPlatformConnection, updatePlatformConnectionTokens, updatePlatformConnectionLiveStatus, updatePlatformConnectionLiveStatusIfChannel, deletePlatformConnection,
     // PowerChat

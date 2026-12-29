@@ -38,7 +38,7 @@ const MANIFEST_DIRS = ['js', 'css', 'fragments'];
 const OWN_PAGE_ONLY = new Set(['/js/popout-guests.js', '/css/popout-guests.css']);
 /** Shared files public/js loads with ov.url() (test/shared-urls-versioned.test.js keeps this list and the code in step). */
 const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
-    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js', '/shared/ov-terms.js',
+    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-picker.js', '/shared/ov-timeline.js', '/shared/player-prefs.js', '/shared/ov-terms.js',
     '/shared/ov-chat-embed.js', '/shared/ov-arrange.js',
     // A channel's paste cards open the shared rich preview (public/js/app-channel.js _channelPasteTips).
     '/shared/ov-preview.js', '/shared/ov-preview.css',
@@ -49,6 +49,7 @@ const homeAppRow = require('./home-app-row');
 const critical = require('./critical-css');
 const drill = require('../drill');
 const glyphHtml = require('./glyphs-html');
+const brandFamily = require('./brand-family');
 const siteFooter = require('./site-footer');
 const CORE_CSS = '/css/style.core.css';
 const REF_RE = /(["'])(\/(?:js|css|shared|fragments)\/[A-Za-z0-9_./-]+?\.(?:js|css|html))(?:\?v=[A-Za-z0-9_.-]*)?\1/g;
@@ -368,6 +369,8 @@ function rewriteHtml(html) {
         const h = hashOf(urlPath);
         return h ? `${q}${urlPath}?v=${h}${q}` : m;
     });
+    // The tab icon, touch icon, manifest and share card: Shared's files at their revisions (plan 149, brand-family.js).
+    out = brandFamily.apply(out);
     // The network's icons, drawn here rather than swapped in the browser (plan L49; server/web/glyphs-html.js).
     out = glyphHtml.render(out);
     if (out.includes('</head>') && /\bovg" data-ovg=/.test(out) && !out.includes('id="ov-glyphs-first"')) out = out.replace('</head>', () => `<style id="ov-glyphs-first">${glyphHtml.STYLE}</style>\n</head>`);
