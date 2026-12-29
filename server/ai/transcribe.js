@@ -65,6 +65,10 @@ const PARAKEET_BIN = process.env.PARAKEET_BIN || path.join(HOME, 'whisper.cpp/bu
 const PARAKEET_MODEL = process.env.PARAKEET_MODEL || path.join(HOME, 'whisper.cpp/models/ggml-parakeet-tdt-0.6b-v3-q8_0.bin');
 // Parakeet TDT 0.6B v3's languages (NVIDIA's model card): every other language goes to whisper.
 const PARAKEET_LANGS = new Set(['bg', 'hr', 'cs', 'da', 'nl', 'en', 'et', 'fi', 'fr', 'de', 'el', 'hu', 'it', 'lv', 'lt', 'mt', 'pl', 'pt', 'ro', 'sk', 'sl', 'es', 'sv', 'ru', 'uk']);
+/** Whether Parakeet decodes `language` (production sends every other language to whisper). */
+function parakeetDecodes(language = 'en') {
+    return PARAKEET_LANGS.has(String(language || 'en').slice(0, 2).toLowerCase());
+}
 function parakeetAvailable() {
     if (process.env.ASR_ENGINE === 'whisper') return false;
     try { return fs.existsSync(PARAKEET_BIN) && fs.existsSync(PARAKEET_MODEL); } catch { return false; }
@@ -84,7 +88,7 @@ async function speechLanguage(userId, { local = true } = {}) {
 
 /** The engine a decode in `language` uses: 'parakeet' or 'whisper'. */
 function engineFor(language = 'en') {
-    return parakeetAvailable() && PARAKEET_LANGS.has(String(language || 'en').slice(0, 2).toLowerCase()) ? 'parakeet' : 'whisper';
+    return parakeetAvailable() && parakeetDecodes(language) ? 'parakeet' : 'whisper';
 }
 
 // ── Voice Activity Detection ──────────────────────────────────────────────
@@ -630,4 +634,4 @@ function describe() {
 
 function isLowPower() { return _lowPower; }
 
-module.exports = { _isNoise, speechLanguage, available, describe, engineFor, parseParakeet, parakeetWords, phrasesOfWords, laneStatus, multilingualModel, transcribeWav, transcribeWavDetailed, transcribeMedia, transcribeMediaDetailed, killActive, setLowPower, isLowPower };
+module.exports = { _isNoise, speechLanguage, available, describe, engineFor, parakeetDecodes, threadsFor: _threads, parseParakeet, parakeetWords, phrasesOfWords, laneStatus, multilingualModel, transcribeWav, transcribeWavDetailed, transcribeMedia, transcribeMediaDetailed, killActive, setLowPower, isLowPower };
