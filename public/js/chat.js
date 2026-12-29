@@ -8508,7 +8508,7 @@ function _voicePicker() {
     if (window.OpenVibePicker) return Promise.resolve(window.OpenVibePicker);
     if (!_voicePickerLoad) _voicePickerLoad = new Promise((ok, no) => {
         const s = document.createElement('script');
-        s.src = '/shared/ov-picker.js';
+        s.src = (window.ov && ov.url) ? ov.url('/shared/ov-picker.js') : '/shared/ov-picker.js';
         s.onload = () => (window.OpenVibePicker ? ok(window.OpenVibePicker) : no(new Error('no picker')));
         s.onerror = () => { _voicePickerLoad = null; s.remove(); no(new Error('the picker did not load')); };
         document.head.appendChild(s);

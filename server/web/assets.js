@@ -38,7 +38,7 @@ const MANIFEST_DIRS = ['js', 'css', 'fragments'];
 const OWN_PAGE_ONLY = new Set(['/js/popout-guests.js', '/css/popout-guests.css']);
 /** Shared files public/js loads with ov.url() (test/shared-urls-versioned.test.js keeps this list and the code in step). */
 const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
-    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js', '/shared/ov-terms.js',
+    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-picker.js', '/shared/ov-timeline.js', '/shared/player-prefs.js', '/shared/ov-terms.js',
     '/shared/ov-chat-embed.js', '/shared/ov-arrange.js',
     // A channel's paste cards open the shared rich preview (public/js/app-channel.js _channelPasteTips).
     '/shared/ov-preview.js', '/shared/ov-preview.css',
