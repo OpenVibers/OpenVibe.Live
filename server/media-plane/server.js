@@ -9,6 +9,8 @@
  * The wire is one JSON object per line. A client first says {id: 0, m: 'hello', a: {secret, protocol}}; a wrong
  * secret closes the connection. Then {id, m, a} is answered {id, r} or {id, e}, and the plane's events
  * {ev, id, ...} go to the one attached Live. A new hello takes over from the connection before it (the next Live).
+ * A first line {id: 0, m: 'look', a: {secret}} instead is answered with what the plane holds, in numbers, and the
+ * connection is closed: the attached Live stays (the health check, the deploy's idle wait: scripts/media-plane-look.js).
  */
 const crypto = require('crypto');
 const EventEmitter = require('events');
@@ -16,7 +18,7 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { spawn, fork } = require('child_process');
+const { spawn, fork, execFileSync } = require('child_process');
 const mediasoup = require('mediasoup');
 const config = require('../config');
 const { PROTOCOL, planeSocket, planeSecret, SDP_ARG, PROGRAMS } = require('./client');
@@ -59,6 +61,34 @@ const MAKES = {
 const objects = new Map();   // id → { o, t, parent }, in the order they were made (parents first)
 let worker = null;
 let live = null;             // the attached Live's socket
+let release = null;          // this plane's code: its pinned release directory's name (…/releases/<time>-<sha>), or the commit
+
+/** The release this plane runs: the directory its code is in (the pinned link resolved), else git's commit, else null. */
+function planeRelease(root = path.join(__dirname, '..', '..')) {
+    let dir = root;
+    try { dir = fs.realpathSync(root); } catch { /* keep it */ }
+    if (/-[0-9a-f]{7,40}$/.test(path.basename(dir))) return path.basename(dir);
+    try {
+        return execFileSync('git', ['-c', `safe.directory=${dir}`, '-C', dir, 'rev-parse', '--short=12', 'HEAD'],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).trim() || null;
+    } catch { return null; }
+}
+
+/**
+ * A look at the plane that takes nothing over: what it holds in numbers, its release, its protocol and its `can`.
+ * Never an id, a tag, an address, a stream key or a token. `idle`: it carries nobody (no transport, no process, no
+ * relay), so it may be restarted or moved to another release (docs/media-plane.md).
+ */
+function look(startedAt) {
+    const held = { router: 0, transport: 0, producer: 0, consumer: 0, process: 0, relay: 0 };
+    let sending = 0;
+    for (const { o, t } of objects.values()) {
+        held[t] = (held[t] || 0) + 1;
+        if ((t === 'process' || t === 'relay') && o.state === 'sending') sending++;
+    }
+    return { protocol: PROTOCOL, release, pid: process.pid, workerPid: worker ? worker.pid : null, startedAt, can: CAN,
+        attached: !!live, rooms: held.router, held, sending, idle: !held.transport && !held.process && !held.relay };
+}
 
 const send = (socket, msg) => { if (socket && !socket.destroyed) socket.write(JSON.stringify(msg) + '\n'); };
 const emit = (msg) => send(live, msg);
@@ -104,8 +134,11 @@ function track(o, t, parent) {
  * at ffmpeg's first progress with a frame or output time, and 'ended' with its exit code or signal; an ended one is
  * kept until Live closes it, so a Live that was down hears how it ended.
  */
-function spawnProcess({ id, program, args, sdp, appData }) {
+function spawnProcess({ id, program, bin: asked, args, sdp, appData }) {
     if (!/^[0-9a-f-]{36}$/.test(String(id)) || objects.has(id)) throw new Error('a process needs a new id');
+    // A Live one release older (before step 3b) names a path in `bin`: its basename says which program it meant, and the
+    // plane still runs its own path for it, never Live's.
+    if (program === undefined && typeof asked === 'string' && path.basename(asked) === 'ffmpeg') program = asked === 'ffmpeg' ? 'ffmpeg' : 'ffmpeg-openssl';
     // Live names one of the known programs; the path is the plane's own (its PATH, RESTREAM_OPENSSL_FFMPEG, DATA_DIR).
     if (!Object.hasOwn(PROGRAMS, String(program)) || !Array.isArray(args) || !args.every((a) => typeof a === 'string')) {
         throw new Error('the media plane runs ffmpeg only');
@@ -349,15 +382,17 @@ function serve(socket, secret, startedAt) {
             let q;
             try { q = JSON.parse(line); } catch { return socket.destroy(); }
             if (!hello) {
-                if (q.m !== 'hello' || !sameSecret(q.a && q.a.secret, secret)) {
+                if ((q.m !== 'hello' && q.m !== 'look') || !sameSecret(q.a && q.a.secret, secret)) {
                     console.warn('[MediaPlane] refused a connection without the secret');
                     return socket.destroy();
                 }
+                // A look: answered and closed. It never becomes the attached Live, and nothing else is read from it.
+                if (q.m === 'look') return void socket.end(JSON.stringify({ id: q.id, r: look(startedAt) }) + '\n');
                 hello = true;
                 if (live && live !== socket) live.destroy();
                 live = socket;
                 console.log(`[MediaPlane] Live attached (protocol ${q.a.protocol}, can: ${CAN.join(', ')}); holding ${objects.size} object(s)`);
-                send(socket, { id: q.id, r: { protocol: PROTOCOL, pid: process.pid, workerPid: worker.pid, startedAt, can: CAN } });
+                send(socket, { id: q.id, r: { protocol: PROTOCOL, release, pid: process.pid, workerPid: worker.pid, startedAt, can: CAN } });
                 continue;
             }
             const method = METHODS[q.m];
@@ -371,6 +406,7 @@ function serve(socket, secret, startedAt) {
 async function main() {
     const secret = planeSecret();
     const file = planeSocket();
+    release = planeRelease();
     // The lower half of the RTP range: the upper half is Live's own worker's, for new streams while no plane is attached.
     const ports = config.mediasoup.splitPorts().plane;
     worker = await mediasoup.createWorker({ logLevel: 'warn', rtcMinPort: ports.min, rtcMaxPort: ports.max });
@@ -382,7 +418,7 @@ async function main() {
     const umask = process.umask(0o177);   // the socket is the service user's alone (0600)
     await new Promise((resolve, reject) => server.once('error', reject).listen(file, resolve));
     process.umask(umask);
-    console.log(`[MediaPlane] mediasoup worker ${worker.pid} ready on ${file} (RTP ${ports.min}-${ports.max})`);
+    console.log(`[MediaPlane] mediasoup worker ${worker.pid} ready on ${file} (RTP ${ports.min}-${ports.max}, release ${release || 'unknown'})`);
     const stop = (signal) => {
         console.log(`[MediaPlane] ${signal}: closing ${objects.size} object(s)`);
         for (const { o, t } of objects.values()) if (t === 'process') o.kill('SIGTERM'); else if (t === 'relay') o.close();
@@ -399,4 +435,4 @@ if (require.main === module) {
     main().catch((err) => { console.error(`[MediaPlane] cannot start: ${err.message}`); process.exit(1); });
 }
 
-module.exports = { _METHODS: METHODS, _sameSecret: sameSecret };
+module.exports = { _METHODS: METHODS, _sameSecret: sameSecret, _planeRelease: planeRelease };

@@ -144,6 +144,13 @@ of the plane. The only additions:
 - **One Live at a time.** A newer hello takes over and closes the older connection. During a restart that is the
   new Live taking over from the one draining. Events go to the attached Live only. While none is attached they are
   not kept: `state` says where everything stands.
+- **A look** is the other first line a client may send: `look` with the secret. The plane answers once and closes the
+  connection; the attached Live stays attached. The answer is numbers only: `protocol`, `release` (the name of the
+  release directory the plane runs from, or its commit), `startedAt`, `can`, `attached` (a Live is attached), `rooms`,
+  `held` (routers, transports, producers, consumers, ffmpeg processes, RobotStreamer relays), `sending` and `idle`
+  (no transport, no process, no relay: nobody is on the plane). No id, tag, address, stream key or token.
+  `scripts/media-plane-look.js` prints it (below). The hello's answer carries `release` too, and Live's journal line
+  `media plane attached (release …, …)` shows it.
 
 ## Restarts, crashes and versions
 
@@ -193,6 +200,12 @@ Live deploy needs no plane change. A change that needs one (a new method, a new 
 backward-compatible way where it can, and bumps `PROTOCOL` only when it cannot. A bump then waits for a plane
 upgrade (below).
 
+A Live and a plane of neighbouring releases work together for one release at least. Step 3b renamed what a restream's
+`spawn` names: a plane before it took a path (`bin`), one since takes a name (`program`). So Live sends both, and a
+plane that knows `program` ignores `bin`; a plane given only `bin` (an older Live) runs its own ffmpeg for it, the
+OpenSSL one when the path is not plain `ffmpeg`, and never the path itself. `bin` goes one release after every plane
+knows `program`.
+
 **Live starts with the switch on and no plane** (not started, a version that refuses, no secret): Live starts its own
 worker and new streams go to it at once (below). It asks the plane again every 2 s; without a secret it says so once
 and does not ask again.
@@ -200,17 +213,40 @@ and does not ask again.
 ## Upgrading the plane itself
 
 The plane's code is small and changes rarely, and so does mediasoup. A plane restart drops every WebRTC connection,
-so it is done **only when nobody streams**:
+so it is done **only when nobody is on the plane**. The plane runs from a pinned release directory of its own,
+`/opt/openvibe.live/media-plane`, a link to one of `/opt/openvibe.live/releases/`, never from `current`: a Live deploy
+switches `current` and prunes old releases, and never changes the plane's code under it. The link is moved only
+when the plane holds nobody.
 
-1. `curl -s https://openvibe.live/api/streams/live` shows no stream, or the plane's journal says
-   `holding 0 object(s)` at its last attach.
-2. Point `/opt/openvibe.live/media-plane` at the new release.
-3. `sudo systemctl restart openvibe-live-media`.
-4. Live attaches again by itself within 2 s.
+The look runs as the service user, which owns the socket, with Live's env file read as the units read it
+(`systemd-run --wait` hands back the script's exit code):
 
-`ovhost` should do this as `ovhost restart live-media --wait-idle`, the same idle wait as `deploy live --wait-idle`
-(an OpenVibe.Host change, see the next steps). The plane runs from its own pinned release, never from `current`, so
-a Live deploy that switches `current` and prunes old releases never changes the plane's code under it.
+```
+look() { sudo systemd-run --quiet --pipe --wait --collect --uid=ubuntu --gid=ubuntu \
+    -p EnvironmentFile=/etc/openvibe/live.env -p Environment=PATH=/usr/local/bin:/usr/bin:/bin \
+    /usr/bin/env node /opt/openvibe.live/media-plane/scripts/media-plane-look.js "$@"; }
+look            # release, protocol, can, Live attached, what it holds
+```
+
+The update, in this order:
+
+1. Pick the release: `NEW=/opt/openvibe.live/releases/<time>-<sha>` (normally the one `current` points at:
+   `NEW=$(readlink -f /opt/openvibe.live/current)`). Its `server/media-plane/client.js` must have the same `PROTOCOL`
+   as the running Live, or Live will refuse the new plane (`grep -m1 PROTOCOL "$NEW/server/media-plane/client.js"`).
+2. Wait until nobody is on the plane: `until look --idle; do sleep 30; done`. `--idle` exits 0 only when the plane
+   holds no transport, no ffmpeg and no relay, 1 while somebody is on it, 2 when no plane answers. A plane from before
+   the look closes the connection unanswered (2): for that one update, wait until
+   `curl -s https://openvibe.live/api/streams/live` lists no stream and the plane's journal says `holding 0 object(s)`.
+3. Move the link and restart, in one go so nobody slips in between:
+   `look --idle && sudo ln -sfn "$NEW" /opt/openvibe.live/media-plane && sudo systemctl restart openvibe-live-media`.
+4. Check: `look` shows the new release and `Live attached: yes` within a few seconds (Live attaches again by itself
+   within 2 s), and `/api/ready` reports `media_plane` ok with `attached: true`.
+
+A stream that starts in the second of step 3 starts on Live's own worker and stays there until it ends (When the plane
+is away). Going back is the
+same sequence with the old release. `ovhost` should do this as `ovhost restart live-media --wait-idle`, the same idle
+wait as `deploy live --wait-idle` (an OpenVibe.Host change, see the next steps), and must not prune the release the
+link points at.
 
 ## Ports and memory
 
@@ -330,7 +366,14 @@ line it prints and every status it sends. After each attach Live hands the setti
 session is not dropped for it: the next connection uses it, and a relay that gave up (a refused token, 12 failures)
 starts again with it (one that gave up keeps its failure until then, or until the streamer presses Retry). Both tests
 look for the token in everything the plane printed, listed and answered (a refusal whose text echoes the token
-included), and the restart test in Live's log.
+included), and the restart test in Live's log. RobotStreamer's answer text (an API refusal, a protoo error) is masked
+and cut to 160 characters before it is put in an error or logged, also when the passthrough runs in Live
+(`test/rs-passthrough-answer-masked.test.js`).
+
+A restart check reads the stream row, so it can be in flight while Live takes the plane's relay back. After it, the
+session is looked at again: one that the plane's relay now carries, that was stopped or replaced, arms no restart
+(before, it started a second relay in the plane and left the first one running for nobody; review of #2128). A start
+from before the attach whose stream ended or whose passthrough was turned off is stopped at the attach, timer and all.
 
 A plane from an older release (step 4 included) says no `rs-relay`, and the passthrough runs in Live as before.
 
@@ -490,10 +533,14 @@ This one restart still cuts, because the in-process worker goes. After it, `/api
   `detail` is `{ switch: 'on', attached, since, reason, streams: { plane, live } }`: attached since when, or the reason
   it is away (`not_running`, `refused`, `version`, `no_answer`, `no_secret`, `lost`), and how many streams are on the
   plane and on Live's own worker. Away is `degraded` (HTTP 200), never down: `sfu` stays ok, on Live's worker. Live's
-  journal says `media plane attached (worker PID …, N room(s) carried on…)` at each attach and `media plane away (…)`
-  once when it goes, not at each try.
+  journal says `media plane attached (release …, worker PID …, N room(s) carried on…)` at each attach and
+  `media plane away (…)` once when it goes, not at each try.
+- **A look at the plane** that does not take it over: `scripts/media-plane-look.js` (above, Upgrading the plane
+  itself). It says the plane's release, protocol and `can`, whether a Live is attached, and what it holds in
+  numbers; `--json` for a monitor. A plane with a different protocol from Live's still answers it, so the look tells
+  "down" from "a release apart".
 - Never check the plane by saying `hello` on its socket while Live runs: a newer hello takes over, and Live attaches
-  again 500 ms later. A look that does not take over is a next step (below).
+  again 500 ms later. The look is the way.
 
 ## When the plane is away
 
@@ -546,6 +593,106 @@ So a stopped or failing plane unit costs the streams it held one reconnect, and 
   can land at any time.
 - No migration and no data: the plane keeps nothing on disk, and the database is untouched.
 
+## The rehearsal
+
+`scripts/media-plane-rehearsal.js` runs a restart with every step on, beside production, before the switch is turned
+on there. From a release directory, as the service user:
+
+```
+cd /opt/openvibe.live/current && node scripts/media-plane-rehearsal.js [--restarts 2] [--keep-logs DIR] [--ports MIN-MAX]
+```
+
+It needs Chrome, ffmpeg, mediasoup's worker and PGlite (a dev dependency) in the release. It installs nothing and
+changes nothing on the server.
+
+**What it starts.** All of it is its own, under one fresh directory in `TMPDIR`:
+
+- a media plane with its own socket and a secret it makes;
+- a second Live (`test/helpers/media-plane-live.js`: Live's own SFU, WHIP, WHEP, `/ws/broadcast`, recorder, restream,
+  RobotStreamer, thumbnail and speech code) on a free port on 127.0.0.1, with its own `DATA_DIR` and an embedded
+  PGlite database it makes;
+- a fake Media, a fake restream destination (an RTMP ingest) and a fake RobotStreamer, all on 127.0.0.1;
+- headless Chrome. One page publishes a picture and a tone over WHIP and watches it over WHEP. A studio page and a
+  player page do the same over `/ws/broadcast`. The stream is recorded, restreamed to both fakes, its speech is
+  captured, and a thumbnail and an AI frame are taken.
+
+Then it stops its Live with SIGTERM, then SIGKILL (in turn, `--restarts` times), and starts it again each time.
+
+**What it prints.** First the settings it uses: the release, the port, `DATA_DIR`, the socket, the RTP ports, the
+fakes and the limits. No secret is printed: the plane's secret is made for the run and never shown. Then one line per
+restart, then the table:
+
+| Part | Before and after | Longest gap |
+|---|---|---|
+| publisher | WHIP session | 0 unless its connection left `connected` |
+| viewer | WHEP session | between two decoded frames |
+| player page | its consumer | between two decoded frames |
+| studio | its producer | between two sent frames |
+| recording | the VOD | between RTP packets at Media |
+| ffmpeg restream | FFmpeg's pid | between chunks at the destination |
+| RobotStreamer | the producer at RobotStreamer | between RTP packets there |
+| speech | the capture's FFmpeg pid | how late a 5 s segment came |
+| thumbnail | the still the plane holds | from Live's start until a grab that works began |
+
+A part is OK when it is the same before and after and its gap is at most 500 ms. The WHIP and WHEP sessions count
+as the same only if their DELETE still reaches them at the end. A thumbnail grab itself takes 5 to 7 s (ffmpeg's
+4 s probe), before a restart as after, so the rehearsal does not count that time as a gap.
+
+Exit codes:
+
+- 0: every part is OK.
+- 1: a part is not OK, or the run failed.
+- 2: it refused, or cannot run here (no Chrome, ffmpeg, mediasoup worker or PGlite). Then nothing was rehearsed.
+
+On this PC, with two restarts, it took 45 s, and every gap was 0 to 122 ms.
+
+**What it refuses**, before it makes anything:
+
+- `DATABASE_URL` or `DATABASE_DIRECT_URL` set at all. It names only the database, never the URL: either
+  production's `ov_live` or a database the rehearsal did not make.
+- `--ports` that overlap production's RTP range (10000-10100, as in `.env.example`), Media's 12000-12199, the stills'
+  27100-27399, port 3000, or `MEDIASOUP_MIN_PORT`-`MAX_PORT` of the shell it runs in. Also any port in the range that
+  is in use (`/proc/net`). Without `--ports` it takes the first free 200 between 40000 and 60000: half for the plane,
+  half for the fake RobotStreamer.
+- a `TMPDIR` that is not an absolute path, that lies in the release or in `/opt/openvibe.live` (a link into either
+  counts), or that is too long for the unix sockets under it; and `--keep-logs` inside `/opt/openvibe.live`.
+- anything LIVE_DRILL refuses for its Live (`server/drill.js` `problems()`): a `DATA_DIR` inside the checkout or
+  `/opt/openvibe.live`, port 3000, a HOST that is not loopback, a socket from systemd.
+
+**What it never touches.** It reads no env file:
+
+- it hands its processes a fresh env, not its own;
+- it runs them from its own directory, so no `.env` in the release is read.
+
+It binds nothing of production's: no socket, port range or directory of the running Live. It loads a guard into its
+Live, its plane and the plane's relays, as LIVE_DRILL does: a connection or a UDP packet reaches only the run's own
+ports on 127.0.0.1 (its RTP range, its Live and its fakes, `OV_REHEARSAL_PORTS`) or a socket in the run's directory,
+in every form of `net.connect`, dgram `send()` and dgram `connect()`. So a service whose default address is a port on
+127.0.0.1 (OpenVibe.AI's 4700, Chat's 4400) looks down to its Live, as every other service does. Each one refused is
+a `[rehearsal] refused …` line in the logs and is counted at the end. Here that was werift's default STUN server,
+which the RobotStreamer relay asks; a call of Live's to the Network (pointed at the dead 127.0.0.1:9) counts too.
+
+**Its limits.** The rehearsal runs at nice 10. A watchdog process in a session of its own checks every 500 ms:
+
+- whether the rehearsal is still there;
+- whether it has run under 5 minutes;
+- whether its processes use under 1.5 GB of proportional memory between them.
+
+Past a limit, the watchdog asks the rehearsal to stop. When the rehearsal ends in any way (normally, after Ctrl-C, a
+crash, SIGKILL or a lost terminal), the watchdog ends everything it left and removes its directory. It first copies
+the logs to `--keep-logs DIR` if that was given. Every process the rehearsal starts carries a random mark of the run
+in its environment, from its first instruction. The rehearsal and the watchdog signal only processes with that mark,
+so never anything they did not start.
+
+The test is `test/media-plane-rehearsal.test.js`:
+
+- the refusals (production's database, another database, production's ports, a port in use, a relative `TMPDIR`
+  and one in the release or in production, each before it makes anything);
+- the guard: TCP and UDP to a port on 127.0.0.1 that is not the run's, or past 127.0.0.1, are refused;
+- a full run with two restarts, whose table is all OK, which leaves no process and no directory, and whose logs
+  `--keep-logs` keeps;
+- a run killed with SIGKILL while its 14 processes ran, which leaves nothing either.
+
 ## Steps
 
 1. **Done:** the separate process, WHIP ingest and WHEP viewing of a stream carried through a Live restart or
@@ -559,11 +706,12 @@ So a stopped or failing plane unit costs the streams it held one reconnect, and 
 5. **Done: live thumbnails, AI frames and speech capture** on plane consumers (above). Also the unit file and drop-in
    as examples (`deploy/systemd/media-plane/`), and the take-back's two repairs (a transport with no consumer is
    refused; a take-back that cannot be sent builds again at once).
-   **Done:** with the switch on and no plane, Live falls back to its own worker for new streams and says so in
-   `/api/ready` (When the plane is away); `LIVE_MEDIA_PLANE=drain` turns it off while streams run (The way back).
-   **Next:** a look at the plane that does not take over from Live (for the health check); and a rehearsal script
-   an operator runs against a second Live on another port of the same server (a test publisher, a viewer, a
-   recording, a restart, a table of the gaps; never a real person's slot, and it cleans up after itself).
+   **Done since:** a look at the plane that does not take it over from Live (`scripts/media-plane-look.js`, for the
+   health check and the plane's update), the plane's update sequence (above), `program` and `bin` across neighbouring
+   releases, and the review fixes of step 3b; the rehearsal (above), the script an operator runs against a second Live
+   on another port of the same server; with the switch on and no plane, Live falls back to its own worker for new
+   streams and says so in `/api/ready` (When the plane is away), and `LIVE_MEDIA_PLANE=drain` turns it off while
+   streams run (The way back).
 6. **`ovhost`**: installs the plane unit and drop-in, keeps the pinned release from pruning, and
    `ovhost restart live-media --wait-idle`. Then the 45-minute stopgap can go for streams the plane carries.
 

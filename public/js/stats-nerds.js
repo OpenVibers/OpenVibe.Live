@@ -97,6 +97,8 @@
     function collectMetrics() {
         const seen = new Set();
         const out = [];
+        // The full board is built on its first open (app-home.js); its numbers are in the sheet either way.
+        if (typeof _buildHeroStatFull === 'function') _buildHeroStatFull(document.getElementById('hero-stat-full'));
         document.querySelectorAll('#hero-stats .hero-stat[data-metric]').forEach((chip) => {
             const metric = chip.dataset.metric;
             if (seen.has(metric)) return;

@@ -108,7 +108,7 @@ class WebRTCSFU extends EventEmitter {
         this._planeState = { attached: true, since: Date.now() };
         const own = [...this.rooms.values()].filter((r) => r.local).length;
         const drain = mediaPlane.draining() && await this._startLocal();
-        console.log(`[WebRTC] media plane attached (worker PID ${plane.pid}, ${this.rooms.size - own} room(s) carried on${own ? `, ${own} stay on Live's own worker until they end` : ''}); new streams go to ${drain ? 'Live\'s own worker (draining)' : 'the plane'}`);
+        console.log(`[WebRTC] media plane attached (release ${plane.release || 'unknown'}, worker PID ${plane.pid}, ${this.rooms.size - own} room(s) carried on${own ? `, ${own} stay on Live's own worker until they end` : ''}); new streams go to ${drain ? 'Live\'s own worker (draining)' : 'the plane'}`);
         this._retireLocal();
     }
 

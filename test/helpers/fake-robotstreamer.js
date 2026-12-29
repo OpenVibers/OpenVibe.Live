@@ -79,6 +79,7 @@ async function fakeRobotStreamer(tmp, { minPort = 46300, maxPort = 46399 } = {})
 
     return {
         origin: `http://127.0.0.1:${api.address().port}`,
+        sfuPort: sfu.address().port,   // its protoo socket (the API names it)
         tokens,
         refuse(token) { refused.add(token); },
         drop() { for (const ws of sockets) ws.terminate(); },

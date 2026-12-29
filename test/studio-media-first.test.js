@@ -160,6 +160,7 @@ function studio({ mode = 'camera', gum = defaultGum, display = () => Promise.res
     };
     const pre = fakeElement('div');
     const fx = {
+        _bcPressedFor: new Set(),
         document: {
             getElementById: (id) => els[id] || null,
             createElement(tag) {
