@@ -3136,7 +3136,11 @@ function handleChatMessage(msg) {
                 const policyKey = `stream:${chatStreamId}`;
                 if (chatSlurPolicy.announcedForKey !== policyKey) {
                     chatSlurPolicy.announcedForKey = policyKey;
-                    addSystemMessage('Heads up: this streamer enabled Anti-Slur Nudge for this chat. This is a channel choice, not a global platform block.');
+                    // Once a day for each channel, not at every visit and after every restart.
+                    const saidKey = `ov:nudge-said:${chatChannelUserId || chatStreamId}`, day = new Date().toDateString();
+                    let said = null;
+                    try { said = localStorage.getItem(saidKey); localStorage.setItem(saidKey, day); } catch { /* said again next time */ }
+                    if (said !== day) addSystemMessage('Heads up: this streamer enabled Anti-Slur Nudge for this chat. This is a channel choice, not a global platform block.');
                 }
             }
             syncSettingsPanelUI();
