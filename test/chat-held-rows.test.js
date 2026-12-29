@@ -26,7 +26,7 @@ const mark = make({ createElement: (t) => new El(t) }, async (p, o) => { calls.p
     const row = new El('div'); row.dataset.msgId = '77';
     mark(row, 'word');
     assert.ok(row.classList.contains('chat-msg-held'));
-    assert.match(row.kids[0].kids[0].textContent, /^Hidden from viewers: racist or hateful words$/);
+    assert.match(row.kids[0].kids[0].textContent, /^Hidden from viewers: Anti-Slur Nudge$/);
     mark(row, 'sender');
     assert.strictEqual(row.kids.length, 1, 'marked again: one bar');
     mark(row, 'word');

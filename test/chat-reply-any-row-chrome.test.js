@@ -286,9 +286,9 @@ async function holdThenMoved(p) {
             assert.equal(sent[0].reply_to_id,41);assert.equal(sent[0].reply_ref,undefined);
             assert.equal(sent[1].reply_ref.id,'chat:81');assert.equal(sent[1].message,'Fixture answer');
             assert.equal(sent[2].reply_ref.id,'chat:81');assert.match(sent[2].message,/updates shipped — Fixture answer$/);
-            // Use the two real send functions, an inert socket, and a harmless sentinel moderation term.
+            // Use the two real send functions and an inert socket.
             const cross=await p.evaluate(`(() => {
-                const old=chatWs, prior=chatSlurPolicy, out=[], remains=[], pane=getChatEl().input, floating=document.getElementById('fcw-chat-input');
+                const old=chatWs, out=[], remains=[], pane=getChatEl().input, floating=document.getElementById('fcw-chat-input');
                 const row=document.querySelector('[data-deploy-id="81"]'), mirror=document.createElement('div');
                 document.getElementById('fcw-messages').append(mirror);
                 try {
@@ -297,17 +297,20 @@ async function holdThenMoved(p) {
                     pane.value='room';sendChat(pane);
                     setChatReply({id:42,username:'Viewer'},mirror);pane.value='room again';sendChat(pane); remains.push(_chatReplyTo?.id);
                     floating.value='global again';fcwSendChat();
-                    chatSlurPolicy={enabled:true,terms:['fixtureblocked'],regexes:[],useBuiltin:false};
-                    const target={ref:{kind:'event',id:'chat:81',title:'fixtureblocked title'}};
+                    const target={ref:{kind:'event',id:'chat:81',title:'fixture title'}};
                     setChatReply(target,row);pane.value='allowed answer';sendChat(pane);
-                    setChatReply(target,row);pane.value='fixtureblocked own text';sendChat(pane);
-                    return {out,remains,kept:pane.value,nudge:!!document.getElementById('chat-slur-nudge-modal')};
-                } finally {chatWs=old;chatSlurPolicy=prior;clearChatReply();mirror.remove();}
+                    // A room that says its nudge is on, as Chat did until 12-29: every word still goes to Chat, nothing pops up.
+                    const word=['k','y','k','e'].join('');
+                    handleChatMessage({type:'auth',username:'viewer',role:'user',slur_filter_enabled:true,slur_filter_terms:['fixtureword'],slur_filter_regexes:[]});
+                    handleChatMessage({type:'slur-blocked',message:'old popup'});
+                    clearChatReply();pane.value='fixtureword '+word;sendChat(pane);
+                    return {out,remains,sent:out.at(-1).message==='fixtureword '+word,left:pane.value,popup:!!document.querySelector('[id*="slur"],[class*="slur-nudge"]')};
+                } finally {chatWs=old;clearChatReply();mirror.remove();}
             })()`);
             assert.deepEqual(cross.remains,[41,42],'sending from the other surface preserves the selected reply');
-            assert.deepEqual(cross.out.map(m=>m.reply_to_id??null),[null,41,null,42,null],'only the owning surface attaches the reference');
-            assert.equal(cross.out[4].message,'allowed answer');assert.equal(cross.out[4].reply_ref.id,'chat:81');
-            assert.equal(cross.kept,'fixtureblocked own text');assert.equal(cross.nudge,true,'original-text moderation remains in place');
+            assert.deepEqual(cross.out.slice(0,5).map(m=>m.reply_to_id??null),[null,41,null,42,null],'only the owning surface attaches the reference');
+            assert.equal(cross.out[4].message,'fixture title — allowed answer');assert.equal(cross.out[4].reply_ref.id,'chat:81');
+            assert.deepEqual([cross.sent,cross.left,cross.popup],[true,'',false],'no word stays behind in the box, no popup');
             assert.deepStrictEqual(p.state.errors || [], [], 'no page errors');
             await p.close();
             console.log(`reply-any-row ${width}px ${theme}: all ${kinds.length} choices, quote, fallback, no jump (input delivery resamples ${deliveryRetries})`);
