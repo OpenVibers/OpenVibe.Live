@@ -23,9 +23,12 @@ function _homeFeedWords(post) {
 function _homeFeedOrder(el, glimpse) {
     const list = el.querySelector('.ovfd-list');
     if (!list) return { list, cards: [], needsMore: false };
-    const remaining = [...list.querySelectorAll(':scope > .ovfd-post')].map(post => ({ post, words: _homeFeedWords(post) }));
+    // One line ("1 person joined today") cannot fill a tile the height of its row: it stands only where nothing richer is.
+    const line = (x) => x.post.classList.contains('is-line');
+    const read = [...list.querySelectorAll(':scope > .ovfd-post')].map(post => ({ post, words: _homeFeedWords(post) }));
+    const remaining = [...read.filter(x => !line(x)), ...read.filter(line)];
     const sourceCount = remaining.length, cards = [];
-    let previous = '', collided = false;
+    let previous = '', collided = read.filter(x => !line(x)).length < glimpse && read.some(line);
     while (remaining.length && cards.length < glimpse) {
         let i = 0;
         if (previous && remaining[0].words === previous) {

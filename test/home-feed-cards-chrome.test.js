@@ -39,7 +39,10 @@ const secondInvite = item('chat','invite-b',2,'Invite code: XYZ456','An invite c
 const thirdInvite = item('chat','invite-c',3,'Invite code: JKL789','An invite code for the same app');
 const photo = item('media','photo',4,'A picture worth a look','', {media:{thumb:'https://openvibe.media/fixture-feed.png',width:640,height:360}});
 const other = item('games','other',5,'Something different','A little news from Games');
+const joined = item('report','joined',2,'1 person joined today','698 people on OpenVibe so far',{kind:'member'});
+const live = (n,age) => item('live','s'+n,age,'Evening stream','',{id:'f:live:stream:'+n,kind:'live',actor:{name:'Fixture'},media:{thumb:'https://openvibe.media/fixture-feed.png',width:640,height:360,length:900}});
 const fixtures = {
+    tiles: {'':{items:[deals,joined,live(12,3),live(11,3.5),photo],next_cursor:'next'},next:{items:[short,other],next_cursor:null}},
     layout: {'':{items:[deals,short,...numbers,long],next_cursor:null}},
     duplicate: {'':{items:[short,firstInvite,secondInvite,thirdInvite],next_cursor:'next'},next:{items:[photo,other],next_cursor:null}},
     media: {'':{items:[photo,short],next_cursor:null}}
@@ -68,7 +71,7 @@ const server = http.createServer((req,res)=>{
     const p=new URL(req.url,'http://fixture').pathname;
     res.setHeader('Cache-Control','no-store');
     res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://openvibe.media data:; frame-src 'none'");
-    if(p==='/'||p==='/duplicate'||p==='/media'||p==='/layout'){res.setHeader('content-type','text/html');return res.end(markup);}
+    if(p==='/'||p==='/duplicate'||p==='/media'||p==='/layout'||p==='/tiles'){res.setHeader('content-type','text/html');return res.end(markup);}
     if(p==='/fixture.js'){res.setHeader('content-type','text/javascript');return res.end(fixtureScript);}
     const s=p.startsWith('/shared/')&&p.split('/').length===3?path.basename(p):null;
     if(assets.has(p)||(s&&shared.isBrowserFile(s))){res.setHeader('content-type',p.endsWith('.css')?'text/css':p.endsWith('.js')?'text/javascript':'application/octet-stream');return res.end(s?fs.readFileSync(shared.path(s)):read(p.slice(1)));}
@@ -134,6 +137,16 @@ function spread(values) {return Math.max(...values)-Math.min(...values);}
         const page=await h.openPage(browser,await browser.newContext(),{width:1634,height:900});
         await page.on('Fetch.requestPaused',({requestId})=>page.send('Fetch.fulfillRequest',{requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'image/png'}],body:pixels}).catch(()=>{}));
         await page.send('Fetch.enable',{patterns:[{urlPattern:'https://openvibe.media/fixture-feed.png',resourceType:'Image'}]});
+        await page.goto(base+'/duplicate',{maxMs:8000});await theme(page,'vibe');await page.evaluate('mountCards()',20000);
+        await wait(page,'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length===4&&!!document.getElementById("ovh-styles")?.sheet');
+        await page.goto(base+'/tiles',{maxMs:8000});await theme(page,'vibe');await page.evaluate('mountCards()',20000);
+        await wait(page,'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length===4&&!!document.getElementById("ovh-styles")?.sheet');
+        const tiles=(await evalFn(page,boxes)).posts, titles=tiles.map(p=>p.title).join(' | ');
+        assert.ok(!/joined today/.test(titles),'a one-line card takes no tile while a richer one is there: '+titles);
+        const lives=tiles.find(p=>/went live/.test(p.title)), still=tiles.find(p=>/picture worth/.test(p.title));
+        assert.ok(lives&&still,titles);
+        assert.ok(lives.image.height>=lives.image.width*9/16-1,'several streams show a whole picture, not a strip: '+JSON.stringify(lives.image));
+        for(const p of [lives,still])assert.ok(p.acts.top-p.image.bottom<=80,'the picture takes the room its taller neighbour makes: '+p.title+' '+(p.acts.top-p.image.bottom));
         await page.goto(base+'/duplicate',{maxMs:8000});await theme(page,'vibe');await page.evaluate('mountCards()',20000);
         await wait(page,'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length===4&&!!document.getElementById("ovh-styles")?.sheet');
         const duplicate=await evalFn(page,boxes);assert.equal(duplicate.posts.length,4);
