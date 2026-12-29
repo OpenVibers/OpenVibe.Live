@@ -142,7 +142,7 @@ let browser;
             await p.evaluate(`${sw}.click(); true`);
             assert.deepStrictEqual((await p.evaluate('__shown()')).map((x) => x[0]), ['520', '521', '522'], 'on again: it is back');
             await p.evaluate(`${sw}.click(); currentUser = { ...currentUser, role: 'streamer' }; applyChatSettings(); true`);
-            assert.deepStrictEqual([(await p.evaluate('__shown()')).length, await p.evaluate(`${sw}.closest('label').hidden`)], [3, true], 'without the rank the switch is not there and hides nothing');
+            assert.deepStrictEqual([(await p.evaluate('__shown()')).length, await p.evaluate(`${sw}.closest('label').getClientRects().length`)], [3, 0], 'without the rank the switch is not on the screen and hides nothing');
             // The chat over a fullscreen picture is what viewers see: the line comes there once somebody lets it through.
             await p.evaluate(`_chatScreenLine(${JSON.stringify(row(530, HELD, { held: { why: 'word' } }))}); _chatScreenLine(${JSON.stringify(row(531, PLAIN))}); true`);
             const screen = '_fullscreenChatRecent.filter((e) => e.id).map((e) => Number(e.id))';
