@@ -6,12 +6,24 @@
    - Only for the room's owner, and only when Chat's own settings for the room carry `help_notice_enabled` (Chat knows
      the address) and it is on: else nothing is asked, nothing shows and nothing is logged.
    - A notice is for this person's own room only; a frame about any other room is dropped.
-   - Never a sound, never in a frame (an overlay or a captured page). Done is kept in this browser. */
+   - Never a sound, never in a frame (an overlay or a captured page). Done is kept in this browser, with the notice's
+     count: a follow-up (more lines since) brings it back.
+   - The list is read again each time the socket (re)opens, so a notice sent while it was down still shows; a failed read
+     is tried again, and never stops the socket.
+   - Switched off, or signed out in another tab: what shows goes at once and the socket closes. */
 (function () {
     'use strict';
-    const S = { user: null, channel: null, notices: new Map(), ws: null, retry: 2000, timer: null };
+    const S = { user: null, channel: null, notices: new Map(), ws: null, retry: 2000, timer: null, listTimer: null, listRetry: 2000 };
     const doneKey = () => `ov-help-done:${S.user}`;
-    const doneIds = () => { try { return new Set(JSON.parse(localStorage.getItem(doneKey()) || '[]')); } catch { return new Set(); } };
+    /** id → the count (`more`) it had when Done was pressed. */
+    const doneIds = () => {
+        try {
+            const v = JSON.parse(localStorage.getItem(doneKey()) || '{}');
+            if (Array.isArray(v)) return new Map(v.map((id) => [String(id), 0]));
+            return new Map(Object.entries(v && typeof v === 'object' ? v : {}).map(([id, more]) => [id, Number(more) || 0]));
+        } catch { return new Map(); }
+    };
+    const isDone = (gone, n) => gone.has(n.id) && (Number(n.more) || 0) <= gone.get(n.id);
     const onDashboard = () => location.pathname.startsWith('/dashboard');
     const lineOf = (n, key) => { try { return Number(new URL(n.link, location.origin).searchParams.get(key)) || 0; } catch { return 0; } };
     const pathOf = (n) => { try { const u = new URL(n.link, location.origin); return u.pathname.startsWith('/dashboard/moderation') ? u.pathname + u.search : '/dashboard/moderation'; } catch { return '/dashboard/moderation'; } };
@@ -78,9 +90,13 @@
         }
         if (box.parentElement !== top || top.firstElementChild !== box) top.prepend(box);
         const gone = doneIds();
-        const open = [...S.notices.values()].filter((n) => !gone.has(n.id)).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+        const open = [...S.notices.values()].filter((n) => !isDone(gone, n)).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+        const tall = box.offsetHeight;
         box.replaceChildren(...open.map(card));
         box.hidden = !open.length;
+        // Notices that come in after Open the line scrolled to its line push it down: keep the marked line in view.
+        const mark = document.activeElement;
+        if (box.offsetHeight !== tall && mark && mark.classList && mark.classList.contains('dash-mod-marked')) mark.scrollIntoView({ block: 'center' });
     }
 
     function take(n) {
@@ -91,17 +107,48 @@
     }
     function done(id) {
         const gone = doneIds();
-        gone.add(id);
-        try { localStorage.setItem(doneKey(), JSON.stringify([...gone].slice(-200))); } catch { /* storage blocked: hidden until reload */ }
+        const n = S.notices.get(id);
+        gone.delete(id);
+        gone.set(id, Number(n && n.more) || 0);
+        try { localStorage.setItem(doneKey(), JSON.stringify(Object.fromEntries([...gone].slice(-200)))); } catch { /* storage blocked: hidden until reload */ }
         render();
+    }
+    /** Forget what shows (switched off, signed out): nothing stays on the screen. */
+    function forget() {
+        S.channel = null;
+        stop();
+        S.notices.clear();
+        render();
+    }
+
+    /** The open notices, read on every (re)open of the socket `ws`; a failed read is tried again while it is open. */
+    async function refresh(ws) {
+        clearTimeout(S.listTimer);
+        const me = S.user, ch = S.channel;
+        try {
+            const data = await api(`/chat/channels/${ch}/moderation/help-notices`);
+            if (S.ws !== ws || S.user !== me || S.channel !== ch) return;   // closed, switched off or another account meanwhile
+            S.listRetry = 2000;
+            for (const n of data.notices || []) take(n);
+        } catch {
+            if (S.ws !== ws || S.user !== me || S.channel !== ch) return;
+            S.listTimer = setTimeout(() => refresh(ws), S.listRetry * (0.75 + Math.random() / 2));
+            S.listRetry = Math.min(S.listRetry * 2, 60000);
+        }
     }
 
     function connect() {
         if (S.ws || !S.channel || !onDashboard()) return;
         const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/chat`);
         S.ws = ws;
-        ws.onopen = () => { S.retry = 2000; ws.send(JSON.stringify({ type: 'join', token: localStorage.getItem('token') || undefined })); };
+        ws.onopen = () => {
+            if (S.ws !== ws) return;
+            S.retry = 2000;
+            ws.send(JSON.stringify({ type: 'join', token: localStorage.getItem('token') || undefined }));
+            refresh(ws);
+        };
         ws.onmessage = (e) => {
+            if (S.ws !== ws) return;
             let m = null;
             try { m = JSON.parse(e.data); } catch { return; }
             if (m && m.type === 'help_notice') take(m.notice);
@@ -116,6 +163,7 @@
     }
     function stop() {
         clearTimeout(S.timer);
+        clearTimeout(S.listTimer);
         const ws = S.ws;
         S.ws = null;
         if (ws) try { ws.close(); } catch { /* closed */ }
@@ -133,17 +181,17 @@
         const own = channels.find((c) => Number(c.user_id) === me);
         const settings = (own && own.moderation_settings) || {};
         // Chat names the switch only once it serves the notices; off (or unknown) asks nothing.
-        if (!own || !('help_notice_enabled' in settings) || !Number(settings.help_notice_enabled)) { S.channel = null; stop(); return; }
-        S.channel = Number(own.id);
-        try {
-            const data = await api(`/chat/channels/${S.channel}/moderation/help-notices`);
-            if (S.user !== me) return;
-            for (const n of data.notices || []) take(n);
-        } catch { return; }
-        connect();
+        if (!own || !('help_notice_enabled' in settings) || !Number(settings.help_notice_enabled)) { forget(); return; }
+        const ch = Number(own.id);
+        if (S.channel !== ch) { stop(); S.channel = ch; }
+        connect();   // its open reads the list
     }
 
     document.addEventListener('ov:page', (e) => { if (e.detail && e.detail.page !== 'dashboard') stop(); });
+    // Signed out in another tab: this tab's socket still speaks for the account, so it closes and what shows goes.
+    window.addEventListener('storage', (e) => {
+        if ((e.key === null || e.key === 'token') && S.user && !localStorage.getItem('token')) forget();
+    });
     window.dashHelpNoticesStart = start;
     /** The open notice of line `id` (?line=) or held line `id` (?pending=), for the Moderation tab's search. */
     window.dashHelpNoticeFor = (key, id) => [...S.notices.values()].find((n) => lineOf(n, key) === Number(id)) || null;

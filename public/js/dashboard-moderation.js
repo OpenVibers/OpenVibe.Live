@@ -330,6 +330,8 @@ window.dashSaveChannelModerationSettings = async function dashSaveChannelModerat
             },
         });
         toast('Channel moderation settings saved', 'success');
+        // The help notices at the top follow the switch at once: off takes away what shows, on reads them again.
+        if (document.getElementById(`dash-mod-help-${channelId}`) && typeof window.dashHelpNoticesStart === 'function') window.dashHelpNoticesStart();
         await dashReloadModeration();
     } catch (err) {
         toast(err.message || 'Failed to save moderation settings', 'error');

@@ -10,6 +10,9 @@
 //   3. The switch in the Moderation tab with Chat's sentence, sent on Save; not offered to a moderator.
 //   4. Open the line, ?line= and ?pending=: the line in the Moderation tab, scrolled to and marked.
 //   5. An anon, a viewer and a moderator of another room get nothing, and nobody asks for a room that is not theirs.
+//   6. What breaks it: a notice sent while the socket was down shows after it is back; a failed read (503) still listens
+//      and reads again; a follow-up after Done (a higher count) comes back; switched off, what shows goes at once and
+//      nothing shows on the way back; signed out in another tab, what shows goes and nothing more comes in.
 // OV_SHOTS=<dir> keeps pictures of the notice at each width and theme.
 //   node test/dashboard-help-notices-chrome.test.js
 const assert = require('assert');
@@ -62,7 +65,10 @@ const HELP = { text: 'Help lines to pass on: findahelpline.com · US 988 · Aust
 const notice = (id, owner, at, line, extra = {}) => ({ id, at, who: { name: 'Sam', anon: false }, line, before: ['first line before', 'second line before'],
     room: { channel_id: owner * 10, channel_user_id: owner, stream_id: null, name: `user${owner}` }, link: `http://chat.test/dashboard/moderation?line=501`, help: HELP, more: 0, ...extra });
 const notices = { 7: [notice('hn_7_a', 7, '2026-12-30T10:00:00Z', 'I do not feel safe tonight')] };
-const settingsOf = (ch) => ({ channel_id: ch, ip_approval_mode: 1, ...(known ? { help_notice_enabled: 1 } : {}) });
+let failList = 0;            // the next n reads of the notices answer 503
+let keepSwitch = false;      // the fake keeps what Save sends (section 6)
+const off = new Set();       // rooms whose owner switched it off
+const settingsOf = (ch) => ({ channel_id: ch, ip_approval_mode: 1, ...(known ? { help_notice_enabled: off.has(ch) ? 0 : 1 } : {}) });
 function mine(who) {
     const out = [];
     if (who) out.push({ id: who * 10, user_id: who, title: `user${who}`, moderation_settings: settingsOf(who * 10), moderators: [] });
@@ -80,6 +86,7 @@ function chat(req, res, who, u) {
     const ch = Number(m[1]);
     if (m[2] === '/help-notices') {
         if (!known) return json(404, { error: 'Not found' });
+        if (failList > 0) { failList--; return json(503, { error: 'Chat is restarting' }); }
         return ch === who * 10 ? json(200, { notices: notices[who] || [] }) : json(403, { error: 'Only the channel owner reads these' });
     }
     if (m[2] === '/chat-search') return json(200, { messages: [...lines, { id: 501, username: 'Sam', message: 'I do not feel safe tonight', timestamp: '2026-12-30T10:00:00Z' }] });
@@ -87,7 +94,12 @@ function chat(req, res, who, u) {
     if (!m[2] && req.method === 'PUT') {
         let body = '';
         req.on('data', (c) => { body += c; });
-        req.on('end', () => { puts.push([who, ch, JSON.parse(body)]); json(200, { settings: settingsOf(ch) }); });
+        req.on('end', () => {
+            const b = JSON.parse(body);
+            puts.push([who, ch, b]);
+            if (keepSwitch && b.help_notice_enabled !== undefined) { if (b.help_notice_enabled) off.delete(ch); else off.add(ch); }
+            json(200, { settings: settingsOf(ch) });
+        });
         return;
     }
     json(404, { error: 'Not found' });
@@ -126,6 +138,7 @@ const push = (n) => {
     for (const ws of sockets) ws.send(JSON.stringify({ type: 'help_notice', notice: n }));
 };
 const joined = (person) => [...sockets].some((ws) => ws.person === person);
+const drop = (person) => { for (const ws of sockets) if (ws.person === person) { sockets.delete(ws); ws.terminate(); } };
 
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
@@ -251,7 +264,61 @@ const joined = (person) => [...sockets].some((ws) => ws.person === person);
         assert.ok(!asked.some(([who]) => who === 0), 'an anon asks Chat nothing');
         assert.deepStrictEqual(helpAsked().filter(([who, x]) => x !== `/api/chat/channels/${who * 10}/moderation/help-notices`), [], 'nobody asks for a room that is not theirs');
         assert.strictEqual(await mod.evaluate(`!!document.getElementById('dash-mod-help-100')`), false, 'a moderator is not offered the owner\'s switch');
-        console.log('dashboard-help-notices-chrome: silent without Chat; the owner\'s notice at the top, live, Copy, Done; the switch; ?line= and ?pending= marked; 390/1280 light/dark; nothing for an anon, a viewer or another room\'s moderator');
+        await anon.close(); await viewer.close(); await mod.close();
+
+        // 6a. The socket was down when a notice went out: it shows once the socket is back.
+        p = await open(7);
+        await h.eventually(() => assert.ok(joined(7), 'listening'), { timeout: 5000 });
+        drop(7);
+        push(notice('hn_7_gap', 7, '2026-12-30T10:20:00Z', 'a line sent while the socket was down'));
+        await h.eventually(() => assert.ok(joined(7), 'the socket is back'), { timeout: 5000 });
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_gap"]')`, 'the notice sent in the gap shows');
+
+        // 6c. Done, then the same person writes more (Chat sends the notice again with a higher count): it comes back.
+        await p.evaluate(`[...document.querySelectorAll('.dash-help-notice[data-notice-id="hn_7_gap"] button')].find((b) => b.textContent.includes('Done')).click(); 1`);
+        assert.ok(!(await p.evaluate(`!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_gap"]')`)), 'Done hides it');
+        push(notice('hn_7_gap', 7, '2026-12-30T10:20:00Z', 'a line sent while the socket was down', { more: 1 }));
+        await until(p, `(document.querySelector('.dash-help-notice[data-notice-id="hn_7_gap"]') || {}).textContent?.includes('1 more line since')`, 'a follow-up after Done comes back');
+        await p.evaluate(`[...document.querySelectorAll('.dash-help-notice[data-notice-id="hn_7_gap"] button')].find((b) => b.textContent.includes('Done')).click(); 1`);
+        push(notice('hn_7_gap', 7, '2026-12-30T10:20:00Z', 'a line sent while the socket was down', { more: 1 }));
+        push(notice('hn_7_mark', 7, '2026-12-30T10:21:00Z', 'a later notice, sent after it'));
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_mark"]')`, 'the frame after it arrived');
+        assert.ok(!(await p.evaluate(`!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_gap"]')`)), 'the same count again stays done');
+
+        // 6e. Signed out in another tab: what shows goes, the socket closes, and nothing more comes in.
+        assert.ok((await cards(p)).length > 0, 'notices show before');
+        await p.evaluate(`localStorage.removeItem('token'); window.dispatchEvent(new StorageEvent('storage', { key: 'token', oldValue: 'tok-7', newValue: null })); 1`);
+        await until(p, `!document.querySelector('#dash-help-notices:not([hidden]) .dash-help-notice')`, 'signed out elsewhere: nothing shows');
+        await h.eventually(() => assert.ok(!joined(7), 'the socket is closed'), { timeout: 5000 });
+        push(notice('hn_7_out', 7, '2026-12-30T10:25:00Z', 'a line after the sign-out'));
+        assert.deepStrictEqual(await cards(p), [], 'nothing comes in after the sign-out');
+        await p.close();
+
+        // 6b. Chat answers 503 to the first read: the dashboard still listens, and reads again.
+        failList = 1;
+        p = await open(7);
+        await h.eventually(() => assert.ok(joined(7), 'listening although the read failed'), { timeout: 5000 });
+        push(notice('hn_7_after503', 7, '2026-12-30T10:30:00Z', 'a line after the failed read'));
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_after503"]')`, 'a live notice shows after a failed read');
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_out"]')`, 'the earlier notices are read again');
+        assert.deepStrictEqual(p.state.errors.filter((e) => e.source !== 'network'), [], 'nothing but the 503 itself is logged as an error');
+
+        // 6d. Switched off: what shows goes at once, and nothing shows on the way back to the dashboard.
+        keepSwitch = true;
+        await p.evaluate(`navigate('/dashboard/moderation'); 1`);
+        await until(p, `!!document.getElementById('dash-mod-help-70')`, 'the switch');
+        await p.evaluate(`document.getElementById('dash-mod-help-70').checked = false; dashSaveChannelModerationSettings(70); 1`);
+        await until(p, `!document.querySelector('#dash-help-notices:not([hidden]) .dash-help-notice')`, 'switched off: nothing shows');
+        await h.eventually(() => assert.ok(!joined(7), 'switched off: the socket is closed'), { timeout: 5000 });
+        await p.evaluate(`navigate('/dashboard'); 1`);
+        await p.settle({ quietMs: 300, maxMs: 4000 });
+        assert.deepStrictEqual(await cards(p), [], 'switched off: nothing on the way back');
+        await p.evaluate(`navigate('/dashboard/moderation'); 1`);
+        await until(p, `!!document.getElementById('dash-mod-help-70') && !document.getElementById('dash-mod-help-70').checked`, 'the switch, off');
+        await p.evaluate(`document.getElementById('dash-mod-help-70').checked = true; dashSaveChannelModerationSettings(70); 1`);
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_after503"]')`, 'switched on again: the notices are back');
+        await p.close();
+        console.log('dashboard-help-notices-chrome: silent without Chat; the owner\'s notice at the top, live, Copy, Done; the switch; ?line= and ?pending= marked; 390/1280 light/dark; nothing for an anon, a viewer or another room\'s moderator; a gap, a 503, a follow-up after Done, switched off, signed out elsewhere');
     } finally {
         await browser.close();
         for (const ws of sockets) ws.terminate();
