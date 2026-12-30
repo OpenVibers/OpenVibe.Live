@@ -56,7 +56,7 @@
         const who = (n.who && n.who.name) || 'Somebody';
         const time = el('time', 'dash-help-time', new Date(n.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
         time.dateTime = n.at;
-        head.append(el('strong', null, `${who}${n.who && n.who.anon ? ' (guest)' : ''} may need help`), time);
+        head.append(el('strong', null, `${who}${n.who && n.who.anon && !/^anon/i.test(who) ? ' (anon)' : ''} may need help`), time);
         c.append(head);
         for (const b of (Array.isArray(n.before) ? n.before : []).slice(-2)) c.append(el('p', 'dash-help-before', b));
         c.append(el('p', 'dash-help-line', n.line));
