@@ -172,7 +172,7 @@ function refusals(opts, env = process.env) {
     }
     const bound = boundPorts();
     if (opts.ports) out.push(...portProblems(opts.ports, bound, env));
-    else if (!(opts.ports = pickPorts(bound, env))) out.push('no free range of 200 ports between 40000 and 60000');
+    else if (!(opts.ports = pickPorts(bound, env))) out.push('no free range of 200 ports between 20000 and 32000');
     // The run's directory is made in TMPDIR (and removed from it): an absolute one, outside the release and production.
     const { PRODUCTION_ROOT, problems } = require('../server/drill');
     // (os.tmpdir()'s order; a link into either counts as inside, as for a drill's DATA_DIR.)
@@ -187,8 +187,9 @@ function refusals(opts, env = process.env) {
     return out;
 }
 
+// Under 32768: from there on Linux gives ports to every outgoing connection, and one could take a port between this look and its use.
 function pickPorts(bound, env) {
-    for (let lo = 40000; lo + 199 < 60000; lo += 200) if (!portProblems([lo, lo + 199], bound, env).length) return [lo, lo + 199];
+    for (let lo = 20000; lo + 199 < 32000; lo += 200) if (!portProblems([lo, lo + 199], bound, env).length) return [lo, lo + 199];
     return null;
 }
 

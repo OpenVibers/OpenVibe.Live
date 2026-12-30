@@ -712,7 +712,7 @@ timeout. The thumbnail was grabbed only after every other part, so it showed the
   production's `ov_live` or a database the rehearsal did not make.
 - `--ports` that overlap production's RTP range (10000-10100, as in `.env.example`), Media's 12000-12199, the stills'
   27100-27399, port 3000, or `MEDIASOUP_MIN_PORT`-`MAX_PORT` of the shell it runs in. Also any port in the range that
-  is in use (`/proc/net`). Without `--ports` it takes the first free 200 between 40000 and 60000: half for the plane,
+  is in use (`/proc/net`). Without `--ports` it takes the first free 200 between 20000 and 32000: half for the plane,
   half for the fake RobotStreamer.
 - a `TMPDIR` that is not an absolute path, that lies in the release or in `/opt/openvibe.live` (a link into either
   counts), or that is too long for the unix sockets under it; and `--keep-logs` inside `/opt/openvibe.live`.

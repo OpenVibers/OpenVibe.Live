@@ -44,5 +44,12 @@ assert.strictEqual(ctx.just(), false, 'an ask on an old socket says nothing abou
 
 // the two callers leave a fresh ask alone
 assert.match(src, /if \(_watchedJustNow\(2000\)\) \{ startWatchOfferTimeout\(\); return; \}/, 'the rewatch timer: no second ask, the answer timeout armed');
-assert.match(src, /if \(state !== 'connected'\) \{\s*\/\/[^\n]*\n\s*if \(_viewerRewatchTimer \|\| _watchedJustNow\(\)\) return;/, 'the return to the page: no second ask');
+// Every way back to a picture after a return, a wake or a network change goes through one function, and that one asks first whether an ask
+// is fresh, pending or being set up (12-29: _watchAgain; before, the return to the page had the only copy of the rule).
+const again = src.slice(src.indexOf('const _watchAgain = (why, state) => {'), src.indexOf('const _lookAfterWake = async'));
+assert.match(again, /^const _watchAgain = [^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*if \(_viewerRewatchTimer \|\| _watchedJustNow\(\) \|\| _sfuViewerSetupInProgress\) return;/, 'one place to ask again, and it leaves a fresh ask alone');
+assert.strictEqual(again.split("sendPlayerSignal({ type: 'watch' })").length - 1, 1);
+const back = src.slice(src.indexOf('const _lookAfterWake = async'), src.indexOf('const _onOnline = ()'));
+assert.ok(back.includes("if (state !== 'connected') { _watchAgain(why, state || 'none'); return; }"), 'the return to the page: no second ask');
+assert.ok((back.match(/_watchAgain\(/g) || []).length >= 3 && !back.includes("type: 'watch'"), 'nothing there asks past it');
 console.log('watch-once: one ask to watch at a time per socket: passed');
