@@ -84,8 +84,12 @@ const settle = () => new Promise((r) => setImmediate(r));
     assert.match(io.opts.rootMargin, /^0px \d+% 0px 0px$/);
 
     // Near the end: the first page of the feed, without the pick it already shows or anything without a picture.
+    const waiting = row.lastElementChild;
+    assert.ok(!waiting.classList.contains('is-loading'), 'a waiting placeholder stands still');
     io.fire(); io.fire();
+    assert.ok(waiting.classList.contains('is-loading'), 'it pulses once its page is asked for');
     await settle();
+    assert.ok(!row.lastElementChild.classList.contains('is-loading'), 'the next one waits again');
     assert.deepStrictEqual(asked, [`/api/content/moments?limit=${page[1]}`], 'one page at a time');
     assert.deepStrictEqual(titles(), [picks[0].title, picks[1].title, 'Tessy Gestures Mid-Stream', 'Alex’s Chill Cat Stream'], 'no moment twice, none without a picture');
     const recap = [...row.querySelectorAll('.moment-card')].find((a) => /Chill Cat/.test(a.textContent));

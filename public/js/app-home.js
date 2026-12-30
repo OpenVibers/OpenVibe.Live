@@ -2612,6 +2612,7 @@ function homeMomentsTail(row) {
 async function homeMomentsMore(row) {
     if (_homeMoments.loading || _homeMoments.done || _homeMoments.row !== row) return;
     _homeMoments.loading = true;
+    row.querySelector(':scope > .moment-skel')?.classList.add('is-loading');   // homeMomentsTail draws a new one when this is done
     let added = 0;
     try {
         // Up to three pages for one placeholder: a page whose every moment is already shown adds nothing to see.
@@ -3684,7 +3685,8 @@ function homeRailTail(rail, left) {
         const fn = window[rail.loader];
         if (typeof fn !== 'function') return;
         rail.loading = true;
-        Promise.resolve(fn({ more: Math.min(left, HOME_RAIL_BATCH) })).catch(() => {}).finally(() => { rail.loading = false; });
+        skel.forEach((s) => s.classList.add('is-loading'));
+        Promise.resolve(fn({ more: Math.min(left, HOME_RAIL_BATCH) })).catch(() => {}).finally(() => { rail.loading = false; skel.forEach((s) => s.classList.remove('is-loading')); });
     };
     // rootMargin on the right: the batch starts loading about a card before the placeholders come into view.
     rail.tailObserver = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) more(); },
