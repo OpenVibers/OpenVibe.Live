@@ -166,18 +166,19 @@ html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
 
 /* Mid-size PIPs (round on #1629): five buttons plus the title pill do not fit, and the title
    used to push Tuck out of the box. The name goes first; every button stays. The breakpoint
-   follows the button size: 262px at mouse targets, 300px at finger targets. */
-@container ovpip (max-width: 262px) {
+   follows the button size: 262px at mouse targets, 300px at finger targets (as ranges, so a half-pixel box
+   between two bounds still gets one of them). */
+@container ovpip (width < 263px) {
     .ov-pip-title { display: none; }
 }
 @media (pointer: coarse) {
-    @container ovpip (max-width: 300px) {
+    @container ovpip (width < 301px) {
         .ov-pip-title { display: none; }
     }
 }
 /* A small PIP (a phone's 150 px): the buttons keep the bar, the name goes (it is on the PIP's label and its wait), and a
    wait is the mark alone. */
-@container ovpip (max-width: 230px) {
+@container ovpip (width < 231px) {
     .ov-pip-title { display: none; }
     .ov-pip-bar { justify-content: flex-end; padding: 5px 5px 12px; }
     .ov-pip-state-t { display: none; }
@@ -205,36 +206,42 @@ html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
      - under 55 px tall or 48 px wide there is no room for a 32 px target at all, so none is drawn half out of the
        box: a postage stamp keeps its picture, a double tap (or click) makes it large, and M, T and Home still work.
    Never a column the box is too short for: a 102x57 landscape box (a viewer's minimum on a wide window) used to get
-   one 108 px tall, with Reset and Tuck below the box (round 4). */
-@container ovpip (max-width: 140px) {
+   one 108 px tall, with Reset and Tuck below the box (round 4).
+   Every bound is a range (`width < 116px` against `width >= 116px`), never max-width: 115px against min-width: 116px:
+   dragging the resize corner draws half pixels, and a box 89.5 px tall fell between "a column" (90 or more) and
+   "Tuck leaves" (89 or less), so a row of two sat in a 63 px wide box with Mute cut off at its left edge (review on
+   dfc3c3ed). Each height bound also keeps Tuck's centre at least 1 px above the resize corner: Chrome's hit test
+   snaps a half-pixel corner edge, so a centre 0.5 px clear of it still started a resize. */
+@container ovpip (width < 141px) {
     .ov-pip .ov-pip-actions button { width: 32px; height: 32px; }
     .ov-pip .ov-pip-bar { padding: 4px 4px 6px; }
 }
-@container ovpip (max-width: 115px) {
+@container ovpip (width < 116px) {
     .ov-pip .ov-pip-actions [data-act="reset"] { display: none; }
 }
-@container ovpip (max-width: 115px) and (min-height: 124px) {
+@container ovpip (width < 116px) and (height >= 124px) {
     .ov-pip .ov-pip-actions [data-act="reset"] { display: grid; }
 }
-@container ovpip (max-width: 115px) and (min-height: 90px) {
+@container ovpip (width < 116px) and (height >= 90px) {
     .ov-pip .ov-pip-actions { flex-direction: column; gap: 2px; }
 }
-@container ovpip (max-width: 81px) and (max-height: 89px) {
+@container ovpip (width < 82px) and (height < 90px) {
     .ov-pip .ov-pip-actions [data-act="tuck"] { display: none; }
 }
-@container ovpip (max-height: 54px) {
+@container ovpip (height < 55px) {
     .ov-pip .ov-pip-actions { display: none; }
 }
-@container ovpip (max-width: 47px) {
+@container ovpip (width < 48px) {
     .ov-pip .ov-pip-actions { display: none; }
 }
-/* The same above 140 px, where the buttons are 36 px (40 px to a finger) and sit lower: an ultra-wide source's box
-   shorter than the button plus the 28 px (30 px) resize corner would put Tuck's centre under that corner. */
-@container ovpip (min-width: 141px) and (max-height: 56px) {
+/* The same from 141 px, where the buttons are 36 px (40 px to a finger) and sit lower: an ultra-wide source's box
+   shorter than the button plus the 28 px (30 px) resize corner, plus that 1 px, would put Tuck's centre under that
+   corner (a 264.5x58.5 box with the mouse, round on dfc3c3ed). */
+@container ovpip (width >= 141px) and (height < 57px) {
     .ov-pip .ov-pip-actions { display: none; }
 }
 @media (pointer: coarse) {
-    @container ovpip (min-width: 141px) and (max-height: 61px) {
+    @container ovpip (width >= 141px) and (height < 62px) {
         .ov-pip .ov-pip-actions { display: none; }
     }
 }

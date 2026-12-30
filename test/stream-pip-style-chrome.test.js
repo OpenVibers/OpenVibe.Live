@@ -177,7 +177,7 @@ async function sweep(browser, { touch, sizes }) {
             else if (!b.hit) bad.push(`${label}: ${b.act} does not answer a tap at its centre (x=${b.x} y=${b.y}, pip=${m.pip})`);
             else if (b.w < 30) bad.push(`${label}: ${b.act} is only ${b.w}px wide`);
         }
-        const needH = w - 2 > 140 ? (touch ? 62 : 57) : 55;   // under it the 36/40 px buttons would sit under the resize corner
+        const needH = w - 2 >= 141 ? (touch ? 62 : 57) : 55;   // under it the 36/40 px buttons would sit under the resize corner (bounds as in pip.css)
         if (w - 2 >= 48 && h - 2 >= needH && !m.buttons.some((b) => b.act === 'mute')) bad.push(`${label}: Mute is gone though a target fits`);
     }
     await ctx.close();
@@ -242,6 +242,15 @@ async function sweep(browser, { touch, sizes }) {
         for (let w = 40; w <= 170; w += 5) for (let h = 36; h <= 210; h += 6) swept.push([w, h]);
         for (const w of [100, 116, 150, 200]) for (let h = 48; h <= 72; h += 1) swept.push([w, h]);   // every pixel round the thresholds
         for (const s of [[102, 57], [77, 77], [58, 102], [88, 66], [84, 150], [140, 79], [116, 66], [110, 196], [52, 30]]) swept.push(s);
+        // Fractional sizes (review on dfc3c3ed): dragging the resize corner draws half pixels, so every threshold is
+        // crossed in half-pixel steps in both sizes, from just under to just over it: content 47..48, 81..82, 115..116,
+        // 140..141, 230..231, 262..263, 300..301 wide against content 54..57 / 61..62 / 89..90 / 123..124 high, plus
+        // the two recorded boxes (65x91.5 mouse, 264.5x58.5 mouse, 84x56.5 touch).
+        const halfSteps = (lo) => [lo - 0.5, lo, lo + 0.5, lo + 1, lo + 1.5, lo + 2, lo + 2.5];   // border-box, content = - 2
+        for (const cw of [47, 81, 115, 140, 230, 262, 300]) for (const ch of [54, 56, 61, 89, 123]) {
+            for (const w of halfSteps(cw + 1)) for (const h of halfSteps(ch + 1)) swept.push([w, h]);
+        }
+        for (const s of [[65, 91.5], [264.5, 58.5], [84, 56.5], [264.5, 59], [84, 57], [83.75, 91.25], [141.5, 63.5]]) swept.push(s);
         await sweep(browser, { touch: false, sizes: swept });
         await sweep(browser, { touch: true, sizes: swept });
         const minLandscape = await measure(browser, { width: 1280, theme: 'dark', touch: false, query: '?w=102&h=57' });
