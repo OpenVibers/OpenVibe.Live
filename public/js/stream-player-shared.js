@@ -156,14 +156,17 @@ function _spBar(sp, video) {
             _dvrSeekStream(() => (at - _spZero(sp)) / 1000).catch(() => {});
         },
         // Hover pictures: Live's own resolver for the recording part (_dvrFramesCell, as Live's bar), from where that part
-        // starts: never a still from across a gap in it, the newest still at the live end, the 640 px still while paused,
-        // and never a picture that failed to load (the time alone). Over an earlier part: the time alone.
+        // starts: never a still from across a gap in it, the newest still at the live end, the 640 px still while paused.
+        // Only a picture that has loaded is one (as on Live's bar): one still loading or failed is the time alone, with
+        // no box (emptyPicture), and when it loads or fails the open preview is drawn again (_spPreviewRepaint). Over an
+        // earlier part: the time alone.
+        emptyPicture: 'time',
         thumbAt(at) {
             const ms = at - _spZero(sp) - (dvrState.activeAt != null ? dvrState.activeAt : _dvrModel().start) * 1000;
             if (!dvrState.frames || !(ms >= 0)) return null;
             _dvrPreloadFrames(ms);
             const cell = _dvrFramesCell(ms, video.paused);
-            return cell && _dvrFrameImage(cell.url) !== 'failed' ? cell : null;
+            return cell && _dvrFrameImage(cell.url) === 'ok' ? cell : null;
         },
         // The moment link is Live's: the moment the picture shows, on the verified clock only (else none at all).
         shareUrl: (at) => (_spClockSure() && OVDvrTime.momentLink(location.href, at)) || '',
@@ -177,6 +180,13 @@ function _spBar(sp, video) {
             });
         },
     };
+}
+
+/** A hover picture loaded or failed (_dvrFrameImage), or the frames answer changed: the shared bar's open preview is drawn
+ * again where it is, with the picture it now has (none when it failed), without the pointer moving. */
+function _spPreviewRepaint() {
+    const part = _spShared && _spShared.player && _spShared.player.part('timeline'), tl = part && part.timeline;
+    if (tl && typeof tl.repaintPreview === 'function') tl.repaintPreview();
 }
 
 /** Once a second: the bar's timeline and place while someone sees it, and which bar is up (the shared one, once drawn). */

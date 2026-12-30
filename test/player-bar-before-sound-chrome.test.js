@@ -169,7 +169,8 @@ const preview = () => {
     const shared = document.querySelector('#video-overlay .ovtl-preview');
     if (shared) {
         const r = shared.getBoundingClientRect(), thumb = shared.querySelector('.ovtl-thumb'), shown = shared.classList.contains('is-show');
-        return { hidden: !shown, pic: shown && !thumb.classList.contains('is-empty') && /url\(/.test(thumb.style.backgroundImage), sub: shared.querySelector('.ovtl-preview-t span:not(.ovtl-preview-badge)').textContent,
+        return { hidden: !shown, pic: shown && !thumb.classList.contains('is-empty') && /url\(/.test(thumb.style.backgroundImage),
+            emptyBox: shown && getComputedStyle(thumb).display !== 'none' && !/url\(/.test(thumb.style.backgroundImage), sub: shared.querySelector('.ovtl-preview-t span:not(.ovtl-preview-badge)').textContent,
             rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }, box: { left: box.left, right: box.right, top: box.top, bottom: box.bottom } };
     }
     const prev = document.getElementById('dvr-preview');
@@ -177,6 +178,7 @@ const preview = () => {
     const thumb = prev.querySelector('.dvr-preview-thumb');
     return {
         hidden: prev.hidden, pic: !prev.hidden && !prev.classList.contains('no-pic') && getComputedStyle(thumb).display !== 'none' && /url\(/.test(thumb.style.backgroundImage),
+        emptyBox: !prev.hidden && getComputedStyle(thumb).display !== 'none' && !/url\(/.test(thumb.style.backgroundImage),
         sub: prev.querySelector('.dvr-preview-t span').textContent,
         rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }, box: { left: box.left, right: box.right, top: box.top, bottom: box.bottom },
     };
@@ -325,7 +327,7 @@ const until = async (p, expr, what, ms = 6000) => {
                     await new Promise((ok) => setTimeout(ok, 1200));
                     if (phone) { await touch(q, 'touchMove', x, qb.y); await touch(q, 'touchMove', x + 1, qb.y); } else { await mouse(q, 'mouseMoved', x - 1, qb.y); await mouse(q, 'mouseMoved', x, qb.y); }
                 }
-                const s = await until(q, `(() => { const s = window.__preview(); return Object.assign(s, { ok: !s.hidden && s.pic === ${want} }); })()`, `${L}: ${what}`);
+                const s = await until(q, `(() => { const s = window.__preview(); return Object.assign(s, { ok: !s.hidden && s.pic === ${want} && !s.emptyBox }); })()`, `${L}: ${what}`);
                 if (phone) await touch(q, 'touchEnd');
                 return s;
             };
@@ -355,9 +357,8 @@ const until = async (p, expr, what, ms = 6000) => {
                 await touch(f, 'touchStart', x, fb.y);
                 await touch(f, 'touchMove', x, fb.y);
                 const s = await until(f, '(() => { const s = window.__preview(); return Object.assign(s, { ok: !s.hidden && s.pic }); })()', `${L}: a drag at the ${name} shows the preview with its picture`);
-                // The shared bar keeps the preview inside the player first: on a 390 px phone there is no room for it 24 px
-                // above the finger, so it comes down to 22.6 (docs/player-controls.md, for openvibe-shared). Held to 22 there.
-                const clear = mode === 'on' ? 22 : 24;
+                // A fingertip is about 44 px across: the card ends at least 24 px above where it touches, in both bars.
+                const clear = 24;
                 assert.ok(s.rect.bottom <= fb.y - clear, `${L}: at the ${name} the preview is above the finger, not under it (${JSON.stringify(s.rect)}, finger at ${fb.y})`);
                 assert.ok(s.rect.left >= s.box.left && s.rect.right <= s.box.right && s.rect.top >= s.box.top, `${L}: at the ${name} the preview stays inside the player (${JSON.stringify(s)})`);
                 await touch(f, 'touchEnd');

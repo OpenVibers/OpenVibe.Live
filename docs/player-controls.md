@@ -69,7 +69,8 @@ column of the table names what a viewer presses then. It sits where Live's row a
 the overlay. Live's row and bar stay until the shared ones are drawn, so the first press is never later.
 
 - **Switch:** the site setting `live_shared_player` (Admin, Settings), else `LIVE_SHARED_PLAYER` in the environment:
-  `off` (the default), `owner` (the site's owner only) or `on` (everyone). No release and no restart to turn it on or
+  `off` (the default), `owner` (the site's owner only), `staff` (the owner, admins and global mods) or `on`
+  (everyone). Who is who comes from the signed-in account on the server, never from the page's address. No release and no restart to turn it on or
   off again. The channel answer carries it as `shared_player` (`server/streaming/shared-player.js`).
 - **Live's rewind feeds the bar** (`public/js/stream-player-shared.js`): the bar's clock is the wall clock, the
   verified stream start plus stream seconds. Its ranges are Live's earlier parts and the recording up to what can be
@@ -85,8 +86,11 @@ the overlay. Live's row and bar stay until the shared ones are drawn, so the fir
   (`_dvrKey`), not the slider's own 10 s steps.
 - **Hover pictures** are Live's own, through the one resolver Live's bar uses (`thumbAt` → `_dvrFramesCell`, from
   the recording part's own zero): never a still from across a gap inside the recording or for a snapshot whose ranges
-  are confirmed empty, the newest still at the live end, the 640 px still while paused, and never a picture that
-  failed to load (Live keeps which loaded). Over an earlier part the bar shows the time alone, as Live's does.
+  are confirmed empty, the newest still at the live end, the 640 px still while paused, and only a picture that has
+  loaded (Live keeps which loaded). Where there is none (still loading, failed, none near, an earlier part) the time
+  shows alone with no box (`emptyPicture: 'time'`), as on Live's bar; when a picture loads or fails, or a new frames
+  answer comes, the open preview is drawn again in place (`timeline.repaintPreview()`), so it comes in without the
+  pointer moving and nobody sees an empty box over the bar.
 - **The moment link** is Live's (`?t=<ISO>`, `_dvrShareMoment`): the moment the picture shows, on the verified clock.
   Until the server has said when the stream started, the button is off and says why, nothing is copied, and the
   bar's own `shareUrl` is empty (never the bare page address). A copy the browser refuses says "Could not copy link"
@@ -133,9 +137,8 @@ What still speaks against `on`, to check off one by one (the owner turns it on; 
 - [x] The DVR tests that drive Live's bar by its ids (`dvr-seek-chrome`, `dvr-moment-chrome`,
   `player-dvr-preview-chrome`, `player-dvr-highlights-chrome`, `live-dvr-frames-chrome`,
   `player-bar-before-sound-chrome`: the bar takes presses before the tap for sound) run with the switch on as well
-  as off. Two checks hold the shared bar to a little less, each saying why in its test (both written down for
-  openvibe-shared below): a moment with no picture shows the shared preview's glyph box, not the time alone, and on a
-  390 px phone a finger's preview ends 22.6 px above the finger, not 24.
+  as off, at full strength: a moment with no picture shows the time alone with no box, a finger's preview ends at
+  least 24 px above the finger, and no painted frame shows an empty picture box (`test/helpers/shared-bar.js`).
 - [x] The playback rig, HLS, FLV and JSMpeg: hide, drop and freeze come back no slower with the switch on (the table
   below).
 - [x] The playback rig for WebRTC, on local sources only (`scripts/playback-rig-webrtc.js`, the table below): start,
@@ -149,11 +152,11 @@ What still speaks against `on`, to check off one by one (the owner turns it on; 
 - [ ] Shared's line of times keeps a "behind live" readout on a phone, so Live's own `−0:42` can leave the row.
 - [ ] Shared's bar names a part's own gap reason (Live's "Reconnecting" card stays until then), and its hover
   pictures cover earlier parts once Live's frames answer has them.
-- [ ] The `owner` setting has been on for the owner for a week of real streams with no report against it.
-- [ ] openvibe-shared's three items below are released and the pin takes them (none of them is a reason against
-  `owner`). They are OpenVibe.Shared #1414 (the timeline's `emptyPicture` option and `repaintPreview()`), still open
-  on 2026-12-29: neither Shared's main nor 4.579.0 has them, and Live's pin is 4.578.0. Then Live passes
-  `emptyPicture: 'time'`, repaints the preview when a picture fails, and the two checks go back to full strength.
+- [ ] The `owner` setting has been on for the owner for a week of real streams with no report against it (then
+  `staff`, then `on`).
+- [x] openvibe-shared's three items below are released (4.580.0) and the pin takes them (4.586.0): Live passes
+  `emptyPicture: 'time'`, repaints the preview when a picture loads or fails, and the two checks are back to full
+  strength.
 
 ### The playback rig, the switch on against today's
 
@@ -294,7 +297,7 @@ run for this change: this PC's mediasoup has no worker binary.
 - **Marker names as HTML?** Checked in ov-timeline 4.577.0: a mark's name goes in `title`, the preview's in
   `textContent`. Text only.
 
-### For openvibe-shared (not patched from here)
+### For openvibe-shared (all three released in 4.580.0 and used since 4.586.0)
 
 1. `ov-timeline.js` preview: a moment with no picture keeps the 168 px glyph box (`.ovtl-thumb.is-empty`, `display:
    grid`). Live's bar shows the time alone where no picture is near or one failed to load. Asked: an option to leave
