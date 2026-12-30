@@ -120,9 +120,10 @@ async function guardCheck() {
         const sock = dgram.createSocket('udp4');
         await new Promise((resolve) => sock.bind(0, '127.0.0.1', resolve));
         const p = sock.address().port;
-        const busy = rehearsal(['--ports', `${p - 100}-${p + 99}`]);
+        // The range begins at the port in use: the refusal names the first five, and a busy machine has more.
+        const busy = rehearsal(['--ports', `${p}-${p + 199}`]);
         assert.equal(await busy.done, 2, busy.out());
-        assert.match(busy.out(), new RegExp(`refused: ports ${p - 100}-${p + 99} are not free: .*\\b${p}\\b`));
+        assert.match(busy.out(), new RegExp(`refused: ports ${p}-${p + 199} are not free: ${p}\\b`));
         sock.close();
         assert.deepEqual(dirs(), []);
         console.log('media-plane-rehearsal: refuses production\'s database, a database it did not make, production\'s ports and ports in use');

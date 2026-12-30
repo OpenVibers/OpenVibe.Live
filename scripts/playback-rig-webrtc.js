@@ -18,6 +18,8 @@
  *   freeze      hidden, frozen 20 s, shown              quality       the camera goes 4:3, then 16:9 again
  *   pip         picture in picture and back             fullscreen    the row's full screen, the row in it, and back
  *   volume      mute, unmute, 30 % on the slider, kept after a reload
+ *
+ * OV_RIG_LOG=1 adds the page's last 40 player lines to each JSON line (and, in a freeze, when the rig woke and showed it).
  */
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -121,6 +123,8 @@ async function tab(br) {
     const id = (await br.send('Target.createTarget', { url: 'about:blank' })).result.targetId;
     const p = await conn((await (await fetch(`http://127.0.0.1:${CDP}/json/list`)).json()).find((x) => x.id === id).webSocketDebuggerUrl);
     p.id = id; p.errors = [];
+    p.log = [];
+    p.on((ev) => { if (process.env.OV_RIG_LOG && ev.method === 'Runtime.consoleAPICalled') { const t = (ev.params.args || []).map((a) => a.value).join(' '); if (/^\[(Player|PlaybackLife|ViewerHealth)/.test(t)) p.log.push(`${Date.now() % 100000} ${t.slice(0, 160)}`); } });
     p.on((ev) => { if (ev.method === 'Runtime.exceptionThrown') p.errors.push(String((ev.params.exceptionDetails.exception || {}).description || ev.params.exceptionDetails.text).slice(0, 200)); });
     await p.send('Runtime.enable'); await p.send('Page.enable'); await p.send('Network.enable');
     return p;
@@ -191,7 +195,7 @@ async function scenario(br, pub, scn, pubPort) {
     const ratio = (q) => (q.h ? q.w / q.h : 0);
     if (scn === 'sound' || scn === 'muted' || scn === 'freeze') {
         await hide();
-        if (scn === 'freeze') { await wait(2000); await p.send('Page.setWebLifecycleState', { state: 'frozen' }); await wait(20000); await p.send('Page.setWebLifecycleState', { state: 'active' }); await wait(1000); }
+        if (scn === 'freeze') { await wait(2000); await p.send('Page.setWebLifecycleState', { state: 'frozen' }); await wait(20000); p.log.push(`${Date.now() % 100000} rig: active`); await p.send('Page.setWebLifecycleState', { state: 'active' }); await wait(1000); p.log.push(`${Date.now() % 100000} rig: shown`); }
         else { await wait(25000); out.whileHidden = await evalIn(p, PROBE); }
         await show();
         out.back = await untilMoving(p, 20000);
@@ -246,6 +250,7 @@ async function scenario(br, pub, scn, pubPort) {
         out.kept = (await untilMoving(p, 30000)).p;
     }
     out.errors = p.errors.slice(0, 5);
+    if (process.env.OV_RIG_LOG) out.log = p.log.slice(-40);
     await br.send('Target.closeTarget', { targetId: p.id });
     p.ws.close();
     return out;
