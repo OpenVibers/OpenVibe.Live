@@ -17,9 +17,10 @@
  *
  * With LIVE_SHARED_PLAYER on (test/helpers/shared-bar.js) the same index on the real channel page, the shared bar's
  * preview read by its own classes (.ovtl-preview, .ovtl-thumb): the sheet tile from its route, the time with no picture
- * where none is near, no picture for one that failed to load, and the same by finger at 390 px. One check cannot hold
- * there: the shared preview keeps its glyph box (a quiet placeholder) where Live's shows the time alone with no box
- * (written down for openvibe-shared in docs/player-controls.md); it is held to "no picture" instead.
+ * where none is near, no picture for one that failed to load, and the same by finger at 390 px. Held to the same as
+ * Live's: where there is no picture the time shows alone with no box (emptyPicture 'time'), a picture that loads after
+ * the preview opened comes in without the pointer moving (repaintPreview), and no painted frame ever shows an empty
+ * box (window.__emptyBoxes).
  *
  *   node test/live-dvr-frames-chrome.test.js      (OV_SHARED_PLAYER_MODES=off|on: one of the two)
  */
@@ -133,7 +134,7 @@ async function setupOn(start) {
 function stateOn() {
     const prev = document.querySelector('#video-overlay .ovtl-preview'), th = prev.querySelector('.ovtl-thumb');
     return { shown: prev.classList.contains('is-show'), empty: th.classList.contains('is-empty'), background: th.style.backgroundImage,
-        time: prev.querySelector('.ovtl-preview-t b').textContent };
+        time: prev.querySelector('.ovtl-preview-t b').textContent, text: prev.classList.contains('is-text'), box: getComputedStyle(th).display !== 'none' };
 }
 const onPage = SB.inPage + '\n' + [setupOn, stateOn].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
 
@@ -295,12 +296,13 @@ const sheetPainted = `(s) => !s.noPic && s.background.includes('${SHEET}')`;
             let b = await SB.settled(p);
             const at = (sec) => Math.round(SB.xAt(b, START + sec * 1000));
             const move = (x) => p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y: Math.round(b.y) });
+            // The sheet is first asked for by this hover: it comes in when it has loaded, with the pointer still.
             await move(at(100));
-            let s = await until(p, (st) => st.shown && st.background.includes(SHEET), 'a hover near a tile paints the sheet from its picture route');
+            let s = await until(p, (st) => st.shown && st.background.includes(SHEET), 'a hover near a tile paints the sheet from its picture route, once it loaded, without the pointer moving');
             assert.strictEqual(s.empty, false, `${W}: a picture, not the placeholder`);
             assert.ok(answered.some((a) => a.path === SHEET && a.status === 200), `${W}: the browser fetched ${SHEET} and it answered 200 (${JSON.stringify(answered)})`);
             await move(at(855));
-            s = await until(p, (st) => st.shown && st.empty && !st.background, 'with no picture near, the time and no picture');
+            s = await until(p, (st) => st.shown && st.text && !st.box && !st.background, 'with no picture near, the time alone with no box');
             assert.ok(s.time, `${W}: the lonely time names the moment`);
             // The recent tile the index names was pressed into a sheet since (gone on disk): it fails to load, and from
             // then on that moment shows no picture (Live's own record of what loaded, through thumbAt).
@@ -310,13 +312,13 @@ const sheetPainted = `(s) => !s.noPic && s.background.includes('${SHEET}')`;
                 if (dvrState.framesImages.get(location.origin + '${recentTile}') === 'failed' || Date.now() > end) return ok();
                 setTimeout(check, 20); })(); })`);
             assert.ok(answered.some((a) => a.path === recentTile && a.status === 404), `${W}: the gone tile was asked for and missed (${JSON.stringify(answered)})`);
-            await move(at(380));
-            await move(at(365));
-            s = await until(p, (st) => st.shown && st.empty && !st.background, 'a picture that failed to load is no picture');
+            // The pointer has not moved since: the preview drawn again says the time alone, with no box.
+            s = await until(p, (st) => st.shown && st.text && !st.box && !st.background, 'a picture that failed to load is the time alone with no box, the pointer still');
             await move(at(100));
             await until(p, (st) => st.shown && st.background.includes(SHEET), 'and the sheet still shows where it is near');
             await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 });
             await until(p, (st) => !st.shown, 'leaving the bar hides the preview');
+            assert.strictEqual(await p.evaluate('window.__emptyBoxes()'), 0, `${W}, 1280px: no painted frame showed an empty picture box`);
             await p.close();
 
             // finger at 390 px
@@ -329,10 +331,11 @@ const sheetPainted = `(s) => !s.noPic && s.background.includes('${SHEET}')`;
             await until(m, (st) => st.shown && st.background.includes(SHEET), 'a finger drag paints the sheet tile from its picture route');
             await m.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
             await until(m, (st) => !st.shown, 'lifting the finger hides the preview');
+            assert.strictEqual(await m.evaluate('window.__emptyBoxes()'), 0, `${W}, 390px: no painted frame showed an empty picture box`);
             const errors = m.state.errors.filter((e) => !/favicon|404/.test(`${e.url || ''} ${e.text || ''}`)).map((e) => e.source + ': ' + e.text);
             assert.deepStrictEqual(errors, [], `${W}: no page errors`);
             await m.close();
-            console.log('live-dvr-frames-chrome: switch on: the shared preview paints the stills from their route by mouse and finger, and no picture where none is near or one failed ok');
+            console.log('live-dvr-frames-chrome: switch on: the shared preview paints the stills from their route by mouse and finger, once loaded, and the time alone with no box where none is near or one failed ok');
         }
     } finally { await browser.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });

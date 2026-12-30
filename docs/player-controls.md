@@ -69,7 +69,8 @@ column of the table names what a viewer presses then. It sits where Live's row a
 the overlay. Live's row and bar stay until the shared ones are drawn, so the first press is never later.
 
 - **Switch:** the site setting `live_shared_player` (Admin, Settings), else `LIVE_SHARED_PLAYER` in the environment:
-  `off` (the default), `owner` (the site's owner only) or `on` (everyone). No release and no restart to turn it on or
+  `off` (the default), `owner` (the site's owner only), `staff` (the owner, admins and global mods) or `on`
+  (everyone). Who is who comes from the signed-in account on the server, never from the page's address. No release and no restart to turn it on or
   off again. The channel answer carries it as `shared_player` (`server/streaming/shared-player.js`).
 - **Live's rewind feeds the bar** (`public/js/stream-player-shared.js`): the bar's clock is the wall clock, the
   verified stream start plus stream seconds. Its ranges are Live's earlier parts and the recording up to what can be
@@ -85,8 +86,11 @@ the overlay. Live's row and bar stay until the shared ones are drawn, so the fir
   (`_dvrKey`), not the slider's own 10 s steps.
 - **Hover pictures** are Live's own, through the one resolver Live's bar uses (`thumbAt` → `_dvrFramesCell`, from
   the recording part's own zero): never a still from across a gap inside the recording or for a snapshot whose ranges
-  are confirmed empty, the newest still at the live end, the 640 px still while paused, and never a picture that
-  failed to load (Live keeps which loaded). Over an earlier part the bar shows the time alone, as Live's does.
+  are confirmed empty, the newest still at the live end, the 640 px still while paused, and only a picture that has
+  loaded (Live keeps which loaded). Where there is none (still loading, failed, none near, an earlier part) the time
+  shows alone with no box (`emptyPicture: 'time'`), as on Live's bar; when a picture loads or fails, or a new frames
+  answer comes, the open preview is drawn again in place (`timeline.repaintPreview()`), so it comes in without the
+  pointer moving and nobody sees an empty box over the bar.
 - **The moment link** is Live's (`?t=<ISO>`, `_dvrShareMoment`): the moment the picture shows, on the verified clock.
   Until the server has said when the stream started, the button is off and says why, nothing is copied, and the
   bar's own `shareUrl` is empty (never the bare page address). A copy the browser refuses says "Could not copy link"
@@ -133,9 +137,8 @@ What still speaks against `on`, to check off one by one (the owner turns it on; 
 - [x] The DVR tests that drive Live's bar by its ids (`dvr-seek-chrome`, `dvr-moment-chrome`,
   `player-dvr-preview-chrome`, `player-dvr-highlights-chrome`, `live-dvr-frames-chrome`,
   `player-bar-before-sound-chrome`: the bar takes presses before the tap for sound) run with the switch on as well
-  as off. Two checks hold the shared bar to a little less, each saying why in its test (both written down for
-  openvibe-shared below): a moment with no picture shows the shared preview's glyph box, not the time alone, and on a
-  390 px phone a finger's preview ends 22.6 px above the finger, not 24.
+  as off, at full strength: a moment with no picture shows the time alone with no box, a finger's preview ends at
+  least 24 px above the finger, and no painted frame shows an empty picture box (`test/helpers/shared-bar.js`).
 - [x] The playback rig, HLS, FLV and JSMpeg: hide, drop and freeze come back no slower with the switch on (the table
   below).
 - [x] The playback rig for WebRTC, on local sources only (`scripts/playback-rig-webrtc.js`, the table below): start,
@@ -149,11 +152,11 @@ What still speaks against `on`, to check off one by one (the owner turns it on; 
 - [ ] Shared's line of times keeps a "behind live" readout on a phone, so Live's own `−0:42` can leave the row.
 - [ ] Shared's bar names a part's own gap reason (Live's "Reconnecting" card stays until then), and its hover
   pictures cover earlier parts once Live's frames answer has them.
-- [ ] The `owner` setting has been on for the owner for a week of real streams with no report against it.
-- [ ] openvibe-shared's three items below are released and the pin takes them (none of them is a reason against
-  `owner`). They are OpenVibe.Shared #1414 (the timeline's `emptyPicture` option and `repaintPreview()`), still open
-  on 2026-12-29: neither Shared's main nor 4.579.0 has them, and Live's pin is 4.578.0. Then Live passes
-  `emptyPicture: 'time'`, repaints the preview when a picture fails, and the two checks go back to full strength.
+- [ ] The `owner` setting has been on for the owner for a week of real streams with no report against it (then
+  `staff`, then `on`).
+- [x] openvibe-shared's three items below are released (4.580.0) and the pin takes them (4.586.0): Live passes
+  `emptyPicture: 'time'`, repaints the preview when a picture loads or fails, and the two checks are back to full
+  strength.
 
 ### The playback rig, the switch on against today's
 
@@ -210,6 +213,50 @@ or the media session when the tab is left): Live's row has no button for it and 
 The freeze was slow in both, and it was Live's WebRTC viewer, not the row: after the page woke, its receive transport
 went `disconnected`, then `failed` about 15 s later, and only then did the player watch again (`SFU transport failed
 — re-watching`). Repaired below.
+
+### The row on a live WebRTC stream, switch on against off (2026-12-30)
+
+The same isolated setup as the rig above (its own network with loopback only, a throwaway PGlite, a WHIP publisher
+with Chrome's fake camera), Live started with `LIVE_SHARED_PLAYER=off` and then `on`, the channel page in a real Chrome
+on a virtual display at 390 (touch), 844x390 (a phone held sideways, touch), 768 and 1280 px.
+
+- **The same with the switch on:** play and pause, mute and unmute (75 % back), the volume at 30 % kept after a reload,
+  full screen by its button, picture in picture offered, the watching-now badge, time live and stats where they fit,
+  clip, no sideways scroll at any width, no page errors. Every control on the picture and reached by a press, 44 px on
+  touch (40 px with a mouse, as Live's own). Nothing folded into More at these widths.
+- **Repaired here:** on a phone the first press on the shared row did nothing, even with the row in plain sight.
+  player.js lets a press through only on a row it thinks awake, and on a phone nothing woke it (the picture's taps are
+  Live's). Live's own wake (a pointer, a touch or a key on the player) now wakes the shared row too, before the press
+  reaches it, so its first press works as on Live's own row, and a press on a row that has faded still only shows it
+  (Live's `ovControlsWake`, for both rows). `player-bar-before-sound-chrome` fails without it.
+- **The volume slider on touch** is 36 px tall with the switch on (24 px on Live's own row, sideways only). Its Mute
+  button beside it is 44 px.
+- **Not shown by this walk, with both switch settings:** the rewind bar and its pictures (no Media here: the Chrome tests
+  above hold them at 390 and 1280), captions (no caption source here: `player-live-captions-chrome`), and the keys (the
+  walk's presses did not reach the player in either setting: `player-controls-walk-chrome` holds them). The fake camera
+  cannot send a portrait picture (it sent 720x720), so a portrait stream is held by `player-shape` and `live-shape`.
+  After the publisher stopped, both settings showed "Getting your viewer ready" for the 9 s watched, not an offline
+  card. An audio-only stream kept its row and play button in both. Live's channel player has no theatre mode and no
+  quality menu, and the pop-out keeps Live's own row (the switch is never on there).
+- **Seen in both, not the player:** with no network, the "You're offline" pill is dark words on a dark pill in a light
+  theme.
+
+What the row costs a phone (`bench/1229/without.js`: 390 px, touch, the CPU slowed 4x, the first 8 s, medians of 5,
+milliseconds of the page's own thread). "Without the row's files" blocks `stream-player-shared.js` and
+`ov-player-core.js` with the switch on, so Live's own row stays. The control loads the same page again; the gap between
+it and "as it is" is the noise.
+
+| Switch | Run | Long tasks over 50 ms | Style | Layout | Script | All tasks |
+| --- | --- | --- | --- | --- | --- | --- |
+| off | as it is | 816 | 1899 | 705 | 1070 | 6800 |
+| off | control | 951 | 1903 | 695 | 1126 | 6885 |
+| on | as it is | 906 | 2004 | 652 | 1099 | 6732 |
+| on | control | 781 | 1983 | 691 | 1063 | 6810 |
+| on | without the row's files | 701 | 1829 | 705 | 1004 | 6587 |
+
+Within the on run the row costs 150 to 175 ms of style, 60 to 95 ms of script and 145 to 225 ms of all tasks over 8 s,
+a little more than the noise (20 ms of style, 85 ms of all tasks). Between the two runs the difference stays within the
+noise.
 
 ### A wake: the picture back at once (2026-12-29)
 
@@ -294,7 +341,7 @@ run for this change: this PC's mediasoup has no worker binary.
 - **Marker names as HTML?** Checked in ov-timeline 4.577.0: a mark's name goes in `title`, the preview's in
   `textContent`. Text only.
 
-### For openvibe-shared (not patched from here)
+### For openvibe-shared (all three released in 4.580.0 and used since 4.586.0)
 
 1. `ov-timeline.js` preview: a moment with no picture keeps the 168 px glyph box (`.ovtl-thumb.is-empty`, `display:
    grid`). Live's bar shows the time alone where no picture is near or one failed to load. Asked: an option to leave

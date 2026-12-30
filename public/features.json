@@ -448,6 +448,7 @@
         "/shared/ov-icon-picker.js",
         "/js/settings.js",
         "/js/dashboard-moderation.js",
+        "/js/dashboard-help-notices.js",
         "/js/powerchat.js",
         "/js/dashboard.js",
         "/js/bench-stream-dashboard.js",

@@ -4005,6 +4005,7 @@ function _dvrFrameImage(url) {
         known.set(url, to);
         const prev = document.getElementById('dvr-preview');
         if (prev && !prev.hidden && prev.dataset.pic === url && dvrState.previewX != null) _dvrPreviewPaint(dvrState.previewX, dvrState.previewFingerY);
+        if (typeof _spPreviewRepaint === 'function') _spPreviewRepaint();   // the shared bar's (LIVE_SHARED_PLAYER)
     };
     const im = new Image();
     im.onload = settle('ok');
@@ -4088,6 +4089,7 @@ async function _loadDvrFrames() {
         }
         if (dvrState.frames && dvrState.frames.status === 'pending') _scheduleDvrFramesRetry(url);
         else if (dvrState.framesRetry && dvrState.framesRetry.url === url) dvrState.framesRetry = null;
+        if (typeof _spPreviewRepaint === 'function') _spPreviewRepaint();   // a new answer: the shared bar's open preview
     } catch {
         // Transient failure: bounded-backoff retry on the same active URL, never a dead end.
         if (dvrState.framesUrl === url) _scheduleDvrFramesRetry(url);

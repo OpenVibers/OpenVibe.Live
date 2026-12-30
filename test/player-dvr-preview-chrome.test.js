@@ -8,7 +8,9 @@
 // With LIVE_SHARED_PLAYER on (test/helpers/shared-bar.js) the same hovers on the shared bar (ov-timeline.js in the
 // shared row, the real channel page, stream-player.js and stream-player-shared.js), read by its own classes: the paused
 // still, the playing tile (loaded once), the time alone over the earlier part, no picture for a snapshot whose ranges
-// are confirmed empty, none from across a gap inside the recording, and leaving the bar hides it.
+// are confirmed empty, none from across a gap inside the recording, and leaving the bar hides it. Where there is no
+// picture the shared preview shows the time alone with no box (emptyPicture 'time'), as Live's does, and no painted
+// frame ever shows an empty box.
 //
 //   node test/player-dvr-preview-chrome.test.js      (OV_SHARED_PLAYER_MODES=off|on: one of the two)
 //   OV_TIMELINE_PATH=/path/to/ov-timeline.js node test/player-dvr-preview-chrome.test.js  (override; the pin serves it from 4.465.0)
@@ -157,7 +159,8 @@ function setupOn(frames, start) {
 }
 function thumbOn() {
     const prev = document.querySelector('#video-overlay .ovtl-preview'), th = prev.querySelector('.ovtl-thumb');
-    return { bg: th.style.backgroundImage, empty: th.classList.contains('is-empty'), shown: prev.classList.contains('is-show') };
+    return { bg: th.style.backgroundImage, empty: th.classList.contains('is-empty'), shown: prev.classList.contains('is-show'),
+        alone: prev.classList.contains('is-text') && getComputedStyle(th).display === 'none' };
 }
 const onPage = SB.inPage + '\n' + [setupOn, thumbOn].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
 
@@ -260,13 +263,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             for (const sec of [719, 723, 719]) await look(sec, (t) => t.shown && t.bg.includes('/frames/s0.webp'), 'the playing hover paints the sheet tile');
             assert.ok((hits['/frames/s0.webp'] || 0) <= before + 2, `${W}: the sheet loads once per area (${before} -> ${hits['/frames/s0.webp']})`);
             // Over the earlier part (stream 128 s): no recording picture, the time alone.
-            await look(128, (t) => t.shown && t.empty && !t.bg, 'over the earlier part the time alone');
+            await look(128, (t) => t.shown && t.alone && !t.bg, 'over the earlier part the time alone, with no box');
             // A snapshot whose ranges are confirmed empty: no picture, though the index has one near.
             await p.evaluate('dvrState.ranges = []');
-            await look(719, (t) => t.shown && t.empty && !t.bg.includes('/frames/'), 'confirmed-empty ranges show no picture');
+            await look(719, (t) => t.shown && t.alone && !t.bg.includes('/frames/'), 'confirmed-empty ranges show no picture');
             // A restarted recording: a gap from 5 s to 15 s of it. A moment in the gap shows no still from across it.
             await p.evaluate('dvrState.ranges = [{ from: 0, to: 5000 }, { from: 15000, to: 900000 }]');
-            await look(719, (t) => t.shown && t.empty && !t.bg.includes('/frames/'), 'a moment in a gap of the recording shows no picture from across it');
+            await look(719, (t) => t.shown && t.alone && !t.bg.includes('/frames/'), 'a moment in a gap of the recording shows no picture from across it');
             await look(711, (t) => t.shown && t.bg.includes('/frames/s0.webp'), 'a moment before the gap still has its own');
             await p.evaluate('dvrState.ranges = null');
             // Leaving the bar hides the preview.
@@ -275,6 +278,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             let gone = false;
             while (!gone && Date.now() < end) { gone = !(await p.evaluate('window.__thumbOn()')).shown; if (!gone) await wait(50); }
             assert.ok(gone, `${W}: leaving the bar hides the preview`);
+            assert.strictEqual(await p.evaluate('window.__emptyBoxes()'), 0, `${W}: no painted frame showed an empty picture box`);
             const errors = p.state.errors.filter((e) => !/favicon|404/.test(`${e.url || ''} ${e.text || ''}`)).map((e) => e.source + ': ' + e.text);
             assert.deepStrictEqual(errors, [], `${W}: no page errors`);
             await p.close();
