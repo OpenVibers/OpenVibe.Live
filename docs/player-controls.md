@@ -258,6 +258,10 @@ Three more, from #2154's review:
 - **A picture's frames decide:** the look counted every packet, so a frozen picture whose sound went on counted as
   arriving. Now decoded frames decide when there is a picture, packets only when there is only sound or the streamer's
   camera is paused (`OVWake.arrived`).
+- **Hidden is the site's rule only:** the site's page sends no watch and opens no new socket while it is behind another
+  app; its return does both (`OVPlaybackLife.hidden`, since 12-10). The embed and the popout keep playing and asking
+  while hidden, as before: an OBS browser source says it is hidden while it is in neither program nor preview, and a
+  popout made ready in a scene that is not on yet would have been black at the cut (`test/stream-offer-consumer.test.js` 11).
 
 `test/media-plane-take-back-chrome.test.js` runs the embed's scripts (dvr-time, ov-wake, the player) in real Chrome
 against a fake signaling server:

@@ -1712,7 +1712,9 @@ async function initWebRTC(stream, options = {}) {
             _viewerRewatchTimer = setTimeout(() => {
                 _viewerRewatchTimer = null;
                 if (!player?.ws || player.ws.readyState !== WebSocket.OPEN) return;
-                if (window.OVWake && window.OVWake.hidden) return;   // the return watches again
+                // The site's page only (ov-playback-life.js): the embed and the popout, an OBS browser source among them,
+                // which reports itself hidden while it is in neither program nor preview, play and ask while hidden (12-30).
+                if (window.OVPlaybackLife?.hidden) return;   // the return watches again
                 // Another path asked a moment ago: its answer is on the way (and if none comes, the timeout asks again).
                 if (_watchedJustNow(2000)) { startWatchOfferTimeout(); return; }
                 _rewatchCount++;
@@ -2165,7 +2167,7 @@ async function initWebRTC(stream, options = {}) {
                 _viewerReconnectTimer = null;
                 if (!player || _viewerIntentionalClose || _myGen !== _playerGen) return;
                 if (player.ws && player.ws.readyState <= WebSocket.OPEN) return;   // another path reconnected already
-                if (window.OVWake && window.OVWake.hidden) return;   // the return reconnects
+                if (window.OVPlaybackLife?.hidden) return;   // the return reconnects (the site's page only, as above)
                 try {
                     const newWs = _guardSocket(new WebSocket(wsUrl));
                     player.ws = newWs;

@@ -19,6 +19,7 @@ const offersPath = path.join(root, 'public/js/stream-offers.js');
 // The page's wake (12-30): every page with the player loads it (the site with ov-playback-life.js on it, the embed and
 // the popout alone), and the session follows it.
 const wakePath = path.join(root, 'public/js/ov-wake.js');
+const lifePath = path.join(root, 'public/js/ov-playback-life.js');
 const playerPath = path.join(root, 'public/js/stream-player.js');
 const features = JSON.parse(fs.readFileSync(path.join(root, 'public/features.json'), 'utf8'));
 const playerSrc = fs.readFileSync(playerPath, 'utf8');
@@ -49,7 +50,9 @@ const W2 = 'wss://next.example/ws/broadcast';
 const scopedUrl = (base, id) => `${base}?streamId=${id}&role=viewer`;
 const flush = (ms = 15) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
+// hidden: the page loads behind another tab (an OBS browser source in neither program nor preview says so too);
+// life: the site's page, with ov-playback-life.js on ov-wake.js (the embed and the popout load ov-wake.js alone).
+function makeHarness({ search = '', behavior = () => 'ok', hidden = false, life = false } = {}) {
     const log = { calls: [], statuses: [], sockets: [], ready: [], history: [], winListeners: new Map(), docListeners: new Map() };
     class FakeWS {
         static OPEN = 1; static CLOSING = 2; static CLOSED = 3; static CONNECTING = 0;
@@ -137,7 +140,7 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
     });
     const win = record(log.winListeners), doc = record(log.docListeners);
     const document = {
-        hidden: false, visibilityState: 'visible',
+        hidden, visibilityState: hidden ? 'hidden' : 'visible',
         getElementById: (id) => elements[id] || null,
         querySelector: () => null,
         addEventListener: doc.add, removeEventListener: doc.remove,
@@ -165,6 +168,7 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
     const load = (file) => vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
     load(sharedPlayerPath);
     load(wakePath);
+    if (life) load(lifePath);
     assert.ok(sandbox.OVStreamPlayer && typeof sandbox.OVStreamPlayer.play === 'function', 'Shared OVStreamPlayer loaded');
     vm.runInContext(`var player = null, playerType = null, streamRef = null, _playerGen = 0, _sfuViewerSetupInProgress = false,
         _totalIceFailures = 0, MAX_ICE_FAILURES = 25, PLAYER_SIGNALING_MAX_BUFFERED_AMOUNT = 256 * 1024, dvrState = { isLive: true };`, ctx);
@@ -434,6 +438,30 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
     assert.equal(q.handOffs()[1][1], 1621);
     assert.equal(q.handOffs()[1][2] && q.handOffs()[1][2].signalingUrl, scopedUrl(W, 1621), 'the next stream still plays its offered path');
 
+    // 11. The embed and the popout load hidden (a tab behind another, an OBS browser source in neither program nor
+    //     preview): they watch at once and a dropped socket opens again while hidden, as before 12-30, when ov-wake.js
+    //     came to them. Only the site's page (ov-playback-life.js) waits for its return, as it has since 12-10.
+    const eh = makeHarness({ hidden: true });
+    assert.equal(eh.ctx.initPlayer(streamFor(1630, [])), true);
+    await eh.waitUntil(() => eh.log.sockets.length === 1 && eh.log.sockets[0].watches() === 1, 'the hidden embed asks to watch', 2500);
+    await eh.waitUntil(() => eh.log.ready.length === 1, 'the hidden embed plays');
+    const ehWs = eh.log.sockets[0];
+    ehWs.close();
+    await eh.waitUntil(() => vm.runInContext('player._sfuLostWith === player._sfuRecvTransport', eh.ctx), 'the embed handled its socket\'s close');
+    eh.fire(eh.log.winListeners, 'online');   // a wake while hidden: the dead socket opens again now
+    await eh.waitUntil(() => eh.log.sockets.length === 2 && eh.log.sockets[1].readyState === 1, 'the hidden embed reconnects', 1000);
+    assert.equal(vm.runInContext('player.ws', eh.ctx), eh.log.sockets[1]);
+    const sh = makeHarness({ hidden: true, life: true });
+    assert.ok(sh.sandbox.OVPlaybackLife && sh.sandbox.OVPlaybackLife.hidden, 'the site\'s page knows it is hidden');
+    assert.equal(sh.ctx.initPlayer(streamFor(1631, [])), true);
+    await sh.waitUntil(() => sh.log.sockets.length === 1 && sh.log.sockets[0].readyState === 1, 'the site\'s socket opens');
+    await flush(100);
+    assert.equal(sh.log.sockets[0].watches(), 0, 'the site\'s hidden page waits for its return');
+    sh.sandbox.document.visibilityState = 'visible'; sh.sandbox.document.hidden = false;
+    sh.fire(sh.log.docListeners, 'visibilitychange');
+    await sh.waitUntil(() => sh.log.sockets[0].watches() === 1, 'back in front, it watches', 1000);
+    eh.ctx.destroyPlayer(); sh.ctx.destroyPlayer();
+
     // 10. Each statement on its own line (review of #1707: an if shared a line with a try).
     offersSrc.split('\n').forEach((line, n) => {
         assert.doesNotMatch(line, /catch \{[^}\n]*\}[ \t]+\S/, `stream-offers.js:${n + 1} has a statement after a try/catch on the same line`);
@@ -444,7 +472,7 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
     assert.ok(features.features.player.js.indexOf('/js/stream-player.js') < features.features.player.js.indexOf('/js/stream-offers.js'), 'the session is defined before the offer consumer');
     assert.match(destroySrc, /OVLiveStreamOffers\?\.stop/, 'destroyPlayer stops the offer controller');
     assert.match(playerSrc, /rebuild: \(\) => \{[\s\S]{0,900}initWebRTC\(stream, offeredUrl \? \{ signalingUrl: offeredUrl \} : undefined\)/, 'a rebuilt offered session stays on its offered address');
-    const errors = [a, n, b1, b2, c, d, e, f, g, q].flatMap((h) => h.log.calls.filter((x) => x[0] === 'console.error'));
+    const errors = [a, n, b1, b2, c, d, e, f, g, q, eh, sh].flatMap((h) => h.log.calls.filter((x) => x[0] === 'console.error'));
     assert.deepEqual(errors, [], 'the session logged no errors');
 
     console.log('stream-offer-consumer: channel page sets up streaming.offer@1 through OVStreamPlayer, hands the socket to the WebRTC session (recovery included), takes the early socket, falls back and tears down');
