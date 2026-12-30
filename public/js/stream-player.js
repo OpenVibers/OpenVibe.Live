@@ -4176,7 +4176,7 @@ async function _dvrSeekStream(aim) {
     const playing = dvrState.dvrHls && dvrState.dvrSrc === dvrState.hlsUrl;
     if (target >= m.dvrEnd && m.gap > OVDvrTime.LIVE_SLACK && dvrState.hlsUrl && !playing) {
         await _probeDvrPlaylist();
-        if (seq !== dvrState.seekSeq) return;   // a newer seek took over meanwhile
+        if (seq !== dvrState.seekSeq) return;   // a newer seek, a key, live or another session took over meanwhile
         m = _dvrModel();
     }
     _dvrSeekBar(target - m.start);
@@ -4451,6 +4451,8 @@ function jumpToLive() {
     if (!video) return;
 
     const liveBtn = document.getElementById('dvr-live-btn');
+    // Live is newer than a seek still waiting for the recording's playlist (_dvrSeekStream): its late answer seeks nowhere.
+    ++dvrState.seekSeq;
     _destroyDvrHls();   // the recording's playlist lets go of the video element first
     _dvrCancelLanding();   // live is not a seek: nothing to measure
 
@@ -4544,7 +4546,8 @@ function destroyDVR() {
     dvrState.serverNow = null;
     dvrState.serverNowAt = 0;
     dvrState._edgeTracker = null;   // a new session, its own edge (#1623)
-    dvrState.seekSeq = 0;
+    // On, never back to 0: a seek of the old session still waiting for its playlist must not match a new session's.
+    dvrState.seekSeq = (Number(dvrState.seekSeq) || 0) + 1;
     dvrState.active = false;
     dvrState.isLive = true;
     dvrState.vodId = null;
@@ -4742,6 +4745,8 @@ function _dvrKey(e) {
     const video = document.getElementById('video-element');
     if (!video) return;
     const m = _dvrModel();
+    // A key is newer than a press still waiting for the recording's playlist (_dvrSeekStream): that one gives up.
+    if (e.key === 'ArrowLeft' || (e.key === 'ArrowRight' && !dvrState.isLive)) ++dvrState.seekSeq;
 
     switch (e.key) {
         case 'ArrowLeft':

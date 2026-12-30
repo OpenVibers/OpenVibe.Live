@@ -371,6 +371,7 @@ function _dvrStepMarker(dir) {
     const landed = m.at(part, r.local);
     if (!Number.isFinite(landed) || Math.abs(landed - target.streamSec) > 0.25 || Math.abs(r.local - target.localSec) > 0.25
         || String(vodId) !== String(target.partVodId)) return false;
+    ++dvrState.seekSeq;   // newer than a press still waiting for the recording's playlist (_dvrSeekStream): that one gives up
     _dvrGo(m, r);
     return true;
 }

@@ -62,7 +62,7 @@ vm.runInContext([
     '_dvrFmtTime', '_dvrRecorded', '_dvrLiveEdge', '_dvrModel', '_dvrSpan', '_dvrRecordingReady', '_dvrGo', '_dvrSeekBar',
     '_dvrGapAt', '_dvrMarkerFeedFromInfo', '_dvrVerifiedSpans', '_dvrIndexedTransitions', '_dvrBindMarkers', '_clearDvrMarkerRows', '_setDvrMarkerFeed',
     '_updateDvrMarkerFeed', '_loadDvrMarkers', '_dvrNearMarker', '_dvrMarkerTarget', '_dvrMarkerRows', '_dvrMarkerNav',
-    '_dvrStepMarker', '_dvrMarkersPaint',
+    '_dvrStepMarker', '_dvrMarkersPaint', '_dvrSeekStream',
 ].map(extract).join('\n'), ctx);
 vm.runInContext(src.slice(src.indexOf('const _DVR_GAP_WORDS'), src.indexOf('\n', src.indexOf('const _DVR_GAP_WORDS')) + 1), ctx);
 
@@ -325,6 +325,24 @@ assert.deepStrictEqual({ recording: byId.intro.recordingId, revision: byId.intro
     assert.strictEqual(vm.runInContext('_dvrStepMarker(1)', ctx), false);
     assert.strictEqual(vm.runInContext('_dvrStepMarker(-1)', ctx), true);
     assert.deepStrictEqual(switched.pop(), { local: 250, part: null }, 'previous from live lands at the bound moment on the recording part');
+
+    // A press at the bar's end, 90 s past what the recording is known to have, waits for its playlist (held here);
+    // Previous highlight meanwhile is newer, and the press's late answer seeks nowhere.
+    liveSec = 400;
+    set({ hlsUrl: 'https://media.test/p2.m3u8', seekSeq: 0 });
+    const held = [];
+    ctx._probeDvrPlaylist = () => new Promise((ok) => held.push(ok));
+    switched.length = 0;
+    const pressed = vm.runInContext('_dvrSeekStream((m) => m.live)', ctx);
+    assert.strictEqual(held.length, 1, 'a press past the recording asks its playlist first');
+    assert.strictEqual(vm.runInContext('_dvrStepMarker(-1)', ctx), true);
+    assert.deepStrictEqual(switched, [{ local: 250, part: null }], 'previous highlight lands at once');
+    held.splice(0).forEach((ok) => ok());
+    await pressed;
+    assert.deepStrictEqual(switched, [{ local: 250, part: null }], 'and the press that waited for the playlist seeks nowhere after it');
+    delete ctx._probeDvrPlaylist;
+    liveSec = 310;
+    set({});
 
     // Rewound between markers: next and previous use the real resolver to land on each bound part/local offset.
     set({ isLive: false, playingPart: null });
