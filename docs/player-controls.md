@@ -89,7 +89,8 @@ the overlay. Live's row and bar stay until the shared ones are drawn, so the fir
   failed to load (Live keeps which loaded). Over an earlier part the bar shows the time alone, as Live's does.
 - **The moment link** is Live's (`?t=<ISO>`, `_dvrShareMoment`): the moment the picture shows, on the verified clock.
   Until the server has said when the stream started, the button is off and says why, nothing is copied, and the
-  bar's own `shareUrl` is empty (never the bare page address).
+  bar's own `shareUrl` is empty (never the bare page address). A copy the browser refuses says "Could not copy link"
+  in the button's words, as Live's own button does.
 - **The bar's place is right the moment the controls wake** (a pointer, a touch, a key: `ov-player-bar-wake`), not
   on the next once-a-second tick, and the bar is drawn again only when its timeline is a new one (never under a finger
   for nothing); a timeline that went away (nothing to rewind) is asked for again in full when the rewind comes back.
@@ -104,6 +105,8 @@ the overlay. Live's row and bar stay until the shared ones are drawn, so the fir
 - **No rewind, no bar:** a stream without a recording, or whose recordings are hidden, has no rewind (`dvrState.active`
   stays off), so neither bar shows, with the switch on or off.
 - **A JSMpeg canvas keeps Live's row and bar**, and so does a shared release before 4.571.0 (it would wrap the picture).
+  A shared core that loads but brings no `OVPlayer` is a failed load: Live's row stays, and a later turn on starts
+  again.
 - **Fetched only when on:** the shared row's code is `public/js/stream-player-shared.js`, which `stream-player.js` asks
   for only with the switch on. With it off, and in every embed and pop-out, it costs no byte, and Live's row and bar
   are as they were.
@@ -135,8 +138,9 @@ What still speaks against `on`, to check off one by one (the owner turns it on; 
   390 px phone a finger's preview ends 22.6 px above the finger, not 24.
 - [x] The playback rig, HLS, FLV and JSMpeg: hide, drop and freeze come back no slower with the switch on (the table
   below).
-- [ ] The playback rig for WebRTC. The rig's WebRTC run plays a real live stream through the production SFU, and this
-  check may use local sources only: it needs a local WebRTC source in the rig (a WHIP publisher into a local Live) first.
+- [x] The playback rig for WebRTC, on local sources only (`scripts/playback-rig-webrtc.js`, the table below): start,
+  hide and show, a 5 s network drop, a freeze, a quality change, picture in picture, full screen, mute and volume are
+  the same or better with the switch on.
 - [x] Six readers' findings on #2148 (below): repaired in Live, or checked.
 - [x] At 320 and 390 px (also with the chat open), a phone held sideways (also with the chat open), 1280 px, a vertical
   stage, full screen and under a robot's stage with a game: no control outside the picture, none over another, each
@@ -147,7 +151,9 @@ What still speaks against `on`, to check off one by one (the owner turns it on; 
   pictures cover earlier parts once Live's frames answer has them.
 - [ ] The `owner` setting has been on for the owner for a week of real streams with no report against it.
 - [ ] openvibe-shared's three items below are released and the pin takes them (none of them is a reason against
-  `owner`).
+  `owner`). They are OpenVibe.Shared #1414 (the timeline's `emptyPicture` option and `repaintPreview()`), still open
+  on 2026-12-29: neither Shared's main nor 4.579.0 has them, and Live's pin is 4.578.0. Then Live passes
+  `emptyPicture: 'time'`, repaints the preview when a picture fails, and the two checks go back to full strength.
 
 ### The playback rig, the switch on against today's
 
@@ -173,6 +179,37 @@ design), so its rows show that the switch costs that path nothing.
 | JSMpeg | hide (muted) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | Live's own |
 | JSMpeg | drop (20 s offline) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | Live's own |
 | JSMpeg | freeze (20 s) | 1.2 s, 3.6 s | 1.2 s, 1.2 s | Live's own |
+
+### The playback rig for WebRTC, the switch on against off
+
+Run 2026-12-29, two rounds each, with `node scripts/playback-rig-webrtc.js` (`MEDIASOUP_WORKER_BIN` names a mediasoup
+worker when the installed mediasoup has none). Everything runs in a network of its own with loopback only (`unshare
+-rn`), so nothing in it can reach production: Live from this branch with its own mediasoup and a throwaway PGlite
+database, one streamer, a WHIP publisher (a tab of a real Chrome with its fake camera and microphone, 1280x720) and
+the real channel page in a second tab of the same Chrome on a virtual display. "Off" is today's page, "on" the same
+Live with `LIVE_SHARED_PLAYER=on`. The picture moves when frames are decoded and, in view, shown (a WebRTC picture's
+clock runs on with no frames, so the rig counts frames, not time); 1.2 s means moving at the first look. The drop cuts
+only the viewer: its UDP is dropped (nft) and its HTTP and sockets are offline, with the tab in view. No recording
+runs (no Media here), so neither rewind bar shows.
+
+| Scenario | Switch off | Switch on | Row on |
+| --- | --- | --- | --- |
+| Start: page open to a moving picture | 3.5 s, 4.1 s | 3.3 s, 3.9 s | shared |
+| Hide 25 s with the sound on, then show | 1.2 s, 1.2 s (played while hidden) | 1.2 s, 1.2 s (played while hidden) | shared |
+| Hide 25 s muted, then show | 1.2 s, 1.2 s (played while hidden) | 1.2 s, 1.2 s (played while hidden) | shared |
+| Network drop (5 s) | 3.6 s, 3.6 s | 2.4 s, 2.4 s | shared |
+| Freeze (20 s, hidden) | 18.1 s, 16.8 s | 18.0 s, 18.0 s | shared |
+| Quality: the camera goes 4:3, then 16:9 | 1.2 s and 1.2 s, row on the picture | 1.2 s and 1.2 s, row on the picture | shared |
+| Picture in picture and back | plays in it, plays back, row answers | plays in it, plays back, row answers | shared |
+| Full screen (the row's button) and back | the stage, plays, mute answers in it | the stage, plays, mute answers in it | shared |
+| Mute, unmute, volume 30 %, reload | each one, 30 % kept | each one, 30 % kept | shared |
+
+No page errors in any run. Nothing is worse with the switch on. Picture in picture is the browser's in both (its menu,
+or the media session when the tab is left): Live's row has no button for it and the shared one's waits for its bar.
+
+The freeze is slow in both, and it is Live's WebRTC viewer, not the row: after the page wakes, its receive transport
+goes `disconnected`, then `failed` about 15 s later, and only then does the player watch again (`SFU transport failed
+— re-watching`). A wake that finds the transport not connected could watch again at once.
 
 ### What #2148's readers found
 

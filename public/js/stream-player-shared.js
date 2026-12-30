@@ -23,7 +23,9 @@ function _spSharedRowOn() {
     const sp = _spShared = { gone: false, off: null, player: null, tl: null, key: '', zero: null, drawn: null };
     const core = (window.ov && ov.url) ? ov.url('/shared/ov-player-core.js') : '/shared/ov-player-core.js';
     loadExternalScriptOnce(core).then(() => {
-        if (sp.gone || !window.OVPlayer) return;
+        if (sp.gone) return;
+        // A core that loads but brings no OVPlayer is a failed load: Live's row stays, and a later on starts over.
+        if (!window.OVPlayer) return _spSharedRowOff();
         // A shared release before the in-place bar (4.571.0, which also brought ov-player-canvas.js) would wrap the picture.
         if (!OVPlayer.files('live', { canvas: {} }).includes('ov-player-canvas.js')) return _spSharedRowOff();
         // player.js puts its own kept sound on a video with no muted attribute: here Live's sound rules decide it.
@@ -168,8 +170,9 @@ function _spBar(sp, video) {
         onShare() {
             const words = document.querySelector('#video-overlay .ovtl-share .ovtl-btn-t');
             _dvrShareMoment(null).then((link) => {
-                if (!link || !words) return;
-                words.textContent = 'Link copied';
+                // No link at all (the clock went away) says so in a toast; a copy that failed says so here, as Live's does.
+                if (!words || (!link && dvrState.momentUnavailable)) return;
+                words.textContent = link ? 'Link copied' : 'Could not copy link';
                 setTimeout(() => { words.textContent = 'Share'; }, 1600);
             });
         },

@@ -9,8 +9,9 @@
  *   highlight  Live's highlights are the bar's markers: Previous moment plays the highlight's part at its time
  *   pictures   the hover picture over the recording is from Live's frames answer, from the part's own zero; over the
  *              earlier part (no pictures) the time alone
- *   link       "Copy link to this moment" copies Live's ?t=<ISO> link on the verified clock; without it, it is off and
- *              copies nothing
+ *   empty core a shared core that loads but brings no OVPlayer is a failed load: Live's row stays, a later on works
+ *   link       "Copy link to this moment" copies Live's ?t=<ISO> link on the verified clock and says so ("Could not copy
+ *              link" when the copy fails); without the clock it is off and copies nothing
  *   live       Go live is Live's jumpToLive, never a seek to the recording's end
  *   late       a press past what the recording is known to have waits for its playlist; Go live, Live's own LIVE, ← or a
  *              new session meanwhile is newer, and the press's late answer seeks nowhere
@@ -51,6 +52,7 @@ const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
     const type = (p) => (p.endsWith('.css') ? 'text/css' : p.endsWith('.svg') ? 'image/svg+xml' : 'application/javascript');
     if (u.pathname === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(html); }
+    if (u.pathname === '/empty-core.js') { res.writeHead(200, { 'content-type': type(u.pathname) }); return res.end('// a core with no OVPlayer'); }
     if (u.pathname === '/frames/rec.svg') { res.writeHead(200, { 'content-type': type(u.pathname) }); return res.end(SVG); }
     if (/^\/shared\/[a-z-]+\.(js|css)$/.test(u.pathname) && fs.existsSync(path.join(SHARED, u.pathname.slice(8)))) {
         res.writeHead(200, { 'content-type': type(u.pathname) });
@@ -122,7 +124,12 @@ const inPage = [setup, session, bar].map((f) => `window.__${f.name} = ${f.toStri
             const calls = async () => p.evaluate('window.__calls.splice(0)');
             await p.goto(base + '/', { maxMs: 8000 });
             await p.evaluate(inPage);
-            await p.evaluate(`window.__setup(${START})`);
+            // empty core: a shared core that loads but brings no OVPlayer is a failed load. Live's row stays, and a later
+            // on (here the next setup, with the real core) brings the shared row up.
+            await p.evaluate(`window.ov = { url: (u) => (u === '/shared/ov-player-core.js' ? '/empty-core.js' : u) }; window.__setup(${START})`);
+            await h.eventually(async () => assert.ok(await p.evaluate('!!document.querySelector(\'script[src="/empty-core.js"]\') && _spShared === null'), `${W}: a core with no OVPlayer is a failed load`), { timeout: 5000, every: 50 });
+            assert.ok(await p.evaluate('!document.querySelector("#video-overlay .ov-player") && getComputedStyle(document.querySelector("#video-overlay > .video-controls")).display !== "none"'), `${W}: and Live's row stays`);
+            await p.evaluate('delete window.ov; setupVideoControls()');
             let b;
             await h.eventually(async () => { b = await p.evaluate('window.__bar()'); assert.ok(b && b.up, `${W}: the shared bar is up`); }, { timeout: 5000, every: 50 });
             // The row lays itself out on the next frames: the track is pressed where it settled.
@@ -182,6 +189,15 @@ const inPage = [setup, session, bar].map((f) => `window.__${f.name} = ${f.toStri
             assert.strictEqual(await p.evaluate('document.querySelector("#video-overlay .ovtl-share").getAttribute("aria-label")'), 'Copy link to this moment', `${W}: the button says what it does`);
             await p.evaluate('document.querySelector("#video-overlay .ovtl-share").click()');
             await h.eventually(async () => assert.deepStrictEqual(await p.evaluate('window.__copied'), [`${base}/?t=2026-12-29T10:30:00Z`], `${W}: the moment link is copied`), { timeout: 3000, every: 50 });
+            const said = 'document.querySelector("#video-overlay .ovtl-share .ovtl-btn-t").textContent';
+            await h.eventually(async () => assert.strictEqual(await p.evaluate(said), 'Link copied', `${W}: and the button says so`), { timeout: 3000, every: 50 });
+            await h.eventually(async () => assert.strictEqual(await p.evaluate(said), 'Share'), { timeout: 3000, every: 50 });
+            // A copy that fails (no clipboard and no fallback) says so in the button's words, as Live's own button does.
+            await p.evaluate(`window.__copy = [navigator.clipboard.writeText, _dvrLegacyCopy]; navigator.clipboard.writeText = () => Promise.reject(new Error('denied')); _dvrLegacyCopy = () => false;
+                document.querySelector("#video-overlay .ovtl-share").click()`);
+            await h.eventually(async () => assert.strictEqual(await p.evaluate(said), 'Could not copy link', `${W}: a copy that failed says so`), { timeout: 3000, every: 50 });
+            await p.evaluate('[navigator.clipboard.writeText, _dvrLegacyCopy] = window.__copy; window.__copied.length = 0');
+            await h.eventually(async () => assert.strictEqual(await p.evaluate(said), 'Share'), { timeout: 3000, every: 50 });
             await p.evaluate('dvrState.streamStartTime = 0; window.__copied.length = 0');
             await h.eventually(async () => assert.ok(await p.evaluate('document.querySelector("#video-overlay .ovtl-share").disabled'), `${W}: without the stream's start the link is off`), { timeout: 3000, every: 50 });
             await p.evaluate(`document.querySelector("#video-overlay .ovtl-share").disabled = false; document.querySelector("#video-overlay .ovtl-share").click(); dvrState.streamStartTime = ${START}`);
