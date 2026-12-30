@@ -3,10 +3,12 @@
 Everything a viewer can do with the channel's player today, at 390 and 1280 px. This is the list the move to the one
 shared player (openvibe-shared `ov-player-core.js`, plan-one-player §4–5 step 4) must keep: nothing on it may go away.
 `test/player-controls-walk-chrome.test.js` reads the table below. For every row with a selector it walks the control
-on the real channel page in Chrome, live, rewound, on a vertical stage and full screen, at 390 px, on a phone held
-sideways (878x321, 740x300) and at 1280 px, with Live's own row and with the shared one (the last column): the control
-is there, it is on the video (not below it), it has a name a screen reader says, it is at least 44 px tall on a touch
-screen, and a press reaches it (nothing covers it). Nothing below the player moves when the controls show. A row with
+on the real channel page in Chrome, live, rewound, under a robot's stage with a game, on a vertical stage and full
+screen, at 390 px (also with the chat open), on a phone held sideways (878x321, 740x300) and at 1280 px, with Live's
+own row and with the shared one (the last column): the control is there, it is on the video (not below it), it has a
+name a screen reader says, it is at least 44 px tall on a touch screen, a press reaches it (nothing covers it), no two
+controls in the row lie over each other, and Tab from the player reaches every one that is on. Nothing below the
+player moves when the controls show. A row with
 no selector is proved by the tests it names, and the walk checks that those test files exist.
 
 "Shared part" is the part of the shared player that has the same control: `player` (player.js), `prefs`
@@ -58,7 +60,7 @@ With the switch on the bar is Shared's timeline, and the walk demands both:
 
 With the switch on, the row of buttons is openvibe-shared `player.js`, laid over Live's own picture, and the rewind bar
 is Shared's timeline in that row (`OVPlayer.create(video, { preset: 'live', controls: { player: { inPlace, live, mount,
-fullscreen, buttons }, timeline: { ranges, seek, playhead, framesAt, shareUrl, onShare } } })`, openvibe-shared
+fullscreen, buttons }, timeline: { ranges, seek, playhead, thumbAt, shareUrl, onShare } } })`, openvibe-shared
 4.576.0): its play, mute, volume and full screen (the stage with the chat), its bar with the clock and the hover picture
 under the pointer, Previous and Next moment, Copy link to this moment and Go live, and Live's own buttons (time behind
 live, watching now, time live, stats, robot, chat, clip) in its slot, in Live's order. It is the one slim row of
@@ -81,10 +83,16 @@ the overlay. Live's row and bar stay until the shared ones are drawn, so the fir
   earlier part, a reconnect that makes a new part, and both ingest methods keep the viewer's place.
 - **The keys are Live's:** ← and → on the player or on the bar's slider rewind 10 s from live, then 5 s, and go 5 s on
   (`_dvrKey`), not the slider's own 10 s steps.
-- **Hover pictures** are Live's frames answer for the recording part, from that part's own zero (`framesAt`); over an
-  earlier part the bar shows the time alone, as Live's does.
+- **Hover pictures** are Live's own, through the one resolver Live's bar uses (`thumbAt` → `_dvrFramesCell`, from
+  the recording part's own zero): never a still from across a gap inside the recording or for a snapshot whose ranges
+  are confirmed empty, the newest still at the live end, the 640 px still while paused, and never a picture that
+  failed to load (Live keeps which loaded). Over an earlier part the bar shows the time alone, as Live's does.
 - **The moment link** is Live's (`?t=<ISO>`, `_dvrShareMoment`): the moment the picture shows, on the verified clock.
-  Until the server has said when the stream started, the button is off and says why, and nothing is copied.
+  Until the server has said when the stream started, the button is off and says why, nothing is copied, and the
+  bar's own `shareUrl` is empty (never the bare page address).
+- **The bar's place is right the moment the controls wake** (a pointer, a touch, a key: `ov-player-bar-wake`), not
+  on the next once-a-second tick; a timeline that went away (nothing to rewind) is asked for again in full when the
+  rewind comes back.
 - **Still Live's:** the picture and its methods, reconnecting, the parts and their seams, the "Reconnecting" card over
   a gap, the mini player, picture in picture, the pop-out player, the highlights reel, the vertical stage and two
   players on one stage. So are the sound rules: a press on the shared play keeps a pause over a reconnect, the shared
@@ -108,19 +116,92 @@ the overlay. Live's row and bar stay until the shared ones are drawn, so the fir
 sideways, and both again with the chat open) and 1280 px, and with the switch on at 320 px too, live, rewound, on a
 vertical stage and full screen, opening More for what is in it. `test/player-shared-bar-chrome.test.js` plays the
 shared bar against Live's rewind at 390 and 1280 px: the parts, a highlight, the hover pictures, the moment link, Go
-live, a reconnect while rewound, no rewind and a JSMpeg canvas.
+live, a reconnect while rewound, no rewind and a JSMpeg canvas. The DVR tests that drive Live's bar by its ids run
+with the switch on too, driving the shared bar by its own classes (`test/helpers/shared-bar.js`;
+`OV_SHARED_PLAYER_MODES=off|on` runs one of the two): `dvr-seek-chrome` (real hls.js: a press lands within 1 s, 96 %
+goes to the newest playable moment, a press on controls still fading in only shows them, the end goes live),
+`dvr-moment-chrome`, `player-dvr-preview-chrome`, `player-dvr-highlights-chrome`, `live-dvr-frames-chrome` and
+`player-bar-before-sound-chrome`.
 
 ## Before the switch is on for everyone
 
 What still speaks against `on`, to check off one by one (the owner turns it on; nothing here does):
 
-- [ ] The DVR tests that drive Live's bar by its ids (`dvr-seek-chrome`, `dvr-moment-chrome`,
+- [x] The DVR tests that drive Live's bar by its ids (`dvr-seek-chrome`, `dvr-moment-chrome`,
   `player-dvr-preview-chrome`, `player-dvr-highlights-chrome`, `live-dvr-frames-chrome`,
   `player-bar-before-sound-chrome`: the bar takes presses before the tap for sound) run with the switch on as well
-  as off.
-- [ ] The playback rig (tools `playback-rig`, `matrix.sh` with the switch on in the page) shows hide, drop and freeze
-  no slower than with it off, for HLS, FLV, JSMpeg and WebRTC.
+  as off. Two checks hold the shared bar to a little less, each saying why in its test (both written down for
+  openvibe-shared below): a moment with no picture shows the shared preview's glyph box, not the time alone, and on a
+  390 px phone a finger's preview ends 22.6 px above the finger, not 24.
+- [x] The playback rig, HLS, FLV and JSMpeg: hide, drop and freeze come back no slower with the switch on (the table
+  below).
+- [ ] The playback rig for WebRTC. The rig's WebRTC run plays a real live stream through the production SFU, and this
+  check may use local sources only: it needs a local WebRTC source in the rig (a WHIP publisher into a local Live) first.
+- [x] Six readers' findings on #2148 (below): repaired in Live, or checked.
+- [x] At 320 and 390 px (also with the chat open), a phone held sideways (also with the chat open), 1280 px, a vertical
+  stage, full screen and under a robot's stage with a game: no control outside the picture, none over another, each
+  reached by a press, 44 px on touch, and reached by Tab (walk above). Two players on one stage is the robot game
+  (`stage-two-players.test.js`, server side); on the picture it is the robot's stage layer, walked here.
 - [ ] Shared's line of times keeps a "behind live" readout on a phone, so Live's own `−0:42` can leave the row.
 - [ ] Shared's bar names a part's own gap reason (Live's "Reconnecting" card stays until then), and its hover
   pictures cover earlier parts once Live's frames answer has them.
 - [ ] The `owner` setting has been on for the owner for a week of real streams with no report against it.
+- [ ] openvibe-shared's three items below are released and the pin takes them (none of them is a reason against
+  `owner`).
+
+### The playback rig, the switch on against today's
+
+Run 2026-12-29, two rounds each: the time until the picture moves again after the page is shown. The rig's probe
+watches for 1.2 s, so 1.2 s means moving at the first look. Hidden with the sound on, every run kept playing in both
+versions. The rig is tools `playback-rig` (`rig2.js`, `matrix.sh`) in a scratch copy: "new" is this branch's
+`public/js` and its openvibe-shared pin, with `shared_player: true` forced into the channel answer; "today's" is the
+page as served. Chrome runs on a virtual display, the sources are local (an ffmpeg HLS stream, the rig's FLV server
+and JSMpeg relay), and the chat socket is refused. A JSMpeg canvas keeps Live's own row with the switch on (by
+design), so its rows show that the switch costs that path nothing.
+
+| Method | Scenario | Today (switch off) | Switch on | Row on |
+| --- | --- | --- | --- | --- |
+| HLS | hide (sound on) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | shared |
+| HLS | hide (muted) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | shared |
+| HLS | drop (20 s offline) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | shared |
+| HLS | freeze (20 s) | 1.2 s, 1.2 s | 1.2 s, 1.3 s | shared |
+| FLV | hide (sound on) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | shared |
+| FLV | hide (muted) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | shared |
+| FLV | drop (20 s offline) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | shared |
+| FLV | freeze (20 s) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | shared |
+| JSMpeg | hide (sound on) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | Live's own |
+| JSMpeg | hide (muted) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | Live's own |
+| JSMpeg | drop (20 s offline) | 1.2 s, 1.2 s | 1.2 s, 1.2 s | Live's own |
+| JSMpeg | freeze (20 s) | 1.2 s, 3.6 s | 1.2 s, 1.2 s | Live's own |
+
+### What #2148's readers found
+
+- **An empty timeline was kept:** a rewind that went away and came back the same to the second drew no shared bar
+  (the cached key stayed). Repaired: the key goes with the timeline.
+- **Hover pictures ignored the snapshot's own ranges:** a moment in a gap of a restarted recording could show a still
+  from across the gap, and a snapshot with confirmed-empty ranges still showed pictures. Repaired: the shared bar asks
+  Live's own resolver (`thumbAt`), which also brings the live end's newest still, the paused 640 px still and "a picture
+  that failed is no picture" (`player-dvr-preview-chrome`, `live-dvr-frames-chrome`, `player-bar-before-sound-chrome`
+  fail without it).
+- **A frames answer without pictures was kept for the whole visit:** after its five retries (2 s … 60 s) a "pending"
+  answer was never asked again, so a recording whose stills came later had no hover pictures until a reload. Repaired
+  in `stream-player.js`: once the retries are spent, the 20 s rewind poll asks again (`player-dvr-frames-part`).
+- **A wake left the place a second old:** Live's bar was redrawn at once, the shared one on the next tick. Repaired
+  (`player-dvr-highlights-chrome`: Next is on the moment the viewer rewinds).
+- **`shareUrl` fell back to the bare page address:** today's copy goes through Live's `onShare`, but a release that
+  copied `shareUrl` would have shared a link with no moment. Repaired: it is empty without the verified clock.
+- **Marker names as HTML?** Checked in ov-timeline 4.577.0: a mark's name goes in `title`, the preview's in
+  `textContent`. Text only.
+
+### For openvibe-shared (not patched from here)
+
+1. `ov-timeline.js` preview: a moment with no picture keeps the 168 px glyph box (`.ovtl-thumb.is-empty`, `display:
+   grid`). Live's bar shows the time alone where no picture is near or one failed to load. Asked: an option to leave
+   the box out when `thumbAt`/`framesAt` gives no cell (e.g. `emptyThumb: 'none'`).
+2. `ov-timeline.js` `fitPreview` on touch: inside the player wins over the 24 px above the finger. On a 390 px phone
+   (player 219 px tall, preview 130 px) it lowers the preview by `ceil(over)` and it ends 22.6 px above the finger.
+   Asked: on touch, take the smaller steps (`is-small`, `is-tight`) before coming under 24 px.
+3. `ov-timeline.js` preview and `thumbAt`: Shared paints a cell as a CSS background without knowing whether it loads.
+   Live answers "no picture" for one it knows failed, but a picture still loading when painted that then fails stays
+   until the pointer moves. Asked: a way for the host to repaint the open preview (`tl.repaintPreview()`), or a
+   `thumbAt` that may answer with a promise.
