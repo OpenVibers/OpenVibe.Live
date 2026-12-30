@@ -4165,6 +4165,23 @@ function _dvrPreviewPaint(clientX, fingerY) {
 /**
  * Set up DVR seek bar interaction (click + drag).
  */
+/** A press on the bar: to the moment `aim(model)` names (stream seconds; the shared bar's seek too, stream-player-shared.js). */
+async function _dvrSeekStream(aim) {
+    let m = _dvrModel();
+    if (!(dvrState.seekable || dvrState.earlier.length) || m.total <= 0) return;
+    const target = aim(m);
+    const seq = ++dvrState.seekSeq;
+    // Aimed at the part the recording may not have yet: ask its playlist again before deciding where that is
+    // (hls.js's own read of the playlist, while it is playing, is fresher than any probe).
+    const playing = dvrState.dvrHls && dvrState.dvrSrc === dvrState.hlsUrl;
+    if (target >= m.dvrEnd && m.gap > OVDvrTime.LIVE_SLACK && dvrState.hlsUrl && !playing) {
+        await _probeDvrPlaylist();
+        if (seq !== dvrState.seekSeq) return;   // a newer seek took over meanwhile
+        m = _dvrModel();
+    }
+    _dvrSeekBar(target - m.start);
+}
+
 function setupDVRSeek() {
     const wrap = document.getElementById('dvr-progress-wrap');
     const fill = document.getElementById('dvr-progress-fill');
@@ -4199,21 +4216,7 @@ function setupDVRSeek() {
     // While the pointer is down the thumb follows it, but stops where the part a seek can land in ends.
     const preview = (pct) => { if (fill) fill.style.width = Math.min(pct, _dvrLandable(_dvrModel())) * 100 + '%'; };
 
-    const seekToPercent = async (pct) => {
-        let m = _dvrModel();
-        if (!(dvrState.seekable || dvrState.earlier.length) || m.total <= 0) return;
-        const target = m.streamSec(pct);
-        const seq = ++dvrState.seekSeq;
-        // Aimed at the part the recording may not have yet: ask its playlist again before deciding where that is
-        // (hls.js's own read of the playlist, while it is playing, is fresher than any probe).
-        const playing = dvrState.dvrHls && dvrState.dvrSrc === dvrState.hlsUrl;
-        if (target >= m.dvrEnd && m.gap > OVDvrTime.LIVE_SLACK && dvrState.hlsUrl && !playing) {
-            await _probeDvrPlaylist();
-            if (seq !== dvrState.seekSeq) return;   // a newer seek took over meanwhile
-            m = _dvrModel();
-        }
-        _dvrSeekBar(target - m.start);
-    };
+    const seekToPercent = (pct) => _dvrSeekStream((m) => m.streamSec(pct));
 
     wrap.addEventListener('click', (e) => {
         if (onShareControl(e)) return;
@@ -4728,27 +4731,30 @@ function setupVideoControls() {
     const container = document.getElementById('video-container');
     if (container) {
         container.tabIndex = 0;
-        container.addEventListener('keydown', (e) => {
-            if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
-            const video = document.getElementById('video-element');
-            if (!video) return;
-            const m = _dvrModel();
-
-            switch (e.key) {
-                case 'ArrowLeft':
-                    e.preventDefault();
-                    // First rewind: 10 s before the live edge; then 5 s more each time, into an earlier part when it gets there
-                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.live - m.start - 10));
-                    else _dvrNudge(video, -5);
-                    break;
-                case 'ArrowRight':
-                    e.preventDefault();
-                    if (!dvrState.isLive) _dvrForward(video);
-                    break;
-            }
-        });
+        container.addEventListener('keydown', _dvrKey);
     }
     _spSharedRow();
+}
+
+/** The rewind keys on the player (and on the shared bar's slider, stream-player-shared.js): ← 10 s, then 5 s; → 5 s. */
+function _dvrKey(e) {
+    if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return;
+    const video = document.getElementById('video-element');
+    if (!video) return;
+    const m = _dvrModel();
+
+    switch (e.key) {
+        case 'ArrowLeft':
+            e.preventDefault();
+            // First rewind: 10 s before the live edge; then 5 s more each time, into an earlier part when it gets there
+            if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.live - m.start - 10));
+            else _dvrNudge(video, -5);
+            break;
+        case 'ArrowRight':
+            e.preventDefault();
+            if (!dvrState.isLive) _dvrForward(video);
+            break;
+    }
 }
 
 /* ── The shared player's buttons (LIVE_SHARED_PLAYER, off by default; plan-one-player step 4, docs/player-controls.md) ──

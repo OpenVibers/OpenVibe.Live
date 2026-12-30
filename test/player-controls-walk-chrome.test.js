@@ -13,7 +13,10 @@
  *   use      ← on the player rewinds 10 s from live; LIVE takes a rewound viewer back; the pointer (or a finger) on
  *            the bar shows the clock there, on the video; the speaker opens the volume on the video; the volume is kept
  *            over a reload; the shared row's play and mute go through Live's own rules (the pause is kept over a
- *            reconnect, the mute is the person's), and with the switch off nothing of the shared player loads
+ *            reconnect, the mute is the person's), and with the switch off nothing of the shared player loads. With the
+ *            switch on the rewind bar is the shared one (ov-timeline.js in the one row, fed by Live's rewind): its
+ *            slider has a name, its "copy link" is 44 px on touch, ← on it is Live's key, and what does not fit the
+ *            row is in its More, reachable there (also at 320 px)
  *
  *   node test/player-controls-walk-chrome.test.js      (OV_SKIP_BROWSER=1 or no Chrome: the list only)
  */
@@ -32,7 +35,7 @@ const fragment = fs.readFileSync(path.join(root, 'public', 'fragments', 'channel
 // ── list ──
 const rows = doc.split('\n').filter((l) => /^\| [^-]/.test(l) && !/^\| Control \|/.test(l)).map((l) => {
     const [name, where, part, proof, shared] = l.split('|').slice(1, -1).map((c) => c.trim());
-    const sel = (/^`([^`]+)`$/.exec(where) || [])[1] || null, own = (/^`(\.ov-player-[a-z-]+)`$/.exec(shared || '') || [])[1];
+    const sel = (/^`([^`]+)`$/.exec(where) || [])[1] || null, own = (/^`(\.(?:ov-player|ovtl)-[a-z-]+|\.is-golive)`$/.exec(shared || '') || [])[1];
     // With the switch on: the shared player's own button, or Live's same control (now in the shared row's slot)
     return { name, sel, shared: own ? `#video-overlay ${own}` : sel, sameOn: shared, part, proof: [...proof.matchAll(/`([^`]+\.test\.js)`/g)].map((m) => m[1]) };
 });
@@ -42,7 +45,10 @@ for (const r of rows) {
     for (const t of r.proof) assert.ok(fs.existsSync(path.join(__dirname, t)), `${r.name}: ${t} exists`);
     assert.ok(/^(player|prefs|captions|timeline|float|Live's own)$/.test(r.part), `${r.name}: a Shared part or Live's own (${r.part})`);
     if (r.sel) assert.ok(fragment.includes(`id="${r.sel.slice(1)}"`), `${r.name}: ${r.sel} is in the channel fragment`);
-    assert.ok(r.sel ? /^(the same|`\.ov-player-[a-z-]+`)$/.test(r.sameOn) : r.sameOn === '—', `${r.name}: says what it is with LIVE_SHARED_PLAYER (${r.sameOn})`);
+    assert.ok(r.sel ? /^(the same|`\.(ov-player|ovtl)-[a-z-]+`|`\.is-golive`)$/.test(r.sameOn) : r.sameOn === '—', `${r.name}: says what it is with LIVE_SHARED_PLAYER (${r.sameOn})`);
+    // Every control of the bar is the shared timeline's with the switch on, but the time behind live (the shared line
+    // of times steps out on a phone, so Live's readout stays in the row).
+    if (r.part === 'timeline' && r.sel) assert.ok(r.sel === '#dvr-time-display' ? r.sameOn === 'the same' : /ovtl|is-golive/.test(r.sameOn), `${r.name}: the shared bar's with LIVE_SHARED_PLAYER (${r.sameOn})`);
 }
 const walked = rows.filter((r) => r.sel);
 console.log(`player-controls-walk-chrome: the list has ${rows.length} controls, ${walked.length} walked on the page`);
@@ -62,7 +68,7 @@ const away = (sel, width, state, chat) => (sel === '#btn-stats' && width <= 420)
 // Words, not presses: no 44 px floor, and a screen reader reads their text.
 const READOUT = new Set(['#dvr-time-display', '#uptime-badge', '#dvr-preview']);
 // What today's bar lacks (docs/player-controls.md, "What the walk found"): Shared's timeline has both (a named slider,
-// 44 px buttons), so these two go when the bar does. Nothing else may join them.
+// 44 px buttons), so with the shared bar they are demanded. Nothing else may join them.
 const TODAY = { '#dvr-progress-bar': 'name', '#dvr-share-btn': 'size' };
 
 const files = {
@@ -70,6 +76,7 @@ const files = {
     '/css/features/channel.css': 'public/css/features/channel.css',
     '/shared/theme-loader.css': 'node_modules/openvibe-shared/theme-loader.css',
     '/shared/ov-timeline.js': 'node_modules/openvibe-shared/ov-timeline.js',
+    '/shared/ov-timeline.css': 'node_modules/openvibe-shared/ov-timeline.css',   // the shared bar's look (switch on)
     '/js/dvr-time.js': 'public/js/dvr-time.js',
     '/js/stream-player.js': 'public/js/stream-player.js',
     '/js/stream-player-shared.js': 'public/js/stream-player-shared.js',
@@ -146,14 +153,15 @@ function measure(sels) {
         const cs = getComputedStyle(el);
         const shown = !!el.getClientRects().length && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
         const hit = shown && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        out.controls[sel] = { shown, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, reached: !!(hit && (hit === el || el.contains(hit) || hit.closest(sel))),
+        out.controls[sel] = { shown, inMore: !!el.closest('.ov-player-more-menu'), left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, reached: !!(hit && (hit === el || el.contains(hit) || hit.closest(sel))),
             at: hit ? `${hit.tagName.toLowerCase()}${hit.id ? '#' + hit.id : ''}${typeof hit.className === 'string' && hit.className ? '.' + hit.className.trim().split(/\s+/).join('.') : ''}` : null };
     }
     return out;
 }
-function preview() {
-    const p = document.getElementById('dvr-preview');
+function preview(shared) {
+    const p = document.querySelector(shared ? '#video-overlay .ovtl-preview' : '#dvr-preview');
     const r = p.getBoundingClientRect(), box = document.getElementById('video-container').getBoundingClientRect();
+    if (shared) return { hidden: !p.classList.contains('is-show'), clock: p.querySelector('.ovtl-preview-t').textContent, onVideo: r.left >= box.left - 1 && r.right <= box.right + 1 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 };
     return { hidden: p.hidden, clock: p.querySelector('.dvr-preview-t b').textContent + ' ' + p.querySelector('.dvr-preview-t span').textContent,
         onVideo: r.left >= box.left - 1 && r.right <= box.right + 1 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 };
 }
@@ -170,7 +178,8 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
     // past the picture's edge: both rows now leave out what a narrow phone leaves out, and wrap before they run over.
     const SIZES = [[390, 844], [878, 321], [740, 300], [1280, 900], [878, 321, 'chat'], [740, 300, 'chat']];
     try {
-        for (const asked of [false, true]) for (const [width, height, chat] of SIZES) {
+        // The shared row is walked at 320 px too: Live's own buttons stay reachable in it, or in its More.
+        for (const asked of [false, true]) for (const [width, height, chat] of asked ? [[320, 640], ...SIZES] : SIZES) {
             const touch = width < 600 || height < 500;
             const shared = asked && inPlace;
             const W = `${width}x${height}${chat ? ' with the chat open' : ''}${shared ? ', shared row' : asked ? `, switch on with openvibe-shared ${sharedVersion} (no in-place bar)` : ''}`;
@@ -185,6 +194,8 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                 await p.evaluate(`window.__setup(${LIVE}, ${!!keep}, ${asked})`);
                 // The shared row takes the place of Live's once its files are in; with the switch off none is asked for.
                 if (shared) await h.eventually(async () => assert.ok(await p.evaluate('document.getElementById("video-container").classList.contains("ov-shared-row") && getComputedStyle(document.querySelector("#video-overlay > .video-controls")).display === "none"'), `${W}: the shared row is up and Live's own is away`), { timeout: 5000, every: 50 });
+                // With the rewind there, the shared bar takes the place of Live's (in the one row).
+                if (shared) await h.eventually(async () => assert.ok(await p.evaluate('document.getElementById("video-container").classList.contains("ov-shared-bar") && !!document.querySelector("#video-overlay > .ov-player.is-one-row .ovtl-track") && getComputedStyle(document.getElementById("dvr-progress-wrap")).display === "none"'), `${W}: the shared bar is up and Live's own is away`), { timeout: 5000, every: 50 });
                 else if (asked) {
                     // A shared release without the in-place bar: Live's row stays, and the picture is not wrapped.
                     await h.eventually(async () => assert.ok(sharedAsked.includes('/shared/ov-player-core.js')), { timeout: 3000, every: 50 });
@@ -207,7 +218,8 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
             // The controls rest hidden; a person wakes them (a pointer over the picture, or a touch on it).
             // On touch the first touch on the bar shows them and does not seek (#1683).
             const show = async () => {
-                const m = await p.evaluate('window.__measure(["#dvr-progress-bar"])'), bar = m.controls['#dvr-progress-bar'];
+                const track = shared ? '#video-overlay .ovtl-track' : '#dvr-progress-bar';
+                const m = await p.evaluate(`window.__measure([${JSON.stringify(track)}])`), bar = m.controls[track];
                 const x = (bar.left + bar.right) / 2, y = (bar.top + bar.bottom) / 2;
                 // From rest: on touch a touch on controls already up is a seek. A tap below the player takes the touch's
                 // hover off it.
@@ -247,6 +259,15 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                 if (state === 'live' || state === 'rewound') await show();
                 const m = await p.evaluate(`window.__measure(${JSON.stringify(walked.map(at))})`);
                 if (state !== 'fullscreen') assert.strictEqual(m.below, before, `${L}: nothing below the player moved when the controls showed`);
+                // What does not fit the shared row is in its More: open, each is there and takes a press.
+                const folded = walked.map(at).filter((sel) => m.controls[sel].inMore);
+                if (folded.length) {
+                    assert.ok(shared, `${L}: only the shared row folds into More`);
+                    const more = (await p.evaluate('window.__measure(["#video-overlay .ov-player-more"])')).controls['#video-overlay .ov-player-more'];
+                    assert.ok(more.shown && more.reached && (!touch || more.height >= 44), `${L}: More is there, takes a press, 44 px on touch (${JSON.stringify(more)})`);
+                    await p.evaluate('document.querySelector("#video-overlay .ov-player-more").click()');
+                    Object.assign(m.controls, (await p.evaluate(`window.__measure(${JSON.stringify(folded)})`)).controls);
+                }
                 for (const r of walked) {
                     const c = m.controls[at(r)];
                     const aside = !!chat && state !== 'fullscreen';
@@ -255,26 +276,38 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                     assert.ok(c.shown, `${L}: ${r.name} (${at(r)}) is there`);
                     assert.ok(c.left >= m.box.left - 1 && c.right <= m.box.right + 1 && c.top >= m.box.top - 1 && c.bottom <= m.box.bottom + 1,
                         `${L}: ${r.name} is on the video, not below it (${JSON.stringify(c)} in ${JSON.stringify(m.box)})`);
-                    assert.ok(c.reached, `${L}: a press on ${r.name} reaches it, not ${c.at}`);
+                    assert.ok(c.reached, `${L}: a press on ${r.name} reaches it, not ${c.at} (${JSON.stringify(c)} in ${JSON.stringify(m.box)})`);
                     if (READOUT.has(r.sel)) continue;
-                    if (touch && r.sel !== '#dvr-progress-bar' && TODAY[r.sel] !== 'size') assert.ok(c.height >= 44, `${L}: ${r.name} is at least 44 px tall on touch (${c.height})`);
-                    if (TODAY[r.sel] !== 'name') assert.ok(await spoken(at(r)), `${L}: a screen reader names ${r.name}`);
+                    if (touch && r.sel !== '#dvr-progress-bar' && (shared || TODAY[r.sel] !== 'size')) assert.ok(c.height >= 44, `${L}: ${r.name} is at least 44 px tall on touch (${JSON.stringify(c)})`);
+                    if (shared || TODAY[r.sel] !== 'name') assert.ok(await spoken(at(r)), `${L}: a screen reader names ${r.name}`);
                 }
+                if (shared) assert.strictEqual(await spoken('#video-overlay .ovtl-track'), 'Seek', `${L}: the shared bar is a slider named "Seek"`);
+                if (folded.length) await p.evaluate('document.querySelector("#video-overlay .ov-player-more").click()');
                 if (state === 'live') {
                     // ← on the player: 10 s behind live.
                     await p.evaluate('document.getElementById("video-container").focus()');
                     await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
                     await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
                     assert.deepStrictEqual(await p.evaluate('window.__seeks'), [LIVE - 10], `${L}: ← rewinds 10 s from live`);
+                    if (shared) {
+                        // On the shared slider ← is Live's key too (10 s from live, once), not the slider's own step.
+                        await p.evaluate('window.__seeks.length = 0; document.querySelector("#video-overlay .ovtl-track").focus()');
+                        await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
+                        await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
+                        assert.deepStrictEqual(await p.evaluate('window.__seeks'), [LIVE - 10], `${L}: ← on the shared bar rewinds 10 s from live, once`);
+                    }
                     // The clock under the pointer (a finger on touch).
-                    const bar = m.controls['#dvr-progress-bar'];
+                    const bar = m.controls[at(walked.find((r) => r.sel === '#dvr-progress-bar'))];
                     const x = bar.left + bar.width * 0.5, y = (bar.top + bar.bottom) / 2;
                     if (touch) { await finger('touchStart', x, y); await finger('touchMove', x + 1, y); } else await mouse('mouseMoved', x, y);
                     let pv;
-                    await h.eventually(async () => { pv = await p.evaluate('window.__preview()'); assert.ok(!pv.hidden && /\d:\d\d/.test(pv.clock) && pv.onVideo, `${L}: the clock under the pointer, on the video (${JSON.stringify(pv)})`); }, { timeout: 3000, every: 50 });
+                    await h.eventually(async () => { pv = await p.evaluate(`window.__preview(${shared})`); assert.ok(!pv.hidden && /\d:\d\d/.test(pv.clock) && pv.onVideo, `${L}: the clock under the pointer, on the video (${JSON.stringify(pv)})`); }, { timeout: 3000, every: 50 });
                     if (touch) await finger('touchEnd'); else await mouse('mouseMoved', 5, 5);
                     const speaker = shared ? '#video-overlay .ov-player-mute' : '#btn-volume', slider = shared ? '#video-overlay .ov-player-volume-slider' : '#volume-slider';
-                    {
+                    // At 380 px and less the shared player leaves the volume to the phone's own buttons (player.css): Mute stays.
+                    const phoneVolume = shared && width <= 380;
+                    if (phoneVolume) assert.ok(m.controls['#video-overlay .ov-player-mute'].shown, `${L}: Mute stays where the phone's buttons set the volume`);
+                    else {
                         // The volume opens from the speaker, on the video: a hover, or on a phone a tap that pops it up
                         // (the shared row shows it beside the speaker on a touch screen, where a tap on the speaker mutes).
                         const sp = m.controls[speaker];
@@ -313,7 +346,7 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                     await p.evaluate('window.__seeks.length = 0');
                 } else if (state === 'rewound') {
                     // LIVE takes a rewound viewer back.
-                    await p.evaluate('document.getElementById("dvr-live-btn").click()');
+                    await p.evaluate(`document.querySelector(${JSON.stringify(at(walked.find((r) => r.sel === '#dvr-live-btn')))}).click()`);
                     assert.deepStrictEqual(await p.evaluate('window.__seeks'), ['live'], `${L}: LIVE goes back to live`);
                 } else if (state === 'fullscreen') {
                     await p.evaluate('document.exitFullscreen().catch(() => {}); document.getElementById("video-container").classList.remove("always-show-controls")');
@@ -327,14 +360,14 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                 // Off again: Live's own row, with every one of its buttons back in it in its order.
                 const order = await p.evaluate('window.OV_LIVE_SHARED_PLAYER = false; setupVideoControls(); [...document.querySelector("#video-overlay > .video-controls").children].map((n) => n.id || n.className)');
                 assert.deepStrictEqual(order, ['btn-play-pause', 'vc-volume-group', 'dvr-time-display', 'vc-spacer', 'dvr-live-btn', 'viewer-count-badge', 'uptime-badge', 'btn-stats', 'ch-bot-mode-inline', 'btn-fs-chat', 'btn-clip', 'btn-fullscreen'], `${W}: off again, Live's row has its buttons back in order`);
-                assert.ok(await p.evaluate('!document.querySelector("#video-overlay > .ov-player") && !document.getElementById("video-container").classList.contains("ov-shared-row")'), `${W}: off again, the shared row is gone`);
+                assert.ok(await p.evaluate('!document.querySelector("#video-overlay > .ov-player") && !document.getElementById("video-container").classList.contains("ov-shared-row") && !document.getElementById("video-container").classList.contains("ov-shared-bar") && getComputedStyle(document.getElementById("dvr-progress-wrap")).display !== "none"'), `${W}: off again, the shared row and bar are gone and Live's bar is back`);
             }
             const errors = p.state.errors.filter((e) => !/favicon|404/.test(`${e.url || ''} ${e.text || ''}`)).map((e) => `${e.source}: ${e.text}`);
             assert.deepStrictEqual(errors, [], `${W}: no page errors`);
             await p.close();
             console.log(`player-controls-walk-chrome: ${W} ok`);
         }
-        console.log('player-controls-walk-chrome: every control on the list is there, on the video, named and reachable, at 390, 878x321, 740x300 and 1280 px, live, rewound, on a vertical stage and full screen, with Live\'s row and the shared one ok');
+        console.log('player-controls-walk-chrome: every control on the list is there, on the video, named and reachable, at 390, 878x321, 740x300 and 1280 px (and 320 px with the shared row and bar), live, rewound, on a vertical stage and full screen, with Live\'s row and the shared one ok');
     } finally {
         await browser.close().catch(() => {});
         server.close();

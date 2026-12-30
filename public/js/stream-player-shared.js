@@ -7,10 +7,11 @@
  * stream-player.js, a plain script like it, and uses its sound rules, its pause intent and loadExternalScriptOnce.
  *
  * openvibe-shared player.js is laid in place in the overlay (OVPlayer.create, preset live, inPlace): its play, sound and
- * full screen, with Live's own buttons in its slot. The picture, its methods, the rewind bar, the keys, the mini player
- * and picture in picture stay Live's, and so do the sound rules: a press on the shared play, mute or volume goes through
- * them, and a press on the picture does what it does today. Live's row stays until the shared one is up (the first
- * press is never later).
+ * full screen, with Live's own buttons in its slot, and its rewind bar (ov-timeline.js in the row: the one slim row,
+ * ov-player-row.js), which Live's DVR engine feeds (_spTimeline) and which asks Live to seek. The picture, its methods,
+ * the parts and their seams, reconnecting, the keys, the mini player and picture in picture stay Live's, and so do the
+ * sound rules: a press on the shared play, mute or volume goes through them, and a press on the picture does what it
+ * does today. Live's row and bar stay until the shared ones are up (the first press is never later).
  */
 const _SP_SLOT = ['dvr-time-display', 'dvr-live-btn', 'viewer-count-badge', 'uptime-badge', 'btn-stats', 'ch-bot-mode-inline', 'btn-fs-chat', 'btn-clip'];
 let _spShared = null;
@@ -19,7 +20,7 @@ function _spSharedRowOn() {
     const video = document.getElementById('video-element'), box = document.getElementById('video-container'), overlay = document.getElementById('video-overlay');
     if (!video || !box || !overlay) return _spSharedRowOff();
     if (_spShared) return;
-    const sp = _spShared = { gone: false, off: null, player: null };
+    const sp = _spShared = { gone: false, off: null, player: null, tl: null, key: '', zero: null };
     const core = (window.ov && ov.url) ? ov.url('/shared/ov-player-core.js') : '/shared/ov-player-core.js';
     loadExternalScriptOnce(core).then(() => {
         if (sp.gone || !window.OVPlayer) return;
@@ -30,15 +31,17 @@ function _spSharedRowOn() {
         video.setAttribute('muted', '');
         const level = getSavedVolume();
         if (level > 0) video.volume = level / 100;
-        sp.player = OVPlayer.create(video, { preset: 'live', controls: { prefs: false, timeline: false, player: {
+        sp.player = OVPlayer.create(video, { preset: 'live', controls: { prefs: false, timeline: _spBar(sp, video), player: {
             inPlace: true, live: true, mount: overlay, fullscreen: box, label: 'Live player',
             buttons: _SP_SLOT.map((id) => document.getElementById(id)).filter(Boolean) } } });
         return sp.player.ready.finally(() => { if (!own) video.removeAttribute('muted'); }).then(() => {
             const api = sp.player.part('player');
             if (sp.gone || !api) return sp.gone || _spSharedRowOff();
             api.slot.classList.add('video-controls');   // Live's own buttons keep their look and their phone rules
-            sp.off = _spSharedPresses(api.root, video, box);
+            const presses = _spSharedPresses(api.root, video, box), tick = setInterval(() => _spBarTick(sp, box), 1000);
+            sp.off = () => { clearInterval(tick); presses(); };
             box.classList.add('ov-shared-row');
+            _spBarTick(sp, box);
         });
     }).catch((e) => { console.warn('[Player] shared row:', e && e.message); if (_spShared === sp) _spSharedRowOff(); });
 }
@@ -52,9 +55,11 @@ function _spSharedRowOff() {
     if (sp.off) sp.off();
     const row = document.querySelector('#video-overlay > .video-controls');
     const at = (sel) => { const n = row.querySelector(sel); return n && n.parentNode === row ? n : null; };
-    if (row) for (const id of _SP_SLOT) { const el = document.getElementById(id); if (el && !row.contains(el)) row.insertBefore(el, at(id === 'dvr-time-display' ? '.vc-spacer' : '#btn-fullscreen')); }
-    document.getElementById('video-container')?.classList.remove('ov-shared-row');
+    // Held first: taking the shared row away puts what was in its More back in its slot, which goes with it.
+    const own = _SP_SLOT.map((id) => [id, document.getElementById(id)]);
     if (sp.player) sp.player.destroy();
+    if (row) for (const [id, el] of own) if (el && !row.contains(el)) row.insertBefore(el, at(id === 'dvr-time-display' ? '.vc-spacer' : '#btn-fullscreen'));
+    document.getElementById('video-container')?.classList.remove('ov-shared-row', 'ov-shared-bar');
 }
 
 /** A press on the shared row's play, mute and volume, and on the picture, under Live's rules (the old row's handlers). */
@@ -70,6 +75,8 @@ function _spSharedPresses(root, video, box) {
     on(root, 'click', (e) => {
         const t = e.target && e.target.closest ? e.target : null;
         if (t && t.closest('.ov-player-play')) setViewerPausedIntent(!video.paused);
+        // Go live is Live's: straight to the live picture (the bar would stop at the recording's end).
+        else if (t && t.closest('.ovtl-btn.is-golive')) { e.stopPropagation(); _spTakeover(); jumpToLive(); }
         else if (t && t.closest('.ov-player-mute')) { e.stopPropagation(); mute(); }
     });
     on(root, 'input', (e) => {
@@ -81,6 +88,8 @@ function _spSharedPresses(root, video, box) {
     });
     on(root, 'keydown', (e) => {
         if (e.altKey || e.ctrlKey || e.metaKey) return;
+        // The arrows on the shared bar's slider are Live's rewind keys (10 s, then 5; 5 on), not its own 10 s steps.
+        if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.target.closest && e.target.closest('.ovtl-track')) { e.stopPropagation(); return _dvrKey(e); }
         if (e.key === 'k' || e.key === 'K' || (e.key === ' ' && e.target.tagName !== 'BUTTON')) setViewerPausedIntent(!video.paused);
         else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); e.stopPropagation(); mute(); }
         else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && e.target.tagName !== 'INPUT') {
@@ -92,4 +101,86 @@ function _spSharedPresses(root, video, box) {
     // The picture: no click to pause, double tap to seek or double click to full screen of player.js's (Live has none).
     for (const type of ['pointerup', 'dblclick']) on(box, type, (e) => { if (e.target === video) e.stopPropagation(); });
     return () => offs.splice(0).forEach((off) => off());
+}
+
+/* ── The shared rewind bar: openvibe-shared ov-timeline.js draws it, Live's DVR engine (dvr-time.js) feeds it ──
+ * The bar's clock is the wall clock (epoch ms): the verified stream start plus stream seconds. Until the server says
+ * when the stream started, a start read off this browser's clock draws it (the moment link waits for the real one). */
+function _spZero(sp) {
+    if (Number(dvrState.streamStartTime) > 0) return Number(dvrState.streamStartTime);
+    const key = `${dvrState.epoch}:${dvrState.streamId}`;
+    if (!sp.zero || sp.zero.key !== key) sp.zero = { key, at: Date.now() - _dvrLiveEdge() * 1000 };
+    return sp.zero.at;
+}
+
+/** Live's rewind as the shared bar's timeline: its parts, the recording, the live edge and the highlights. Kept while it
+ * reads the same to the second, so the bar is drawn again only when something on it moved. Null: nothing to rewind. */
+function _spTimeline(sp) {
+    if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return (sp.tl = null);
+    const m = _dvrModel(), zero = _spZero(sp), ms = (s) => Math.round(zero + s * 1000), whole = (s) => Math.floor((zero + s * 1000) / 1000) * 1000;
+    const ranges = m.parts.map((p) => ({ from: ms(p.at), to: ms(p.end), source: 'earlier' }));
+    const end = m.streamSec(_dvrLandable(m));   // the recording's end, or live when it is that close
+    if (dvrState.seekable && end > m.recordingStart) ranges.push({ from: ms(m.recordingStart), to: Math.max(ms(m.recordingStart) + 1, whole(end)) });
+    const markers = (typeof _dvrMarkerRows === 'function' ? _dvrMarkerRows(m) : []).map((r) => ({ at: ms(r.streamSec), label: r.label, kind: r.kind }));
+    const t = { start: ms(m.start), ranges, liveEdge: whole(m.start + m.total), markers };
+    const key = JSON.stringify(t);
+    if (key !== sp.key) { sp.key = key; sp.tl = t; }
+    return sp.tl;
+}
+
+/** A press on the bar takes the player back from the highlights reel, as one on Live's bar does. */
+function _spTakeover() {
+    if (typeof dvrRecapState === 'object' && dvrRecapState.playing && typeof _dvrRecapHide === 'function') _dvrRecapHide(true);
+}
+
+/** Where the picture is on the bar's clock: the live edge, or the rewound part's own time on the stream. */
+function _spPlayhead(sp, video) {
+    const t = _spTimeline(sp);
+    if (!t) return NaN;
+    return dvrState.isLive ? t.liveEdge : _spZero(sp) + _dvrModel().at(dvrState.playingPart, video.currentTime) * 1000;
+}
+
+/** The shared timeline part's options: every seek is Live's (_dvrSeekStream: a part, the recording or live). */
+function _spBar(sp, video) {
+    return {
+        labels: { share: 'Copy link to this moment' }, skipGaps: false, gapCard: false,
+        ranges: () => _spTimeline(sp),
+        playhead: () => _spPlayhead(sp, video),
+        seek(at) {
+            _spTakeover();
+            _dvrSeekStream(() => (at - _spZero(sp)) / 1000).catch(() => {});
+        },
+        // Hover pictures: the recording part's own (Live's frames answer), from where that part starts on the bar.
+        framesAt(at) {
+            const zero = _spZero(sp) + (dvrState.activeAt != null ? dvrState.activeAt : _dvrModel().start) * 1000;
+            return dvrState.frames && at >= zero ? { frames: dvrState.frames, offset: zero } : null;
+        },
+        // The moment link is Live's: the moment the picture shows, on the verified clock only (else it says why).
+        shareUrl: (at) => OVDvrTime.momentLink(location.href, at) || location.href,
+        onShare() {
+            const words = document.querySelector('#video-overlay .ovtl-share .ovtl-btn-t');
+            _dvrShareMoment(null).then((link) => {
+                if (!link || !words) return;
+                words.textContent = 'Link copied';
+                setTimeout(() => { words.textContent = 'Share'; }, 1600);
+            });
+        },
+    };
+}
+
+/** Once a second: the bar's timeline and place while someone sees it, and which bar is up (the shared one, once drawn). */
+function _spBarTick(sp, box) {
+    const part = sp.player && sp.player.part('timeline');
+    if (!part) return;
+    const t = _spTimeline(sp), seen = ovPlayerBarSeen();
+    if (t && (seen || !part.timeline)) part.setTimeline(t);
+    const up = !!(t && box.querySelector('#video-overlay .ovp-timeline'));
+    if (box.classList.contains('ov-shared-bar') !== up) box.classList.toggle('ov-shared-bar', up);
+    if (!up || !seen) return;
+    part.setPosition(_spPlayhead(sp, document.getElementById('video-element')));
+    const share = box.querySelector('#video-overlay .ovtl-share'), sure = Number(dvrState.streamStartTime) > 0 && dvrState.serverNow != null;
+    if (share && share.disabled === sure) {
+        share.disabled = !sure;
+        share.title = sure ? 'Copy link to this moment' : 'Moment link unavailable: the stream clock is not verified yet.';
+    }
 }
