@@ -4018,6 +4018,9 @@ async function captureMediaInto(ss, opts = {}) {
 
         const displayConstraints = _buildDisplayMediaConstraints(res);
         let screenStream;
+        // This tab may be what gets shared: the help notices leave the chat before the picker opens (dashboard-help-notices.js).
+        const asking = (on) => { try { document.dispatchEvent(new CustomEvent('ov:display-capture', { detail: { asking: on } })); } catch { /* */ } };
+        asking(true);
         try {
             screenStream = await navigator.mediaDevices.getDisplayMedia(displayConstraints);
         } catch (err) {
@@ -4027,12 +4030,14 @@ async function captureMediaInto(ss, opts = {}) {
                 screenStream = await navigator.mediaDevices.getDisplayMedia({
                     video: { width: { ideal: res.w }, height: { ideal: res.h }, frameRate: { ideal: getBroadcastFrameRate() } },
                     audio: s.screenSystemAudio !== 'exclude',
-                });
+                }).catch((e) => { asking(false); throw e; });
             } else {
+                asking(false);
                 throw err; // permission denied, user cancelled, etc — let caller handle
             }
         }
         ss._screenStream = screenStream;
+        asking(false);   // from here its live track says it
         // Remembered per track, so what is black is said as a screen share whatever the setting says later.
         screenStream.getVideoTracks().forEach(_bcMarkScreenTrack);
 

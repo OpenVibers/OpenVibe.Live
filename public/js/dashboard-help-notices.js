@@ -19,12 +19,20 @@
    - Switched off, or signed out in another tab: what shows goes at once and the socket closes. The session changed in
      another tab (another token, another account, a new sign-in): what shows goes too, and comes back only once Live's
      /auth/me says the session is still this page's person. Signed in, out or as another person in this tab
-     (`openvibe-auth-changed`): the old person's notices go, and the new person's are read. */
+     (`openvibe-auth-changed`): the old person's notices go, and the new person's are read.
+   - The browser studio (/broadcast, a phone going live has it open, not the dashboard): the same card at the top of the
+     stream chat, for the streamer's own room only. Its frames come on the studio's own chat socket (chat.js hands
+     `help_notice` and each join's `auth` on as `ov:chat-frame`; a join reads the list again), so no second socket.
+     Answer in chat goes to the chat's box; Open the line opens a new tab, so the stream goes on.
+   - Never in what is streamed: the card is in the chat beside the picture, never on the canvas. A shared screen or
+     tab would show this page to viewers, so from the moment one is asked for until it ends the card is left out, and
+     one line says why (it shows whether or not a notice is open, so it says nothing about anybody). */
 (function () {
     'use strict';
     // rooms: the room's owner id → { ch: Chat's channel id, own, ok: Chat answered its read, wait: frames before that }. byWhom: id → "Done by" moment.
     const S = { user: null, rooms: new Map(), key: '', notices: new Map(), ws: null, retry: 2000, timer: null, listTimer: null, listRetry: 2000,
-        gen: 0, seq: 0, seen: new Map(), closed: new Set(), unsure: false, byWhom: new Map(), saidTimer: null, closing: new Set() };
+        gen: 0, seq: 0, seen: new Map(), closed: new Set(), unsure: false, byWhom: new Map(), saidTimer: null, closing: new Set(),
+        feed: null, shareTimer: null, asked: false, shared: false };   // feed: the studio's chat socket as the source (no socket of its own)
     const SAID_MS = 4000;   // how long "Done by NAME" stays
     const roomOf = (n) => S.rooms.get(Number(n && n.room && n.room.channel_user_id));
     const keyOf = (rooms) => [...rooms].map(([owner, r]) => `${owner}:${r.ch}`).sort().join(',');
@@ -40,7 +48,22 @@
         } catch { return new Map(); }
     };
     const isDone = (gone, n) => gone.has(n.id) && (Number(n.more) || 0) <= gone.get(n.id);
-    const onDashboard = () => location.pathname.startsWith('/dashboard');
+    /** Where the notices show: the dashboard, or the studio's chat (the go-live page with its chat). */
+    const place = () => (location.pathname.startsWith('/dashboard') ? 'dashboard'
+        : location.pathname.startsWith('/broadcast') && document.getElementById('bc-chat-sidebar') ? 'studio' : '');
+    const onDashboard = () => place() === 'dashboard';
+    const source = () => S.ws || S.feed;
+    /** A screen or a tab shared from this browser, or one being asked for: viewers would see this page. */
+    function sharing() {
+        try {
+            if (S.asked) return true;
+            for (const ss of broadcastState.streams.values()) {
+                const shown = [...(ss._screenStream ? ss._screenStream.getVideoTracks() : []), ...(ss.localStream ? ss.localStream.getVideoTracks() : [])];
+                if (shown.some((t) => t.readyState === 'live' && (ss._screenStream?.getVideoTracks().includes(t) || !!(t.getSettings && t.getSettings().displaySurface)))) return true;
+            }
+        } catch { /* no studio state yet */ }
+        return false;
+    }
     const lineOf = (n, key) => { try { return Number(new URL(n.link, location.origin).searchParams.get(key)) || 0; } catch { return 0; } };
     const pathOf = (n) => { try { const u = new URL(n.link, location.origin); return u.pathname.startsWith('/dashboard/moderation') ? u.pathname + u.search : '/dashboard/moderation'; } catch { return '/dashboard/moderation'; } };
 
@@ -50,11 +73,12 @@
         if (text != null) e.textContent = String(text);
         return e;
     }
-    function link(text, href, icon) {
+    function link(text, href, icon, away) {
         const a = el('a', 'btn btn-outline');
         a.href = href;
         a.append(el('i', `fa-solid ${icon}`), ` ${text}`);
-        a.addEventListener('click', (e) => { if (typeof handleLinkClick === 'function') handleLinkClick(e, href); });
+        // From the studio, a new tab: leaving the page would leave the stream.
+        if (away) { a.target = '_blank'; a.rel = 'noopener'; } else a.addEventListener('click', (e) => { if (typeof handleLinkClick === 'function') handleLinkClick(e, href); });
         return a;
     }
     function button(text, icon, cls, fn) {
@@ -65,7 +89,7 @@
         return b;
     }
 
-    function card(n) {
+    function card(n, studio) {
         const c = el('article', 'dash-help-notice');
         c.dataset.noticeId = n.id;
         const head = el('p', 'dash-help-head');
@@ -92,7 +116,8 @@
         const acts = el('div', 'dash-help-actions');
         const me = typeof currentUser !== 'undefined' && currentUser && currentUser.username;
         if (me && room && room.own) {
-            const answer = link('Answer in chat', `/@${encodeURIComponent(me)}`, 'fa-comment');
+            const answer = studio ? button('Answer in chat', 'fa-comment', 'btn-outline', () => document.getElementById('bc-chat-input')?.focus())
+                : link('Answer in chat', `/@${encodeURIComponent(me)}`, 'fa-comment');
             acts.append(answer);
             if (where) {
                 // Live's relays (chat-relay-service.js, RobotStreamer's chat mirror) only read: nothing typed here goes back.
@@ -102,7 +127,7 @@
                 c.append(note);
             }
         }
-        acts.append(link('Open the line', pathOf(n), 'fa-arrow-right'), button('Done', 'fa-check', 'btn-primary', () => done(n.id)));
+        acts.append(link('Open the line', pathOf(n), 'fa-arrow-right', studio), button('Done', 'fa-check', 'btn-primary', () => done(n.id)));
         c.append(acts);
         return c;
     }
@@ -115,23 +140,34 @@
     }
 
     function render() {
-        const top = document.querySelector('#page-dashboard .container');
+        const studio = place() === 'studio';
+        const id = studio ? 'bc-help-notices' : 'dash-help-notices';
+        const other = document.getElementById(studio ? 'dash-help-notices' : 'bc-help-notices');
+        if (other) { other.replaceChildren(); other.hidden = true; }   // one place at a time
+        const top = studio ? document.getElementById('bc-chat-sidebar') : document.querySelector('#page-dashboard .container');
         if (!top) return;
-        let box = document.getElementById('dash-help-notices');
+        let box = document.getElementById(id);
         if (!box) {
-            box = el('div', 'dash-help-notices');
-            box.id = 'dash-help-notices';
+            box = el('div', studio ? 'dash-help-notices bc-help-notices' : 'dash-help-notices');
+            box.id = id;
             box.setAttribute('role', 'region');
             box.setAttribute('aria-label', 'Somebody may need help');
             box.setAttribute('aria-live', 'polite');
         }
-        if (box.parentElement !== top || top.firstElementChild !== box) top.prepend(box);
+        // The studio: the chat's top, under its header (or the Chat and Viewers tabs when they show).
+        if (!studio) { if (box.parentElement !== top || top.firstElementChild !== box) top.prepend(box); } else {
+            const at = top.querySelector(':scope > :is(.chat-users-panel, .chat-messages)');
+            if (box.parentElement !== top || box.nextElementSibling !== at) top.insertBefore(box, at);
+        }
         const gone = doneIds();
-        const open = [...S.notices.values()].filter((n) => !isDone(gone, n) && !S.closing.has(n.id)).sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+        const open = [...S.notices.values()].filter((n) => !isDone(gone, n) && !S.closing.has(n.id) && (!studio || (roomOf(n) && roomOf(n).own)))
+            .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
         const now = Date.now();
         for (const [id, b] of S.byWhom) if (b.until <= now) S.byWhom.delete(id);
         const tall = box.offsetHeight;
-        box.replaceChildren(...open.map(card), ...[...S.byWhom.keys()].map(said));
+        S.shared = studio && !!S.rooms.size && sharing();
+        if (S.shared) box.replaceChildren(el('p', 'dash-help-done', 'Help notices wait while you share a screen or a tab: viewers would see them here.'));
+        else box.replaceChildren(...open.map((n) => card(n, studio)), ...[...S.byWhom.keys()].map(said));
         box.hidden = !box.childElementCount;
         // Notices that come in after Open the line scrolled to its line push it down: keep the marked line in view.
         const mark = document.activeElement;
@@ -218,7 +254,7 @@
     async function refresh(ws) {
         clearTimeout(S.listTimer);
         const me = S.user, key = S.key, gen = S.gen, mark = S.seq;
-        const still = () => S.ws === ws && S.user === me && S.key === key && S.gen === gen;   // not closed, switched off or another account
+        const still = () => source() === ws && S.user === me && S.key === key && S.gen === gen;   // not closed, switched off or another account
         const reads = await Promise.all([...S.rooms.values()].map((room) => api(`/chat/channels/${room.ch}/moderation/help-notices`)
             .then((data) => ({ room, data }), (err) => ({ room, err }))));
         if (!still()) return;
@@ -268,6 +304,9 @@
     function stop() {
         clearTimeout(S.timer);
         clearTimeout(S.listTimer);
+        clearInterval(S.shareTimer);
+        S.shareTimer = null;
+        S.feed = null;
         const ws = S.ws;
         S.ws = null;
         if (ws) try { ws.close(); } catch { /* closed */ }
@@ -275,6 +314,8 @@
 
     async function start() {
         if (window.self !== window.top) return;   // a captured or embedded dashboard shows none
+        if (place() === 'studio' && S.ws) stop();   // the dashboard's socket: the studio's chat socket has the frames
+        if (place() === 'dashboard' && S.feed) stop();
         const me = typeof currentUser !== 'undefined' && currentUser ? Number(currentUser.id) : 0;
         if (!me) return;
         if (S.user !== me) { forget(); S.user = me; }
@@ -309,10 +350,28 @@
             S.key = key;
             for (const [id, n] of [...S.notices]) if (!roomOf(n)) S.notices.delete(id);
         }
-        connect();   // its open reads the lists
+        if (place() !== 'studio') { connect(); return; }   // its open reads the lists
+        S.feed = S.feed || {};
+        // A share started from the browser's own bar, or ended: the card follows within a second.
+        if (!S.shareTimer) S.shareTimer = setInterval(() => { if (place() !== 'studio') stop(); else if (sharing() !== S.shared) render(); }, 1000);
+        refresh(S.feed);
     }
 
-    document.addEventListener('ov:page', (e) => { if (e.detail && e.detail.page !== 'dashboard') stop(); });
+    document.addEventListener('ov:page', (e) => {
+        const page = e.detail && e.detail.page;
+        if (page === 'broadcast') start(); else if (page !== 'dashboard') stop();
+    });
+    // The studio's chat socket (chat.js): a help notice, and each (re)join, after which the list is read again.
+    document.addEventListener('ov:chat-frame', (e) => {
+        const m = e.detail;
+        if (!m || place() !== 'studio') return;
+        if (m.type === 'help_notice') { if (S.feed) take(m.notice); } else if (m.type === 'auth' && m.authenticated) start();
+    });
+    // A screen share is asked for (broadcast.js, before the browser's picker): the card goes before anything is captured.
+    document.addEventListener('ov:display-capture', (e) => {
+        S.asked = !!(e.detail && e.detail.asking);
+        if (place() === 'studio' && S.rooms.size) render();
+    });
     // The session changed in another tab (signed out, signed in as another person, a new token): this tab's socket and list
     // still speak for the old one, so they close and what shows goes. Shown again only once /auth/me says it is still them.
     window.addEventListener('storage', (e) => {
@@ -320,7 +379,7 @@
         S.unsure = true;
         if (!S.user) return;
         forget();
-        if (localStorage.getItem('token') && onDashboard()) start();
+        if (localStorage.getItem('token') && place()) start();
     });
     // Signed in, out or as another person in this tab: the old person's notices go, the new person's are read.
     window.addEventListener('openvibe-auth-changed', (e) => {
@@ -329,9 +388,10 @@
         if (!id) { if (S.user) { forget(); S.user = null; } return; }
         const was = S.user;
         if (was && was !== id) forget();
-        if (onDashboard() && (was !== id || !S.ws)) start();
+        if (place() && (was !== id || !source())) start();
     });
     window.dashHelpNoticesStart = start;
+    if (place() === 'studio') start();   // loaded with the go-live page, after its ov:page
     /** The open notice of line `id` (?line=) or held line `id` (?pending=), for the Moderation tab's search. */
     window.dashHelpNoticeFor = (key, id) => [...S.notices.values()].find((n) => lineOf(n, key) === Number(id)) || null;
 })();

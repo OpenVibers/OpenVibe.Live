@@ -2986,6 +2986,9 @@ function _applyChatEmbeds(evt) {
 }
 
 function handleChatMessage(msg) {
+    // Somebody may need help (OpenVibe.Chat's private frame to the room's staff) and each join's answer: the studio shows
+    // the notices at the top of its chat (dashboard-help-notices.js), from this socket.
+    if (msg.type === 'help_notice' || msg.type === 'auth') { try { document.dispatchEvent(new CustomEvent('ov:chat-frame', { detail: msg })); } catch { /* */ } }
     switch (msg.type) {
         case 'chat_translation':
             _applyChatTranslation(msg);

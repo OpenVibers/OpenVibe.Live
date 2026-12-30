@@ -26,7 +26,7 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h || !h.findChrome()) { console.log(
 const root = path.join(__dirname, '..');
 const read = (f) => fs.readFileSync(path.join(root, 'public', f), 'utf8');
 const frag = read('fragments/dashboard.html');
-const files = ['css/style.css', 'css/features/dashboard.css', 'js/dashboard.js', 'js/dashboard-moderation.js', 'js/dashboard-help-notices.js'];
+const files = ['css/style.css', 'css/features/dashboard.css', 'css/features/help-notices.css', 'js/dashboard.js', 'js/dashboard-moderation.js', 'js/dashboard-help-notices.js'];
 
 // app.js's globals the dashboard uses. The person is sessionStorage 'as'; api() names them to the fake Chat.
 const boot = `
@@ -50,7 +50,7 @@ async function api(p, opts = {}) {
     return data;
 }`;
 const page = `<!doctype html><html lang="en" data-theme-mode="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/dashboard.css"></head>
+<link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/dashboard.css"><link rel="stylesheet" href="/css/features/help-notices.css"></head>
 <body><main><section class="page active" id="page-dashboard">${frag}</section></main>
 <script>${boot}</script><script src="/js/dashboard-moderation.js"></script><script src="/js/dashboard-help-notices.js"></script>
 <script src="/js/dashboard.js"></script><script>loadDashboard();</script></body></html>`;
