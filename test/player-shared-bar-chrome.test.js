@@ -147,13 +147,17 @@ const inPage = [setup, bar].map((f) => `window.__${f.name} = ${f.toString()};`).
 
             // pictures: the recording's own, from its zero (600 s); the earlier part has none.
             await mouse('mouseMoved', x(1344), b.y);
-            await h.eventually(async () => assert.ok(/rec\.svg/.test(await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").style.backgroundImage')), `${W}: a hover picture over the recording`), { timeout: 3000, every: 50 });
-            const pic = await p.evaluate('(() => { const t = document.querySelector("#video-overlay .ovtl-thumb"); return [t.style.backgroundPositionX, t.style.backgroundPositionY]; })()');
-            const scale = await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").clientWidth / 160');
-            // 1344 s on the stream is 744 s into the recording: tile 62 of the sheet (column 2, row 6), give or take the
-            // one tile a pixel of the pointer is worth.
-            const [col, row] = pic.map((v) => Math.round(-parseFloat(v) / scale)), tile = (row / 90) * 10 + col / 160;
-            assert.ok(Math.abs(tile - 62) <= 1, `${W}: the picture of that moment in the recording (tile ${tile}: ${pic})`);
+            // The timeline paints the hover picture on the next frame, and until then the thumb still holds the picture
+            // of the last press (x(1500): tile 75), so the tile is read once the frame has painted it.
+            await h.eventually(async () => {
+                assert.ok(/rec\.svg/.test(await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").style.backgroundImage')), `${W}: a hover picture over the recording`);
+                const pic = await p.evaluate('(() => { const t = document.querySelector("#video-overlay .ovtl-thumb"); return [t.style.backgroundPositionX, t.style.backgroundPositionY]; })()');
+                const scale = await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").clientWidth / 160');
+                // 1344 s on the stream is 744 s into the recording: tile 62 of the sheet (column 2, row 6), give or take the
+                // one tile a pixel of the pointer is worth.
+                const [col, row] = pic.map((v) => Math.round(-parseFloat(v) / scale)), tile = (row / 90) * 10 + col / 160;
+                assert.ok(Math.abs(tile - 62) <= 1, `${W}: the picture of that moment in the recording (tile ${tile}: ${pic})`);
+            }, { timeout: 3000, every: 50 });
             await mouse('mouseMoved', x(200), b.y);
             await h.eventually(async () => assert.ok(await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").classList.contains("is-empty")'), `${W}: over the earlier part the time alone`), { timeout: 3000, every: 50 });
             await mouse('mouseMoved', 5, 5);

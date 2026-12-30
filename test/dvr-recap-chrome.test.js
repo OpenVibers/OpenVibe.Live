@@ -42,7 +42,7 @@ function extract(name) {
     }
     throw new Error(`unbalanced ${name}`);
 }
-const FNS = ['_dvrRecorded', '_dvrLiveEdge', '_dvrRecordingReady', '_dvrModel', '_dvrSpan', '_dvrLandable', '_dvrGo', '_dvrSeekBar',
+const FNS = ['_dvrRecorded', '_dvrLiveEdge', '_dvrRecordingReady', '_dvrModel', '_dvrSpan', '_dvrLandable', '_dvrGo', '_dvrSeekBar', '_dvrSeekStream',
     '_dvrFmtTime', '_dvrGapAt', '_dvrNearMarker', '_dvrMarkerTarget', '_dvrMarkerRows', '_dvrMarkerNav', '_dvrStepMarker',
     '_dvrMarkersPaint', '_dvrObjectElapsedMs', '_dvrFramesCell', '_dvrPreviewHide', '_dvrPreviewPaint', 'setupDVRSeek'].map(extract).join('\n');
 const M_OBJ = 'med_' + 'B'.repeat(26);

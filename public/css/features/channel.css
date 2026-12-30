@@ -2253,7 +2253,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .dvr-live-btn.dvr-behind { background: rgba(255, 255, 255, .16) !important; box-shadow: none; }
 @keyframes vc-live-breathe { 0%, 100% { transform: scale(1); opacity: .55; } 50% { transform: scale(2.2); opacity: 0; } }
 /* A solid pill, no blur of the picture behind it (12-15): a backdrop blur over a playing video is redrawn every frame. */
-:is(.video-controls, .ov-player-more-menu) :is(.viewer-badge, .uptime-badge) { height: 44px; min-height: 44px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: .78125rem !important; font-weight: 600;
+.ov-player-more-menu :is(.viewer-badge, .uptime-badge), .video-controls .viewer-badge, .video-controls .uptime-badge { height: 44px; min-height: 44px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: .78125rem !important; font-weight: 600;
     background: rgba(0, 0, 0, .42); border: 1px solid rgba(255, 255, 255, .14); color: #fff; }
 .video-controls .viewer-badge i, .video-controls .uptime-badge i { font-size: 12px; color: rgba(255, 255, 255, .75); }
 @media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 7px; max-width: 88px; overflow: hidden; } .video-controls .viewer-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .video-controls { padding: 4px 6px 6px; flex-wrap: wrap; } .video-controls .dvr-live-btn { padding: 0 8px 0 7px !important; gap: 5px; letter-spacing: .04em; } }
