@@ -415,6 +415,12 @@ router.get('/live-pictures', async (req, res) => {
         res.status(500).json({ error: 'Failed to read the live picture numbers' });
     }
 });
+// GET /api/admin/live-pictures/notes: each streamer's answer to the 18+ note, beside Vision's review of the picture.
+router.get('/live-pictures/notes', async (req, res) => {
+    try { res.json({ notes: await require('../ai/live-picture-note').staffList() }); } catch (err) {
+        res.status(500).json({ error: 'Failed to read the 18+ notes' });
+    }
+});
 router.delete('/live-pictures/hold/:id', async (req, res) => {
     try {
         const r = await db.run('UPDATE streams SET preview_hold = NULL WHERE id = ? AND preview_hold IS NOT NULL', [Number(req.params.id) || 0]);

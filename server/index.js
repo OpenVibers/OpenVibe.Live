@@ -934,6 +934,8 @@ app.use('/api/streams', require('./profiles-elsewhere/routes'));
 // before the slot/stream router so its paths are never read as a stream id.
 app.use('/api/streams/agent', require('./agent-streams/routes'));
 app.use('/api/streams', streamRoutes);
+// The streamer's private "may need the 18+ mark" note (server/ai/live-picture-note.js), the owner's own streams only.
+app.use('/api/live-pictures', require('./ai/live-picture-note').router);
 // The sharing system's HTTP surface (the Share sheet's access part) for agent streams, at /api/v1/<kind>/<id>/share.
 // Built on the first request, not at load (the database opens at boot), and absent when the pinned openvibe-sdk
 // predates `share`; then only the owner can open a private stream, which fails closed.

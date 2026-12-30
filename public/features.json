@@ -399,7 +399,8 @@
         "/js/broadcast-cam-pip.js",
         "/shared/ov-float.js",
         "/js/live-captions.js",
-        "/js/broadcast-studio.js"
+        "/js/broadcast-studio.js",
+        "/js/live-picture-note.js"
       ]
     },
     "pastes": {
@@ -449,7 +450,8 @@
         "/js/dashboard-moderation.js",
         "/js/powerchat.js",
         "/js/dashboard.js",
-        "/js/bench-stream-dashboard.js"
+        "/js/bench-stream-dashboard.js",
+        "/js/live-picture-note.js"
       ],
       "stubs": [
         "copyDashObsOverlayUrl",

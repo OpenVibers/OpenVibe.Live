@@ -9,7 +9,8 @@
  *      stream against three plain descriptions, at most once a minute per stream. No answer: nothing happens.
  *   2. Only a score at or above the threshold (live_picture_check_threshold) goes to Vision's image review, at most once
  *      per stream in ten minutes, and only while Live's AI is on and within its daily budget.
- *   3. fine: nothing (nudity on a stream without the 18+ mark is counted for the streamer's note, a later slice).
+ *   3. fine: nothing, but nudity on a stream without the 18+ mark is counted and opens the streamer's private note
+ *      (server/ai/live-picture-note.js), once per stream.
  *      sex_acts or minor_sexual: the preview is no longer shown to the public (streams.preview_hold, db.picturePublic),
  *      Vision's queue holds the operator's record (and a minor_sexual answer its report, as explicit.js describes),
  *      and staff get an urgent notice. The stream is not ended and nobody is banned by a machine.
@@ -139,6 +140,7 @@ async function noteThumbnail(streamId, filePath, now = Date.now()) {
         if (!category) { await count({ looked: 1, flagged: 1, unavailable: 1 }); return 'unavailable'; }
         const nudity = category === 'fine' && out.review.cue === 'image:nudity' && stream && Number(stream.is_nsfw) !== 1;
         await count({ looked: 1, flagged: 1, sent: 1, [nudity ? 'nudity' : category]: 1 }, out.review.cost_usd);
+        if (nudity) await require('./live-picture-note').open(id, out.review.id);
         if (category !== 'sex_acts' && category !== 'minor_sexual') return nudity ? 'nudity' : category;
         // The hard line never softens to sex_acts on a later picture.
         await db.run("UPDATE streams SET preview_hold = ? WHERE id = ? AND preview_hold IS DISTINCT FROM 'minor_sexual'", [category, id]);
