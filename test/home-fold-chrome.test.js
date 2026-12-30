@@ -158,9 +158,20 @@ const block = (s, name) => s.blocks.find((b) => b.name === name);
             await walk(page, label, true);
             // Only what was still folded once the page had settled: a block opened while the page loads has no screen between
             // it and the reader, and opens as its data comes or not.
-            const late = kept.blocks.filter((b) => !b.open).map((b) => b.name);
-            const shifts = (await page.evaluate('window.foldShifts')).filter(([name]) => late.includes(name));
-            assert.ok(shifts.length === late.length && shifts.every(([, d]) => Math.abs(d) <= 3), `${label}: opening a block moves nothing below it: ${JSON.stringify(shifts)}`);
+            // On a busy machine two blocks can open in one frame, and each then counts the other's growth as its own (openvibe +288,
+            // updates -374, seen on CI): then the same walk on a new visit says it. Three visits at most, and one has to be still.
+            const moves = async (at) => {
+                const late = at.blocks.filter((b) => !b.open).map((b) => b.name);
+                const shifts = (await page.evaluate('window.foldShifts')).filter(([name]) => late.includes(name));
+                return { still: shifts.length === late.length && shifts.every(([, d]) => Math.abs(d) <= 3), shifts };
+            };
+            let moved = await moves(kept);
+            for (let again = 0; again < 2 && !moved.still; again++) {
+                const at = await visit(page);
+                await walk(page, label, true);
+                moved = await moves(at);
+            }
+            assert.ok(moved.still, `${label}: opening a block moves nothing below it: ${JSON.stringify(moved.shifts)}`);
 
             // An anchor inside the page, a link to one, and Tab open everything.
             await visit(page);
