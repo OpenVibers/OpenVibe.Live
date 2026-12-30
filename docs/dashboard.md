@@ -2,6 +2,10 @@
 
 The dashboard is your control center for managing your channel. Access it by logging in and clicking your username.
 
+## When somebody in the chat may need help
+
+When a line in your chat reads like its writer is not safe, OpenVibe.Chat tells you, and a calm notice sits at the very top of the dashboard while it is open: who wrote it, the whole line, the two lines before it, the time and help numbers to pass on (with Copy). **Answer in chat** opens your channel, **Open the line** opens it in the Moderation tab, scrolled to and marked, and **Done** puts it away on this device. A new notice comes in without a reload. It makes no sound, and it shows only on your own dashboard, never on a page your viewers see or in an overlay. The Moderation tab has the switch: "Tell me and my moderators here when somebody in the chat may need help." Until Chat offers it, nothing shows.
+
 ## Schedule
 
 The home tab's Schedule card lists your next streams from [OpenVibe.Today](https://openvibe.today/) and links to its
