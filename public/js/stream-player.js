@@ -1899,6 +1899,9 @@ async function initWebRTC(stream, options = {}) {
                         if (!player?._sfuResume) break;
                         if (msg.ok) {
                             console.log('[Player] The server restarted and gave this viewer its transport back');
+                            // The socket's close marked this transport lost; the server has just handed it back, so it is
+                            // healthy and the next wake looks instead of rebuilding it.
+                            if (player._sfuLostWith === player._sfuRecvTransport) player._sfuLostWith = null;
                             break;
                         }
                         _watchAgainNow('The server no longer holds this viewer\'s transport');

@@ -146,5 +146,17 @@ check('C2 a socket that closes marks its transport lost (the server drops it wit
     assert.match(player, /lost: !!player\?\._sfuRecvTransport && player\._sfuLostWith === player\._sfuRecvTransport/);
 });
 
+check('C3 a transport the server handed back after a restart is no longer lost: the next wake looks, not rebuilds', () => {
+    const resumed = player.slice(player.indexOf("case 'sfu-viewer-resumed':"), player.indexOf("case 'broadcaster-ready':"));
+    const ok = resumed.slice(resumed.indexOf('if (msg.ok) {'), resumed.indexOf('_watchAgainNow('));
+    assert.match(ok, /if \(player\._sfuLostWith === player\._sfuRecvTransport\) player\._sfuLostWith = null;/);
+    // the not-kept branch stays lost (it watches again and builds a new transport, which has no mark)
+    assert.doesNotMatch(resumed.slice(resumed.indexOf('_watchAgainNow(')), /_sfuLostWith = null/);
+    const t = load();
+    const base = { live: true, transport: 'connected', arriving: undefined };
+    assert.strictEqual(t.L.wakeAction({ ...base, lost: true }), 'reconnect');
+    assert.strictEqual(t.L.wakeAction({ ...base, lost: false }), 'look');
+});
+
 if (failures) { console.log(`\n${failures} failed`); process.exit(1); }
 console.log('\nplayer-wake: all passed');
