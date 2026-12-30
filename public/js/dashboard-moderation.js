@@ -168,6 +168,7 @@ function renderDashModerationChannels(channels) {
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-viewer-autodel-${channel.id}" ${Number(settings.viewer_auto_delete_enabled ?? 1) ? 'checked' : ''}> Allow viewers to auto-delete their own messages</label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-viewer-deleteall-${channel.id}" ${Number(settings.viewer_delete_all_enabled ?? 1) ? 'checked' : ''}> Allow viewers to delete all their own messages</label>
                             <label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-ipapproval-${channel.id}" ${Number(settings.ip_approval_mode || 0) ? 'checked' : ''}> <span>IP Approval Mode <i class="fa-solid fa-shield-halved" title="New IPs must be approved before messages are visible"></i></span></label>
+                            ${'help_notice_enabled' in settings && channel.user_id === currentUser?.id ? `<label class="staff-inline-toggle"><input type="checkbox" id="dash-mod-help-${channel.id}" ${Number(settings.help_notice_enabled) ? 'checked' : ''}> <span>Tell me and my moderators here when somebody in the chat may need help.</span></label>` : ''}
                         </div>
                         <button class="btn btn-primary" onclick="dashSaveChannelModerationSettings(${channel.id})"><i class="fa-solid fa-floppy-disk"></i> Save Settings</button>
                     </div>
@@ -226,6 +227,7 @@ async function loadDashModeration() {
         const data = await api('/chat/channels/moderation/mine');
         dashModerationChannels = data.channels || [];
         renderDashModerationChannels(dashModerationChannels);
+        dashModFocusFromUrl();
     } catch (err) {
         body.innerHTML = `<p class="muted">Failed to load channel moderation tools: ${esc(err.message || 'Unknown error')}</p>`;
     }
@@ -315,6 +317,7 @@ window.dashSaveChannelModerationSettings = async function dashSaveChannelModerat
                 viewer_auto_delete_enabled: !!document.getElementById(`dash-mod-viewer-autodel-${channelId}`)?.checked,
                 viewer_delete_all_enabled: !!document.getElementById(`dash-mod-viewer-deleteall-${channelId}`)?.checked,
                 ip_approval_mode: !!document.getElementById(`dash-mod-ipapproval-${channelId}`)?.checked,
+                ...(document.getElementById(`dash-mod-help-${channelId}`) ? { help_notice_enabled: document.getElementById(`dash-mod-help-${channelId}`).checked } : {}),
                 custom_emotes_enabled: !!document.getElementById(`dash-mod-custom-emotes-${channelId}`)?.checked,
                 custom_sounds_enabled: !!document.getElementById(`dash-mod-custom-sounds-${channelId}`)?.checked,
                 uploads_mods_only: !!document.getElementById(`dash-mod-uploads-modsonly-${channelId}`)?.checked,
@@ -327,6 +330,8 @@ window.dashSaveChannelModerationSettings = async function dashSaveChannelModerat
             },
         });
         toast('Channel moderation settings saved', 'success');
+        // The help notices at the top follow the switch at once: off takes away what shows, on reads them again.
+        if (document.getElementById(`dash-mod-help-${channelId}`) && typeof window.dashHelpNoticesStart === 'function') window.dashHelpNoticesStart();
         await dashReloadModeration();
     } catch (err) {
         toast(err.message || 'Failed to save moderation settings', 'error');
@@ -350,7 +355,7 @@ window.dashSearchChannelChat = async function dashSearchChannelChat(channelId) {
         const messages = data.messages || [];
 
         resultTarget.innerHTML = messages.length ? messages.map((message) => `
-            <div class="dash-mod-log-entry">
+            <div class="dash-mod-log-entry" data-msg-id="${Number(message.id || message.message_id) || ''}">
                 <strong>${esc(message.display_name || message.username || 'Anonymous')}</strong>
                 <span class="muted">${dashFormatModerationDate(message.timestamp)}</span>
                 <div>${esc(message.message || '')}</div>
@@ -376,6 +381,34 @@ window.dashDeleteChannelMessage = async function dashDeleteChannelMessage(channe
         toast(err.message || 'Failed to delete message', 'error');
     }
 };
+
+/* ── ?line=<id> and ?pending=<id> (the help notice's link): that line, scrolled to and marked ── */
+async function dashModFocusFromUrl() {
+    const q = new URLSearchParams(location.search);
+    const key = q.get('pending') ? 'pending' : q.get('line') ? 'line' : null;
+    const id = key && Number(q.get(key));
+    if (!id || !Number.isSafeInteger(id) || id < 1) return;
+    // The person's own room first, then the rooms they moderate.
+    const rooms = [...dashModerationChannels].sort((a, b) => (b.user_id === currentUser?.id) - (a.user_id === currentUser?.id));
+    const notice = typeof window.dashHelpNoticeFor === 'function' ? window.dashHelpNoticeFor(key, id) : null;
+    for (const channel of rooms) {
+        if (key === 'pending') {
+            if (!channel.moderation_settings?.ip_approval_mode) continue;
+            await dashLoadIpApprovalQueue(channel.id);
+        } else {
+            const input = document.getElementById(`dash-mod-search-${channel.id}`);
+            if (input && notice && Number(notice.room?.channel_user_id) === Number(channel.user_id)) input.value = notice.line.slice(0, 120);
+            await window.dashSearchChannelChat(channel.id);
+        }
+        const row = document.querySelector(`#dash-mod-${key === 'pending' ? 'ip-queue' : 'search-results'}-${channel.id} [data-${key === 'pending' ? 'pending' : 'msg'}-id="${id}"]`);
+        if (!row) continue;
+        row.classList.add('dash-mod-marked');
+        row.setAttribute('tabindex', '-1');
+        row.scrollIntoView({ block: 'center' });
+        row.focus({ preventScroll: true });
+        return;
+    }
+}
 
 /* ── IP Approval Queue ────────────────────────────────────── */
 
@@ -417,7 +450,7 @@ async function dashLoadIpApprovalQueue(channelId) {
                     </div>
                     <div class="dash-ip-approval-messages">
                         ${group.messages.map(m => `
-                            <div class="dash-mod-log-entry">
+                            <div class="dash-mod-log-entry" data-pending-id="${Number(m.id) || ''}">
                                 <strong>${esc(m.username || 'Anonymous')}</strong>
                                 <span class="muted">${dashFormatModerationDate(m.created_at)}</span>
                                 <div>${esc(m.message || '')}</div>
