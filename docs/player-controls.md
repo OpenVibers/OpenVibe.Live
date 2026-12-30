@@ -218,7 +218,7 @@ the socket it drops the viewer's transport (`handleDisconnect` in `server/stream
 the player opened a new socket at once, but its old transport still said `connected`, so nobody asked to watch until ICE
 gave up on it.
 
-Now a wake looks once at the facts (`OVPlaybackLife.wakeAction` in `public/js/ov-playback-life.js`): back in front,
+Now a wake looks once at the facts (`OVWake.wakeAction` in `public/js/ov-wake.js`, since 12-30): back in front,
 resumed after a freeze, restored from the back-forward cache, the network back, or a gap between two of its 2 s ticks
 of more than 8 s (a sleep that sends no event). A transport whose socket closed, or one that is not connected, is
 watched again now. One that says `connected` gets about 1 s for packets or decoded frames to arrive, and none arriving
@@ -236,6 +236,40 @@ keyframe took about 2 s. After the change, hidden 25 s with the sound on or mute
 hidden, and the 5 s drop is 2.4 s (no extra watch in either: the look found media arriving). The other methods have
 no such wait: on the tools playback rig a 20 s freeze came back in 1.2 s on HLS and FLV, and 1.2 s or 3.6 s on JSMpeg
 (the table above), so they are unchanged. `test/player-wake.test.js` walks the rule.
+
+### The same after a sleep in the embed and the popout (2026-12-30)
+
+The player other sites embed (`/embed/@name`, `server/streaming/channel-embed.js`) and the popout load
+`stream-player.js` without `ov-playback-life.js`, so neither heard a wake, and the player's own fallback took a
+transport lost with its socket for a good one: an embedded picture stood still until ICE gave up, as the site's did
+before. Whole, the life module would have added 1,352 bytes brotli to the embed's 39,137 (cap 39 KB, 39,936). The
+embed needs only the wake: the page's return and its network, the tick gap, the socket guard and the rule. That part is
+now its own file, `public/js/ov-wake.js` (869 bytes brotli), which both load: the site before `ov-playback-life.js`,
+which builds the phone's media controls on it, and the embed and the popout alone. The player's fallback is gone with
+it (one rule, in one place), so the embed's scripts are 39,917 bytes and the cap is unchanged.
+
+Three more, from #2154's review:
+
+- **One ask, never both:** on a media plane a transport lost with its socket may still be held for this page. A wake
+  then only lets the new socket ask for it back (`wakeAction` says `take-back`); it used to reset `watchSent` too, so
+  the welcome sent a watch first, which could beat the answer and turn a seamless take-back into a rebuild.
+- **Left alone means left alone:** a wake that decides nothing is to be done (paused, the past, ended, hidden) sends no
+  watch and looks at nothing. A dead socket still opens again, so a paused viewer's play later finds one.
+- **A picture's frames decide:** the look counted every packet, so a frozen picture whose sound went on counted as
+  arriving. Now decoded frames decide when there is a picture, packets only when there is only sound or the streamer's
+  camera is paused (`OVWake.arrived`).
+
+`test/media-plane-take-back-chrome.test.js` runs the embed's scripts (dvr-time, ov-wake, the player) in real Chrome
+against a fake signaling server:
+
+| A wake (the network back) | Before (main) | After |
+| --- | --- | --- |
+| The embed, the socket dead, no media plane | no new socket and no watch in 2.5 s (it waited for its back-off, then for ICE) | watched again 3 ms after the wake |
+| The site, the socket dead, a media plane holds the transport | the take-back and a watch | the take-back alone |
+| A paused viewer, the transport not connected | a watch | nothing |
+
+The rig's freeze row (`OV_RIG_PAGE=embed node scripts/playback-rig-webrtc.js off freeze 2`, the page as before) was not
+run for this change: this PC's mediasoup has no worker binary.
 
 ### What #2148's readers found
 

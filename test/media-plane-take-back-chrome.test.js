@@ -7,6 +7,9 @@
  *     socket's welcome it asks its transport back with its key. Kept (ok: true): it watches nothing new. Not kept
  *     (ok: false): it watches again at once. The ask could not be sent (the socket backed up): it watches again at once,
  *     not after its health check notices a black picture (about 10 s; before this change it never asked again).
+ *     A wake (the network back) while its socket is dead asks the transport back only, never a watch beside it that
+ *     could beat the answer (12-30); a paused viewer's wake asks nothing. The page loads the embed's scripts (dvr-time,
+ *     ov-wake, the player; no life module), so this is the embed's wake as well.
  *   - the browser studio (public/js/broadcast.js _sfuTakeBackOnReconnect, with the real sendBroadcastSignal and SFU
  *     message helpers): kept, it goes on with the same producers; not kept, it produces again; the ask not sent, it
  *     says so and the caller produces again.
@@ -88,6 +91,7 @@ const studioCode = [
 const files = {
     '/js/app.js': 'public/js/app.js',
     '/js/dvr-time.js': 'public/js/dvr-time.js',
+    '/js/ov-wake.js': 'public/js/ov-wake.js',
     '/js/stream-player.js': 'public/js/stream-player.js',
 };
 const page = (body) => '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Take back</title><link rel="icon" href="data:,"></head>'
@@ -178,6 +182,42 @@ async function until(what, test, ms = 8000) {
         assert.deepEqual(on(4, 'sfu-viewer-resume'), [], 'the take-back never went');
         assert.ok(on(4, 'watch')[0].at - welcomed < 1000, `refused: it watches again at once (${on(4, 'watch')[0].at - welcomed} ms)`);
         assert.equal(await p.evaluate('player._sfuResume'), null, 'and forgets the key it can no longer use');
+
+        // 4. A wake while the socket is dead (12-30): the transport is lost with its socket but a media plane holds it.
+        // Only the take-back: a watch beside it (the wake used to reset watchSent, so the welcome asked to watch first)
+        // could beat the answer and turn a seamless take-back into a rebuild.
+        fake.answer = true;
+        await sleep(3100);   // past the 3 s in which socket 4's own fresh watch holds any other ask back (_watchedJustNow)
+        await p.evaluate(watching('key-four'));
+        fake.sockets[3].close(1012);
+        await until('the player sees its socket closed', () => fake.sockets[3].readyState === WebSocket.CLOSED);
+        await p.evaluate(`new Promise((r) => { const t = () => (player.ws.readyState === WebSocket.CLOSED ? r(true) : setTimeout(t, 10)); t(); })`, 5000);
+        await p.evaluate('window.dispatchEvent(new Event("online")), true');
+        await until('the wake opens socket 5, which asks back', () => on(5, 'sfu-viewer-resume').length === 1, 3000);
+        await sleep(1800);
+        assert.deepEqual(on(5, 'watch'), [], 'a wake on a held transport: the take-back alone, no watch');
+        assert.equal(await p.evaluate('player._sfuLostWith === null'), true, 'kept: no longer lost');
+
+        // 5. Without a media plane (no key) the server dropped the transport with its socket: the wake watches again at
+        // once. The embed's player heard no wake before 12-30 and asked nothing until ICE gave up on it (about 15 s).
+        await sleep(5100);   // past the one-try-a-wake window of the last wake
+        await p.evaluate(`(() => { player._sfuRecvTransport = { id: 'tw', connectionState: 'connected', close() {} }; player._sfuResume = null; player.watchSent = true; return true; })()`);
+        fake.sockets[4].close(1012);
+        await p.evaluate(`new Promise((r) => { const t = () => (player.ws.readyState === WebSocket.CLOSED ? r(true) : setTimeout(t, 10)); t(); })`, 5000);
+        const woke = Date.now();
+        await p.evaluate('window.dispatchEvent(new Event("online")), true');
+        await until('a wake on a lost transport, socket 6 watches again', () => on(6, 'watch').length === 1, 2500);
+        const wakeToWatch = on(6, 'watch')[0].at - woke;
+        assert.ok(wakeToWatch < 1500, `at once (${wakeToWatch} ms after the wake)`);
+        assert.deepEqual(on(6, 'sfu-viewer-resume'), [], 'nothing to take back');
+
+        // 6. Left alone means left alone: a paused viewer's wake asks nothing, even on a transport that is not connected.
+        await sleep(5100);
+        await p.evaluate(`(() => { setViewerPausedIntent(true); player._sfuRecvTransport = { id: 'tx', connectionState: 'failed', close() {} }; return true; })()`);
+        await p.evaluate('window.dispatchEvent(new Event("online")), true');
+        await sleep(1200);
+        assert.equal(on(6, 'watch').length, 1, 'paused: the wake sends no watch');
+        await p.evaluate('setViewerPausedIntent(false), true');
         await p.evaluate('destroyPlayer && destroyPlayer(), true').catch(() => {});
         await p.close();
 
@@ -207,7 +247,7 @@ async function until(what, test, ms = 8000) {
         assert.deepEqual(await s.evaluate(studioAsks('studio-three', true), 5000), { asked: false, calls: [], kept: true },
             'the ask not sent: it says so, and its caller produces again (_bcSignalingOpened)');
         await s.close();
-        console.log('media-plane-take-back-chrome: the player and the studio take their transports back, or build again at once');
+        console.log(`media-plane-take-back-chrome: the player and the studio take their transports back, or build again at once; a wake asks one of the two (a lost transport watched again ${wakeToWatch} ms after the wake)`);
     } finally {
         await browser.close();
         wss.close();

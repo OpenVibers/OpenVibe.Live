@@ -16,6 +16,9 @@ const vm = require('node:vm');
 const root = path.join(__dirname, '..');
 const sharedPlayerPath = require.resolve('openvibe-shared/ov-stream-player');
 const offersPath = path.join(root, 'public/js/stream-offers.js');
+// The page's wake (12-30): every page with the player loads it (the site with ov-playback-life.js on it, the embed and
+// the popout alone), and the session follows it.
+const wakePath = path.join(root, 'public/js/ov-wake.js');
 const playerPath = path.join(root, 'public/js/stream-player.js');
 const features = JSON.parse(fs.readFileSync(path.join(root, 'public/features.json'), 'utf8'));
 const playerSrc = fs.readFileSync(playerPath, 'utf8');
@@ -142,6 +145,7 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
     const loc = { href: `https://openvibe.live/@ada${search}`, pathname: '/@ada', search, hostname: 'openvibe.live', protocol: 'https:', port: '' };
     // Timers of a second or more (watch timeouts, reconnect backoffs, startup deadlines) never hold the test process open.
     const timeout = (fn, ms, ...a) => { const t = setTimeout(fn, ms, ...a); if (ms >= 1000 && t.unref) t.unref(); return t; };
+    const startedAt = Date.now();
     const sandbox = {
         console: { log() {}, info() {}, warn() {}, error: (...a) => log.calls.push(['console.error', ...a]) },
         URL, URLSearchParams, AbortController, setTimeout: timeout, clearTimeout, setInterval, clearInterval,
@@ -149,7 +153,7 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
         parseInt, parseFloat, isNaN, document, location: loc, navigator: {},
         RTCPeerConnection: function () {}, MediaStream: class { constructor() { this.tracks = []; } addTrack(t) { this.tracks.push(t); } }, WebSocket: FakeWS,
         history: { pushState: (...a) => log.history.push(['push', ...a]), replaceState: (...a) => log.history.push(['replace', ...a]) },
-        performance: { now: () => 0, getEntriesByType: () => [] },
+        performance: { now: () => 1 + Date.now() - startedAt, getEntriesByType: () => [] },   // a page clock that moves (the wake measures time away)
         addEventListener: win.add, removeEventListener: win.remove, dispatchEvent() {},
         localStorage: { getItem: () => null, setItem() {} },
         fetch: (...a) => { log.calls.push(['fetch', a[0]]); throw new Error('no network expected'); },
@@ -160,6 +164,7 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
     vm.runInContext('var window = globalThis;', ctx);
     const load = (file) => vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
     load(sharedPlayerPath);
+    load(wakePath);
     assert.ok(sandbox.OVStreamPlayer && typeof sandbox.OVStreamPlayer.play === 'function', 'Shared OVStreamPlayer loaded');
     vm.runInContext(`var player = null, playerType = null, streamRef = null, _playerGen = 0, _sfuViewerSetupInProgress = false,
         _totalIceFailures = 0, MAX_ICE_FAILURES = 25, PLAYER_SIGNALING_MAX_BUFFERED_AMOUNT = 256 * 1024, dvrState = { isLive: true };`, ctx);
@@ -222,7 +227,7 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
         assert.fail(`timed out waiting for ${label}`);
     };
     const handOffs = () => log.calls.filter((c) => c[0] === 'initWebRTC');
-    const fire = (map, type) => { for (const fn of [...(map.get(type) || [])]) fn({ type }); };
+    const fire = (map, type, ev = {}) => { for (const fn of [...(map.get(type) || [])]) fn({ type, ...ev }); };
     return { ctx, sandbox, video, box, log, state, waitUntil, handOffs, fire, offersApi: sandbox.OVLiveStreamOffers };
 }
 
@@ -305,11 +310,14 @@ function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
     await n.waitUntil(() => n.log.ready.length === 2, 'the fresh transport is consumed');
     vm.runInContext("player._sfuRecvTransport.connectionState = 'disconnected';", n.ctx);
     age();
+    n.sandbox.document.visibilityState = 'hidden';
+    n.fire(n.log.docListeners, 'visibilitychange');
+    n.sandbox.document.visibilityState = 'visible';
     n.fire(n.log.docListeners, 'visibilitychange');
     assert.equal(wsN.watches(), 3, 'back to the tab with a dead transport: watch again');
     vm.runInContext("player._sfuRecvTransport.connectionState = 'closed';", n.ctx);
     age();
-    n.fire(n.log.winListeners, 'pageshow');
+    n.fire(n.log.winListeners, 'pageshow', { persisted: true });
     assert.equal(wsN.watches(), 4, 'a page shown again from the back/forward cache watches again');
     // The signaling socket drops: the session reconnects (to the offered address, after its backoff).
     const statusesBefore = n.log.statuses.length;

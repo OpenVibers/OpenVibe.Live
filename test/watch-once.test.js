@@ -49,7 +49,10 @@ assert.match(src, /if \(_watchedJustNow\(2000\)\) \{ startWatchOfferTimeout\(\);
 const again = src.slice(src.indexOf('const _watchAgain = (why, state) => {'), src.indexOf('const _lookAfterWake = async'));
 assert.match(again, /^const _watchAgain = [^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*if \(_viewerRewatchTimer \|\| _watchedJustNow\(\) \|\| _sfuViewerSetupInProgress\) return;/, 'one place to ask again, and it leaves a fresh ask alone');
 assert.strictEqual(again.split("sendPlayerSignal({ type: 'watch' })").length - 1, 1);
-const back = src.slice(src.indexOf('const _lookAfterWake = async'), src.indexOf('const _onOnline = ()'));
+// (to where the session attaches to the page's life: ov-playback-life.js, or ov-wake.js alone in the embed, 12-30)
+const backEnd = src.indexOf('const lifeHost = window.OVPlaybackLife || window.OVWake;');
+assert.ok(backEnd > src.indexOf('const _lookAfterWake = async'), 'the wake code ends where the session attaches');
+const back = src.slice(src.indexOf('const _lookAfterWake = async'), backEnd);
 assert.ok(back.includes("if (state !== 'connected') { _watchAgain(why, state || 'none'); return; }"), 'the return to the page: no second ask');
 assert.ok((back.match(/_watchAgain\(/g) || []).length >= 3 && !back.includes("type: 'watch'"), 'nothing there asks past it');
 console.log('watch-once: one ask to watch at a time per socket: passed');
