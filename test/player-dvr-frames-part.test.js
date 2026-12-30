@@ -161,5 +161,26 @@ const poll = async (vod, framesUrl) => {
     assert.strictEqual(state().frames.status, 'ready', 'and the pictures that came since are taken');
     assert.strictEqual(vm.runInContext('dvrState.framesRetry', ctx), null, 'the backoff is done with');
 
+    // ── the backoff's last step (60 s) is still waiting: the 20 s poll leaves it be, and asks only once it is spent ──
+    const idx105 = `${ORIGIN}/api/streams/41/dvr-frames/105`;
+    timers.length = 0;
+    asked = 0; pictures = false;
+    answers = { [idx105]: async () => { asked++; return pictures ? index(105) : pending; } };
+    await poll(105, idx105);
+    for (let i = 0; i < 4; i++) { timers.shift()(); await flush(); }
+    assert.strictEqual(asked, 5, 'the first read and four steps of the backoff');
+    assert.strictEqual(timers.length, 1, 'the fifth step is waiting');
+    vm.runInContext('dvrState.framesReadAt = Date.now() - 20000', ctx);
+    await poll(105, idx105);
+    vm.runInContext('dvrState.framesReadAt = Date.now() - 40000', ctx);
+    await poll(105, idx105);
+    assert.strictEqual(asked, 5, 'while the last step waits, the 20 s poll does not ask as well (no second read beside it)');
+    timers.shift()(); await flush();
+    assert.strictEqual(asked, 6, 'the last step asks');
+    vm.runInContext('dvrState.framesReadAt = Date.now() - 20000', ctx);
+    await poll(105, idx105);
+    assert.strictEqual(asked, 7, 'and once it is spent the 20 s poll asks');
+    assert.strictEqual(timers.length, 0, 'and no step is left to wait');
+
     console.log('player-dvr-frames-part: per-part index, a part change drops the old part\'s pictures, late answers ignored, a pending answer asked again');
 })().catch((e) => { console.error(e); process.exit(1); });
