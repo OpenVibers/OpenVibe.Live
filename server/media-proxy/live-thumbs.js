@@ -81,6 +81,8 @@ async function _replaceThumb(streamId, filename) {
     // small copy for the length of the stream). Fire and forget: a frame the
     // hook drops only means one fewer hover tile, never a broken thumbnail.
     try { require('../streaming/live-dvr-frames').noteThumbnail(streamId, path.join(THUMB_DIR, filename)).catch(() => {}); } catch { /* never break thumbnails */ }
+    // A public stream's new picture may be looked at (server/ai/live-picture-check.js; off unless the owner turns it on).
+    try { require('../ai/live-picture-check').noteThumbnail(streamId, path.join(THUMB_DIR, filename)).catch(() => {}); } catch { /* never break thumbnails */ }
     return thumbUrl;
 }
 

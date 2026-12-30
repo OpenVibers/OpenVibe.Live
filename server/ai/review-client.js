@@ -67,6 +67,29 @@ async function reportMinorSexual({ clip, text, ownerSubject = null, fetchImpl = 
     return body;
 }
 
+/**
+ * One live preview picture to Vision's image review (server/ai/live-picture-check.js): the picture travels as a data URL,
+ * Vision keeps its sha256 and the answer (never the bytes), and a minor_sexual answer makes the operator's report record
+ * there. → Vision's answer { category, review, report? }, or null when the client is off. Throws when Vision could not
+ * judge it (its 503 says so), so the caller counts it as unanswered and changes nothing.
+ */
+async function reviewImage({ streamId, dataUrl, ownerSubject = null, fetchImpl = globalThis.fetch } = {}) {
+    if (!enabled() || !streamId || !/^data:image\/jpeg;base64,/.test(String(dataUrl || ''))) return null;
+    const c = configNow();
+    const res = await fetchImpl(`${c.base}/api/v1/review`, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...(await serviceTokens(c).authHeaders()) },
+        body: JSON.stringify({
+            image: dataUrl, object_type: 'live.stream', object_id: String(streamId), owner_subject: ownerSubject || null,
+            note: 'Live preview picture check',
+        }),
+        signal: AbortSignal.timeout(30000),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !body || !body.review) throw new Error(`Vision review ${res.status}: ${(body && (body.detail || body.code)) || 'failed'}`);
+    return body;
+}
+
 function _reset() { tokens = null; tokensAt = ''; }
 
-module.exports = { enabled, reportMinorSexual, _reset };
+module.exports = { enabled, reportMinorSexual, reviewImage, _reset };

@@ -166,7 +166,8 @@ async function pictureAccess(req, streamId) {
     // Signed in only when it matters: optionalAuth reads the request and always calls next().
     if (!req.user) await new Promise((resolve) => optionalAuth(req, {}, resolve));
     const u = req.user;
-    if (u && (Number(u.id) === Number(s.user_id) || isStaff(u))) return 'own';
+    // A minor_sexual preview is blocked even for its streamer (server/ai/explicit.js); staff still see it.
+    if (u && (isStaff(u) || (Number(u.id) === Number(s.user_id) && s.preview_hold !== 'minor_sexual'))) return 'own';
     return null;
 }
 /** The stream a picture's file name belongs to, or null (first-<id>.jpg, stream-<id>-live.jpg, stream-<id>-<ts>.<ext>). */
