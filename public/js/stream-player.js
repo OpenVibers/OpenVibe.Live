@@ -1725,27 +1725,79 @@ async function initWebRTC(stream, options = {}) {
         // from Wi-Fi to cellular, a laptop that woke up), we watch again and the server hands us
         // a fresh transport. When the transport still looks fine, the monitor's poll decides
         // whether the picture is actually moving; a frozen picture is the ladder's business.
-        const _resumeIfNeeded = (why) => {
+        //
+        // A wake (wake = true: back in front, resumed after a freeze, the network back, a long gap between two ticks)
+        // looks once at the facts, OVPlaybackLife.wakeAction (12-29: after a 20 s freeze the picture stood still 18 s,
+        // because the server had dropped the transport with its socket while the transport still said "connected",
+        // until ICE gave up). A transport whose socket closed is gone; one that says "connected" gets about 1 s for
+        // packets or frames to arrive. Nothing arriving: the same watch again as below, once a wake, never beside one
+        // under way. Paused, the past (DVR), ended, or hidden (background listening): left alone.
+        let _wakeLookAt = 0;
+        const _wakeFacts = (arriving) => ({
+            live: !!player && !player._ended && !_sessionEnded, ended: !!(player && player._ended) || _sessionEnded,
+            paused: viewerWantsPaused(), past: !!(dvrState.active && !dvrState.isLive), hidden: document.visibilityState === 'hidden',
+            transport: player?._sfuRecvTransport?.connectionState || 'none',
+            lost: !!player?._sfuRecvTransport && player._sfuLostWith === player._sfuRecvTransport, arriving,
+        });
+        const _wakeAction = (arriving) => {
+            const f = _wakeFacts(arriving);
+            if (window.OVPlaybackLife && window.OVPlaybackLife.wakeAction) return window.OVPlaybackLife.wakeAction(f);
+            return f.transport !== 'connected' ? 'reconnect' : 'none';   // today's rule without the life module
+        };
+        // What arrived on the transport so far: packets and decoded frames of every track (null when it cannot say).
+        const _arrivedCount = async (transport) => {
+            try {
+                let n = 0;
+                (await transport.getStats()).forEach((r) => { if (r.type === 'inbound-rtp') n += (Number(r.packetsReceived) || 0) + (Number(r.framesDecoded) || 0); });
+                return n;
+            } catch { return null; }
+        };
+        const _watchAgain = (why, state) => {
+            // A socket that just opened asks by itself (its open handler), and an ask a moment ago is being answered.
+            if (_viewerRewatchTimer || _watchedJustNow() || _sfuViewerSetupInProgress) return;
+            console.warn(`[Player] SFU viewer resuming after ${why} (transport=${state}) — watching again`);
+            player.watchSent = false;
+            if (!player.ws || player.ws.readyState !== WebSocket.OPEN) return;   // the socket's open handler asks
+            sendPlayerSignal({ type: 'watch' });
+            player.watchSent = true;
+        };
+        const _lookAfterWake = async (why) => {
+            const transport = player._sfuRecvTransport;
+            const before = await _arrivedCount(transport);
+            let arriving = null;
+            for (let i = 0; i < 4 && before !== null; i++) {
+                await new Promise((r) => setTimeout(r, 250));
+                const n = await _arrivedCount(transport);
+                arriving = n !== null && n > before;
+                if (arriving || n === null) break;
+            }
+            if (!player || _myGen !== _playerGen || _viewerIntentionalClose || player._sfuRecvTransport !== transport) return;   // replaced meanwhile
+            if (arriving === null) { if (player._viewerHealth) { try { player._viewerHealth.poll(); } catch { /* */ } } return; }
+            if (_wakeAction(arriving) === 'reconnect') _watchAgain(`${why}, nothing arrived in 1 s`, transport.connectionState);
+        };
+        const _resumeIfNeeded = (why, wake = false) => {
             if (!player || _myGen !== _playerGen || _viewerIntentionalClose) return;
             // A phone's browser pauses the video while the page is behind another app (and sometimes when a sheet or the
             // keyboard opens): its decoder keeps counting frames, so the freeze watchdog saw nothing wrong while the picture
             // stood still (the owner, 12-05: "when you … open chat or switch out of the browser app it freezes up").
             _playIfBrowserPaused(why);
+            const action = _wakeAction();
+            // One look and at most one try a wake: visibilitychange, resume, a tick gap and online can all say it.
+            if (wake && action !== 'none') {
+                if (Date.now() - _wakeLookAt < 5000) wake = false;
+                else _wakeLookAt = Date.now();
+            }
             // A socket that closed while the page was away waits out a backoff of up to 30 s; back in front the viewer
             // is looking at a black player, so it reconnects now (12-10). One still connecting is the guard's: it is
             // closed after 10 s and retried.
-            if (player.ws && player.ws.readyState >= WebSocket.CLOSING) { _reconnectSignaling(0); return; }
-            if (!player.ws || player.ws.readyState !== WebSocket.OPEN) return;
+            const wsDead = !!player.ws && player.ws.readyState >= WebSocket.CLOSING;
+            if (wsDead) _reconnectSignaling(0);
+            // A transport whose socket is gone is gone too: the new socket's open handler asks to watch again.
+            if (wake && (action === 'reconnect' || (action === 'look' && wsDead))) { _watchAgain(why, wsDead ? 'lost with its socket' : _wakeFacts().transport); return; }
+            if (wake && action === 'look') { _lookAfterWake(why); return; }
+            if (wsDead || !player.ws || player.ws.readyState !== WebSocket.OPEN) return;
             const state = player._sfuRecvTransport?.connectionState;
-            if (state !== 'connected') {
-                // A socket that just opened asks by itself (its open handler), and an ask a moment ago is being answered.
-                if (_viewerRewatchTimer || _watchedJustNow()) return;
-                console.warn(`[Player] SFU viewer resuming after ${why} (transport=${state || 'none'}) — watching again`);
-                player.watchSent = false;
-                sendPlayerSignal({ type: 'watch' });
-                player.watchSent = true;
-                return;
-            }
+            if (state !== 'connected') { _watchAgain(why, state || 'none'); return; }
             // The transport looks alive: ask the monitor to look at the decoder's numbers now.
             if (player._viewerHealth) { try { player._viewerHealth.poll(); } catch { /* */ } }
         };
@@ -1772,8 +1824,9 @@ async function initWebRTC(stream, options = {}) {
                 media: video,
                 audible: () => !video.paused && !video.muted && video.volume > 0,
                 onHide: () => {},
-                onShow: (away) => _resumeIfNeeded(`the tab came back to the front after ${Math.round(away / 1000)} s`),
-                onNetwork: () => _resumeIfNeeded('the network came back'),
+                onShow: (away) => _resumeIfNeeded(`the tab came back to the front after ${Math.round(away / 1000)} s`, true),
+                onWake: (away) => _resumeIfNeeded(`the page slept ${Math.round(away / 1000)} s`, true),
+                onNetwork: () => _resumeIfNeeded('the network came back', true),
                 play: () => {
                     setViewerPausedIntent(false);
                     const p = video.play();
@@ -1785,8 +1838,8 @@ async function initWebRTC(stream, options = {}) {
             window.OVPlaybackLife.attach(life);
         } else {
             window.addEventListener('pageshow', _onPageShow);
-            const _onOnline = () => _resumeIfNeeded('the network came back');
-            const _onVisible = () => { if (!document.hidden) _resumeIfNeeded('the tab came back to the front'); };
+            const _onOnline = () => _resumeIfNeeded('the network came back', true);
+            const _onVisible = () => { if (!document.hidden) _resumeIfNeeded('the tab came back to the front', true); };
             window.addEventListener('online', _onOnline);
             document.addEventListener('visibilitychange', _onVisible);
             player._onOnline = _onOnline;
@@ -2067,6 +2120,8 @@ async function initWebRTC(stream, options = {}) {
             console.log(`[Player] Broadcast signaling closed (code=${ev.code})`);
             // Stale session (player was torn down / replaced) — never reconnect.
             if (_viewerIntentionalClose || _myGen !== _playerGen) return;
+            // The server drops this socket's transport with it (broadcast-server.js handleDisconnect): a wake reads it.
+            if (player && player._sfuRecvTransport) player._sfuLostWith = player._sfuRecvTransport;
             _updateStatus('Reconnecting', {
                 phase: 'reconnect',
                 detail: 'The viewer session disconnected and is retrying automatically.',

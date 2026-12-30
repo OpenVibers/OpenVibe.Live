@@ -207,9 +207,35 @@ runs (no Media here), so neither rewind bar shows.
 No page errors in any run. Nothing is worse with the switch on. Picture in picture is the browser's in both (its menu,
 or the media session when the tab is left): Live's row has no button for it and the shared one's waits for its bar.
 
-The freeze is slow in both, and it is Live's WebRTC viewer, not the row: after the page wakes, its receive transport
-goes `disconnected`, then `failed` about 15 s later, and only then does the player watch again (`SFU transport failed
-— re-watching`). A wake that finds the transport not connected could watch again at once.
+The freeze was slow in both, and it was Live's WebRTC viewer, not the row: after the page woke, its receive transport
+went `disconnected`, then `failed` about 15 s later, and only then did the player watch again (`SFU transport failed
+— re-watching`). Repaired below.
+
+### A wake: the picture back at once (2026-12-29)
+
+What the rig's page said (`OV_RIG_LOG=1`): while the page was frozen the server dropped its signaling socket, and with
+the socket it drops the viewer's transport (`handleDisconnect` in `server/streaming/broadcast-server.js`). Back in front
+the player opened a new socket at once, but its old transport still said `connected`, so nobody asked to watch until ICE
+gave up on it.
+
+Now a wake looks once at the facts (`OVPlaybackLife.wakeAction` in `public/js/ov-playback-life.js`): back in front,
+resumed after a freeze, restored from the back-forward cache, the network back, or a gap between two of its 2 s ticks
+of more than 8 s (a sleep that sends no event). A transport whose socket closed, or one that is not connected, is
+watched again now. One that says `connected` gets about 1 s for packets or decoded frames to arrive, and none arriving
+is watched again. It is the player's own watch again, at most one a wake (two events of the same wake are one), never
+beside one under way, and after it the usual back-off goes on. A paused player, the past (DVR), an ended stream and a
+hidden page are left alone, so background listening is untouched. The switch is not involved: the same in both.
+
+| Freeze (20 s, hidden), `node scripts/playback-rig-webrtc.js both freeze 2` | Switch off | Switch on |
+| --- | --- | --- |
+| Before | 18.1 s, 18.0 s | 18.0 s, 18.0 s |
+| After | 1.2 s, 2.4 s | 1.2 s, 2.4 s |
+
+1.2 s is moving at the rig's first look (it watches for 1.2 s); 2.4 s is its second, when the fresh transport's first
+keyframe took about 2 s. After the change, hidden 25 s with the sound on or muted is still 1.2 s and played while
+hidden, and the 5 s drop is 2.4 s (no extra watch in either: the look found media arriving). The other methods have
+no such wait: on the tools playback rig a 20 s freeze came back in 1.2 s on HLS and FLV, and 1.2 s or 3.6 s on JSMpeg
+(the table above), so they are unchanged. `test/player-wake.test.js` walks the rule.
 
 ### What #2148's readers found
 

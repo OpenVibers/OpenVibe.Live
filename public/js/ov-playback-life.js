@@ -23,6 +23,9 @@
  *    freeze): the adapter's onShow with how long the page was away, once per return.
  *  - guardSocket(ws): a WebSocket still connecting after 10 s is closed, so its own close handler retries (a phone
  *    that changed networks in the background left sockets connecting for minutes, and nothing retried them).
+ *  - A sleep that sent no event (a laptop that slept with the page in front): a gap between two of its ticks much
+ *    longer than asked calls the adapter's optional onWake(awayMs, 'gap'); and wakeAction(facts), the one rule for what
+ *    a player does at a wake (12-29: a WebRTC picture stood still 18 s after a 20 s freeze).
  */
 (function () {
     'use strict';
@@ -49,6 +52,7 @@
         if (!hiddenAt) return;
         const away = Math.round(now() - hiddenAt);
         hiddenAt = 0;
+        tickAt = wall();   // this return is told here: the next tick does not count the time away again
         if (current) safe(current.onShow, away, why);
         syncState();
     }
@@ -62,6 +66,38 @@
     document.addEventListener('resume', () => cameBack('resume'));
     window.addEventListener('pageshow', (e) => { if (e.persisted) { if (!hiddenAt) hiddenAt = now() - 60000; cameBack('pageshow'); } });
     window.addEventListener('online', () => { if (current) safe(current.onNetwork); });
+
+    /* ── a sleep without any event: a long gap between two ticks ─────────────────── */
+    // The wall clock, not performance.now(): the monotonic clock stands still while the computer sleeps. Only while a
+    // session is attached and the page is in front (a hidden page's timers are slowed on purpose).
+    const wall = () => Date.now();
+    const TICK_MS = 2000, GAP_MS = 6000;
+    let tickTimer = null, tickAt = 0;
+    function tick() {
+        const t = wall(), gap = t - tickAt - TICK_MS;
+        tickAt = t;
+        tickTimer = setTimeout(tick, TICK_MS);
+        if (gap > GAP_MS && !hiddenAt && document.visibilityState !== 'hidden' && current && current.onWake) safe(current.onWake, gap + TICK_MS, 'gap');
+    }
+
+    /**
+     * What a live player does when the page wakes: back in front, resumed after a freeze, restored from the back-forward
+     * cache, the network back, or a long gap between two ticks. Pure, so a test can walk it. The facts:
+     *   live      a live session should be playing           ended     the stream ended
+     *   paused    the viewer paused it                       past      the viewer watches the past (DVR)
+     *   hidden    the page is not in front: background listening is left alone, and the return looks again
+     *   transport the receive transport's connectionState ('none' without one)
+     *   lost      the signaling socket that set the transport up closed meanwhile (the server drops its transport then)
+     *   arriving  packets or decoded frames arrived in about the last second: true, false, or undefined (not looked)
+     * → 'none' | 'look' (watch about 1 s for arriving, then ask again) | 'reconnect' (the player's own, once)
+     */
+    function wakeAction(f) {
+        const x = f || {};
+        if (!x.live || x.ended || x.paused || x.past || x.hidden) return 'none';
+        if (x.transport !== 'connected' || x.lost) return 'reconnect';
+        if (x.arriving === undefined || x.arriving === null) return 'look';
+        return x.arriving ? 'none' : 'reconnect';
+    }
 
     /* ── the phone's media controls ─────────────────────────────────────────────── */
     function setHandler(action, fn) {
@@ -152,12 +188,14 @@
             bindControls(adapter);
             syncMeta();
             syncState();
+            if (!tickTimer) { tickAt = wall(); tickTimer = setTimeout(tick, TICK_MS); }
             return () => this.detach(adapter);
         },
         detach(adapter) {
             if (!adapter || current !== adapter) return;
             if (adapter.media) { adapter.media.removeEventListener('play', onMediaState); adapter.media.removeEventListener('pause', onMediaState); }
             current = null;
+            if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
             unbindControls();
         },
         /** What the phone shows: { title, artist, artwork: [{ src, sizes, type }] }. */
@@ -167,6 +205,7 @@
         /** How long the page has been hidden (ms), 0 when in front. */
         hiddenFor() { return hiddenAt ? Math.round(now() - hiddenAt) : 0; },
         guardSocket,
+        wakeAction,
         behindLive,
         catchUp,
     };
