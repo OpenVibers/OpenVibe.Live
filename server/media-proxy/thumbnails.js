@@ -156,10 +156,12 @@ router.get('/generate/clip/:id', _generateRedirect('clip'));
 // by that number only for a stream anyone may find: not an unlisted one (its slot's switch, or kept when the slot went),
 // and not an agent slot's whose agent_streams.visibility is not 'public' (no row reads as private). Its streamer and
 // staff still see them, never cached. → 'public' | 'own' (not public, this reader's) | null (missing to this reader).
-// A failed lookup throws: the caller answers no picture, never the picture.
-async function pictureAccess(req, streamId) {
+// A failed lookup throws: the caller answers no picture, never the picture. `seen.live`: the stream is live now, so its
+// pictures may still be held (server/ai/live-picture-check.js looks only at live streams).
+async function pictureAccess(req, streamId, seen = {}) {
     const s = await db.getStreamPictureGate(streamId);
     if (!s) return null;
+    seen.live = Number(s.is_live) === 1;
     // A stream whose recording was deleted keeps no picture for strangers either (the owner, 12-28).
     const deleted = !!s.replay_removed_at && Number(s.is_live) !== 1;
     if (db.picturePublic(s) && !deleted) return 'public';
@@ -203,8 +205,9 @@ router.get('/:filename', async (req, res) => {
     const filename = path.basename(req.params.filename);
     const sid = pictureStreamId(filename);
     let access = 'public';
+    const seen = { live: false };
     if (sid) {
-        try { access = await pictureAccess(req, sid); } catch (err) {
+        try { access = await pictureAccess(req, sid, seen); } catch (err) {
             console.warn(`[Thumbnails] Could not tell who may see stream ${sid}'s picture: ${err.message}`);
             res.set('Cache-Control', 'no-store');
             return res.status(503).json({ error: 'Try again' });
@@ -248,7 +251,9 @@ router.get('/:filename', async (req, res) => {
         const id = Number(first[1]);
         const file = liveThumbs.firstThumbPath(id);
         if (fs.existsSync(file)) {
-            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(file).size, 'Cache-Control': cache('public, max-age=600') });   // 10 minutes: it goes when the recording is deleted
+            // 10 minutes once the stream ended: it goes when the recording is deleted. While it is live its picture may be
+            // held (preview_hold), and a cache must not keep showing it for long after: 30 s, as a live frame.
+            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(file).size, 'Cache-Control': cache(seen.live ? 'public, max-age=30' : 'public, max-age=600') });
             return pipeline(fs.createReadStream(file), res, () => {});
         }
         res.set('Cache-Control', cache('no-cache'));

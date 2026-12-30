@@ -1,11 +1,12 @@
 'use strict';
 /**
- * The streamer's private 18+ note (server/ai/live-picture-note.js), with invented CLIP scores and invented Vision answers:
- *   - Vision's fine-with-nudity on a public stream without 18+ opens one note, once per stream (a later picture, or a
+ * The streamer's private 18+ note (server/ai/live-picture-note.js), with invented Vision answers:
+ *   - Vision's first look reviewed as fine-with-nudity on a public stream without 18+ opens one note, once per stream (a later picture, or a
  *     second answer, never opens it again); nothing is changed on the stream until the owner presses;
  *   - GET /api/live-pictures/note answers only the caller's own live streams, and on: false while the switch is not on;
  *   - POST …/note/:id: 404 for anybody but the owner (staff too), 400 for an unknown answer, 409 once answered;
- *     'mark' sets is_nsfw on the stream and 18+ on its slot (Mature and the label are one setting), 'fine' changes nothing
+ *     'mark' sets is_nsfw on the stream and 18+ on its slot (Mature and the label are one setting) in one step: a slot
+ *     write that fails leaves the note open and nothing marked, and pressing again works; 'fine' changes nothing
  *     on the stream and staff see it beside Vision's review in GET /api/admin/live-pictures/notes.
  *
  *   node test/live-picture-note.test.js
@@ -29,14 +30,11 @@ auth.requireAuth = async (req, res, next) => {
     req.user = id ? await db.getUserById(id) : null;
     return req.user ? next() : res.status(401).json({ error: 'Sign in' });
 };
-const VEC = { nude: [1, 0, 0], sex: [0, 1, 0], ordinary: [0, 0, 1] };
-require('../server/ai/ai-service').postAudioRoute = async (p, body) => ({ status: 200, body: {
-    model: body.model,
-    data: body.input.map((it, index) => ({ index, embedding: it.text != null ? [VEC.nude, VEC.sex, VEC.ordinary][require('../server/ai/live-picture-check').DESCRIPTIONS.indexOf(it.text)] : VEC.nude })),
-    x_openvibe: { provider: 'local', cost_usd: 0, privacy: { label: 'private', retention: 'none', training: false } },
-} });
 let reviewN = 0;
-require('../server/ai/review-client').reviewImage = async () => ({ category: 'fine', review: { id: `vir_n${++reviewN}`, cue: 'image:nudity', cost_usd: 0.002 } });
+// Vision's first look, invented: the dry run (send: false) is doubtful, else reviewed as fine with nudity.
+require('../server/ai/review-client').reviewImage = async ({ send }) => (send === false
+    ? { first_look: { outcome: 'doubtful', score: 0.6, cost_usd: 0 } }
+    : { first_look: { outcome: 'reviewed', score: 0.6, cost_usd: 0.002 }, category: 'fine', review: { id: `vir_n${++reviewN}`, category: 'fine', cue: 'image:nudity', cost_usd: 0.002 } });
 require('../server/utils/notify').upsertNotification = async () => true;
 const llm = require('../server/ai/llm');
 llm.isEnabled = async () => true;
@@ -111,9 +109,16 @@ const check = require('../server/ai/live-picture-check');
     assert.strictEqual(await check.noteThumbnail(a.id, file, next()), 'nudity');
     assert.strictEqual((await row(a.id)).picture_note, 'fine', 'an answered note never comes back on that stream');
 
-    // ── Mark it 18+: the stream and its slot are 18+ ──
+    // ── Mark it 18+: the stream and its slot are 18+, in one step ──
     const b = await stream();
     assert.strictEqual(await check.noteThumbnail(b.id, file, next()), 'nudity');
+    const slotWrite = db.updateManagedStream;
+    db.updateManagedStream = async () => { throw new Error('the slot write failed'); };
+    r = await call('POST', `/api/live-pictures/note/${b.id}`, OWNER, { answer: 'mark' });
+    db.updateManagedStream = slotWrite;
+    assert.strictEqual(r.status, 500);
+    assert.deepStrictEqual([Number((await row(b.id)).is_nsfw), (await row(b.id)).picture_note], [0, 'open'], 'a failed slot write marks nothing and the note stays open');
+    assert.strictEqual(Number((await db.getManagedStreamById(b.msId)).is_nsfw), 0);
     r = await call('POST', `/api/live-pictures/note/${b.id}`, OWNER, { answer: 'mark' });
     assert.strictEqual(r.status, 200);
     assert.deepStrictEqual([Number((await row(b.id)).is_nsfw), (await row(b.id)).picture_note], [1, 'marked']);

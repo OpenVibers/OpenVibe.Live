@@ -6,6 +6,13 @@ The dashboard is your control center for managing your channel. Access it by log
 
 When a line in your chat reads like its writer is not safe, OpenVibe.Chat tells you, and a calm notice sits at the very top of the dashboard while it is open: who wrote it, the whole line, the two lines before it, the time and help numbers to pass on (with Copy). **Answer in chat** opens your channel, **Open the line** opens it in the Moderation tab, scrolled to and marked, and **Done** puts it away on this device until the same person writes more. A new notice comes in without a reload, and one sent while the dashboard's connection was down shows once it is back. It makes no sound, and it shows only on your own dashboard, never on a page your viewers see or in an overlay. The Moderation tab has the switch: "Tell me and my moderators here when somebody in the chat may need help." A notice somebody else marked Done, or that Chat closed, goes from the dashboard too. Switched off, the notices go from the dashboard at once; signed out or signed in as somebody else, in this tab or another, they go too, and they show again only for the person whose dashboard it is. Until Chat offers it, nothing shows.
 
+## When your stream may need the 18+ mark
+
+When OpenVibe.Vision sees nudity in a picture of your public live stream and the stream has no 18+ mark, a card sits
+at the top of the dashboard, under any help notice: "Your stream may need the 18+ mark". Only you see it, once per
+stream. **Mark it 18+** marks the stream and its slot in one step; **It is fine** keeps it as it is, and staff can see
+your answer. Nothing changes until you press.
+
 ## Schedule
 
 The home tab's Schedule card lists your next streams from [OpenVibe.Today](https://openvibe.today/) and links to its

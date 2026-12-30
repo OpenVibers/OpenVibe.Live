@@ -2,8 +2,8 @@
 /**
  * The streamer's private note (12-30, the second half of server/ai/live-picture-check.js): Vision sorted a preview
  * picture of their public stream as fine but showing nudity, and the stream has no 18+ mark. The owner of the stream,
- * and nobody else, sees "Your stream may need the 18+ mark" in the studio and on the dashboard (public/js/live-picture-note.js),
- * with two presses: one sets the 18+ mark on this stream (and its slot, where 18+ is one setting with the label), one
+ * and nobody else, sees "Your stream may need the 18+ mark" at the top of the dashboard, where the help notices are
+ * (public/js/live-picture-note.js), with two presses: one sets the 18+ mark on this stream (and its slot, where 18+ is one setting with the label), one
  * says it is fine, which staff see beside Vision's review (GET /api/admin/live-pictures/notes). Once per stream; nothing
  * is hidden or changed until the owner presses, and nothing here is ever shown to viewers or in an overlay.
  *
@@ -22,24 +22,30 @@ async function open(streamId, reviewId) {
         WHERE id = ? AND picture_note IS NULL AND COALESCE(is_nsfw, 0) = 0`, [reviewId ? String(reviewId).slice(0, 100) : null, streamId]);
 }
 
-/** The owner pressed: 'mark' sets 18+ on the stream and its slot, 'fine' only records the answer. → false: no open note. */
+/**
+ * The owner pressed: 'mark' sets 18+ on the stream and its slot, 'fine' only records the answer. → false: no open note.
+ * One step: the answer, the stream's mark and the slot's are one transaction, so a slot write that fails leaves the
+ * note open and nothing marked, and the owner can simply press again.
+ */
 async function answer(streamId, userId, choice) {
-    const done = await db.run(`UPDATE streams SET picture_note = ?, picture_note_at = ov_now()
-        WHERE id = ? AND user_id = ? AND picture_note = 'open'`, [choice === 'mark' ? 'marked' : 'fine', streamId, userId]);
-    if (!Number(done && (done.changes ?? done.rowCount))) return false;
-    if (choice !== 'mark') return true;
-    await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ? AND user_id = ?', [streamId, userId]);
-    const s = await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [streamId]);
-    const slot = s && s.managed_stream_id ? await db.getManagedStreamById(s.managed_stream_id) : null;
-    if (slot && Number(slot.user_id) === Number(userId)) {
-        // Mature and the 18+ label are one setting on a slot (streaming/routes.js adultAfter): both, or the chip says off.
-        const labels = require('../labels');
-        const now = labels.labelsOf(slot).labels;
-        const content = labels.confirmed(slot.content_labels, now.includes('18+') ? now : [...now, '18+']);
-        await db.updateManagedStream(slot.id, userId, { is_nsfw: 1, content_labels: content });
-        await db.setLiveStreamsContentLabels(slot.id, content.labels);
-    }
-    return true;
+    return db.tx(async () => {
+        const done = await db.run(`UPDATE streams SET picture_note = ?, picture_note_at = ov_now()
+            WHERE id = ? AND user_id = ? AND picture_note = 'open'`, [choice === 'mark' ? 'marked' : 'fine', streamId, userId]);
+        if (!Number(done && (done.changes ?? done.rowCount))) return false;
+        if (choice !== 'mark') return true;
+        await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ? AND user_id = ?', [streamId, userId]);
+        const s = await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [streamId]);
+        const slot = s && s.managed_stream_id ? await db.getManagedStreamById(s.managed_stream_id) : null;
+        if (slot && Number(slot.user_id) === Number(userId)) {
+            // Mature and the 18+ label are one setting on a slot (streaming/routes.js adultAfter): both, or the chip says off.
+            const labels = require('../labels');
+            const now = labels.labelsOf(slot).labels;
+            const content = labels.confirmed(slot.content_labels, now.includes('18+') ? now : [...now, '18+']);
+            await db.updateManagedStream(slot.id, userId, { is_nsfw: 1, content_labels: content });
+            await db.setLiveStreamsContentLabels(slot.id, content.labels);
+        }
+        return true;
+    });
 }
 
 const router = express.Router();

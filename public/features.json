@@ -399,8 +399,7 @@
         "/js/broadcast-cam-pip.js",
         "/shared/ov-float.js",
         "/js/live-captions.js",
-        "/js/broadcast-studio.js",
-        "/js/live-picture-note.js"
+        "/js/broadcast-studio.js"
       ]
     },
     "pastes": {

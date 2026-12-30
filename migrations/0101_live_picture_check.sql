@@ -21,8 +21,10 @@ CREATE TABLE IF NOT EXISTS live_picture_check_days (
     cost_usd     double precision NOT NULL DEFAULT 0
 );
 
--- The switch, off: `off` looks at nothing, `count` only looks for free and counts what it would send, `on` sends and acts.
+-- The switch, off: `off` looks at nothing, `count` lets Vision look for free and only counts, `on` sends and acts.
+-- Its text says in two lines what the owner does to start it (Vision's first look, OpenVibe.Vision #504; no new grant:
+-- Live already holds vision.image.review). Vision owns the threshold, the ten-minute rule and the daily caps.
 INSERT INTO site_settings (key, value, description, type) VALUES
-    ('live_picture_check', 'off', 'Look at public live preview pictures: off, count (free look, counts only, changes nothing) or on', 'string'),
-    ('live_picture_check_threshold', '0.35', 'Free-look score (0 to 1) above which a live picture goes to Vision''s review', 'number')
+    ('live_picture_check', 'off', 'Look at public live preview pictures: off, count (Vision looks for free, Live only counts) or on.
+To start: on OpenVibe.Vision set VISION_FIRST_LOOK=1 (and VISION_CLIP_VIA_AI=1 where CLIP runs through OpenVibe.AI), then set this to count, then on.', 'string')
 ON CONFLICT (key) DO NOTHING;
