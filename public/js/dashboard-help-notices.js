@@ -9,11 +9,18 @@
    - Never a sound, never in a frame (an overlay or a captured page). Done is kept in this browser, with the notice's
      count: a follow-up (more lines since) brings it back.
    - The list is read again each time the socket (re)opens, so a notice sent while it was down still shows; a failed read
-     is tried again, and never stops the socket.
-   - Switched off, or signed out in another tab: what shows goes at once and the socket closes. */
+     is tried again, and never stops the socket. The list is what is open: a notice Chat has closed since (Done by a
+     moderator, a week old, its writer erased) goes, and a frame with `done_at` takes it away at once.
+   - Switched off, or signed out in another tab: what shows goes at once and the socket closes. The session changed in
+     another tab (another token, another account, a new sign-in): what shows goes too, and comes back only once Live's
+     /auth/me says the session is still this page's person. Signed in, out or as another person in this tab
+     (`openvibe-auth-changed`): the old person's notices go, and the new person's are read. */
 (function () {
     'use strict';
-    const S = { user: null, channel: null, notices: new Map(), ws: null, retry: 2000, timer: null, listTimer: null, listRetry: 2000 };
+    const S = { user: null, channel: null, notices: new Map(), ws: null, retry: 2000, timer: null, listTimer: null, listRetry: 2000,
+        gen: 0, seq: 0, seen: new Map(), closed: new Set(), unsure: false };
+    /** What says who this tab is signed in as (staff-clone-notice.js reads the same keys). */
+    const SESSION_KEYS = new Set(['token', 'ov_token', 'openvibe_active_account', 'ov_live_session_epoch']);
     const doneKey = () => `ov-help-done:${S.user}`;
     /** id → the count (`more`) it had when Done was pressed. */
     const doneIds = () => {
@@ -99,11 +106,21 @@
         if (box.offsetHeight !== tall && mark && mark.classList && mark.classList.contains('dash-mod-marked')) mark.scrollIntoView({ block: 'center' });
     }
 
-    function take(n) {
+    function take(n, quiet) {
         if (!n || typeof n.id !== 'string' || typeof n.line !== 'string' || !n.room) return;
         if (Number(n.room.channel_user_id) !== Number(S.user)) return;   // this person's own room only
-        S.notices.set(n.id, { ...(S.notices.get(n.id) || {}), ...n });
-        render();
+        S.seen.set(n.id, ++S.seq);
+        if (n.done_at || S.closed.has(n.id)) {
+            // Closed by Chat (Done by the owner or a moderator): it goes, and an older read that still lists it never brings it back.
+            S.closed.add(n.id);
+            if (S.closed.size > 500) S.closed.delete(S.closed.values().next().value);
+            S.notices.delete(n.id);
+        } else {
+            const was = S.notices.get(n.id) || {};
+            // A late read never lowers a follow-up's count a newer frame brought.
+            S.notices.set(n.id, { ...was, ...n, more: Math.max(Number(was.more) || 0, Number(n.more) || 0) });
+        }
+        if (!quiet) render();
     }
     function done(id) {
         const gone = doneIds();
@@ -115,23 +132,33 @@
     }
     /** Forget what shows (switched off, signed out): nothing stays on the screen. */
     function forget() {
+        S.gen++;   // whatever is still on its way (a start, a read) is for what was forgotten
         S.channel = null;
         stop();
         S.notices.clear();
+        S.seen.clear();
+        S.closed.clear();
         render();
     }
 
     /** The open notices, read on every (re)open of the socket `ws`; a failed read is tried again while it is open. */
     async function refresh(ws) {
         clearTimeout(S.listTimer);
-        const me = S.user, ch = S.channel;
+        const me = S.user, ch = S.channel, gen = S.gen, mark = S.seq;
         try {
             const data = await api(`/chat/channels/${ch}/moderation/help-notices`);
-            if (S.ws !== ws || S.user !== me || S.channel !== ch) return;   // closed, switched off or another account meanwhile
+            if (S.ws !== ws || S.user !== me || S.channel !== ch || S.gen !== gen) return;   // closed, switched off or another account meanwhile
+            // An answer without the list is not "none open": nothing goes, and it is read again.
+            if (!data || !Array.isArray(data.notices)) throw new Error('no list');
             S.listRetry = 2000;
-            for (const n of data.notices || []) take(n);
+            const list = data.notices;
+            const open = new Set(list.map((n) => n && n.id));
+            // Not in the list: Chat closed it since. A frame that came in while the list was read is newer than the list and stays.
+            for (const id of [...S.notices.keys()]) if (!open.has(id) && (S.seen.get(id) || 0) <= mark) { S.notices.delete(id); S.seen.delete(id); }
+            for (const n of list) take(n, true);
+            render();
         } catch {
-            if (S.ws !== ws || S.user !== me || S.channel !== ch) return;
+            if (S.ws !== ws || S.user !== me || S.channel !== ch || S.gen !== gen) return;
             S.listTimer = setTimeout(() => refresh(ws), S.listRetry * (0.75 + Math.random() / 2));
             S.listRetry = Math.min(S.listRetry * 2, 60000);
         }
@@ -173,11 +200,20 @@
         if (window.self !== window.top) return;   // a captured or embedded dashboard shows none
         const me = typeof currentUser !== 'undefined' && currentUser ? Number(currentUser.id) : 0;
         if (!me) return;
-        if (S.user !== me) { stop(); S.user = me; S.channel = null; S.notices.clear(); }
+        if (S.user !== me) { forget(); S.user = me; }
+        const gen = S.gen;
         render();
+        if (S.unsure) {
+            // Another tab changed the session: this page's person must still be who the session is, else nothing shows.
+            let who = 0;
+            try { const d = await api('/auth/me'); who = Number(((d && d.user) || d || {}).id) || 0; } catch { return; }
+            if (S.gen !== gen || S.user !== me) return;
+            if (who !== me) return;
+            S.unsure = false;
+        }
         let channels = [];
         try { channels = (await api('/chat/channels/moderation/mine')).channels || []; } catch { return; }
-        if (S.user !== me) return;   // another account signed in meanwhile: its own start() has it
+        if (S.gen !== gen || S.user !== me) return;   // another account, another session or switched off meanwhile: that has it
         const own = channels.find((c) => Number(c.user_id) === me);
         const settings = (own && own.moderation_settings) || {};
         // Chat names the switch only once it serves the notices; off (or unknown) asks nothing.
@@ -188,9 +224,23 @@
     }
 
     document.addEventListener('ov:page', (e) => { if (e.detail && e.detail.page !== 'dashboard') stop(); });
-    // Signed out in another tab: this tab's socket still speaks for the account, so it closes and what shows goes.
+    // The session changed in another tab (signed out, signed in as another person, a new token): this tab's socket and list
+    // still speak for the old one, so they close and what shows goes. Shown again only once /auth/me says it is still them.
     window.addEventListener('storage', (e) => {
-        if ((e.key === null || e.key === 'token') && S.user && !localStorage.getItem('token')) forget();
+        if (e.key !== null && !SESSION_KEYS.has(e.key)) return;
+        S.unsure = true;
+        if (!S.user) return;
+        forget();
+        if (localStorage.getItem('token') && onDashboard()) start();
+    });
+    // Signed in, out or as another person in this tab: the old person's notices go, the new person's are read.
+    window.addEventListener('openvibe-auth-changed', (e) => {
+        const user = e && e.detail ? e.detail.user : null;
+        const id = (user && Number(user.id)) || 0;
+        if (!id) { if (S.user) { forget(); S.user = null; } return; }
+        const was = S.user;
+        if (was && was !== id) forget();
+        if (onDashboard() && (was !== id || !S.ws)) start();
     });
     window.dashHelpNoticesStart = start;
     /** The open notice of line `id` (?line=) or held line `id` (?pending=), for the Moderation tab's search. */

@@ -13,6 +13,12 @@
 //   6. What breaks it: a notice sent while the socket was down shows after it is back; a failed read (503) still listens
 //      and reads again; a follow-up after Done (a higher count) comes back; switched off, what shows goes at once and
 //      nothing shows on the way back; signed out in another tab, what shows goes and nothing more comes in.
+//   7. Who is here changes: signed in as another person in another tab (the token changed, not removed), what shows goes,
+//      the socket closes, and it stays gone while /auth/me names somebody else; the session marked changed with the same
+//      person, it comes back. Signed in in this tab (openvibe-auth-changed), the notices come without a reload; signed in
+//      as another person or out in this tab, the old person's go.
+//   8. What Chat closed goes: a notice no longer in the list when the socket is back, and a frame with done_at at once; a
+//      frame that came while the list was read is not taken away by that read; an answer without a list takes nothing away.
 // OV_SHOTS=<dir> keeps pictures of the notice at each width and theme.
 //   node test/dashboard-help-notices-chrome.test.js
 const assert = require('assert');
@@ -43,10 +49,14 @@ window.esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&'
 window.copyWords = async (text) => { window.__copied = text; return true; };
 window.navigate = (p) => { if (!p.startsWith('/dashboard')) { window.__left = p; return; } history.pushState(null, '', p); loadDashboard(); };
 window.handleLinkClick = (e, p) => { e.preventDefault(); navigate(p); return false; };
+// Like Live's api(): the stored token says who asks, so another tab's sign-in changes who this tab asks as.
+window.__apiDone = [];
 async function api(p, opts = {}) {
-    const r = await fetch('/api' + p, { method: opts.method || 'GET', headers: { 'Content-Type': 'application/json', 'X-As': String(as) },
+    const who = Number(String(localStorage.getItem('token') || '').replace('tok-', '')) || 0;
+    const r = await fetch('/api' + p, { method: opts.method || 'GET', headers: { 'Content-Type': 'application/json', 'X-As': String(who) },
         body: opts.body ? JSON.stringify(opts.body) : undefined });
     const data = await r.json().catch(() => ({}));
+    window.__apiDone.push(p);
     if (!r.ok) throw { status: r.status, message: data.error || 'Request failed', data };
     return data;
 }`;
@@ -67,6 +77,9 @@ const notice = (id, owner, at, line, extra = {}) => ({ id, at, who: { name: 'Sam
 const notices = { 7: [notice('hn_7_a', 7, '2026-12-30T10:00:00Z', 'I do not feel safe tonight')] };
 let failList = 0;            // the next n reads of the notices answer 503
 let keepSwitch = false;      // the fake keeps what Save sends (section 6)
+let bareList = 0;            // the next n reads of the notices answer 200 without a list
+let holdList = null;         // a promise: the next read of the notices answers with the list as it was asked, once it settles
+const me = [];               // the person of every /api/auth/me
 const off = new Set();       // rooms whose owner switched it off
 const settingsOf = (ch) => ({ channel_id: ch, ip_approval_mode: 1, ...(known ? { help_notice_enabled: off.has(ch) ? 0 : 1 } : {}) });
 function mine(who) {
@@ -87,6 +100,8 @@ function chat(req, res, who, u) {
     if (m[2] === '/help-notices') {
         if (!known) return json(404, { error: 'Not found' });
         if (failList > 0) { failList--; return json(503, { error: 'Chat is restarting' }); }
+        if (bareList > 0 && ch === who * 10) { bareList--; return json(200, {}); }
+        if (holdList && ch === who * 10) { const was = [...(notices[who] || [])]; const wait = holdList; holdList = null; wait.then(() => json(200, { notices: was })); return; }
         return ch === who * 10 ? json(200, { notices: notices[who] || [] }) : json(403, { error: 'Only the channel owner reads these' });
     }
     if (m[2] === '/chat-search') return json(200, { messages: [...lines, { id: 501, username: 'Sam', message: 'I do not feel safe tonight', timestamp: '2026-12-30T10:00:00Z' }] });
@@ -109,6 +124,7 @@ const server = http.createServer((req, res) => {
     const who = Number(req.headers['x-as']) || 0;
     const send = (status, body, type) => { res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' }); res.end(body); };
     if (u.pathname.startsWith('/api/chat/')) return chat(req, res, who, u);
+    if (u.pathname === '/api/auth/me') { me.push(who); return who ? send(200, JSON.stringify({ user: { id: who, username: 'user' + who } }), 'application/json') : send(401, '{"error":"Sign in"}', 'application/json'); }
     if (u.pathname.startsWith('/api/mod/ip-approval/')) {
         return send(200, JSON.stringify({ pending: [{ id: 600, ip_address: '10.0.0.1', username: 'Kim', message: 'hello', created_at: '2026-12-30T09:59:00Z' },
             { id: 601, ip_address: '10.0.0.2', username: 'Sam', message: 'I do not feel safe tonight', created_at: '2026-12-30T10:00:00Z' }] }), 'application/json');
@@ -131,10 +147,10 @@ server.on('upgrade', (req, socket, head) => {
         ws.on('close', () => sockets.delete(ws));
     });
 });
-// Chat keeps what it sends for the owner's dashboard, newest first (a follow-up replaces its notice).
+// Chat keeps what it sends for the owner's dashboard, newest first (a follow-up replaces its notice; Done closes it).
 const push = (n) => {
     const own = n.room.channel_user_id;
-    notices[own] = [n, ...(notices[own] || []).filter((x) => x.id !== n.id)];
+    notices[own] = [...(n.done_at ? [] : [n]), ...(notices[own] || []).filter((x) => x.id !== n.id)];
     for (const ws of sockets) ws.send(JSON.stringify({ type: 'help_notice', notice: n }));
 };
 const joined = (person) => [...sockets].some((ws) => ws.person === person);
@@ -318,7 +334,105 @@ const drop = (person) => { for (const ws of sockets) if (ws.person === person) {
         await p.evaluate(`document.getElementById('dash-mod-help-70').checked = true; dashSaveChannelModerationSettings(70); 1`);
         await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_after503"]')`, 'switched on again: the notices are back');
         await p.close();
-        console.log('dashboard-help-notices-chrome: silent without Chat; the owner\'s notice at the top, live, Copy, Done; the switch; ?line= and ?pending= marked; 390/1280 light/dark; nothing for an anon, a viewer or another room\'s moderator; a gap, a 503, a follow-up after Done, switched off, signed out elsewhere');
+        // 7a. Signed in as another person in another tab: the token is overwritten, not removed.
+        const ids = (q) => q.evaluate(`[...document.querySelectorAll('#dash-help-notices:not([hidden]) .dash-help-notice')].map((c) => c.dataset.noticeId)`);
+        const storage = (key, value) => `localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(value)}); window.dispatchEvent(new StorageEvent('storage', { key: ${JSON.stringify(key)}, newValue: ${JSON.stringify(value)} })); 1`;
+        p = await open(7);
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_after503"]')`, 'the owner\'s notices show');
+        await h.eventually(() => assert.ok(joined(7), 'listening as 7'), { timeout: 5000 });
+        me.length = 0;
+        await p.evaluate(storage('token', 'tok-8'));
+        await until(p, `!document.querySelector('#dash-help-notices:not([hidden]) .dash-help-notice')`, 'another person signed in elsewhere: 7\'s notices go');
+        await h.eventually(() => assert.ok(!joined(7), 'the socket that joined as 7 is closed'), { timeout: 5000 });
+        await until(p, `window.__apiDone.includes('/auth/me')`, 'it asks who the session is now');
+        assert.deepStrictEqual(me, [8], 'the session is 8 now');
+        push(notice('hn_7_b_tab', 7, '2026-12-30T10:40:00Z', 'a line for 7 after 8 signed in elsewhere'));
+        assert.deepStrictEqual(await cards(p), [], 'nothing of 7 shows under 8\'s session');
+        assert.ok(!joined(7) && !joined(8), 'no socket for either');
+        // 7b. The session marked changed, and it is still 7: the notices come back.
+        await p.evaluate(`localStorage.setItem('token', 'tok-7'); 1`);
+        me.length = 0;
+        await p.evaluate(storage('ov_live_session_epoch', 'e2'));
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_b_tab"]')`, 'still 7: the notices are back');
+        assert.deepStrictEqual(me, [7], 'after /auth/me said it is 7');
+        await h.eventually(() => assert.ok(joined(7), 'listening as 7 again'), { timeout: 5000 });
+        await p.close();
+        // 7b2. Signed in elsewhere as a moderator of this page's room (9 moderates 10's): Chat would let 9 read 10's notices,
+        // but this page is 10's, so nothing of them shows under 9's session, also when the dashboard is opened again.
+        p = await open(10);
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_10_y"]')`, '10\'s notices show');
+        me.length = 0;
+        asked.length = 0;
+        await p.evaluate(storage('token', 'tok-9'));
+        await until(p, `!document.querySelector('#dash-help-notices:not([hidden]) .dash-help-notice')`, 'a moderator signed in elsewhere: 10\'s notices go');
+        await until(p, `window.__apiDone.includes('/auth/me')`, 'it asks who the session is now');
+        await p.evaluate(`navigate('/dashboard'); 1`);
+        await until(p, `window.__apiDone.filter((x) => x === '/auth/me').length === 2`, 'opened again, it asks again');
+        assert.deepStrictEqual(me, [9, 9], 'the session is 9');
+        assert.deepStrictEqual(asked.filter(([who, x]) => who === 9 && /\/(mine|help-notices)$/.test(x)), [], 'nothing of the notices is asked as 9 for 10\'s page');
+        assert.ok(!joined(9) && !joined(10), 'no socket for either');
+        assert.deepStrictEqual(await cards(p), [], 'nothing of 10 shows under 9\'s session');
+        await p.close();
+        p = await open(7);
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_b_tab"]')`, 'the owner\'s notices show');
+        // 7c. Signed in as another person in this tab, then out: the old person's notices go.
+        await p.evaluate(`localStorage.setItem('token', 'tok-8'); currentUser = { id: 8, username: 'user8', role: 'streamer' };
+            window.dispatchEvent(new CustomEvent('openvibe-auth-changed', { detail: { user: currentUser, token: 'tok-8' } })); 1`);
+        await until(p, `!document.querySelector('#dash-help-notices:not([hidden]) .dash-help-notice')`, 'another person in this tab: 7\'s notices go');
+        await h.eventually(() => assert.ok(!joined(7), 'the socket that joined as 7 is closed'), { timeout: 5000 });
+        await p.close();
+        p = await open(7);
+        await until(p, `document.querySelectorAll('.dash-help-notice').length > 0`, 'the owner\'s notices show');
+        await p.evaluate(`localStorage.removeItem('token'); currentUser = null; window.dispatchEvent(new CustomEvent('openvibe-auth-changed', { detail: { user: null, token: null } })); 1`);
+        await until(p, `!document.querySelector('#dash-help-notices:not([hidden]) .dash-help-notice')`, 'signed out in this tab: nothing shows');
+        await h.eventually(() => assert.ok(!joined(7), 'signed out in this tab: the socket is closed'), { timeout: 5000 });
+        await p.close();
+        // 7d. Signed in in this tab on an open dashboard (a silent sign-in): the notices come without a reload.
+        p = await open(0);
+        assert.deepStrictEqual(await cards(p), [], 'an anon sees nothing');
+        await p.evaluate(`localStorage.setItem('token', 'tok-7'); currentUser = { id: 7, username: 'user7', role: 'streamer' };
+            window.dispatchEvent(new CustomEvent('openvibe-auth-changed', { detail: { user: currentUser, token: 'tok-7' } })); 1`);
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_b_tab"]')`, 'signed in here: the notices come without a reload');
+        await h.eventually(() => assert.ok(joined(7), 'and it listens'), { timeout: 5000 });
+
+        // 8a. Chat closed a notice while the socket was down: gone once it is back.
+        const before = await ids(p);
+        assert.ok(before.includes('hn_7_after503') && before.includes('hn_7_b_tab'), `both show: ${before}`);
+        notices[7] = notices[7].filter((n) => n.id !== 'hn_7_after503');
+        drop(7);
+        await until(p, `!document.querySelector('.dash-help-notice[data-notice-id="hn_7_after503"]')`, 'closed by Chat: gone after the read');
+        await h.eventually(() => assert.ok(joined(7), 'the socket is back'), { timeout: 5000 });
+        assert.ok((await ids(p)).includes('hn_7_b_tab'), 'the open one stays');
+        // 8b. Done by a moderator: Chat sends it again with done_at, and it goes at once.
+        push(notice('hn_7_b_tab', 7, '2026-12-30T10:40:00Z', 'a line for 7 after 8 signed in elsewhere', { done_at: '2026-12-30T10:41:00Z', done_by: { name: 'mod' } }));
+        await until(p, `!document.querySelector('.dash-help-notice[data-notice-id="hn_7_b_tab"]')`, 'Done by a moderator: gone at once');
+        // 8c. A frame while the list is read: the read (as it was asked) does not take it away, nor bring back a closed one.
+        const open8 = (await ids(p)).length;
+        let release;
+        holdList = new Promise((r) => { release = r; });
+        const stale = notice('hn_7_stale', 7, '2026-12-30T10:44:00Z', 'closed while the list was read');
+        notices[7] = [stale, ...notices[7]];
+        drop(7);
+        await h.eventually(() => assert.ok(joined(7) && holdList === null, 'back, the list asked'), { timeout: 5000 });
+        push(notice('hn_7_during', 7, '2026-12-30T10:45:00Z', 'a line while the list was read'));
+        push({ ...stale, done_at: '2026-12-30T10:45:30Z' });
+        await until(p, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_during"]')`, 'the frame shows');
+        const reads = await p.evaluate(`window.__apiDone.filter((x) => x.endsWith('/help-notices')).length`);
+        release();
+        await until(p, `window.__apiDone.filter((x) => x.endsWith('/help-notices')).length > ${reads}`, 'the held read answered');
+        const after = await ids(p);
+        assert.ok(after.includes('hn_7_during'), `the frame newer than the read stays: ${after}`);
+        assert.ok(!after.includes('hn_7_stale'), `a notice closed meanwhile does not come back from the older read: ${after}`);
+        assert.strictEqual(after.length, open8 + 1, 'nothing else changed');
+        // 8d. An answer without the list is not "none open": nothing goes, and it is read again.
+        const reads2 = await p.evaluate(`window.__apiDone.filter((x) => x.endsWith('/help-notices')).length`);
+        bareList = 1;
+        drop(7);
+        await until(p, `window.__apiDone.filter((x) => x.endsWith('/help-notices')).length > ${reads2}`, 'the bare answer came');
+        assert.deepStrictEqual(await ids(p), after, 'a bare answer takes nothing away');
+        await until(p, `window.__apiDone.filter((x) => x.endsWith('/help-notices')).length > ${reads2 + 1}`, 'and it reads again');
+        await p.close();
+        console.log('dashboard-help-notices-chrome: silent without Chat; the owner\'s notice at the top, live, Copy, Done; the switch; ?line= and ?pending= marked; 390/1280 light/dark; nothing for an anon, a viewer or another room\'s moderator; a gap, a 503, a follow-up after Done, switched off, signed out elsewhere; another person elsewhere and here, signed in here; closed by Chat');
     } finally {
         await browser.close();
         for (const ws of sockets) ws.terminate();
