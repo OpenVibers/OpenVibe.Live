@@ -1915,6 +1915,8 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
         top: 58px; bottom: auto; background: linear-gradient(to bottom, rgba(0, 0, 0, .45), transparent);
     }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) .dvr-progress-wrap { order: 2; }
+    /* The shared row's More opens down over the picture there, not up under the channel line. */
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) #video-overlay .ov-player-more-menu { top: 100%; bottom: auto; }
     /* The chat over the lower part of the picture: no box, the messages fade out upwards, and the input sits on a
        shade at the bottom edge. The right side stays clear so the picture is not covered edge to edge. */
     #page-channel.ch-is-live.page .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar {
@@ -2234,9 +2236,9 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
    glass pill when you are behind, "Go live"); the viewer count and the uptime are glass chips at a readable size;
    on a phone the uptime steps aside before anything else. ── */
 .video-controls { min-height: 52px; padding: 4px 10px 6px; gap: 4px; }
-.video-controls .vc-btn { width: 40px; height: 40px; min-width: 40px; min-height: 40px; padding: 0; border-radius: 12px; font-size: 18px; line-height: 1; }
+:is(.video-controls, .ov-player-more-menu) .vc-btn { width: 40px; height: 40px; min-width: 40px; min-height: 40px; padding: 0; border-radius: 12px; font-size: 18px; line-height: 1; }
 .video-controls .vc-btn > i { width: 20px; text-align: center; }
-@media (pointer: coarse) { .video-controls .vc-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; } }
+@media (pointer: coarse) { :is(.video-controls, .ov-player-more-menu) .vc-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; } }
 .video-controls .dvr-live-btn { width: auto !important; height: 44px !important; min-height: 44px !important; padding: 0 11px 0 9px !important; gap: 7px;
     background: var(--live-red, #e5484d) !important; font-size: .75rem !important; letter-spacing: .08em; box-shadow: 0 2px 10px rgba(229, 72, 77, .35); }
 /* The LIVE dot breathes with a ring on ::after that scales and fades (the compositor runs it); a box-shadow pulse
@@ -2251,7 +2253,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .dvr-live-btn.dvr-behind { background: rgba(255, 255, 255, .16) !important; box-shadow: none; }
 @keyframes vc-live-breathe { 0%, 100% { transform: scale(1); opacity: .55; } 50% { transform: scale(2.2); opacity: 0; } }
 /* A solid pill, no blur of the picture behind it (12-15): a backdrop blur over a playing video is redrawn every frame. */
-.video-controls .viewer-badge, .video-controls .uptime-badge { height: 44px; min-height: 44px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: .78125rem !important; font-weight: 600;
+.ov-player-more-menu :is(.viewer-badge, .uptime-badge), .video-controls .viewer-badge, .video-controls .uptime-badge { height: 44px; min-height: 44px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: .78125rem !important; font-weight: 600;
     background: rgba(0, 0, 0, .42); border: 1px solid rgba(255, 255, 255, .14); color: #fff; }
 .video-controls .viewer-badge i, .video-controls .uptime-badge i { font-size: 12px; color: rgba(255, 255, 255, .75); }
 @media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 7px; max-width: 88px; overflow: hidden; } .video-controls .viewer-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .video-controls { padding: 4px 6px 6px; flex-wrap: wrap; } .video-controls .dvr-live-btn { padding: 0 8px 0 7px !important; gap: 5px; letter-spacing: .04em; } }
@@ -2270,6 +2272,12 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 #video-overlay > .ov-player :is(.ov-player-play, .ov-player-volume) { order: -2; }
 #video-overlay > .ov-player #dvr-time-display { order: -1; flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 480px) { #video-overlay > .ov-player .ov-player-row { padding: 4px 6px 6px; } }
+/* The shared rewind bar in the row (.ov-shared-bar: ov-timeline, fed by Live's rewind, once it is drawn): Live's bar
+   and LIVE step out. Live's time behind live stays in the row (the shared line of times steps out on a phone), and
+   Catch up is a speed, which Live's rewind does not have. With nothing to rewind (no recording) the shared bar steps out. */
+#video-container.ov-shared-bar :is(#dvr-progress-wrap, #dvr-live-btn) { display: none !important; }
+#video-overlay > .ov-player :is(.ovtl-behind, .ovtl-catchup) { display: none; }
+#video-container:not(.ov-shared-bar) #video-overlay > .ov-player .ovp-timeline { display: none; }
 /* ── A portrait stream on a phone, put right (11-10) ─────────────────────────────────────────────────────────────
    The owner, watching Maticus: the channel's whole header (chips, the title, a row of wide buttons) lay over the top
    of the picture and under the player's own controls, and the chat could not be folded. The rules of 11-08 and 11-09
