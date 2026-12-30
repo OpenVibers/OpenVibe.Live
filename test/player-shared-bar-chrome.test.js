@@ -126,12 +126,13 @@ const inPage = [setup, session, bar].map((f) => `window.__${f.name} = ${f.toStri
             let b;
             await h.eventually(async () => { b = await p.evaluate('window.__bar()'); assert.ok(b && b.up, `${W}: the shared bar is up`); }, { timeout: 5000, every: 50 });
             // The row lays itself out on the next frames: the track is pressed where it settled.
-            await h.eventually(async () => {
+            const settle = () => h.eventually(async () => {
                 const was = JSON.stringify(b);
                 await sleep(250);
                 b = await p.evaluate('window.__bar()');
                 assert.strictEqual(JSON.stringify(b), was, `${W}: the bar settles`);
             }, { timeout: 5000, every: 50 });
+            await settle();
 
             // parts: the earlier part and the recording, on the stream's wall clock.
             assert.deepStrictEqual(b.ranges, [[S(0), S(500)], [S(600), S(1800)]], `${W}: the bar has Live's earlier part and its recording`);
@@ -152,7 +153,9 @@ const inPage = [setup, session, bar].map((f) => `window.__${f.name} = ${f.toStri
             assert.deepStrictEqual(c, [['part', 8, 300]], `${W}: Previous moment plays Live's highlight`);
             assert.ok(await p.evaluate('[...document.querySelectorAll("#video-overlay .ovtl-track [title]")].some((n) => n.title === "Big play")'), `${W}: the highlight is a mark on the bar`);
 
-            // pictures: the recording's own, from its zero (600 s); the earlier part has none.
+            // pictures: the recording's own, from its zero (600 s); the earlier part has none. Rewound, the row is laid out
+            // again (Go live wakes, the track moves down): it is hovered where it settled.
+            await settle();
             await mouse('mouseMoved', x(1344), b.y);
             // The timeline paints the hover picture on the next frame, and until then the thumb still holds the picture
             // of the last press (x(1500): tile 75), so the tile is read once the frame has painted it.

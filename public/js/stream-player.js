@@ -720,7 +720,7 @@ let dvrState = {
     framesImages: new Map(),    // frame URL → 'loading' | 'ok' | 'failed' (the preview paints only 'ok')
     framesVod: null,            // the recording part the frames state above belongs to
     previewX: null,             // the pointer x the hover preview was last painted for
-    framesRetry: null,        // { url, n } bounded-backoff tracker for the frames fetch (per active object)
+    framesRetry: null,        // { url, n, waiting } bounded-backoff tracker for the frames fetch (per active object)
     // A broadcaster who reconnects is recorded in parts, each its own VOD (the stream's history: GET /streams/:id/history).
     // The bar spans them all, in stream time: an earlier part plays from its own VOD.
     earlier: [],         // every part before the recording one: [{ vodId, at, end, src, hls, playable }] (at/end: stream
@@ -3286,8 +3286,10 @@ async function pollDVR(streamId) {
                     dvrState.framesRetry = null;
                     dvrState.framesReadAt = 0;
                     if (framesUrl) _loadDvrFrames();
-                } else if (framesUrl && !dvrState.framesRetry && Date.now() - dvrState.framesReadAt >= 19000) {
-                    _loadDvrFrames();   // refresh the same snapshot on the existing 20 s DVR poll
+                } else if (framesUrl && _dvrFramesRetrySpent() && Date.now() - dvrState.framesReadAt >= 19000) {
+                    // Refresh the same snapshot on the existing 20 s DVR poll, and so ask again after the retries ran out:
+                    // an answer with no pictures yet (pending) is never kept for the whole visit.
+                    _loadDvrFrames();
                 }
                 if (typeof _updateDvrMarkerFeed === 'function') _updateDvrMarkerFeed(_dvrMarkerFeedFromInfo(info));
             } catch {
@@ -3990,7 +3992,15 @@ function _scheduleDvrFramesRetry(url) {
     const cur = dvrState.framesRetry;
     if (cur.n >= _DVR_FRAMES_BACKOFF.length) return;
     const delay = _DVR_FRAMES_BACKOFF[cur.n++];
-    setTimeout(() => { if (dvrState.framesUrl === url) _loadDvrFrames(); }, delay);
+    cur.waiting = true;
+    setTimeout(() => { cur.waiting = false; if (dvrState.framesUrl === url) _loadDvrFrames(); }, delay);
+}
+
+/** No retry of the frames answer is waiting: none was needed, or every step of the backoff is spent and the last one
+ * has asked (a step is counted when it is set, so the last one's 60 s wait is not yet spent: no 20 s poll beside it). */
+function _dvrFramesRetrySpent() {
+    const r = dvrState.framesRetry;
+    return !r || r.url !== dvrState.framesUrl || (r.n >= _DVR_FRAMES_BACKOFF.length && !r.waiting);
 }
 
 async function _loadDvrFrames() {

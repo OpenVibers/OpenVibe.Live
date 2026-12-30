@@ -32,7 +32,15 @@
  *        was aimed.
  *    Media's side is served over https from another origin (media.test), as the player requires of a URL the server gives it.
  *
- *   node test/dvr-seek-chrome.test.js      (OV_SKIP_BROWSER=1 or no Chrome: skipped; no ffmpeg or no openssl: skipped)
+ * 3. With LIVE_SHARED_PLAYER on (test/helpers/shared-bar.js), at 1280 and 390 px, the same recording on the shared bar
+ *    (ov-timeline.js in the shared row, pressed by its own .ovtl-track): its recording ends where the playlist does; a
+ *    press at 15% and at 10% lands within 1 s with the real hls.js and does not restart the recording's player; a press
+ *    at 96% goes to the newest playable moment and the bar's place stays there; a press on controls still fading in only
+ *    shows them; with the recording keeping up, a press at the end goes back to live. The rollover and the plain VOD are
+ *    Live's engine under either bar (their parts are pressed on the shared bar in test/player-shared-bar-chrome.test.js).
+ *
+ *   node test/dvr-seek-chrome.test.js      (OV_SKIP_BROWSER=1 or no Chrome: skipped; no ffmpeg or no openssl: skipped;
+ *                                           OV_SHARED_PLAYER_MODES=off|on: one of the two)
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -44,6 +52,7 @@ const { spawnSync } = require('child_process');
 
 const root = path.join(__dirname, '..');
 const h = require('openvibe-shared/browser-harness');
+const SB = require('./helpers/shared-bar');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const T = require(path.join(root, 'public', 'js', 'dvr-time.js'));
 
@@ -190,6 +199,8 @@ const page = http.createServer((req, res) => {
         fs.createReadStream(path.join(root, files[u])).pipe(res);
         return;
     }
+    const shared = SB.sharedFile(u);   // the shared row's files (the switch on)
+    if (shared) { res.writeHead(200, { 'content-type': u.endsWith('.css') ? 'text/css' : 'application/javascript', 'cache-control': 'no-store' }); fs.createReadStream(shared).pipe(res); return; }
     res.writeHead(404); res.end();
 });
 
@@ -694,6 +705,77 @@ async function verifyMountedWake(pg, width, themeName, motion) {
             }
         };
         if (process.env.OV_DVR_LANDING_ONLY === '1') { await landings(); console.log('dvr seek landing (chrome): ' + seen.join('; ')); return; }
+
+        // ── 3. The switch on: the same recording pressed on the shared bar ──
+        for (const width of SB.modes().includes('on') ? [1280, 390] : []) {
+            const W = 'switch on, ' + width + ' px';
+            const sc = await browser.newContext();
+            try {
+                const pg = await h.openPage(browser, sc, { width, height: 900 });
+                await pg.goto(pageUrl, { maxMs: 8000 });
+                await pg.evaluate('window.__read = ' + read.toString());
+                await pg.evaluate(SB.inPage);
+                const s = await pg.evaluate('(' + setup.toString() + ')(' + JSON.stringify(cfg) + ')', 30000);
+                assert.strictEqual(s.active, true, W + ': the recording makes the bar active');
+                assert.ok(await pg.evaluate('window.__sharedUp(15000)', 20000), W + ': the shared bar is up');
+                let b = await SB.settled(pg);
+                const rec = b.ranges[b.ranges.length - 1];
+                near((rec[1] - b.start) / (b.end - b.start), OWNER_PENDING, 0.01, W + ': the shared bar\'s recording ends where its playlist does (22.3%)');
+                const press = async (f) => {
+                    b = await SB.settled(pg);
+                    const x = b.left + Math.min(f * b.width, b.width - 1), y = b.y;
+                    assert.ok(await pg.evaluate(`(() => { const e = document.elementFromPoint(${x}, ${y}); return !!(e && e.closest('#video-overlay .ovtl-track')); })()`), W + ': the press at ' + f + ' is on the shared track');
+                    await pg.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+                    const shown = await pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const o = document.getElementById("video-overlay"); if (parseFloat(getComputedStyle(o).opacity) > 0.98) return ok(true); if (Date.now() - t0 > ' + 3000 * SCALE + ') return ok(false); requestAnimationFrame(w); })(); })', 5000 * SCALE);
+                    assert.ok(shown, W + ': the controls faded in before the press at ' + f);
+                    await pg.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+                    await pg.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
+                };
+                const landedOn = async (f) => {
+                    await pg.evaluate('window.__hook()');
+                    const before = await pg.evaluate('window.__seeks()');
+                    await press(f);
+                    return pg.evaluate('(' + settle.toString() + ')(' + before + ')', 30000);
+                };
+                const a = await landedOn(0.15);
+                assert.ok(!a.timedOut, W + ': the press started the recording: ' + JSON.stringify(a));
+                assert.strictEqual(a.isLive, false);
+                within(a.currentTime, 0.15 * TOTAL, 1, W + ': a press at 15% of the shared bar lands where it was aimed');
+                const c10 = await landedOn(0.10);
+                assert.ok(!c10.timedOut);
+                assert.strictEqual(c10.resets, 0, W + ': a seek while rewound does not restart the recording\'s player');
+                within(c10.currentTime, 0.10 * TOTAL, 1, W + ': a press at 10% lands where it was aimed');
+                const c96 = await landedOn(0.96);
+                assert.ok(!c96.timedOut);
+                assert.strictEqual(c96.isLive, false, W + ': not back to live: the recording is minutes behind it');
+                assert.ok(c96.currentTime >= RECORDED - 1.5 && c96.currentTime <= RECORDED - 0.2, W + ': a press at 96% goes to the newest playable moment: ' + c96.currentTime + ' of ' + RECORDED);
+                await pg.evaluate('window.dispatchEvent(new CustomEvent("ov-player-bar-wake"))');
+                b = await SB.settled(pg);
+                near((b.now - b.start) / (b.end - b.start), OWNER_PENDING, 0.01, W + ': the shared bar\'s place is the end of what the recording has, not 96%');
+                // A press on controls that are not shown yet only shows them (#1683): no seek.
+                const away = await pg.evaluate('(() => { for (const [x, y] of [[2, innerHeight - 2], [innerWidth - 2, innerHeight - 2], [2, 2]]) { const e = document.elementFromPoint(x, y); if (e && !document.getElementById("video-container").contains(e)) return { x, y }; } return null; })()');
+                assert.ok(away, W + ': a place off the player');
+                await pg.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: away.x, y: away.y });
+                await pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { if (parseFloat(getComputedStyle(document.getElementById("video-overlay")).opacity) < 0.02 || Date.now() - t0 > 8000) return ok(); setTimeout(w, 35); })(); })', 10000);
+                const seq0 = await pg.evaluate('dvrState.seekSeq');
+                const wx = b.left + 0.3 * b.width;
+                await Promise.all([
+                    pg.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: wx, y: b.y }),
+                    pg.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: wx, y: b.y, button: 'left', buttons: 1, clickCount: 1 }),
+                ]);
+                await pg.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: wx, y: b.y, button: 'left', buttons: 0, clickCount: 1 });
+                await pause(300);
+                assert.strictEqual(await pg.evaluate('dvrState.seekSeq'), seq0, W + ': a press on the shared bar while it is still fading in does not seek');
+                // The recording keeps up (3 s behind live): a press at the end goes back to live.
+                await pg.evaluate('dvrState.serverNow = ' + (START + RECORDED + 3) + '; dvrState._edgeTracker = null; window.dispatchEvent(new CustomEvent("ov-player-bar-wake"))');
+                await press(1);
+                await pause(400);
+                assert.strictEqual(await pg.evaluate('dvrState.isLive'), true, W + ': a press at the end of the shared bar goes back to live');
+                assert.deepStrictEqual(errorsOn(pg), [], W + ': no page errors');
+                seen.push(W + ': 15% ' + a.currentTime.toFixed(2) + ' s, 10% ' + c10.currentTime.toFixed(2) + ' s, 96% ' + c96.currentTime.toFixed(2) + ' s');
+            } finally { await sc.dispose(); }
+        }
+        if (!SB.modes().includes('off')) { console.log('dvr seek (chrome): ' + seen.join('; ') + ' — the shared bar lands where it says'); return; }
 
         await verifyMountedWake(p, 1280, 'vibe', 'full');
 

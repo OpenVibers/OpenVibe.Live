@@ -7,7 +7,12 @@
  *  - A relative ?t=-90s deep link stays pending while only the short clip-buffer fallback clock is known, then lands
  *    once the server's verified live edge arrives.
  *
- *   node test/dvr-moment-chrome.test.js
+ * Both run with LIVE_SHARED_PLAYER off and on (test/helpers/shared-bar.js): the clock is Live's in either mode, and with
+ * the switch on the shared bar is held to it by its own classes: stream B's bar is never drawn from A's late answers,
+ * and its "Copy link to this moment" (.ovtl-share) is off and copies nothing while the clock is the fallback, then
+ * copies a ?t= on stream C's verified clock once it lands.
+ *
+ *   node test/dvr-moment-chrome.test.js      (OV_SHARED_PLAYER_MODES=off|on: one of the two)
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -15,6 +20,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
+const SB = require('./helpers/shared-bar');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('dvr-moment-chrome: skipped (no Chrome)');
@@ -39,6 +45,8 @@ const server = http.createServer((req, res) => {
     const u = req.url.split('?')[0];
     if (u === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(html); }
     if (u === '/favicon.ico') { res.writeHead(204); return res.end(); }
+    const shared = !files[u] && SB.sharedFile(u);
+    if (shared) { res.writeHead(200, { 'content-type': u.endsWith('.css') ? 'text/css' : 'application/javascript', 'cache-control': 'no-store' }); return fs.createReadStream(shared).pipe(res); }
     if (files[u]) {
         res.writeHead(200, { 'content-type': u.endsWith('.css') ? 'text/css' : 'application/javascript', 'cache-control': 'no-store' });
         return fs.createReadStream(path.join(root, files[u])).pipe(res);
@@ -50,10 +58,26 @@ const server = http.createServer((req, res) => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ovdvr-m-')) });
     try {
+      for (const mode of SB.modes()) {
+        const on = mode === 'on', M = `switch ${mode}: `;
         const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
         await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
         const errors = () => p.state.errors.filter((e) => !/favicon/.test(e.url || '')).map((e) => e.source + ': ' + e.text);
-        assert.deepStrictEqual(errors(), [], 'the channel fragment and player load cleanly');
+        assert.deepStrictEqual(errors(), [], M + 'the channel fragment and player load cleanly');
+        if (on) {
+            // The shared row up over the picture before any stream: its bar comes when there is something to rewind.
+            await p.evaluate(SB.inPage);
+            await p.evaluate(`(() => {
+                document.getElementById('ch-live-area').style.display = 'block';
+                document.querySelector('.video-placeholder').style.display = 'none';
+                document.getElementById('video-container').classList.add('always-show-controls');
+                playerType = 'webrtc';
+                window.__copied = [];
+                Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve(); } } });
+                window.__sharedUp(10);
+            })()`);
+            await h.eventually(async () => assert.ok(await p.evaluate('!!document.querySelector("#video-overlay .ov-player")'), M + 'the shared row is up'), { timeout: 5000, every: 50 });
+        }
 
         // ── Delayed stream A response after navigating to stream B ──
         await p.evaluate(`(() => {
@@ -94,14 +118,21 @@ const server = http.createServer((req, res) => {
             await Promise.all([window.__pollLiveA, window.__pollHistoryA]);
         })()`);
         const afterA = await p.evaluate(`({ id: dvrState.streamId, vodId: dvrState.vodId, start: dvrState.streamStartTime, now: dvrState.serverNow, activeAt: dvrState.activeAt, earlier: dvrState.earlier.length })`);
-        assert.deepStrictEqual(afterA, b, 'delayed stream A responses cannot overwrite stream B\'s verified clock, parts or recording');
-        assert.strictEqual(afterA.vodId, null, 'nor stream B\'s VOD');
+        assert.deepStrictEqual(afterA, b, M + 'delayed stream A responses cannot overwrite stream B\'s verified clock, parts or recording');
+        assert.strictEqual(afterA.vodId, null, M + 'nor stream B\'s VOD');
+        if (on) {
+            // Stream B has nothing to rewind yet (no recording found): A's late answers draw no shared bar for it.
+            await new Promise((ok) => setTimeout(ok, 1200));   // a tick of the shared bar
+            assert.strictEqual(await p.evaluate('window.__sbar()'), null, M + 'A\'s late answers draw no shared bar over stream B');
+        }
 
         // ── Relative ?t=-90s waits for the verified live edge, not the clip-buffer fallback ──
+        if (on) await p.evaluate('window.__gateC = new Promise((ok) => { window.__openC = ok; }); true');
         await p.evaluate(`(() => {
             history.replaceState({}, '', '/?t=-90s');
             window.api = async (path) => {
                 if (path === '/streams/9003/history') {
+                    if (window.__gateC) await window.__gateC;   // the switch on: held while the fallback clock is checked
                     return { started_at: '2026-12-18T11:00:00Z', now_sec: 200,
                         parts: [{ part: 1, vod_id: 8003, at: 0, end: null, recording: true, src: null, hls: false }] };
                 }
@@ -123,6 +154,15 @@ const server = http.createServer((req, res) => {
         assert.strictEqual(pending.edge, 30, 'only the short fallback clock is known');
         assert.strictEqual(pending.done, false, 'the relative moment stays pending');
         assert.strictEqual(pending.switches, 0, 'and does not seek against the fallback');
+        if (on) {
+            // The bar is up on the fallback clock: its moment link is off, and a press copies nothing.
+            await h.eventually(async () => assert.ok(await p.evaluate('window.__sbar()'), M + 'the shared bar is up for stream C'), { timeout: 5000, every: 50 });
+            await h.eventually(async () => assert.strictEqual(await p.evaluate('document.querySelector("#video-overlay .ovtl-share").disabled'), true, M + 'the moment link is off on the fallback clock'), { timeout: 3000, every: 50 });
+            await p.evaluate('(() => { const b = document.querySelector("#video-overlay .ovtl-share"); b.disabled = false; b.click(); })()');
+            await new Promise((ok) => setTimeout(ok, 200));
+            assert.deepStrictEqual(await p.evaluate('window.__copied'), [], M + 'and copies no moment the fallback clock names');
+            await p.evaluate('window.__gateC = null; window.__openC()');
+        }
         await p.evaluate(`(async () => {
             await _pollDvrParts(9003);
             dvrState.serverNowAt = Infinity;   // freeze the verified clock for an exact assertion
@@ -136,9 +176,19 @@ const server = http.createServer((req, res) => {
         assert.strictEqual(landed.switches.length, 1, 'it seeks once the verified live edge arrives');
         assert.strictEqual(landed.switches[0][1], 'rec');
         assert.ok(Math.abs(landed.switches[0][0] - 110) < 0.2, '90 s before the verified 200 s edge is stream second 110: ' + JSON.stringify(landed.switches[0]));
-        assert.deepStrictEqual(errors(), [], 'no page errors in either transition');
-
-        console.log('dvr-moment-chrome: delayed stream A response ignored after navigation, relative ?t= waits for the verified clock, and both land exactly');
+        if (on) {
+            // On the verified clock the moment link comes on and names a moment of stream C (from 11:00Z, 2026-12-18).
+            await h.eventually(async () => assert.strictEqual(await p.evaluate('document.querySelector("#video-overlay .ovtl-share").disabled'), false, M + 'the moment link is on once the clock is verified'), { timeout: 3000, every: 50 });
+            await p.evaluate('document.querySelector("#video-overlay .ovtl-share").click()');
+            await h.eventually(async () => {
+                const copied = await p.evaluate('window.__copied');
+                assert.ok(copied.length === 1 && /\?t=2026-12-18T11:0[0-3]:\d\dZ$/.test(copied[0]), M + 'the link is on stream C\'s verified clock: ' + JSON.stringify(copied));
+            }, { timeout: 3000, every: 50 });
+        }
+        assert.deepStrictEqual(errors(), [], M + 'no page errors in either transition');
+        await p.close();
+        console.log(`dvr-moment-chrome: ${M}delayed stream A response ignored after navigation, relative ?t= waits for the verified clock, and both land exactly`);
+      }
     } finally {
         await browser.close().catch(() => {});
         server.close();
