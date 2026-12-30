@@ -409,7 +409,8 @@ the plane. So the transports stay, and each page takes its own back after its so
   only for the same stream, the same role and the right key (`claimTransport`, compared in constant time), and only
   once. It moves to the new socket's peer id, here and in the plane's tag, so a second restart works the same.
   A viewer's transport that has no consumer left (its producer went while Live was away) is closed and answered
-  `ok: false`: it would show nothing.
+  `ok: false`: it would show nothing. A page that wakes while its socket is dead leaves such a transport to this ask
+  and sends no watch beside it (`OVWake.wakeAction` `take-back`, 12-30).
 - **The answer** is `sfu-viewer-resumed` or `sfu-resumed`, `{ ok }`. With `ok: true` nothing is made again: the picture
   never stops, no spinner shows, the player keeps its consumer and is counted once, and the studio keeps its
   producers (viewers stay on them). With `ok: false` (the plane no longer holds it, the key is wrong, no consumer is

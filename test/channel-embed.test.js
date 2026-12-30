@@ -57,6 +57,7 @@ async function budget() {
     // The pre-paint theme script is new and guarded by its own small budget; do not widen the existing player budget.
     assert.ok(paintBytes < 2 * 1024, `first-paint theme script is ${paintBytes} bytes brotli (cap 2048)`);
     // 39 KB since 12-29 (measured 39,137): the live picture is back at once after a phone slept (stream-player.js onWake, OVPlaybackLife.wakeAction).
+    // 39,917 on 12-30 with the embed's own wake (public/js/ov-wake.js, 869): the life module whole would have been 1,352 more.
     assert.ok(bytes < 39 * 1024, `embed scripts are ${bytes} bytes brotli (cap 39936)`);
 }
 

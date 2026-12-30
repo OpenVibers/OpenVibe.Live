@@ -35,6 +35,7 @@ const pipCss = fs.readFileSync(path.join(root, 'public/css/features/pip.css'), '
 const embedJs = fs.readFileSync(path.join(root, 'public/js/channel-embed.js'), 'utf8');
 const playerJs = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8');
 const dvrJs = fs.readFileSync(path.join(root, 'public/js/dvr-time.js'), 'utf8');
+const wakeJs = fs.readFileSync(path.join(root, 'public/js/ov-wake.js'), 'utf8');
 
 const page = (theme) => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PiP pop-out</title>
@@ -118,11 +119,13 @@ const server = http.createServer((req, res) => {
         // Pick the real player assets from the request itself, not an optional Referer header.
         return res.end(html.replace('</head>', '<script>(' + seedAudio.toString() + ')();</script></head>')
             .replace('/js/dvr-time.js', '/js/dvr-time.js?audioFixture=1')
+            .replace('/js/ov-wake.js', '/js/ov-wake.js?audioFixture=1')
             .replace('/js/stream-player.js', '/js/stream-player.js?audioFixture=1'));
     }
     const audioFixture = url.searchParams.has('audioFixture');
     const js = {
         '/js/dvr-time.js': audioFixture ? dvrJs : '',
+        '/js/ov-wake.js': audioFixture ? wakeJs : '',
         '/js/stream-player.js': audioFixture ? playerJs : embedFixture(),
         '/js/channel-embed.js': embedJs,
     };

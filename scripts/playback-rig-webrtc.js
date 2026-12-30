@@ -20,6 +20,8 @@
  *   volume      mute, unmute, 30 % on the slider, kept after a reload
  *
  * OV_RIG_LOG=1 adds the page's last 40 player lines to each JSON line (and, in a freeze, when the rig woke and showed it).
+ * OV_RIG_PAGE=embed opens the player other sites embed (/embed/rigcam), popout the popout (/@rigcam/popout), instead of
+ * the channel page: the same rows for them (the switch is never on in either, so `off` is enough).
  */
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -32,6 +34,7 @@ const ALL = 'start,sound,muted,drop,freeze,quality,pip,fullscreen,volume';
 const [MODE = 'both', WHICH = ALL, ROUNDS = '2'] = process.argv.slice(2).filter((a) => a !== '--seed');
 const KEY = process.env.OV_RIG_KEY || crypto.randomBytes(16).toString('hex'), PORT = 3977, BASE = `http://127.0.0.1:${PORT}`, CDP = 9471;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const PAGE = { embed: '/embed/rigcam', popout: '/@rigcam/popout' }[process.env.OV_RIG_PAGE] || '/@rigcam';
 
 if (process.argv.includes('--seed')) {   // in the namespace, before Live starts: the streamer and its slot
     const db = require('../server/db/database');
@@ -63,7 +66,7 @@ if (process.env.OV_RIG_NS !== '1') {   // outside: one namespace per switch sett
         volume: (o) => (o.muted.muted && !o.unmuted.muted && o.at30.vol === 0.3 && o.kept.vol === 0.3 && o.kept.moving ? 'muted, unmuted, 30 %, kept' : 'NO'),
     };
     said.muted = said.sound;
-    console.log('\n| Scenario | Switch off | Switch on | Row on |\n| --- | --- | --- | --- |');
+    console.log(`\n| Scenario${PAGE === '/@rigcam' ? '' : ` (${PAGE})`} | Switch off | Switch on | Row on |\n| --- | --- | --- | --- |`);
     for (const scn of WHICH.split(',')) {
         const cell = (mode) => rows.filter((o) => o.mode === mode && o.scn === scn).map((o) => (o.error ? 'error' : said[scn](o))).join('; ') || '—';
         const on = rows.find((o) => o.mode === 'on' && o.scn === scn && o.first);
@@ -183,7 +186,7 @@ async function scenario(br, pub, scn, pubPort) {
         localStorage.setItem('openvibe_player_muted', '${scn === 'muted' ? '1' : '0'}'); localStorage.setItem('openvibe_player_volume', '60'); } } catch (e) {}` });
     await br.send('Target.activateTarget', { targetId: p.id });
     const t0 = Date.now();
-    await p.send('Page.navigate', { url: BASE + '/@rigcam' });
+    await p.send('Page.navigate', { url: BASE + PAGE });
     const first = await untilMoving(p, 30000);
     const out = { mode: MODE, scn, start: first.s < 0 ? -1 : Math.round((Date.now() - t0) / 100) / 10, first: first.p };
     const box = await evalIn(p, AT('#video-container'));

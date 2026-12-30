@@ -184,7 +184,7 @@ The viewer's player is the same for every way of going live; only the engine und
 SFU, HLS through hls.js (the browser's own HLS player only on an iPhone, which has no MediaSource), HTTP-FLV through
 flv.js as HLS's backup feed, and JSMPEG on a canvas with Web Audio. One module, `public/js/ov-playback-life.js`, follows
 the page's life for all of them (hidden and shown, frozen and resumed, back from the back/forward cache, the network
-back), and each method plugs in an adapter.
+back, through `public/js/ov-wake.js`, which the embed and the popout load alone), and each method plugs in an adapter.
 
 - **Behind another app or tab** a stream with sound keeps playing, so it can be listened to with the screen off.
   A muted one may rest (JSMPEG stops decoding; a phone's browser pauses muted video behind other apps) and is playing

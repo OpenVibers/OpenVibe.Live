@@ -17,6 +17,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
+// The page's wake is public/js/ov-wake.js (12-30), which the site loads before this file and this file follows.
+const wake = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'ov-wake.js'), 'utf8');
 const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'ov-playback-life.js'), 'utf8');
 
 function load() {
@@ -42,6 +44,7 @@ function load() {
         Date, Math, JSON, Object, Array, String, Number,
     };
     vm.createContext(sandbox);
+    vm.runInContext(wake, sandbox, { filename: 'ov-wake.js' });
     vm.runInContext(src, sandbox, { filename: 'ov-playback-life.js' });
     const advance = (ms) => { clock += ms; for (const t of timers) if (t.f && t.at <= clock) { const f = t.f; t.f = null; f(); } };
     const hide = () => { document.visibilityState = 'hidden'; fire(listeners.doc, 'visibilitychange'); };

@@ -918,10 +918,10 @@ function _monitorForTransport(transport, make) {
     return health;
 }
 
-/** A WebSocket that is closed when it is still connecting after 10 s, so its own close handler retries (ov-playback-life.js,
+/** A WebSocket that is closed when it is still connecting after 10 s, so its own close handler retries (ov-wake.js,
  *  12-10: a phone that changed networks behind another app left sockets connecting for minutes). */
 function _guardSocket(ws) {
-    return window.OVPlaybackLife ? window.OVPlaybackLife.guardSocket(ws) : ws;
+    return window.OVWake ? window.OVWake.guardSocket(ws) : ws;
 }
 
 function sendPlayerSignal(msg) {
@@ -1637,13 +1637,19 @@ async function initWebRTC(stream, options = {}) {
         let _rewatchCount = 0;
         const MAX_REWATCH_ATTEMPTS = 12;
 
+        // A transport the server may still hold for this page: one that is up, with its key. A wake leaves it to the
+        // take-back below (12-30, OVWake.wakeAction 'take-back'): a watch beside it could beat the answer and turn a
+        // seamless take-back into a rebuild.
+        const _takeBackDue = () => {
+            const held = player && player._sfuResume, transport = player && player._sfuRecvTransport;
+            return !!held && !!transport && transport.id === held.transportId && transport.connectionState === 'connected';
+        };
         // A new socket after the old one closed (a Live restart on a media plane, docs/media-plane.md): a transport that is
         // still up is asked back with its key instead of building a new one, so the picture never stops and this viewer is
         // counted once. Nothing is asked for a transport that is down: that one watches again as before.
         const _takeBackSfuViewer = () => {
             const held = player && player._sfuResume;
-            const transport = player && player._sfuRecvTransport;
-            if (!held || held.ws === player.ws || !transport || transport.id !== held.transportId || transport.connectionState !== 'connected') return false;
+            if (!_takeBackDue() || held.ws === player.ws) return false;
             held.ws = player.ws;
             if (sendPlayerSignal({ type: 'sfu-viewer-resume', transportId: held.transportId, key: held.key })) return true;
             // The ask could not go (the socket is backed up or closing): no answer will come, so watch again now.
@@ -1706,7 +1712,9 @@ async function initWebRTC(stream, options = {}) {
             _viewerRewatchTimer = setTimeout(() => {
                 _viewerRewatchTimer = null;
                 if (!player?.ws || player.ws.readyState !== WebSocket.OPEN) return;
-                if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) return;   // the return watches again
+                // The site's page only (ov-playback-life.js): the embed and the popout, an OBS browser source among them,
+                // which reports itself hidden while it is in neither program nor preview, play and ask while hidden (12-30).
+                if (window.OVPlaybackLife?.hidden) return;   // the return watches again
                 // Another path asked a moment ago: its answer is on the way (and if none comes, the timeout asks again).
                 if (_watchedJustNow(2000)) { startWatchOfferTimeout(); return; }
                 _rewatchCount++;
@@ -1727,30 +1735,24 @@ async function initWebRTC(stream, options = {}) {
         // whether the picture is actually moving; a frozen picture is the ladder's business.
         //
         // A wake (wake = true: back in front, resumed after a freeze, the network back, a long gap between two ticks)
-        // looks once at the facts, OVPlaybackLife.wakeAction (12-29: after a 20 s freeze the picture stood still 18 s,
+        // looks once at the facts, OVWake.wakeAction (12-29: after a 20 s freeze the picture stood still 18 s,
         // because the server had dropped the transport with its socket while the transport still said "connected",
         // until ICE gave up). A transport whose socket closed is gone; one that says "connected" gets about 1 s for
         // packets or frames to arrive. Nothing arriving: the same watch again as below, once a wake, never beside one
-        // under way. Paused, the past (DVR), ended, or hidden (background listening): left alone.
+        // under way. Paused, the past (DVR), ended, or hidden (background listening): left alone, no look and no watch (a
+        // dead socket still opens again). The embed and the popout load ov-wake.js too (12-30): the same cure there.
         let _wakeLookAt = 0;
         const _wakeFacts = (arriving) => ({
             live: !!player && !player._ended && !_sessionEnded, ended: !!(player && player._ended) || _sessionEnded,
             paused: viewerWantsPaused(), past: !!(dvrState.active && !dvrState.isLive), hidden: document.visibilityState === 'hidden',
             transport: player?._sfuRecvTransport?.connectionState || 'none',
-            lost: !!player?._sfuRecvTransport && player._sfuLostWith === player._sfuRecvTransport, arriving,
+            lost: !!player?._sfuRecvTransport && player._sfuLostWith === player._sfuRecvTransport, held: _takeBackDue(), arriving,
         });
-        const _wakeAction = (arriving) => {
-            const f = _wakeFacts(arriving);
-            if (window.OVPlaybackLife && window.OVPlaybackLife.wakeAction) return window.OVPlaybackLife.wakeAction(f);
-            return f.transport !== 'connected' ? 'reconnect' : 'none';   // today's rule without the life module
-        };
-        // What arrived on the transport so far: packets and decoded frames of every track (null when it cannot say).
+        const _wakeAction = (arriving) => (window.OVWake ? window.OVWake.wakeAction(_wakeFacts(arriving)) : 'none');
+        // What arrived on the transport so far: the picture's decoded frames, or the sound's packets when there is no
+        // picture or the streamer's camera paused (OVWake.arrived); null when it cannot say.
         const _arrivedCount = async (transport) => {
-            try {
-                let n = 0;
-                (await transport.getStats()).forEach((r) => { if (r.type === 'inbound-rtp') n += (Number(r.packetsReceived) || 0) + (Number(r.framesDecoded) || 0); });
-                return n;
-            } catch { return null; }
+            try { return window.OVWake.arrived(await transport.getStats(), !!player._sourcePaused); } catch { return null; }
         };
         const _watchAgain = (why, state) => {
             // A socket that just opened asks by itself (its open handler), and an ask a moment ago is being answered.
@@ -1792,6 +1794,9 @@ async function initWebRTC(stream, options = {}) {
             // closed after 10 s and retried.
             const wsDead = !!player.ws && player.ws.readyState >= WebSocket.CLOSING;
             if (wsDead) _reconnectSignaling(0);
+            // Left alone: no look, no watch. Or a media plane's: the new socket's welcome asks for the transport back, and
+            // a "no" watches again (resetting watchSent here made its open handler ask to watch beside it).
+            if (wake && (action === 'none' || action === 'take-back')) return;
             // A transport whose socket is gone is gone too: the new socket's open handler asks to watch again.
             if (wake && (action === 'reconnect' || (action === 'look' && wsDead))) { _watchAgain(why, wsDead ? 'lost with its socket' : _wakeFacts().transport); return; }
             if (wake && action === 'look') { _lookAfterWake(why); return; }
@@ -1815,10 +1820,11 @@ async function initWebRTC(stream, options = {}) {
         const _onPageShow = () => _resumeIfNeeded('the page was shown again');
         window.addEventListener('focus', _onPageShow);
         player._onPageShow = _onPageShow;
-        if (window.OVPlaybackLife) {
+        const lifeHost = window.OVPlaybackLife || window.OVWake;
+        if (lifeHost) {
             // The page's life in one place for every method (ov-playback-life.js, 12-10): back in front, the network back,
-            // the phone's media controls. The browser keeps audible WebRTC playing behind other apps; the health
-            // monitor waits while the page is hidden.
+            // the phone's media controls (the embed and the popout: ov-wake.js alone, no phone controls). The browser
+            // keeps audible WebRTC playing behind other apps; the health monitor waits while the page is hidden.
             const life = {
                 kind: 'webrtc',
                 media: video,
@@ -1835,15 +1841,7 @@ async function initWebRTC(stream, options = {}) {
                 pause: () => { setViewerPausedIntent(true); video.pause(); },
             };
             player._ovLife = life;
-            window.OVPlaybackLife.attach(life);
-        } else {
-            window.addEventListener('pageshow', _onPageShow);
-            const _onOnline = () => _resumeIfNeeded('the network came back', true);
-            const _onVisible = () => { if (!document.hidden) _resumeIfNeeded('the tab came back to the front', true); };
-            window.addEventListener('online', _onOnline);
-            document.addEventListener('visibilitychange', _onVisible);
-            player._onOnline = _onOnline;
-            player._onVisibility = _onVisible;
+            lifeHost.attach(life);
         }
 
         ws.onopen = () => {
@@ -2169,7 +2167,7 @@ async function initWebRTC(stream, options = {}) {
                 _viewerReconnectTimer = null;
                 if (!player || _viewerIntentionalClose || _myGen !== _playerGen) return;
                 if (player.ws && player.ws.readyState <= WebSocket.OPEN) return;   // another path reconnected already
-                if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) return;   // the return reconnects
+                if (window.OVPlaybackLife?.hidden) return;   // the return reconnects (the site's page only, as above)
                 try {
                     const newWs = _guardSocket(new WebSocket(wsUrl));
                     player.ws = newWs;
@@ -5388,12 +5386,11 @@ function destroyPlayer() {
         window._jsmpegDrawInterval = null;
     }
     if (player) {
-        if (player._onOnline) { window.removeEventListener('online', player._onOnline); player._onOnline = null; }
-        if (player._onVisibility) { document.removeEventListener('visibilitychange', player._onVisibility); player._onVisibility = null; }
-        if (player._onPageShow) { window.removeEventListener('pageshow', player._onPageShow); window.removeEventListener('focus', player._onPageShow); player._onPageShow = null; }
+        if (player._onPageShow) { window.removeEventListener('focus', player._onPageShow); player._onPageShow = null; }
         if (player._viewerHealth) { try { player._viewerHealth.stop(); } catch { /* */ } player._viewerHealth = null; }
-        // The page-life adapter (ov-playback-life.js) and a JSMpeg's background decode timer go with the session.
-        if (player._ovLife && window.OVPlaybackLife) { try { window.OVPlaybackLife.detach(player._ovLife); } catch { /* */ } player._ovLife = null; }
+        // The page-life adapter (ov-playback-life.js, or ov-wake.js alone) and a JSMpeg's background decode timer go with the session.
+        const lifeHost = window.OVPlaybackLife || window.OVWake;
+        if (player._ovLife && lifeHost) { try { lifeHost.detach(player._ovLife); } catch { /* */ } player._ovLife = null; }
         if (player._ovHiddenTimer) { clearInterval(player._ovHiddenTimer); player._ovHiddenTimer = 0; }
         if (player._ovStillWatch) { clearInterval(player._ovStillWatch); player._ovStillWatch = 0; }
         if (playerType === 'jsmpeg' && player.destroy) player.destroy();

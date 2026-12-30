@@ -19,85 +19,23 @@
  *    the viewer's sound choice, not ours); nothing here pauses anything.
  *  - The phone's media controls (lock screen, notification, a headset's button): the stream's title, the channel, its
  *    picture; play, pause and stop; picture-in-picture where the browser offers it (feature-detected).
- *  - Back in front (visibilitychange, pageshow from the back-forward cache, the Page Lifecycle's resume after a
- *    freeze): the adapter's onShow with how long the page was away, once per return.
- *  - guardSocket(ws): a WebSocket still connecting after 10 s is closed, so its own close handler retries (a phone
- *    that changed networks in the background left sockets connecting for minutes, and nothing retried them).
- *  - A sleep that sent no event (a laptop that slept with the page in front): a gap between two of its ticks much
- *    longer than asked calls the adapter's optional onWake(awayMs, 'gap'); and wakeAction(facts), the one rule for what
- *    a player does at a wake (12-29: a WebRTC picture stood still 18 s after a 20 s freeze).
+ *  - Back in front, a sleep that sent no event, the network back, guardSocket and wakeAction: public/js/ov-wake.js
+ *    (OVWake, loaded first), which this file follows for the attached adapter (onHide, onShow, the optional onWake,
+ *    onNetwork) and re-exports, so the embed and the popout, which load it alone, hear a wake as the site does (12-30).
  */
 (function () {
     'use strict';
     if (window.OVPlaybackLife) return;
 
-    const now = () => (window.performance && window.performance.now ? window.performance.now() : Date.now());
+    // Read when used: the feature's scripts load in order, ov-wake.js first. Without it (it failed to load) nothing wakes.
+    const NO_WAKE = { attach() {}, detach() {}, hidden: false, guardSocket: (ws) => ws, wakeAction: () => 'none' };
+    const W = () => window.OVWake || NO_WAKE;
     let current = null;          // the attached adapter
-    let hiddenAt = document.visibilityState === 'hidden' ? now() : 0;
+    let follower = null;         // what OVWake calls for it
     let meta = null;             // { title, artist, artwork }
     const ms = typeof navigator !== 'undefined' ? navigator.mediaSession : null;
 
     const safe = (fn, ...args) => { try { return fn && fn(...args); } catch (e) { console.warn('[PlaybackLife]', e && e.message); return undefined; } };
-
-    function goneBehind() {
-        if (hiddenAt) return;
-        hiddenAt = now();
-        if (current) safe(current.onHide);
-        syncState();
-    }
-    function cameBack(why) {
-        if (document.visibilityState === 'hidden') return;
-        // One onShow per return: a page frozen while hidden gets both visibilitychange and resume. freeze and a
-        // back-forward restore record when the page went away, so every real return has hiddenAt.
-        if (!hiddenAt) return;
-        const away = Math.round(now() - hiddenAt);
-        hiddenAt = 0;
-        tickAt = wall();   // this return is told here: the next tick does not count the time away again
-        if (current) safe(current.onShow, away, why);
-        syncState();
-    }
-
-    document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') goneBehind(); else cameBack('visible');
-    });
-    // A frozen page (the Page Lifecycle API: a phone freezes a background tab) is resumed without a visibilitychange
-    // when it was frozen while visible-but-occluded; a page restored from the back-forward cache gets pageshow only.
-    document.addEventListener('freeze', () => { if (!hiddenAt) hiddenAt = now(); });
-    document.addEventListener('resume', () => cameBack('resume'));
-    window.addEventListener('pageshow', (e) => { if (e.persisted) { if (!hiddenAt) hiddenAt = now() - 60000; cameBack('pageshow'); } });
-    window.addEventListener('online', () => { if (current) safe(current.onNetwork); });
-
-    /* ── a sleep without any event: a long gap between two ticks ─────────────────── */
-    // The wall clock, not performance.now(): the monotonic clock stands still while the computer sleeps. Only while a
-    // session is attached and the page is in front (a hidden page's timers are slowed on purpose).
-    const wall = () => Date.now();
-    const TICK_MS = 2000, GAP_MS = 6000;
-    let tickTimer = null, tickAt = 0;
-    function tick() {
-        const t = wall(), gap = t - tickAt - TICK_MS;
-        tickAt = t;
-        tickTimer = setTimeout(tick, TICK_MS);
-        if (gap > GAP_MS && !hiddenAt && document.visibilityState !== 'hidden' && current && current.onWake) safe(current.onWake, gap + TICK_MS, 'gap');
-    }
-
-    /**
-     * What a live player does when the page wakes: back in front, resumed after a freeze, restored from the back-forward
-     * cache, the network back, or a long gap between two ticks. Pure, so a test can walk it. The facts:
-     *   live      a live session should be playing           ended     the stream ended
-     *   paused    the viewer paused it                       past      the viewer watches the past (DVR)
-     *   hidden    the page is not in front: background listening is left alone, and the return looks again
-     *   transport the receive transport's connectionState ('none' without one)
-     *   lost      the signaling socket that set the transport up closed meanwhile (the server drops its transport then)
-     *   arriving  packets or decoded frames arrived in about the last second: true, false, or undefined (not looked)
-     * → 'none' | 'look' (watch about 1 s for arriving, then ask again) | 'reconnect' (the player's own, once)
-     */
-    function wakeAction(f) {
-        const x = f || {};
-        if (!x.live || x.ended || x.paused || x.past || x.hidden) return 'none';
-        if (x.transport !== 'connected' || x.lost) return 'reconnect';
-        if (x.arriving === undefined || x.arriving === null) return 'look';
-        return x.arriving ? 'none' : 'reconnect';
-    }
 
     /* ── the phone's media controls ─────────────────────────────────────────────── */
     function setHandler(action, fn) {
@@ -145,20 +83,6 @@
     }
     const onMediaState = () => syncState();
 
-    /* ── sockets that never finish connecting ───────────────────────────────────── */
-    function guardSocket(ws, connectMs = 10000) {
-        if (!ws || typeof ws.readyState !== 'number') return ws;
-        const t = setTimeout(() => {
-            if (ws.readyState === 0) {   // still CONNECTING: close it so its own onclose retries
-                console.warn('[PlaybackLife] A socket was still connecting after ' + connectMs + ' ms; closing it so it retries');
-                try { ws.close(); } catch (e) { /* */ }
-            }
-        }, connectMs);
-        const done = () => clearTimeout(t);
-        try { ws.addEventListener('open', done, { once: true }); ws.addEventListener('close', done, { once: true }); } catch (e) { /* */ }
-        return ws;
-    }
-
     /* ── MSE players: back to the live edge after a pause ──────────────────────── */
     /** How far behind the newest buffered media the picture is (s); 0 when unknown. */
     function behindLive(video) {
@@ -188,24 +112,29 @@
             bindControls(adapter);
             syncMeta();
             syncState();
-            if (!tickTimer) { tickAt = wall(); tickTimer = setTimeout(tick, TICK_MS); }
+            follower = {
+                onHide: () => { safe(adapter.onHide); syncState(); },
+                onShow: (away, why) => { safe(adapter.onShow, away, why); syncState(); },
+                onWake: adapter.onWake ? (away, why) => adapter.onWake(away, why) : null,
+                onNetwork: () => safe(adapter.onNetwork),
+            };
+            W().attach(follower);
             return () => this.detach(adapter);
         },
         detach(adapter) {
             if (!adapter || current !== adapter) return;
             if (adapter.media) { adapter.media.removeEventListener('play', onMediaState); adapter.media.removeEventListener('pause', onMediaState); }
             current = null;
-            if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+            W().detach(follower);
+            follower = null;
             unbindControls();
         },
         /** What the phone shows: { title, artist, artwork: [{ src, sizes, type }] }. */
         setMeta(m) { meta = m || null; syncMeta(); },
         get current() { return current; },
-        get hidden() { return !!hiddenAt; },
-        /** How long the page has been hidden (ms), 0 when in front. */
-        hiddenFor() { return hiddenAt ? Math.round(now() - hiddenAt) : 0; },
-        guardSocket,
-        wakeAction,
+        get hidden() { return W().hidden; },
+        guardSocket: (ws, connectMs) => W().guardSocket(ws, connectMs),
+        wakeAction: (f) => W().wakeAction(f),
         behindLive,
         catchUp,
     };
