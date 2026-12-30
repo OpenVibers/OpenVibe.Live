@@ -7,39 +7,26 @@
  *   - the buttons sit flat in one glass pill, raised targets (36 px mouse, 40 px to a finger), accent hover;
  *   - the resize corner is a clean rounded bracket (no striped gradient), quiet at rest.
  * Measured at 390 + 1280, dark (default Vibe tokens) and light (daylight tokens as theme-loader applies
- * them), docked in the player. Skips (exit 0) without Playwright/Chrome unless OV_REQUIRE_BROWSER=1.
+ * them), docked in the player. Real Chrome over openvibe-shared/browser-harness: skipped (exit 0) without Chrome or with
+ * OV_SKIP_BROWSER=1; OV_REQUIRE_BROWSER=1 makes a missing Chrome an error.
  */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
-
-function findPlaywright() {
-    for (const where of [process.env.PLAYWRIGHT_PATH, process.env.PLAYWRIGHT_MODULE, 'playwright', 'playwright-core', '/home/workstation/openvibe/work/OpenVibe.Games/node_modules/playwright']) {
-        if (!where) continue;
-        try { return require(where); } catch { /* next */ }
-    }
-    return null;
-}
-const playwright = findPlaywright();
-const chrome = process.env.CHROME_BIN || '/usr/bin/google-chrome';
+const h = require('openvibe-shared/browser-harness');
+const c = require('./helpers/chrome');
+const { afterPaint } = require('./helpers/chrome-ready');
+c.needChrome('stream-pip-style-chrome');
 const root = path.join(__dirname, '..');
-if (!playwright || !fs.existsSync(chrome)) {
-    const why = !playwright ? 'no Playwright' : 'no Chrome';
-    if (process.env.OV_REQUIRE_BROWSER === '1' || process.env.OV_REQUIRE_CHROME === '1') {
-        process.stderr.write(`stream-pip-style-chrome: FAIL (not skipped): ${why}\n`);
-        process.exit(1);
-    }
-    console.log(`stream-pip-style-chrome: skipped (${why}; set PLAYWRIGHT_PATH / CHROME_BIN)`);
-    process.exit(0);
-}
 
 const builtin = require(path.join(root, 'node_modules/openvibe-shared/builtin-themes.js'));
 const themeVars = (slug) => {
     const t = builtin.BUILTIN_THEMES.find((x) => x.slug === slug);
     return { ...t.variables, ...builtin.deriveTokens(t.variables) };
 };
-const hexRgb = (h) => { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+const hexRgb = (hex) => { const n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
 
 const pipJs = fs.readFileSync(path.join(root, 'public/js/stream-pip.js'), 'utf8');
 const pipCss = fs.readFileSync(path.join(root, 'public/css/features/pip.css'), 'utf8');
@@ -67,31 +54,46 @@ window.fetch = async () => ({ ok: true, json: async () => ({ pips: [{ source_msi
 <script>${pipJs}</script>`;
 
 const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(page); });
+const MOVING = ['.ov-pip', '.ov-pip *'];   // the PiP and its parts: their finite animations and transitions
+const PIP = { id: 555, managed_stream_id: 111, pip_overlays: [{ source_msid: 222, title: 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] };
+
+/**
+ * A fresh tab at width x 800 in its own context: a phone (mobile, touch) under 700 px as the harness opens it, a finger
+ * on a wide one when touch is asked, the colour scheme given; the page is the fixture with query, and the PiP is
+ * attached and drawn. The touch half must really be touch (pointer: coarse chooses the 40 px targets).
+ */
+async function openPip(browser, { width, theme = 'dark', touch, query = '' }) {
+    const ctx = await browser.newContext();
+    const pg = await h.openPage(browser, ctx, { width, height: 800 });
+    if (touch && width >= 700) await pg.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    await pg.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
+    // The entrance and the bar's fade play ten times as fast: the end state measured is the same, sooner.
+    await pg.send('Animation.enable');
+    await pg.send('Animation.setPlaybackRate', { playbackRate: 10 });
+    await pg.goto(`http://127.0.0.1:${server.address().port}/${query}`, { quietMs: 100, minMs: 50 });
+    assert.strictEqual(pg.state.doc && pg.state.doc.status, 200, 'the fixture page answered');
+    assert.strictEqual(await pg.evaluate("matchMedia('(pointer: coarse)').matches"), !!touch, `${width}px: pointer is ${touch ? 'coarse (a finger)' : 'fine (a mouse)'}`);
+    await c.run(pg, async (pip) => { await window.streamPip.attach(pip); }, PIP);
+    await c.until(pg, "!!document.querySelector('.ov-pip')", { timeout: 8000, why: 'the PiP is drawn' });
+    return { pg, ctx };
+}
 
 async function measure(browser, { width, theme, touch, query = '', state = null }) {
     const slug = theme === 'light' ? 'daylight' : 'vibe';
     const vars = themeVars(slug);
-    const ctx = await browser.newContext({
-        viewport: { width, height: 800 },
-        hasTouch: !!touch, isMobile: !!touch,
-        colorScheme: theme,
-    });
-    const pg = await ctx.newPage();
-    const errors = [];
-    pg.on('pageerror', (e) => errors.push(e.message));
-    await pg.goto(`http://127.0.0.1:${server.address().port}/${query}`);
-    await pg.evaluate((v) => {
+    const { pg, ctx } = await openPip(browser, { width, theme, touch, query });
+    await c.run(pg, ([v, mode]) => {
         const root_ = document.documentElement;
         for (const [k, val] of Object.entries(v)) root_.style.setProperty(k, val);
-        root_.setAttribute('data-theme-mode', '${theme}');
-    }, vars);
-    await pg.evaluate(async () => {
-        await window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [{ source_msid: 222, title: 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] });
-    });
-    await pg.waitForFunction(() => !!document.querySelector('.ov-pip'), null, { timeout: 8000 });
-    if (state) await pg.evaluate((s) => { document.querySelector('.ov-pip').dataset.state = s; }, state);
-    await pg.hover('.ov-pip').catch(() => {});
-    const m = await pg.evaluate(() => {
+        root_.setAttribute('data-theme-mode', mode);
+    }, [vars, theme]);
+    if (state) await c.run(pg, (s) => { document.querySelector('.ov-pip').dataset.state = s; }, state);
+    // Measured at rest: the entrance scale has ended before the mouse comes (as Playwright's hover waited for a still
+    // element), and the bar's hover transition has ended after it.
+    await afterPaint(pg, MOVING);
+    await c.hover(pg, '.ov-pip');
+    await afterPaint(pg, MOVING);
+    const m = await c.run(pg, () => {
         const el = document.querySelector('.ov-pip');
         const cs = getComputedStyle(el);
         const title = el.querySelector('.ov-pip-title');
@@ -128,9 +130,10 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
             errors: [],
         };
     });
-    m.errors = errors;
-    await pg.screenshot({ path: `/tmp/m7-pip-style-${theme}-${width}${touch ? '-touch' : ''}.png` });
-    await ctx.close();
+    m.errors = c.thrown(pg);
+    await c.screenshot(pg, path.join(os.tmpdir(), `m7-pip-style-${theme}-${width}${touch ? '-touch' : ''}.png`));
+    await pg.close();
+    await ctx.dispose();
     return { m, vars };
 }
 
@@ -142,52 +145,51 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
  * (content 48x55, 57/62 high above 140 wide) always keeps Mute.
  */
 async function sweep(browser, { touch, sizes }) {
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: !!touch, isMobile: false });
-    const pg = await ctx.newPage();
-    const errors = [];
-    pg.on('pageerror', (e) => errors.push(e.message));
-    await pg.goto(`http://127.0.0.1:${server.address().port}/?w=300&h=169`);
-    await pg.evaluate(async () => {
-        await window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [{ source_msid: 222, title: 'Cam2', username: 'alex', slug: null, stream_id: 900, live: true, protocol: 'rtmp', defaults: { x: .7, y: .7, w: .25 }, muted: true }] });
-    });
-    await pg.waitForFunction(() => !!document.querySelector('.ov-pip'), null, { timeout: 8000 });
+    const { pg, ctx } = await openPip(browser, { width: 1280, touch, query: '?w=300&h=169' });
     const bad = [];
-    for (const [w, h] of sizes) {
-        const m = await pg.evaluate(([bw, bh]) => {
-            const el = document.querySelector('.ov-pip');
-            el.style.animation = 'none';   // the entrance scale would shrink the rect being measured
-            el.style.width = `${bw}px`; el.style.height = `${bh}px`; el.style.top = '30px'; el.style.left = '40px';
-            const pr = el.getBoundingClientRect();
-            document.querySelector('.ov-pip-bar').style.opacity = '1';
-            document.querySelector('.ov-pip-bar').style.pointerEvents = 'auto';
-            return {
-                pip: [Math.round(pr.left), Math.round(pr.top), Math.round(pr.right), Math.round(pr.bottom)],
-                buttons: [...el.querySelectorAll('.ov-pip-actions button')].filter((b) => b.getClientRects().length > 0).map((b) => {   // drawn: not itself or its pill display:none
-                    const r = b.getBoundingClientRect();
-                    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-                    return { act: b.dataset.act, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height),
-                        inside: r.left >= pr.left - 1 && r.right <= pr.right + 1 && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1,
-                        hit: !!hit && (hit === b || b.contains(hit)) };
-                }),
-            };
-        }, [w, h]);
-        const label = `${touch ? 'touch' : 'mouse'} pip ${w}x${h}`;
+    await afterPaint(pg, MOVING);   // the bar has come up: each size below is laid out and read in the same task
+    // Every size in one call: setting the size and reading the boxes forces the layout (container queries included)
+    // for that size, as one call a size did, without thousands of round trips.
+    const all = await c.run(pg, (list) => list.map(([bw, bh]) => {
+        const el = document.querySelector('.ov-pip');
+        el.style.animation = 'none';   // the entrance scale would shrink the rect being measured
+        el.style.width = `${bw}px`; el.style.height = `${bh}px`; el.style.top = '30px'; el.style.left = '40px';
+        const pr = el.getBoundingClientRect();
+        document.querySelector('.ov-pip-bar').style.opacity = '1';
+        document.querySelector('.ov-pip-bar').style.pointerEvents = 'auto';
+        return {
+            pip: [Math.round(pr.left), Math.round(pr.top), Math.round(pr.right), Math.round(pr.bottom)],
+            buttons: [...el.querySelectorAll('.ov-pip-actions button')].filter((b) => b.getClientRects().length > 0).map((b) => {   // drawn: not itself or its pill display:none
+                const r = b.getBoundingClientRect();
+                const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                return { act: b.dataset.act, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height),
+                    inside: r.left >= pr.left - 1 && r.right <= pr.right + 1 && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1,
+                    hit: !!hit && (hit === b || b.contains(hit)) };
+            }),
+        };
+    }), sizes);
+    assert.strictEqual(all.length, sizes.length, 'every size was measured');
+    for (const [i, [w, ht]] of sizes.entries()) {
+        const m = all[i];
+        const label = `${touch ? 'touch' : 'mouse'} pip ${w}x${ht}`;
         for (const b of m.buttons) {
             if (!b.inside) bad.push(`${label}: ${b.act} not inside the box (x=${b.x} y=${b.y} ${b.w}x${b.h}, pip=${m.pip})`);
             else if (!b.hit) bad.push(`${label}: ${b.act} does not answer a tap at its centre (x=${b.x} y=${b.y}, pip=${m.pip})`);
             else if (b.w < 30) bad.push(`${label}: ${b.act} is only ${b.w}px wide`);
         }
         const needH = w - 2 >= 141 ? (touch ? 62 : 57) : 55;   // under it the 36/40 px buttons would sit under the resize corner (bounds as in pip.css)
-        if (w - 2 >= 48 && h - 2 >= needH && !m.buttons.some((b) => b.act === 'mute')) bad.push(`${label}: Mute is gone though a target fits`);
+        if (w - 2 >= 48 && ht - 2 >= needH && !m.buttons.some((b) => b.act === 'mute')) bad.push(`${label}: Mute is gone though a target fits`);
     }
-    await ctx.close();
+    const errors = c.thrown(pg);
+    await pg.close();
+    await ctx.dispose();
     assert.deepStrictEqual(errors, [], 'sweep: no page errors');
     assert.deepStrictEqual(bad.slice(0, 12), [], `${bad.length} of ${sizes.length} sizes put a control out of the box or out of reach`);
 }
 
 (async () => {
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    const browser = await playwright.chromium.launch({ executablePath: chrome, args: ['--no-sandbox'] });
+    const browser = await c.start();
     try {
         for (const theme of ['dark', 'light']) {
             for (const width of [390, 1280]) {

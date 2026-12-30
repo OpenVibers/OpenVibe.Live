@@ -267,6 +267,9 @@ const inPage = [setup, rewind, stage, vertical, measure, preview, tabbed].map((f
                 if (state === 'rewound') await p.evaluate('document.querySelector(".vc-volume-group").classList.remove("is-popped"); window.__rewind()');
                 if (state === 'vertical') {
                     await p.evaluate('window.__vertical(true)');
+                    // The box eases to the portrait shape (aspect-ratio 0.45 s, max-height 0.3 s): what is below it is
+                    // read once those transitions are over, or a loaded runner reads it halfway (CI on #2158: 712 → 824).
+                    await p.evaluate('Promise.all(document.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished.catch(() => {}))).then(() => true)');
                     before = (await p.evaluate('window.__measure([])')).below;
                 }
                 if (state === 'fullscreen') {
