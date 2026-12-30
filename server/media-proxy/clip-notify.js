@@ -51,10 +51,25 @@ function _stillShown(clipId, streamId) {
     };
 }
 
+/** Media's answer for a clip it does not have (OpenVibe.Media server/vod/clips-routes.js _getClipScoped): 404 'Clip not found'. */
+function _clipGone(err) {
+    return !!err && err.name === 'MediaApiError' && err.status === 404 && !!err.body && err.body.error === 'Clip not found';
+}
+
 async function _sendOne(clipId) {
     let clip = null;
-    try { clip = await media.getClip(clipId); } catch { /* Media hiccup — retry next sweep */ }
-    if (!clip) return; // keep pending; a deleted clip 404s forever → mark below
+    try { clip = await media.getClip(clipId); } catch (err) {
+        // Deleted outside Live (openvibe.video, Media's own tools) during the grace: Media sends no delete event, so the
+        // clip is marked said and Live's rows about it go, as the AI backfill does on a 404. Only Media's own answer for
+        // a missing clip counts: any other 404 (its tenant lookup failing says 'Unknown app' for every clip) and any
+        // other failure keep the clip, asked again next sweep.
+        if (_clipGone(err)) {
+            try { await db.markClipNotifiedState(clipId); } catch { /* the drop below takes the row too */ }
+            await require('./purge').afterDelete('clip', clipId).catch(() => {});
+        }
+        return;
+    }
+    if (!clip) return; // keep pending; asked again next sweep
 
     const streamId = clip.stream_id || null;
     if (streamId) {

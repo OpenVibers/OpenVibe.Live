@@ -83,7 +83,10 @@ function page(overflowX, { mouse = false } = {}) {
         assert.strictEqual(io.opts.root, rail.grid, 'watched against the rail itself, not the page');
         assert.match(io.opts.rootMargin, /^0px \d+% 0px 0px$/, 'a little ahead of the reader');
         assert.strictEqual(io.el, skel[0]);
+        const pulsing = () => [...skel].filter((s) => s.classList.contains('is-loading')).length;
+        assert.strictEqual(pulsing(), 0, 'waiting placeholders stand still');
         io.fire();
+        assert.strictEqual(pulsing(), skel.length, 'they pulse once their cards are on the way');
         io.fire();   // a second sighting while the first batch loads asks for nothing more
         assert.deepStrictEqual(calls.map((c) => c.more), [Number(batch[1])], 'one batch at a time');
         await Promise.resolve(); await Promise.resolve();
@@ -148,6 +151,11 @@ function page(overflowX, { mouse = false } = {}) {
     assert.ok(/const rail = typeof cs\.getPropertyValue === 'function' \? parseInt\(cs\.getPropertyValue\('--rail-n'\), 10\) : 0;\s*if \(rail > 0\) return Math\.max\(1, Math\.min\(max, rail\)\);/.test(density), 'the per-row control counts a rail\'s cards in view, not its implicit columns');
     assert.match(css, /#home-catchup \.stream-grid > \.home-rail-tail, #home-catchup \.home-pastes-list > \.home-rail-tail \{ display: flex; \}/);
     assert.doesNotMatch(css, /\.home-rail-skel \{ animation: none/, 'the placeholder shimmers under Calm too (slower, by the loader)');
+    // Endless pulses in parts of the page nobody has reached had it restyled 60 times a second for as long as it was open: the pulse
+    // belongs to loading, on every rule that uses it.
+    const pulses = [...css.matchAll(/([^{}]*)\{[^{}]*animation:\s*homeRailPulse[^{}]*\}/g)].map((m) => m[1].trim().split('\n').pop());
+    assert.ok(pulses.length >= 1, 'the pulse is still there');
+    for (const sel of pulses) for (const one of sel.split(',')) assert.match(one, /\.is-loading\s*$/, `${one.trim()} pulses only while loading`);
     assert.match(css, /#home-catchup \.stream-grid\[data-ovd-cols\], #home-catchup \.home-pastes-list\[data-ovd-cols\] \{ grid-template-columns: none !important; \}/);
     // Recent Pastes rides the same rail (on a phone it was two cards a row with "Load 2 more", 2026-11-02).
     assert.match(css, /#home-catchup \.stream-grid, #home-catchup \.home-pastes-list \{\n\s+display: grid; grid-auto-flow: column;/);

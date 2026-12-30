@@ -1438,10 +1438,12 @@ async function markClipNotifiedState(clipId) {
     await _ensureClipAiState(clipId);
     return await run('UPDATE clip_ai_state SET clip_notified = 1, clip_notify_at = NULL WHERE clip_id = ?', [clipId]);
 }
+// The latest due first: a clip that keeps waiting (its stream's read fails, its cut is not in yet) is not moved on, so
+// its time stays old, and twenty of those never keep a clip that just came due from being said.
 async function getDueClipNotifies(limit = 20) {
     return await all(`SELECT clip_id FROM clip_ai_state
         WHERE COALESCE(clip_notified,0) = 0 AND clip_notify_at IS NOT NULL AND clip_notify_at <= ov_now()
-        LIMIT ?`, [limit]);
+        ORDER BY clip_notify_at DESC, clip_id DESC LIMIT ?`, [limit]);
 }
 
 async function getVodAiState(vodId) {
