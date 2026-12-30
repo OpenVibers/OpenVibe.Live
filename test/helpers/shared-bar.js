@@ -11,7 +11,9 @@
  *                    null for anything else
  *   inPage           in-page helpers: window.__sharedUp(timeoutMs) turns the switch on and waits for the shared bar
  *                    (true once it is drawn), window.__sbar() reads it ({ start, end, ranges, now, left, width, top, y,
- *                    box }; null while it is not up)
+ *                    box }; null while it is not up), window.__emptyBoxes() how many painted frames since the bar came up
+ *                    showed the preview with a picture box and no picture in it (none ever: emptyPicture 'time', and a
+ *                    picture only once it has loaded)
  *   settled(p)       waits until the shared bar stops moving (the row lays itself out over a few frames, and again when
  *                    rewinding wakes Go live) and hands it back
  *   xAt(b, ms)       the x of a moment on the bar's clock
@@ -42,7 +44,18 @@ async function sharedUp(timeoutMs) {
     const box = document.getElementById('video-container');
     const end = Date.now() + (timeoutMs || 8000);
     while (Date.now() < end) {
-        if (box.classList.contains('ov-shared-bar') && document.querySelector('#video-overlay .ovtl-track')) return true;
+        if (box.classList.contains('ov-shared-bar') && document.querySelector('#video-overlay .ovtl-track')) {
+            // Every painted frame from here: an open preview whose picture box shows with nothing in it is counted.
+            if (window.__emptyBoxCount != null) return true;
+            window.__emptyBoxCount = 0;
+            const look = () => {
+                const prev = document.querySelector('#video-overlay .ovtl-preview.is-show'), th = prev && prev.querySelector('.ovtl-thumb');
+                if (th && getComputedStyle(th).display !== 'none' && !/url\(/.test(th.style.backgroundImage)) window.__emptyBoxCount++;
+                requestAnimationFrame(look);
+            };
+            requestAnimationFrame(look);
+            return true;
+        }
         await new Promise((ok) => setTimeout(ok, 50));
     }
     return false;
@@ -58,7 +71,9 @@ function sbar() {
         left: r.left, width: r.width, top: r.top, y: r.top + r.height / 2, box: { left: box.left, right: box.right, top: box.top, bottom: box.bottom } };
 }
 
-const inPage = [sharedUp, sbar].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
+function emptyBoxes() { return window.__emptyBoxCount || 0; }
+
+const inPage = [sharedUp, sbar, emptyBoxes].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
 
 async function settled(p, timeoutMs = 5000) {
     const end = Date.now() + timeoutMs;
