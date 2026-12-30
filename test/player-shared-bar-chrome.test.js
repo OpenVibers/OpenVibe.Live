@@ -12,6 +12,8 @@
  *   link       "Copy link to this moment" copies Live's ?t=<ISO> link on the verified clock; without it, it is off and
  *              copies nothing
  *   live       Go live is Live's jumpToLive, never a seek to the recording's end
+ *   late       a press past what the recording is known to have waits for its playlist; Go live, Live's own LIVE, ← or a
+ *              new session meanwhile is newer, and the press's late answer seeks nowhere
  *   reconnect  a new part while rewound: the bar takes it, and the viewer's place stays
  *   no rewind  without a recording the shared bar steps out; a JSMpeg canvas keeps Live's row and bar
  *
@@ -76,6 +78,15 @@ function setup(start) {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve(); } } });
     window.OV_LIVE_SHARED_PLAYER = true;
     setupVideoControls();
+    window.__session(start);
+    window._dvrMarkerRows = () => [{ streamSec: 900, label: 'Big play', kind: 'highlight' }];
+    window.__jumpToLive = jumpToLive;   // the real one, for the late answers
+    switchToDVR = (t, part) => { window.__calls.push(['part', part ? part.vodId : 8, Math.round(t)]); dvrState.isLive = false; dvrState.playingPart = part; window.__ct = t; };
+    jumpToLive = () => { window.__calls.push(['live']); dvrState.isLive = true; dvrState.playingPart = null; };
+    showDVRControls();
+}
+/** The stream's rewind: a session of its own (setup's, and again after destroyDVR). */
+function session(start) {
     Object.assign(dvrState, {
         active: true, isLive: true, seekable: true, duration: 1200, vodId: 8, vodFile: '/v/8.mp4', hlsUrl: null,
         earlier: [{ vodId: 7, at: 0, end: 500, src: '/v/7.mp4' }], activeAt: 600, playingPart: null,
@@ -83,10 +94,6 @@ function setup(start) {
         frames: { status: 'ready', max_distance_ms: 60000, recent: [], sheets: [{ url: '/frames/rec.svg', from_ms: 0, to_ms: 1200000, cols: 10, rows: 10, tile_w: 160, tile_h: 90,
             tiles: Array.from({ length: 100 }, (_, i) => ({ index: i, at_ms: i * 12000 })) }] },
     });
-    window._dvrMarkerRows = () => [{ streamSec: 900, label: 'Big play', kind: 'highlight' }];
-    switchToDVR = (t, part) => { window.__calls.push(['part', part ? part.vodId : 8, Math.round(t)]); dvrState.isLive = false; dvrState.playingPart = part; window.__ct = t; };
-    jumpToLive = () => { window.__calls.push(['live']); dvrState.isLive = true; dvrState.playingPart = null; };
-    showDVRControls();
 }
 /** The bar as the shared timeline has it, and where its track is. */
 function bar() {
@@ -97,7 +104,7 @@ function bar() {
     return { start: seg.start, end: seg.end, ranges: seg.ranges.map((x) => [x.from, x.to]), now: +track.getAttribute('aria-valuenow'), left: r.left, width: r.width, y: r.top + r.height / 2,
         up: document.getElementById('video-container').classList.contains('ov-shared-bar') };
 }
-const inPage = [setup, bar].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
+const inPage = [setup, session, bar].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-shared-bar-'));
@@ -150,12 +157,14 @@ const inPage = [setup, bar].map((f) => `window.__${f.name} = ${f.toString()};`).
             // again (Go live wakes, the track moves down): it is hovered where it settled.
             await settle();
             await mouse('mouseMoved', x(1344), b.y);
-            await h.eventually(async () => assert.ok(/rec\.svg/.test(await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").style.backgroundImage')), `${W}: a hover picture over the recording`), { timeout: 3000, every: 50 });
-            // 1344 s on the stream is 744 s into the recording: tile 62 of the sheet (column 2, row 6), give or take the
-            // one tile a pixel of the pointer is worth. Waited for: the picture of the press before may still be up.
+            // The timeline paints the hover picture on the next frame, and until then the thumb still holds the picture
+            // of the last press (x(1500): tile 75), so the tile is read once the frame has painted it.
             await h.eventually(async () => {
+                assert.ok(/rec\.svg/.test(await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").style.backgroundImage')), `${W}: a hover picture over the recording`);
                 const pic = await p.evaluate('(() => { const t = document.querySelector("#video-overlay .ovtl-thumb"); return [t.style.backgroundPositionX, t.style.backgroundPositionY]; })()');
                 const scale = await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").clientWidth / 160');
+                // 1344 s on the stream is 744 s into the recording: tile 62 of the sheet (column 2, row 6), give or take the
+                // one tile a pixel of the pointer is worth.
                 const [col, row] = pic.map((v) => Math.round(-parseFloat(v) / scale)), tile = (row / 90) * 10 + col / 160;
                 assert.ok(Math.abs(tile - 62) <= 1, `${W}: the picture of that moment in the recording (tile ${tile}: ${pic})`);
             }, { timeout: 3000, every: 50 });
@@ -178,6 +187,41 @@ const inPage = [setup, bar].map((f) => `window.__${f.name} = ${f.toString()};`).
             await p.evaluate(`document.querySelector("#video-overlay .ovtl-share").disabled = false; document.querySelector("#video-overlay .ovtl-share").click(); dvrState.streamStartTime = ${START}`);
             await sleep(200);
             assert.deepStrictEqual(await p.evaluate('window.__copied'), [], `${W}: and copies no moment it cannot vouch for`);
+
+            // late: the recording's playlist is slow (held here until let go), and the recording is 200 s short of live, so a
+            // press at the bar's end asks it before deciding where that is. Whatever the viewer does meanwhile is newer.
+            await p.evaluate(`window.__held = []; window.__probe = _probeDvrPlaylist; _probeDvrPlaylist = () => new Promise((ok) => window.__held.push(ok));
+                window.__stub = jumpToLive; jumpToLive = () => { window.__calls.push(['live']); window.__jumpToLive(); };
+                Object.assign(dvrState, { hlsUrl: '/v/8.m3u8', recorded: 1000, dvrHls: null, dvrSrc: null })`);
+            const late = async (what, act, landed) => {
+                await calls();
+                await press(b.left + b.width - 1, b.y);
+                await h.eventually(async () => assert.strictEqual(await p.evaluate('window.__held.length'), 1, `${W}: a press at the bar's end waits for the recording's playlist`), { timeout: 3000, every: 50 });
+                assert.deepStrictEqual(await calls(), [], `${W}: and has not seeked yet`);
+                await act();
+                landed(await calls());
+                // The playlist answers; the press's wait is over on the next turns.
+                await p.evaluate('(async () => { window.__held.splice(0).forEach((ok) => ok()); for (let i = 0; i < 10; i++) await null; })()');
+                assert.deepStrictEqual(await calls(), [], `${W}: ${what} while the press waited: its late answer seeks nowhere`);
+            };
+            const goLive = '!document.querySelector("#video-overlay .is-golive").disabled';
+            await late('Go live', async () => {
+                await h.eventually(async () => assert.ok(await p.evaluate(goLive), `${W}: the press left live on the bar`), { timeout: 3000, every: 50 });
+                await p.evaluate('document.querySelector("#video-overlay .is-golive").click()');
+            }, (c) => assert.deepStrictEqual(c, [['live']], `${W}: Go live goes live`));
+            assert.strictEqual(await p.evaluate('dvrState.isLive'), true, `${W}: and stays live`);
+            await late('Live\'s own LIVE', () => p.evaluate('document.getElementById("dvr-live-btn").click()'),
+                (c) => assert.deepStrictEqual(c, [['live']], `${W}: Live's own LIVE goes live`));
+            await late('←', async () => {
+                await p.evaluate('document.querySelector("#video-overlay .ovtl-track").focus()');
+                await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
+                await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
+            }, (c) => assert.ok(c.length === 1 && c[0][0] === 'part', `${W}: ← rewinds (${JSON.stringify(c)})`));
+            // A new session (the stream ended, or another one): its first seek is not the old one's, even as the session's first.
+            await p.evaluate('dvrState.isLive = true; dvrState.playingPart = null; dvrState.seekSeq = 0');
+            await late('a new session', () => p.evaluate(`destroyDVR(); window.__session(${START}); showDVRControls(); _dvrSeekStream(() => 250)`),
+                (c) => assert.deepStrictEqual(c, [['part', 7, 250]], `${W}: the new session's press lands`));
+            await p.evaluate('_probeDvrPlaylist = window.__probe; jumpToLive = window.__stub; dvrState.isLive = true; dvrState.playingPart = null; window.__ct = 0');
 
             // reconnect: rewound in the earlier part, the broadcaster comes back as a new part; the place stays.
             await p.evaluate('dvrState.isLive = false; dvrState.playingPart = dvrState.earlier[0]; window.__ct = 100');
