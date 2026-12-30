@@ -38,8 +38,10 @@ function _spSharedRowOn() {
             const api = sp.player.part('player');
             if (sp.gone || !api) return sp.gone || _spSharedRowOff();
             api.slot.classList.add('video-controls');   // Live's own buttons keep their look and their phone rules
-            const presses = _spSharedPresses(api.root, video, box), tick = setInterval(() => _spBarTick(sp, box), 1000);
-            sp.off = () => { clearInterval(tick); presses(); };
+            // Once a second, and at once when the controls wake (a pointer, a touch, a key): never a place a second old.
+            const presses = _spSharedPresses(api.root, video, box), tick = setInterval(() => _spBarTick(sp, box), 1000), wake = () => _spBarTick(sp, box);
+            window.addEventListener('ov-player-bar-wake', wake);
+            sp.off = () => { clearInterval(tick); window.removeEventListener('ov-player-bar-wake', wake); presses(); };
             box.classList.add('ov-shared-row');
             _spBarTick(sp, box);
         });
@@ -114,9 +116,10 @@ function _spZero(sp) {
 }
 
 /** Live's rewind as the shared bar's timeline: its parts, the recording, the live edge and the highlights. Kept while it
- * reads the same to the second, so the bar is drawn again only when something on it moved. Null: nothing to rewind. */
+ * reads the same to the second, so the bar is drawn again only when something on it moved. Null: nothing to rewind (and
+ * nothing kept: the same timeline after it is a new one, so the bar comes back). */
 function _spTimeline(sp) {
-    if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) return (sp.tl = null);
+    if (!dvrState.active || !(dvrState.seekable || dvrState.earlier.length)) { sp.key = ''; return (sp.tl = null); }
     const m = _dvrModel(), zero = _spZero(sp), ms = (s) => Math.round(zero + s * 1000), whole = (s) => Math.floor((zero + s * 1000) / 1000) * 1000;
     const ranges = m.parts.map((p) => ({ from: ms(p.at), to: ms(p.end), source: 'earlier' }));
     const end = m.streamSec(_dvrLandable(m));   // the recording's end, or live when it is that close
@@ -150,13 +153,18 @@ function _spBar(sp, video) {
             _spTakeover();
             _dvrSeekStream(() => (at - _spZero(sp)) / 1000).catch(() => {});
         },
-        // Hover pictures: the recording part's own (Live's frames answer), from where that part starts on the bar.
-        framesAt(at) {
-            const zero = _spZero(sp) + (dvrState.activeAt != null ? dvrState.activeAt : _dvrModel().start) * 1000;
-            return dvrState.frames && at >= zero ? { frames: dvrState.frames, offset: zero } : null;
+        // Hover pictures: Live's own resolver for the recording part (_dvrFramesCell, as Live's bar), from where that part
+        // starts: never a still from across a gap in it, the newest still at the live end, the 640 px still while paused,
+        // and never a picture that failed to load (the time alone). Over an earlier part: the time alone.
+        thumbAt(at) {
+            const ms = at - _spZero(sp) - (dvrState.activeAt != null ? dvrState.activeAt : _dvrModel().start) * 1000;
+            if (!dvrState.frames || !(ms >= 0)) return null;
+            _dvrPreloadFrames(ms);
+            const cell = _dvrFramesCell(ms, video.paused);
+            return cell && _dvrFrameImage(cell.url) !== 'failed' ? cell : null;
         },
-        // The moment link is Live's: the moment the picture shows, on the verified clock only (else it says why).
-        shareUrl: (at) => OVDvrTime.momentLink(location.href, at) || location.href,
+        // The moment link is Live's: the moment the picture shows, on the verified clock only (else none at all).
+        shareUrl: (at) => (_spClockSure() && OVDvrTime.momentLink(location.href, at)) || '',
         onShare() {
             const words = document.querySelector('#video-overlay .ovtl-share .ovtl-btn-t');
             _dvrShareMoment(null).then((link) => {
@@ -178,9 +186,14 @@ function _spBarTick(sp, box) {
     if (box.classList.contains('ov-shared-bar') !== up) box.classList.toggle('ov-shared-bar', up);
     if (!up || !seen) return;
     part.setPosition(_spPlayhead(sp, document.getElementById('video-element')));
-    const share = box.querySelector('#video-overlay .ovtl-share'), sure = Number(dvrState.streamStartTime) > 0 && dvrState.serverNow != null;
+    const share = box.querySelector('#video-overlay .ovtl-share'), sure = _spClockSure();
     if (share && share.disabled === sure) {
         share.disabled = !sure;
         share.title = sure ? 'Copy link to this moment' : 'Moment link unavailable: the stream clock is not verified yet.';
     }
+}
+
+/** The server has said when the stream started and where live is: a moment on the bar is a moment a link may name. */
+function _spClockSure() {
+    return Number(dvrState.streamStartTime) > 0 && dvrState.serverNow != null;
 }

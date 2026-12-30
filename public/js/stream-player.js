@@ -3286,8 +3286,10 @@ async function pollDVR(streamId) {
                     dvrState.framesRetry = null;
                     dvrState.framesReadAt = 0;
                     if (framesUrl) _loadDvrFrames();
-                } else if (framesUrl && !dvrState.framesRetry && Date.now() - dvrState.framesReadAt >= 19000) {
-                    _loadDvrFrames();   // refresh the same snapshot on the existing 20 s DVR poll
+                } else if (framesUrl && _dvrFramesRetrySpent() && Date.now() - dvrState.framesReadAt >= 19000) {
+                    // Refresh the same snapshot on the existing 20 s DVR poll, and so ask again after the retries ran out:
+                    // an answer with no pictures yet (pending) is never kept for the whole visit.
+                    _loadDvrFrames();
                 }
                 if (typeof _updateDvrMarkerFeed === 'function') _updateDvrMarkerFeed(_dvrMarkerFeedFromInfo(info));
             } catch {
@@ -3991,6 +3993,12 @@ function _scheduleDvrFramesRetry(url) {
     if (cur.n >= _DVR_FRAMES_BACKOFF.length) return;
     const delay = _DVR_FRAMES_BACKOFF[cur.n++];
     setTimeout(() => { if (dvrState.framesUrl === url) _loadDvrFrames(); }, delay);
+}
+
+/** No retry of the frames answer is waiting: none was needed, or every step of the backoff is spent. */
+function _dvrFramesRetrySpent() {
+    const r = dvrState.framesRetry;
+    return !r || r.url !== dvrState.framesUrl || r.n >= _DVR_FRAMES_BACKOFF.length;
 }
 
 async function _loadDvrFrames() {

@@ -119,12 +119,13 @@ const inPage = [setup, bar].map((f) => `window.__${f.name} = ${f.toString()};`).
             let b;
             await h.eventually(async () => { b = await p.evaluate('window.__bar()'); assert.ok(b && b.up, `${W}: the shared bar is up`); }, { timeout: 5000, every: 50 });
             // The row lays itself out on the next frames: the track is pressed where it settled.
-            await h.eventually(async () => {
+            const settle = () => h.eventually(async () => {
                 const was = JSON.stringify(b);
                 await sleep(250);
                 b = await p.evaluate('window.__bar()');
                 assert.strictEqual(JSON.stringify(b), was, `${W}: the bar settles`);
             }, { timeout: 5000, every: 50 });
+            await settle();
 
             // parts: the earlier part and the recording, on the stream's wall clock.
             assert.deepStrictEqual(b.ranges, [[S(0), S(500)], [S(600), S(1800)]], `${W}: the bar has Live's earlier part and its recording`);
@@ -145,15 +146,19 @@ const inPage = [setup, bar].map((f) => `window.__${f.name} = ${f.toString()};`).
             assert.deepStrictEqual(c, [['part', 8, 300]], `${W}: Previous moment plays Live's highlight`);
             assert.ok(await p.evaluate('[...document.querySelectorAll("#video-overlay .ovtl-track [title]")].some((n) => n.title === "Big play")'), `${W}: the highlight is a mark on the bar`);
 
-            // pictures: the recording's own, from its zero (600 s); the earlier part has none.
+            // pictures: the recording's own, from its zero (600 s); the earlier part has none. Rewound, the row is laid out
+            // again (Go live wakes, the track moves down): it is hovered where it settled.
+            await settle();
             await mouse('mouseMoved', x(1344), b.y);
             await h.eventually(async () => assert.ok(/rec\.svg/.test(await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").style.backgroundImage')), `${W}: a hover picture over the recording`), { timeout: 3000, every: 50 });
-            const pic = await p.evaluate('(() => { const t = document.querySelector("#video-overlay .ovtl-thumb"); return [t.style.backgroundPositionX, t.style.backgroundPositionY]; })()');
-            const scale = await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").clientWidth / 160');
             // 1344 s on the stream is 744 s into the recording: tile 62 of the sheet (column 2, row 6), give or take the
-            // one tile a pixel of the pointer is worth.
-            const [col, row] = pic.map((v) => Math.round(-parseFloat(v) / scale)), tile = (row / 90) * 10 + col / 160;
-            assert.ok(Math.abs(tile - 62) <= 1, `${W}: the picture of that moment in the recording (tile ${tile}: ${pic})`);
+            // one tile a pixel of the pointer is worth. Waited for: the picture of the press before may still be up.
+            await h.eventually(async () => {
+                const pic = await p.evaluate('(() => { const t = document.querySelector("#video-overlay .ovtl-thumb"); return [t.style.backgroundPositionX, t.style.backgroundPositionY]; })()');
+                const scale = await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").clientWidth / 160');
+                const [col, row] = pic.map((v) => Math.round(-parseFloat(v) / scale)), tile = (row / 90) * 10 + col / 160;
+                assert.ok(Math.abs(tile - 62) <= 1, `${W}: the picture of that moment in the recording (tile ${tile}: ${pic})`);
+            }, { timeout: 3000, every: 50 });
             await mouse('mouseMoved', x(200), b.y);
             await h.eventually(async () => assert.ok(await p.evaluate('document.querySelector("#video-overlay .ovtl-thumb").classList.contains("is-empty")'), `${W}: over the earlier part the time alone`), { timeout: 3000, every: 50 });
             await mouse('mouseMoved', 5, 5);

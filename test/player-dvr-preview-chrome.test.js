@@ -5,7 +5,12 @@
 // playing hover paints the sheet tile (loaded once per area), a hover inside an earlier recording
 // part shows the time on the quiet glyph, and leaving the bar hides the preview.
 //
-//   node test/player-dvr-preview-chrome.test.js
+// With LIVE_SHARED_PLAYER on (test/helpers/shared-bar.js) the same hovers on the shared bar (ov-timeline.js in the
+// shared row, the real channel page, stream-player.js and stream-player-shared.js), read by its own classes: the paused
+// still, the playing tile (loaded once), the time alone over the earlier part, no picture for a snapshot whose ranges
+// are confirmed empty, none from across a gap inside the recording, and leaving the bar hides it.
+//
+//   node test/player-dvr-preview-chrome.test.js      (OV_SHARED_PLAYER_MODES=off|on: one of the two)
 //   OV_TIMELINE_PATH=/path/to/ov-timeline.js node test/player-dvr-preview-chrome.test.js  (override; the pin serves it from 4.465.0)
 //
 // Skips (exit 0) where Chrome is unavailable or the pinned openvibe-shared has no ov-timeline.js yet.
@@ -15,6 +20,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
+const SB = require('./helpers/shared-bar');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('player-dvr-preview-chrome: skipped (no Chrome)');
@@ -120,10 +126,50 @@ window.__thumb = () => {
 </script>
 </body></html>`;
 
+// With the switch on: the whole channel page with the real player and the shared row, the same span and pictures.
+const START = Date.parse('2026-12-29T10:00:00Z');
+const onHtml = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Preview</title>'
+    + '<link rel="stylesheet" href="/shared/theme-loader.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/channel.css"></head><body>'
+    + '<section id="page-channel" class="page active">' + fs.readFileSync(path.join(root, 'public/fragments/channel.html'), 'utf8') + '</section>'
+    + '<script src="/shared/ov-timeline.js"></script><script src="/dvr-time.js"></script><script src="/js/stream-player.js"></script></body></html>';
+function setupOn(frames, start) {
+    document.getElementById('ch-live-area').style.display = 'block';
+    document.querySelector('.video-placeholder').style.display = 'none';
+    document.getElementById('video-container').classList.add('always-show-controls');
+    playerType = 'webrtc';
+    const c = document.createElement('canvas');
+    c.width = 320; c.height = 180;
+    c.getContext('2d').fillRect(0, 0, 320, 180);
+    const video = document.getElementById('video-element');
+    video.srcObject = c.captureStream(5);
+    window.__paused = true;
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => window.__paused });
+    window.__ct = 0;
+    Object.defineProperty(video, 'currentTime', { configurable: true, get: () => window.__ct, set: (v) => { window.__ct = v; } });
+    switchToDVR = () => {};
+    jumpToLive = () => {};
+    // Rewound in the recording (as the light page above), 1609 s into the stream, on a verified clock.
+    Object.assign(dvrState, { active: true, isLive: false, seekable: true, vodFile: '/api/vods/6026/file', hlsUrl: null, vodId: 6026,
+        duration: 900, earlier: [{ vodId: 6025, at: 28, end: 706, src: 'https://media.test/o/med_1/master.m3u8', hls: true }],
+        activeAt: 709, playingPart: null, seeking: false, frames, framesUrl: null, ranges: null, framesPreloaded: new Set(), framesImages: new Map(),
+        streamStartTime: start, serverNow: 1609, serverNowAt: Infinity, epoch: 'preview', streamId: 41, _edgeTracker: null });
+    return window.__sharedUp();
+}
+function thumbOn() {
+    const prev = document.querySelector('#video-overlay .ovtl-preview'), th = prev.querySelector('.ovtl-thumb');
+    return { bg: th.style.backgroundImage, empty: th.classList.contains('is-empty'), shown: prev.classList.contains('is-show') };
+}
+const onPage = SB.inPage + '\n' + [setupOn, thumbOn].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
+
 const hits = {};
 const server = http.createServer((req, res) => {
     const p = req.url.split('?')[0];
     hits[p] = (hits[p] || 0) + 1;
+    if (p === '/on') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(onHtml); }
+    if (p === '/js/stream-player.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(path.join(root, 'public/js/stream-player.js'))); }
+    const shared = p !== '/shared/ov-timeline.js' && SB.sharedFile(p);
+    if (shared) { res.writeHead(200, { 'content-type': p.endsWith('.css') ? 'text/css' : 'application/javascript' }); return res.end(fs.readFileSync(shared)); }
+    if (p === '/shared/ov-timeline.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(timelineJs)); }
     if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     if (p === '/channel.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/channel.css'))); }
     if (p === '/ov-timeline.js') { res.writeHead(200, { 'content-type': 'application/javascript' }); return res.end(fs.readFileSync(timelineJs)); }
@@ -138,6 +184,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ovdvrp-')) });
     try {
+      if (SB.modes().includes('off')) {
         const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 800 });
         await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
         const until = async (expr) => { const end = Date.now() + 8000; while (Date.now() < end) { const v = await p.evaluate(expr); if (v) return v; await wait(50); } return false; };
@@ -184,7 +231,55 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         t = await p.evaluate(`window.__thumb()`);
         assert.ok(t.hidden, 'leaving the bar hides the preview');
 
-        console.log('player-dvr-preview-chrome: paused still, playing tile once, earlier-part glyph, confirmed-empty short-circuit, leave hides');
+        console.log('player-dvr-preview-chrome: switch off: paused still, playing tile once, earlier-part glyph, confirmed-empty short-circuit, leave hides');
+        await p.close();
+      }
+
+        // ── The switch on: the same hovers on the shared bar ──
+        for (const width of SB.modes().includes('on') ? [1280, 390] : []) {
+            const W = `switch on, ${width}px`;
+            const p = await h.openPage(browser, await browser.newContext(), { width, height: 800 });
+            await p.goto(`http://127.0.0.1:${server.address().port}/on`, { maxMs: 8000 });
+            await p.evaluate(onPage);
+            assert.ok(await p.evaluate(`window.__setupOn(${JSON.stringify(FRAMES)}, ${START})`), `${W}: the shared bar is up`);
+            const b = await SB.settled(p);
+            const hover = (sec) => p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(SB.xAt(b, START + sec * 1000)), y: Math.round(b.y), button: 'none' });
+            const look = async (sec, ok, what) => {
+                await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(SB.xAt(b, START + (sec - 40) * 1000)), y: Math.round(b.y), button: 'none' });
+                await hover(sec);
+                let t;
+                const end = Date.now() + 4000;
+                while (Date.now() < end) { t = await p.evaluate('window.__thumbOn()'); if (ok(t)) return t; await wait(50); }
+                assert.fail(`${W}: ${what} (${JSON.stringify(t)})`);
+            };
+            // Paused, 10 s into the recording (stream 719 s): the 640 px still of that moment.
+            await look(719, (t) => t.shown && !t.empty && t.bg.includes('/frames/image?at_ms=10000'), 'the paused hover shows the 640 px still');
+            // Playing: the sheet tile at that moment, loaded once across repeated hovers.
+            await p.evaluate('window.__paused = false');
+            const before = hits['/frames/s0.webp'] || 0;
+            for (const sec of [719, 723, 719]) await look(sec, (t) => t.shown && t.bg.includes('/frames/s0.webp'), 'the playing hover paints the sheet tile');
+            assert.ok((hits['/frames/s0.webp'] || 0) <= before + 2, `${W}: the sheet loads once per area (${before} -> ${hits['/frames/s0.webp']})`);
+            // Over the earlier part (stream 128 s): no recording picture, the time alone.
+            await look(128, (t) => t.shown && t.empty && !t.bg, 'over the earlier part the time alone');
+            // A snapshot whose ranges are confirmed empty: no picture, though the index has one near.
+            await p.evaluate('dvrState.ranges = []');
+            await look(719, (t) => t.shown && t.empty && !t.bg.includes('/frames/'), 'confirmed-empty ranges show no picture');
+            // A restarted recording: a gap from 5 s to 15 s of it. A moment in the gap shows no still from across it.
+            await p.evaluate('dvrState.ranges = [{ from: 0, to: 5000 }, { from: 15000, to: 900000 }]');
+            await look(719, (t) => t.shown && t.empty && !t.bg.includes('/frames/'), 'a moment in a gap of the recording shows no picture from across it');
+            await look(711, (t) => t.shown && t.bg.includes('/frames/s0.webp'), 'a moment before the gap still has its own');
+            await p.evaluate('dvrState.ranges = null');
+            // Leaving the bar hides the preview.
+            await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5, button: 'none' });
+            const end = Date.now() + 3000;
+            let gone = false;
+            while (!gone && Date.now() < end) { gone = !(await p.evaluate('window.__thumbOn()')).shown; if (!gone) await wait(50); }
+            assert.ok(gone, `${W}: leaving the bar hides the preview`);
+            const errors = p.state.errors.filter((e) => !/favicon|404/.test(`${e.url || ''} ${e.text || ''}`)).map((e) => e.source + ': ' + e.text);
+            assert.deepStrictEqual(errors, [], `${W}: no page errors`);
+            await p.close();
+        }
+        if (SB.modes().includes('on')) console.log('player-dvr-preview-chrome: switch on: paused still, playing tile once, time alone over the earlier part, none for empty ranges or across a gap, leave hides');
     } finally {
         await browser.close().catch(() => {});
         server.close();

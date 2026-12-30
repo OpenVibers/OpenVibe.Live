@@ -70,6 +70,9 @@ const READOUT = new Set(['#dvr-time-display', '#uptime-badge', '#dvr-preview']);
 // What today's bar lacks (docs/player-controls.md, "What the walk found"): Shared's timeline has both (a named slider,
 // 44 px buttons), so with the shared bar they are demanded. Nothing else may join them.
 const TODAY = { '#dvr-progress-bar': 'name', '#dvr-share-btn': 'size' };
+// Tab: every control in the row takes the focus in turn. Live's own bar is no slider (its keys are the player's, ← and →,
+// walked below), so with the switch off it is the one control Tab passes; the shared bar is a slider and is demanded.
+const TAB_TODAY = new Set(['#dvr-progress-bar']);
 
 const files = {
     '/css/style.css': 'public/css/style.css',
@@ -128,6 +131,7 @@ function setup(live, keep, shared) {
     Object.assign(dvrState, {
         active: true, isLive: true, seekable: true, duration: live, earlier: [], activeAt: 0, playingPart: null, hlsUrl: null,
         serverNow: live, serverNowAt: Infinity, epoch: 'walk', streamId: 41, _edgeTracker: null, ranges: null, gaps: [],
+        streamStartTime: Date.now() - live * 1000,   // a verified clock: the moment link is on (and Tab reaches it)
     });
     window.__seeks = [];
     _dvrSeekBar = (t) => { window.__seeks.push(Math.round(t)); };
@@ -135,6 +139,20 @@ function setup(live, keep, shared) {
     showDVRControls();
 }
 function rewind() { dvrState.isLive = false; dvrState.playingPart = null; updateDVRUI(); }
+/** A robot's stage with a game over the picture (bot-embed.js: the layer reaches the video's bottom edge, under the bar). */
+function stage(on) {
+    document.getElementById('page-channel').classList.toggle('ch-bot-overlay', on);
+    const slot = document.getElementById('ch-bot-overlay-slot');
+    slot.hidden = !on;
+    slot.classList.toggle('is-stage-game', on);
+    slot.innerHTML = on ? '<iframe title="Robot stage" srcdoc="<p>stage</p>"></iframe>' : '';
+    document.getElementById('video-container').classList.add('always-show-controls');
+}
+/** Tab from the player until the focus leaves it: what took the focus, then which of `sels` never did. */
+function tabbed(sels) {
+    const missed = sels.filter((sel) => { const el = document.querySelector(sel); return ![...window.__focused].some((f) => f === el || el.contains(f)); });
+    return { missed, order: [...window.__focused].map((f) => f.id ? '#' + f.id : '.' + [...f.classList].join('.')) };
+}
 /** A portrait stream's stage (player-shape.js's classes), with the controls held up; and back. */
 function vertical(on) {
     document.getElementById('page-channel').classList.toggle('ch-is-live', on);
@@ -153,7 +171,7 @@ function measure(sels) {
         const cs = getComputedStyle(el);
         const shown = !!el.getClientRects().length && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
         const hit = shown && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        out.controls[sel] = { shown, inMore: !!el.closest('.ov-player-more-menu'), left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, reached: !!(hit && (hit === el || el.contains(hit) || hit.closest(sel))),
+        out.controls[sel] = { shown, disabled: !!el.disabled, inMore: !!el.closest('.ov-player-more-menu'), left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, reached: !!(hit && (hit === el || el.contains(hit) || hit.closest(sel))),
             at: hit ? `${hit.tagName.toLowerCase()}${hit.id ? '#' + hit.id : ''}${typeof hit.className === 'string' && hit.className ? '.' + hit.className.trim().split(/\s+/).join('.') : ''}` : null };
     }
     return out;
@@ -165,7 +183,7 @@ function preview(shared) {
     return { hidden: p.hidden, clock: p.querySelector('.dvr-preview-t b').textContent + ' ' + p.querySelector('.dvr-preview-t span').textContent,
         onVideo: r.left >= box.left - 1 && r.right <= box.right + 1 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 };
 }
-const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
+const inPage = [setup, rewind, stage, vertical, measure, preview, tabbed].map((f) => `window.__${f.name} = ${f.toString()};`).join('\n');
 
 (async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-controls-walk-'));
@@ -176,7 +194,7 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
     // A phone held sideways is a touch screen too (878x321, 740x300: the whole row, on the video), also with its chat open
     // beside the picture (#2118: the picture is 492 px wide at 878x321 and 414 at 740x300). There Live's own row ran 4 px
     // past the picture's edge: both rows now leave out what a narrow phone leaves out, and wrap before they run over.
-    const SIZES = [[390, 844], [878, 321], [740, 300], [1280, 900], [878, 321, 'chat'], [740, 300, 'chat']];
+    const SIZES = [[390, 844], [878, 321], [740, 300], [1280, 900], [390, 844, 'chat'], [878, 321, 'chat'], [740, 300, 'chat']];
     try {
         // The shared row is walked at 320 px too: Live's own buttons stay reachable in it, or in its More.
         for (const asked of [false, true]) for (const [width, height, chat] of asked ? [[320, 640], ...SIZES] : SIZES) {
@@ -237,8 +255,9 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
             };
 
             let before = (await p.evaluate('window.__measure([])')).below;
-            // Live, rewound, then (back at live) a vertical stage and full screen with the controls held up.
-            for (const state of ['live', 'rewound', 'vertical', 'fullscreen']) {
+            // Live, rewound, then (back at live) a robot's stage with a game over the picture, a vertical stage and full
+            // screen with the controls held up.
+            for (const state of ['live', 'rewound', 'stage', 'vertical', 'fullscreen']) {
                 const L = `${W}, ${state}`;
                 // A phone's popped volume lies over the bar for 3.5 s: gone before the rewound walk.
                 if (state === 'rewound') await p.evaluate('document.querySelector(".vc-volume-group").classList.remove("is-popped"); window.__rewind()');
@@ -256,9 +275,17 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                     await h.eventually(async () => assert.ok(await p.evaluate('document.fullscreenElement === document.getElementById("video-container")'), `${L}: the full screen control fills the screen with the player`), { timeout: 3000, every: 50 });
                     await sleep(300);
                 }
+                if (state === 'stage') { await p.evaluate('window.__stage(true)'); await sleep(300); }
                 if (state === 'live' || state === 'rewound') await show();
                 const m = await p.evaluate(`window.__measure(${JSON.stringify(walked.map(at))})`);
                 if (state !== 'fullscreen') assert.strictEqual(m.below, before, `${L}: nothing below the player moved when the controls showed`);
+                // Nothing in the row lies over anything else in it.
+                const laid = walked.map(at).filter((sel) => m.controls[sel].shown && !m.controls[sel].inMore);
+                for (let i = 0; i < laid.length; i++) for (let j = i + 1; j < laid.length; j++) {
+                    const a = m.controls[laid[i]], c = m.controls[laid[j]];
+                    const w = Math.min(a.right, c.right) - Math.max(a.left, c.left), hgt = Math.min(a.bottom, c.bottom) - Math.max(a.top, c.top);
+                    assert.ok(!(w > 1 && hgt > 1), `${L}: ${laid[i]} and ${laid[j]} do not overlap (${JSON.stringify([a, c])})`);
+                }
                 // What does not fit the shared row is in its More: open, each is there and takes a press.
                 const folded = walked.map(at).filter((sel) => m.controls[sel].inMore);
                 if (folded.length) {
@@ -284,6 +311,21 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                 if (shared) assert.strictEqual(await spoken('#video-overlay .ovtl-track'), 'Seek', `${L}: the shared bar is a slider named "Seek"`);
                 if (folded.length) await p.evaluate('document.querySelector("#video-overlay .ov-player-more").click()');
                 if (state === 'live') {
+                    // Tab from the player: every control in the row takes the focus in turn (what is in More: More). A
+                    // control that is off (Go live at the live edge) takes no focus, as a disabled button never does.
+                    const want = walked.filter((r) => !READOUT.has(r.sel) && !away(r.sel, width, 'live', !!chat) && !(shared && r.sel === '#volume-slider') && !(!shared && TAB_TODAY.has(r.sel)))
+                        .map(at).filter((sel) => m.controls[sel].shown && !m.controls[sel].disabled);
+                    const scrolled = await p.evaluate('[scrollX, scrollY]');
+                    await p.evaluate('window.__focused = new Set(); document.addEventListener("focusin", (e) => { if (document.getElementById("video-container").contains(e.target)) window.__focused.add(e.target); }, true); document.getElementById("video-container").focus()');
+                    for (let i = 0; i < 40; i++) {
+                        await p.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+                        await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+                        if (!(await p.evaluate('document.getElementById("video-container").contains(document.activeElement)'))) break;
+                    }
+                    const tab = await p.evaluate(`window.__tabbed(${JSON.stringify([...want.filter((sel) => !m.controls[sel].inMore), ...(folded.length ? ['#video-overlay .ov-player-more'] : [])])})`);
+                    assert.deepStrictEqual(tab.missed, [], `${L}: Tab reaches every control in the row (${tab.order.join(' ')})`);
+                    // The focus that left the player scrolled the page: back where it was.
+                    await p.evaluate(`document.activeElement && document.activeElement.blur(); scrollTo(${scrolled[0]}, ${scrolled[1]}); window.__seeks.length = 0`);
                     // ← on the player: 10 s behind live.
                     await p.evaluate('document.getElementById("video-container").focus()');
                     await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
@@ -348,6 +390,8 @@ const inPage = [setup, rewind, vertical, measure, preview].map((f) => `window.__
                     // LIVE takes a rewound viewer back.
                     await p.evaluate(`document.querySelector(${JSON.stringify(at(walked.find((r) => r.sel === '#dvr-live-btn')))}).click()`);
                     assert.deepStrictEqual(await p.evaluate('window.__seeks'), ['live'], `${L}: LIVE goes back to live`);
+                } else if (state === 'stage') {
+                    await p.evaluate('window.__stage(false)');
                 } else if (state === 'fullscreen') {
                     await p.evaluate('document.exitFullscreen().catch(() => {}); document.getElementById("video-container").classList.remove("always-show-controls")');
                     await h.eventually(async () => assert.ok(await p.evaluate('!document.fullscreenElement')), { timeout: 3000, every: 50 });
