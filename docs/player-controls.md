@@ -214,6 +214,50 @@ The freeze was slow in both, and it was Live's WebRTC viewer, not the row: after
 went `disconnected`, then `failed` about 15 s later, and only then did the player watch again (`SFU transport failed
 — re-watching`). Repaired below.
 
+### The row on a live WebRTC stream, switch on against off (2026-12-30)
+
+The same isolated setup as the rig above (its own network with loopback only, a throwaway PGlite, a WHIP publisher
+with Chrome's fake camera), Live started with `LIVE_SHARED_PLAYER=off` and then `on`, the channel page in a real Chrome
+on a virtual display at 390 (touch), 844x390 (a phone held sideways, touch), 768 and 1280 px.
+
+- **The same with the switch on:** play and pause, mute and unmute (75 % back), the volume at 30 % kept after a reload,
+  full screen by its button, picture in picture offered, the watching-now badge, time live and stats where they fit,
+  clip, no sideways scroll at any width, no page errors. Every control on the picture and reached by a press, 44 px on
+  touch (40 px with a mouse, as Live's own). Nothing folded into More at these widths.
+- **Repaired here:** on a phone the first press on the shared row did nothing, even with the row in plain sight.
+  player.js lets a press through only on a row it thinks awake, and on a phone nothing woke it (the picture's taps are
+  Live's). Live's own wake (a pointer, a touch or a key on the player) now wakes the shared row too, before the press
+  reaches it, so its first press works as on Live's own row, and a press on a row that has faded still only shows it
+  (Live's `ovControlsWake`, for both rows). `player-bar-before-sound-chrome` fails without it.
+- **The volume slider on touch** is 36 px tall with the switch on (24 px on Live's own row, sideways only). Its Mute
+  button beside it is 44 px.
+- **Not shown by this walk, with both switch settings:** the rewind bar and its pictures (no Media here: the Chrome tests
+  above hold them at 390 and 1280), captions (no caption source here: `player-live-captions-chrome`), and the keys (the
+  walk's presses did not reach the player in either setting: `player-controls-walk-chrome` holds them). The fake camera
+  cannot send a portrait picture (it sent 720x720), so a portrait stream is held by `player-shape` and `live-shape`.
+  After the publisher stopped, both settings showed "Getting your viewer ready" for the 9 s watched, not an offline
+  card. An audio-only stream kept its row and play button in both. Live's channel player has no theatre mode and no
+  quality menu, and the pop-out keeps Live's own row (the switch is never on there).
+- **Seen in both, not the player:** with no network, the "You're offline" pill is dark words on a dark pill in a light
+  theme.
+
+What the row costs a phone (`bench/1229/without.js`: 390 px, touch, the CPU slowed 4x, the first 8 s, medians of 5,
+milliseconds of the page's own thread). "Without the row's files" blocks `stream-player-shared.js` and
+`ov-player-core.js` with the switch on, so Live's own row stays. The control loads the same page again; the gap between
+it and "as it is" is the noise.
+
+| Switch | Run | Long tasks over 50 ms | Style | Layout | Script | All tasks |
+| --- | --- | --- | --- | --- | --- | --- |
+| off | as it is | 816 | 1899 | 705 | 1070 | 6800 |
+| off | control | 951 | 1903 | 695 | 1126 | 6885 |
+| on | as it is | 906 | 2004 | 652 | 1099 | 6732 |
+| on | control | 781 | 1983 | 691 | 1063 | 6810 |
+| on | without the row's files | 701 | 1829 | 705 | 1004 | 6587 |
+
+Within the on run the row costs 150 to 175 ms of style, 60 to 95 ms of script and 145 to 225 ms of all tasks over 8 s,
+a little more than the noise (20 ms of style, 85 ms of all tasks). Between the two runs the difference stays within the
+noise.
+
 ### A wake: the picture back at once (2026-12-29)
 
 What the rig's page said (`OV_RIG_LOG=1`): while the page was frozen the server dropped its signaling socket, and with

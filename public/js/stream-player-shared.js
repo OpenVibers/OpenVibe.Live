@@ -41,7 +41,12 @@ function _spSharedRowOn() {
             if (sp.gone || !api) return sp.gone || _spSharedRowOff();
             api.slot.classList.add('video-controls');   // Live's own buttons keep their look and their phone rules
             // Once a second, and at once when the controls wake (a pointer, a touch, a key): never a place a second old.
-            const presses = _spSharedPresses(api.root, video, box), tick = setInterval(() => _spBarTick(sp, box), 1000), wake = () => _spBarTick(sp, box);
+            // The wake is Shared's row's too. Live's overlay shows and fades the row (channel.css), and Live already lets
+            // a press on a hidden or fading overlay only show it (ovControlsWake). But player.js lets a press through
+            // only on a row it thinks awake, and on a phone nothing woke it (the picture's taps are Live's): the first
+            // press on a row in plain sight did nothing. Live's wake comes before the press reaches the row.
+            const presses = _spSharedPresses(api.root, video, box), tick = setInterval(() => _spBarTick(sp, box), 1000);
+            const wake = () => { api.root.dispatchEvent(new Event('pointermove')); _spBarTick(sp, box); };
             window.addEventListener('ov-player-bar-wake', wake);
             sp.off = () => { clearInterval(tick); window.removeEventListener('ov-player-bar-wake', wake); presses(); };
             box.classList.add('ov-shared-row');

@@ -298,6 +298,19 @@ const until = async (p, expr, what, ms = 6000) => {
             assert.strictEqual(s3.saved, '0', `${L}: the first press on the speaker turns the sound on, not on and off again`);
             assert.strictEqual(s3.muted, false, `${L}: the stream is not muted by that press`);
             await until(p, '(() => { const s = window.__sound(); return Object.assign(s, { ok: /volume-high/.test(s.icon) }); })()', `${L}: the speaker shows it on (the shared one repaints on the video's volumechange)`);
+            if (phone) {
+                // Playing 3 s with nobody touching (the shared row's own idle comes after 2.5 s): a tap on the picture
+                // shows the row, and the first press on play pauses, as on Live's own row.
+                await p.evaluate('document.getElementById("video-element").play()');
+                await new Promise((ok) => setTimeout(ok, 3000));
+                await tap(p, pic.x, pic.top + pic.height * 0.35, true);
+                await new Promise((ok) => setTimeout(ok, 400));
+                const play = await p.evaluate(`window.__rectOf(${JSON.stringify(SEL.play)})`);
+                assert.ok(await p.evaluate('!document.getElementById("video-element").paused'), `${L}: playing before the press`);
+                await tap(p, play.x, play.y, true);
+                await until(p, '(() => ({ ok: document.getElementById("video-element").paused }))()', `${L}: after a quiet while, a tap on the picture and one press on play pauses`);
+                await p.evaluate('document.getElementById("video-element").play()');
+            }
             // Over a robot's controls the layer takes no press, and the bar still takes its own.
             await holdAgain(p, false);
             const robot = await p.evaluate(`(() => {
