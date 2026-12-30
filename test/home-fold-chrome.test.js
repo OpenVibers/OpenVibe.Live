@@ -16,7 +16,34 @@ const h = require('openvibe-shared/browser-harness');
 const crawl = require('./security-crawl');
 const { gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 
-if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('home-fold-chrome: skipped (no Chrome)'); process.exit(0); }
+// Whether one walk down moved nothing: every block that was still folded once the page had settled was measured as it
+// opened, each within 3 px. A visit with nothing left folded measured nothing, and that says nothing: it is not still.
+function quiet(late, shifts) {
+    const mine = shifts.filter(([name]) => late.includes(name));
+    return { still: late.length > 0 && mine.length === late.length && mine.every(([, d]) => Math.abs(d) <= 3), late, shifts: mine };
+}
+// The first walk, then a new visit and walk while it is not still, `tries` more at most.
+async function settled(first, again, tries = 2) {
+    let moved = await first();
+    for (let i = 0; i < tries && !moved.still; i++) moved = await again();
+    return moved;
+}
+// retry-all-open-is-not-quiet (without Chrome too): a retry on which every block was already open (late=[]) measured
+// nothing and does not pass; a retry that measured each folded block within the bound does.
+const checked = (async () => {
+    const two = [['openvibe', 288], ['updates', -374]], names = ['openvibe', 'updates'];
+    assert.equal(quiet([], []).still, false, 'nothing folded, nothing measured: not still');
+    assert.equal(quiet(names, []).still, false, 'folded but not measured: not still');
+    assert.equal(quiet(names, [['openvibe', 2]]).still, false, 'one of two measured: not still');
+    assert.equal(quiet(names, [['openvibe', 2], ['updates', 0], ['hero', 50]]).still, true, 'each folded block within 3 px; one open at load is not counted');
+    const runs = async (first, ...after) => { let n = 0; return (await settled(async () => first, async () => after[n++])).still; };
+    assert.equal(await runs(quiet(names, two), quiet([], []), quiet([], [])), false, 'retries with everything open already do not pass');
+    assert.equal(await runs(quiet(names, two), quiet(names, [['openvibe', 2], ['updates', 0]])), true, 'a retry measured 2/0 passes');
+    assert.equal(await runs(quiet(names, two), quiet([], []), quiet(names, [['openvibe', 2], ['updates', 0]])), true, 'an all-open retry is tried past');
+    assert.equal(await runs(quiet(names, two), quiet(names, two), quiet(names, two)), false, 'every visit +288/-374 fails');
+})();
+
+const skipped = process.env.OV_SKIP_BROWSER === '1' || !h.findChrome();
 
 // The first frame that has the home's blocks, after the head's own frame callback: a ResizeObserver reports once layout
 // is done, before the paint.
@@ -75,6 +102,8 @@ const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const block = (s, name) => s.blocks.find((b) => b.name === name);
 
 (async () => {
+    await checked;
+    if (skipped) { console.log('home-fold-chrome: retry check passed; the browser part skipped (no Chrome)'); return; }
     const tmp = crawl.tempEnv('home-fold');
     let browser;
     try {
@@ -160,18 +189,10 @@ const block = (s, name) => s.blocks.find((b) => b.name === name);
             // it and the reader, and opens as its data comes or not.
             // On a busy machine two blocks can open in one frame, and each then counts the other's growth as its own (openvibe +288,
             // updates -374, seen on CI): then the same walk on a new visit says it. Three visits at most, and one has to be still.
-            const moves = async (at) => {
-                const late = at.blocks.filter((b) => !b.open).map((b) => b.name);
-                const shifts = (await page.evaluate('window.foldShifts')).filter(([name]) => late.includes(name));
-                return { still: shifts.length === late.length && shifts.every(([, d]) => Math.abs(d) <= 3), shifts };
-            };
-            let moved = await moves(kept);
-            for (let again = 0; again < 2 && !moved.still; again++) {
-                const at = await visit(page);
-                await walk(page, label, true);
-                moved = await moves(at);
-            }
-            assert.ok(moved.still, `${label}: opening a block moves nothing below it: ${JSON.stringify(moved.shifts)}`);
+            // A new visit on which everything was open already measured nothing: it is not still, and the next one is tried.
+            const moves = async (at) => quiet(at.blocks.filter((b) => !b.open).map((b) => b.name), await page.evaluate('window.foldShifts'));
+            const moved = await settled(() => moves(kept), async () => { const at = await visit(page); await walk(page, label, true); return moves(at); });
+            assert.ok(moved.still, `${label}: opening a block moves nothing below it: folded ${JSON.stringify(moved.late)}, measured ${JSON.stringify(moved.shifts)}`);
 
             // An anchor inside the page, a link to one, and Tab open everything.
             await visit(page);
