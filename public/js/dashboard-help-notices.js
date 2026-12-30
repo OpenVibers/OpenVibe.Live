@@ -27,6 +27,7 @@
         gen: 0, seq: 0, seen: new Map(), closed: new Set(), unsure: false, byWhom: new Map(), saidTimer: null, closing: new Set() };
     const SAID_MS = 4000;   // how long "Done by NAME" stays
     const roomOf = (n) => S.rooms.get(Number(n && n.room && n.room.channel_user_id));
+    const keyOf = (rooms) => [...rooms].map(([owner, r]) => `${owner}:${r.ch}`).sort().join(',');
     /** What says who this tab is signed in as (staff-clone-notice.js reads the same keys). */
     const SESSION_KEYS = new Set(['token', 'ov_token', 'openvibe_active_account', 'ov_live_session_epoch']);
     const doneKey = () => `ov-help-done:${S.user}`;
@@ -299,8 +300,10 @@
             rooms.set(owner, { ch, own: owner === me, ok: false, wait: [] });
         }
         if (!rooms.size) { forget(); return; }
-        const key = [...rooms].map(([owner, r]) => `${owner}:${r.ch}`).sort().join(',');
-        if (S.key !== key) {
+        const key = keyOf(rooms);
+        // keyOf(S.rooms): a room left on a 403 (leave()) is out of S.rooms but S.key still names it, so an answer that lists
+        // it again (made a moderator again, or a 403 that has passed) builds the rooms again and reads it, not only a reload.
+        if (S.key !== key || keyOf(S.rooms) !== key) {
             stop();
             S.rooms = rooms;
             S.key = key;

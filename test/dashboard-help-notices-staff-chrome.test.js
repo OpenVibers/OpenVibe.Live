@@ -10,6 +10,7 @@
 //      from both dashboards at once, both say "Done by user7" for a moment, then nothing; Done by the moderator: the same,
 //      with their name. Nothing is kept in the browser: Chat closed it.
 //   4. A removed moderator: Chat answers 403, so the room's notices go and its frames show nothing more; Done answers 403 too.
+//      Made a moderator again: the next open of the dashboard reads the room again, without a reload.
 //   5. 390 and 1280 px, light and dark: 44 px targets, no sideways scroll, the words stand out.
 // OV_SHOTS=<dir> keeps pictures of the notice and of "Done by" at each width and theme.
 //   node test/dashboard-help-notices-staff-chrome.test.js
@@ -257,6 +258,12 @@ const drop = (person) => { for (const ws of sockets) if (ws.person === person) {
         await until(late, `!document.querySelector('.dash-help-notice')`, 'Done answered 403: the room\'s notices go');
         assert.ok(!(await late.evaluate(`localStorage.getItem('ov-help-done:11') || ''`)).includes('hn_7_d'), 'nothing kept for a room they left');
         assert.ok(await has(owner, 'hn_7_d'), 'still open for the owner');
+        // Made a moderator again (or the 403 has passed): the next time the dashboard opens, the room is read again,
+        // in the same tab, without a reload.
+        mods.add(11);
+        await late.evaluate(`document.dispatchEvent(new CustomEvent('ov:page', { detail: { page: 'home' } })); navigate('/dashboard'); 1`);
+        await until(late, `!!document.querySelector('.dash-help-notice[data-notice-id="hn_7_d"]')`, 'a moderator again: the room\'s notices show again on the next open');
+        mods.delete(11);
         await late.close();
         await owner.close();
         console.log('dashboard-help-notices-staff-chrome: "NightOwl on Twitch" and where to answer; Done here only without Chat\'s route; with it, gone for the owner and the moderator with "Done by NAME"; a removed moderator sees nothing; 390/1280 light/dark');
