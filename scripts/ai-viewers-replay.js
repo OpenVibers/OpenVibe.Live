@@ -189,7 +189,8 @@ function fakeClock(seed) {
     };
     return {
         now: () => ms, size: () => tasks.size, add: (at, fn) => put(fn, at - ms, []),
-        globals: { Date: FakeDate, Math: math,
+        // Monotonic time follows the same virtual clock, so elapsed bounds stay deterministic.
+        globals: { Date: FakeDate, Math: math, performance: Object.freeze({ now: () => ms, timeOrigin: EPOCH }),
             setTimeout: (fn, delay, ...args) => put(fn, delay, args), clearTimeout: clear,
             setInterval: (fn, delay, ...args) => put(fn, delay, args, Math.max(1, Number(delay) || 1)), clearInterval: clear },
         async until(end) {
@@ -459,4 +460,4 @@ if (require.main === module) {
         console.log(JSON.stringify(report, null, 2));
     })().catch((err) => { console.error(err.message); process.exitCode = 1; });
 }
-module.exports = { validateFixture, measure, runReplay };
+module.exports = { validateFixture, measure, runReplay, fakeClock };

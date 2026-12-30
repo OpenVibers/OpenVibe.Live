@@ -40,10 +40,10 @@ async function liveCounts(ls) {
     let hasPublish = robotStreamerService._activePublish?.has(ls.id);
     try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
     const rsActive = !!(hasBridge || hasPublish);
-    // RobotStreamer on with no count from it in the last two minutes (its poll failing, slow, or not run yet): its 0 is
-    // unknown, so the total is a floor, not every place counted. readRsViewerCount also asks that the count was measured
-    // for this broadcast and the slot's saved robot.
-    const reading = rsActive ? await robotStreamerService.readRsViewerCount(ls).catch(() => ({ count: 0, complete: false })) : { count: 0, complete: true };
+    // RobotStreamer on with no count from it in the last two minutes (its poll failing, slow, or not run yet): its count is
+    // unknown (null, added as 0), so the total is a floor, not every place counted. readRsViewerCount also asks that the
+    // count was measured for this broadcast and the slot's saved robot.
+    const reading = rsActive ? await robotStreamerService.readRsViewerCount(ls).catch(() => ({ count: null, complete: false })) : { count: 0, complete: true };
     const rsVc = reading.count;
     let externalComplete = reading.complete;
     const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId, ls);

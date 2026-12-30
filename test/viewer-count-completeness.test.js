@@ -138,7 +138,8 @@ async function run() {
         let signalRobot;
         const waitingForRobot = new Promise(resolve => { signalRobot = resolve; });
         rs.robotPageLoad = () => new Promise(resolve => { releaseRobot = resolve; signalRobot(); });
-        const oldValidation = validateRobot(7, 9, 200);
+        // The slot's robot changes while this Validate waits: PR #1671's per-slot queue answers it 409 settings_changed.
+        const oldValidation = validateRobot(7, 9, 409);
         await waitingForRobot;
         robotConfig = { ...robotConfig, robot_id: '15' };
         releaseRobot({ robots: [{ robots: [{ robot_id: '14', status: 'online', viewers: 0 }] }] });

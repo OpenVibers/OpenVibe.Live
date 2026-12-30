@@ -35,7 +35,7 @@ function viewerPlaces({ native = 0, rs = null, platforms = [], ai = 0, countAi =
     if (aiCount > 0) places.push({ key: 'ai', name: 'AI viewers', count: aiCount, url: null, ...(countAi === false ? { counted: false } : {}) });
     if (rs) {
         places.push({
-            key: 'robotstreamer', name: NAMES.robotstreamer, count: count(rs.viewer_count) || 0,
+            key: 'robotstreamer', name: NAMES.robotstreamer, count: count(rs.viewer_count),
             url: rs.robot_id ? `https://robotstreamer.com/robot/${encodeURIComponent(rs.robot_id)}` : null,
         });
     }

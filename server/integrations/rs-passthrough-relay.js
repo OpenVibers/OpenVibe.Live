@@ -33,6 +33,7 @@ const crypto = require('node:crypto');
 const dgram = require('node:dgram');
 const audioWatch = require('./rs-audio-watch');
 const mediaPlane = require('../media-plane/client');
+const outboundCap = require('./rs-outbound-cap');
 
 let werift = null;
 try { werift = require('werift'); } catch { /* optional dep — relay disabled if absent */ }
@@ -74,7 +75,7 @@ function postJson(host, path, body) {
     return new Promise((resolve, reject) => {
         const payload = JSON.stringify(body);
         const req = (RS_API_TEST && RS_API_TEST.protocol === 'http:' ? require('node:http') : https).request({
-            host: RS_API_TEST ? RS_API_TEST.hostname : host, port: RS_API_TEST ? RS_API_TEST.port : 443, path, method: 'POST',
+            hostname: RS_API_TEST ? RS_API_TEST.hostname : host, port: RS_API_TEST ? RS_API_TEST.port : 443, path, method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'User-Agent': UA },
             // api.robotstreamer.com has a valid public certificate; this request carries the user's RS
             // token, so it must not accept an impostor's. (The SFU WebSocket below still connects to
@@ -395,6 +396,7 @@ class RsPassthroughRelay {
     _newSession(stream, integration) {
         return {
             streamId: stream.id, robotId: integration.robot_id, token: integration.token,
+            rtcSfuUrl: integration.rtc_sfu_url || null,
             stopped: false, peer: null, pc: null, ingests: [], roomId: `stream-${stream.id}`,
             restartTimer: null, sourceCheck: null, remote: null, remoteStatus: null,
             state: 'starting', startedAt: 0, liveAt: 0, firstStartedAt: Date.now(),
@@ -547,6 +549,7 @@ class RsPassthroughRelay {
             // start (user pressed Retry, integration re-saved) relaunches it from a clean slate.
             if (existing.state !== 'failed') return true;
             existing.stopped = false; existing.restarts = 0; existing.lastError = null;
+            if (integration.rtc_sfu_url) existing.rtcSfuUrl = integration.rtc_sfu_url;
             this._launch(existing);
             return true;
         }
@@ -571,7 +574,9 @@ class RsPassthroughRelay {
             const why = rsText(err.message, session.token, 400);
             log(session.streamId, 'run error:', why);
             this._teardown(session);
-            await this._scheduleRestart(session, why);
+            // A full RobotStreamer bucket (rs-outbound-cap.js) is no failed attempt: wait out the window instead.
+            const wait = err.code === outboundCap.CODE ? err.retryAfter * 1000 : 0;
+            await this._scheduleRestart(session, why, { wait });
         }).catch(err => log(session.streamId, 'restart check error:', err.message));
     }
 
@@ -684,7 +689,7 @@ class RsPassthroughRelay {
      * Bails out (stops the session) when the source stream is no longer live, backs off
      * exponentially, and gives up after MAX_RESTARTS consecutive attempts.
      */
-    async _scheduleRestart(session, reason = 'unspecified', { now = false } = {}) {
+    async _scheduleRestart(session, reason = 'unspecified', { now = false, wait = 0 } = {}) {
         if (session.stopped || session.restartTimer) return;
         session.lastRestartReason = reason;
         session.lastError = reason;
@@ -700,14 +705,14 @@ class RsPassthroughRelay {
         }
         // A run that stayed live for a while proves the path works; only count consecutive failures.
         if (session.liveAt && Date.now() - session.liveAt > STABLE_MS) session.restarts = 0;
-        session.restarts++;
+        if (!wait) session.restarts++; // Waiting for capacity didn't attempt to start a relay.
         if (session.restarts > MAX_RESTARTS) {
             session.state = 'failed';
             session.lastError = `gave up after ${MAX_RESTARTS} restarts — last: ${reason}`;
             log(session.streamId, `❌ ${session.lastError}`);
             return;
         }
-        const delay = now ? 0 : Math.min(RESTART_BASE_MS * 2 ** (session.restarts - 1), RESTART_MAX_MS);
+        const delay = now ? 0 : Math.max(wait, Math.min(RESTART_BASE_MS * 2 ** Math.max(0, session.restarts - 1), RESTART_MAX_MS));
         session.state = 'restarting';
         session.nextRestartAt = Date.now() + delay;
         log(session.streamId, `⚠️ passthrough restart #${session.restarts}/${MAX_RESTARTS} in ${delay}ms — reason: ${reason} ` +
@@ -746,6 +751,22 @@ class RsPassthroughRelay {
         try { session.pc?.close(); } catch {}
         try { session.peer?.close(); } catch {}
         session.pc = null; session.peer = null;
+    }
+
+    /**
+     * The validated slot address is sufficient until the peer fails; discovery takes a call from the one outbound
+     * budget (rs-outbound-cap.js) and goes through postJson (the token masked out of its errors, a test's fake allowed).
+     * Not through robotstreamer-service: the media plane's relay process (media-plane/rs-relay.js) runs this code too,
+     * and has no database.
+     */
+    async _rtcSfuUrl(session) {
+        if (session.rtcSfuUrl) return session.rtcSfuUrl;
+        outboundCap.take();
+        const page = await postJson(RS_API_HOST, '/v1/robot_page_load', { token: session.token, robot_id: session.robotId, referrer: `https://robotstreamer.com/robot/${session.robotId}` });
+        if (!page?.rtc_sfu?.host || !page?.rtc_sfu?.port) throw new Error('robot_page_load missing rtc_sfu');
+        const url = `wss://${page.rtc_sfu.host}:${page.rtc_sfu.port}/`;
+        if (!session.stopped) session.rtcSfuUrl = url;
+        return url;
     }
 
     async _run(session) {
@@ -828,17 +849,18 @@ class RsPassthroughRelay {
         if (session.stopped) throw new Error('stopped during setup');
 
         // 3) Connect to RS: discover SFU, open protoo.
-        const page = await postJson(RS_API_HOST, '/v1/robot_page_load', { token: session.token, robot_id: session.robotId, referrer: `https://robotstreamer.com/robot/${session.robotId}` });
-        if (!page?.rtc_sfu?.host || !page?.rtc_sfu?.port) throw new Error('robot_page_load missing rtc_sfu');
+        const wsUrl = new URL(await this._rtcSfuUrl(session));
         if (session.stopped) throw new Error('stopped during setup');
-        const peerId = `p:${crypto.randomBytes(3).toString('hex')}`;
-        const wsUrl = `wss://${page.rtc_sfu.host}:${page.rtc_sfu.port}/?roomId=${encodeURIComponent(session.robotId)}&peerId=${encodeURIComponent(peerId)}`;
-        const peer = new ProtooPeer(wsUrl, session.robotId, (code) => {
+        if (wsUrl.protocol !== 'wss:') throw new Error('invalid RobotStreamer SFU address');
+        wsUrl.searchParams.set('roomId', session.robotId);
+        wsUrl.searchParams.set('peerId', `p:${crypto.randomBytes(3).toString('hex')}`);
+        const peer = new ProtooPeer(wsUrl.toString(), session.robotId, (code) => {
             if (session.stopped) return;
+            session.rtcSfuUrl = null; // The failed peer may be pinned to an address the provider moved.
             this._teardown(session); this._scheduleRestart(session, `RS protoo websocket closed (code ${code})`).catch(err => log(sid, 'restart check error:', err.message));
         }, session.token);
         session.peer = peer;
-        await peer.connect();
+        try { await peer.connect(); } catch (err) { session.rtcSfuUrl = null; throw err; }
         if (session.stopped) throw new Error('stopped during setup');
         log(sid, 'RS protoo connected');
 
