@@ -350,8 +350,11 @@ router.get('/queue/:id/stream-url', optionalAuth, async (req, res) => {
             });
         }
 
-        // Kick off extraction and return status
-        mediaQueue.extractStreamUrlForRequest(request.id).catch(() => {});
+        // Work starts only for a request that can still play; one already being prepared joins its running job
+        // (mediaQueue keeps one per request), so the player's polls start nothing new.
+        if (request.status === 'pending' || request.status === 'playing') {
+            mediaQueue.extractStreamUrlForRequest(request.id).catch(() => {});
+        }
         const updated = await db.getMediaRequestById(request.id);
         res.json({
             stream_url: updated?.stream_url || null,
