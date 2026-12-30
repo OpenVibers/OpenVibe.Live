@@ -20,7 +20,7 @@ function _spSharedRowOn() {
     const video = document.getElementById('video-element'), box = document.getElementById('video-container'), overlay = document.getElementById('video-overlay');
     if (!video || !box || !overlay) return _spSharedRowOff();
     if (_spShared) return;
-    const sp = _spShared = { gone: false, off: null, player: null, tl: null, key: '', zero: null };
+    const sp = _spShared = { gone: false, off: null, player: null, tl: null, key: '', zero: null, drawn: null };
     const core = (window.ov && ov.url) ? ov.url('/shared/ov-player-core.js') : '/shared/ov-player-core.js';
     loadExternalScriptOnce(core).then(() => {
         if (sp.gone || !window.OVPlayer) return;
@@ -180,8 +180,10 @@ function _spBar(sp, video) {
 function _spBarTick(sp, box) {
     const part = sp.player && sp.player.part('timeline');
     if (!part) return;
+    // Drawn again only when the timeline is a new one (setTimeline redraws the whole bar): a wake on a press, a focus or
+    // a key, and a tick with nothing new, leave the bar under the finger as it is.
     const t = _spTimeline(sp), seen = ovPlayerBarSeen();
-    if (t && (seen || !part.timeline)) part.setTimeline(t);
+    if (t && t !== sp.drawn && (seen || !part.timeline)) { part.setTimeline(t); sp.drawn = t; }
     const up = !!(t && box.querySelector('#video-overlay .ovp-timeline'));
     if (box.classList.contains('ov-shared-bar') !== up) box.classList.toggle('ov-shared-bar', up);
     if (!up || !seen) return;

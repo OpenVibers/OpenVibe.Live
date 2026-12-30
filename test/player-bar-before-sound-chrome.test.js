@@ -319,6 +319,12 @@ const until = async (p, expr, what, ms = 6000) => {
             const at = (sec) => qb.left + qb.width * (sec / LIVE);
             const look = async (x, want, what) => {
                 if (phone) { await touch(q, 'touchStart', x, qb.y); await touch(q, 'touchMove', x + 1, qb.y); } else await mouse(q, 'mouseMoved', x, qb.y);
+                // The shared bar takes a new edge on its tick once the controls are seen, and its preview is painted on a
+                // pointer's move: after a tick, a person's pointer has moved again.
+                if (mode === 'on') {
+                    await new Promise((ok) => setTimeout(ok, 1200));
+                    if (phone) { await touch(q, 'touchMove', x, qb.y); await touch(q, 'touchMove', x + 1, qb.y); } else { await mouse(q, 'mouseMoved', x - 1, qb.y); await mouse(q, 'mouseMoved', x, qb.y); }
+                }
                 const s = await until(q, `(() => { const s = window.__preview(); return Object.assign(s, { ok: !s.hidden && s.pic === ${want} }); })()`, `${L}: ${what}`);
                 if (phone) await touch(q, 'touchEnd');
                 return s;

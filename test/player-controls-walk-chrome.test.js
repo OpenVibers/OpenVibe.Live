@@ -33,7 +33,11 @@ const doc = fs.readFileSync(path.join(root, 'docs', 'player-controls.md'), 'utf8
 const fragment = fs.readFileSync(path.join(root, 'public', 'fragments', 'channel.html'), 'utf8');
 
 // ── list ──
-const rows = doc.split('\n').filter((l) => /^\| [^-]/.test(l) && !/^\| Control \|/.test(l)).map((l) => {
+// The controls table: from its "| Control |" header to the first line after it that is not a row (the doc has other
+// tables further down, the playback rig's among them).
+const lines = doc.split('\n'), head = lines.findIndex((l) => /^\| Control \|/.test(l));
+const table = lines.slice(head + 1, lines.findIndex((l, i) => i > head && !/^\|/.test(l)));
+const rows = table.filter((l) => /^\| [^-]/.test(l)).map((l) => {
     const [name, where, part, proof, shared] = l.split('|').slice(1, -1).map((c) => c.trim());
     const sel = (/^`([^`]+)`$/.exec(where) || [])[1] || null, own = (/^`(\.(?:ov-player|ovtl)-[a-z-]+|\.is-golive)`$/.exec(shared || '') || [])[1];
     // With the switch on: the shared player's own button, or Live's same control (now in the shared row's slot)

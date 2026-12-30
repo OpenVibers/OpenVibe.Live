@@ -91,8 +91,8 @@ the overlay. Live's row and bar stay until the shared ones are drawn, so the fir
   Until the server has said when the stream started, the button is off and says why, nothing is copied, and the
   bar's own `shareUrl` is empty (never the bare page address).
 - **The bar's place is right the moment the controls wake** (a pointer, a touch, a key: `ov-player-bar-wake`), not
-  on the next once-a-second tick; a timeline that went away (nothing to rewind) is asked for again in full when the
-  rewind comes back.
+  on the next once-a-second tick, and the bar is drawn again only when its timeline is a new one (never under a finger
+  for nothing); a timeline that went away (nothing to rewind) is asked for again in full when the rewind comes back.
 - **Still Live's:** the picture and its methods, reconnecting, the parts and their seams, the "Reconnecting" card over
   a gap, the mini player, picture in picture, the pop-out player, the highlights reel, the vertical stage and two
   players on one stage. So are the sound rules: a press on the shared play keeps a pause over a reconnect, the shared
