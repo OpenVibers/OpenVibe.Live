@@ -665,5 +665,9 @@ body:has(#dash-grid-overlays.ov-arrange-editing) .ov-arrange-bar :is(form[data-a
 .dash-help-numbers { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 .dash-help-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .dash-help-notice .btn { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.dash-help-where { color: var(--text-secondary); }
+/* "Done by NAME": a notice somebody closed for the room's staff, for a moment. */
+.dash-help-done { margin: 0; padding: 10px 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-card);
+    color: var(--text-secondary); overflow-wrap: anywhere; }
 /* The line a ?line= or ?pending= link opened in the Moderation tab. */
 .dash-mod-marked { outline: 2px solid var(--accent); outline-offset: 2px; background: color-mix(in srgb, var(--accent) 10%, transparent); }

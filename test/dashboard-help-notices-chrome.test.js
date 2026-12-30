@@ -9,7 +9,7 @@
 //      is dropped; Done hides it, also after a reload. 390 and 1280 px, light and dark: 44 px targets, no sideways scroll.
 //   3. The switch in the Moderation tab with Chat's sentence, sent on Save; not offered to a moderator.
 //   4. Open the line, ?line= and ?pending=: the line in the Moderation tab, scrolled to and marked.
-//   5. An anon, a viewer and a moderator of another room get nothing, and nobody asks for a room that is not theirs.
+//   5. An anon and a viewer get nothing, a moderator only the room they moderate, and nobody asks for a room that is not theirs.
 //   6. What breaks it: a notice sent while the socket was down shows after it is back; a failed read (503) still listens
 //      and reads again; a follow-up after Done (a higher count) comes back; switched off, what shows goes at once and
 //      nothing shows on the way back; signed out in another tab, what shows goes and nothing more comes in.
@@ -102,7 +102,8 @@ function chat(req, res, who, u) {
         if (failList > 0) { failList--; return json(503, { error: 'Chat is restarting' }); }
         if (bareList > 0 && ch === who * 10) { bareList--; return json(200, {}); }
         if (holdList && ch === who * 10) { const was = [...(notices[who] || [])]; const wait = holdList; holdList = null; wait.then(() => json(200, { notices: was })); return; }
-        return ch === who * 10 ? json(200, { notices: notices[who] || [] }) : json(403, { error: 'Only the channel owner reads these' });
+        if (ch === 100 && who === 9) return json(200, { notices: notices[10] || [] });   // a moderator reads the room (Chat #1271)
+        return ch === who * 10 ? json(200, { notices: notices[who] || [] }) : json(403, { error: 'Only the room\'s owner and moderators read these' });
     }
     if (m[2] === '/chat-search') return json(200, { messages: [...lines, { id: 501, username: 'Sam', message: 'I do not feel safe tonight', timestamp: '2026-12-30T10:00:00Z' }] });
     if (m[2] === '/logs') return json(200, { actions: [] });
@@ -250,6 +251,7 @@ const drop = (person) => { for (const ws of sockets) if (ws.person === person) {
         // Done, also after a reload; the other stays.
         await p.evaluate(`[...document.querySelectorAll('.dash-help-notice[data-notice-id="hn_7_a"] button')].find((b) => b.textContent.includes('Done')).click(); 1`);
         assert.deepStrictEqual(await p.evaluate(`[...document.querySelectorAll('.dash-help-notice')].map((c) => c.dataset.noticeId)`), ['hn_7_b'], 'Done hides it');
+        await until(p, `(localStorage.getItem('ov-help-done:7') || '').includes('hn_7_a')`, 'Chat has no Done route here: kept in this browser');
         await p.evaluate(`history.replaceState(null, '', '/dashboard'); location.reload(); 1`);
         await new Promise((r) => setTimeout(r, 300));
         await p.settle({ quietMs: 400, maxMs: 6000 });
@@ -273,12 +275,18 @@ const drop = (person) => { for (const ws of sockets) if (ws.person === person) {
         push(notice('hn_7_c', 7, '2026-12-30T10:10:00Z', 'a frame that reaches everybody'));
         push(notice('hn_10_y', 10, '2026-12-30T10:10:00Z', 'a frame of the room they moderate'));
         await new Promise((r) => setTimeout(r, 400));
-        for (const [who, q] of [['an anon', anon], ['a viewer', viewer], ['a moderator of another room', mod]]) {
+        for (const [who, q] of [['an anon', anon], ['a viewer', viewer]]) {
             assert.deepStrictEqual(await cards(q), [], `${who} sees nothing`);
             assert.deepStrictEqual(q.state.errors, [], `${who}: nothing is logged as an error`);
         }
+        await until(mod, `[...document.querySelectorAll('.dash-help-notice')].some((c) => c.textContent.includes('a frame of the room they moderate'))`, 'the moderator sees the room they moderate');
+        const modCards = await cards(mod);
+        assert.ok(modCards.every((c) => c.includes("in user10's chat") && !c.includes('Answer in chat')) && !modCards.some((c) => c.includes('a frame that reaches everybody')), `only the room they moderate: ${modCards}`);
+        assert.deepStrictEqual(mod.state.errors, [], 'a moderator: nothing is logged as an error');
         assert.ok(!asked.some(([who]) => who === 0), 'an anon asks Chat nothing');
-        assert.deepStrictEqual(helpAsked().filter(([who, x]) => x !== `/api/chat/channels/${who * 10}/moderation/help-notices`), [], 'nobody asks for a room that is not theirs');
+        // 9 moderates 100: it asks for that room too.
+        assert.deepStrictEqual(helpAsked().filter(([who, x]) => x !== `/api/chat/channels/${who * 10}/moderation/help-notices`
+            && !(who === 9 && x === '/api/chat/channels/100/moderation/help-notices')), [], 'nobody asks for a room they neither own nor moderate');
         assert.strictEqual(await mod.evaluate(`!!document.getElementById('dash-mod-help-100')`), false, 'a moderator is not offered the owner\'s switch');
         await anon.close(); await viewer.close(); await mod.close();
 
@@ -432,7 +440,7 @@ const drop = (person) => { for (const ws of sockets) if (ws.person === person) {
         assert.deepStrictEqual(await ids(p), after, 'a bare answer takes nothing away');
         await until(p, `window.__apiDone.filter((x) => x.endsWith('/help-notices')).length > ${reads2 + 1}`, 'and it reads again');
         await p.close();
-        console.log('dashboard-help-notices-chrome: silent without Chat; the owner\'s notice at the top, live, Copy, Done; the switch; ?line= and ?pending= marked; 390/1280 light/dark; nothing for an anon, a viewer or another room\'s moderator; a gap, a 503, a follow-up after Done, switched off, signed out elsewhere; another person elsewhere and here, signed in here; closed by Chat');
+        console.log('dashboard-help-notices-chrome: silent without Chat; the owner\'s notice at the top, live, Copy, Done; the switch; ?line= and ?pending= marked; 390/1280 light/dark; nothing for an anon or a viewer, a moderator only their room; a gap, a 503, a follow-up after Done, switched off, signed out elsewhere; another person elsewhere and here, signed in here; closed by Chat');
     } finally {
         await browser.close();
         for (const ws of sockets) ws.terminate();
