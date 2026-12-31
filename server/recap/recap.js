@@ -649,12 +649,20 @@ async function announce(recap, tickState = null) {
     try {
         if (tickState && tickState.chatDown) return false;
         if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
+        // The report as it is stored now, not the copy this was handed (the build's, or the row unannounced() read at
+        // the start of the tick): its streamer may have taken the AI's words out meanwhile ("Remove what's already
+        // there", dropAiWriteup), and the AI headline must not reach chat after that. A report that is gone or cannot be
+        // read now is not announced (an unread one is asked again next tick).
+        const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
+        if (!row) return false;
+        const now = JSON.parse(row.json);
+        if (!now || !now.write || !now.stream) return false;
         // Anybody reads that chat: the headline names only people who still have an account, checked now (one
         // erased while the audience was asked is not sent).
-        await withoutErased(recap);
+        await withoutErased(now);
         const delivery = require('../chat/chat-delivery');
-        const g = recap.write.grade;
-        const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
+        const g = now.write.grade;
+        const frame = { type: 'system', message: `📋 After-show report for "${now.stream.title}" is in — grade ${g}: ${now.write.headline}. Read it: /recap/${recap.stream.id}` };
         const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true, once: true });
         const taken = Boolean(out && out.ok === true);
         if (!taken && !(out && out.terminal === true)) { if (tickState) tickState.chatDown = true; return false; }

@@ -7,7 +7,8 @@
  *   - twice is harmless; Media away still leaves the reports done; reports that cannot be read are an error, never
  *     "nothing to remove";
  *   - a report being rebuilt while the button runs does not get the AI's write-up back, and an account erase that
- *     rewrites the report at the same time does not put it back either.
+ *     rewrites the report at the same time does not put it back either;
+ *   - the chat announcement of a report sends it as stored right then: AI words removed while it waited stay out.
  *
  *   node test/ai-recap-removal.test.js
  */
@@ -238,6 +239,37 @@ async function check(name, fn) {
         assert.strictEqual(after.ai, false);
         assert.ok(!JSON.stringify(after).includes('carried the night'), 'the AI words stay out');
         assert.ok(!/dave/i.test(JSON.stringify(after)), 'and the erased person is named nowhere');
+    });
+
+    await check('the chat announcement sends the report as stored then, not the AI words removed while it waited', async () => {
+        const ch = await db.getChannelByUserId(3);
+        const sid = Number((await db.createStream({ user_id: 3, channel_id: ch.id, title: 'Told late', protocol: 'rtmp' })).lastInsertRowid);
+        await raw.prepare("UPDATE streams SET started_at = to_char((now() AT TIME ZONE 'UTC') - interval '1 hour', 'YYYY-MM-DD HH24:MI:SS') WHERE id = ?").run(sid);
+        await db.endStream(sid);
+        const hidden = require('../server/media-proxy/hidden-streams'), vis = require('../server/rundown/visibility'), delivery = require('../server/chat/chat-delivery');
+        const saved = [hidden.forUser, vis.effective, delivery.event];
+        let letGo; const slow = new Promise((r) => { letGo = r; });
+        hidden.forUser = async () => { await slow; return { hidden: new Set(), audiences: new Map(), complete: true }; };
+        vis.effective = async () => ({ audience: 'public', vod: 'public' });
+        const sent = [];
+        delivery.event = async (_to, frame) => { sent.push(frame.message); return { ok: true }; };
+        try {
+            // As the job does: build, then announce the report it built; Media is slow to say who may read it.
+            const built = await recap.buildRecap(sid);
+            assert.strictEqual(built.ai, true);
+            const told = recap.announce(built);
+            await new Promise((r) => setImmediate(r));
+            assert.strictEqual(await recap.dropAiWriteup(sid, 3), 'removed', 'the streamer presses the button meanwhile');
+            letGo();
+            assert.strictEqual(await told, true, 'the report is still announced');
+            assert.strictEqual(sent.length, 1);
+            assert.ok(!sent[0].includes('What a night'), `chat gets no AI words: ${sent[0]}`);
+            assert.ok(sent[0].includes('alice went 1h 0m on "Told late"'), sent[0]);
+            // A report gone by the time of the send is not announced at all.
+            await raw.prepare('DELETE FROM stream_recaps WHERE stream_id = ?').run(sid);
+            assert.strictEqual(await recap.announce(built), false);
+            assert.strictEqual(sent.length, 1, 'nothing more sent');
+        } finally { [hidden.forUser, vis.effective, delivery.event] = saved; }
     });
 
     server.close();
