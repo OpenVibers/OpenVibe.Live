@@ -16,7 +16,12 @@
  * the node's function and version, the language and the options, and a decode of the same piece (a retry, a restart)
  * gets it back with no job. Only a finished job's answer is kept: a failure is never remembered as an answer.
  *
- *   createAsrRun({ env, fetchImpl, tokens, now, sleep, cache }) → { configured(), decode(wavPath, { timeoutMs, language }) }
+ * A timed piece (words: true, live-pieces.js) needs parakeet's tokens. For it an answer with none (the node heard
+ * nothing in a voiced piece) is neither kept nor taken from the cache, and the next decode of that sound asks for a new
+ * job: Run gives back the same job for the same idempotency key, so the key carries the count of such answers so far
+ * (kept beside the answer, so a restart or another host counts on).
+ *
+ *   createAsrRun({ env, fetchImpl, tokens, now, sleep, cache }) → { configured(), decode(wavPath, { timeoutMs, language, words }) }
  *   decode → { ok: true, stderr, ms, job, cached } | { ok: false, error }
  */
 const fs = require('fs');
@@ -79,7 +84,7 @@ function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens 
         return { ok: false, error };
     };
 
-    async function decode(wavPath, { timeoutMs = 15000, language = 'en' } = {}) {
+    async function decode(wavPath, { timeoutMs = 15000, language = 'en', words = false } = {}) {
         const s = settingsOf(env);
         if (!s || drill()) return { ok: false, error: 'not configured' };
         if (now() < coolUntil) return { ok: false, error: 'cooling down after a failure' };
@@ -91,7 +96,15 @@ function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens 
         const sha = crypto.createHash('sha256').update(wav).digest('hex');
         const key = `${sha}:${ARTIFACT.name}@${ARTIFACT.version}:${String(language || 'en').toLowerCase()}:threads=${THREADS}`;
         const hit = await answers.get(key);
-        if (hit && typeof hit.stderr === 'string') return { ok: true, stderr: hit.stderr, ms: 0, job: hit.job || null, cached: true };
+        const kept = hit && typeof hit.stderr === 'string';
+        if (kept && (!words || hit.stderr)) return { ok: true, stderr: hit.stderr, ms: 0, job: hit.job || null, cached: true };
+        // A timed piece's earlier answers with no tokens: that many jobs of this sound are done and empty, so this one
+        // is a new job. A tokenless answer kept by a caller without words was such a job too.
+        let empties = 0;
+        if (words) {
+            const seen = await answers.get(`${key}:empty`);
+            empties = Math.max(kept ? 1 : 0, Math.min(999, Math.floor(Number(seen && seen.count) || 0)));
+        }
         const deadline = now() + timeoutMs;
         const call = async (method, path, body) => {
             const headers = { Accept: 'application/json', Authorization: `Bearer ${await tc.getToken()}`, 'X-OV-Subject': s.subject, 'X-OV-Project': s.project };
@@ -109,7 +122,7 @@ function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens 
                 requirements: { kind: 'live.asr', mobility: 'job', latency_class: 'interactive', objective: 'balanced', trust: ['first-party', 'user-owned'] },
                 limits: { wall_ms: 60000, cpu_ms: 240000, mem_bytes: 2 * 1024 * 1024 * 1024 },
                 ttl_ms: 30000,
-                idempotency_key: `live-asr:${sha.slice(0, 32)}`,
+                idempotency_key: `live-asr:${sha.slice(0, 32)}${empties ? `:${empties}` : ''}`,
             };
             const sub = await call('POST', '/api/v1/jobs', body);
             const id = sub.doc && (sub.doc.id || (sub.doc.job && sub.doc.job.id));
@@ -125,7 +138,9 @@ function createAsrRun({ env = process.env, fetchImpl = globalThis.fetch, tokens 
                     return fail(`the job ended ${j.state}${j.error && j.error.code ? ` (${j.error.code})` : ''}${result && result.code ? `, exit ${result.code}` : ''}`);
                 }
                 lastNote = '';
-                await answers.set(key, { stderr: keepTokens(result.stderr), job: id });
+                const heard = keepTokens(result.stderr);
+                if (words && !heard) await answers.set(`${key}:empty`, { count: empties + 1 });
+                else await answers.set(key, { stderr: heard, job: id });
                 return { ok: true, stderr: result.stderr, ms: now() - t0, job: id, cached: false };
             }
         } catch (e) {
