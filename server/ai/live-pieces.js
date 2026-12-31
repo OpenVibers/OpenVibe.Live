@@ -13,7 +13,7 @@
  * run, the other waits for it), and whichever host decoded it, the node or this one. A decode that failed is never
  * kept: the next piece with that sound is decoded again. A decode with no answer in RUN_MS is a failed piece, and its
  * late answer is dropped. Lines with no timed words (whisper took the piece after Parakeet failed) are the piece's
- * lines, as before, and are not kept.
+ * lines, as before, and are not kept; nor is an answer with no words at all for a voiced piece.
  *
  *   live().take(streamId, seg, { language }) → { ok, segments }   segments: [{ start, end, text }] in stream seconds
  *   live().finish(streamId, { language })   → { ok, segments }   the stream ended: the rest of its sound (the same
@@ -68,9 +68,14 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
         // not leave a hole"). They are this piece's words all the same and are used as lines, as before; thrown, so
         // they are never kept under the Parakeet weights' key and the next piece with this sound asks Parakeet again.
         if (!Array.isArray(tx.words)) throw Object.assign(new Error('the decoder gave lines, not timed words'), { lines: Array.isArray(tx.segments) ? tx.segments : [], cached: !!tx.cached });
-        given.seen.cached = !!tx.cached;
         const ms = (sec) => Math.max(0, Math.round(Number(sec) * 1000));
-        return tx.words.filter((w) => Number.isFinite(w.t0) && Number.isFinite(w.t1)).map((w) => ({ t0: ms(w.t0), t1: Math.max(ms(w.t0), ms(w.t1)), text: String(w.text) }));
+        const words = tx.words.filter((w) => Number.isFinite(w.t0) && Number.isFinite(w.t1)).map((w) => ({ t0: ms(w.t0), t1: Math.max(ms(w.t0), ms(w.t1)), text: String(w.text) }));
+        // No timed words for a voiced piece (silent ones never get here): Parakeet ran clean and heard nothing. Never
+        // kept, or every later piece with this sound would be answered "no words" with no decode; its lines (none, as a
+        // rule) are this piece's, as for whisper's, and the next piece with this sound asks again.
+        if (!words.length) throw Object.assign(new Error('the decoder heard no words in a voiced piece'), { lines: Array.isArray(tx.segments) ? tx.segments : [], cached: !!tx.cached });
+        given.seen.cached = !!tx.cached;
+        return words;
     }
     const pieceWords = createPieceWords({ run: decodeBytes, cache, runMs, log: console });
     const model = () => { const t = transcribe(); return typeof t.parakeetModel === 'function' ? t.parakeetModel() : require('./transcribe').parakeetModel(); };

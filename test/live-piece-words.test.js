@@ -3,8 +3,8 @@
 // two streams at once is decoded once and lands at each stream's own time; a failed decode is never kept, so the same
 // sound is decoded again; a decode that never answers is a failed piece by runMs and its late answer changes nothing;
 // the node's own cache counts as cached; an answer with lines but no timed words (whisper took the piece after Parakeet
-// failed) gives those lines and is not kept. stats() counts pieces, and of them sent, cached, silent and failed, per
-// stream. The last part runs the real transcribe.js with a fake parakeet-cli that fails and a fake whisper-cli.
+// failed) gives those lines and is not kept, nor is a clean answer with no words for a voiced piece. stats() counts
+// pieces, and of them sent, cached, silent and failed, per stream. The last part runs the real transcribe.js with a fake parakeet-cli that fails and a fake whisper-cli.
 //   node test/live-piece-words.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -50,6 +50,7 @@ function fakeTranscribe() {
             if (step.wait) await step.wait;
             if (step.fail) return { ok: false, error: 'the node did not answer' };
             if (step.wordless) return { ok: true, segments: [{ start: 1, end: 3.3, text: 'hello there friend.' }] };
+            if (step.empty) return { ok: true, segments: [], words: [] };
             const words = WORDS.filter(([a]) => Math.abs(pcm.readInt16LE(Math.round(a * RATE + 1) * 2)) > 1000).map(([t0, t1, text]) => ({ t0, t1, text }));
             return { ok: true, cached: !!step.nodeCached, words };
         },
@@ -110,6 +111,18 @@ function fakeTranscribe() {
     // The node answered from its own cache (asr-run.js): cached here too, not sent.
     assert.deepStrictEqual(await hear(lp3, 'n', other, 0), [[1, 'hello there friend.']]);
     assert.deepStrictEqual([tx3.calls, lp3.stats('n').cached, lp3.stats('n').sent], [2, 1, 0]);
+
+    // ── A voiced piece Parakeet answers with no words at all: not kept, the same sound is decoded again ─────────────
+    const tx5 = fakeTranscribe();
+    tx5.plan.push({ empty: true });
+    const lp5 = createLivePieces({ transcribe: () => tx5, tmpDir: tmp });
+    assert.deepStrictEqual(await hear(lp5, 'e', other, 0), [], 'nothing heard, nothing written');
+    assert.deepStrictEqual([tx5.calls, lp5.stats('e').sent, lp5.stats('e').failed], [1, 1, 0]);
+    assert.deepStrictEqual(await hear(lp5, 'e2', other, 0), [[1, 'hello there friend.']], 'the empty answer was not kept as the sound\'s words');
+    assert.deepStrictEqual([tx5.calls, lp5.stats('e2').sent, lp5.stats('e2').cached], [2, 1, 0]);
+    // Words now kept: a third stream with that sound is answered with no decode.
+    assert.deepStrictEqual(await hear(lp5, 'e3', other, 0), [[1, 'hello there friend.']]);
+    assert.deepStrictEqual([tx5.calls, lp5.stats('e3').cached], [2, 1]);
 
     // ── A decode that never answers: a failed piece by runMs; its late answer changes nothing ───────────────────────
     const tx4 = fakeTranscribe();
