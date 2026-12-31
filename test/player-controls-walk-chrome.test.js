@@ -348,6 +348,16 @@ const inPage = [setup, rewind, stage, vertical, measure, preview, tabbed].map((f
                     // The clock under the pointer (a finger on touch).
                     const bar = m.controls[at(walked.find((r) => r.sel === '#dvr-progress-bar'))];
                     const x = bar.left + bar.width * 0.5, y = (bar.top + bar.bottom) / 2;
+                    // On touch, on controls a person has just woken. The walk and Tab above take seconds on a loaded
+                    // runner, the controls rest 3.5 s after the last touch, and a touch on resting controls only shows
+                    // them (#1683): the finger found no clock (1 of 15 with eight copies side by side, 3 of 8 at six
+                    // times CPU slowdown). A first touch on the bar wakes them (on controls still up it is a tap, a seek
+                    // this page only notes), and each touch keeps them up 3.5 s.
+                    if (touch) {
+                        await finger('touchStart', x, y); await finger('touchEnd');
+                        await h.eventually(async () => assert.ok(await p.evaluate('+getComputedStyle(document.getElementById("video-overlay")).opacity >= 0.99'), `${L}: the controls show`), { timeout: 3000, every: 50 });
+                        await p.evaluate('window.__seeks.length = 0');
+                    }
                     if (touch) { await finger('touchStart', x, y); await finger('touchMove', x + 1, y); } else await mouse('mouseMoved', x, y);
                     let pv;
                     await h.eventually(async () => { pv = await p.evaluate(`window.__preview(${shared})`); assert.ok(!pv.hidden && /\d:\d\d/.test(pv.clock) && pv.onVideo, `${L}: the clock under the pointer, on the video (${JSON.stringify(pv)})`); }, { timeout: 3000, every: 50 });
