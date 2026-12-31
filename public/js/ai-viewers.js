@@ -14,6 +14,7 @@
     let _logTimer = null;
     let _statusTimer = null;
     const _dirty = {};          // pending settings edits (key → value)
+    const _edits = {};          // key → how many times the streamer changed or typed into it (a save compares)
     let _saveTimer = null;
     let _budgetShown = null;    // the daily budget the server last confirmed, as the field shows it; null until a config read or save answered
     let _budgetTypedEl = null;  // the budget field the streamer typed into since the server last confirmed it: a draft
@@ -48,6 +49,9 @@
     document.addEventListener('input', (e) => {
         const t = e && e.target;
         if (t && t.id === 'aiv-budget') { _budgetTypedEl = t; _budgetFor = whoAmI(); }
+        // A setting typed into (or dragged) since its save went out is a newer draft, also before its onchange fired:
+        // a failed save never puts it back (12-31 review).
+        if (t && t.dataset && t.dataset.skey) _edits[t.dataset.skey] = (_edits[t.dataset.skey] || 0) + 1;
     }, true);
     // Another account: the budget typed or shown for the last one is not this one's, and is never sent for it.
     window.addEventListener('openvibe-auth-changed', (e) => {
@@ -183,10 +187,18 @@
 
     // Debounced write-through save of individual settings.
     let _saveSeq = 0;           // numbers each settings save
-    const _sentIn = {};         // key → the save that last carried it: only that save may put its field back
     let _enabledSeq = 0;        // numbers each "Enable AI chat viewers" save
+    let _askSeq = 0;            // numbers each config request these saves send, in the order they leave
+    let _cfgAt = 0;             // the number of the request whose answer _cfg last took: an older answer is not newer
+    // Settings: an answer is kept only when no request sent after it has answered already.
+    function takeAnswer(at, patch) {
+        if (at < _cfgAt) return false;
+        _cfgAt = at; _cfg = { ..._cfg, ...patch };
+        return true;
+    }
     window.aivSet = function aivSet(key, value) {
         _dirty[key] = value;
+        _edits[key] = (_edits[key] || 0) + 1;
         const st = $('aiv-save-state'); if (st) st.textContent = 'Saving…';
         clearTimeout(_saveTimer);
         _saveTimer = setTimeout(flushSettings, 600);
@@ -216,38 +228,52 @@
         const settings = { ..._dirty }; for (const k of Object.keys(_dirty)) delete _dirty[k];
         if (!Object.keys(settings).length) return;
         const mine = ++_saveSeq, savedFor = whoAmI();
-        for (const k of Object.keys(settings)) _sentIn[k] = mine;
+        const sentAt = {}; for (const k of Object.keys(settings)) sentAt[k] = _edits[k];
         try {
+            const at = ++_askSeq;
             const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings } });
-            _cfg = { ..._cfg, ...data };
+            if (whoAmI() !== savedFor) return;   // another account now: this answer is not its settings
+            const took = takeAnswer(at, data);  // false: an answer sent after this one is already taken and shown
             const st = $('aiv-save-state'); if (st) { st.textContent = 'Saved ✓'; setTimeout(() => { if (st.textContent === 'Saved ✓') st.textContent = ''; }, 2500); }
+            if (!took) return;
             // The words follow the senses, the voice and PowerChat: a setting saved here changes what still leaves.
             renderStatus(data.status, data.budget); renderLocal();
             if (settings.activity && settings.activity !== 'custom' && data.settings) { const el = $('aivs-lines_per_min'); if (el) { el.value = data.settings.lines_per_min; const v = $('aivs-lines_per_min-val'); if (v) v.textContent = data.settings.lines_per_min; } }
         } catch (e) {
             toast(e.message || 'Save failed', 'error');
-            // Not saved: each switch goes back, unless a later change of it is waiting or on its way (that one is
-            // newer), or another account is signed in now (the fields are not this save's any more).
+            // Not saved: each switch goes back, unless it was changed or typed into since this save went out (that
+            // is newer: waiting, on its way, or a draft not sent yet), or another account is signed in now (the
+            // fields are not this save's any more). A read older than an answer already taken does not replace it:
+            // the field goes back to that newer answer.
+            const at = ++_askSeq;
             const saved = await readSaved();
             if (whoAmI() !== savedFor) return;
-            if (saved) _cfg = { ..._cfg, settings: saved.settings, config: saved.config, local_ai: saved.local_ai || (_cfg && _cfg.local_ai) };
-            const known = saved ? saved.settings : (_cfg && _cfg.settings) || {};
-            for (const k of Object.keys(settings)) if (_sentIn[k] === mine && !(k in _dirty)) showSetting(k, known[k], !saved);
-            if (saved) renderLocal();
+            const fresh = !!saved && takeAnswer(at, { settings: saved.settings, config: saved.config, local_ai: saved.local_ai || (_cfg && _cfg.local_ai) });
+            const known = (_cfg && _cfg.settings) || {};
+            for (const k of Object.keys(settings)) if (_edits[k] === sentAt[k]) showSetting(k, known[k], !saved);
+            if (fresh) renderLocal();
             const st = $('aiv-save-state');
             if (st && !Object.keys(_dirty).length && mine === _saveSeq) st.textContent = saved ? '' : 'Not known right now whether that saved. Reload the page to see it.';
         }
     }
     window.aivSetEnabled = async function aivSetEnabled(on) {
         const mine = ++_enabledSeq, savedFor = whoAmI();
-        try { const data = await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } }); _cfg = { ..._cfg, ...data }; renderStatus(data.status, data.budget); document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; el.indeterminate = false; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success'); }
-        catch (e) {
+        try {
+            const at = ++_askSeq;
+            const data = await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } });
+            // A later click, or another account, owns both switches now: an older answer neither paints nor says
+            // "enabled" (12-31 review: it turned both back on after the server had them off).
+            if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
+            if (takeAnswer(at, data)) renderStatus(data.status, data.budget);
+            document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; el.indeterminate = false; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success');
+        } catch (e) {
             toast(e.message || 'Failed', 'error');
             // Both "Enable" switches (the dashboard's and the Broadcast slot section's) go back to what the server holds.
+            const at = ++_askSeq;
             const saved = await readSaved();
             if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
-            if (saved) _cfg = { ..._cfg, config: saved.config };
-            const was = saved ? !!saved.config.enabled : !!(_cfg && _cfg.config && _cfg.config.enabled);
+            if (saved) takeAnswer(at, { config: saved.config });
+            const was = !!(_cfg && _cfg.config && _cfg.config.enabled);
             document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]').forEach((el) => { el.checked = was; el.indeterminate = !saved; });
         }
     };

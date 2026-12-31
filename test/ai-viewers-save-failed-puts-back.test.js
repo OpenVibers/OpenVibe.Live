@@ -5,7 +5,10 @@
 //   - when that cannot be read either, the switch goes back to the last saved state and says it is not known;
 //   - a later change of the same switch, waiting or on its way, is newer and is not put back; nor is anything after
 //     another account signed in;
-//   - "Enable AI chat viewers" (dashboard and slot section) goes back the same way.
+//   - "Enable AI chat viewers" (dashboard and slot section) goes back the same way;
+//   - a field typed into while the failed save's read was out is a newer draft and stays (typing-during-recovery);
+//   - an older Enable success that lands after a newer click was settled paints nothing (late-enable-success);
+//   - a read sent before a later save's answer does not become the last saved state (stale-baseline).
 // The page's own code (public/js/ai-viewers.js) runs here on a small fake page built from the markup it writes.
 //   node test/ai-viewers-save-failed-puts-back.test.js
 const assert = require('assert');
@@ -51,12 +54,15 @@ function makePage() {
         if ((m = /^#([\w-]+)$/.exec(sel))) return el.id === m[1];
         throw new Error(`the fake page does not know the selector ${sel}`);
     };
+    const listeners = [];
     const document = {
         getElementById: (id) => byId[id] || null,
         querySelectorAll: (sel) => els.filter((el) => sel.split(',').some((s) => matches(el, s))),
-        addEventListener() {},
+        addEventListener: (type, fn) => listeners.push([type, fn]),
     };
-    return { els, byId, container, document };
+    // The browser's input event: what the streamer's typing or dragging sends before any change event.
+    const input = (el) => { for (const [type, fn] of listeners) if (type === 'input') fn({ target: el }); };
+    return { els, byId, container, document, input };
 }
 
 function boot() {
@@ -68,7 +74,7 @@ function boot() {
     const toasts = [];
     const server = {
         config: { enabled: 0, use_shared_key: 1, daily_budget_cents: 20 },
-        settings: { hear_enabled: false, vision_policy: 'when_addressed', roster_size: 3, bot_to_bot_ratio: 0.3, count_ai_viewers: true, slots: {} },
+        settings: { hear_enabled: false, vision_policy: 'when_addressed', roster_size: 3, bot_to_bot_ratio: 0.3, count_ai_viewers: true, channel_personality: 'old', slots: {} },
     };
     const calls = [];
     const net = { put: null, get: null };   // per-test answers: a function (body) → data, or one that throws
@@ -109,6 +115,7 @@ const SCHEMA = [
     { key: 'vision_policy', type: 'enum', values: ['off', 'thumbnail', 'when_addressed', 'periodic'] },
     { key: 'roster_size', type: 'int', min: 0, max: 12 },
     { key: 'bot_to_bot_ratio', type: 'num', min: 0, max: 0.8 },
+    { key: 'channel_personality', type: 'str' },
 ];
 const failingPut = () => { throw new Error('Failed to save AI viewer config'); };
 
@@ -246,6 +253,89 @@ const failingPut = () => { throw new Error('Failed to save AI viewer config'); }
         for (const el of boxes) el.checked = false;
         await t.ctx.aivSetEnabled(false);
         assert.ok(boxes.every((el) => el.checked === true && el.indeterminate === true), 'an unreadable Enable is marked as not known');
+    }
+
+    // A promise the test lets go of when it says so.
+    const gate = () => { let release; const held = new Promise((r) => { release = r; }); return { held, release }; };
+
+    // ── typing-during-recovery: a text setting typed into while the failed save's read is out stays as typed ──
+    for (const typed of [true, false]) {
+        const t = await open();
+        const box = t.page.byId['aivs-channel_personality'];
+        assert.ok(box && box.dataset.skey === 'channel_personality', 'the personality field is on the page');
+        box.value = 'first'; t.ctx.aivSet('channel_personality', 'first');          // typed "first" and left the field
+        t.net.put = failingPut;
+        const read = gate();
+        t.net.get = async (body, answer) => { const a = answer(); await read.held; return a; };
+        await t.flush();                                                         // the save failed; the read is held
+        if (typed) { box.value = 'second'; t.page.input(box); }                  // typing again, no blur yet
+        read.release(); await settle();
+        if (typed) {
+            assert.strictEqual(box.value, 'second', 'a newer draft typed while the read was out was replaced by the old saved text');
+            t.net.put = null; t.net.get = null;
+            t.ctx.aivSet('channel_personality', 'second');                         // now the field is left: it is sent
+            await t.flush();
+            assert.strictEqual(t.server.settings.channel_personality, 'second', 'the draft is saved once the field is left');
+        } else {
+            assert.strictEqual(box.value, 'old', 'an untouched field goes back to the saved text');
+        }
+    }
+
+    // ── late-enable-success: On landed but its answer was held; Off landed with its answer lost ──
+    for (const newerClick of [true, false]) {
+        const t = await open();
+        const boxes = t.ctx.document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]');
+        const on = gate();
+        let n = 0;
+        t.net.put = async (body, answer) => {
+            n++;
+            t.server.config.enabled = body.enabled;
+            if (n === 1) { const a = answer(); await on.held; return a; }
+            throw new Error('Network error');
+        };
+        for (const el of boxes) el.checked = true;
+        const first = t.ctx.aivSetEnabled(true);
+        await settle();
+        if (newerClick) {
+            for (const el of boxes) el.checked = false;
+            await t.ctx.aivSetEnabled(false);                                       // landed; read again: off
+            assert.ok(boxes.every((el) => el.checked === false), 'off as the server holds it after the lost answer');
+        }
+        t.toasts.length = 0;
+        on.release(); await first; await settle();
+        const enabledToast = t.toasts.some(([k, m]) => k === 'success' && /enabled/.test(m));
+        if (newerClick) {
+            assert.strictEqual(t.server.config.enabled, 0);
+            assert.ok(boxes.every((el) => el.checked === false), `an older Enable answer turned both switches back on (${boxes.map((el) => el.checked)})`);
+            assert.ok(!enabledToast, 'an older Enable answer said "enabled" while the server has them off');
+        } else {
+            assert.ok(boxes.every((el) => el.checked === true && !el.indeterminate), 'with no newer click the Enable answer stands');
+            assert.ok(enabledToast, 'with no newer click it says so');
+        }
+    }
+
+    // ── stale-baseline: a read sent before a later save's answer is not the last saved state ──
+    for (const savedFive of [true, false]) {
+        const t = await open();
+        const move = (v) => { for (const el of controls(t, 'roster_size')) el.value = String(v); t.ctx.aivSet('roster_size', v); };
+        let n = 0, g = 0;
+        const read = gate();
+        t.net.put = (body, answer) => {
+            n++;
+            if (n === 1 || (n === 2 && !savedFive) || n === 3) throw new Error('Failed to save AI viewer config');
+            Object.assign(t.server.settings, body.settings); return answer();
+        };
+        t.net.get = async (body, answer) => { g++; if (g === 1) { const a = answer(); await read.held; return a; } throw new Error('offline'); };
+        move(9); await t.flush();                                                // refused; its read (roster 3) is held
+        if (savedFive) { move(5); await t.flush(); assert.strictEqual(t.server.settings.roster_size, 5); }
+        read.release(); await settle();                                          // the old read comes back now
+        n = 2;
+        move(7); await t.flush();                                                // refused, and the server cannot be read
+        const want = savedFive ? '5' : '3';
+        assert.ok(controls(t, 'roster_size').every((el) => String(el.value) === want), `the sliders go back to the last confirmed ${want} (${controls(t, 'roster_size').map((el) => el.value)})`);
+        assert.strictEqual(String(t.page.byId['aivs-roster_size-val'].textContent), want);
+        assert.strictEqual(String(t.page.byId['aivslot-roster-val'].textContent), want);
+        assert.ok(/Not known right now/.test(state(t)), `the line says it is not known (${state(t)})`);
     }
 
     console.log('ai-viewers-save-failed-puts-back: ok');
