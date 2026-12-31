@@ -479,7 +479,8 @@ async function _rdEpisode(root, id) {
     const title = e ? e.title : (s.is_live ? `${_rdName(u)} is live` : `${_rdName(u)}'s stream`);
     // The shared chip names only the public episode on this page, using its own canonical link.
     // Its question remains unsent; an unwritten or non-public episode offers no context here.
-    const K = window.OpenVibeKit;
+    // globalThis is window in the page; read through it so a page without the kit (or without window) draws no chip.
+    const K = globalThis.OpenVibeKit;
     const ask = e && e.audience === 'public' && typeof title === 'string' && title.trim() && K && typeof K.askAgent === 'function'
         ? K.askAgent({ text: `About the Rundown episode “${title}” on OpenVibe.Live (${location.origin}/rundown/e/${encodeURIComponent(s.id)}): `, small: false })
         : '';
