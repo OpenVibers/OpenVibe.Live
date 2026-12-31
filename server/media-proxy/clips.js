@@ -267,7 +267,9 @@ router.get('/my-stream', requireAuth, async (req, res) => {
 /**
  * "Remove what's already there" beside the AI Moments switch: the AI clips of the caller's own streams, in the background
  * (./ai-clip-removal.js). Only for a channel's owner, and only of that channel: there is no way to name another one.
- *   GET  → { run } (the run going on or just finished, else null); ?count=1 adds { count }, how many there are now
+ * The same run takes the AI's write-up out of the caller's after-show reports (each keeps its stats write-up).
+ *   GET  → { run } (the run going on or just finished, else null); ?count=1 adds { count, recaps }: how many AI clips
+ *          and AI-written reports there are now
  *   POST → 202 { run, started } (started false: the run already going on)
  */
 async function ownChannel(req, res) {
@@ -281,7 +283,10 @@ router.get('/my-stream/ai-removal', requireAuth, async (req, res) => {
         if (!await ownChannel(req, res)) return;
         const run = removal.current(req.user.id);
         const out = { run: removal.view(run) };
-        if (req.query.count === '1' && !(run && run.state === 'running')) out.count = await removal.count(req.user.id);
+        if (req.query.count === '1' && !(run && run.state === 'running')) {
+            out.recaps = await removal.countRecaps(req.user.id);
+            out.count = await removal.count(req.user.id);
+        }
         res.json(out);
     } catch (err) {
         mediaErr(res, err, 'Could not count the AI clips just now');

@@ -45,6 +45,7 @@ const delivery = require('../chat/chat-delivery');
 const chatReads = require('../chat/chat-reads');
 const permissions = require('../auth/permissions');
 const money = require('../monetization/money-authority');
+const { liftSiteAccountBans } = require('./site-bans');
 
 const router = express.Router();
 
@@ -267,14 +268,24 @@ router.post('/users/:id/ban', async (req, res) => {
 // Lifting a site-wide ban is the owner's alone (the owner, 2026-11-13: "admins can't unban … only owner rank, but they can view").
 router.delete('/users/:id/ban', permissions.requireOwner, async (req, res) => {
     try {
-        await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [req.params.id]);
-        require('../auth/usernames').invalidateChannels();
-        await db.run('DELETE FROM bans WHERE user_id = ?', [req.params.id]);
+        const userId = /^\d+$/.test(String(req.params.id)) ? Number(req.params.id) : 0;
+        if (!userId) return res.status(400).json({ error: 'Invalid user id' });
+        // The account's site rows, the address rows written with its bans (site-bans.js), and its stream rows, as
+        // before: all in one transaction, so a failure part way leaves every row and the same unban can be retried.
+        try {
+            await db.tx(async () => {
+                await liftSiteAccountBans(userId);
+                await db.run('DELETE FROM bans WHERE user_id = ?', [userId]);
+            });
+        } finally {
+            db.invalidateIpBanCache();
+            require('../auth/usernames').invalidateChannels();
+        }
 
         await delivery.logModeration({
             scope_type: 'site',
             actor_user_id: req.user.id,
-            target_user_id: Number(req.params.id),
+            target_user_id: userId,
             action_type: 'site_unban',
         });
 

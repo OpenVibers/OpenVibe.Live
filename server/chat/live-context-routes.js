@@ -390,8 +390,22 @@ effectsRouter.post('/ban', async (req, res) => {
         if (!userId) return fail(res, 400, 'user_id required');
         // Lifting a site-wide ban is the owner's alone (2026-11-13), from chat as from the staff console.
         if (!streamId && !permissions.isOwner(actor)) return fail(res, 403, 'Only the owner can lift a site-wide ban.');
-        if (streamId) await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id = ?', [userId, streamId]);
-        else await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
+        if (streamId) {
+            await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id = ?', [userId, streamId]);
+            return res.json({ ok: true });
+        }
+        // The owner's /unban in global chat lifts a site ban as the staff console does (site-bans.js): the account's
+        // site rows, its flag, and the address rows written with its bans, in one transaction. A failure changes nothing
+        // and answers 500, so Chat never confirms an unban that did not happen.
+        try {
+            await db.tx(() => require('../admin/site-bans').liftSiteAccountBans(userId));
+        } catch (err) {
+            console.error('[Chat effects] site unban failed:', err.message);
+            return fail(res, 500, 'Could not lift the ban');
+        } finally {
+            db.invalidateIpBanCache();
+            require('../auth/usernames').invalidateChannels();
+        }
         return res.json({ ok: true });
     }
     if (b.action !== 'ban') return fail(res, 400, 'action must be ban or unban');
