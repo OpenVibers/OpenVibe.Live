@@ -38,7 +38,9 @@
         return n;
     };
     const $ = (sel) => st && st.box.querySelector(sel);
-    const base = () => `/streams/managed/${encodeURIComponent(st.slotId)}/elsewhere/${st.site}`;
+    // Every address and page_ref is the sheet's own (sheet: the one that asked): a slot switched while an answer is
+    // awaited never turns what one sheet sends into a write on another.
+    const base = (sheet = st) => `/streams/managed/${encodeURIComponent(sheet.slotId)}/elsewhere/${sheet.site}`;
     const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
     const check = (field, value) => api(`${base()}/check`, { method: 'POST', body: { field, value } }).then((r) => r.problems || [], () => []);
     const say = (text, kind) => { const s = $('.pt-status'); s.textContent = text || ''; s.dataset.kind = kind || ''; };
@@ -72,22 +74,22 @@
     const asked = {};
     const ticket = (what) => { const n = (asked[what] = (asked[what] || 0) + 1); return () => asked[what] === n; };
     const descChanged = debounce(async () => {
-        const ta = $('#pt-desc');
+        const ta = $('#pt-desc'), mine = st;
         if (!ta || !st.page) return;
         const text = ta.value, newest = ticket('description');
         const problems = await check('description', text);
-        if (!st || !newest() || ta.value !== text) return;
+        if (st !== mine || !newest() || ta.value !== text) return;
         st.descProblems = problems;
         showProblems($('#pt-desc-problems'), problems, (p) => lineOf(text, p.at));
         drawPreview();
         sync();
     }, 250);
     const nameChanged = debounce(async () => {
-        const inp = $('#pt-name');
+        const inp = $('#pt-name'), mine = st;
         if (!inp || !st.page) return;
         const text = inp.value, newest = ticket('name');
         const problems = await check('name', text);
-        if (!st || !newest() || inp.value !== text) return;
+        if (st !== mine || !newest() || inp.value !== text) return;
         st.nameProblems = problems;
         $('#pt-name-problem').textContent = problems.length ? problems[0].words : '';
         sync();
@@ -155,7 +157,7 @@
     }
     const doesOf = (command) => {
         const m = st.presses && Object.hasOwn(st.presses.commands, String(command ?? '')) ? st.presses.commands[command] : null;
-        return m ? { does: m.does, sound: m.sound || '', say: m.say || '' } : { does: 'nothing', sound: '', say: '' };
+        return m ? { does: m.does, sound: m.sound || '', say: m.say || '', stage: m.stage || '' } : { does: 'nothing', sound: '', say: '', stage: '' };
     };
     function drawRow(row) {
         return el('div', { class: 'pt-rs-row', 'aria-hidden': 'true' },
@@ -170,7 +172,10 @@
     }
     // ── What a press does on your stream (server/integrations/rs-presses.js): the choice is Live's, kept by command ──
     const DOES = [['nothing', 'Nothing here'], ['sound', 'Play one of your sounds'], ['say', 'Read out a line you write'],
-        ['overlay', 'Show "NAME pressed LABEL" on your overlay'], ['chat', 'Say "NAME pressed LABEL" in chat']];
+        ['overlay', 'Show "NAME pressed LABEL" on your overlay'], ['chat', 'Say "NAME pressed LABEL" in chat'], ['stage', 'Play it on your stage']];
+    // Add steering buttons: a key each on robotstreamer.com (keycode, and W S A D as alt_keycodes), each played on the stage.
+    const STEER = [['Forward', 38, 87, 'up'], ['Back', 40, 83, 'down'], ['Left', 37, 65, 'left'], ['Right', 39, 68, 'right'],
+        ['Harvest', 32, 0, 'a'], ['Water', 88, 0, 'b']];
     const pressed = () => { st.pressDirty = true; sync(); };
     function doesEdit(b, ri, bi) {
         const id = `pt-does-${ri}-${bi}`;
@@ -179,7 +184,8 @@
             const input = (label, key, attrs) => el('div', { class: 'pt-field' }, el('label', { for: `${id}-${key}`, text: label }),
                 el('input', { id: `${id}-${key}`, class: 'form-input', value: b[key] || '', autocomplete: 'off', ...attrs, on: { input: (e) => { b[key] = e.target.value; pressed(); } } }));
             extra.replaceChildren(b.does === 'sound' ? input('Which sound (its !command)', 'sound', { list: 'pt-sounds', spellcheck: 'false', autocapitalize: 'off', maxlength: 40 })
-                : b.does === 'say' ? input('The line it reads out (only your words are read)', 'say', { maxlength: 200 }) : '');
+                : b.does === 'say' ? input('The line it reads out (only your words are read)', 'say', { maxlength: 200 })
+                    : b.does === 'stage' ? input('The word it plays: up, down, left, right, a, b or your game\'s own', 'stage', { list: 'pt-stage-words', spellcheck: 'false', autocapitalize: 'off', maxlength: 40 }) : '');
         };
         drawExtra();
         return el('div', { class: 'pt-does' }, el('div', { class: 'pt-field' }, el('label', { for: id, text: 'What it does on your stream' }),
@@ -191,27 +197,39 @@
         return el('fieldset', { class: 'pt-row pt-presses' }, el('legend', { text: 'Presses on your stream' }),
             el('label', { class: 'ovk-set-row ovk-set-switch' },
                 el('span', { class: 'ovk-set-text' }, el('b', { text: 'Buttons do something while you are live' }),
-                    el('small', { text: 'Only the buttons you choose below. One press in 5 seconds a person.' })),
+                    el('small', { text: 'Only the buttons you choose below. One press in 5 seconds a person, on your stage one in 0.3 seconds.' })),
                 el('input', { type: 'checkbox', class: 'ovk-switch pt-presses-on', role: 'switch', checked: p.on, on: { change: (e) => { p.on = e.target.checked; pressed(); } } })),
             el('div', { class: 'pt-field' }, el('label', { for: 'pt-cooldown', text: 'Seconds before the same button works again' }),
                 el('input', { id: 'pt-cooldown', class: 'form-input', inputmode: 'numeric', pattern: '[0-9]*', value: String(p.cooldown || 0),
                     on: { input: (e) => { p.cooldown = Number(e.target.value) || 0; pressed(); } } })),
-            el('datalist', { id: 'pt-sounds' }, (st.sounds || []).map((c) => el('option', { value: c }))));
+            el('datalist', { id: 'pt-sounds' }, (st.sounds || []).map((c) => el('option', { value: c }))),
+            el('datalist', { id: 'pt-stage-words' }, ['up', 'down', 'left', 'right', 'a', 'b'].map((w) => el('option', { value: w }))));
     }
     function commandsOf() {
         const commands = {};
         for (const row of st.rows) for (const b of row.buttons) {
             if (!b.command || !b.does || b.does === 'nothing') continue;
-            commands[b.command] = { label: b.label, does: b.does, ...(b.does === 'sound' ? { sound: b.sound || '' } : {}), ...(b.does === 'say' ? { say: b.say || '' } : {}) };
+            commands[b.command] = { label: b.label, does: b.does, ...(b.does === 'sound' ? { sound: b.sound || '' } : {}), ...(b.does === 'say' ? { say: b.say || '' } : {}),
+                ...(b.does === 'stage' ? { stage: b.stage || '' } : {}) };
         }
         return commands;
+    }
+    // One row of six, added to the form only (nothing is saved until Save); the buttons there stay.
+    function addSteering() {
+        const taken = new Set(st.rows.flatMap((r) => r.buttons.map((b) => b.command)));
+        const free = (c) => { let n = c; for (let i = 2; taken.has(n); i++) n = `${c}${i}`; taken.add(n); return n; };
+        st.rows.push({ label: 'Steer the game', buttons: STEER.map(([label, keycode, alt, stage]) => ({ label, command: free(label.toLowerCase()), price: 0,
+            keycode, ...(alt ? { alt_keycodes: [alt] } : {}), style: { bg: '', text: '' }, does: 'stage', sound: '', say: '', stage })) });
+        st.rowsDirty = true; st.pressDirty = true;
+        drawRows(); rowsChanged(); sync();
+        say(`Steering buttons added. Save to put them on ${st.label}.${st.presses.on ? '' : ' Turn on "Buttons do something while you are live" too.'}`, 'ok');
     }
 
     const rowsChanged = debounce(async () => {
         if (!st || !st.page) return;
-        const newest = ticket('panels');
+        const newest = ticket('panels'), mine = st;
         const problems = await check('panels', st.rows);
-        if (!st || !newest()) return;
+        if (st !== mine || !newest()) return;
         st.rowProblems = problems;
         showProblems($('#pt-rows-problems'), problems, (p) => (p.at.button ? `Row ${p.at.row}, button ${p.at.button}` : `Row ${p.at.row || ''}`).trim());
         sync();
@@ -252,8 +270,10 @@
                         on: { click: () => { row.buttons.push({ label: '', command: '', price: 0, style: { bg: '', text: '' } }); drawRows(); touched(); } } }),
                     el('button', { type: 'button', class: 'ovk-btn ovk-btn--danger', text: `Remove row ${ri + 1}`,
                         on: { click: () => { st.rows.splice(ri, 1); drawRows(); touched(); } } })));
-        }), el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', disabled: st.rows.length >= max.rows, text: 'Add a row',
-            on: { click: () => { st.rows.push({ label: '', buttons: [] }); drawRows(); touched(); } } }));
+        }), el('div', { class: 'pt-actions' }, el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', disabled: st.rows.length >= max.rows, text: 'Add a row',
+            on: { click: () => { st.rows.push({ label: '', buttons: [] }); drawRows(); touched(); } } }),
+            st.presses ? el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet pt-steer', disabled: st.rows.length >= max.rows || max.buttons < STEER.length,
+                text: 'Add steering buttons', on: { click: addSteering } }) : null));
         if (window.OpenVibeColorPicker) window.OpenVibeColorPicker.init(list);
     }
 
@@ -281,7 +301,7 @@
         // The page there is another one now (the YouTube broadcast ended): shown as it is, so nothing goes over it unseen.
         if (d && d.code === 'page-moved') {
             const mine = st;
-            api(base()).then((fresh) => {
+            api(base(mine)).then((fresh) => {
                 if (st !== mine) return;
                 Object.assign(st, { page: fresh.page, versions: fresh.versions || {}, pageRef: fresh.page_ref });
                 (st.site === SITE ? fill : siteFill)();
@@ -289,37 +309,60 @@
         }
     }
     // Each save and take-back names the page it was shown (server/profiles-elsewhere: page_ref).
-    const named = (body) => ({ ...body, page_ref: st.pageRef });
+    const named = (body, sheet = st) => ({ ...body, page_ref: sheet.pageRef });
+    // While a save runs the form holds still: what is sent is what was shown when Save was pressed, and the page read
+    // back after it is never drawn over something typed meanwhile.
+    function freeze(on) {
+        const body = st.box.querySelector(':scope > .ovk-sheet-body');
+        if (!body) return;
+        if (on && body.contains(document.activeElement)) document.activeElement.blur();
+        body.inert = on;
+    }
+    // work(mine): every write in it names the sheet Save was pressed on (base(mine), named(…, mine)). What comes back is
+    // drawn only while that sheet is still the open one: another slot's sheet opened meanwhile is never redrawn by it.
     async function run(work, done) {
-        st.busy = true; sync(); say(`Saving on ${st.label}…`);
+        st.busy = true; freeze(true); sync(); say(`Saving on ${st.label}…`);
+        const mine = st;
         try {
-            const out = await work();
-            const fresh = await api(base());
-            Object.assign(st, { page: fresh.page, versions: fresh.versions, pageRef: fresh.page_ref });
-            (st.site === SITE ? fill : siteFill)();
-            say(out.changed ? done : `Nothing changed: ${st.label} already shows this.`, 'ok');
-        } catch (err) { fail(err); } finally { st.busy = false; sync(); }
+            const out = await work(mine);
+            if (st !== mine) return;
+            const fresh = await api(base(mine));
+            if (st !== mine) return;
+            Object.assign(mine, { page: fresh.page, versions: fresh.versions, pageRef: fresh.page_ref });
+            (mine.site === SITE ? fill : siteFill)();
+            say(out.changed ? done : `Nothing changed: ${mine.label} already shows this.`, 'ok');
+        } catch (err) { if (st === mine) fail(err); } finally { if (st === mine) { st.busy = false; freeze(false); sync(); } }
     }
     function save() {
         if (st.tab === 'page') {
             const changes = {};
             if ($('#pt-name').value !== st.page.name) changes.name = $('#pt-name').value;
             if ($('#pt-desc').value !== st.page.description) changes.description = $('#pt-desc').value;
-            return run(() => api(base(), { method: 'PUT', body: named(changes) }), 'Saved. People on your RobotStreamer page see it within a minute.');
+            return run((mine) => api(base(mine), { method: 'PUT', body: named(changes, mine) }), 'Saved. People on your RobotStreamer page see it within a minute.');
         }
-        return run(async () => {
+        // Both taken at once, as shown when Save was pressed: the rows there and what each press does here match.
+        const rowsDirty = !!st.rowsDirty;
+        const panels = JSON.parse(JSON.stringify(st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, stage, ...b }) => b) }))));
+        // Saved with every change of the rows too: a press finds its button by the command, says it by the label.
+        const choice = st.presses && (st.pressDirty || rowsDirty) ? { on: st.presses.on, cooldown: st.presses.cooldown, commands: commandsOf() } : null;
+        return run(async (mine) => {
+            // Taken before the first answer is awaited: the slot and page Save was pressed on, whatever is open after it.
+            const at = base(mine), rowsBody = named({ panels }, mine);
+            // Asked first: a choice that would be refused stops here, before the rows are written there.
+            if (choice) {
+                const { problems = [] } = await api(`${at}/presses/check`, { method: 'POST', body: choice });
+                if (problems.length) throw { status: 400, message: problems[0], data: { problems } };
+            }
             // The rows are RobotStreamer's (one save a minute); what a press does is Live's own, saved right after.
-            const panels = st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, ...b }) => b) }));
-            const out = st.rowsDirty ? await api(base(), { method: 'PUT', body: named({ panels }) }) : { changed: false };
-            // Saved with every change of the rows too: a press finds its button by the command, says it by the label.
-            if (st.presses && (st.pressDirty || st.rowsDirty)) {
-                st.presses = await api(`${base()}/presses`, { method: 'PUT', body: { on: st.presses.on, cooldown: st.presses.cooldown, commands: commandsOf() } });
+            const out = rowsDirty ? await api(at, { method: 'PUT', body: rowsBody }) : { changed: false };
+            if (choice) {
+                mine.presses = await api(`${at}/presses`, { method: 'PUT', body: choice });
                 return { changed: true };
             }
             return out;
-        }, st.rowsDirty ? 'Saved. Your buttons are on RobotStreamer.' : 'Saved. A press does this from now on.');
+        }, rowsDirty ? 'Saved. Your buttons are on RobotStreamer.' : 'Saved. A press does this from now on.');
     }
-    const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: st.tab === 'page' ? 'description' : 'panels' }) }), 'Taken back.');
+    const takeBack = () => run((mine) => api(`${base(mine)}/take-back`, { method: 'POST', body: named({ field: mine.tab === 'page' ? 'description' : 'panels' }, mine) }), 'Taken back.');
 
     function fill() {
         $('#pt-name').maxLength = st.fields.name.max;
@@ -381,23 +424,24 @@
     /** Open the slot's page there: its owner only (the server answers 403 to anybody else). */
     async function open(slotId, robotId) {
         if (st && st.box.isConnected) st.box.remove();
-        st = { site: SITE, label: LABELS[SITE], slotId, robotId, tab: 'page', width: window.matchMedia('(min-width: 760px)').matches ? 'computer' : 'phone', descProblems: [], nameProblems: [], rowProblems: [], rows: [] };
-        st.box = build();
-        document.body.append(st.box);
-        st.box.addEventListener('close', () => { if (st && st.box) st.box.remove(); st = null; });
-        st.box.showModal();
+        const mine = st = { site: SITE, label: LABELS[SITE], slotId, robotId, tab: 'page', width: window.matchMedia('(min-width: 760px)').matches ? 'computer' : 'phone', descProblems: [], nameProblems: [], rowProblems: [], rows: [] };
+        const box = st.box = build();
+        document.body.append(box);
+        // A's close event can come after B is open (it is queued): it takes away A's own sheet, never B's.
+        box.addEventListener('close', () => { box.remove(); if (st === mine) st = null; });
+        box.showModal();
         say('Reading your page on RobotStreamer…');
         try {
-            const data = await api(base());
-            if (!st) return;
-            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
-            const presses = await api(`${base()}/presses`).catch(() => null), sounds = await soundsOf();
-            if (!st) return;
-            Object.assign(st, { presses, sounds });
+            const data = await api(base(mine));
+            if (st !== mine) return;
+            Object.assign(mine, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
+            const presses = await api(`${base(mine)}/presses`).catch(() => null), sounds = await soundsOf();
+            if (st !== mine) return;
+            Object.assign(mine, { presses, sounds });
             fill();
             say('');
             showTab('page');
-        } catch (err) { if (st) fail(err); }
+        } catch (err) { if (st === mine) fail(err); }
     }
 
     // ── Twitch, YouTube, Kick: the fields that site has (fields()), nothing more ──
@@ -446,7 +490,7 @@
     function siteSave() {
         const changes = {};
         for (const [k, inp] of Object.entries(st.inputs)) if (!inp.disabled && inp.value !== (st.page[k] ?? '')) changes[k] = inp.value;
-        return run(() => api(base(), { method: 'PUT', body: named(changes) }), `Saved. It is on ${st.label} now.`);
+        return run((mine) => api(base(mine), { method: 'PUT', body: named(changes, mine) }), `Saved. It is on ${st.label} now.`);
     }
     function siteField(k, rule) {
         const id = `pt-f-${k}`, words = (rule.label || k).toLowerCase();
@@ -470,7 +514,7 @@
             inp, line,
             el('div', { class: 'pt-field-foot' }, el('span', { class: 'pt-count ovk-muted', 'data-count': k, 'aria-live': 'polite' }),
                 el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', 'data-back': k, hidden: true, text: 'Take back', 'aria-label': `Take back your ${words}`,
-                    on: { click: () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: k }) }), `Your ${words} is back as before your last save.`) } })));
+                    on: { click: () => run((sheet) => api(`${base(sheet)}/take-back`, { method: 'POST', body: named({ field: k }, sheet) }), `Your ${words} is back as before your last save.`) } })));
     }
     /** Open the slot's page on Twitch, YouTube or Kick: its owner only (the server answers 403 to anybody else). */
     async function openSite(slotId, site) {
@@ -490,7 +534,7 @@
         box.showModal();
         say(`Reading your page on ${st.label}…`);
         try {
-            const data = await api(base());
+            const data = await api(base(mine));
             if (st !== mine) return;
             Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
             $('.pt-site-fields').replaceChildren(...Object.entries(data.fields).map(([k, rule]) => siteField(k, rule)));

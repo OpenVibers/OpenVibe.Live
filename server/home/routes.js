@@ -1096,16 +1096,29 @@ router.get('/discover', optionalAuth, async (req, res) => {
         const strip = (s) => { if (!s) return s; const { stream_key, managed_stream_key, ...rest } = s; return rest; };
         const live = require('../streaming/media-seen').withMedia(await db.getListedStreams() || []).filter(s => s.user_id !== exclude).slice(0, 6).map(strip);
         await require('../streaming/viewer-totals').attach(live);
-        let clips = [];
+        // OpenVibe.Media's clip list gets the reports' budget too (its own wait is 30 s): a Media that does not answer, or
+        // answers an error, leaves the row empty this time, and that answer is not kept (`cut` below).
+        let clips = [], clipsCut = false;
         try {
-            const co = await media.listClips({ order: 'views', limit: 40 });
-            const all = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => (c.status === 'ready' || !c.status) && lookups.isPublic(c) && (c.channel_user_id || c.user_id) !== exclude);
+            let clipsTimer = null;
+            const co = await Promise.race([
+                media.listClips({ order: 'views', limit: 40 }, { timeoutMs: 900 }),
+                new Promise((resolve, reject) => { clipsTimer = setTimeout(reject, 900, new Error('Media did not answer in time')); }),
+            ]).finally(() => clearTimeout(clipsTimer));
+            // An answer that is neither a list nor { clips: [...] } (an HTTP 200 whose body did not parse reaches here as
+            // null) says nothing about the clips: shown empty this time and not kept, like an error. { clips: [] } is a real "none".
+            const rows = Array.isArray(co) ? co : Array.isArray(co?.clips) ? co.clips : null;
+            if (!rows) clipsCut = true;
+            const all = (rows || []).filter(c => (c.status === 'ready' || !c.status) && lookups.isPublic(c) && (c.channel_user_id || c.user_id) !== exclude);
             const weekAgo = Date.now() - 7 * 86400000;
             const fresh = all.filter(c => Date.parse(String(c.created_at || '').replace(' ', 'T') + 'Z') >= weekAgo);
             clips = (fresh.length >= 4 ? fresh : all).slice(0, 8).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), username: c.streamer_username || c.channel_username || c.username || null, display_name: c.streamer_display_name || c.channel_display_name || c.display_name || null, created_at: c.created_at, fresh: fresh.length >= 4 }));
-        } catch { clips = []; }
-        let recaps = [];
-        try { recaps = await require('../recap/recap').listRecentRecaps(6, exclude); } catch { recaps = []; }
+        } catch { clips = []; clipsCut = true; }
+        // Each report is checked with OpenVibe.Media (recap.shownToEveryone, up to 5 s a page), so it gets the budget the
+        // digest's report links have: one not answered by then, or one Media answered an error for, is left out this
+        // time, and that shorter list is not kept.
+        let recaps = [], recapsCut = false;
+        try { recaps = await require('../recap/recap').listRecentRecaps(6, exclude, { budgetMs: 900, onLate: () => { recapsCut = true; } }); } catch { recaps = []; recapsCut = true; }
         let star = null;
         try {
             const starJob = require('./star-job');
@@ -1141,8 +1154,9 @@ router.get('/discover', optionalAuth, async (req, res) => {
                 .sort((a, b) => b.score - a.score).slice(0, 8);
         } catch { similar = []; }
         const data = { channel: me ? { username: me.username, display_name: me.display_name || me.username } : null, live, clips, recaps, star, similar };
-        _discoverCache.set(uname, { at: Date.now(), data });
-        res.set('Cache-Control', 'public, max-age=30');
+        const cut = recapsCut || clipsCut;
+        if (!cut) _discoverCache.set(uname, { at: Date.now(), data });
+        res.set('Cache-Control', cut ? 'no-store' : 'public, max-age=30');
         res.json(data);
     } catch (err) {
         console.error('[Home] discover error:', err.message);

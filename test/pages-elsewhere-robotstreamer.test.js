@@ -64,6 +64,7 @@ const sentBodies = [];
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
 const RS_OK = /^[A-Za-z0-9 .,<>=?&:/\-_#!$]*$/;
 let refuseWord = null;   // a rule of RobotStreamer's we do not know: refused there, passed here
+let dropKeys = false;    // a page there that keeps a button but not its alt_keycodes
 let failNext = null;
 svc._rsApiPost = async (path, body) => {
     if (failNext) { const e = failNext; failNext = null; throw e; }
@@ -90,6 +91,8 @@ svc._rsApiPost = async (path, body) => {
             } else kept.robot_desc = r.robot_desc;
             if (/REFUSE/.test(r.robot_name)) error.push({ field: `robot_name${r.robot_id}`, error: `robot:${r.robot_id} name not allowed` });
             else kept.robot_name = r.robot_name;
+            if (dropKeys && Array.isArray(r.panels)) kept.panels = r.panels.map((pp) => ({ ...pp, button_panels: (pp.button_panels || []).map((row) => ({ ...row,
+                buttons: (row.buttons || []).map(({ alt_keycodes, ...b }) => b) })) }));
             next.set(String(r.robot_id), kept);
         }
         acc.robots = next;   // a robot left out is deleted
@@ -324,6 +327,34 @@ await assert.rejects(fresh.takeBack({ site: 'robotstreamer', userId: 2, slotId: 
 for (let i = 0; i < 7; i++) { later(); await fresh.save({ site: 'robotstreamer', userId: 1, slotId: s43, changes: { description: `Version ${i}` } }); }
 const keptRows = await raw.prepare("SELECT value FROM page_elsewhere_versions WHERE user_id = 1 AND field = 'description' AND page_ref LIKE '%/43' ORDER BY id DESC").all();
 assert.deepStrictEqual(keptRows.map(k => JSON.parse(k.value)), ['Version 5', 'Version 4', 'Version 3', 'Version 2', 'Version 1'], 'the five before the last save');
+
+// Keys only: a keyless "Steer the game" row there, taken out and added again as the preset (the same labels,
+// commands, prices and colours, with the arrows and W S A D): written, and read back with its keys.
+const STEER_KEYS = [['Forward', 'forward', 38, 87], ['Back', 'back', 40, 83], ['Harvest', 'harvest', 32]];
+const keyless = { label: 'Steer the game', buttons: STEER_KEYS.map(([label, command]) => ({ label, command, price: 0, style: { bg: '', text: '' } })) };
+const preset = { label: 'Steer the game', buttons: STEER_KEYS.map(([label, command, keycode, alt]) => ({ label, command, price: 0, keycode, ...(alt ? { alt_keycodes: [alt] } : {}), style: { bg: '', text: '' } })) };
+const drive = { from: 0, label: 'Drive', buttons: [{ from: [0, 0], label: 'Fwd', command: 'f', price: 0, style: { bg: '222222', text: 'ffffff' } }] };
+const keysThere = () => accounts.alex.robots.get('42').panels[0].button_panels[1].buttons.map((b) => [b.keycode, b.alt_keycodes]);
+accounts.alex.robots.get('42').panels = [{ button_panels: [JSON.parse(JSON.stringify(panels[0].button_panels[0])), JSON.parse(JSON.stringify(keyless))] }];
+later();
+sets = calls.set;
+let keysOut = await fresh.save({ site: 'robotstreamer', userId: 1, slotId: s42, changes: { panels: [drive, preset] } });
+assert.deepStrictEqual([keysOut.changed, calls.set], [true, sets + 1], 'keys-only: a save that only gives the buttons their keys is written');
+assert.deepStrictEqual(keysThere(), [[38, [87]], [40, [83]], [32, undefined]], 'keys-only: and the page there has them');
+later();
+sets = calls.set;
+keysOut = await fresh.save({ site: 'robotstreamer', userId: 1, slotId: s42, changes: { panels: [drive, { from: 1, label: 'Steer the game',
+    buttons: preset.buttons.map(({ keycode, alt_keycodes, ...b }, i) => ({ ...b, from: [1, i] })) }] } });
+assert.deepStrictEqual([keysOut.changed, calls.set], [false, sets], 'keys-only: the same keys kept from the buttons there: nothing written');
+keysOut = await fresh.save({ site: 'robotstreamer', userId: 1, slotId: s42, changes: { panels: [drive, { ...preset, buttons: preset.buttons.map((b) => ({ ...b, keycode: String(b.keycode) })) }] } });
+assert.deepStrictEqual([keysOut.changed, calls.set], [false, sets], 'keys-only: the same keys sent again (a keycode as text too): nothing written');
+accounts.alex.robots.get('42').panels = [{ button_panels: [JSON.parse(JSON.stringify(panels[0].button_panels[0])), JSON.parse(JSON.stringify(keyless))] }];
+later();
+dropKeys = true;
+await assert.rejects(fresh.save({ site: 'robotstreamer', userId: 1, slotId: s42, changes: { panels: [drive, preset] } }),
+    (e) => e.status === 502 && /did not keep your panels/.test(e.message), 'keys-only: a page there that dropped the alternatives is said as not kept');
+dropKeys = false;
+accounts.alex.robots.get('42').panels = panels;
 
 assert.strictEqual(robotIds(), '42,43,44', 'no robot was ever lost');
 assert.deepStrictEqual([...accounts.sam.robots.keys()], ['90'], 'nobody else\'s account was written');

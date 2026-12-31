@@ -10,7 +10,14 @@
  *  - the problems show as you type, in plain words with where; Save waits until there are none;
  *  - nothing below the text moves while typing (the count, the problems, the preview and Save keep their place);
  *  - a ready part asks for a picture on i.imgur.com, refuses another address there and then, and goes in at the cursor;
- *  - Save and Take back; the button rows tab draws a row in its colours and saves where each button came from.
+ *  - Save and Take back; the button rows tab draws a row in its colours and saves where each button came from;
+ *  - Add steering buttons: a row of six mapped to the stage, in the form only, the buttons there kept; Save sends their
+ *    keys (the arrows, Space and X, W S A D as alt_keycodes), which the server writes for a new button;
+ *  - a stage button with no word stops Save before the rows are written there (the real rs-presses rules);
+ *  - held-save: while the rows' PUT is held, typing reaches nothing, so the rows there and what each press does here
+ *    are one snapshot (a command renamed before Save is the new name in both) and the form shows what was saved;
+ *  - switch-during-check: Save on slot A, its press check (or its rows' PUT) held, A closed and slot B opened: every
+ *    write goes to A with A's page_ref, nothing is written to B and B's sheet is not redrawn; staying on A, both land.
  *
  *   ov test test/page-there-chrome.test.js      (OV_PAGE_THERE_SHOTS=<dir> keeps screenshots)
  */
@@ -23,12 +30,20 @@ const h = require('openvibe-shared/browser-harness');
 const { gotoReady, afterPaint } = require('./helpers/chrome-ready');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('page-there-chrome: skipped (no Chrome)'); process.exit(0); }
 const rs = require('../server/profiles-elsewhere/robotstreamer');
+const rsPresses = require('../server/integrations/rs-presses');
 
 const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 const shared = (p) => fs.readFileSync(path.join(root, 'node_modules/openvibe-shared', p), 'utf8');
 const ROWS = [{ label: 'Drive', buttons: [{ label: 'Fwd', command: 'f', price: 0, keycode: 87, style: { bg: '222222', text: 'ffffff' }, alt_keycodes: [38], sound: 'snd_9' }] }];
 let page, versions, puts, presses, pressPuts;
+let holdPut = null;   // an array: the rows' PUT waits there until the test lets it answer
+let holdCheck = null; // an array: the press check waits there until the test lets it answer
+let aRef = null;      // slot A's page_ref, when the test gives it one
+// Slot B (8): another slot's page with rows of its own; every write to it is kept to be counted.
+const API_B = '/api/streams/managed/8/elsewhere/robotstreamer';
+const ROWS_B = [{ label: 'B row', buttons: [{ label: 'Go', command: 'go', price: 0, style: { bg: '333333', text: 'ffffff' } }] }];
+let bWrites = [];
 const reset = () => {
     page = { name: 'Rover 6980', description: 'Welcome to the rover.<br><a href=https://openvibe.live>OpenVibe.Live</a>', panels: JSON.parse(JSON.stringify(ROWS)) };
     versions = { name: 0, description: 0, panels: 0 };
@@ -67,18 +82,38 @@ const server = http.createServer((req, res) => {
         const json = body ? JSON.parse(body) : {};
         const send = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
         if (url.pathname === '/api/sounds/channel/1') return send(200, { sounds: [{ command: 'bonk' }, { command: 'airhorn' }, { command: 'bonk' }] });
+        if (url.pathname.startsWith(API_B)) {
+            if (req.method === 'GET' && url.pathname === API_B) return send(200, { site: 'RobotStreamer', fields: rs.fields(), versions: { name: 0, description: 0, panels: 0 }, page_ref: 'b-ref',
+                page: { name: 'Slot B rover', description: 'Slot B page.', panels: JSON.parse(JSON.stringify(ROWS_B)) } });
+            if (req.method === 'GET' && url.pathname === `${API_B}/presses`) return send(200, { on: true, cooldown: 0, commands: { go: { label: 'Go', does: 'chat' } } });
+            if (req.method === 'POST' && url.pathname === `${API_B}/check`) return send(200, { problems: rs.check(json.field, json.value) });
+            bWrites.push({ method: req.method, path: url.pathname, body: json });
+            return send(200, { changed: true, problems: [] });
+        }
+        if (url.pathname === `${API}/presses/check` && req.method === 'POST') {
+            const reply = () => send(200, { problems: rsPresses.check(json).problems || [] });
+            return holdCheck ? holdCheck.push(reply) : reply();
+        }
         if (url.pathname === `${API}/presses`) {
-            if (req.method === 'PUT') { pressPuts.push(json); presses = json; }
+            if (req.method === 'PUT') {
+                const c = rsPresses.check(json);
+                if (c.problems) return send(400, { error: c.problems[0], problems: c.problems });
+                pressPuts.push(json); presses = json;
+            }
             return send(200, presses);
         }
-        if (req.method === 'GET' && url.pathname === API) return send(200, { site: 'RobotStreamer', fields: rs.fields(), page, versions });
+        if (req.method === 'GET' && url.pathname === API) return send(200, { site: 'RobotStreamer', fields: rs.fields(), page, versions, ...(aRef ? { page_ref: aRef } : {}) });
         // A name of 200 letters is answered late: after the answer to what was typed next.
         if (req.method === 'POST' && url.pathname === `${API}/check`) return setTimeout(() => send(200, { problems: rs.check(json.field, json.value) }), json.field === 'name' && String(json.value).length >= 200 ? 900 : 0);
         if (req.method === 'PUT' && url.pathname === API) {
             puts.push(json);
-            for (const [k, v] of Object.entries(json)) { const p = rs.check(k, v); if (p.length) return send(400, { error: p[0].words, problems: p }); }
-            for (const [k, v] of Object.entries(json)) { versions[k]++; page[k] = v; }
-            return send(200, { changed: true, page });
+            const fields = Object.entries(json).filter(([k]) => k !== 'page_ref');
+            const reply = () => {
+                for (const [k, v] of fields) { const p = rs.check(k, v); if (p.length) return send(400, { error: p[0].words, problems: p }); }
+                for (const [k, v] of fields) { versions[k]++; page[k] = v; }
+                return send(200, { changed: true, page });
+            };
+            return holdPut ? holdPut.push(reply) : reply();
         }
         if (req.method === 'POST' && url.pathname === `${API}/take-back`) { versions[json.field]--; page[json.field] = ROWS && json.field === 'panels' ? ROWS : 'Taken back text'; return send(200, { changed: true, page }); }
         return send(404, { error: 'Not found' });
@@ -121,6 +156,77 @@ const shot = async (p, name) => {
 };
 const type = async (p, text) => { await p.send('Input.insertText', { text }); };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// switch-during-check: steering added to slot A's empty rows, Save pressed, then the press check (or the rows' PUT) held
+// while A is closed and slot B opened from the Go live screen (broadcast-workspace.js: ovPageThere.open(selected slot)).
+async function switchDuringCheck(browser, base) {
+    const context = await browser.newContext();
+    const p = await h.openPage(browser, context, { width: 1280, height: 900 });
+    const sheet = () => p.evaluate(`(() => { const b = document.getElementById('ov-page-there'); return b && { open: b.open, n: document.querySelectorAll('#ov-page-there').length, name: b.querySelector('#pt-name').value,
+        desc: b.querySelector('#pt-desc').value, rows: [...b.querySelectorAll('.pt-rs-btn')].map((x) => x.textContent), status: b.querySelector('.pt-status').textContent }; })()`);
+    const status = async () => (await sheet() || {}).status;
+    const saveA = async (hold) => {
+        reset(); page.panels = []; aRef = 'a-ref'; bWrites = [];
+        await gotoReady(p, `${base}/?theme=dark`, { mounted: '#open' });
+        await p.evaluate(`document.getElementById('open').click()`);
+        await h.eventually(async () => assert.strictEqual((await sheet() || {}).name, 'Rover 6980'), { timeout: 8000, every: 50 });
+        await p.evaluate(`document.querySelector('input[name="pt-tab"][value="rows"]').click()`);
+        await p.evaluate(`document.querySelector('.pt-steer').click()`);
+        await h.eventually(async () => assert.strictEqual(await p.evaluate(`document.querySelector('.pt-save').disabled`), false), { timeout: 4000, every: 50 });
+        hold();
+        await p.evaluate(`document.querySelector('.pt-save').click()`);
+    };
+    const STAGE = ['up', 'down', 'left', 'right', 'a', 'b'];
+    const aLanded = async () => {
+        await h.eventually(async () => assert.ok(puts.length === 1 && pressPuts.length === 1, JSON.stringify([puts.length, pressPuts.length, bWrites.map((w) => `${w.method} ${w.path}`)])), { timeout: 4000, every: 50 });
+        assert.strictEqual(puts[0].page_ref, 'a-ref', 'the rows go to A with A\'s page_ref');
+        assert.deepStrictEqual(puts[0].panels.map((r) => r.buttons.map((b) => b.command)), [['forward', 'back', 'left', 'right', 'harvest', 'water']]);
+        assert.deepStrictEqual(Object.values(pressPuts[0].commands).map((c) => c.stage), STAGE, 'what each press does goes to A');
+    };
+    const switchToB = async (sameTick) => {
+        await p.evaluate(`(() => { document.querySelector('#ov-page-there > .ovk-sheet-head .pt-close').click(); ${sameTick ? `ovPageThere.open(8, '7000');` : ''} })()`);
+        if (!sameTick) {
+            await h.eventually(async () => assert.strictEqual(await sheet(), null), { timeout: 4000, every: 50 });
+            await p.evaluate(`ovPageThere.open(8, '7000')`);
+        }
+        await h.eventually(async () => assert.strictEqual((await sheet() || {}).name, 'Slot B rover', JSON.stringify(await sheet())), { timeout: 4000, every: 50 });
+    };
+    const bUntouched = async (why) => {
+        assert.deepStrictEqual(bWrites, [], `${why}: nothing is written to slot B`);
+        const b = await sheet();
+        assert.deepStrictEqual(b && [b.open, b.n, b.name, b.desc, b.status], [true, 1, 'Slot B rover', 'Slot B page.', ''], `${why}: slot B's sheet is still B's, not redrawn`);
+        await p.evaluate(`document.querySelector('input[name="pt-tab"][value="rows"]').click()`);
+        assert.deepStrictEqual((await sheet()).rows, ['Go'], `${why}: slot B's rows are B's own`);
+    };
+    try {
+        // The press check held; A closed, B opened once A is gone and read; then the check answers.
+        await saveA(() => { holdCheck = []; });
+        await h.eventually(async () => assert.strictEqual(holdCheck.length, 1), { timeout: 4000, every: 50 });
+        await switchToB(false);
+        const checks = holdCheck; holdCheck = null;
+        for (const reply of checks) reply();
+        await aLanded();
+        await bUntouched('switch-during-check');
+        // The rows' PUT held; A closed and B opened in the same moment (A's close event comes after B is open).
+        await saveA(() => { holdPut = []; });
+        await h.eventually(async () => assert.strictEqual(puts.length, 1), { timeout: 4000, every: 50 });
+        await switchToB(true);
+        const held = holdPut; holdPut = null;
+        for (const reply of held) reply();
+        await aLanded();
+        await bUntouched('switch-during-put');
+        // Staying on A: the check held and answered, both writes land on A and A shows them saved.
+        await saveA(() => { holdCheck = []; });
+        await h.eventually(async () => assert.strictEqual(holdCheck.length, 1), { timeout: 4000, every: 50 });
+        const stay = holdCheck; holdCheck = null;
+        for (const reply of stay) reply();
+        await aLanded();
+        await h.eventually(async () => assert.strictEqual(await status(), 'Saved. Your buttons are on RobotStreamer.'), { timeout: 4000, every: 50 });
+        assert.deepStrictEqual(bWrites, [], 'stay: nothing is written to slot B');
+        assert.deepStrictEqual(await p.evaluate('window.__errs'), [], 'no errors on the page');
+        console.log('page-there-chrome switch-during-check: A\'s writes stay A\'s, B untouched');
+    } finally { aRef = null; holdCheck = null; holdPut = null; await context.dispose(); }
+}
 
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
@@ -213,7 +319,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             const doesFacts = () => p.evaluate(`(() => { const s = document.querySelector('.pt-does select');
                 return { does: s.value, options: s.options.length, extra: [...document.querySelectorAll('.pt-does-extra input')].map((i) => i.value),
                     on: document.querySelector('.pt-presses-on').checked, sounds: [...document.querySelectorAll('#pt-sounds option')].map((o) => o.value) }; })()`);
-            assert.deepStrictEqual(await doesFacts(), { does: 'say', options: 5, extra: ['Forward we go'], on: false, sounds: ['airhorn', 'bonk'] }, `${at}: the button says what it does`);
+            assert.deepStrictEqual(await doesFacts(), { does: 'say', options: 6, extra: ['Forward we go'], on: false, sounds: ['airhorn', 'bonk'] }, `${at}: the button says what it does`);
             const putsBefore = puts.length;
             await p.evaluate(`document.querySelector('.pt-presses-on').closest('label').click()`);
             await p.evaluate(`(() => { const s = document.querySelector('.pt-does select'); s.value = 'sound'; s.dispatchEvent(new Event('change')); })()`);
@@ -232,6 +338,56 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             assert.deepStrictEqual(pressPuts.at(-1), { on: true, cooldown: 10, commands: { f: { label: 'Fwd', does: 'sound', sound: 'bonk' } } }, `${at}: saved as chosen`);
             assert.strictEqual(puts.length, putsBefore, 'only what a press does changed: nothing is sent to RobotStreamer');
             assert.deepStrictEqual((await doesFacts()).extra, ['bonk'], 'shown again as saved');
+            // Add steering buttons: one row of six played on the stage, in the form only; the buttons there stay.
+            const putsAt = puts.length, pressAt = pressPuts.length;
+            await p.evaluate(`document.querySelector('.pt-steer').click()`);
+            const steerFacts = () => p.evaluate(`(() => { const rows = [...document.querySelectorAll('.pt-rows > fieldset.pt-row:not(.pt-presses)')], last = rows.at(-1);
+                return { rows: rows.length, first: [...rows[0].querySelectorAll('.pt-rs-btn')].map((b) => b.textContent), labels: [...last.querySelectorAll('.pt-rs-btn')].map((b) => b.textContent),
+                    does: [...last.querySelectorAll('.pt-does select')].map((x) => x.value), words: [...last.querySelectorAll('.pt-does-extra input')].map((i) => i.value),
+                    wordList: [...document.querySelectorAll('#pt-stage-words option')].map((o) => o.value), status: document.querySelector('.pt-status').textContent }; })()`);
+            assert.deepStrictEqual(await steerFacts(), { rows: 2, first: ['Fwd'], labels: ['Forward', 'Back', 'Left', 'Right', 'Harvest', 'Water'], does: Array(6).fill('stage'),
+                words: ['up', 'down', 'left', 'right', 'a', 'b'], wordList: ['up', 'down', 'left', 'right', 'a', 'b'], status: 'Steering buttons added. Save to put them on RobotStreamer.' }, `${at}: a steering row`);
+            assert.deepStrictEqual([puts.length, pressPuts.length], [putsAt, pressAt], 'Add steering buttons saves nothing by itself');
+            f = await facts(p);
+            assert.ok(f.pageW <= width && f.bodyOver <= 0, `${at}: steering, no sideways scroll`);
+            assert.deepStrictEqual(f.small, [], `${at}: steering, every control is a 44 px target`);
+            await p.evaluate(`document.querySelectorAll('.pt-rows > fieldset.pt-row')[2].scrollIntoView({ block: 'start' })`);
+            await shot(p, `steer-row-${width}-${t}`);
+            await p.evaluate(`document.querySelector('.pt-steer').scrollIntoView({ block: 'end' })`);
+            await shot(p, `steer-${width}-${t}`);
+            const steerRow = `document.querySelectorAll('.pt-rows > fieldset.pt-row:not(.pt-presses)')[1]`;
+            const setIn = (sel, v) => p.evaluate(`(() => { const i = ${sel}; i.value = ${JSON.stringify(v)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+            const status = () => p.evaluate(`document.querySelector('.pt-status').textContent`);
+            const saveOn = () => h.eventually(async () => assert.strictEqual(await p.evaluate(`document.querySelector('.pt-save').disabled`), false), { timeout: 4000, every: 50 });
+            // A stage button with no word: said, and nothing written there or here.
+            const waterWord = `${steerRow}.querySelectorAll('.pt-does-extra input')[5]`;
+            await setIn(waterWord, '');
+            await saveOn();
+            await p.evaluate(`document.querySelector('.pt-save').click()`);
+            await h.eventually(async () => assert.ok(/Water.*stage/.test(await status()), await status()), { timeout: 4000, every: 50 });
+            assert.deepStrictEqual([puts.length, pressPuts.length], [putsAt, pressAt], `${at}: a blank stage word stops Save before the rows are written`);
+            await setIn(waterWord, 'b');
+            // held-save: Forward's command renamed before Save; then, while the rows' PUT is held, typed into again.
+            const fwdCommand = `${steerRow}.querySelector('.pt-btn-grid').querySelectorAll('input')[1]`;
+            await setIn(fwdCommand, 'north');
+            await saveOn();
+            holdPut = [];
+            await p.evaluate(`${fwdCommand}.focus()`);
+            await p.evaluate(`document.querySelector('.pt-save').click()`);
+            await h.eventually(async () => assert.strictEqual(puts.length, putsAt + 1), { timeout: 4000, every: 50 });
+            await type(p, 'east');
+            const held = holdPut; holdPut = null;
+            for (const reply of held) reply();
+            await h.eventually(async () => assert.ok(/^Saved\./.test(await status()), await status()), { timeout: 4000, every: 50 });
+            assert.strictEqual(await p.evaluate(`${fwdCommand}.value`), 'north', `${at}: held-save: the form shows what was saved`);
+            const KEYS = [['Forward', 'north', 38, 87], ['Back', 'back', 40, 83], ['Left', 'left', 37, 65], ['Right', 'right', 39, 68], ['Harvest', 'harvest', 32], ['Water', 'water', 88]];
+            const sentRows = puts.at(-1).panels;
+            assert.deepStrictEqual(sentRows[1], { label: 'Steer the game', buttons: KEYS.map(([label, command, keycode, alt]) => ({ label, command, price: 0, keycode, ...(alt ? { alt_keycodes: [alt] } : {}), style: { bg: '', text: '' } })) },
+                `${at}: the new buttons go with their keys`);
+            assert.deepStrictEqual(rs.prepare('panels', sentRows, { panels: ROWS })[1].buttons.map((b) => [b.keycode, b.alt_keycodes]), KEYS.map((k) => [k[2], k[3] ? [k[3]] : undefined]),
+                'the server writes a new button\'s keys');
+            assert.deepStrictEqual(pressPuts.at(-1).commands, { f: { label: 'Fwd', does: 'sound', sound: 'bonk' },
+                ...Object.fromEntries(KEYS.map(([label, command], i) => [command, { label, does: 'stage', stage: ['up', 'down', 'left', 'right', 'a', 'b'][i] }])) }, `${at}: each played on the stage`);
             // Two questions at once: the first answer comes last, and is about a name that is not there any more.
             const name = (v) => p.evaluate(`(() => { const i = document.querySelector('#pt-name'); i.value = ${JSON.stringify(v)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
             const said = () => p.evaluate(`document.querySelector('#pt-name-problem').textContent`);
@@ -242,6 +398,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             console.log(`page-there-chrome ${at}: frame ${f.frameW}, no sideways scroll, 44 px targets, nothing moved while typing`);
             await context.dispose();
         }
+        await switchDuringCheck(browser, base);
     } finally {
         await browser.close();
         server.close();
