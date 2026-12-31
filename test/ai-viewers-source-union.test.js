@@ -35,8 +35,11 @@ const assert = require('assert');
     let delayMs = 0;
     let down = new Set();
     let gone = new Set();
+    // Runs inside a Media request before it answers: lets a test change the database while Media is answering.
+    let duringMedia = null;
     media.listVods = async ({ stream_id: id }) => {
         if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+        if (duringMedia) await duringMedia(id);
         if (down.has(id)) throw new Error('Media 503');
         if (gone.has(id)) return { vods: [], total: 0, hasMore: false };
         return { vods: [{ id: id * 10, stream_id: id, visibility: 'public' }], total: 1, hasMore: false };
@@ -98,6 +101,61 @@ const assert = require('assert');
         const cleared = await brainOf(quiet.id);
         assert.strictEqual(cleared.memory, '', 'a withdrawal Media reports clears a quiet bot memory');
         assert.deepStrictEqual(cleared.past_stream_ids, []);
+
+        // 4. shared-withdrawal: the active bot (sent, asked with Media first) and a quiet bot with 13 sources
+        // (local check only) cite the same stream. A confirmed withdrawal from either check clears both.
+        const deleteStream = (id) => raw.prepare('INSERT INTO rundown_deleted (stream_id, user_id) VALUES (?, 9841)').run(id);
+        const personaOf = (name) => sent && sent.personas.find((p) => p.username === name);
+        // 4a. No deletion: the active memory is kept and sent; the quiet one is over the cap, so kept as it is.
+        const sharedActive = await makeBot('shared_active', 'Shared active memory.', [sid(1)]);
+        let sharedQuiet = await makeBot('shared_quiet', 'Shared quiet memory.', range(1, 13));
+        reply = { memories: [], channel_memory: '' };
+        sent = null;
+        await run([sharedQuiet, sharedActive], [sharedActive]);
+        assert.ok(personaOf('shared_active').memory.includes('Shared active memory.'), 'no deletion: the active memory is sent');
+        assert.strictEqual((await brainOf(sharedActive.id)).memory, 'Shared active memory.');
+        assert.strictEqual((await brainOf(sharedQuiet.id)).memory, 'Shared quiet memory.', 'no deletion: the quiet memory stays');
+        // 4b. Only a stream the quiet bot cites is deleted: the quiet memory alone is cleared.
+        await deleteStream(sid(2));
+        sent = null;
+        await run([sharedQuiet, sharedActive], [sharedActive]);
+        assert.strictEqual((await brainOf(sharedQuiet.id)).memory, '', 'the quiet memory citing the deleted stream is cleared');
+        assert.ok(personaOf('shared_active').memory.includes('Shared active memory.'), 'the active memory does not cite it, so is still sent');
+        assert.strictEqual((await brainOf(sharedActive.id)).memory, 'Shared active memory.');
+        // 4c. The shared stream is deleted while Media is answering "public" for it (after the first check read the
+        // database): only the quiet bot's later local read sees it. Both memories are cleared and neither is sent.
+        sharedQuiet = await makeBot('shared_quiet_two', 'Shared quiet memory two.', [sid(1), ...range(3, 14)]);
+        duringMedia = async (id) => { if (id === sid(1)) { duringMedia = null; await deleteStream(sid(1)); } };
+        sent = null;
+        await run([sharedQuiet, sharedActive], [sharedActive]);
+        duringMedia = null;
+        assert.ok(sent, 'the fold still runs');
+        assert.ok(!personaOf('shared_active').memory.includes('Shared active memory.'), 'the active memory citing the deleted stream is not sent');
+        assert.strictEqual((await brainOf(sharedActive.id)).memory, '', 'and it is cleared');
+        assert.deepStrictEqual((await brainOf(sharedActive.id)).past_stream_ids, []);
+        assert.strictEqual((await brainOf(sharedQuiet.id)).memory, '', 'the quiet memory is cleared too');
+
+        // 5. The same, for a stream in this fold's past-stream line (read before the checks): it leaves the line.
+        const lineActive = await makeBot('line_active', 'Line active memory.', [sid(20)]);
+        const lineQuiet = await makeBot('line_quiet', 'Line quiet memory.', range(8, 20));
+        let mediaReads = 0;
+        duringMedia = async (id) => {
+            // The first read is the past-stream line's own check; the second is the fold's check of the memory.
+            if (id === sid(20) && ++mediaReads === 2) { duringMedia = null; await deleteStream(sid(20)); }
+        };
+        reply = { memories: [{ bot: 'line_active', memory: 'Line, fresh.' }], channel_memory: '' };
+        sent = null;
+        await run([lineQuiet, lineActive], [lineActive]);
+        duringMedia = null;
+        assert.strictEqual(mediaReads, 2, 'the stream was deleted during the fold\'s own check');
+        const linePersona = personaOf('line_active').memory;
+        assert.ok(!linePersona.includes('Line active memory.'), 'the memory citing it is not sent');
+        assert.ok(!linePersona.includes('"Stream 20"'), 'the deleted stream is not in the past-stream line');
+        assert.ok(linePersona.includes('"Stream 19"'), 'the other streams still are');
+        const lineBrain = await brainOf(lineActive.id);
+        assert.strictEqual(lineBrain.memory, 'Line, fresh.');
+        assert.ok(!lineBrain.past_stream_ids.includes(sid(20)), 'the new memory does not cite the deleted stream');
+        assert.strictEqual((await brainOf(lineQuiet.id)).memory, '', 'the quiet memory is cleared');
     } finally {
         media.listVods = origList;
         aiRun.viewerRun = origRun;

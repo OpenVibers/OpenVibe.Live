@@ -73,8 +73,9 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     // Real public past streams (Rundown episodes/takes + ended streams' overviews) let each bot remember what
     // this channel actually streamed before, across sessions. Only currently eligible sources enter the fold input.
     const pastRows = await pastStreams.loadPastStreams(worker.userId, { excludeStreamId: worker.streamId || null });
-    const past = pastStreams.formatDigest(pastRows);
-    const currentIds = pastRows.map((r) => Number(r && r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
+    let past = pastStreams.formatDigest(pastRows);
+    const idsOf = (rows) => rows.map((r) => Number(r && r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
+    let currentIds = idsOf(pastRows);
     if (!await allowed()) return null;
 
     // A persisted memory (bot or channel) can contain facts from a past-stream source that has since become
@@ -114,11 +115,21 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     if (laterList.length) later = await pastStreams.sourceStatus(worker.userId, laterList);
     if (localIds.size) local = await pastStreams.sourceStatus(worker.userId, [...localIds], { localOnly: true });
     if (!await allowed()) return null;
-    const both = (key) => new Set([...first[key], ...later[key]]);
-    const status = { eligible: both('eligible'), withdrawn: both('withdrawn'), unknown: both('unknown') };
+    // One answer per source across the three checks. A withdrawal any of them confirmed wins over an earlier
+    // "public": the checks run one after another, so a stream deleted while Media was answering is seen only by a
+    // later local read, and every memory citing it is cleared, not only the one that read saw it for.
+    const withdrawn = new Set([...first.withdrawn, ...later.withdrawn, ...local.withdrawn]);
+    const settled = (key) => new Set([...first[key], ...later[key]].filter((id) => !withdrawn.has(id)));
+    const status = { eligible: settled('eligible'), withdrawn, unknown: settled('unknown') };
+    // The past-stream line was read before these checks: a stream withdrawn since leaves it (and the new sources).
+    if (pastRows.some((r) => withdrawn.has(Number(r && r.id)))) {
+        const shown = pastRows.filter((r) => !withdrawn.has(Number(r && r.id)));
+        past = pastStreams.formatDigest(shown);
+        currentIds = idsOf(shown);
+    }
     const verdictOf = (ids) => {
         if (!ids.length) return 'eligible';
-        if (tooMany(ids)) return ids.some((id) => local.withdrawn.has(id) || status.withdrawn.has(id)) ? 'withdrawn' : 'over';
+        if (tooMany(ids)) return ids.some((id) => status.withdrawn.has(id)) ? 'withdrawn' : 'over';
         const verdict = pastStreams.memoryStatus(ids, status);
         return verdict === 'unknown' && deferred.has(ids) ? 'over' : verdict;
     };
