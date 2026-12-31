@@ -23,13 +23,29 @@
     let _askSeq = 0;            // numbers each config request the saves (and their rereads) send, in the order they leave
     let _cfgAt = 0;             // the number of the request whose answer _cfg last took: an older answer is not newer
     let _localSaving = 0;       // "Nothing leaves this computer" saves on their way: no other answer moves that switch meanwhile
+    let _localAt = 0;           // the last request number out when a local-only save was answered: those may have been read before it
     // Each answer (a save's or a reread's) is all of it: settings, config and local_ai together, as the server holds
     // them. It is kept only when no request sent after it has answered already; every save and reread takes part, or
     // an older reread would put back what a newer save changed (12-31 review: the local-only switch came back on).
+    // A local-only save's answer is the server's word on that switch after the write. Any request already out when
+    // it came may have been read before the write landed, whatever its number (a failed save's recovery read sent
+    // after it): the rest of such an answer is taken, its local-only switch is not (12-31 review).
     function takeAnswer(at, patch) {
         if (at < _cfgAt) return false;
-        _cfgAt = at; _cfg = { ..._cfg, ...patch };
+        _cfgAt = at;
+        const next = { ..._cfg, ...patch };
+        if (at <= _localAt && _cfg) {
+            next.local_ai = _cfg.local_ai;
+            if (next.settings && _cfg.settings) next.settings = { ...next.settings, local_only: _cfg.settings.local_only };
+        }
+        _cfg = next;
         return true;
+    }
+    function takeLocal(data) {
+        _localAt = _askSeq;
+        if (!data) return;
+        if (data.local_ai) _cfg = { ..._cfg, local_ai: data.local_ai };
+        if (data.settings && _cfg && _cfg.settings) _cfg.settings = { ..._cfg.settings, local_only: data.settings.local_only };
     }
 
     const GROUPS = [
@@ -115,13 +131,15 @@
             const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings: { local_only: on } } });
             // Taken unless an answer sent after it is already shown. That one left later but may have been answered
             // before this save landed (an Enable that showed the switch still on): read again now that this write is
-            // done, so the switch shows what the server holds after it (12-31 review). When that read fails, this
-            // save's own answer is the server's latest word on the switch.
-            if (takeAnswer(at, data)) renderStatus(data.status, data.budget);
+            // done, so the switch shows what the server holds after it (12-31 review). Its switch is the server's
+            // latest word either way, and no answer to a request out now puts back an older one.
+            const took = takeAnswer(at, data);
+            takeLocal(data);
+            if (took) renderStatus(data.status, data.budget);
             else {
                 const again = ++_askSeq;
                 try { const d = await api('/ai-viewers/config'); if (takeAnswer(again, d)) renderStatus(d.status, d.budget); }
-                catch { if (data && data.local_ai) _cfg = { ..._cfg, local_ai: data.local_ai }; }
+                catch { /* this save's own answer stands */ }
             }
             renderLocal(true);
             toast(on ? 'Nothing leaves this computer: jobs it cannot do are skipped' : 'AI viewer jobs may use the site again', 'success');

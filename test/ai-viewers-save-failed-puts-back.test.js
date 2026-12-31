@@ -12,7 +12,9 @@
 //   - "Nothing leaves this computer" turned off while a failed save's read is out stays off (local-during-recovery);
 //   - a confirmed save whose answer lands after a failed Enable's reread stays the last saved state (enable-between-saves);
 //   - an older save's late success does not replace a newer save's "Not known…" with "Saved ✓" (late-saved-label);
-//   - "Nothing leaves this computer" turned off and answered after an Enable that still showed it on stays off (local-before-commit).
+//   - "Nothing leaves this computer" turned off and answered after an Enable that still showed it on stays off (local-before-commit);
+//   - "Nothing leaves this computer" turned off while a refused save's recovery read, sent after it, still saw it on
+//     stays off, whether that read comes back before or after the local save's answer (recovery-straddles-commit).
 // The page's own code (public/js/ai-viewers.js) runs here on a small fake page built from the markup it writes.
 //   node test/ai-viewers-save-failed-puts-back.test.js
 const assert = require('assert');
@@ -423,6 +425,43 @@ const failingPut = () => { throw new Error('Failed to save AI viewer config'); }
         assert.ok(!box.checked && !box.indeterminate, `the Enable answer sent after the local save turned the switch back on (${hold})`);
         assert.strictEqual(sends, 'Some jobs may use the site.', `the words still say nothing leaves (${hold})`);
         assert.ok(t.ctx.document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]').every((el) => el.checked), 'Enable stays on');
+    }
+
+    // ── recovery-straddles-commit: "Nothing leaves this computer" turned off and held before the server applies it;
+    //    a refused save's recovery read, sent after it, reads the switch still on and comes back before (or after) the
+    //    local save is applied and answered ──
+    for (const release of ['after', 'before', 'none']) {
+        const computer = (t) => { t.server.config.use_shared_key = 0; Object.assign(t.server.settings, { byo: { provider: 'node', machine: 'any' }, local_only: true }); };
+        const t = await open(computer);
+        const box = t.page.byId['aiv-local-only'];
+        assert.ok(box.checked, 'on as the server holds it');
+        const putLocal = gate(), read = gate();
+        t.net.put = async (body, answer) => {
+            if (body.settings.local_only === undefined) fails('Failed to save AI viewer config');
+            await putLocal.held;                                                 // not applied yet
+            Object.assign(t.server.settings, body.settings);
+            return answer();
+        };
+        let g = 0;
+        t.net.get = async (body, answer) => { g++; const a = answer(); if (g === 1) await read.held; return a; };
+        let saving = null;
+        if (release !== 'none') { box.checked = false; saving = t.ctx.aivSetLocalOnly(box); await settle(); }
+        for (const el of controls(t, 'roster_size')) el.value = '9';
+        t.ctx.aivSet('roster_size', 9);
+        await t.flush();                                                         // refused; its read (switch on) is held
+        if (release !== 'after') { read.release(); await settle(); }
+        putLocal.release(); await saving; await settle();                        // applied, and its success delivered
+        if (release === 'after') { read.release(); await settle(); }
+        const sends = t.page.byId['aiv-local-sends'].textContent;
+        assert.ok(controls(t, 'roster_size').every((el) => String(el.value) === '3'), `the refused slider is back at 3 (${release})`);
+        if (release === 'none') {
+            assert.ok(box.checked && !box.indeterminate, 'with no local change the read stands: on');
+            assert.strictEqual(sends, 'Nothing leaves this computer.');
+            continue;
+        }
+        assert.strictEqual(t.server.settings.local_only, false);
+        assert.ok(!box.checked && !box.indeterminate, `a recovery read from before the local save turned the switch back on (${release})`);
+        assert.strictEqual(sends, 'Some jobs may use the site.', `the words still say nothing leaves (${release})`);
     }
 
     // ── enable-between-saves:a confirmed 5 whose answer lands after a failed Enable's reread stays confirmed ──
