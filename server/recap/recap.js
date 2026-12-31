@@ -473,15 +473,22 @@ async function ensureRecap(streamId) { return await getRecap(streamId) || await 
  * (2026-12-23 review of 6f340e3e: a resume between two reads let the new public part approve an Only me report).
  */
 async function shownToEveryone(streamId, { exact = false } = {}) {
+    return (await everyoneAnswer(streamId, { exact })) === true;
+}
+/** shownToEveryone's answer, with what could not be known (Media silent or answering an error, a failed read of the parts
+ *  or the audience) as null rather than no, so a caller that keeps a list knows it is not the whole list. */
+async function everyoneAnswer(streamId, { exact = false } = {}) {
     try {
         const { chain, complete: allParts } = await broadcastChain(streamId);
-        if (!allParts || !chain.length) return false;
+        if (!chain.length) return false;
+        if (!allParts) return null;
         const terminal = Number(chain[chain.length - 1].id);
         if (exact && terminal !== Number(streamId)) return false;
         const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
-        if (!complete || chain.some((s) => hidden.has(Number(s.id)))) return false;
+        if (!complete) return null;
+        if (chain.some((s) => hidden.has(Number(s.id)))) return false;
         return (await require('../rundown/visibility').effective(terminal)).audience === 'public';
-    } catch { return false; }
+    } catch { return null; }
 }
 
 /**
@@ -505,8 +512,9 @@ async function notStricterAtMedia(streamId, audience) {
 /** The first `limit` of `rows` (each a stored report, with its stream_id) a stranger may see; hidden and superseded ones
  *  do not use up the limit. Asked all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one
  *  wait, not one per row. `budgetMs`: a row not answered by then is not shown, and an answer that comes later is not
- *  used here (hidden-streams.js still keeps it for the next reader). `onLate()` is called once when the budget left a row
- *  unanswered, so a caller that keeps the list does not keep one cut short. */
+ *  used here (hidden-streams.js still keeps it for the next reader). `onLate()` is called once when a row was left out
+ *  unanswered: not answered within the budget, or Media (or a read) failed, so a caller that keeps the list does not keep
+ *  one cut short. */
 async function everyoneOnly(rows, limit, { budgetMs = 0, onLate = null } = {}) {
     const list = Array.isArray(rows) ? rows : [];
     let timer = null;
@@ -514,10 +522,12 @@ async function everyoneOnly(rows, limit, { budgetMs = 0, onLate = null } = {}) {
     const late = budgetMs > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, LATE); }) : null;
     try {
         const shown = await Promise.all(list.map((r) => {
-            const ask = shownToEveryone(r.stream_id, { exact: true });
+            const ask = everyoneAnswer(r.stream_id, { exact: true });
             return late ? Promise.race([ask, late]) : ask;
         }));
-        if (onLate && shown.includes(LATE)) onLate();
+        // Only a row that would have been shown counts: one after `limit` shown rows changes nothing.
+        let before = 0;
+        for (const x of shown) { if (before >= limit) break; if (x === true) before += 1; else if (x === LATE || x === null) { if (onLate) onLate(); break; } }
         return list.filter((r, i) => shown[i] === true).slice(0, limit);
     } finally { clearTimeout(timer); }
 }
