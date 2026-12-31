@@ -211,4 +211,4 @@ async function forgetRecording(vodId, streamId) {
     if (uid) kept.delete(uid); else kept.clear();
 }
 
-module.exports = { forUser, isHidden, sort, overviewFor, overviewShown, hidesOverview, pictureGate, forget, forgetRecording, _reset: () => { kept.clear(); askedAgain.clear(); } };
+module.exports = { forUser, isHidden, rowAudience, sort, overviewFor, overviewShown, hidesOverview, pictureGate, forget, forgetRecording, _reset: () => { kept.clear(); askedAgain.clear(); } };

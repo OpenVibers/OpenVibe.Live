@@ -506,16 +506,41 @@ async function publicClipsNow(r) {
         if (!complete || !chain.length) return [];
         const media = require('../media-client');
         const outs = await Promise.all(chain.map((s) => media.listClips({ stream_id: Number(s.id), limit: 500 }, { timeoutMs: CLIP_CHECK_MS })));
-        const listed = new Set();
+        const listed = new Map();
         for (const out of outs) {
             const rows = Array.isArray(out) ? out : (out && Array.isArray(out.clips) ? out.clips : null);
             if (!rows) return [];
-            for (const c of rows) if (c && c.id != null && isPublic(c)) listed.add(String(c.id));
+            for (const c of rows) if (c && c.id != null && isPublic(c)) listed.set(String(c.id), c);
         }
-        return stored.filter((c) => c && c.id != null && listed.has(String(c.id)));
+        // Its picture as Media names it now, not the stored name: one made private and public again has new names.
+        return stored.filter((c) => c && c.id != null && listed.has(String(c.id)))
+            .map((c) => ({ ...c, thumbnail_url: media.publicUrl(listed.get(String(c.id)).thumbnail_url) || null }));
     } catch { return []; }
 }
 const CLIP_CHECK_MS = 5000;
+
+/**
+ * The report with its recording's picture as OpenVibe.Media names it now. Media gives a recording made private new
+ * picture names and takes the old ones away, and signs a private one's names for some hours only (OpenVibe.Media
+ * private-pictures.js), so the name stored when the report was written may be a blank picture by now.
+ * `audience`: what the reader was let in by. A picture of a recording Media now says is stricter than that is left out;
+ * the streamer passes null. When Media does not answer, or the recording is gone, the report has no picture, never the
+ * stored name.
+ */
+async function vodPictureNow(r, { audience = 'public', timeoutMs = PICTURE_CHECK_MS } = {}) {
+    if (!r || !r.vod) return r;
+    let url = null;
+    try {
+        const id = Number(r.vod.id);
+        const media = require('../media-client');
+        const v = Number.isSafeInteger(id) && id > 0 ? await media.getVod(id, { timeoutMs }) : null;
+        const at = v && Number(v.id) === id ? require('../media-proxy/hidden-streams').rowAudience(v) : null;
+        const shown = at && (audience == null || require('../rundown/visibility').stricter(audience, at) === audience);
+        url = shown ? media.publicUrl(v.thumbnail_url) || null : null;
+    } catch { url = null; }
+    return { ...r, vod: { ...r.vod, thumbnail_url: url } };
+}
+const PICTURE_CHECK_MS = 3000;
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
@@ -723,5 +748,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, vodPictureNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

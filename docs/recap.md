@@ -18,6 +18,9 @@ Every stream that ran at least 8 minutes gets a report a couple of minutes after
   stream). Owner/admin can rebuild it (`POST /api/recap/:id/regenerate`).
 - Crawlable: `/recap/:id` gets OG/Twitter meta + Article JSON-LD (`server/seo/pages.js`), so a
   shared link previews with the headline and the VOD thumbnail.
+- Pictures are read from OpenVibe.Media each time a report is served (the page, its share picture and
+  its Moments card), never from the stored row: Media renames a recording's or clip's pictures when it is
+  made private, so a stored name would be blank. Media silent or the recording gone: no picture.
 
 API: `GET /api/recap/:streamId` (builds on first view if missing), `GET /api/recap/channel/:username`.
 Client: `public/js/recap.js`, `public/css/recap.css`. The home digest's "streamed" chips link to

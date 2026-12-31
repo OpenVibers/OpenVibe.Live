@@ -368,6 +368,8 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         }
         // The clips as Media lists them now: one deleted or made private, link-only or people-only since is not shown.
         r = { ...r, clips: await recap.publicClipsNow(r) };
+        // And the recording's picture as Media names it now: made private, it has new names and the stored one is blank.
+        r = await recap.vodPictureNow(r, { audience: owner ? null : gate.eff.audience });
         // "More": the same check as the channel's list, in the same time budget; a cut one is not cached publicly.
         const { rows: more, complete } = await recap.everyoneOnlyWithin((await recap.listRecaps(r.streamer.id, recap.lookAt(6))).filter((y) => y.stream_id !== reportId), 6, { budgetMs: LIST_BUDGET_MS });
         res.set('Cache-Control', everyone && complete ? 'public, max-age=120' : 'private, no-store');

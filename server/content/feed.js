@@ -237,12 +237,14 @@ async function recapItem(r) {
     if (!owner || banned(owner)) return null;
     // The headline and summary may name a top chatter or tipper: only people who still have an account.
     await require('../recap/recap').withoutErased(j);
+    // Its picture as Media names it now: a recording made private since the report was written has new picture names.
+    const pic = j.vod ? (await require('../recap/recap').vodPictureNow(j, { timeoutMs: SOURCE_TIMEOUT_MS })).vod.thumbnail_url : null;
     return {
         kind: 'recap', id: Number(r.stream_id), href: `/recap/${Number(r.stream_id)}`,
         title: clean(j.write.headline || j.stream.title, 140) || 'After-show report',
         created_at: iso(r.created_at), views: num(j.stream.peak_viewers),
         duration_seconds: Math.round(num(j.stream.duration_seconds)),
-        thumbnail_url: j.vod && j.vod.thumbnail_url ? media.publicUrl(j.vod.thumbnail_url) : null,
+        thumbnail_url: pic,
         excerpt: j.write.summary ? clean(j.write.summary, 260) : null,
         grade: ['S', 'A', 'B', 'C'].includes(j.write.grade) ? j.write.grade : null,
         stream_title: clean(j.stream.title, 120) || null,
