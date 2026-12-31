@@ -1,5 +1,5 @@
 'use strict';
-// The real printed hero, actual first-paint CSS and the pinned Shared app row on a slow CPU.
+// The real printed home, actual first-paint CSS and the pinned Shared app row on a slow CPU.
 // No service, DB, user, media or outbound traffic: the fixture serves only these public assets.
 require('./helpers/no-db-guard');
 const assert = require('node:assert/strict');
@@ -16,7 +16,10 @@ const root = path.join(__dirname, '..');
 const css = Object.fromEntries(['/css/style.core.css', '/css/features/home.core.css'].map(u => [u, critical.subset(u).css]));
 for (const file of ['style.css', 'features/home.css']) css['/css/' + file] = fs.readFileSync(path.join(root, 'public/css', file), 'utf8');
 for (const file of ['ov-app-row.css', 'ov-icons.css']) css['/shared/' + file] = fs.readFileSync(path.join(shared, file), 'utf8');
-const hero = fill(fs.readFileSync(path.join(root, 'public/fragments/home.html'), 'utf8').split('\n<div class="container">')[0]);
+// The whole printed home, not only its hero: the real page runs past the first screen, so its scrollbar is there before and
+// after the full CSS. A hero alone was 938 px tall at 1280 px on the first-paint CSS (its stats box is still empty) and
+// 722 px on the full CSS, so a scrollbar came and went, the page grew 6 px wider and the row moved with it.
+const home = fill(fs.readFileSync(path.join(root, 'public/fragments/home.html'), 'utf8'));
 const observer = `window.rowShifts=[]; new PerformanceObserver(list => {
     for (const e of list.getEntries()) {
         if (e.hadRecentInput) continue;
@@ -33,7 +36,7 @@ const server = http.createServer((req, res) => {
     const theme = BUILTIN_THEMES.find(t => t.id === u.searchParams.get('theme'));
     const vars = Object.entries(theme.variables).map(([k,v])=>k+':'+v).join(';');
     res.setHeader('content-type','text/html');
-    res.end(`<!doctype html><html data-theme-mode="${theme.id === 'paper' ? 'light' : 'dark'}" data-ov-motion="off" style="${vars}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/css/style.core.css"><link rel="stylesheet" href="/css/features/home.core.css"><script>${observer}</script></head><body><section id="page-home" class="page active">${hero}</section></body></html>`);
+    res.end(`<!doctype html><html data-theme-mode="${theme.id === 'paper' ? 'light' : 'dark'}" data-ov-motion="off" style="${vars}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/css/style.core.css"><link rel="stylesheet" href="/css/features/home.core.css"><script>${observer}</script></head><body><section id="page-home" class="page active">${home}</section></body></html>`);
 });
 
 const frames = 'new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(()=>r(true),250)))))';
