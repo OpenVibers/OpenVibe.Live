@@ -156,9 +156,12 @@ const db = require('../server/db/database');
             assert.strictEqual(got.complete, false, `Media ${what}: the list says it is not whole, with no budget too`);
         }
         media.listVods = answering; hidden._reset();
-        // A failed read of Live's own audience row (effective() fails closed to Only me) is not known either.
+        // A failed read of Live's own audience row is not known either: effective() answers null for it when asked with
+        // `unknownAsNull` (and its fail-closed Only me otherwise).
         const effective = visibility.effective;
-        visibility.effective = async (id) => (Number(id) === open[2] ? { audience: 'private', members: [], following_vod: false, vod: 'private', member_count: 0 } : effective(id));
+        visibility.effective = async (id, opts = {}) => (Number(id) === open[2]
+            ? (opts.unknownAsNull ? null : { audience: 'private', members: [], following_vod: false, vod: 'private', member_count: 0 })
+            : effective(id, opts));
         got = await recap.everyoneOnlyWithin([row(open[2]), row(open[1])], 2);
         assert.deepStrictEqual(ids(got.rows), [open[1]], 'the row whose audience could not be read is left out');
         assert.strictEqual(got.complete, false, 'and the list is not whole');
