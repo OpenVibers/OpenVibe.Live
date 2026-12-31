@@ -1985,9 +1985,27 @@ function initHomeNetwork() {
     } catch { /* the built list stands */ }
 }
 
+// The row's links to this site (Build & Mod → /documentation) change page inside it, like every other link on Live; the
+// other apps' links leave as links. One listener on the place, so the server's row, a fetched one and the shared row's
+// copies of its first and last apps are all covered. A drag of the row is not a click: ov-app-row.js stops that click
+// before it gets here (and says so with preventDefault).
+function _heroAppsLinks(place) {
+    if (place._ovSameSite) return;
+    place._ovSameSite = true;
+    place.addEventListener('click', (e) => {
+        if (e.defaultPrevented) return;
+        const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a || !place.contains(a) || (a.target && a.target !== '_self') || a.hasAttribute('download')) return;
+        const href = a.getAttribute('href');
+        if (!/^\/(?![/\\])/.test(href)) return;   // another site, or one written as //host or /\host
+        handleLinkClick(e, href);
+    });
+}
+
 // The apps row: in the page when the server drew "/"; fetched once for someone who came from another page of the site.
 async function _heroAppsRow() {
     const place = document.getElementById('hero-apps');
+    if (place) _heroAppsLinks(place);
     if (!place || place.dataset.filled != null) return;
     place.dataset.filled = '';
     try {
