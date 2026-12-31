@@ -59,13 +59,20 @@ async function check(name, fn) {
     const service = require('../server/agent-streams/service');
     const tickets = require('../server/agent-streams/tickets');
     const sharing = require('../server/agent-streams/sharing');
+    const networkInTx = [];
     const names = { [SID.ann]: 'snann', [SID.bob]: 'snbob', [SID.cat]: 'sncat' };
     sharing._setNetwork({
-        json: async ({ path, json }) => {
+        json: async ({ path, json, query }) => {
+            networkInTx.push(db.getDb().inTransaction());
             if (path === '/internal/identity/resolve-batch') {
                 const results = {};
                 for (const id of (json && json.subject_ids) || []) results[id] = { subject: { type: 'user', id }, username: names[id] || 'someone', display_name: names[id] || 'someone', avatar_url: null };
                 return { results };
+            }
+            if (path === '/internal/identity/resolve') {
+                const wanted = String((query && query.username) || '').toLowerCase();
+                const id = Object.keys(names).find((k) => names[k] === wanted);
+                return id ? { subject: { type: 'user', id }, username: names[id], display_name: names[id], avatar_url: null } : null;
             }
             return {};
         },
@@ -160,6 +167,38 @@ async function check(name, fn) {
             assert.strictEqual((await renew(s, cat.data.view_ticket, CAT)).status, 200, 'and renews');
             const share = await db.get('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', ['live', 'agent-stream', s.id]);
             assert.strictEqual(share.audience, 'people', 'the sheet still says Specific people (not told Only me back)');
+        });
+        await check('by-name: the sheet adds a person by name (as ov-share does for an unchecked name) and narrows the stream', async () => {
+            const s = await make('unlisted');
+            const put = await call('PUT', `/api/v1/agent-stream/${s.id}/share`, {
+                as: ANN, body: { audience: 'people', members: [{ name: 'sncat', role: 'viewer' }], notify: true }, headers: { 'sec-fetch-site': 'same-origin' },
+            });
+            await sharing._followed();
+            assert.strictEqual(put.status, 200, `the sheet saves (${put.status} ${JSON.stringify(put.data)})`);
+            assert.strictEqual(await visibilityOf(s), 'private', 'the stream is private now');
+            assert.strictEqual((await read(s, { as: CAT })).status, 200, 'the person named opens it');
+            // The same names saved again on a stream an older release left wider than its sheet: the resave repairs it.
+            const p = await make('public');
+            await db.run("UPDATE shares SET audience = 'people' WHERE service = ? AND kind = ? AND resource_id = ?", ['live', 'agent-stream', p.id]);
+            const again = await call('PUT', `/api/v1/agent-stream/${p.id}/share`, {
+                as: ANN, body: { audience: 'people', members: [{ name: 'sncat', role: 'viewer' }] }, headers: { 'sec-fetch-site': 'same-origin' },
+            });
+            await sharing._followed();
+            assert.strictEqual(again.status, 200, `the resave saves (${again.status} ${JSON.stringify(again.data)})`);
+            assert.strictEqual(await visibilityOf(p), 'private', 'and the stream comes down to the sheet');
+        });
+        await check('slow-network: Network is never asked while the sheet holds a transaction (a slow answer would hold its locks)', async () => {
+            const s = await make('public');
+            await db.run("UPDATE shares SET audience = 'link' WHERE service = ? AND kind = ? AND resource_id = ?", ['live', 'agent-stream', s.id]);
+            networkInTx.length = 0;
+            const put = await call('PUT', `/api/v1/agent-stream/${s.id}/share`, {
+                as: ANN, body: { audience: 'link', members: [{ subject: { type: 'user', id: SID.bob }, role: 'viewer' }] }, headers: { 'sec-fetch-site': 'same-origin' },
+            });
+            await sharing._followed();
+            assert.strictEqual(put.status, 200, `the sheet saves (${put.status} ${JSON.stringify(put.data)})`);
+            assert.ok(networkInTx.length > 0, 'Network was asked for the person');
+            assert.deepStrictEqual(networkInTx.filter(Boolean), [], 'never from inside a transaction');
+            assert.strictEqual(await visibilityOf(s), 'unlisted', 'and the resave still brings the stream down');
         });
         await check('public, then Anyone with the link: it is no longer open to all', async () => {
             const s = await make('public');
@@ -293,6 +332,26 @@ async function check(name, fn) {
             await sharing._followed();
             assert.strictEqual(await tickets.findViewById(cat, s.ms), null, 'that person\'s ticket stopped');
             assert.strictEqual((await renew(s, cat, CAT)).status, 403, 'and no longer renews');
+        });
+        await check('resave-legacy-link: someone else, or nobody signed in, resaving the sheet moves nothing', async () => {
+            const s = await make('public');
+            await db.run("UPDATE shares SET audience = 'link' WHERE service = ? AND kind = ? AND resource_id = ?", ['live', 'agent-stream', s.id]);
+            for (const as of [BOB, 0]) {
+                const put = await call('PUT', `/api/v1/agent-stream/${s.id}/share`, { as, body: { audience: 'link' }, headers: { 'sec-fetch-site': 'same-origin' } });
+                await sharing._followed();
+                assert.ok(put.status >= 400, `refused (${put.status})`);
+                assert.strictEqual(await visibilityOf(s), 'public', `the stream is not moved by ${as ? 'someone else' : 'a signed-out caller'}`);
+            }
+        });
+        await check('resave-legacy-link: two resaves at once both answer, and the stream comes down', async () => {
+            const s = await make('public');
+            await db.run("UPDATE shares SET audience = 'link' WHERE service = ? AND kind = ? AND resource_id = ?", ['live', 'agent-stream', s.id]);
+            const body = { audience: 'link', members: [{ name: 'sncat', role: 'viewer' }] };
+            const both = await Promise.all([0, 1].map(() => call('PUT', `/api/v1/agent-stream/${s.id}/share`, { as: ANN, body, headers: { 'sec-fetch-site': 'same-origin' } })));
+            await sharing._followed();
+            assert.deepStrictEqual(both.map((r) => r.status), [200, 200], JSON.stringify(both.map((r) => r.data)));
+            assert.strictEqual(await visibilityOf(s), 'unlisted');
+            assert.strictEqual((await read(s)).status, 404, 'without the link it is not found');
         });
         await check('a refused Share sheet write changes nothing', async () => {
             const s = await make('unlisted');

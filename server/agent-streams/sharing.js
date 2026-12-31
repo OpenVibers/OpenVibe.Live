@@ -58,27 +58,47 @@ async function onAudienceChange(ref, audience) {
 }
 
 /**
- * A Share sheet save that names an audience also brings the stream down to it when the two disagree already, in the
- * same transaction as the save. The SDK calls onAudienceChange only when the audience moves, so saving the same
- * audience again never reached the stream: a sheet left at "Anyone with the link" on a public stream (an older
- * release's follow-up that failed after the answer, or a sheet narrowed before the stream followed it at all) stayed
- * public on every resave. The save is the sheet's own transaction (its db.tx joins this one as a savepoint), so the
- * stream's locked row is checked against what was just saved: a 200 means the stream is no wider than the sheet, and a
- * narrowing that fails refuses the save. followShareAudience only ever narrows. Only the router's saves are wrapped;
+ * A Share sheet save that names an audience also brings the stream down to it when the two disagree already. The SDK
+ * calls onAudienceChange only when the audience moves, so saving the same audience again never reached the stream: a
+ * sheet left at "Anyone with the link" on a public stream (an older release's follow-up that failed after the answer,
+ * or a sheet narrowed before the stream followed it at all) stayed public on every resave.
+ *
+ * The repair runs before the save, in a transaction of its own (repairStored), never around the save: the SDK asks
+ * Network for the sheet's people before it opens its transaction and refuses a name lookup inside one, so wrapping
+ * the save made every save that named a person by name fail, and held the share's row lock for as long as Network
+ * took to answer. A repair that fails refuses the save, so nothing moves; a save refused after the repair leaves the
+ * stream at what the sheet already said. followShareAudience only ever narrows. Only the router's saves are wrapped;
  * setAudience (the owner's own switch, which moves the stream first) calls the store's update directly.
  */
 function reconcileSaves(shares) {
     const update = shares.update;
     shares.update = async (viewer, input, body, options) => {
-        if (!input || input.service !== SERVICE || input.kind !== KIND || !body || typeof body !== 'object' || body.audience === undefined) {
-            return await update(viewer, input, body, options);
+        if (input && input.service === SERVICE && input.kind === KIND && body && typeof body === 'object' && body.audience !== undefined) {
+            await repairStored(viewer, input, body.audience);
         }
-        return await db.tx(async () => {
-            const result = await update(viewer, input, body, options);
-            await onAudienceChange(input, body.audience);
-            return result;
-        });
+        return await update(viewer, input, body, options);
     };
+}
+
+/**
+ * The stored audience is the one this save names, and the caller may save it (the SDK's own rule: the share's owner, or
+ * staff choosing Only me): the stream comes down to it, on the share's locked row and then the stream's (the hook's
+ * order). Anything else is left to the save: a changed audience is followed inside it (onAudienceChange), a refused
+ * caller is refused by it.
+ */
+async function repairStored(viewer, ref, audience) {
+    const who = viewer && viewer.subject;
+    if (!who || typeof who !== 'object' || typeof ref.id !== 'string') return;
+    await db.tx(async () => {
+        const s = await db.get('SELECT audience, owner_subject FROM shares WHERE service = ? AND kind = ? AND resource_id = ? FOR UPDATE',
+            [SERVICE, KIND, ref.id]);
+        if (!s || s.audience !== audience) return;
+        let owner = s.owner_subject;
+        if (typeof owner === 'string') { try { owner = JSON.parse(owner); } catch { owner = null; } }
+        const isOwner = !!owner && owner.type === who.type && owner.id === who.id;
+        if (!isOwner && !(viewer.staff === true && audience === 'private')) return;
+        await onAudienceChange(ref, audience);
+    });
 }
 
 function sdk() {
