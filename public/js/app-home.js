@@ -392,11 +392,17 @@ function _mountHeroCopy(view) {
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
     if (way.node && ways.length) { way.index = Math.max(0, way.values.indexOf(way.node.textContent)); way.show(way.values[way.index]); }
+    // A hand and the keyboard hold apart: the hand's way is named while it is there, and when it leaves the way the
+    // keyboard is still on comes back; only when neither holds does the change go on.
+    const hold = () => {
+        const a = way.held = way.hand || way.key || null, k = ways.indexOf(a);
+        if (a && k !== way.index) { way.index = k; way.animation?.cancel(); way.animation = null; way.show(way.values[k]); }
+    };
     for (const a of way.node ? ways : []) {
-        const on = () => { way.held = a; const k = ways.indexOf(a); if (k !== way.index) { way.index = k; way.animation?.cancel(); way.animation = null; way.show(way.values[k]); } };
-        const off = () => { if (way.held === a) way.held = null; };
-        a.addEventListener('pointerenter', on); a.addEventListener('focus', on);
-        a.addEventListener('pointerleave', off); a.addEventListener('blur', off);
+        a.addEventListener('pointerenter', () => { way.hand = a; hold(); });
+        a.addEventListener('focus', () => { way.key = a; hold(); });
+        a.addEventListener('pointerleave', () => { if (way.hand === a) way.hand = null; hold(); });
+        a.addEventListener('blur', () => { if (way.key === a) way.key = null; hold(); });
     }
     copy.display = () => { copy.sync(); fit(); };   // a new text size or theme font needs its own room
     window.addEventListener('ov:display', copy.display);

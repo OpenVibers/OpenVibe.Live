@@ -4,7 +4,8 @@
  * animation/transition since there is many dif ways to stream"). In a real Chrome, at 390 and 1280 px, on the booted app:
  *   - the page sends "in your browser" (the first paint, crawlers, no script); the five ways follow, each with its tile marked;
  *   - the change is drawn by the hero's own turn, and the button and all under it keep their boxes to the pixel;
- *   - a hand or the keyboard on a way names it at once and holds it; Pause and motion Off stop the change;
+ *   - a hand or the keyboard on a way names it at once and holds it; a hand that leaves gives the keyboard's way back;
+ *     Pause and motion Off stop the change;
  *   - a screen reader hears "Go live" all the while.
  *   node --import ./test/helpers/pg-preload.mjs test/go-live-names-every-way-chrome.test.js
  */
@@ -67,6 +68,15 @@ const said = `(() => { const w = document.getElementById('hero-way'); return { t
             assert.strictEqual((await p.evaluate(said)).text, 'with FFmpeg', `${L}: the way the keyboard is on is named at once`);
             await p.evaluate('new Promise((r) => setTimeout(() => r(1), 4200))');
             assert.strictEqual((await p.evaluate(said)).text, 'with FFmpeg', `${L}: and held`);
+            // focus-survives-pointerleave: a hand passes over another way and goes, the keyboard is still on FFmpeg.
+            const phone = await p.evaluate(`(() => { const a = document.querySelector('.hero-methods a[data-way="from your phone"]'); a.scrollIntoView({ block: 'nearest' });
+                const b = a.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+            await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...phone });
+            assert.strictEqual((await p.evaluate(said)).text, 'from your phone', `${L}: the way the hand is on is named`);
+            await here();
+            assert.deepStrictEqual(await p.evaluate(said).then(({ text, marked }) => ({ text, marked })), { text: 'with FFmpeg', marked: ['with FFmpeg'] }, `${L}: the hand gone, the keyboard's way comes back`);
+            await p.evaluate('new Promise((r) => setTimeout(() => r(1), 3000))');   // longer than one 2400 ms turn
+            assert.deepStrictEqual(await p.evaluate(said).then(({ text, marked }) => ({ text, marked })), { text: 'with FFmpeg', marked: ['with FFmpeg'] }, `${L}: focus-survives-pointerleave: held until blur`);
             await p.evaluate(`document.activeElement.blur(), 1`);
             await here();
             await h.eventually(async () => assert.notStrictEqual((await p.evaluate(said)).text, 'with FFmpeg', `${L}: then it goes on`), { timeout: 9000 });
