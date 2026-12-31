@@ -487,6 +487,7 @@
         "/shared/kit.css"
       ],
       "js": [
+        "/shared/kit.js",
         "/js/rundown.js"
       ]
     },
