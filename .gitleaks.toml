@@ -33,3 +33,9 @@ description = "mediasoup-client's FakeHandler test fixture ICE password, public 
 condition = "AND"
 paths = ['''^public/js/vendor/mediasoup-client-3\.18\.7\.min\.js$''']
 regexes = ['''^yku5ej8nvfaor28lvtrabcx0wkrpkztz$''']
+
+[[allowlists]]
+description = "Invented RobotStreamer token in a test (its own text says fixture)"
+condition = "AND"
+paths = ['''^test/robotstreamer-capacity-routes\.test\.js$''']
+regexes = ['''^poll\-fixture\-100$''']
