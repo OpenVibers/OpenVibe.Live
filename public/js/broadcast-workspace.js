@@ -5201,6 +5201,7 @@ function _wsGetSlotRsFormData(slot) {
     };
 }
 
+/** Login by hand. Answers true when this slot now shows the login it signed in with. */
 async function _wsRsLogin(button, slot, signal) {
     const user = document.getElementById('ws-rs-rs-username');
     const password = document.getElementById('ws-rs-rs-password');
@@ -5225,6 +5226,7 @@ async function _wsRsLogin(button, slot, signal) {
         if (!intent() || !_wsApplyRsSignIn(slot, data, isCurrent)) return;
         if (data.robot_list_available !== false && _wsSlotRsIntegration.available_robots.length) user.closest('details').open = false;
         _wsSetSlotRsStatus(`Signed in as ${data.user_name || user_name}.`, 'success');
+        return true;
     } catch (err) {
         if (intent() && isCurrent()) _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
     } finally {
@@ -5249,6 +5251,23 @@ function _wsApplyRsSignIn(slot, data, isCurrent) {
     _wsPopulateSlotRsRobotCards(robots, integration);
     _wsShowSlotRsRosterStatus(_wsSlotRsIntegration);
     return true;
+}
+
+/**
+ * The sheet's list of the other logins. load() asks once; reload() after a sign-in on this slot
+ * (Login or a tap) drops an answer still on its way, which was counted against the old login,
+ * and asks again. Only the newest answer paints, and only while the sheet shows this slot.
+ */
+function _wsSlotRsAccountsLoader(slot, { canLoad, isOpen, onUse }) {
+    let request = null;
+    const load = () => {
+        if (!canLoad() || request) return;
+        const mine = request = api(`/robotstreamer/accounts?managed_stream_id=${slot}`);
+        mine.then(({ accounts }) => {
+            if (request === mine && isOpen() && _wsState.selectedId === slot) _wsRenderSlotRsAccounts(accounts, onUse);
+        }, () => {});
+    };
+    return { load, reload() { request = null; load(); } };
 }
 
 /** One button for each RobotStreamer account this person signed in with on another of their slots. */
@@ -5636,8 +5655,9 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         const restoreFocus = holdFocus(login);
         const pending = _wsRsLogin(login, slot, loginController.signal);
         syncSave();
-        await pending;
+        const signedIn = await pending;
         if (overlay.isConnected) {
+            if (signedIn) rsAccounts.reload();
             syncSave();
             if (restoreFocus()) {
                 const target = field('ws-rs-rs-sign-in').open ? login : overlay.querySelector('[name="ws-rs-rs-robot"]:checked');
@@ -5646,14 +5666,12 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         }
     });
     // A list that could not load shows no buttons: signing in by hand stays as it is.
-    let accountsRequest;
-    const loadRsAccounts = () => {
-        if (platformField.value !== 'robotstreamer' || accountsRequest) return;
-        const request = accountsRequest = api(`/robotstreamer/accounts?managed_stream_id=${slot}`);
-        request.then(({ accounts }) => {
-            if (accountsRequest === request && overlay.isConnected && _wsState.selectedId === slot) _wsRenderSlotRsAccounts(accounts, useAccount);
-        }, () => {});
-    };
+    const rsAccounts = _wsSlotRsAccountsLoader(slot, {
+        canLoad: () => platformField.value === 'robotstreamer',
+        isOpen: () => overlay.isConnected,
+        onUse: (button, account) => useAccount(button, account),
+    });
+    const loadRsAccounts = rsAccounts.load;
     const useAccount = async (button, account) => {
         if (saving || login.disabled || _wsState.selectedId !== slot) return;
         rosterRequest = null;
@@ -5662,7 +5680,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         syncSave();
         const used = await pending;
         if (!overlay.isConnected) return;
-        if (used) { accountsRequest = null; loadRsAccounts(); loadRsRoster(); }
+        if (used) { rsAccounts.reload(); loadRsRoster(); }
         syncSave();
         if (restoreFocus()) (overlay.querySelector('[name="ws-rs-rs-robot"]:checked') || dialog).focus({ preventScroll: true });
     };

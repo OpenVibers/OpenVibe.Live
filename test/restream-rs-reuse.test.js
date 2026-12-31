@@ -12,6 +12,8 @@
  *  - The Studio sheet (broadcast-workspace.js): one button per account, a tap sends no password and
  *    no token, holds Login and the other buttons until it answers, and a late answer for a slot
  *    the person left changes nothing on the page.
+ *  - A Login by hand, or a tap, reloads the list: an answer still on its way, counted against the
+ *    old login, never paints, and an answer for a slot the person left never paints either.
  *
  *   ov test test/restream-rs-reuse.test.js
  */
@@ -216,6 +218,8 @@ async function sheetChecks() {
     fields.set('ws-rs-platform', node({ value: 'robotstreamer' }));
     fields.set('ws-rs-rs-accounts', node({ hidden: true }));
     fields.set('ws-rs-rs-sign-in', node({ open: true }));
+    fields.set('ws-rs-rs-username', node({ value: 'B', closest: () => ({ open: true }) }));
+    fields.set('ws-rs-rs-password', node({ value: 'secret' }));
     const robotFieldset = { hidden: true };
     fields.set('ws-rs-rs-robot-list', node({ closest: () => robotFieldset }));
     const calls = [];
@@ -295,14 +299,75 @@ async function sheetChecks() {
         assert.equal(fields.get('ws-rs-rs-login').disabled, false);
     });
 
+    // login-during-list: slot 41 shows A, other slots hold A and B, so the sheet first asks for [B].
+    const lists = [];
+    answer = () => new Promise(r => lists.push(r));
+    run('rsAccounts = _wsSlotRsAccountsLoader(41, { canLoad: () => true, isOpen: () => true, onUse: () => {} })');
+    run('_wsRenderSlotRsAccounts([], () => {})');
+    run('rsAccounts.load()');
+    const shown = () => list.children.map(b => b.children[0].textContent);
+    const signIn = async (owner, changed = true) => {
+        fields.get('ws-rs-rs-password').value = 'secret';
+        answer = async () => ({ success: true, changed, user_name: owner,
+            integration: { has_token: true, owner_name: owner, robot_id: '', managed_stream_id: 41, available_robots: [] } });
+        const signedIn = await run('_wsRsLogin(document.getElementById("ws-rs-rs-login"), 41)');
+        answer = () => new Promise(r => lists.push(r));
+        if (signedIn) run('rsAccounts.reload()');
+        return signedIn;
+    };
+    const byHand = await signIn('B');
+    lists[0]({ accounts: [{ account: 'name:b', owner_name: 'B', from_managed_stream_id: 40, from_slot_title: 'Main' }] });
+    await new Promise(r => setImmediate(r));
+    check('login-during-list: an older list answering after a Login by hand never paints, the new one does', () => {
+        assert.equal(byHand, true);
+        assert.equal(run('_wsSlotRsIntegration.owner_name'), 'B');
+        assert.equal(lists.length, 2, 'a Login asks for the list again');
+        assert.deepEqual(calls.at(-1), { route: '/robotstreamer/accounts?managed_stream_id=41', body: undefined });
+        assert.deepEqual(shown(), [], 'the list read against A (offering B) is dropped');
+    });
+    lists[1]({ accounts: [{ account: 'name:a', owner_name: 'A', from_managed_stream_id: 39, from_slot_title: 'Side' }] });
+    await new Promise(r => setImmediate(r));
+    check('login-during-list: the reloaded list offers A, the login this slot left', () => assert.deepEqual(shown(), ['Use A']));
+
+    await signIn('B', false);
+    lists[2]({ accounts: [{ account: 'name:a', owner_name: 'A', from_managed_stream_id: 39, from_slot_title: 'Side' }] });
+    await new Promise(r => setImmediate(r));
+    check('login-during-list: the same login again reloads and still offers A', () => {
+        assert.equal(lists.length, 3);
+        assert.deepEqual(shown(), ['Use A']);
+    });
+
+    answer = async () => { throw new Error('RobotStreamer login failed'); };
+    fields.get('ws-rs-rs-password').value = 'secret';
+    const failedLogin = await run('_wsRsLogin(document.getElementById("ws-rs-rs-login"), 41)');
+    check('login-during-list: a failed Login asks for nothing and keeps the list', () => {
+        assert.ok(!failedLogin);
+        assert.equal(lists.length, 3);
+        assert.deepEqual(shown(), ['Use A']);
+    });
+
+    await signIn('A');
+    context._wsState.selectedId = 42;   // the person moved to another slot before the list answered
+    lists[3]({ accounts: [{ account: 'name:b', owner_name: 'B', from_managed_stream_id: 40, from_slot_title: 'Main' }] });
+    await new Promise(r => setImmediate(r));
+    check('login-during-list: a list for a slot the person left never paints', () => assert.deepEqual(shown(), ['Use A']));
+    context._wsState.selectedId = 41;
+
     const markup = cut(ws, 'id="ws-rs-robotstreamer-fields"', 'id="ws-rs-rs-sign-in"');
-    const wiring = cut(ws, 'let accountsRequest;', "overlay.addEventListener('input'");
+    const loginWiring = cut(ws, "login.addEventListener('click'", 'const rsAccounts =');
+    check('the sheet reloads the list after a Login by hand that signed this slot in', () => {
+        assert.match(loginWiring, /const signedIn = await pending;/);
+        assert.match(loginWiring, /if \(signedIn\) rsAccounts\.reload\(\);/);
+    });
+    const wiring = cut(ws, 'const rsAccounts =', "overlay.addEventListener('input'");
     check('the sheet holds the list above Sign in and loads it when RobotStreamer is shown', () => {
         assert.match(markup, /id="ws-rs-rs-accounts" hidden/);
         assert.match(markup, /id="ws-rs-rs-account-list"/);
-        assert.match(wiring, /\/robotstreamer\/accounts\?managed_stream_id=\$\{slot\}/);
+        assert.match(wiring, /_wsSlotRsAccountsLoader\(slot, \{/);
+        assert.match(wiring, /canLoad: \(\) => platformField\.value === 'robotstreamer'/);
         assert.match(wiring, /login\.disabled/, 'a tap waits for a Login that is running');
-        assert.ok((ws.match(/loadRsAccounts\(\);/g) || []).length >= 3, 'loaded on open, on switching to RobotStreamer and after a tap');
+        assert.match(wiring, /if \(used\) \{ rsAccounts\.reload\(\);/, 'reloaded after a tap');
+        assert.ok((ws.match(/loadRsAccounts\(\);/g) || []).length >= 2, 'loaded on open and on switching to RobotStreamer');
     });
 }
 
