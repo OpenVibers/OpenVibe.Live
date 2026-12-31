@@ -2805,10 +2805,17 @@ function renderRecentlyOnline(containerId, streamers, append) {
             else if (unrecorded) row.title = 'This stream was not recorded';
             else if (partial) row.title = `Only ${formatDuration(rec)} of this ${formatDuration(len)} stream was recorded`;
             const thumb = el('span', 'recent-stream-thumb');
-            const made = replay ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
-            const src = _sgThumbSrc(h.thumbnail_url) || made;
+            const dark = replay && h.picture_dark === true;
+            const made = replay && !dark ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
+            const src = dark ? null : _sgThumbSrc(h.thumbnail_url) || made;
             const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : didntStart ? 'fa-video-slash' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
-            if (src) {
+            let darkBody = null;
+            if (dark) {
+                thumb.classList.add('is-blank', 'is-dark');
+                darkBody = el('span', 'recent-stream-dark-body');
+                darkBody.append(el('span', 'recent-stream-no-picture', 'No picture'));
+                thumb.append(darkBody);
+            } else if (src) {
                 const img = el('img');
                 img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
                 img.onerror = () => { if (made && img.dataset.made !== '1') { img.dataset.made = '1'; img.src = made; } else blank(); };
@@ -2823,7 +2830,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
                 : unrecorded ? 'Not recorded' + span(len)
                     : replay ? 'Replay' + (partial ? ` · ${formatDuration(rec)} of ${formatDuration(len)}` : span(rec))
                         : 'Stream' + span(len);
-            thumb.append(el('span', 'recent-stream-tag', tag));
+            (darkBody || thumb).append(el('span', 'recent-stream-tag', tag));
             row.append(thumb, el('span', 'recent-stream-title', h.title || 'Stream'));
             history.append(row);
         }
@@ -2834,9 +2841,14 @@ function renderRecentlyOnline(containerId, streamers, append) {
                 row.href = channelHref + (ms.slug ? '/' + encodeURIComponent(ms.slug) : '');
                 row.title = 'Open this channel';
                 const thumb = el('span', 'recent-stream-thumb is-blank');
-                if (ms.vod_thumbnail) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = _sgThumbSrc(ms.vod_thumbnail); img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
+                const liveThumb = ms.is_live && ms.live_thumbnail;
+                const dark = !liveThumb && ms.picture_dark === true;
+                const src = dark ? null : _sgThumbSrc(liveThumb || ms.vod_thumbnail);
+                let darkBody = null;
+                if (dark) { thumb.classList.add('is-dark'); darkBody = el('span', 'recent-stream-dark-body'); darkBody.append(el('span', 'recent-stream-no-picture', 'No picture')); thumb.append(darkBody); }
+                else if (src) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = src; img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
                 else { const i = el('i', 'fa-solid fa-tower-broadcast'); i.setAttribute('aria-hidden', 'true'); thumb.append(i); }
-                thumb.append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
+                (darkBody || thumb).append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
                 row.append(thumb, el('span', 'recent-stream-title', ms.title));
                 history.append(row);
             }
