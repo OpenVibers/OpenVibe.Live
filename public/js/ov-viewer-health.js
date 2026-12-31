@@ -317,8 +317,12 @@
      *   'device'   pictures arrive, none is lost, and more than a third of them are dropped or not decoded;
      *   'network'  nothing arrives, or some is lost: today's cure (a keyframe, a new transport) is right;
      *   'ok'       the device keeps up;
-     *   ''         not enough to say (under ten seconds of counts, a browser without them, or nothing decoded at all:
-     *              a decoder that cannot decode this stream is not a slow one).
+     *   'stuck'    pictures arrive, none is lost, and not one is decoded for the whole ten seconds: a decoder that
+     *              cannot decode what it has (a lost reference waiting for a keyframe) is not a slow one, and a keyframe
+     *              or a new transport is the cure again;
+     *   ''         not enough to say (under ten seconds of counts, or a browser without them).
+     * The undrawn are the pictures not decoded, or the dropped if those are more: Chrome counts its drops before the
+     * decoder (framesDropped is part of received - decoded), so the two are never added up.
      */
     function deviceCase(samples, opts = {}) {
         const th = Object.assign({}, T, opts.thresholds || {});
@@ -332,9 +336,9 @@
         const received = d('framesReceived'), decoded = d('framesDecoded');
         if (received === null || decoded === null) return '';
         if (!(received > 0) || (d('packetsLost') || 0) > 0) return 'network';
-        const share = (Math.max(0, received - decoded) + Math.max(0, d('framesDropped') || 0)) / received;
+        const share = Math.max(received - decoded, d('framesDropped') || 0, 0) / received;
         if (share <= th.deviceShare) return 'ok';
-        return decoded > 0 ? 'device' : '';
+        return decoded > 0 ? 'device' : 'stuck';
     }
 
     const ROOM_KEY = 'ov_room';
@@ -903,9 +907,11 @@
                 ladder.setDevice(true);
                 hideFreezeNotice();
                 note('pictures arrive but this device does not draw a third of them: no keyframe asks, the page makes room');
-            } else if ((verdict === 'ok' || verdict === 'network') && ladder.device) {
+            } else if ((verdict === 'ok' || verdict === 'network' || verdict === 'stuck') && ladder.device) {
                 ladder.setDevice(false);
-                note(verdict === 'ok' ? 'the device keeps up again' : 'pictures stopped arriving or were lost: recovering as usual');
+                note(verdict === 'ok' ? 'the device keeps up again'
+                    : verdict === 'stuck' ? 'pictures arrive but none is decoded: recovering as usual'
+                        : 'pictures stopped arriving or were lost: recovering as usual');
             }
             if (!room || (verdict !== 'device' && verdict !== 'ok')) return;
             const did = room.update(verdict === 'device');

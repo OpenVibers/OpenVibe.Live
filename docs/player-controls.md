@@ -328,7 +328,9 @@ One viewer froze again and again for over an hour while everything arrived (`pac
 framesDecoded=5235 framesDropped=2214`, Chrome 159): the device could not keep up, and the keyframe asks and new
 transports the player made could not help. The player's watch (`public/js/ov-viewer-health.js`, `deviceCase`) now
 tells the two apart from the decoder's counts over ten seconds: more than a third of the pictures dropped or not
-decoded, with nothing lost, is the device. Then the player asks for no keyframe and no new transport, its reports say
+decoded, with nothing lost, is the device (the dropped are not added to the undecoded: Chrome drops before the decoder,
+so they are the same pictures). Ten whole seconds with nothing decoded at all is not a slow device but a decoder waiting
+for a keyframe: the watch lets go and the usual cure runs. Then the player asks for no keyframe and no new transport, its reports say
 `cause=device`, and the server logs it so but does not count it as one of ours (`live_viewer_freezes_total{hold="device"}`).
 The page makes room instead, one step every ten seconds that the one before did not help: Calm and lite on this page
 only (the person's Motion setting stays as it is) with no glass blur and no motion in chat, then the other muted videos

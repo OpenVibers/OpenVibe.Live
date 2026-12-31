@@ -90,17 +90,27 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 300, 100, 0)]), 'ok');
         assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 300, 101, 0)]), 'device', 'decoded but dropped counts too');
     });
+    await check('A4b the dropped are among the undecoded (Chrome drops before the decoder): never counted twice', () => {
+        // 60 not decoded, 60 dropped: the same 60 pictures, a fifth of them, not two fifths.
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 240, 60, 0)]), 'ok');
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 199, 60, 0)]), 'device', 'more than a third not decoded');
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 250, 101, 0)]), 'device', 'or more than a third dropped');
+    });
     await check('A5 the same undrawn share with a packet lost is the network (today\'s cure)', () => {
         assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 140, 59, 1)]), 'network');
     });
     await check('A6 nothing arrives → the network', () => {
         assert.equal(VH.deviceCase([at(0, 500, 480, 0, 0), at(10000, 500, 480, 0, 0)]), 'network');
     });
-    await check('A7 under ten seconds, no counts, or nothing decoded at all → not enough to say', () => {
+    await check('A7 under ten seconds or no counts → not enough to say', () => {
         assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(9000, 300, 100, 50, 0)]), '');
         assert.equal(VH.deviceCase([]), '');
         assert.equal(VH.deviceCase([at(0, null, 0, 0, 0), at(10000, null, 100, 0, 0)]), '', 'a browser without framesReceived');
-        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 0, 0, 0)]), '', 'a decoder that cannot decode this stream is not a slow one');
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(9000, 300, 0, 0, 0)]), '', 'nothing decoded, but under ten seconds');
+    });
+    await check('A8 ten whole seconds with nothing decoded while everything arrives → stuck, not a slow device', () => {
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 0, 0, 0)]), 'stuck');
+        assert.equal(VH.deviceCase([at(0, 9000, 4200, 1770, 0), at(10000, 9300, 4200, 1800, 0)]), 'stuck', 'a device that drew before');
     });
 
     // ── B: the monitor, one poll a second ──
@@ -132,8 +142,9 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         r.telemetry = () => r.sent.filter((m) => m.type === 'sfu-viewer-telemetry');
         return r;
     };
-    // A device that draws in bursts: 4 seconds at 30, then 3 seconds of nothing (a still picture), and drops 6 a second.
-    const weak = [30, 30, 30, 30, 0, 0, 0];
+    // A device that draws in bursts: 3 seconds at 30, then 4 seconds of nothing (a still picture), and drops 6 a second
+    // (among the undecoded, as Chrome counts them). Any ten seconds of it decode 90 to 180 of 300: always over a third undrawn.
+    const weak = [30, 30, 30, 0, 0, 0, 0];
     await check('B1 a weak device: no keyframe ask, no new transport, no new session; telemetry says cause=device', async () => {
         const r = rig({ drawn: weak, dropped: 6 });
         await r.run(11);
@@ -159,6 +170,20 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         assert.equal(r.mon.ladder.device, true);
         assert.equal(r.asks(), asks, 'no keyframe ask on the new transport either');
         assert.equal(r.restarts, 0);
+    });
+    await check('B1c a weak device whose decoding then stops entirely (nothing lost): the latch lets go, the ladder recovers', async () => {
+        const r = rig({ drawn: weak, dropped: 6 });
+        await r.run(11);
+        assert.equal(r.mon.ladder.device, true);
+        const before = { asks: r.asks(), restarts: r.restarts };
+        // A lost reference: everything arrives, nothing more is decoded until a keyframe comes.
+        r.second = async () => { r.t += 1000; r.packets += 300; r.received += 30; await r.mon.poll(); };
+        await r.run(60);
+        assert.equal(r.mon.ladder.device, false, 'ten seconds of nothing decoded is not a slow device');
+        assert.ok(r.asks() > before.asks, 'keyframe asks again');
+        assert.ok(r.asks() + r.restarts + r.rebuilds > before.asks + before.restarts, 'the ladder climbs');
+        assert.equal(r.telemetry().pop().data.cause, '', 'no longer cause=device');
+        assert.ok(String(r.mon.report()).includes('none is decoded'), 'the steps say why');
     });
     await check('B2 the same stalls with packets lost: today\'s cure, keyframes first', async () => {
         const r = rig({ drawn: weak, dropped: 6, lost: 3 });
