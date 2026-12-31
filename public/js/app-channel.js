@@ -3667,6 +3667,7 @@ function _applyBotEmbed(botEmbed, username) {
                     const v = document.getElementById('video-container');
                     if (v && v.classList) v.classList.toggle('is-stage-idle', !!on && _applyBotEmbed.mode === 'overlay');
                 },
+                onKeys: (room) => { if (_applyBotEmbed.robotNow === robotId) setKeys(room); },
                 onStage: (d) => {
                     // A game is drawn to the video's bottom edge: the layer reaches it, under the player's bar.
                     if (slot && d && d.game && slot.classList) slot.classList.add('is-stage-game');
@@ -3734,6 +3735,7 @@ function _applyBotEmbed(botEmbed, username) {
         // The controls over the picture: the sound's tap layer lets presses through to them (channel.css).
         pageEl.classList.toggle('ch-bot-overlay', mode === 'overlay' || mode === 'controllers');   // Controllers keeps them on the video
         pageEl.classList.toggle('ch-bot-chat', underVideo && !robotPane);
+        keysPlace();
         if (tabs && tabs.querySelectorAll) {
             for (const b of tabs.querySelectorAll('[data-bot-tab]')) {
                 const open = b.dataset.botTab === 'activity' ? activityPane : b.dataset.botTab === 'robot' ? robotPane : !robotPane && !activityPane;
@@ -3743,6 +3745,33 @@ function _applyBotEmbed(botEmbed, username) {
             }
             moveInk();
         }
+    }
+    // A stage game's keys (12-31): on a phone held upright they get a strip of their own under the picture, with the
+    // frame over it (channel.css .ch-bot-keys), as high as the frame says (bot-embed.js keysRoom), and only while the
+    // controls are on the video. What it said is kept per robot, so the next visit holds the strip before the frame
+    // loads; a kept strip the frame does not confirm within 15 s goes. A robot without such a game changes nothing.
+    function keysPlace() {
+        if (!pageEl || !pageEl.classList) return;
+        const room = robotId && _applyBotEmbed.keysFor === robotId ? _applyBotEmbed.keys : 0;
+        const on = room > 0 && pageEl.classList.contains('ch-bot-overlay');
+        pageEl.classList.toggle('ch-bot-keys', on);
+        if (!pageEl.style || typeof pageEl.style.setProperty !== 'function') return;
+        if (on) pageEl.style.setProperty('--ch-bot-keys-h', `${room}px`); else pageEl.style.removeProperty('--ch-bot-keys-h');
+    }
+    function setKeys(room) {
+        if (!robotId || _applyBotEmbed.keysFor !== robotId) return;
+        clearTimeout(_applyBotEmbed.keysWait);
+        if (BotEmbed.writeKeys) BotEmbed.writeKeys(window, robotId, room);
+        if (room === _applyBotEmbed.keys) return;
+        _applyBotEmbed.keys = room;
+        keysPlace();
+    }
+    // The keys give way to the keyboard: while chat's box (or any field) has the focus, the strip folds (channel.css).
+    if (pageEl && typeof pageEl.addEventListener === 'function' && pageEl.dataset && pageEl.dataset.botTyping !== '1') {
+        pageEl.dataset.botTyping = '1';
+        const FIELD = 'textarea, [contenteditable="true"], [contenteditable=""], input:not([type="range"], [type="checkbox"], [type="radio"], [type="button"], [type="submit"])';
+        pageEl.addEventListener('focusin', (e) => pageEl.classList.toggle('ch-bot-typing', !!(e.target && e.target.matches && e.target.matches(FIELD))));
+        pageEl.addEventListener('focusout', () => pageEl.classList.remove('ch-bot-typing'));
     }
     // The open tab's pill slides to it (12-05). One implementation on every site (plan 5.2): Shared's OVTabs.ink
     // (ov-tabs.js) draws and moves it, watching aria-selected and the bar's size itself; this attaches it once. Without
@@ -3813,6 +3842,12 @@ function _applyBotEmbed(botEmbed, username) {
     }
     function render() {
         if (typeof BotEmbed === 'undefined') return;
+        if (_applyBotEmbed.keysFor !== robotId) {
+            _applyBotEmbed.keysFor = robotId;
+            clearTimeout(_applyBotEmbed.keysWait);
+            _applyBotEmbed.keys = robotId && BotEmbed.readKeys ? BotEmbed.readKeys(window, robotId) : 0;
+            if (_applyBotEmbed.keys) _applyBotEmbed.keysWait = setTimeout(() => setKeys(0), 15000);
+        }
         const stored = BotEmbed.readChoice(window, username, robotId);
         let mode = BotEmbed.effectiveMode(botEmbed, stored, { phone: !!(phoneMq && phoneMq.matches) });
         // A robot whose stage has a game (Shrimp Quest, 12-03) is played over the video: that is where it starts for a

@@ -2336,6 +2336,24 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
    room above the bar. */
 .ch-bot-overlay-slot.is-stage-game { bottom: 0; }
 .ch-bot-overlay-slot iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: auto; }
+/* A stage game's keys (12-31, the owner: arrow keys "for users to interact with the stream"): on a phone held upright the
+   picture is about 219 px high and the keys at the frame's foot covered it. Once the frame says its game takes keys
+   (app-channel.js .ch-bot-keys, --ch-bot-keys-h), they get a strip of their own under the picture, above the channel line
+   and chat: the frame reaches down over it (the player's box lets it out below only), the picture keeps its place and
+   size, and a thumb that slips off a key scrolls nothing. While a field has the focus the strip folds and the frame is cut
+   at the picture again, so chat's box keeps its room over the keyboard. On its side, on a computer, and for a portrait
+   stream nothing changes. */
+.ch-bot-keys-room { display: none; }
+@media (max-width: 768px) and (orientation: portrait) {
+    #page-channel.ch-is-live.ch-bot-keys .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .ch-bot-overlay-slot { bottom: calc(-1 * var(--ch-bot-keys-h, 190px)); }
+    #page-channel.ch-is-live.ch-bot-keys:not(.ch-bot-typing) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > .video-container {
+        overflow: visible; clip-path: inset(0 0 calc(-1 * var(--ch-bot-keys-h, 190px)) 0); }
+    /* The glow behind a picture of another shape stays in the player's box (scale 1.25 × inset 10% = the box). */
+    #page-channel.ch-is-live.ch-bot-keys .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .player-shape-glow { clip-path: inset(10%); }
+    #page-channel.ch-is-live.ch-bot-keys:not(.ch-bot-typing) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > .ch-bot-keys-room {
+        display: block; order: 0; flex: none; height: var(--ch-bot-keys-h, 190px); background: var(--bg-primary);
+        border-bottom: 1px solid var(--border); touch-action: none; overscroll-behavior: contain; }
+}
 /* The browser's "Tap for sound" layer (z-index 4, after the slot: over it, under the bar) covers the picture, and so the
    robot's controls: the first press on the horn, the lights or a stick only turned the sound on, and every time the
    stream restarted (the robot reconnecting) the layer came back (the owner, 2026-12-03: "the honking doesnt work and
