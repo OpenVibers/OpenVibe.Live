@@ -167,8 +167,8 @@
         const s = _cfg.settings || {}; const byKey = {}; (_cfg.schema || []).forEach(sp => { byKey[sp.key] = sp; });
         root.innerHTML = `
             <div class="aiv-topline">
-                <label class="staff-inline-toggle"><input type="checkbox" id="aiv-enabled" ${_cfg.config && _cfg.config.enabled ? 'checked' : ''} onchange="aivSetEnabled(this.checked)"> <b>Enable AI chat viewers</b></label>
-                <label class="aiv-field aiv-inline"><span>Viewers</span><input type="range" id="aivs-roster_size" min="0" max="${byKey.roster_size ? byKey.roster_size.max : 12}" step="1" value="${s.roster_size ?? 3}" oninput="document.getElementById('aivs-roster_size-val').textContent=this.value" onchange="aivSet('roster_size', parseInt(this.value,10))"><b id="aivs-roster_size-val">${s.roster_size ?? 3}</b></label>
+                <label class="staff-inline-toggle"><input type="checkbox" id="aiv-enabled" data-aiv-enabled ${_cfg.config && _cfg.config.enabled ? 'checked' : ''} onchange="aivSetEnabled(this.checked)"> <b>Enable AI chat viewers</b></label>
+                <label class="aiv-field aiv-inline"><span>Viewers</span><input type="range" id="aivs-roster_size" data-skey="roster_size" min="0" max="${byKey.roster_size ? byKey.roster_size.max : 12}" step="1" value="${s.roster_size ?? 3}" oninput="document.getElementById('aivs-roster_size-val').textContent=this.value" onchange="aivSet('roster_size', parseInt(this.value,10))"><b id="aivs-roster_size-val">${s.roster_size ?? 3}</b></label>
                 <span id="aiv-status-pill" class="aiv-status off">…</span>
             </div>
             <div class="aiv-senses" id="aiv-senses"></div>
@@ -182,15 +182,41 @@
     }
 
     // Debounced write-through save of individual settings.
+    let _saveSeq = 0;           // numbers each settings save
+    const _sentIn = {};         // key → the save that last carried it: only that save may put its field back
+    let _enabledSeq = 0;        // numbers each "Enable AI chat viewers" save
     window.aivSet = function aivSet(key, value) {
         _dirty[key] = value;
         const st = $('aiv-save-state'); if (st) st.textContent = 'Saving…';
         clearTimeout(_saveTimer);
         _saveTimer = setTimeout(flushSettings, 600);
     };
+    // What the server holds now, or null when that cannot be read: a failed save's answer may be lost while the save
+    // itself landed (or half of it did), so a field goes back to what the server says, not to a guess.
+    async function readSaved() {
+        try { const d = await api('/ai-viewers/config'); return d && d.settings && d.config ? d : null; } catch { return null; }
+    }
+    // Every control that shows this setting (the dashboard's and the Broadcast slot section's) shows `val`; a switch
+    // whose state is not known (`unsure`) says so instead of looking settled.
+    function showSetting(key, val, unsure) {
+        if (val === undefined) return;
+        document.querySelectorAll(`[data-skey="${key}"]`).forEach((el) => {
+            if (el.type === 'checkbox') {
+                el.checked = el.dataset.slot !== undefined ? !(val && val[el.dataset.slot] === false) : !!val;
+                el.indeterminate = !!unsure;
+            } else if (el.type === 'radio') el.checked = String(el.value) === String(val);
+            else {
+                el.value = val == null ? '' : val;
+                const out = $(el.dataset.sval || `${el.id}-val`);
+                if (out && el.type === 'range') out.textContent = key === 'bot_to_bot_ratio' || key === 'reply_probability' ? `${Math.round(val * 100)}%` : val;
+            }
+        });
+    }
     async function flushSettings() {
         const settings = { ..._dirty }; for (const k of Object.keys(_dirty)) delete _dirty[k];
         if (!Object.keys(settings).length) return;
+        const mine = ++_saveSeq, savedFor = whoAmI();
+        for (const k of Object.keys(settings)) _sentIn[k] = mine;
         try {
             const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings } });
             _cfg = { ..._cfg, ...data };
@@ -198,11 +224,32 @@
             // The words follow the senses, the voice and PowerChat: a setting saved here changes what still leaves.
             renderStatus(data.status, data.budget); renderLocal();
             if (settings.activity && settings.activity !== 'custom' && data.settings) { const el = $('aivs-lines_per_min'); if (el) { el.value = data.settings.lines_per_min; const v = $('aivs-lines_per_min-val'); if (v) v.textContent = data.settings.lines_per_min; } }
-        } catch (e) { toast(e.message || 'Save failed', 'error'); }
+        } catch (e) {
+            toast(e.message || 'Save failed', 'error');
+            // Not saved: each switch goes back, unless a later change of it is waiting or on its way (that one is
+            // newer), or another account is signed in now (the fields are not this save's any more).
+            const saved = await readSaved();
+            if (whoAmI() !== savedFor) return;
+            if (saved) _cfg = { ..._cfg, settings: saved.settings, config: saved.config, local_ai: saved.local_ai || (_cfg && _cfg.local_ai) };
+            const known = saved ? saved.settings : (_cfg && _cfg.settings) || {};
+            for (const k of Object.keys(settings)) if (_sentIn[k] === mine && !(k in _dirty)) showSetting(k, known[k], !saved);
+            if (saved) renderLocal();
+            const st = $('aiv-save-state');
+            if (st && !Object.keys(_dirty).length && mine === _saveSeq) st.textContent = saved ? '' : 'Not known right now whether that saved. Reload the page to see it.';
+        }
     }
     window.aivSetEnabled = async function aivSetEnabled(on) {
-        try { const data = await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } }); _cfg = { ..._cfg, ...data }; renderStatus(data.status, data.budget); document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success'); }
-        catch (e) { toast(e.message || 'Failed', 'error'); }
+        const mine = ++_enabledSeq, savedFor = whoAmI();
+        try { const data = await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } }); _cfg = { ..._cfg, ...data }; renderStatus(data.status, data.budget); document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; el.indeterminate = false; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success'); }
+        catch (e) {
+            toast(e.message || 'Failed', 'error');
+            // Both "Enable" switches (the dashboard's and the Broadcast slot section's) go back to what the server holds.
+            const saved = await readSaved();
+            if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
+            if (saved) _cfg = { ..._cfg, config: saved.config };
+            const was = saved ? !!saved.config.enabled : !!(_cfg && _cfg.config && _cfg.config.enabled);
+            document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]').forEach((el) => { el.checked = was; el.indeterminate = !saved; });
+        }
     };
 
     // ── activity feed ──────────────────────────────────────────
@@ -437,16 +484,16 @@
             const s = d.settings || {}, st = d.status || {}, c = d.config || {};
             const slotOn = !(s.slots && s.slots[String(managedStreamId)] === false);
             const pill = st.kill_switch ? ['off', 'Disabled by admin'] : st.running ? [st.paused ? 'warn' : 'ok', st.paused ? 'Paused' : `Running · ${st.bots} viewers · ${String(st.mode).replace('_', ' ')}`] : c.enabled ? ['warn', 'Enabled · joins when live'] : ['off', 'Off'];
-            const seg = (name, key, list, value) => `<div class="ovk-seg gl-seg" role="radiogroup" aria-label="${name}">${list.map(([v, label]) => `<label><input type="radio" name="aiv-${key}" value="${v}"${String(value) === v ? ' checked' : ''} onchange="aivSet('${key}', this.value)"><span>${label}</span></label>`).join('')}</div>`;
-            const row = (title, line, key, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span><input type="checkbox" class="ovk-switch" role="switch" ${on ? 'checked' : ''} onchange="aivSet('${key}', this.checked)"></label>`;
+            const seg = (name, key, list, value) => `<div class="ovk-seg gl-seg" role="radiogroup" aria-label="${name}">${list.map(([v, label]) => `<label><input type="radio" name="aiv-${key}" data-skey="${key}" value="${v}"${String(value) === v ? ' checked' : ''} onchange="aivSet('${key}', this.value)"><span>${label}</span></label>`).join('')}</div>`;
+            const row = (title, line, key, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span><input type="checkbox" class="ovk-switch" role="switch" data-skey="${key}" ${on ? 'checked' : ''} onchange="aivSet('${key}', this.checked)"></label>`;
             container.innerHTML = `
                 <div class="aiv-slot-head"><span class="aiv-status ${pill[0]}">${esc(pill[1])}</span></div>
                 <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>AI viewers on your channel</b><small>Bots that watch and chat like viewers</small></span><input type="checkbox" class="ovk-switch" role="switch" data-aiv-enabled ${c.enabled ? 'checked' : ''} onchange="aivSetEnabled(this.checked)"></label>
-                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>On this slot</b><small>Off keeps them out of this slot's streams</small></span><input type="checkbox" class="ovk-switch" role="switch" ${slotOn ? 'checked' : ''} onchange="aivSetSlot('${managedStreamId}', this.checked)"></label>
-                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>Count AI viewers in my viewer number</b><small>AI viewers stay visible beside the count when off</small></span><input type="checkbox" class="ovk-switch" role="switch" ${s.count_ai_viewers !== false ? 'checked' : ''} onchange="aivSet('count_ai_viewers', this.checked)"></label>
+                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>On this slot</b><small>Off keeps them out of this slot's streams</small></span><input type="checkbox" class="ovk-switch" role="switch" data-skey="slots" data-slot="${esc(String(managedStreamId))}" ${slotOn ? 'checked' : ''} onchange="aivSetSlot('${managedStreamId}', this.checked)"></label>
+                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>Count AI viewers in my viewer number</b><small>AI viewers stay visible beside the count when off</small></span><input type="checkbox" class="ovk-switch" role="switch" data-skey="count_ai_viewers" ${s.count_ai_viewers !== false ? 'checked' : ''} onchange="aivSet('count_ai_viewers', this.checked)"></label>
                 <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Activity</b><small>How often they talk</small></span>${seg('Activity', 'activity', [['quiet', 'Quiet'], ['normal', 'Normal'], ['lively', 'Lively'], ['chaos', 'Chaos'], ['custom', 'Custom']], s.activity || 'normal')}</div>
-                <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Viewers <output id="aivslot-roster-val">${s.roster_size ?? 3}</output></b><small>How many bots are in your chat</small></span><input type="range" class="gl-q-range" min="0" max="12" step="1" value="${s.roster_size ?? 3}" oninput="document.getElementById('aivslot-roster-val').textContent=this.value" onchange="aivSet('roster_size', Number(this.value))"></label>
-                <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Bots talking to each other <output id="aivslot-ratio-val">${Math.round((s.bot_to_bot_ratio || 0) * 100)}%</output></b><small>The rest of the time they talk to you and your viewers</small></span><input type="range" class="gl-q-range" min="0" max="0.8" step="0.05" value="${s.bot_to_bot_ratio || 0}" oninput="document.getElementById('aivslot-ratio-val').textContent=Math.round(this.value*100)+'%'" onchange="aivSet('bot_to_bot_ratio', Number(this.value))"></label>
+                <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Viewers <output id="aivslot-roster-val">${s.roster_size ?? 3}</output></b><small>How many bots are in your chat</small></span><input type="range" class="gl-q-range" data-skey="roster_size" data-sval="aivslot-roster-val" min="0" max="12" step="1" value="${s.roster_size ?? 3}" oninput="document.getElementById('aivslot-roster-val').textContent=this.value" onchange="aivSet('roster_size', Number(this.value))"></label>
+                <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Bots talking to each other <output id="aivslot-ratio-val">${Math.round((s.bot_to_bot_ratio || 0) * 100)}%</output></b><small>The rest of the time they talk to you and your viewers</small></span><input type="range" class="gl-q-range" data-skey="bot_to_bot_ratio" data-sval="aivslot-ratio-val" min="0" max="0.8" step="0.05" value="${s.bot_to_bot_ratio || 0}" oninput="document.getElementById('aivslot-ratio-val').textContent=Math.round(this.value*100)+'%'" onchange="aivSet('bot_to_bot_ratio', Number(this.value))"></label>
                 <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Look at the screen</b><small>When they see your stream's picture</small></span>${seg('Look at the screen', 'vision_policy', [['off', 'Never'], ['thumbnail', 'Thumbnail'], ['when_addressed', 'When you talk to chat'], ['periodic', 'Every so often']], s.vision_policy || 'when_addressed')}</div>
                 ${row('Hear the stream', 'They react to what you say', 'hear_enabled', s.hear_enabled)}
                 ${row('Read aloud (TTS)', 'Their lines are spoken on stream', 'tts_enabled', s.tts_enabled)}
