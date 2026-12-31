@@ -233,7 +233,9 @@ tabs:
 Save sends only what changed; Take back puts the open tab's field back as before the last save. While a save runs the
 sheet holds still (nothing in it takes typing), so the rows written on RobotStreamer and what each press does here are
 the ones shown when Save was pressed. What a press does is checked (`…/presses/check`) before the rows are written, so
-a choice that would be refused, such as a stage button with no word, stops the save with nothing written. Every box
+a choice that would be refused, such as a stage button with no word, stops the save with nothing written. A save
+belongs to the slot it was pressed on: closing the sheet and opening another slot's while it runs leaves the other slot
+untouched (every write names the first slot and its `page_ref`, and nothing is drawn on the other sheet). Every box
 keeps its height while you type, so nothing below the text moves.
 
 Twitch, YouTube and Kick open the same sheet from their destination card, when the destination has a linked account:

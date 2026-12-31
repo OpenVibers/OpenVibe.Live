@@ -38,7 +38,9 @@
         return n;
     };
     const $ = (sel) => st && st.box.querySelector(sel);
-    const base = () => `/streams/managed/${encodeURIComponent(st.slotId)}/elsewhere/${st.site}`;
+    // Every address and page_ref is the sheet's own (sheet: the one that asked): a slot switched while an answer is
+    // awaited never turns what one sheet sends into a write on another.
+    const base = (sheet = st) => `/streams/managed/${encodeURIComponent(sheet.slotId)}/elsewhere/${sheet.site}`;
     const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
     const check = (field, value) => api(`${base()}/check`, { method: 'POST', body: { field, value } }).then((r) => r.problems || [], () => []);
     const say = (text, kind) => { const s = $('.pt-status'); s.textContent = text || ''; s.dataset.kind = kind || ''; };
@@ -72,22 +74,22 @@
     const asked = {};
     const ticket = (what) => { const n = (asked[what] = (asked[what] || 0) + 1); return () => asked[what] === n; };
     const descChanged = debounce(async () => {
-        const ta = $('#pt-desc');
+        const ta = $('#pt-desc'), mine = st;
         if (!ta || !st.page) return;
         const text = ta.value, newest = ticket('description');
         const problems = await check('description', text);
-        if (!st || !newest() || ta.value !== text) return;
+        if (st !== mine || !newest() || ta.value !== text) return;
         st.descProblems = problems;
         showProblems($('#pt-desc-problems'), problems, (p) => lineOf(text, p.at));
         drawPreview();
         sync();
     }, 250);
     const nameChanged = debounce(async () => {
-        const inp = $('#pt-name');
+        const inp = $('#pt-name'), mine = st;
         if (!inp || !st.page) return;
         const text = inp.value, newest = ticket('name');
         const problems = await check('name', text);
-        if (!st || !newest() || inp.value !== text) return;
+        if (st !== mine || !newest() || inp.value !== text) return;
         st.nameProblems = problems;
         $('#pt-name-problem').textContent = problems.length ? problems[0].words : '';
         sync();
@@ -225,9 +227,9 @@
 
     const rowsChanged = debounce(async () => {
         if (!st || !st.page) return;
-        const newest = ticket('panels');
+        const newest = ticket('panels'), mine = st;
         const problems = await check('panels', st.rows);
-        if (!st || !newest()) return;
+        if (st !== mine || !newest()) return;
         st.rowProblems = problems;
         showProblems($('#pt-rows-problems'), problems, (p) => (p.at.button ? `Row ${p.at.row}, button ${p.at.button}` : `Row ${p.at.row || ''}`).trim());
         sync();
@@ -299,7 +301,7 @@
         // The page there is another one now (the YouTube broadcast ended): shown as it is, so nothing goes over it unseen.
         if (d && d.code === 'page-moved') {
             const mine = st;
-            api(base()).then((fresh) => {
+            api(base(mine)).then((fresh) => {
                 if (st !== mine) return;
                 Object.assign(st, { page: fresh.page, versions: fresh.versions || {}, pageRef: fresh.page_ref });
                 (st.site === SITE ? fill : siteFill)();
@@ -307,7 +309,7 @@
         }
     }
     // Each save and take-back names the page it was shown (server/profiles-elsewhere: page_ref).
-    const named = (body) => ({ ...body, page_ref: st.pageRef });
+    const named = (body, sheet = st) => ({ ...body, page_ref: sheet.pageRef });
     // While a save runs the form holds still: what is sent is what was shown when Save was pressed, and the page read
     // back after it is never drawn over something typed meanwhile.
     function freeze(on) {
@@ -316,45 +318,51 @@
         if (on && body.contains(document.activeElement)) document.activeElement.blur();
         body.inert = on;
     }
+    // work(mine): every write in it names the sheet Save was pressed on (base(mine), named(…, mine)). What comes back is
+    // drawn only while that sheet is still the open one: another slot's sheet opened meanwhile is never redrawn by it.
     async function run(work, done) {
         st.busy = true; freeze(true); sync(); say(`Saving on ${st.label}…`);
         const mine = st;
         try {
-            const out = await work();
-            const fresh = await api(base());
-            Object.assign(st, { page: fresh.page, versions: fresh.versions, pageRef: fresh.page_ref });
-            (st.site === SITE ? fill : siteFill)();
-            say(out.changed ? done : `Nothing changed: ${st.label} already shows this.`, 'ok');
-        } catch (err) { fail(err); } finally { if (st === mine) { st.busy = false; freeze(false); sync(); } }
+            const out = await work(mine);
+            if (st !== mine) return;
+            const fresh = await api(base(mine));
+            if (st !== mine) return;
+            Object.assign(mine, { page: fresh.page, versions: fresh.versions, pageRef: fresh.page_ref });
+            (mine.site === SITE ? fill : siteFill)();
+            say(out.changed ? done : `Nothing changed: ${mine.label} already shows this.`, 'ok');
+        } catch (err) { if (st === mine) fail(err); } finally { if (st === mine) { st.busy = false; freeze(false); sync(); } }
     }
     function save() {
         if (st.tab === 'page') {
             const changes = {};
             if ($('#pt-name').value !== st.page.name) changes.name = $('#pt-name').value;
             if ($('#pt-desc').value !== st.page.description) changes.description = $('#pt-desc').value;
-            return run(() => api(base(), { method: 'PUT', body: named(changes) }), 'Saved. People on your RobotStreamer page see it within a minute.');
+            return run((mine) => api(base(mine), { method: 'PUT', body: named(changes, mine) }), 'Saved. People on your RobotStreamer page see it within a minute.');
         }
         // Both taken at once, as shown when Save was pressed: the rows there and what each press does here match.
         const rowsDirty = !!st.rowsDirty;
         const panels = JSON.parse(JSON.stringify(st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, stage, ...b }) => b) }))));
         // Saved with every change of the rows too: a press finds its button by the command, says it by the label.
         const choice = st.presses && (st.pressDirty || rowsDirty) ? { on: st.presses.on, cooldown: st.presses.cooldown, commands: commandsOf() } : null;
-        return run(async () => {
+        return run(async (mine) => {
+            // Taken before the first answer is awaited: the slot and page Save was pressed on, whatever is open after it.
+            const at = base(mine), rowsBody = named({ panels }, mine);
             // Asked first: a choice that would be refused stops here, before the rows are written there.
             if (choice) {
-                const { problems = [] } = await api(`${base()}/presses/check`, { method: 'POST', body: choice });
+                const { problems = [] } = await api(`${at}/presses/check`, { method: 'POST', body: choice });
                 if (problems.length) throw { status: 400, message: problems[0], data: { problems } };
             }
             // The rows are RobotStreamer's (one save a minute); what a press does is Live's own, saved right after.
-            const out = rowsDirty ? await api(base(), { method: 'PUT', body: named({ panels }) }) : { changed: false };
+            const out = rowsDirty ? await api(at, { method: 'PUT', body: rowsBody }) : { changed: false };
             if (choice) {
-                st.presses = await api(`${base()}/presses`, { method: 'PUT', body: choice });
+                mine.presses = await api(`${at}/presses`, { method: 'PUT', body: choice });
                 return { changed: true };
             }
             return out;
         }, rowsDirty ? 'Saved. Your buttons are on RobotStreamer.' : 'Saved. A press does this from now on.');
     }
-    const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: st.tab === 'page' ? 'description' : 'panels' }) }), 'Taken back.');
+    const takeBack = () => run((mine) => api(`${base(mine)}/take-back`, { method: 'POST', body: named({ field: mine.tab === 'page' ? 'description' : 'panels' }, mine) }), 'Taken back.');
 
     function fill() {
         $('#pt-name').maxLength = st.fields.name.max;
@@ -416,23 +424,24 @@
     /** Open the slot's page there: its owner only (the server answers 403 to anybody else). */
     async function open(slotId, robotId) {
         if (st && st.box.isConnected) st.box.remove();
-        st = { site: SITE, label: LABELS[SITE], slotId, robotId, tab: 'page', width: window.matchMedia('(min-width: 760px)').matches ? 'computer' : 'phone', descProblems: [], nameProblems: [], rowProblems: [], rows: [] };
-        st.box = build();
-        document.body.append(st.box);
-        st.box.addEventListener('close', () => { if (st && st.box) st.box.remove(); st = null; });
-        st.box.showModal();
+        const mine = st = { site: SITE, label: LABELS[SITE], slotId, robotId, tab: 'page', width: window.matchMedia('(min-width: 760px)').matches ? 'computer' : 'phone', descProblems: [], nameProblems: [], rowProblems: [], rows: [] };
+        const box = st.box = build();
+        document.body.append(box);
+        // A's close event can come after B is open (it is queued): it takes away A's own sheet, never B's.
+        box.addEventListener('close', () => { box.remove(); if (st === mine) st = null; });
+        box.showModal();
         say('Reading your page on RobotStreamer…');
         try {
-            const data = await api(base());
-            if (!st) return;
-            Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
-            const presses = await api(`${base()}/presses`).catch(() => null), sounds = await soundsOf();
-            if (!st) return;
-            Object.assign(st, { presses, sounds });
+            const data = await api(base(mine));
+            if (st !== mine) return;
+            Object.assign(mine, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
+            const presses = await api(`${base(mine)}/presses`).catch(() => null), sounds = await soundsOf();
+            if (st !== mine) return;
+            Object.assign(mine, { presses, sounds });
             fill();
             say('');
             showTab('page');
-        } catch (err) { if (st) fail(err); }
+        } catch (err) { if (st === mine) fail(err); }
     }
 
     // ── Twitch, YouTube, Kick: the fields that site has (fields()), nothing more ──
@@ -481,7 +490,7 @@
     function siteSave() {
         const changes = {};
         for (const [k, inp] of Object.entries(st.inputs)) if (!inp.disabled && inp.value !== (st.page[k] ?? '')) changes[k] = inp.value;
-        return run(() => api(base(), { method: 'PUT', body: named(changes) }), `Saved. It is on ${st.label} now.`);
+        return run((mine) => api(base(mine), { method: 'PUT', body: named(changes, mine) }), `Saved. It is on ${st.label} now.`);
     }
     function siteField(k, rule) {
         const id = `pt-f-${k}`, words = (rule.label || k).toLowerCase();
@@ -505,7 +514,7 @@
             inp, line,
             el('div', { class: 'pt-field-foot' }, el('span', { class: 'pt-count ovk-muted', 'data-count': k, 'aria-live': 'polite' }),
                 el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', 'data-back': k, hidden: true, text: 'Take back', 'aria-label': `Take back your ${words}`,
-                    on: { click: () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: k }) }), `Your ${words} is back as before your last save.`) } })));
+                    on: { click: () => run((sheet) => api(`${base(sheet)}/take-back`, { method: 'POST', body: named({ field: k }, sheet) }), `Your ${words} is back as before your last save.`) } })));
     }
     /** Open the slot's page on Twitch, YouTube or Kick: its owner only (the server answers 403 to anybody else). */
     async function openSite(slotId, site) {
@@ -525,7 +534,7 @@
         box.showModal();
         say(`Reading your page on ${st.label}…`);
         try {
-            const data = await api(base());
+            const data = await api(base(mine));
             if (st !== mine) return;
             Object.assign(st, { page: data.page, fields: data.fields, versions: data.versions || {}, pageRef: data.page_ref });
             $('.pt-site-fields').replaceChildren(...Object.entries(data.fields).map(([k, rule]) => siteField(k, rule)));
