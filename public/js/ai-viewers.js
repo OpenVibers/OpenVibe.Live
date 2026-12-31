@@ -41,6 +41,17 @@
         _cfg = next;
         return true;
     }
+    // Config writes still on their way. A failed save's recovery read waits until none is out: a read sent while an
+    // older write is out may be read before that write lands, and would put a control back to what the server no
+    // longer holds (12-31 review: an older Enable landed after a refused Off's reread had shown both switches off).
+    let _writesOut = 0;
+    const _writesIdle = [];
+    async function putConfig(body) {
+        _writesOut++;
+        try { return await api('/ai-viewers/config', { method: 'PUT', body }); }
+        finally { if (!--_writesOut) _writesIdle.splice(0).forEach((r) => r()); }
+    }
+    const writesDone = () => (_writesOut ? new Promise((r) => _writesIdle.push(r)) : Promise.resolve());
     function takeLocal(data) {
         _localAt = _askSeq;
         if (!data) return;
@@ -128,7 +139,7 @@
         _localSaving++;
         try {
             const at = ++_askSeq;
-            const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings: { local_only: on } } });
+            const data = await putConfig({ settings: { local_only: on } });
             // Taken unless an answer sent after it is already shown. That one left later but may have been answered
             // before this save landed (an Enable that showed the switch still on): read again now that this write is
             // done, so the switch shows what the server holds after it (12-31 review). Its switch is the server's
@@ -265,7 +276,7 @@
         const sentAt = {}; for (const k of Object.keys(settings)) sentAt[k] = _edits[k];
         try {
             const at = ++_askSeq;
-            const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings } });
+            const data = await putConfig({ settings });
             if (whoAmI() !== savedFor) return;   // another account now: this answer is not its settings
             const took = takeAnswer(at, data);  // false: an answer sent after this one is already taken and shown
             // "Saved ✓" is the latest save's word, with nothing waiting: an older success that lands late does not
@@ -281,7 +292,8 @@
             // Not saved: each switch goes back, unless it was changed or typed into since this save went out (that
             // is newer: waiting, on its way, or a draft not sent yet), or another account is signed in now (the
             // fields are not this save's any more). A read older than an answer already taken does not replace it:
-            // the field goes back to that newer answer.
+            // the field goes back to that newer answer. Read once the writes still out have answered.
+            await writesDone();
             const at = ++_askSeq;
             const saved = await readSaved();
             if (whoAmI() !== savedFor) return;
@@ -297,7 +309,7 @@
         const mine = ++_enabledSeq, savedFor = whoAmI();
         try {
             const at = ++_askSeq;
-            const data = await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } });
+            const data = await putConfig({ enabled: on ? 1 : 0 });
             // A later click, or another account, owns both switches now: an older answer neither paints nor says
             // "enabled" (12-31 review: it turned both back on after the server had them off).
             if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
@@ -305,7 +317,9 @@
             document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; el.indeterminate = false; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success');
         } catch (e) {
             toast(e.message || 'Failed', 'error');
-            // Both "Enable" switches (the dashboard's and the Broadcast slot section's) go back to what the server holds.
+            // Both "Enable" switches (the dashboard's and the Broadcast slot section's) go back to what the server holds,
+            // read once the writes still out (an older click among them) have answered.
+            await writesDone();
             const at = ++_askSeq;
             const saved = await readSaved();
             if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
@@ -430,7 +444,7 @@
         if (btn) btn.disabled = true;
         try {
             const at = ++_askSeq;
-            const data = await api('/ai-viewers/config', { method: 'PUT', body });
+            const data = await putConfig(body);
             takeAnswer(at, data);   // an older reread still out does not put this save's answer back
             // An answer for the account this save went out for; after a switch the field is the new account's.
             if (whoAmI() === savedFor) { _budgetEpoch++; if (data.config) showBudget(data.config, typedAtSave); }

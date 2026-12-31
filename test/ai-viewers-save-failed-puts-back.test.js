@@ -14,7 +14,9 @@
 //   - an older save's late success does not replace a newer save's "Not known…" with "Saved ✓" (late-saved-label);
 //   - "Nothing leaves this computer" turned off and answered after an Enable that still showed it on stays off (local-before-commit);
 //   - "Nothing leaves this computer" turned off while a refused save's recovery read, sent after it, still saw it on
-//     stays off, whether that read comes back before or after the local save's answer (recovery-straddles-commit).
+//     stays off, whether that read comes back before or after the local save's answer (recovery-straddles-commit);
+//   - a refused Enable or setting while an older one is still on its way reads the server only once that older one
+//     answered, and shows what it landed (older-write-lands-after).
 // The page's own code (public/js/ai-viewers.js) runs here on a small fake page built from the markup it writes.
 //   node test/ai-viewers-save-failed-puts-back.test.js
 const assert = require('assert');
@@ -132,6 +134,10 @@ const SCHEMA = [
     { key: 'channel_personality', type: 'str' },
 ];
 const failingPut = () => { throw new Error('Failed to save AI viewer config'); };
+
+// A promise that never settles empties the event loop and node exits 0 with nothing checked: that is a failure.
+let finished = false;
+process.on('exit', (code) => { if (!finished && code === 0) { console.error('ai-viewers-save-failed-puts-back: stopped before the end (a promise never settled)'); process.exitCode = 1; } });
 
 (async () => {
     const open = async (prep) => {
@@ -311,13 +317,15 @@ const failingPut = () => { throw new Error('Failed to save AI viewer config'); }
         for (const el of boxes) el.checked = true;
         const first = t.ctx.aivSetEnabled(true);
         await settle();
+        let second = null;
         if (newerClick) {
             for (const el of boxes) el.checked = false;
-            await t.ctx.aivSetEnabled(false);                                       // landed; read again: off
-            assert.ok(boxes.every((el) => el.checked === false), 'off as the server holds it after the lost answer');
+            second = t.ctx.aivSetEnabled(false);                                    // landed, answer lost: read again once On answered
+            await settle();
+            assert.ok(boxes.every((el) => el.checked === false), 'off as the streamer moved it while On is still out');
         }
         t.toasts.length = 0;
-        on.release(); await first; await settle();
+        on.release(); await first; await second; await settle();
         const enabledToast = t.toasts.some(([k, m]) => k === 'success' && /enabled/.test(m));
         if (newerClick) {
             assert.strictEqual(t.server.config.enabled, 0);
@@ -475,8 +483,9 @@ const failingPut = () => { throw new Error('Failed to save AI viewer config'); }
             fails('Network error');
         };
         if (savedFive) { move(5); await t.flush(); }                             // landed; its answer is held
-        await t.ctx.aivSetEnabled(true);                                         // refused; its reread says roster 5 (or 3)
-        five.release(); await settle();                                          // the older answer comes back now
+        const enable = t.ctx.aivSetEnabled(true);                                // refused; its reread waits for the 5 still out
+        await settle();
+        five.release(); await enable; await settle();                            // the older answer comes back, then the reread
         t.net.get = () => fails('offline');
         move(7); await t.flush();                                                // refused, and the server cannot be read
         const want = savedFive ? '5' : '3';
@@ -497,11 +506,48 @@ const failingPut = () => { throw new Error('Failed to save AI viewer config'); }
         };
         t.net.get = () => fails('offline');
         move(5); await t.flush();                                                // its answer is held
-        if (!lone) { move(7); await t.flush(); assert.ok(/Not known right now/.test(state(t))); }
+        if (!lone) { move(7); await t.flush(); assert.strictEqual(state(t), 'Saving…', 'the refused 7 waits for the 5 still out'); }
         older.release(); await settle();
         if (lone) assert.strictEqual(state(t), 'Saved ✓', 'a lone success says Saved');
         else assert.ok(/Not known right now/.test(state(t)), `an older success replaced "Not known" (${state(t)})`);
     }
 
+    // ── older-write-lands-after: an older save is still on its way when a newer one is refused; the recovery read
+    //    must not be read before that older save lands, or the control shows what the server no longer holds ──
+    for (const what of ['enable', 'setting']) {
+        const t = await open();
+        const older = gate();
+        if (what === 'enable') {
+            const boxes = t.ctx.document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]');
+            t.net.put = async (body, answer) => {
+                if (body.enabled === 1) { await older.held; t.server.config.enabled = 1; return answer(); }   // lands late
+                throw new Error('Failed to save AI viewer config');                                           // refused
+            };
+            for (const el of boxes) el.checked = true;
+            const first = t.ctx.aivSetEnabled(true);
+            await settle();
+            for (const el of boxes) el.checked = false;
+            const second = t.ctx.aivSetEnabled(false);
+            await settle();
+            older.release(); await first; await second; await settle();
+            assert.strictEqual(t.server.config.enabled, 1);
+            assert.ok(boxes.every((el) => el.checked === true && !el.indeterminate), `the Enable switches show off while the server has AI viewers on (${boxes.map((el) => el.checked)})`);
+        } else {
+            const move = (v) => { for (const el of controls(t, 'roster_size')) el.value = String(v); t.ctx.aivSet('roster_size', v); };
+            t.net.put = async (body, answer) => {
+                if (body.settings.roster_size === 5) { await older.held; Object.assign(t.server.settings, body.settings); return answer(); }
+                throw new Error('Failed to save AI viewer config');
+            };
+            move(5); await t.flush();                                                // on its way
+            move(7); await t.flush();                                                // refused while 5 is out
+            older.release(); await settle();
+            assert.strictEqual(t.server.settings.roster_size, 5);
+            assert.ok(controls(t, 'roster_size').every((el) => String(el.value) === '5'), `the sliders show what the server held before the older save landed (${controls(t, 'roster_size').map((el) => el.value)})`);
+            assert.strictEqual(String(t.page.byId['aivs-roster_size-val'].textContent), '5');
+            assert.strictEqual(String(t.page.byId['aivslot-roster-val'].textContent), '5');
+        }
+    }
+
+    finished = true;
     console.log('ai-viewers-save-failed-puts-back: ok');
 })().catch((e) => { console.error(e); process.exit(1); });
