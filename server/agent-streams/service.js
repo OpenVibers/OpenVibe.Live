@@ -322,7 +322,15 @@ async function update(row, { set = {}, event = null, expireGuestViews = false })
         if (stepEnv) stepOutbox = await require('../events/stream-events').enqueue(stepEnv);
     });
     if (outbox || stepOutbox) require('../events/stream-events').kick();
-    return await getByManagedStreamId(row.managed_stream_id);
+    // And the guests already watching go too: their sockets and WHEP sessions, not only their next join (./viewers).
+    // A row that cannot be read back counts as not public.
+    let next;
+    try { next = await getByManagedStreamId(row.managed_stream_id); } catch (err) {
+        if (expireGuestViews) require('./viewers').closeGuests(row.managed_stream_id, null);
+        throw err;
+    }
+    if (expireGuestViews) require('./viewers').closeGuests(row.managed_stream_id, next);
+    return next;
 }
 
 /**
@@ -483,6 +491,12 @@ async function setVisibility(row, visibility) {
         expireGuestViews: true,
     });
     await sharing.setAudience(row, visibility);
+    // The sharing system's audience follows the row only now: until it did, it still said "everyone" (or "anyone with
+    // the link") to a page asking for a share ticket, and a viewer let in with that ticket came after the guests were
+    // closed above. Its share viewers are asked again against the saved audience (tickets.expireEndedShares).
+    if (visibility !== 'public') {
+        try { await require('./tickets').expireEndedShares(next); } catch (e) { console.warn('[AgentStream] share viewers after visibility:', e.message); }
+    }
     // Who may see its sessions changed (database.js hiddenSlotSql): the public pages' 60 s answer goes now, and Search
     // hears it now. Its scan keys on streams, follows, users and channels moving, never on this row, so a document
     // that said "live" with the title stayed until the daily refresh (as streaming/unlisted.js does for a slot).
