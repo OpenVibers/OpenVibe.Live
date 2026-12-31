@@ -12,8 +12,9 @@
  *  - The Studio sheet (broadcast-workspace.js): one button per account, a tap sends no password and
  *    no token, holds Login and the other buttons until it answers, and a late answer for a slot
  *    the person left changes nothing on the page.
- *  - A Login by hand, or a tap, reloads the list: an answer still on its way, counted against the
- *    old login, never paints, and an answer for a slot the person left never paints either.
+ *  - A Login by hand, or a tap, reloads the list: the buttons it showed go at once (they were
+ *    counted against the old login), an answer still on its way never paints, a read that fails
+ *    leaves no buttons, and an answer for a slot the person left never paints either.
  *
  *   ov test test/restream-rs-reuse.test.js
  */
@@ -350,8 +351,60 @@ async function sheetChecks() {
     context._wsState.selectedId = 42;   // the person moved to another slot before the list answered
     lists[3]({ accounts: [{ account: 'name:b', owner_name: 'B', from_managed_stream_id: 40, from_slot_title: 'Main' }] });
     await new Promise(r => setImmediate(r));
-    check('login-during-list: a list for a slot the person left never paints', () => assert.deepEqual(shown(), ['Use A']));
+    check('login-during-list: a list for a slot the person left never paints', () => assert.deepEqual(shown(), []));
     context._wsState.selectedId = 41;
+
+    // painted-list-refresh: the sheet already shows [Use A] (read while this slot used B), then
+    // this slot signs in as A. The painted buttons were counted against B: they go at once, and
+    // only the refreshed answer may draw buttons again.
+    const paint = async (accounts) => {
+        run('rsAccounts = _wsSlotRsAccountsLoader(41, { canLoad: () => true, isOpen: () => true, onUse: () => {} })');
+        answer = () => new Promise(r => lists.push(r));
+        run('rsAccounts.load()');
+        lists.at(-1)(accounts);
+        await new Promise(r => setImmediate(r));
+    };
+    const accountA = { account: 'name:a', owner_name: 'A', from_managed_stream_id: 39, from_slot_title: 'Side' };
+    const accountB = { account: 'name:b', owner_name: 'B', from_managed_stream_id: 40, from_slot_title: 'Main' };
+    await paint({ accounts: [accountA] });
+    check('painted-list-refresh: the list starts with Use A drawn', () => assert.deepEqual(shown(), ['Use A']));
+    let asked = lists.length;
+    await signIn('A');
+    check('painted-list-refresh: a sign-in takes the painted buttons down before the new list answers', () => {
+        assert.equal(lists.length, asked + 1, 'the list is asked for again');
+        assert.deepEqual(shown(), []);
+        assert.equal(fields.get('ws-rs-rs-accounts').hidden, true);
+    });
+    lists.at(-1)({ accounts: [accountB] });
+    await new Promise(r => setImmediate(r));
+    check('painted-list-refresh: the refreshed answer [B] draws only B', () => assert.deepEqual(shown(), ['Use B']));
+
+    await paint({ accounts: [accountA] });
+    asked = lists.length;
+    answer = async () => { throw new Error('RobotStreamer login failed'); };
+    fields.get('ws-rs-rs-password').value = 'secret';
+    const failedAgain = await run('_wsRsLogin(document.getElementById("ws-rs-rs-login"), 41)');
+    check('painted-list-refresh: a failed sign-in keeps Use A and asks for nothing', () => {
+        assert.ok(!failedAgain);
+        assert.equal(lists.length, asked);
+        assert.deepEqual(shown(), ['Use A']);
+    });
+
+    let readFails;
+    const rejecting = () => new Promise((resolve, reject) => { readFails = reject; });
+    fields.get('ws-rs-rs-password').value = 'secret';
+    answer = async () => ({ success: true, changed: true, user_name: 'A',
+        integration: { has_token: true, owner_name: 'A', robot_id: '', managed_stream_id: 41, available_robots: [] } });
+    assert.equal(await run('_wsRsLogin(document.getElementById("ws-rs-rs-login"), 41)'), true);
+    answer = rejecting;
+    run('rsAccounts.reload()');
+    readFails(new Error('list read failed'));
+    await new Promise(r => setImmediate(r));
+    check('painted-list-refresh: a refreshed list that fails to load leaves no stale button, Login stays usable', () => {
+        assert.deepEqual(shown(), []);
+        assert.equal(fields.get('ws-rs-rs-accounts').hidden, true);
+        assert.equal(fields.get('ws-rs-rs-login').disabled, false);
+    });
 
     const markup = cut(ws, 'id="ws-rs-robotstreamer-fields"', 'id="ws-rs-rs-sign-in"');
     const loginWiring = cut(ws, "login.addEventListener('click'", 'const rsAccounts =');

@@ -5255,8 +5255,10 @@ function _wsApplyRsSignIn(slot, data, isCurrent) {
 
 /**
  * The sheet's list of the other logins. load() asks once; reload() after a sign-in on this slot
- * (Login or a tap) drops an answer still on its way, which was counted against the old login,
- * and asks again. Only the newest answer paints, and only while the sheet shows this slot.
+ * (Login or a tap) takes the buttons it shows down at once, since they were counted against the
+ * old login (one may name the login this slot now uses), drops an answer still on its way and
+ * asks again. Only the newest answer paints, and only while the sheet shows this slot; a read that
+ * fails leaves no buttons, and Login by hand stays as it is.
  */
 function _wsSlotRsAccountsLoader(slot, { canLoad, isOpen, onUse }) {
     let request = null;
@@ -5267,7 +5269,12 @@ function _wsSlotRsAccountsLoader(slot, { canLoad, isOpen, onUse }) {
             if (request === mine && isOpen() && _wsState.selectedId === slot) _wsRenderSlotRsAccounts(accounts, onUse);
         }, () => {});
     };
-    return { load, reload() { request = null; load(); } };
+    const reload = () => {
+        request = null;
+        if (isOpen()) _wsRenderSlotRsAccounts([], onUse);
+        load();
+    };
+    return { load, reload };
 }
 
 /** One button for each RobotStreamer account this person signed in with on another of their slots. */
