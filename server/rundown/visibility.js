@@ -131,14 +131,19 @@ async function agentAudience(streamId) {
     } catch { return null; }
 }
 
-/** What the episode page says: the effective audience and where it came from. */
-async function effective(streamId) {
+/** What the episode page says: the effective audience and where it came from. `unknownAsNull`: a failed local read
+ *  answers null instead of the Only me fallback, so a caller that keeps what it shows can tell "could not read" from a
+ *  confirmed Only me (home Discover's reports, recap.everyoneAnswer); without it the answer is unchanged. */
+async function effective(streamId, { unknownAsNull = false } = {}) {
     const own = await ownAudience(streamId);
     const vod = await vodAudience(streamId);
     const agent = await agentAudience(streamId);
     // A failed local lookup is NOT Everyone (06:42): unknown own/vod/agent visibility
     // fails closed to private until a read succeeds.
-    if (own == null || vod == null || agent == null) return { audience: 'private', members: [], following_vod: false, vod: vod || 'private', member_count: 0 };
+    if (own == null || vod == null || agent == null) {
+        if (unknownAsNull) return null;
+        return { audience: 'private', members: [], following_vod: false, vod: vod || 'private', member_count: 0 };
+    }
     const recorded = stricter(own, vod);
     const audience = stricter(recorded, agent);
     if (audience !== recorded) return { own, vod, agent, audience, members: [], following_vod: false, following_agent: true, member_count: 0 };
