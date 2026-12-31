@@ -20,6 +20,17 @@
     let _budgetTypedEl = null;  // the budget field the streamer typed into since the server last confirmed it: a draft
     let _budgetFor = null;      // whose budget the field holds (the signed-in id when it was shown or typed)
     let _budgetEpoch = 0;       // bumped by each save's answer and account change: a config read sent before it paints no budget
+    let _askSeq = 0;            // numbers each config request the saves (and their rereads) send, in the order they leave
+    let _cfgAt = 0;             // the number of the request whose answer _cfg last took: an older answer is not newer
+    let _localSaving = 0;       // "Nothing leaves this computer" saves on their way: no other answer moves that switch meanwhile
+    // Each answer (a save's or a reread's) is all of it: settings, config and local_ai together, as the server holds
+    // them. It is kept only when no request sent after it has answered already; every save and reread takes part, or
+    // an older reread would put back what a newer save changed (12-31 review: the local-only switch came back on).
+    function takeAnswer(at, patch) {
+        if (at < _cfgAt) return false;
+        _cfgAt = at; _cfg = { ..._cfg, ...patch };
+        return true;
+    }
 
     const GROUPS = [
         { id: 'activity', title: 'Activity', icon: 'fa-gauge-high', keys: ['activity', 'lines_per_min', 'director_interval_sec', 'idle_interval_sec', 'lines_per_tick', 'min_gap_sec'] },
@@ -87,29 +98,34 @@
     window._aivToggleKeyMode = _aivToggleKeyMode;
 
     // The words are the server's (viewers/local-only.js builds them from the routing the jobs use).
-    function renderLocal() {
+    // `own`: the local-only save itself paints; any other answer leaves that switch alone while such a save is out.
+    function renderLocal(own) {
         const la = _cfg && _cfg.local_ai; if (!la) return;
         const sends = $('aiv-local-sends'); if (sends) sends.textContent = la.sentence || '';
-        const box = $('aiv-local-only'); if (box) { box.checked = !!la.on; box.indeterminate = false; }
+        const box = $('aiv-local-only'); if (box && (own || !_localSaving)) { box.checked = !!la.on; box.indeterminate = false; }
         const rests = $('aiv-local-rests'); if (rests) { rests.textContent = la.resting_sentence || ''; rests.hidden = !la.resting_sentence; }
         _aivToggleKeyMode();
     }
     window.aivSetLocalOnly = async function aivSetLocalOnly(box) {
         const on = !!box.checked;
         box.disabled = true;
+        _localSaving++;
         try {
+            const at = ++_askSeq;
             const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings: { local_only: on } } });
-            _cfg = { ..._cfg, ...data };
-            renderLocal(); renderStatus(data.status, data.budget);
+            // Taken unless an answer sent after it is already shown (that one is newer and stays).
+            if (takeAnswer(at, data)) renderStatus(data.status, data.budget);
+            renderLocal(true);
             toast(on ? 'Nothing leaves this computer: jobs it cannot do are skipped' : 'AI viewer jobs may use the site again', 'success');
         } catch (e) {
             // The answer got lost, the save may not have: say what the server holds now, and when that cannot be read
             // either, say so. A privacy switch never shows a guess.
             toast(e.message || 'Save failed', 'error');
-            try { _cfg = { ..._cfg, ...await api('/ai-viewers/config') }; renderLocal(); }
+            const at = ++_askSeq;
+            try { takeAnswer(at, await api('/ai-viewers/config')); renderLocal(true); }
             catch { box.indeterminate = true; const s = $('aiv-local-sends'); if (s) s.textContent = 'Not known right now whether this is on. Reload the page to see it.'; }
         }
-        finally { box.disabled = false; }
+        finally { _localSaving--; box.disabled = false; }
     };
 
     // ── status / meter ─────────────────────────────────────────
@@ -188,14 +204,6 @@
     // Debounced write-through save of individual settings.
     let _saveSeq = 0;           // numbers each settings save
     let _enabledSeq = 0;        // numbers each "Enable AI chat viewers" save
-    let _askSeq = 0;            // numbers each config request these saves send, in the order they leave
-    let _cfgAt = 0;             // the number of the request whose answer _cfg last took: an older answer is not newer
-    // Settings: an answer is kept only when no request sent after it has answered already.
-    function takeAnswer(at, patch) {
-        if (at < _cfgAt) return false;
-        _cfgAt = at; _cfg = { ..._cfg, ...patch };
-        return true;
-    }
     window.aivSet = function aivSet(key, value) {
         _dirty[key] = value;
         _edits[key] = (_edits[key] || 0) + 1;
@@ -234,7 +242,10 @@
             const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings } });
             if (whoAmI() !== savedFor) return;   // another account now: this answer is not its settings
             const took = takeAnswer(at, data);  // false: an answer sent after this one is already taken and shown
-            const st = $('aiv-save-state'); if (st) { st.textContent = 'Saved ✓'; setTimeout(() => { if (st.textContent === 'Saved ✓') st.textContent = ''; }, 2500); }
+            // "Saved ✓" is the latest save's word, with nothing waiting: an older success that lands late does not
+            // replace a newer save's "Not known…" or "Saving…" (12-31 review).
+            const st = $('aiv-save-state');
+            if (st && mine === _saveSeq && !Object.keys(_dirty).length) { st.textContent = 'Saved ✓'; setTimeout(() => { if (st.textContent === 'Saved ✓') st.textContent = ''; }, 2500); }
             if (!took) return;
             // The words follow the senses, the voice and PowerChat: a setting saved here changes what still leaves.
             renderStatus(data.status, data.budget); renderLocal();
@@ -272,7 +283,9 @@
             const at = ++_askSeq;
             const saved = await readSaved();
             if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
-            if (saved) takeAnswer(at, { config: saved.config });
+            // All of the reread is kept, the settings too: it is newer than any answer still on its way, which is
+            // therefore not taken (12-31 review: a confirmed 5 was lost and a later unknown failure showed 3).
+            if (saved && takeAnswer(at, { settings: saved.settings, config: saved.config, local_ai: saved.local_ai || (_cfg && _cfg.local_ai) })) renderLocal();
             const was = !!(_cfg && _cfg.config && _cfg.config.enabled);
             document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]').forEach((el) => { el.checked = was; el.indeterminate = !saved; });
         }
@@ -390,8 +403,9 @@
         }
         if (btn) btn.disabled = true;
         try {
+            const at = ++_askSeq;
             const data = await api('/ai-viewers/config', { method: 'PUT', body });
-            _cfg = { ..._cfg, ...data };
+            takeAnswer(at, data);   // an older reread still out does not put this save's answer back
             // An answer for the account this save went out for; after a switch the field is the new account's.
             if (whoAmI() === savedFor) { _budgetEpoch++; if (data.config) showBudget(data.config, typedAtSave); }
             toast('Saved', 'success'); renderStatus(data.status, data.budget); renderLocal();

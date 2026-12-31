@@ -8,7 +8,10 @@
 //   - "Enable AI chat viewers" (dashboard and slot section) goes back the same way;
 //   - a field typed into while the failed save's read was out is a newer draft and stays (typing-during-recovery);
 //   - an older Enable success that lands after a newer click was settled paints nothing (late-enable-success);
-//   - a read sent before a later save's answer does not become the last saved state (stale-baseline).
+//   - a read sent before a later save's answer does not become the last saved state (stale-baseline);
+//   - "Nothing leaves this computer" turned off while a failed save's read is out stays off (local-during-recovery);
+//   - a confirmed save whose answer lands after a failed Enable's reread stays the last saved state (enable-between-saves);
+//   - an older save's late success does not replace a newer save's "Not known…" with "Saved ✓" (late-saved-label).
 // The page's own code (public/js/ai-viewers.js) runs here on a small fake page built from the markup it writes.
 //   node test/ai-viewers-save-failed-puts-back.test.js
 const assert = require('assert');
@@ -17,6 +20,13 @@ const path = require('path');
 const vm = require('vm');
 
 const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'public/js/ai-viewers.js'), 'utf8');
+// The dashboard's "Nothing leaves this computer" block, as the page's fragment has it.
+const LOCAL_HTML = (() => {
+    const html = fs.readFileSync(path.join(__dirname, '..', 'public/fragments/dashboard.html'), 'utf8');
+    const m = /<select id="aiv-keymode"[\s\S]*?<\/select>[\s\S]*?<div id="aiv-local"[\s\S]*?id="aiv-local-rests"[^>]*>/.exec(html);
+    if (!m) throw new Error('the dashboard fragment has no local-only block');
+    return m[0];
+})();
 const tick = () => new Promise((r) => setImmediate(r));
 const settle = async () => { for (let i = 0; i < 10; i++) await tick(); };
 
@@ -70,6 +80,7 @@ function boot() {
     page.container('dash-aibot-card');
     page.container('aiv-settings-root');
     const slot = page.container('bc-ws-aiv');
+    page.container('aiv-panel-budget').innerHTML = LOCAL_HTML;
     const timers = [];
     const toasts = [];
     const server = {
@@ -78,7 +89,7 @@ function boot() {
     };
     const calls = [];
     const net = { put: null, get: null };   // per-test answers: a function (body) → data, or one that throws
-    const answer = () => JSON.parse(JSON.stringify({ config: server.config, settings: server.settings, local_ai: { on: false, sentence: '' }, schema: SCHEMA, status: {}, budget: null }));
+    const answer = () => JSON.parse(JSON.stringify({ config: server.config, settings: server.settings, local_ai: { on: !!server.settings.local_only, sentence: server.settings.local_only ? 'Nothing leaves this computer.' : 'Some jobs may use the site.' }, schema: SCHEMA, status: {}, budget: null }));
     const ctx = {
         document: page.document,
         addEventListener() {},
@@ -120,8 +131,9 @@ const SCHEMA = [
 const failingPut = () => { throw new Error('Failed to save AI viewer config'); };
 
 (async () => {
-    const open = async () => {
+    const open = async (prep) => {
         const t = boot();
+        if (prep) prep(t);
         await t.ctx.loadAiViewers();
         await t.ctx.aivRenderSlotSection(t.slot, 42);
         return t;
@@ -336,6 +348,86 @@ const failingPut = () => { throw new Error('Failed to save AI viewer config'); }
         assert.strictEqual(String(t.page.byId['aivs-roster_size-val'].textContent), want);
         assert.strictEqual(String(t.page.byId['aivslot-roster-val'].textContent), want);
         assert.ok(/Not known right now/.test(state(t)), `the line says it is not known (${state(t)})`);
+    }
+
+    const fails = (msg) => { throw new Error(msg); };
+
+    // ── local-during-recovery: "Nothing leaves this computer" turned off while a failed save's read is out ──
+    for (const local of ['answered', 'on its way', 'none']) {
+        const computer = (t) => { t.server.config.use_shared_key = 0; Object.assign(t.server.settings, { byo: { provider: 'node', machine: 'any' }, local_only: true }); };
+        const t = await open(computer);
+        const box = t.page.byId['aiv-local-only'];
+        assert.strictEqual(t.page.byId['aiv-keymode'].value, 'computer');
+        assert.ok(box.checked, 'on as the server holds it');
+        const read = gate();
+        t.net.put = failingPut;
+        t.net.get = async (body, answer) => { const a = answer(); await read.held; return a; };   // the read says: on
+        for (const el of controls(t, 'roster_size')) el.value = '9';
+        t.ctx.aivSet('roster_size', 9);
+        await t.flush();                                                         // refused; its read is held
+        let saving = null;
+        const putLocal = gate();
+        if (local !== 'none') {
+            t.net.put = async (body, answer) => {
+                Object.assign(t.server.settings, body.settings);
+                const a = answer();
+                if (local === 'on its way') await putLocal.held;
+                return a;
+            };
+            box.checked = false;
+            saving = t.ctx.aivSetLocalOnly(box);
+            await settle();
+        }
+        read.release(); await settle();                                          // the old read comes back now
+        if (local === 'none') {
+            assert.ok(box.checked && !box.indeterminate, 'with no local change the read stands: on');
+            continue;
+        }
+        assert.strictEqual(t.server.settings.local_only, false);
+        assert.strictEqual(box.checked, false, `an older read turned "Nothing leaves this computer" back on while the server has it off (${local})`);
+        putLocal.release(); await saving; await settle();
+        assert.strictEqual(box.checked, false, `off as the server holds it (${local})`);
+        assert.strictEqual(t.page.byId['aiv-local-sends'].textContent, 'Some jobs may use the site.');
+        assert.ok(controls(t, 'roster_size').every((el) => String(el.value) === '3'), 'the refused slider is back at 3');
+    }
+
+    // ── enable-between-saves: a confirmed 5 whose answer lands after a failed Enable's reread stays confirmed ──
+    for (const savedFive of [true, false]) {
+        const t = await open();
+        const move = (v) => { for (const el of controls(t, 'roster_size')) el.value = String(v); t.ctx.aivSet('roster_size', v); };
+        const five = gate();
+        t.net.put = async (body, answer) => {
+            if (body.enabled !== undefined) fails('Failed to save AI viewer config');
+            if (body.settings.roster_size === 5) { Object.assign(t.server.settings, body.settings); const a = answer(); await five.held; return a; }
+            fails('Network error');
+        };
+        if (savedFive) { move(5); await t.flush(); }                             // landed; its answer is held
+        await t.ctx.aivSetEnabled(true);                                         // refused; its reread says roster 5 (or 3)
+        five.release(); await settle();                                          // the older answer comes back now
+        t.net.get = () => fails('offline');
+        move(7); await t.flush();                                                // refused, and the server cannot be read
+        const want = savedFive ? '5' : '3';
+        assert.ok(controls(t, 'roster_size').every((el) => String(el.value) === want), `the sliders go back to the last confirmed ${want} (${controls(t, 'roster_size').map((el) => el.value)})`);
+        assert.strictEqual(String(t.page.byId['aivs-roster_size-val'].textContent), want);
+        assert.strictEqual(String(t.page.byId['aivslot-roster-val'].textContent), want);
+        assert.ok(/Not known right now/.test(state(t)), `the line says it is not known (${state(t)})`);
+    }
+
+    // ── late-saved-label: an older save's success lands after a newer save failed unknown ──
+    for (const lone of [true, false]) {
+        const t = await open();
+        const move = (v) => { for (const el of controls(t, 'roster_size')) el.value = String(v); t.ctx.aivSet('roster_size', v); };
+        const older = gate();
+        t.net.put = async (body, answer) => {
+            if (body.settings.roster_size === 5) { Object.assign(t.server.settings, body.settings); const a = answer(); await older.held; return a; }
+            fails('Network error');
+        };
+        t.net.get = () => fails('offline');
+        move(5); await t.flush();                                                // its answer is held
+        if (!lone) { move(7); await t.flush(); assert.ok(/Not known right now/.test(state(t))); }
+        older.release(); await settle();
+        if (lone) assert.strictEqual(state(t), 'Saved ✓', 'a lone success says Saved');
+        else assert.ok(/Not known right now/.test(state(t)), `an older success replaced "Not known" (${state(t)})`);
     }
 
     console.log('ai-viewers-save-failed-puts-back: ok');
