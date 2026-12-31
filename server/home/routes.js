@@ -1196,3 +1196,9 @@ module.exports.heroPayload = heroPayload;
 // A restore drill runs no timers (and its hero would only find Media and Network down).
 if (!require('../drill').enabled) setTimeout(() => { Promise.resolve(heroPayload()).catch(() => {}); }, 15000).unref?.();
 module.exports._loadableShot = _loadableShot;
+/** For tests: forget the kept hero build and pulse answer (after any build in flight lands), so the next ask builds from today's data. */
+module.exports._resetCaches = async () => {
+    await heroBuilding?.catch(() => {});
+    heroCache = null;
+    _liveStats = { at: 0, data: null };
+};

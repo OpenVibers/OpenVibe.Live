@@ -48,6 +48,10 @@ process.on('beforeExit', () => { console.error('ai-viewers-refusal-backoff: stal
     assert.strictEqual(ob2.succeeded(ob2.begin()), true, 'a run admitted after it clears it');
     const huge = createRefusalBackoff({ now: () => t });
     assert.strictEqual(huge.refused(huge.begin(), { retryAfterMs: Infinity }), REFUSAL_MAX_MS, 'a retry-after too large for a number is the cap, not the base');
+    // One reading of the clock per refusal: a clock that moves on every reading still answers the whole wait it set.
+    let tick = 5_000_000;
+    const moving = createRefusalBackoff({ now: () => tick++ });
+    assert.strictEqual(moving.refused(moving.begin(), null), REFUSAL_BASE_MS, 'a refusal answers its wait as of the same instant');
     const broken = createRefusalBackoff({ now: () => { throw new Error('clock'); }, baseMs: NaN, maxMs: -5 });
     assert.strictEqual(broken.refused(), REFUSAL_BASE_MS, 'bad options, no ticket and a throwing clock fall back safely');
 
