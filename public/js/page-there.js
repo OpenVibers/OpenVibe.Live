@@ -308,15 +308,24 @@
     }
     // Each save and take-back names the page it was shown (server/profiles-elsewhere: page_ref).
     const named = (body) => ({ ...body, page_ref: st.pageRef });
+    // While a save runs the form holds still: what is sent is what was shown when Save was pressed, and the page read
+    // back after it is never drawn over something typed meanwhile.
+    function freeze(on) {
+        const body = st.box.querySelector(':scope > .ovk-sheet-body');
+        if (!body) return;
+        if (on && body.contains(document.activeElement)) document.activeElement.blur();
+        body.inert = on;
+    }
     async function run(work, done) {
-        st.busy = true; sync(); say(`Saving on ${st.label}…`);
+        st.busy = true; freeze(true); sync(); say(`Saving on ${st.label}…`);
+        const mine = st;
         try {
             const out = await work();
             const fresh = await api(base());
             Object.assign(st, { page: fresh.page, versions: fresh.versions, pageRef: fresh.page_ref });
             (st.site === SITE ? fill : siteFill)();
             say(out.changed ? done : `Nothing changed: ${st.label} already shows this.`, 'ok');
-        } catch (err) { fail(err); } finally { st.busy = false; sync(); }
+        } catch (err) { fail(err); } finally { if (st === mine) { st.busy = false; freeze(false); sync(); } }
     }
     function save() {
         if (st.tab === 'page') {
@@ -325,17 +334,25 @@
             if ($('#pt-desc').value !== st.page.description) changes.description = $('#pt-desc').value;
             return run(() => api(base(), { method: 'PUT', body: named(changes) }), 'Saved. People on your RobotStreamer page see it within a minute.');
         }
+        // Both taken at once, as shown when Save was pressed: the rows there and what each press does here match.
+        const rowsDirty = !!st.rowsDirty;
+        const panels = JSON.parse(JSON.stringify(st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, stage, ...b }) => b) }))));
+        // Saved with every change of the rows too: a press finds its button by the command, says it by the label.
+        const choice = st.presses && (st.pressDirty || rowsDirty) ? { on: st.presses.on, cooldown: st.presses.cooldown, commands: commandsOf() } : null;
         return run(async () => {
+            // Asked first: a choice that would be refused stops here, before the rows are written there.
+            if (choice) {
+                const { problems = [] } = await api(`${base()}/presses/check`, { method: 'POST', body: choice });
+                if (problems.length) throw { status: 400, message: problems[0], data: { problems } };
+            }
             // The rows are RobotStreamer's (one save a minute); what a press does is Live's own, saved right after.
-            const panels = st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, stage, ...b }) => b) }));
-            const out = st.rowsDirty ? await api(base(), { method: 'PUT', body: named({ panels }) }) : { changed: false };
-            // Saved with every change of the rows too: a press finds its button by the command, says it by the label.
-            if (st.presses && (st.pressDirty || st.rowsDirty)) {
-                st.presses = await api(`${base()}/presses`, { method: 'PUT', body: { on: st.presses.on, cooldown: st.presses.cooldown, commands: commandsOf() } });
+            const out = rowsDirty ? await api(base(), { method: 'PUT', body: named({ panels }) }) : { changed: false };
+            if (choice) {
+                st.presses = await api(`${base()}/presses`, { method: 'PUT', body: choice });
                 return { changed: true };
             }
             return out;
-        }, st.rowsDirty ? 'Saved. Your buttons are on RobotStreamer.' : 'Saved. A press does this from now on.');
+        }, rowsDirty ? 'Saved. Your buttons are on RobotStreamer.' : 'Saved. A press does this from now on.');
     }
     const takeBack = () => run(() => api(`${base()}/take-back`, { method: 'POST', body: named({ field: st.tab === 'page' ? 'description' : 'panels' }) }), 'Taken back.');
 

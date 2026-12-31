@@ -14,6 +14,7 @@
  *   POST /managed/:id/elsewhere/:site/check      { field, value } → { problems }: the site's rules as you type (no call there)
  *   GET  /managed/:id/elsewhere/robotstreamer/presses → { on, cooldown, commands: { <command>: { label, does, sound?, say?, stage? } } }
  *   PUT  /managed/:id/elsewhere/robotstreamer/presses   the same → the same, or { error, problems } (400): what a press does
+ *   POST /managed/:id/elsewhere/robotstreamer/presses/check   the same → { problems: [words] }: its rules, nothing saved
  *
  * :site is robotstreamer, twitch, youtube or kick. A refusal answers { error, problems | refused, retry_after } with
  * 400 (our check), 403 (not your slot; or needs_scope and relink_url: the link lacks that field's permission), 409,
@@ -56,6 +57,9 @@ const pageRefOf = (req) => (typeof req.body?.page_ref === 'string' && req.body.p
 const presses = require('../integrations/rs-presses');
 router.get('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(req, res, presses.read(req.user.id, req.params.id)));
 router.put('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(req, res, presses.save(req.user.id, req.params.id, req.body)));
+// The same rules, nothing saved: the screen asks before it writes the rows on RobotStreamer, so a choice that would be
+// refused never leaves the rows there and the presses here apart.
+router.post('/managed/:id/elsewhere/robotstreamer/presses/check', on, requireAuth, (req, res) => answer(req, res, (async () => ({ problems: presses.check(req.body).problems || [] }))()));
 
 router.get('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => answer(req, res, pages.read(who(req)).then((out) => (out.missing.length
     ? { ...out, relink_url: relink(req, [...new Set(out.missing.map((m) => m.scope))]) } : out))));

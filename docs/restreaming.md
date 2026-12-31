@@ -208,7 +208,8 @@ it for going live.
 `panels`: the fields we do not know (`keycode`, `alt_keycodes`, `sound` …) come from there, never from what is sent. A
 new button (no `from`) has none of them but its keys: a `keycode` and up to four `alt_keycodes` sent with it (key codes
 8 to 255; see [Keys on robotstreamer.com](#keys-on-robotstreamercom)). The panel's other fields and any further panel
-stay as they were.
+stay as they were. A button's keys count in "what changed": rows that differ only in their keys are written, and a
+page there that does not keep them answers 502 ("did not keep your panels").
 
 ### The screen
 
@@ -229,8 +230,11 @@ tabs:
   only fills the form (a command already used gets a number after it); Save puts it on RobotStreamer, and the buttons
   that were there stay.
 
-Save sends only what changed; Take back puts the open tab's field back as before the last save. Every box keeps its
-height while you type, so nothing below the text moves.
+Save sends only what changed; Take back puts the open tab's field back as before the last save. While a save runs the
+sheet holds still (nothing in it takes typing), so the rows written on RobotStreamer and what each press does here are
+the ones shown when Save was pressed. What a press does is checked (`…/presses/check`) before the rows are written, so
+a choice that would be refused, such as a stage button with no word, stops the save with nothing written. Every box
+keeps its height while you type, so nothing below the text moves.
 
 Twitch, YouTube and Kick open the same sheet from their destination card, when the destination has a linked account:
 **Your Twitch page**, **Your YouTube broadcast**, **Your Kick channel** (`page_there` on the destination,
@@ -262,7 +266,8 @@ has **What it does on your stream**:
   buttons. Live sends it as Bot's `stageRelay` with the presser as an `rs` guest player, the way a relayed chat `!word`
   goes (`server/integrations/chat-relay-service.js`), so the game's **Guests may play** decides, and a key takes one
   step. When the stage has no such word Bot answers `handled: false` and nothing happens. The robot the slot shows is
-  read again at most every 5 seconds.
+  read again at most every 5 seconds; when two reads overlap the newer one is the answer, and an older read that ends
+  later steers nothing and is not kept.
 
 `server/integrations/rs-presses.js` does it. While a slot with a RobotStreamer connection is live and the switch is on,
 Live keeps one socket per robot to `control_service` (`wss://host:port/echo`, first message `{ type: 'connect', token,
@@ -286,6 +291,7 @@ What a press may do, and nothing more:
 | --- | --- | --- |
 | `GET /api/streams/managed/:id/elsewhere/robotstreamer/presses` | | `{ on, cooldown, commands: { <command>: { label, does, sound?, say?, stage? } } }` |
 | `PUT /api/streams/managed/:id/elsewhere/robotstreamer/presses` | the same | the same, or `{ error, problems }` (400) |
+| `POST /api/streams/managed/:id/elsewhere/robotstreamer/presses/check` | the same | `{ problems }`: the same rules, nothing saved |
 
 The slot's owner only (403 for anybody else), behind `LIVE_PAGES_ELSEWHERE` like the rest of this section. The choice
 is Live's own (`robotstreamer_integrations.button_presses`, migration 0099), so saving it sends nothing to RobotStreamer;

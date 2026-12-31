@@ -128,19 +128,31 @@ async function press(l, data) {
     return map.does;
 }
 
-/**
- * The robot this slot shows (server/bot/embed.js robotFor: the slot's own, none, or the channel's), read again at most
- * every 5 s so a slot or channel that changed robots steers the new one. A failed read is no robot, and is not kept.
- */
-async function shownRobot(l, now) {
-    if (l.stageRobot && now - l.stageRobot.at < STAGE_ROBOT_MS) return l.stageRobot.id;
+/** The robot id the slot shows now, or null; undefined when it could not be read. */
+async function readRobot(l) {
     try {
         const embed = require('../bot/embed');
         const channel = l.channelId ? await db.getChannelById(l.channelId) : null;
         const slot = l.msId ? await db.get('SELECT bot_attach FROM managed_streams WHERE id = ?', [l.msId]) : null;
-        l.stageRobot = { id: embed.robotFor(channel, slot) || null, at: now };
-        return l.stageRobot.id;
-    } catch { return null; }
+        return embed.robotFor(channel, slot) || null;
+    } catch { return undefined; }
+}
+
+/**
+ * The robot this slot shows (server/bot/embed.js robotFor: the slot's own, none, or the channel's), read again at most
+ * every 5 s so a slot or channel that changed robots steers the new one. A failed read is no robot, and is not kept.
+ * Reads can overlap (a held arrow); the newest one started is the answer: an older read that ends later is dropped,
+ * neither kept nor steered by, and its press goes where the newest read says.
+ */
+async function shownRobot(l, now) {
+    if (l.stageRobot && now - l.stageRobot.at < STAGE_ROBOT_MS) return l.stageRobot.id;
+    let mine = { at: now, done: readRobot(l) };
+    l.stageReading = mine;
+    let id = await mine.done;
+    while (l.stageReading !== mine) { mine = l.stageReading; id = await mine.done; }
+    if (id === undefined) return null;
+    if (!l.stageRobot || l.stageRobot.at <= mine.at) l.stageRobot = { id, at: mine.at };
+    return id;
 }
 
 /** A press mapped to the stage: its own pace, then the word on the robot's stage; Bot's handled false does nothing. */
@@ -216,7 +228,7 @@ async function start(stream, integration) {
         token: integration.token, ownerId: String(integration.owner_id || ''), url: integration.control_url || '', settings,
         stopped: false, ws: null, timer: null, wait: FIRST_WAIT_MS, openedAt: 0, lastAny: -Infinity,
         people: new Map(), commandAt: new Map(), channelId: null, ownerName: '',
-        msId: stream.managed_stream_id || integration.managed_stream_id || null, stageRobot: null, stageTimes: [], stagePeople: new Map() };
+        msId: stream.managed_stream_id || integration.managed_stream_id || null, stageRobot: null, stageReading: null, stageTimes: [], stagePeople: new Map() };
     listeners.set(robotId, l);
     try {
         const channel = stream.channel_id ? await db.getChannelById(stream.channel_id) : await db.getChannelByUserId(stream.user_id);

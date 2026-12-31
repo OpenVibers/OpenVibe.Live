@@ -12,7 +12,10 @@
  *  - a ready part asks for a picture on i.imgur.com, refuses another address there and then, and goes in at the cursor;
  *  - Save and Take back; the button rows tab draws a row in its colours and saves where each button came from;
  *  - Add steering buttons: a row of six mapped to the stage, in the form only, the buttons there kept; Save sends their
- *    keys (the arrows, Space and X, W S A D as alt_keycodes), which the server writes for a new button.
+ *    keys (the arrows, Space and X, W S A D as alt_keycodes), which the server writes for a new button;
+ *  - a stage button with no word stops Save before the rows are written there (the real rs-presses rules);
+ *  - held-save: while the rows' PUT is held, typing reaches nothing, so the rows there and what each press does here
+ *    are one snapshot (a command renamed before Save is the new name in both) and the form shows what was saved.
  *
  *   ov test test/page-there-chrome.test.js      (OV_PAGE_THERE_SHOTS=<dir> keeps screenshots)
  */
@@ -25,12 +28,14 @@ const h = require('openvibe-shared/browser-harness');
 const { gotoReady, afterPaint } = require('./helpers/chrome-ready');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('page-there-chrome: skipped (no Chrome)'); process.exit(0); }
 const rs = require('../server/profiles-elsewhere/robotstreamer');
+const rsPresses = require('../server/integrations/rs-presses');
 
 const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 const shared = (p) => fs.readFileSync(path.join(root, 'node_modules/openvibe-shared', p), 'utf8');
 const ROWS = [{ label: 'Drive', buttons: [{ label: 'Fwd', command: 'f', price: 0, keycode: 87, style: { bg: '222222', text: 'ffffff' }, alt_keycodes: [38], sound: 'snd_9' }] }];
 let page, versions, puts, presses, pressPuts;
+let holdPut = null;   // an array: the rows' PUT waits there until the test lets it answer
 const reset = () => {
     page = { name: 'Rover 6980', description: 'Welcome to the rover.<br><a href=https://openvibe.live>OpenVibe.Live</a>', panels: JSON.parse(JSON.stringify(ROWS)) };
     versions = { name: 0, description: 0, panels: 0 };
@@ -69,8 +74,13 @@ const server = http.createServer((req, res) => {
         const json = body ? JSON.parse(body) : {};
         const send = (status, out) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out)); };
         if (url.pathname === '/api/sounds/channel/1') return send(200, { sounds: [{ command: 'bonk' }, { command: 'airhorn' }, { command: 'bonk' }] });
+        if (url.pathname === `${API}/presses/check` && req.method === 'POST') return send(200, { problems: rsPresses.check(json).problems || [] });
         if (url.pathname === `${API}/presses`) {
-            if (req.method === 'PUT') { pressPuts.push(json); presses = json; }
+            if (req.method === 'PUT') {
+                const c = rsPresses.check(json);
+                if (c.problems) return send(400, { error: c.problems[0], problems: c.problems });
+                pressPuts.push(json); presses = json;
+            }
             return send(200, presses);
         }
         if (req.method === 'GET' && url.pathname === API) return send(200, { site: 'RobotStreamer', fields: rs.fields(), page, versions });
@@ -78,9 +88,12 @@ const server = http.createServer((req, res) => {
         if (req.method === 'POST' && url.pathname === `${API}/check`) return setTimeout(() => send(200, { problems: rs.check(json.field, json.value) }), json.field === 'name' && String(json.value).length >= 200 ? 900 : 0);
         if (req.method === 'PUT' && url.pathname === API) {
             puts.push(json);
-            for (const [k, v] of Object.entries(json)) { const p = rs.check(k, v); if (p.length) return send(400, { error: p[0].words, problems: p }); }
-            for (const [k, v] of Object.entries(json)) { versions[k]++; page[k] = v; }
-            return send(200, { changed: true, page });
+            const reply = () => {
+                for (const [k, v] of Object.entries(json)) { const p = rs.check(k, v); if (p.length) return send(400, { error: p[0].words, problems: p }); }
+                for (const [k, v] of Object.entries(json)) { versions[k]++; page[k] = v; }
+                return send(200, { changed: true, page });
+            };
+            return holdPut ? holdPut.push(reply) : reply();
         }
         if (req.method === 'POST' && url.pathname === `${API}/take-back`) { versions[json.field]--; page[json.field] = ROWS && json.field === 'panels' ? ROWS : 'Taken back text'; return send(200, { changed: true, page }); }
         return send(404, { error: 'Not found' });
@@ -251,10 +264,32 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             await shot(p, `steer-row-${width}-${t}`);
             await p.evaluate(`document.querySelector('.pt-steer').scrollIntoView({ block: 'end' })`);
             await shot(p, `steer-${width}-${t}`);
-            await h.eventually(async () => assert.strictEqual(await p.evaluate(`document.querySelector('.pt-save').disabled`), false), { timeout: 4000, every: 50 });
+            const steerRow = `document.querySelectorAll('.pt-rows > fieldset.pt-row:not(.pt-presses)')[1]`;
+            const setIn = (sel, v) => p.evaluate(`(() => { const i = ${sel}; i.value = ${JSON.stringify(v)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+            const status = () => p.evaluate(`document.querySelector('.pt-status').textContent`);
+            const saveOn = () => h.eventually(async () => assert.strictEqual(await p.evaluate(`document.querySelector('.pt-save').disabled`), false), { timeout: 4000, every: 50 });
+            // A stage button with no word: said, and nothing written there or here.
+            const waterWord = `${steerRow}.querySelectorAll('.pt-does-extra input')[5]`;
+            await setIn(waterWord, '');
+            await saveOn();
             await p.evaluate(`document.querySelector('.pt-save').click()`);
-            await h.eventually(async () => assert.ok(/^Saved\./.test(await p.evaluate(`document.querySelector('.pt-status').textContent`))), { timeout: 4000, every: 50 });
-            const KEYS = [['Forward', 'forward', 38, 87], ['Back', 'back', 40, 83], ['Left', 'left', 37, 65], ['Right', 'right', 39, 68], ['Harvest', 'harvest', 32], ['Water', 'water', 88]];
+            await h.eventually(async () => assert.ok(/Water.*stage/.test(await status()), await status()), { timeout: 4000, every: 50 });
+            assert.deepStrictEqual([puts.length, pressPuts.length], [putsAt, pressAt], `${at}: a blank stage word stops Save before the rows are written`);
+            await setIn(waterWord, 'b');
+            // held-save: Forward's command renamed before Save; then, while the rows' PUT is held, typed into again.
+            const fwdCommand = `${steerRow}.querySelector('.pt-btn-grid').querySelectorAll('input')[1]`;
+            await setIn(fwdCommand, 'north');
+            await saveOn();
+            holdPut = [];
+            await p.evaluate(`${fwdCommand}.focus()`);
+            await p.evaluate(`document.querySelector('.pt-save').click()`);
+            await h.eventually(async () => assert.strictEqual(puts.length, putsAt + 1), { timeout: 4000, every: 50 });
+            await type(p, 'east');
+            const held = holdPut; holdPut = null;
+            for (const reply of held) reply();
+            await h.eventually(async () => assert.ok(/^Saved\./.test(await status()), await status()), { timeout: 4000, every: 50 });
+            assert.strictEqual(await p.evaluate(`${fwdCommand}.value`), 'north', `${at}: held-save: the form shows what was saved`);
+            const KEYS = [['Forward', 'north', 38, 87], ['Back', 'back', 40, 83], ['Left', 'left', 37, 65], ['Right', 'right', 39, 68], ['Harvest', 'harvest', 32], ['Water', 'water', 88]];
             const sentRows = puts.at(-1).panels;
             assert.deepStrictEqual(sentRows[1], { label: 'Steer the game', buttons: KEYS.map(([label, command, keycode, alt]) => ({ label, command, price: 0, keycode, ...(alt ? { alt_keycodes: [alt] } : {}), style: { bg: '', text: '' } })) },
                 `${at}: the new buttons go with their keys`);

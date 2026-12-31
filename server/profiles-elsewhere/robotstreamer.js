@@ -192,11 +192,17 @@ function prepare(field, value, before, { trusted = false } = {}) {
     });
 }
 
-/** What "the same" means for button rows: what a person sees and sets, not the order RobotStreamer keeps its keys in. */
+/**
+ * What "the same" means for button rows: what a person sees and sets, and the keys that press each button (a keycode
+ * and its alternatives, as numbers), not the order RobotStreamer keeps its fields in. With the keys, a save that only
+ * gives a button its keys is written, and a page there that dropped them is said as not kept.
+ */
+const keysView = (b) => [KEY(Number(b?.keycode)) ? Number(b.keycode) : null, (Array.isArray(b?.alt_keycodes) ? b.alt_keycodes : []).map(Number).filter(KEY)];
 function view(field, value) {
     if (field !== 'panels') return value;
     return (Array.isArray(value) ? value : []).map((row) => [String(row?.label ?? ''), (row?.buttons || []).map((b) => [
-        String(b?.label ?? ''), String(b?.command ?? ''), Number(b?.price || 0), String(b?.style?.bg || '').toLowerCase(), String(b?.style?.text || '').toLowerCase()])]);
+        String(b?.label ?? ''), String(b?.command ?? ''), Number(b?.price || 0), String(b?.style?.bg || '').toLowerCase(), String(b?.style?.text || '').toLowerCase(),
+        ...keysView(b)])]);
 }
 const userNameOf = (connection) => connection?.owner_name || rs().decodeToken(connection?.token)?.user_name || '';
 

@@ -128,6 +128,11 @@ assert.strictEqual((await call('PUT', P, 2, { on: true })).status, 403, 'another
 let r = await call('PUT', P, 1, { on: true, commands: { gavel: { label: 'Gavel', does: 'sound' } } });
 assert.strictEqual(r.status, 400);
 assert.ok(r.json.problems.length && r.json.error.includes('Gavel'), 'the problem names the button');
+// …/presses/check: the same rules, nothing saved (the screen asks it before it writes the rows on RobotStreamer).
+r = await call('POST', `${P}/check`, 1, { on: true, commands: { water: { label: 'Water', does: 'stage', stage: '' } } });
+assert.deepStrictEqual([r.status, r.json.problems.length, /stage/.test(r.json.problems[0])], [200, 1, true], 'check: a stage button with no word');
+assert.deepStrictEqual((await call('POST', `${P}/check`, 1, { on: true, commands: { water: { label: 'Water', does: 'stage', stage: 'b' } } })).json, { problems: [] });
+assert.deepStrictEqual((await call('GET', P, 1)).json, { on: false, cooldown: 0, commands: {} }, 'check: nothing saved');
 
 // Off: the stream starts and no socket opens.
 await svc.startForStream(stream);
@@ -262,6 +267,33 @@ await setSlot(JSON.stringify({ robot_id: null }));
 assert.strictEqual(await presses.press(l, pressOf('mo', 'fwd')), 'no-stage', 'a slot that shows no robot: nothing, even with the channel\'s bound');
 assert.strictEqual(relayed.length, 0);
 await setSlot(null);
+// reverse-lookup: two reads of the robot at once (a held arrow). The first has read the channel (A) and waits on the
+// slot; the channel moves to B; a second press reads B and steers it. The first read, ending last, is dropped: its
+// press and the next one go to B too, never A. With no change all three go to A (the control).
+const realGet = db.get;
+const race = async (change) => {
+    await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run('rob_channelAA', channelId);
+    step(5001);
+    relayed.length = 0;
+    let reached, release, held = false;
+    const atSlot = new Promise((r) => { reached = r; }), gate = new Promise((r) => { release = r; });
+    db.get = async function (...a) { if (!held && /bot_attach/.test(String(a[0]))) { held = true; reached(); await gate; } return realGet.apply(this, a); };
+    try {
+        const first = presses.press(l, pressOf(`ra${change}`, 'fwd'));
+        await atSlot;
+        if (change) await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run('rob_channelBB', channelId);
+        step(300);
+        assert.strictEqual(await presses.press(l, pressOf(`rb${change}`, 'fwd')), 'stage');
+        release();
+        assert.strictEqual(await first, 'stage');
+        step(300);
+        assert.strictEqual(await presses.press(l, pressOf(`rc${change}`, 'fwd')), 'stage');
+    } finally { db.get = realGet; release(); }
+    return relayed.map((r) => r[0]);
+};
+assert.deepStrictEqual(await race(false), ['rob_channelAA', 'rob_channelAA', 'rob_channelAA'], 'reverse-lookup: no change, all three to A');
+assert.deepStrictEqual(await race(true), ['rob_channelBB', 'rob_channelBB', 'rob_channelBB'], 'reverse-lookup: a read that ended late does not steer, nor stay');
+relayed.length = 0;
 await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channelId);
 l.settings = presses.check(choice).settings;
 
