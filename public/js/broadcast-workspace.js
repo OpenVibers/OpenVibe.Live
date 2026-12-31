@@ -5222,26 +5222,83 @@ async function _wsRsLogin(button, slot, signal) {
             body: { user_name, password: password.value, managed_stream_id: slot },
         });
         password.value = '';
-        if (!intent()) return;
-        const integration = data.integration || {};
-        const robots = data.available_robots || integration.available_robots || [];
-        const settings = { ...integration, available_robots: robots, robot_list_available: data.robot_list_available };
-        _wsApplySlotRsToLiveStreams(slot, settings, { bindingChanged: data.binding_changed === true, changed: data.changed !== false });
-        if (!_wsSetCurrentRsSettings(slot, settings)) return;
-        _wsRenderRestreamList();
-        if (!isCurrent()) return;
-        const token = document.getElementById('ws-rs-rs-token');
-        token.value = '';
-        token.placeholder = 'Token saved for this slot';
-        document.getElementById('ws-rs-rs-robot-input').value = '';
-        _wsPopulateSlotRsRobotCards(robots, integration);
-        if (data.robot_list_available !== false && robots.length) user.closest('details').open = false;
+        if (!intent() || !_wsApplyRsSignIn(slot, data, isCurrent)) return;
+        if (data.robot_list_available !== false && _wsSlotRsIntegration.available_robots.length) user.closest('details').open = false;
         _wsSetSlotRsStatus(`Signed in as ${data.user_name || user_name}.`, 'success');
-        _wsShowSlotRsRosterStatus(_wsSlotRsIntegration);
     } catch (err) {
         if (intent() && isCurrent()) _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
     } finally {
         button.disabled = false;
+        intent.finish();
+    }
+}
+
+/** Show what a sign-in saved on this slot (Login, or a login another slot uses). False: the page moved on. */
+function _wsApplyRsSignIn(slot, data, isCurrent) {
+    const integration = data.integration || {};
+    const robots = data.available_robots || integration.available_robots || [];
+    const settings = { ...integration, available_robots: robots, robot_list_available: data.robot_list_available ?? integration.robot_list_available ?? null };
+    _wsApplySlotRsToLiveStreams(slot, settings, { bindingChanged: data.binding_changed === true, changed: data.changed !== false });
+    if (!_wsSetCurrentRsSettings(slot, settings)) return false;
+    _wsRenderRestreamList();
+    if (!isCurrent()) return false;
+    const token = document.getElementById('ws-rs-rs-token');
+    token.value = '';
+    token.placeholder = 'Token saved for this slot';
+    document.getElementById('ws-rs-rs-robot-input').value = '';
+    _wsPopulateSlotRsRobotCards(robots, integration);
+    _wsShowSlotRsRosterStatus(_wsSlotRsIntegration);
+    return true;
+}
+
+/** One button for each RobotStreamer account this person signed in with on another of their slots. */
+function _wsRenderSlotRsAccounts(accounts, onUse) {
+    const box = document.getElementById('ws-rs-rs-accounts');
+    const list = document.getElementById('ws-rs-rs-account-list');
+    if (!box || !list) return;
+    list.replaceChildren();
+    for (const account of accounts || []) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'bc-restream-robot-card bc-restream-account';
+        const name = document.createElement('span');
+        name.textContent = `Use ${account.owner_name || 'this login'}`;
+        const from = document.createElement('small');
+        from.className = 'muted';
+        from.textContent = `from ${account.from_slot_title || 'another slot'}`;
+        button.append(name, from);
+        button.addEventListener('click', () => onUse(button, account));
+        list.append(button);
+    }
+    box.hidden = !list.children.length;
+}
+
+/**
+ * One tap: the server copies the other slot's RobotStreamer sign-in to this slot (the page never
+ * sees the token, and no password is asked). Answers true when this slot now shows that login.
+ */
+async function _wsRsUseAccount(button, slot, account) {
+    const isCurrent = () => button.isConnected && _wsState.selectedId === slot
+        && document.getElementById('ws-rs-platform').value === 'robotstreamer';
+    const intent = rsSlotIntent(slot, true);
+    const login = document.getElementById('ws-rs-rs-login');
+    const busy = [login, ...(document.getElementById('ws-rs-rs-account-list')?.children || [])].filter(Boolean);
+    for (const control of busy) control.disabled = true;
+    _wsSetSlotRsStatus(`Signing in as ${account.owner_name || 'that login'}…`);
+    try {
+        const data = await api('/robotstreamer/integration/reuse', {
+            method: 'POST',
+            body: { managed_stream_id: slot, from_managed_stream_id: account.from_managed_stream_id, account: account.account },
+        });
+        if (!intent() || !_wsApplyRsSignIn(slot, data, isCurrent)) return false;
+        document.getElementById('ws-rs-rs-sign-in').open = false;
+        _wsSetSlotRsStatus(`Signed in as ${data.user_name || account.owner_name}, the same login as ${account.from_slot_title || 'your other slot'}.`, 'success');
+        return true;
+    } catch (err) {
+        if (intent() && isCurrent()) _wsSetSlotRsStatus(err?.message || 'Could not use that login', 'error');
+        return false;
+    } finally {
+        for (const control of busy) control.disabled = false;
         intent.finish();
     }
 }
@@ -5340,6 +5397,10 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                 <div class="bc-restream-platform-tiles">${plats}</div>
             </fieldset>
             <div id="ws-rs-robotstreamer-fields" style="display:none">
+                <fieldset class="bc-restream-choices" id="ws-rs-rs-accounts" hidden>
+                    <legend>Use a login from another slot</legend>
+                    <div id="ws-rs-rs-account-list" class="bc-restream-robot-list"></div>
+                </fieldset>
                 <details class="bc-restream-disclosure" id="ws-rs-rs-sign-in" ${_wsSlotRsIntegration?.has_token ? '' : 'open'}>
                     <summary>Sign in to RobotStreamer</summary>
                     <div class="form-group">
@@ -5565,6 +5626,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         rosterRequest = null;
         _wsRestreamPlatformChanged();
         loadRsRoster();
+        loadRsAccounts();
         _wsSyncRestreamTransport();
         syncSave();
     }));
@@ -5583,6 +5645,27 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             }
         }
     });
+    // A list that could not load shows no buttons: signing in by hand stays as it is.
+    let accountsRequest;
+    const loadRsAccounts = () => {
+        if (platformField.value !== 'robotstreamer' || accountsRequest) return;
+        const request = accountsRequest = api(`/robotstreamer/accounts?managed_stream_id=${slot}`);
+        request.then(({ accounts }) => {
+            if (accountsRequest === request && overlay.isConnected && _wsState.selectedId === slot) _wsRenderSlotRsAccounts(accounts, useAccount);
+        }, () => {});
+    };
+    const useAccount = async (button, account) => {
+        if (saving || login.disabled || _wsState.selectedId !== slot) return;
+        rosterRequest = null;
+        const restoreFocus = holdFocus(button);
+        const pending = _wsRsUseAccount(button, slot, account);
+        syncSave();
+        const used = await pending;
+        if (!overlay.isConnected) return;
+        if (used) { accountsRequest = null; loadRsAccounts(); loadRsRoster(); }
+        syncSave();
+        if (restoreFocus()) (overlay.querySelector('[name="ws-rs-rs-robot"]:checked') || dialog).focus({ preventScroll: true });
+    };
     overlay.addEventListener('input', () => { changed = true; syncSave(); });
     overlay.addEventListener('change', (event) => {
         changed = true;
@@ -5614,6 +5697,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
 
     _wsRestreamPlatformChanged();
     loadRsRoster();
+    loadRsAccounts();
     _wsSyncRestreamTransport();
     syncSave();
     if (!recovery) _wsLoadOAuthStatus().then(() => {
