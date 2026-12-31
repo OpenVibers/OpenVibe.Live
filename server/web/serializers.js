@@ -71,6 +71,18 @@ function publicBenchPoll(row) {
         closes_at: row.closes_at, entries: entries || null, vote_counts: voteCounts || null, judgement_id: row.judgement_id || null };
 }
 
+/**
+ * A media request as the queue and its managers see it. Server file paths (file_path) and raw yt-dlp
+ * output (last_error: hosts, ports, HTTP errors) stay on the server; `failed` says there was an error.
+ * The player's own failure reason comes from GET /queue/:id/stream-url, which already decides who sees it.
+ */
+function publicMediaRequest(r) {
+    if (!r || typeof r !== 'object') return r;
+    const { file_path, last_error, ...rest } = r;
+    void file_path;
+    return { ...rest, failed: !!last_error };
+}
+
 // ── Feed items (server/content/feed.js) ───────────────────────────────────────────────────────
 // Built from Media, Community and Live rows that carry far more than a card needs (file paths,
 // storage keys, owner subjects, AI state). Copied through an allow-list, so a field a source adds
@@ -221,4 +233,4 @@ function findSecrets(value, path = '$', out = []) {
     return out;
 }
 
-module.exports = { ALWAYS_SECRET, omit, publicManagedStream, publicChannel, publicStream, publicUserProfile, publicBenchPoll, publicFeedItem, publicChatPreviewMessage, findSecrets };
+module.exports = { ALWAYS_SECRET, omit, publicManagedStream, publicChannel, publicStream, publicUserProfile, publicBenchPoll, publicMediaRequest, publicFeedItem, publicChatPreviewMessage, findSecrets };
