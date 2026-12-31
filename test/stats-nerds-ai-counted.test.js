@@ -33,7 +33,7 @@ const series = (aiHist) => ({
     points: Array.from({ length: 6 }, (_, i) => ({ t: `2026-12-31T0${i}:00:00Z`, value: 8 + i, peak: 10 + i, ...(aiHist ? { ai_avg: 5, ai_peak: 12 } : {}) })),
 });
 
-function page(aiHist) {
+function page(aiHist, held = null) {
     const { window, document } = parseHTML(`<!doctype html><html data-ov-motion="off"><head></head><body>
         <section id="page-home" class="active"><div class="hero-stats" id="hero-stats" aria-label="Site stats"></div></section></body></html>`);
     window.requestAnimationFrame = () => 0;
@@ -47,7 +47,7 @@ function page(aiHist) {
         localStorage: { getItem: () => null, setItem() {}, removeItem() {}, key: () => null, length: 0 },
         esc: (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
         _fmtCount: (n) => String(Number(n) || 0),
-        api: async (url) => { if (String(url).startsWith('/home/stats/series/')) return series(aiHist); return new Promise(() => {}); },
+        api: async (url) => { if (String(url).startsWith('/home/stats/series/')) return held ? held.then(() => series(aiHist)) : series(aiHist); return new Promise(() => {}); },
     });
     ctx.globalThis = ctx;
     window.api = ctx.api;
@@ -71,7 +71,44 @@ async function noteFor(stats, { aiHist = false, poll = null } = {}) {
     return note.textContent;
 }
 
+const ticks = async () => { for (let i = 0; i < 5; i++) await new Promise((ok) => setImmediate(ok)); };
+const POLL_VIEW = { chatCounts: {}, chatCountOutages: [], recentMessages: undefined };
+
+/** The panel is opened first, then the poll lands: before the series paints (held) or after it (painted). */
+async function pollDuringOpen(stats, poll, { aiHist = false, hold = true } = {}) {
+    let release = null;
+    const held = hold ? new Promise((ok) => { release = ok; }) : null;
+    const { ctx, document } = page(aiHist, held);
+    vm.runInContext('_renderHeroStats', ctx)(stats);
+    const wrap = document.getElementById('hero-stats');
+    ctx.openStatsNerds(wrap.querySelector('.hero-stat[data-metric="viewersNow"]'));
+    await ticks();
+    vm.runInContext('_applyHeroStatsLive', ctx)(wrap, POLL_VIEW, { ...stats, ...poll });
+    if (release) release();
+    await ticks();
+    const chipTitle = JSON.parse(wrap.querySelector('.hero-stat[data-metric="viewersNow"]').dataset.tip).title;
+    return { note: document.querySelector('.sn-note').textContent, desc: document.querySelector('.sn-desc').textContent, chipTitle,
+        now: document.querySelector('.sn-tile-value').textContent };
+}
+
 (async () => {
+    // poll-during-open: the panel is open on Watching, its series is still loading (no AI history), and the poll says
+    // none of the 12 are counted now. The panel paints what the chip says, not its opening snapshot.
+    let got = await pollDuringOpen({ ...BASE, aiViewersIncludedNow: 12 }, { aiViewersIncludedNow: 0 });
+    assert.match(got.chipTitle, /12 AI viewers not counted/, got.chipTitle);
+    assert.match(got.note, /current count 12 AI viewers not counted/, got.note);
+    assert.doesNotMatch(got.note, /includes 12 AI viewers/, got.note);
+    assert.equal(got.desc, got.chipTitle, 'the panel description follows the chip title');
+    // The same poll after the series painted repaints the panel; the history note is the series's own.
+    got = await pollDuringOpen({ ...BASE, aiViewersIncludedNow: 12 }, { aiViewersIncludedNow: 0, viewersNow: 9 }, { hold: false, aiHist: true });
+    assert.match(got.note, /total includes AI viewers \(AI average 5, separate AI peak 12\)/, got.note);
+    assert.match(got.note, /current count 12 AI viewers not counted/, got.note);
+    assert.match(got.desc, /12 AI viewers not counted/, got.desc);
+    assert.equal(got.now, '9', 'the Right now tile follows the poll');
+    // A poll that leaves the count as it was says what it said.
+    got = await pollDuringOpen({ ...BASE, aiViewersIncludedNow: 12 }, { aiViewersIncludedNow: 12 });
+    assert.match(got.note, /current count includes 12 AI viewers/, got.note);
+
     // A streamer left all 12 out: the panel must not say they are included.
     let text = await noteFor({ ...BASE, aiViewersIncludedNow: 0 });
     assert.match(text, /current count 12 AI viewers not counted/, text);

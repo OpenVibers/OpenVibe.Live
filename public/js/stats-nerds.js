@@ -103,16 +103,38 @@
             const metric = chip.dataset.metric;
             if (seen.has(metric)) return;
             seen.add(metric);
-            let tip = {};
-            try { tip = JSON.parse(chip.dataset.tip || '{}'); } catch { /* */ }
-            const numEl = chip.querySelector('.hero-stat-num');
-            const aiEl = chip.querySelector('.hero-stat-ai');
-            // data-ai-included is the part of the AI viewers the number counts (a streamer can leave theirs out); a chip
-            // drawn without it (an older page or server) counted them all.
-            const aiIncluded = aiEl && aiEl.dataset.aiIncluded != null && aiEl.dataset.aiIncluded !== '' && Number.isFinite(Number(aiEl.dataset.aiIncluded)) ? Number(aiEl.dataset.aiIncluded) : null;
-            out.push({ metric, label: tip.label || metric, desc: tip.desc || tip.title || '', unit: tip.recent?.unit || (metric === 'hours' || metric === 'hoursWatched' ? 'h' : ''), now: numEl ? Number(numEl.dataset.n) : null, ai: aiEl ? Number(aiEl.dataset.ai) || 0 : 0, aiIncluded });
+            out.push(readChip(chip));
         });
         return out;
+    }
+
+    /** One chip's metric: its words, its current number and the AI part of it, as the board shows them now. */
+    function readChip(chip) {
+        const metric = chip.dataset.metric;
+        let tip = {};
+        try { tip = JSON.parse(chip.dataset.tip || '{}'); } catch { /* */ }
+        const numEl = chip.querySelector('.hero-stat-num');
+        const aiEl = chip.querySelector('.hero-stat-ai');
+        // data-ai-included is the part of the AI viewers the number counts (a streamer can leave theirs out); a chip
+        // drawn without it (an older page or server) counted them all.
+        const aiIncluded = aiEl && aiEl.dataset.aiIncluded != null && aiEl.dataset.aiIncluded !== '' && Number.isFinite(Number(aiEl.dataset.aiIncluded)) ? Number(aiEl.dataset.aiIncluded) : null;
+        return { metric, label: tip.label || metric, desc: tip.desc || tip.title || '', unit: tip.recent?.unit || (metric === 'hours' || metric === 'hoursWatched' ? 'h' : ''), now: numEl ? Number(numEl.dataset.n) : null, ai: aiEl ? Number(aiEl.dataset.ai) || 0 : 0, aiIncluded };
+    }
+
+    /** The home's 10-second poll changed the board (app-home.js _applyHeroStatsLive): the open panel takes each chip's
+     *  current number, AI part and description again, so a series still loading paints with them too. The recorded
+     *  series is not fetched again; history stays what the series says. */
+    function refresh() {
+        if (!state.overlay || !state.metrics.length) return;
+        const before = JSON.stringify(state.metrics[state.index]);
+        state.metrics = state.metrics.map((m) => {
+            const chip = document.querySelector(`#hero-stats .hero-stat[data-metric="${m.metric}"]`);
+            return chip ? readChip(chip) : m;
+        });
+        if (JSON.stringify(state.metrics[state.index]) === before) return;
+        state.overlay.querySelector('.sn-desc').textContent = current().desc;
+        // A series still loading paints with these when it lands; a loaded one is painted again now.
+        if (state.data && !state.overlay.querySelector('.sn-body').classList.contains('is-loading')) renderBody();
     }
 
     function open(chip) {
@@ -673,4 +695,5 @@
     }
 
     window.openStatsNerds = open;
+    window.refreshStatsNerds = refresh;
 })();

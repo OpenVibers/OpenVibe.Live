@@ -947,6 +947,8 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
         }
         chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
     });
+    // An open stats panel says the same current numbers as the board (stats-nerds.js, loaded on the first chart click).
+    if (typeof window !== 'undefined' && typeof window.refreshStatsNerds === 'function') window.refreshStatsNerds();
 }
 function _startHeroStatsLive() {
     if (_heroStatsTimer) return;
