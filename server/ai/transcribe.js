@@ -86,6 +86,10 @@ async function speechLanguage(userId, { local = true } = {}) {
     return engineFor(lang) === 'parakeet' || multilingualModel() ? lang : 'en';
 }
 
+/** The Parakeet weights live pieces are decoded with, by file name (the shared node runs the same ones): the model a
+ *  cached piece's words are kept under (live-pieces.js), so new weights never answer from the old ones' words. */
+function parakeetModel() { return `parakeet/${path.basename(PARAKEET_MODEL)}`; }
+
 /** The engine a decode in `language` uses: 'parakeet' or 'whisper'. */
 function engineFor(language = 'en') {
     return parakeetAvailable() && parakeetDecodes(language) ? 'parakeet' : 'whisper';
@@ -394,9 +398,74 @@ function _splitWav(wavPath, dir) {
         ff.on('error', () => resolve(null));
     });
 }
+// VOD_ASR_CUT=silence (plan-captions-1223 follow-up): audio over CHUNK_MAX_SEC is cut where the speaker pauses instead
+// of every CHUNK_SEC, by live speech's cutter and joiner (speech-pieces.js): pieces of CUT_MIN_SEC to CHUNK_SEC that end
+// in the middle of a pause; with none by CHUNK_SEC it is cut there and the next piece starts 0.5 s earlier, and the
+// words both pieces heard in that half second are kept once. The file is read READ_SEC at a time, so a whole recording
+// is never held in memory. Off unset: the ffmpeg cut every CHUNK_SEC, a word on a cut split in two.
+const CUT_MIN_SEC = 20;
+const READ_SEC = 10;
+function vodCutAtPauses(env = process.env) { return /^silence$/i.test(String(env.VOD_ASR_CUT || '').trim()); }
+async function _parakeetAtPauses(wavPath, opts = {}) {
+    const { createCutter, createJoiner, wavPcm, RATE } = require('./speech-pieces');
+    const { wavBuffer } = require('./caption-sessions');
+    const fail = (error) => ({ text: '', segments: [], ok: false, error });
+    const cutter = createCutter({ minSec: CUT_MIN_SEC, maxSec: CHUNK_SEC, overlapSec: 0.5 });
+    const joiner = createJoiner({ overlapSec: 0.5 });
+    const deadline = Date.now() + (opts.timeoutMs || 180000);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openvibe-pk-'));
+    const kept = [];
+    let fd = null, n = 0;
+    // One piece decoded on its own clock, each word put on the recording's (piece.at). Any failure fails the whole
+    // window, as a failed 30 s piece did: whisper then takes all of it, never a transcript with a hole in it.
+    const decode = async (piece) => {
+        const left = deadline - Date.now();
+        if (left <= 0) return fail('timeout');
+        const file = path.join(dir, `p${String(n++).padStart(4, '0')}.wav`);
+        try {
+            fs.writeFileSync(file, wavBuffer(piece.pcm));
+            const r = await _parakeetOnce(file, { ...opts, timeoutMs: left, offsetSec: 0, words: true });
+            if (!r.ok) return r;
+            kept.push(...joiner.take((r.words || []).map((w) => ({ t0: piece.at(w.t0), t1: piece.at(w.t1), text: w.text })), piece));
+            return null;
+        } finally { try { fs.unlinkSync(file); } catch { /* */ } }
+    };
+    try {
+        fd = fs.openSync(wavPath, 'r');
+        const size = fs.fstatSync(fd).size;
+        const head = Buffer.alloc(Math.min(size, 64 * 1024));
+        fs.readSync(fd, head, 0, head.length, 0);
+        const first = wavPcm(head);
+        if (!first.length) return fail('could not read the audio');
+        let pos = first.byteOffset - head.byteOffset, sec = opts.offsetSec || 0;
+        const block = Buffer.alloc(READ_SEC * RATE * 2);
+        for (let i = 0; pos < size; i++) {
+            const got = fs.readSync(fd, block, 0, Math.min(block.length, size - pos), pos);
+            if (got <= 0) break;
+            for (const piece of cutter.push(Buffer.from(block.subarray(0, got)), { index: i, offsetSec: sec })) {
+                const bad = await decode(piece);
+                if (bad) return bad;
+            }
+            pos += got;
+            sec += got / 2 / RATE;
+        }
+        for (const piece of cutter.flush()) {
+            const bad = await decode(piece);
+            if (bad) return bad;
+        }
+    } catch (e) {
+        return fail(e.message);
+    } finally {
+        if (fd != null) try { fs.closeSync(fd); } catch { /* */ }
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* */ }
+    }
+    const segments = phrasesOfWords(kept);
+    return { text: _joinSegments(segments), segments, ok: true, engine: 'parakeet', ...(opts.words ? { words: kept } : {}) };
+}
 async function _parakeetInner(wavPath, opts = {}) {
     if (!wavPath || wavSeconds(wavPath) <= CHUNK_MAX_SEC) return await _parakeetOnce(wavPath, opts);
     if (_gated(opts) && !await _mayDecode(opts)) return _revoked();   // the split is an ffmpeg pass over the audio too
+    if (vodCutAtPauses()) return await _parakeetAtPauses(wavPath, opts);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openvibe-pk-'));
     try {
         const pieces = await _splitWav(wavPath, dir);
@@ -425,7 +494,8 @@ async function _parakeetOnce(wavPath, opts = {}) {
         const remote = require('./asr-run').asrRun();
         if (remote.configured()) {
             if (_gated(opts) && !await _mayDecode(opts)) return _revoked();
-            const r = await remote.decode(wavPath, { timeoutMs: Math.min(opts.timeoutMs || 15000, 15000), language: opts.language });
+            // words: a timed piece (live-pieces.js), for which the node's answer with no tokens is never kept nor reused.
+            const r = await remote.decode(wavPath, { timeoutMs: Math.min(opts.timeoutMs || 15000, 15000), language: opts.language, words: !!opts.words });
             if (r.ok) {
                 const segments = _cleanSegments(parseParakeet(r.stderr, offsetSec));
                 const out = { text: _joinSegments(segments), segments, ok: true, engine: 'parakeet', on: 'node', cached: !!r.cached };
@@ -634,4 +704,4 @@ function describe() {
 
 function isLowPower() { return _lowPower; }
 
-module.exports = { _isNoise, speechLanguage, available, describe, engineFor, parakeetDecodes, threadsFor: _threads, parseParakeet, parakeetWords, phrasesOfWords, laneStatus, multilingualModel, transcribeWav, transcribeWavDetailed, transcribeMedia, transcribeMediaDetailed, killActive, setLowPower, isLowPower };
+module.exports = { _isNoise, speechLanguage, available, describe, engineFor, parakeetDecodes, parakeetModel, threadsFor: _threads, parseParakeet, parakeetWords, phrasesOfWords, laneStatus, multilingualModel, transcribeWav, transcribeWavDetailed, transcribeMedia, transcribeMediaDetailed, killActive, setLowPower, isLowPower };
