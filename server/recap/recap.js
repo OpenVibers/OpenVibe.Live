@@ -507,15 +507,27 @@ async function notStricterAtMedia(streamId, audience) {
  *  wait, not one per row. `budgetMs`: a row not answered by then is not shown, and an answer that comes later is not
  *  used here (hidden-streams.js still keeps it for the next reader). */
 async function everyoneOnly(rows, limit, { budgetMs = 0 } = {}) {
+    return (await everyoneOnlyWithin(rows, limit, { budgetMs })).rows;
+}
+/** everyoneOnly, and whether the answer is the whole one: `complete` is false when a row the budget cut off could have
+ *  been among the first `limit` (such a list must not be kept in a shared cache: the next reader may get the rest). */
+async function everyoneOnlyWithin(rows, limit, { budgetMs = 0 } = {}) {
     const list = Array.isArray(rows) ? rows : [];
+    const LATE = Symbol('late');
     let timer = null;
-    const late = budgetMs > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, false); }) : null;
+    const late = budgetMs > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, LATE); }) : null;
     try {
         const shown = await Promise.all(list.map((r) => {
             const ask = shownToEveryone(r.stream_id, { exact: true });
             return late ? Promise.race([ask, late]) : ask;
         }));
-        return list.filter((r, i) => shown[i] === true).slice(0, limit);
+        const out = [];
+        let complete = true;
+        for (let i = 0; i < list.length && out.length < limit; i++) {
+            if (shown[i] === LATE) complete = false;
+            else if (shown[i] === true) out.push(list[i]);
+        }
+        return { rows: out, complete };
     } finally { clearTimeout(timer); }
 }
 /** How many rows to read to find `limit` a stranger may see. */
@@ -635,5 +647,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

@@ -296,6 +296,8 @@ async function dailyRecapReel(req, res) {
     }
 }
 
+// How long a list of reports waits on OpenVibe.Media before it leaves out what is not answered (as the home digest does).
+const LIST_BUDGET_MS = 900;
 router.get('/channel/by-subject/:subject_id', optionalAuth, channelRecap);
 router.get('/channel/:username', optionalAuth, channelRecap);
 async function channelRecap(req, res) {
@@ -308,10 +310,13 @@ async function channelRecap(req, res) {
     // A list shows the streamer all of their reports, anybody else only what strangers may see (recap.shownToEveryone).
     const own = reader.userId != null && reader.userId === Number(user.id);
     const limit = Math.min(12, parseInt(req.query.limit || '6', 10) || 6);
-    const shown = own ? await recap.listRecaps(user.id, limit) : await recap.everyoneOnly(await recap.listRecaps(user.id, recap.lookAt(limit)), limit);
+    // Each report a stranger sees is checked with OpenVibe.Media (up to 5 s a page): a report not answered within
+    // LIST_BUDGET_MS is left out this time, and the shorter list is kept by no shared cache.
+    const { rows: shown, complete } = own ? { rows: await recap.listRecaps(user.id, limit), complete: true }
+        : await recap.everyoneOnlyWithin(await recap.listRecaps(user.id, recap.lookAt(limit)), limit, { budgetMs: LIST_BUDGET_MS });
     const verified = await require('../auth/identity-sync').subjectOf(user.id);
     if (subject && verified !== subject) return res.status(404).json({ error: 'Channel not found' });
-    res.set('Cache-Control', strict || reader.userId ? 'private, no-store' : 'public, max-age=60');
+    res.set('Cache-Control', strict || reader.userId || !complete ? 'private, no-store' : 'public, max-age=60');
     res.json({ recaps: shown, ...(verified ? { subject_id: verified, username: user.username } : {}) });
 }
 
@@ -354,8 +359,9 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         }
         // The clips as Media lists them now: one deleted or made private, link-only or people-only since is not shown.
         r = { ...r, clips: await recap.publicClipsNow(r) };
-        res.set('Cache-Control', everyone ? 'public, max-age=120' : 'private, no-store');
-        const more = await recap.everyoneOnly((await recap.listRecaps(r.streamer.id, recap.lookAt(6))).filter((y) => y.stream_id !== reportId), 6);
+        // "More": the same check as the channel's list, in the same time budget; a cut one is not cached publicly.
+        const { rows: more, complete } = await recap.everyoneOnlyWithin((await recap.listRecaps(r.streamer.id, recap.lookAt(6))).filter((y) => y.stream_id !== reportId), 6, { budgetMs: LIST_BUDGET_MS });
+        res.set('Cache-Control', everyone && complete ? 'public, max-age=120' : 'private, no-store');
         res.json({ recap: r, more });
     } catch (err) {
         console.error('[Recap] route:', err.message);
