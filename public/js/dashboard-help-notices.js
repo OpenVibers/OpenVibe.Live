@@ -32,7 +32,9 @@
     // rooms: the room's owner id → { ch: Chat's channel id, own, ok: Chat answered its read, wait: frames before that }. byWhom: id → "Done by" moment.
     const S = { user: null, rooms: new Map(), key: '', notices: new Map(), ws: null, retry: 2000, timer: null, listTimer: null, listRetry: 2000,
         gen: 0, seq: 0, seen: new Map(), closed: new Set(), unsure: false, byWhom: new Map(), saidTimer: null, closing: new Set(),
-        feed: null, shareTimer: null, asked: false, shared: false };   // feed: the studio's chat socket as the source (no socket of its own)
+        feed: null, shareTimer: null, asked: new Set(), shares: new Set(), shared: false, startTimer: null, startRetry: 2000 };
+    // feed: the studio's chat socket as the source (no socket of its own). asked: the shares being asked for (each
+    // ov:display-capture's `ask`); shares: the video tracks they gave, live until they end.
     const SAID_MS = 4000;   // how long "Done by NAME" stays
     const roomOf = (n) => S.rooms.get(Number(n && n.room && n.room.channel_user_id));
     const keyOf = (rooms) => [...rooms].map(([owner, r]) => `${owner}:${r.ch}`).sort().join(',');
@@ -56,7 +58,11 @@
     /** A screen or a tab shared from this browser, or one being asked for: viewers would see this page. */
     function sharing() {
         try {
-            if (S.asked) return true;
+            if (S.asked.size) return true;
+            // What ov:display-capture handed over: the screen opened at Go live is in no stream yet (goLive's pending,
+            // until Live answers POST /streams), and a call's screen share (call.js) is in none at all.
+            for (const t of S.shares) if (t.readyState === 'live') return true; else S.shares.delete(t);
+            if (typeof callState !== 'undefined' && callState.screenTrack && callState.screenTrack.readyState === 'live') return true;
             for (const ss of broadcastState.streams.values()) {
                 const shown = [...(ss._screenStream ? ss._screenStream.getVideoTracks() : []), ...(ss.localStream ? ss.localStream.getVideoTracks() : [])];
                 if (shown.some((t) => t.readyState === 'live' && (ss._screenStream?.getVideoTracks().includes(t) || !!(t.getSettings && t.getSettings().displaySurface)))) return true;
@@ -306,6 +312,7 @@
         clearTimeout(S.listTimer);
         clearInterval(S.shareTimer);
         S.shareTimer = null;
+        clearTimeout(S.startTimer);
         S.feed = null;
         const ws = S.ws;
         S.ws = null;
@@ -314,6 +321,7 @@
 
     async function start() {
         if (window.self !== window.top) return;   // a captured or embedded dashboard shows none
+        clearTimeout(S.startTimer);   // this start asks again itself: a retry still waiting would only ask twice
         if (place() === 'studio' && S.ws) stop();   // the dashboard's socket: the studio's chat socket has the frames
         if (place() === 'dashboard' && S.feed) stop();
         const me = typeof currentUser !== 'undefined' && currentUser ? Number(currentUser.id) : 0;
@@ -324,14 +332,15 @@
         if (S.unsure) {
             // Another tab changed the session: this page's person must still be who the session is, else nothing shows.
             let who = 0;
-            try { const d = await api('/auth/me'); who = Number(((d && d.user) || d || {}).id) || 0; } catch { return; }
+            try { const d = await api('/auth/me'); who = Number(((d && d.user) || d || {}).id) || 0; } catch (e) { again(e, gen); return; }
             if (S.gen !== gen || S.user !== me) return;
             if (who !== me) return;
             S.unsure = false;
         }
         let channels = [];
-        try { channels = (await api('/chat/channels/moderation/mine')).channels || []; } catch { return; }
+        try { channels = (await api('/chat/channels/moderation/mine')).channels || []; } catch (e) { again(e, gen); return; }
         if (S.gen !== gen || S.user !== me) return;   // another account, another session or switched off meanwhile: that has it
+        S.startRetry = 2000;
         // The rooms this person owns or moderates. Chat names the switch only once it serves the notices; off (or unknown) asks nothing.
         const rooms = new Map();
         for (const c of channels) {
@@ -357,6 +366,16 @@
         refresh(S.feed);
     }
 
+    /** A read start() needs failed (Chat or Live down, slow, a 5xx): not "no rooms", so it is asked again while the page
+     *  shows the notices. The studio has nothing else that would ask (its chat socket stays up). A 4xx is an answer. */
+    function again(err, gen) {
+        const status = Number(err && err.status) || 0;
+        if (status >= 400 && status < 500 && status !== 408 && status !== 429) return;
+        clearTimeout(S.startTimer);
+        S.startTimer = setTimeout(() => { if (S.gen === gen && place()) start(); }, S.startRetry * (0.75 + Math.random() / 2));
+        S.startRetry = Math.min(S.startRetry * 2, 60000);
+    }
+
     document.addEventListener('ov:page', (e) => {
         const page = e.detail && e.detail.page;
         if (page === 'broadcast') start(); else if (page !== 'dashboard') stop();
@@ -367,9 +386,12 @@
         if (!m || place() !== 'studio') return;
         if (m.type === 'help_notice') { if (S.feed) take(m.notice); } else if (m.type === 'auth' && m.authenticated) start();
     });
-    // A screen share is asked for (broadcast.js, before the browser's picker): the card goes before anything is captured.
+    // A screen share is asked for (broadcast.js, call.js, before the browser's picker): the card goes before anything is
+    // captured. Its answer hands over what was shared, which keeps the card out until each of its tracks ends.
     document.addEventListener('ov:display-capture', (e) => {
-        S.asked = !!(e.detail && e.detail.asking);
+        const d = e.detail || {};
+        if (d.asking) S.asked.add(d.ask); else S.asked.delete(d.ask);
+        if (!d.asking && d.stream) try { for (const t of d.stream.getVideoTracks()) if (t.readyState === 'live') S.shares.add(t); } catch { /* not a stream */ }
         if (place() === 'studio' && S.rooms.size) render();
     });
     // The session changed in another tab (signed out, signed in as another person, a new token): this tab's socket and list
