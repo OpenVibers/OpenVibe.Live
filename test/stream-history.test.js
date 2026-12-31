@@ -298,6 +298,43 @@ const advance = (ms) => { nowOffset += ms; };
         } finally { media.listVods = listVods; delete VODS[6025].audience; }
     });
 
+    await check('audience-during-timeline: the transcript links its lead VOD only by the detail read after the timeline (12-31)', async () => {
+        // The list row is read first; db.getTimeline is held while the audience changes, then released.
+        const listVods = media.listVods, getTimeline = db.getTimeline;
+        let lead = 6025;
+        media.listVods = async (q, o) => (q && q.stream_id ? { vods: [{ ...VODS[lead] }] } : listVods(q, o));
+        const held = async (change) => {
+            let reached, release;
+            const atTimeline = new Promise((r) => { reached = r; });
+            const gate = new Promise((r) => { release = r; });
+            db.getTimeline = async (...a) => { reached(); await gate; return getTimeline(...a); };
+            const pending = call('GET', `/api/chat-ai/transcript/${sid}`);
+            await atTimeline;
+            change();
+            release();
+            const r = await pending;
+            db.getTimeline = getTimeline;
+            assert.strictEqual(r.status, 200, r.text);
+            return [r.json.vodId, r.json.parts.map((p) => p.vod_id)];
+        };
+        try {
+            assert.deepStrictEqual(await held(() => {}), [6025, [6025, 6026]], 'unchanged public: linked and both parts');
+            assert.deepStrictEqual(await held(() => { VODS[6025].audience = 'people'; }), [null, [6026]], 'shared with named people mid-request: neither linked nor listed');
+            delete VODS[6025].audience;
+            // A lead that is not one of the stream's parts gets its own later read.
+            VODS[6027] = { ...VODS[6025], id: 6027 };
+            lead = 6027;
+            assert.deepStrictEqual(await held(() => {}), [6027, [6025, 6026]], 'a public lead outside the parts stays linked');
+            assert.deepStrictEqual(await held(() => { VODS[6027].audience = 'link'; }), [null, [6025, 6026]], 'its own later read withholds it');
+            delete VODS[6027].audience;
+            const getVod = media.getVod;
+            media.getVod = async (id) => { if (Number(id) === 6027) throw new media.MediaApiError('Media timed out', 0); return getVod(id); };
+            try {
+                assert.deepStrictEqual(await held(() => {}), [null, [6025, 6026]], 'a failed later read leaves the link out');
+            } finally { media.getVod = getVod; }
+        } finally { media.listVods = listVods; db.getTimeline = getTimeline; delete VODS[6025].audience; delete VODS[6027]; }
+    });
+
     await check('a VOD without its full transcript yet shows the live captions, in its own time', async () => {
         media.listClips = async () => ({ clips: [] });
         const r = await call('GET', '/api/vods/6026');

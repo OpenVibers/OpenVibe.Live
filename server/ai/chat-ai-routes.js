@@ -394,7 +394,8 @@ router.get('/transcript/:streamId', async (req, res) => {
             const out = await media.listVods({ stream_id: sid, limit: 1 });
             const rows = out?.vods || (Array.isArray(out) ? out : []);
             // lookups.isPublic, the rule of every public list: a recording shared with named people only (share.v1
-            // audience 'people') may still read 'public' in Media's list, and is not linked to strangers here.
+            // audience 'people') may still read 'public' in Media's list, and is not linked to strangers here. This is
+            // only a candidate: the detail read below, after the timeline reads, decides whether it is linked.
             vodId = rows[0] && require('../media-proxy/lookups').isPublic(rows[0]) ? rows[0].id : null;
         } catch { /* Media down: the transcript still loads, without the VOD link */ }
         // Sound events ride alongside the speech segments so the transcript view can show
@@ -407,14 +408,25 @@ router.get('/transcript/:streamId', async (req, res) => {
         // A stream recorded in parts (its broadcaster reconnected): each part's VOD and where it starts in stream time, so
         // a line links into the part that recorded it. Public parts only (lookups.isPublic, like vodId): not a private or
         // unlisted one, nor one shared with named people only. A part whose read fails is left out.
+        // Each detail read's decision, by VOD id: the lead link below follows the same decision as its part.
+        const media = require('../media-client');
+        const { isPublic } = require('../media-proxy/lookups');
+        const decided = new Map();
+        const readPublic = (id) => media.getVod(id).then((v) => isPublic(v), () => false)
+            .then((ok) => { decided.set(String(id), ok); return ok; });
         let parts = [];
         try {
-            const media = require('../media-client');
-            const { isPublic } = require('../media-proxy/lookups');
             const h = await require('../streaming/stream-history').forStream(sid);
-            const shown = await Promise.all(h.parts.map((p) => (p.vod_id ? media.getVod(p.vod_id).then((v) => (isPublic(v) ? p : null), () => null) : null)));
+            const shown = await Promise.all(h.parts.map((p) => (p.vod_id ? readPublic(p.vod_id).then((ok) => (ok ? p : null)) : null)));
             parts = shown.filter(Boolean).map((p) => ({ vod_id: p.vod_id, at: p.at, end: p.end }));
         } catch { /* no history: vodId alone */ }
+        // The list row was read before the timeline awaits: its audience may have changed since. The lead is linked
+        // only when the later detail read (its part's, or its own) still says public; a failed read leaves it out.
+        if (vodId != null) {
+            let ok = decided.get(String(vodId));
+            if (ok === undefined) ok = await readPublic(vodId);
+            if (!ok) vodId = null;
+        }
         res.json({ streamId: sid, vodId, parts, segments, events, coverageSec });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load transcript' });
