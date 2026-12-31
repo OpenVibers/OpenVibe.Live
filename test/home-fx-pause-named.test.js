@@ -58,7 +58,21 @@ const OUTSIDE = [
     [/\.chat-translat/, "chat's translation line, not on the home's sections"],
     [/\.ovnav-orb\b/, 'the navigation bar, not a home section'],
     [/^\.ovnet::before$/, 'the OpenVibe section itself: its own ::before is the section rule'],
+    // openvibe-shared v4.588.0: the app row's first pose (in the hero, before ov-app-row.js mounts it) is given back after 8 s by
+    // a 0 s animation of --row-pose, for a script that never comes. It draws no frames, so off screen it costs nothing; paused
+    // in a hero that is not .fx-live (home-fx.js did not run either), it would hold the clipped row and its dead buttons for good.
+    [/^\.ov-app-row\[data-pose\]:not\(\[data-mounted\]\)$/, "the app row's 8 s way back from its first pose: no frames, and it must run without scripts"],
 ];
+// That way back stays a timer with no frames: a real animation there would need its place in the pause rule.
+{
+    const unpose = rules(texts[FILES.indexOf('node_modules/openvibe-shared/ov-app-row.css')]).filter((r) => /\banimation(?:-name)?\s*:[^;}]*\bov-row-unpose\b/.test(r.text));
+    assert.ok(unpose.length > 0, 'ov-app-row.css still gives the first pose back by its ov-row-unpose timer');
+    for (const r of unpose) {
+        assert.strictEqual(r.selector, '.ov-app-row[data-pose]:not([data-mounted])', `${r.selector}: the only element the timer runs on`);
+        assert.match(r.text, /animation\s*:\s*ov-row-unpose\s+0s\s/, `${r.selector}: a 0 s animation, no frames`);
+    }
+    assert.ok(/@keyframes\s+ov-row-unpose\s*\{\s*to\s*\{\s*--row-pose:\s*0\s*\}\s*\}/.test(texts[FILES.indexOf('node_modules/openvibe-shared/ov-app-row.css')]), 'it sets only --row-pose');
+}
 const covers = (sel) => {
     const pseudo = (sel.match(/::(before|after)$/) || [''])[0];
     const last = sel.replace(/::(before|after)$/, '').split(/\s*[\s>+~]\s*/).pop();
