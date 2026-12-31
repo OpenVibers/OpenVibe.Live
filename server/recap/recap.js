@@ -590,6 +590,14 @@ async function everyoneOnly(rows, limit, { budgetMs = 0, onLate = null } = {}) {
         return list.filter((r, i) => shown[i] === true).slice(0, limit);
     } finally { clearTimeout(timer); }
 }
+/** everyoneOnly, and whether the answer is the whole one: `complete` is false when everyoneOnly's `onLate` was called (a
+ *  row the budget cut off, or one that could not be checked, could have been among the first `limit`). Such a list must
+ *  not be kept in a shared cache: the next reader may get the rest. */
+async function everyoneOnlyWithin(rows, limit, { budgetMs = 0 } = {}) {
+    let complete = true;
+    const shown = await everyoneOnly(rows, limit, { budgetMs, onLate: () => { complete = false; } });
+    return { rows: shown, complete };
+}
 /** How many rows to read to find `limit` a stranger may see. */
 const lookAt = (limit) => Math.min(60, limit * 4 + 12);
 
@@ -715,5 +723,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };
