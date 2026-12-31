@@ -570,7 +570,7 @@ router.get('/ai/status', async (req, res) => {
 // Live speech pieces (LIVE_ASR_CUT=silence, server/ai/live-pieces.js), for the admin AI tab: for each stream it holds
 // now, the delay from speech to words (p50, p95 of its last 500 words, ms) and its pieces sent, answered from the cache,
 // silent and failed — what the [AI-Timeline] log line says. It only reads; nothing is turned on here. A stream dropped
-// while this runs is left out, never shown as zeros. Names that could not be read say so (names_read: false); the
+// while this runs (before the list or while the names are read) is left out, never shown as zeros or with old numbers. Names that could not be read say so (names_read: false); the
 // numbers are shown anyway.
 router.get('/ai/live-pieces', async (req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -597,8 +597,15 @@ router.get('/ai/live-pieces', async (req, res) => {
             namesRead = false;
         }
     }
-    streams.sort((a, b) => Number(a.stream_id) - Number(b.stream_id));
-    res.json({ cut: pieces.enabled() ? 'silence' : 'off', names_read: namesRead, streams });
+    // The names are read across an await, and a stream can be written and dropped meanwhile: each one's stats are read
+    // again now, after the lookup (whether it worked or not), and a stream no longer held is left out.
+    const shown = [];
+    for (const s of streams) {
+        const stats = held.stats(s.stream_id);
+        if (stats) shown.push({ ...s, stats });
+    }
+    shown.sort((a, b) => Number(a.stream_id) - Number(b.stream_id));
+    res.json({ cut: pieces.enabled() ? 'silence' : 'off', names_read: namesRead, streams: shown });
 });
 
 // Browse a streamer's AI-relevant data: memories, AI-analyzed pastes, VODs, overview.

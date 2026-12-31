@@ -118,8 +118,40 @@ const path = require('path');
         held.ids = realIds;
         assert.deepStrictEqual(r.json.streams.map((s) => s.stream_id), [sid], 'the dropped stream is not on the page');
 
-        // ── The name lookup fails: the page says so, and the numbers are still there ──
+        // ── drop-during-names: a stream dropped while the names are read is left out, not shown with its old stats ──
+        // The names query is held at its await, GONE is dropped, then the query goes on; once when it answers and once
+        // when it fails.
         const realAll = db.all;
+        for (const fails of [false, true]) {
+            await held.take(GONE, seg(0, true, clock - 4000));
+            await held.take(GONE, seg(1, false, clock));
+            assert.ok(held.stats(GONE), 'GONE is held again');
+            let reached, release;
+            const atQuery = new Promise((res) => { reached = res; });
+            const gate = new Promise((res) => { release = res; });
+            db.all = async (sql, ...a) => {
+                if (!/FROM streams s JOIN users u/.test(sql)) return realAll(sql, ...a);
+                reached();
+                await gate;
+                if (fails) throw new Error('the database is down');
+                return realAll(sql, ...a);
+            };
+            const warn = console.warn; console.warn = () => {};
+            try {
+                const pending = get(ADMIN);
+                await atQuery;
+                held.drop(GONE);
+                release();
+                r = await pending;
+            } finally { db.all = realAll; console.warn = warn; }
+            assert.strictEqual(r.status, 200);
+            assert.strictEqual(r.json.names_read, !fails, 'the lookup reads as it went');
+            assert.deepStrictEqual(r.json.streams.map((s) => s.stream_id), [sid],
+                `a stream dropped while the names were read is not on the page (lookup ${fails ? 'failed' : 'answered'})`);
+            assert.deepStrictEqual(r.json.streams[0].stats, held.stats(sid));
+        }
+
+        // ── The name lookup fails: the page says so, and the numbers are still there ──
         db.all = async (sql, ...a) => { if (/FROM streams s JOIN users u/.test(sql)) throw new Error('the database is down'); return realAll(sql, ...a); };
         const warn = console.warn; console.warn = () => {};
         try { r = await get(ADMIN); } finally { db.all = realAll; console.warn = warn; }
