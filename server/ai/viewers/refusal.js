@@ -48,8 +48,11 @@ function createRefusalBackoff({ now = () => Date.now(), baseMs = REFUSAL_BASE_MS
             let wait = Math.min(max, base * 2 ** (streak - 1));
             const retryAfter = hint && typeof hint === 'object' ? Number(hint.retryAfterMs) : NaN;
             if (retryAfter > 0) wait = Math.min(max, Math.max(wait, retryAfter));   // NaN is ignored; a huge one is the cap
-            until = Math.max(until, clock() + wait);         // never shorten a wait already set (a longer hint stands)
-            return remainingMs();
+            // One reading of the clock: the wait is answered as of this refusal (with Date.now() standing in for a
+            // broken clock, a second reading could fall a millisecond later and answer less than the wait just set).
+            const at = clock();
+            until = Math.max(until, at + wait);         // never shorten a wait already set (a longer hint stands)
+            return Math.max(0, until - at);
         },
         /** The run with `ticket` was taken by AI. → false when a run admitted after it was refused (the wait stays). */
         succeeded(ticket) {

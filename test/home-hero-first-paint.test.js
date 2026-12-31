@@ -27,7 +27,9 @@ const readBoard = `(() => {
 // The board the server draws is the board the browser draws over it: the same cells in the same places, with the same
 // labels and week pills. The server drew an older three-row board (#1675) after the browser moved to the "Right now" +
 // grid dashboard (#1619), so every home load redrew the board in another shape and grew it by about 100 px.
-async function compareBoards(browser, base) {
+// `ready` runs before each load: the server has its quiet panel's facts at hand, as a warm server does (a read that
+// misses the page's wait draws the panel without them, and the browser adds them: that path is not the one compared).
+async function compareBoards(browser, base, ready) {
     for (const [width, theme] of [[390, 'paper'], [1280, 'vibe']]) {
         const boards = [];
         // The first load keeps the server's board (the hero answer and the live pulse are still on their way); the
@@ -38,6 +40,7 @@ async function compareBoards(browser, base) {
             try {
                 await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `try { localStorage.setItem('ov_theme', JSON.stringify({ id: '${theme}' })); } catch {}
                     if (${hold}) { const send = window.fetch; window.fetch = (input, init) => /\\/api\\/home\\/(hero|stats-live)/.test(String(input && input.url || input)) ? new Promise(() => {}) : send(input, init); }` });
+                await ready();
                 await page.goto(base + '/');
                 await page.settle({ quietMs: 800, maxMs: 15000 });
                 boards.push(await h.eventually(async () => {
@@ -320,7 +323,22 @@ async function run() {
                 pages._clearCache();
             }
         }
-        if (browser) await compareBoards(browser, server.base);
+        if (browser) {
+            // The two boards are drawn from data that holds still. The counts above changed under caches that keep an
+            // answer 15 to 30 s (the home stats, the hero build, the Chat reads); on a slow machine one of them ran out
+            // between the two loads, and the server's board showed the earlier Message count beside the browser's later
+            // one. The board's data is fixed here, the kept hero build is dropped, and it is built again from that data.
+            const quietNow = require('../server/home/quiet-now');
+            const frozen = { ...await originalStats(), chatMessages: 103, weeklyActive: 12, prevWeeklyActive: 9 };
+            db.getHomeStats = async () => frozen;
+            chat.readStats = async ({ since, until }) => ({ messages: 103, chatters: until != null ? 9 : since != null ? 12 : 0 });
+            reads._reset();
+            quietNow._reset();
+            require('../server/seo/pages')._clearCache();
+            await require('../server/home/routes')._resetCaches();
+            await getHero();
+            await compareBoards(browser, server.base, () => quietNow.current());
+        }
         console.log(`home-hero-first-paint: dated copy, fresh clock, withdrawals and independently verified Chat windows in HTML, hero and pulse${browser ?'; the server-drawn stat board is the browser board at 390 and 1280 px' : ''}`);
     } finally {
         await browser?.close().catch(() => {});
