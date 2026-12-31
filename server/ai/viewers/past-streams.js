@@ -162,7 +162,8 @@ async function freshPublicRecordings(streamIds) {
  * recorded, a non-public default with no recording, a stream that is gone or not this channel's, or Media answering
  * that it lists no public recording. `unknown` is everything not proven either way (Media down or slow, a partial page,
  * a failed local read, or a recording a local-only check cannot settle): it never reaches a prompt, and a memory built
- * on it is kept, never cleared.
+ * on it is kept, never cleared. When the database itself could not be read, the answer also says `failed: true`
+ * (every stream unknown), so a caller can tell a failed read from a local check that cannot settle a recording.
  */
 async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = null, localOnly = false } = {}) {
     const out = emptyAssessment();
@@ -192,7 +193,7 @@ async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = n
             LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
             LEFT JOIN rundown_visibility v ON v.stream_id = s.id
             WHERE s.user_id = ? AND s.id IN (${marks})`, [uid, ...ids]);
-        if (!Array.isArray(rows)) { for (const id of ids) out.unknown.add(id); return out; }
+        if (!Array.isArray(rows)) { for (const id of ids) out.unknown.add(id); out.failed = true; return out; }
         const found = new Set();
         const toVerify = [];
         for (const row of rows) {
@@ -235,6 +236,7 @@ async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = n
     } catch {
         const failed = emptyAssessment();
         for (const id of ids) failed.unknown.add(id);
+        failed.failed = true;
         return failed;
     }
 }

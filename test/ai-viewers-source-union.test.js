@@ -156,6 +156,73 @@ const assert = require('assert');
         assert.strictEqual(lineBrain.memory, 'Line, fresh.');
         assert.ok(!lineBrain.past_stream_ids.includes(sid(20)), 'the new memory does not cite the deleted stream');
         assert.strictEqual((await brainOf(lineQuiet.id)).memory, '', 'the quiet memory is cleared');
+
+        // 6. shared-withdrawal::cap-edge. The check that sees a deletion made while Media answers must not depend on
+        // how many sources a quiet bot cites: none, 11 and 12 (asked with Media after the active bot, the shared stream
+        // left out of that second ask) and 13 (local check only). Every memory citing the stream is cleared, none sent.
+        const undelete = (id) => raw.prepare('DELETE FROM rundown_deleted WHERE stream_id = ?').run(id);
+        await undelete(sid(1));
+        for (const count of [0, 11, 12, 13]) {
+            const edgeActive = await makeBot(`edge_active_${count}`, `Edge active ${count}.`, [sid(1)]);
+            const edgeQuiet = count ? await makeBot(`edge_quiet_${count}`, `Edge quiet ${count}.`, [sid(1), ...range(3, count + 1)]) : null;
+            if (edgeQuiet) assert.strictEqual((await brainOf(edgeQuiet.id)).past_stream_ids.length, count);
+            const roster = edgeQuiet ? [edgeQuiet, edgeActive] : [edgeActive];
+            reply = { memories: [], channel_memory: '' };
+            // 6a. No deletion: the active memory is kept and sent, the quiet one kept.
+            sent = null;
+            await run(roster, [edgeActive]);
+            assert.ok(personaOf(edgeActive.username).memory.includes(`Edge active ${count}.`), `quiet ${count}, no deletion: the active memory is sent`);
+            assert.strictEqual((await brainOf(edgeActive.id)).memory, `Edge active ${count}.`);
+            if (edgeQuiet) assert.strictEqual((await brainOf(edgeQuiet.id)).memory, `Edge quiet ${count}.`, `quiet ${count}, no deletion: kept`);
+            // 6b. The shared stream is deleted during Media's "public" answer for it.
+            duringMedia = async (id) => { if (id === sid(1)) { duringMedia = null; await deleteStream(sid(1)); } };
+            sent = null;
+            await run(roster, [edgeActive]);
+            duringMedia = null;
+            assert.ok(sent, `quiet ${count}: the fold still runs`);
+            assert.ok(!personaOf(edgeActive.username).memory.includes(`Edge active ${count}.`), `quiet ${count}: the active memory is not sent`);
+            assert.strictEqual((await brainOf(edgeActive.id)).memory, '', `quiet ${count}: the active memory is cleared`);
+            assert.deepStrictEqual((await brainOf(edgeActive.id)).past_stream_ids, []);
+            if (edgeQuiet) assert.strictEqual((await brainOf(edgeQuiet.id)).memory, '', `quiet ${count}: the quiet memory is cleared`);
+            await undelete(sid(1));
+        }
+
+        // 7. A stream in this fold's past-stream line that no memory cites, deleted while Media answers for a cited one:
+        // the last local read covers the line too, so it leaves the line and the new memory's sources.
+        const digestActive = await makeBot('digest_active', 'Digest active memory.', [sid(1)]);
+        duringMedia = async (id) => { if (id === sid(1)) { duringMedia = null; await deleteStream(sid(19)); } };
+        reply = { memories: [{ bot: 'digest_active', memory: 'Digest, fresh.' }], channel_memory: '' };
+        sent = null;
+        await run([digestActive], [digestActive]);
+        duringMedia = null;
+        const digestPersona = personaOf('digest_active').memory;
+        assert.ok(digestPersona.includes('Digest active memory.'), 'the memory citing a standing stream is sent');
+        assert.ok(!digestPersona.includes('"Stream 19"'), 'the stream deleted during the check is not in the line');
+        assert.ok(digestPersona.includes('"Stream 18"'), 'the others still are');
+        assert.ok(!(await brainOf(digestActive.id)).past_stream_ids.includes(sid(19)), 'the new memory does not cite it');
+        await undelete(sid(19));
+
+        // 8. When that last local read fails, nothing proves the sources still stand after Media answered: the memory
+        // is kept but not sent, and the past-stream line is left out.
+        const ps = require('../server/ai/viewers/past-streams');
+        const origStatus = ps.sourceStatus;
+        const failActive = await makeBot('fail_active', 'Fail active memory.', [sid(1)]);
+        ps.sourceStatus = async (userId, ids, opts = {}) => (opts.localOnly
+            ? { eligible: new Set(), withdrawn: new Set(), unknown: new Set(ids), failed: true }
+            : origStatus(userId, ids, opts));
+        reply = { memories: [], channel_memory: '' };
+        sent = null;
+        try { await run([failActive], [failActive]); } finally { ps.sourceStatus = origStatus; }
+        assert.strictEqual(sent, null, 'the only memory is unsettled, so nothing is sent');
+        assert.strictEqual((await brainOf(failActive.id)).memory, 'Fail active memory.', 'and it is kept');
+        const freshTalker = await makeBot('fail_fresh', '', []);
+        ps.sourceStatus = async (userId, ids, opts = {}) => (opts.localOnly
+            ? { eligible: new Set(), withdrawn: new Set(), unknown: new Set(ids), failed: true }
+            : origStatus(userId, ids, opts));
+        sent = null;
+        try { await run([failActive, freshTalker], [failActive, freshTalker]); } finally { ps.sourceStatus = origStatus; }
+        assert.ok(sent && !personaOf('fail_active'), 'the unsettled memory is left out');
+        assert.ok(!personaOf('fail_fresh').memory.includes('Real past streams'), 'the past-stream line is left out too');
     } finally {
         media.listVods = origList;
         aiRun.viewerRun = origRun;

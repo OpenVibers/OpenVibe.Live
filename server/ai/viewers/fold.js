@@ -109,20 +109,34 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     const none = () => ({ eligible: new Set(), withdrawn: new Set(), unknown: new Set() });
     let first = none();
     let later = none();
-    let local = none();
     if (firstIds.size) first = await pastStreams.sourceStatus(worker.userId, [...firstIds]);
     const laterList = [...laterIds].filter((id) => !firstIds.has(id));
     if (laterList.length) later = await pastStreams.sourceStatus(worker.userId, laterList);
-    if (localIds.size) local = await pastStreams.sourceStatus(worker.userId, [...localIds], { localOnly: true });
+    // Each Media check reads the database before it waits for Media, so a stream deleted, hidden or made private while
+    // Media was answering "public" is not in its answer. One last local read, after every Media answer, covers every
+    // source any memory cites and every stream in this fold's past-stream line (the over-cap memories' own check is
+    // this read too). Whatever it finds withdrawn is withdrawn for every memory, before any prompt is built.
+    const finalIds = uniqueIds([...firstIds], [...laterIds], [...localIds], currentIds);
+    const local = finalIds.length
+        ? await pastStreams.sourceStatus(worker.userId, finalIds, { localOnly: true })
+        : none();
     if (!await allowed()) return null;
-    // One answer per source across the three checks. A withdrawal any of them confirmed wins over an earlier
-    // "public": the checks run one after another, so a stream deleted while Media was answering is seen only by a
-    // later local read, and every memory citing it is cleared, not only the one that read saw it for.
+    // One answer per source across the checks. A withdrawal any of them confirmed wins over an earlier "public", and
+    // every memory citing it is cleared, not only the one that check was for.
     const withdrawn = new Set([...first.withdrawn, ...later.withdrawn, ...local.withdrawn]);
-    const settled = (key) => new Set([...first[key], ...later[key]].filter((id) => !withdrawn.has(id)));
+    // When that last read failed, nothing proves a source still stands after Media answered: every source not
+    // withdrawn is unknown (its memory is kept but not sent), and the past-stream line is left out of this fold.
+    const recheckFailed = Boolean(local.failed);
+    const settled = (key) => {
+        const ids = recheckFailed ? (key === 'unknown' ? finalIds : []) : [...first[key], ...later[key]];
+        return new Set(ids.filter((id) => !withdrawn.has(id)));
+    };
     const status = { eligible: settled('eligible'), withdrawn, unknown: settled('unknown') };
-    // The past-stream line was read before these checks: a stream withdrawn since leaves it (and the new sources).
-    if (pastRows.some((r) => withdrawn.has(Number(r && r.id)))) {
+    if (recheckFailed) {
+        past = '';
+        currentIds = [];
+    } else if (pastRows.some((r) => withdrawn.has(Number(r && r.id)))) {
+        // The past-stream line was read before these checks: a stream withdrawn since leaves it (and the new sources).
         const shown = pastRows.filter((r) => !withdrawn.has(Number(r && r.id)));
         past = pastStreams.formatDigest(shown);
         currentIds = idsOf(shown);
