@@ -6,7 +6,10 @@
  *   - while Media is silent, the list and the streamer's own private report answer within the budget, show no report
  *     that was not checked, and a cut list is kept by no shared cache; two lists at once ask Media once;
  *   - Media's late answer is not used for the answer already sent, and the next reader gets the whole list;
- *   - a budget-cut row counts against `complete` only when it could have been among the first `limit`.
+ *   - a budget-cut row counts against `complete` only when it could have been among the first `limit`;
+ *   - a row Media failed on (503, or no list) or whose audience could not be read is left out and also makes the list
+ *     not whole; a deleted stream is a known no;
+ *   - a negative `limit` and a failed read answer instead of leaving the request open.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/recap-lists-media-budget.test.js
  */
@@ -135,6 +138,48 @@ const db = require('../server/db/database');
         assert.deepStrictEqual(ids(await recap.everyoneOnly([row(haleOpen), row(open[2])], 2, { budgetMs: 200 })), [open[2]], 'everyoneOnly keeps its answer');
         silent.delete(83);
         for (const resolve of waiting.splice(0)) resolve({ vods: [], total: 0 });
+
+        // Media fails at once (503) or answers something that is not a list: the rows are left out as when it is silent,
+        // and the shorter list is not a whole one either: no shared cache keeps an empty channel list for a minute.
+        const answering = media.listVods;
+        for (const [what, fake] of [
+            ['503', async (q = {}) => { if (q.include_private) { const e = new Error('Media 503'); e.status = 503; throw e; } return { vods: [] }; }],
+            ['not a list', async (q = {}) => (q.include_private ? { error: 'busy' } : { vods: [] })],
+        ]) {
+            hidden._reset(); media.listVods = fake;
+            list = await get('/api/recap/channel/gale');
+            assert.strictEqual(list.status, 200);
+            assert.deepStrictEqual(list.body.recaps, [], `Media ${what}: no report that was not checked`);
+            assert.strictEqual(list.cache, 'private, no-store', `Media ${what}: the cut list is kept by no shared cache`);
+            got = await recap.everyoneOnlyWithin([row(open[2])], 2);
+            assert.deepStrictEqual(got.rows, []);
+            assert.strictEqual(got.complete, false, `Media ${what}: the list says it is not whole, with no budget too`);
+        }
+        media.listVods = answering; hidden._reset();
+        // A failed read of Live's own audience row (effective() fails closed to Only me) is not known either.
+        const effective = visibility.effective;
+        visibility.effective = async (id) => (Number(id) === open[2] ? { audience: 'private', members: [], following_vod: false, vod: 'private', member_count: 0 } : effective(id));
+        got = await recap.everyoneOnlyWithin([row(open[2]), row(open[1])], 2);
+        assert.deepStrictEqual(ids(got.rows), [open[1]], 'the row whose audience could not be read is left out');
+        assert.strictEqual(got.complete, false, 'and the list is not whole');
+        visibility.effective = effective;
+        // A report whose stream row is gone is a known no: the list stays whole.
+        got = await recap.everyoneOnlyWithin([row(987654), row(open[2])], 2);
+        assert.deepStrictEqual(ids(got.rows), [open[2]]);
+        assert.strictEqual(got.complete, true, 'a deleted stream is not "not known"');
+        assert.strictEqual(await recap.shownToEveryone(987654, { exact: true }), false);
+
+        // A negative limit reached the database as LIMIT -8: the request was never answered (Express 4 drops a rejected
+        // handler). It is read as 1 now; a failed read answers 500, not silence.
+        list = await get('/api/recap/channel/gale?limit=-5');
+        assert.strictEqual(list.status, 200);
+        assert.deepStrictEqual(ids(list.body.recaps), [open[2]], 'limit -5 is limit 1');
+        const listRecaps = recap.listRecaps;
+        recap.listRecaps = async () => { throw new Error('database down'); };
+        list = await get('/api/recap/channel/gale');
+        recap.listRecaps = listRecaps;
+        assert.strictEqual(list.status, 500, 'a failed read answers');
+        assert.strictEqual(list.cache, 'private, no-store');
     } finally { server.close(); }
 
     say('recap lists: a silent Media costs the channel list and "more" their unchecked rows, not the answer, and a cut list is not cached');

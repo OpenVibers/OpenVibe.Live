@@ -473,15 +473,25 @@ async function ensureRecap(streamId) { return await getRecap(streamId) || await 
  * (2026-12-23 review of 6f340e3e: a resume between two reads let the new public part approve an Only me report).
  */
 async function shownToEveryone(streamId, { exact = false } = {}) {
+    return (await everyoneAnswer(streamId, { exact })) === true;
+}
+/** shownToEveryone's answer as true, false, or null when it could not be known (Media failed or answered something else,
+ *  a read of the parts or of the audience failed): a list cut by such a row is not a whole list (everyoneOnlyWithin). */
+async function everyoneAnswer(streamId, { exact = false } = {}) {
     try {
-        const { chain, complete: allParts } = await broadcastChain(streamId);
-        if (!allParts || !chain.length) return false;
+        const { stream, chain, complete: allParts } = await broadcastChain(streamId);
+        if (!stream) return false;
+        if (!allParts || !chain.length) return null;
         const terminal = Number(chain[chain.length - 1].id);
         if (exact && terminal !== Number(streamId)) return false;
         const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
-        if (!complete || chain.some((s) => hidden.has(Number(s.id)))) return false;
-        return (await require('../rundown/visibility').effective(terminal)).audience === 'public';
-    } catch { return false; }
+        if (!complete) return null;
+        if (chain.some((s) => hidden.has(Number(s.id)))) return false;
+        const eff = await require('../rundown/visibility').effective(terminal);
+        if (eff.audience === 'public') return true;
+        // effective() answers Only me without `own` when one of its reads failed (fails closed): not known, so null.
+        return eff.own == null ? null : false;
+    } catch { return null; }
 }
 
 /**
@@ -509,8 +519,9 @@ async function notStricterAtMedia(streamId, audience) {
 async function everyoneOnly(rows, limit, { budgetMs = 0 } = {}) {
     return (await everyoneOnlyWithin(rows, limit, { budgetMs })).rows;
 }
-/** everyoneOnly, and whether the answer is the whole one: `complete` is false when a row the budget cut off could have
- *  been among the first `limit` (such a list must not be kept in a shared cache: the next reader may get the rest). */
+/** everyoneOnly, and whether the answer is the whole one: `complete` is false when a row the budget cut off, or one that
+ *  could not be checked (Media failed), could have been among the first `limit` (such a list must not be kept in a
+ *  shared cache: the next reader may get the rest). */
 async function everyoneOnlyWithin(rows, limit, { budgetMs = 0 } = {}) {
     const list = Array.isArray(rows) ? rows : [];
     const LATE = Symbol('late');
@@ -518,13 +529,13 @@ async function everyoneOnlyWithin(rows, limit, { budgetMs = 0 } = {}) {
     const late = budgetMs > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, LATE); }) : null;
     try {
         const shown = await Promise.all(list.map((r) => {
-            const ask = shownToEveryone(r.stream_id, { exact: true });
+            const ask = everyoneAnswer(r.stream_id, { exact: true });
             return late ? Promise.race([ask, late]) : ask;
         }));
         const out = [];
         let complete = true;
         for (let i = 0; i < list.length && out.length < limit; i++) {
-            if (shown[i] === LATE) complete = false;
+            if (shown[i] === LATE || shown[i] === null) complete = false;
             else if (shown[i] === true) out.push(list[i]);
         }
         return { rows: out, complete };

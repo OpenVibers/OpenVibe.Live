@@ -301,6 +301,14 @@ const LIST_BUDGET_MS = 900;
 router.get('/channel/by-subject/:subject_id', optionalAuth, channelRecap);
 router.get('/channel/:username', optionalAuth, channelRecap);
 async function channelRecap(req, res) {
+    // Express 4 does not answer a rejected handler: a failed read must answer here, not leave the request open.
+    try { return await channelRecapNow(req, res); } catch (err) {
+        console.error('[Recap] channel list:', err.message);
+        res.set('Cache-Control', 'private, no-store');
+        return res.status(500).json({ error: 'Failed to load the reports' });
+    }
+}
+async function channelRecapNow(req, res) {
     const subject = req.params.subject_id;
     const strict = Boolean(subject) || process.env.LIVE_NETWORK_HANDLES === '1';
     if (strict) res.set('Cache-Control', 'private, no-store');
@@ -309,7 +317,8 @@ async function channelRecap(req, res) {
     const reader = await readerOf(req);
     // A list shows the streamer all of their reports, anybody else only what strangers may see (recap.shownToEveryone).
     const own = reader.userId != null && reader.userId === Number(user.id);
-    const limit = Math.min(12, parseInt(req.query.limit || '6', 10) || 6);
+    // 1 to 12: a negative limit reached the database as LIMIT -8 and the request was never answered.
+    const limit = Math.max(1, Math.min(12, parseInt(req.query.limit || '6', 10) || 6));
     // Each report a stranger sees is checked with OpenVibe.Media (up to 5 s a page): a report not answered within
     // LIST_BUDGET_MS is left out this time, and the shorter list is kept by no shared cache.
     const { rows: shown, complete } = own ? { rows: await recap.listRecaps(user.id, limit), complete: true }
