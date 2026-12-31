@@ -36,6 +36,8 @@
 .agent-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .agent-actions .btn { flex: 1 1 auto; }
 .agent-actions .btn[hidden] { display: none; }
+#agent-plays-wipe { min-width: 44px; min-height: 44px; background: var(--bg-card); color: var(--danger-text, var(--text-primary)); border: 1px solid currentColor; }
+#agent-plays-state { color: var(--text-primary); }
 .agent-hint { margin: 0; color: var(--text-muted); font-size: 0.8rem; overflow-wrap: anywhere; }
 .agent-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary); }
 .agent-confirm[hidden] { display: none; }
