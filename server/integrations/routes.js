@@ -393,6 +393,92 @@ router.post('/integration/login', requireAuth, async (req, res) => {
     }
 });
 
+// ── One login, many slots (plan-restream-accounts A2 part 3) ─────────────
+// The sheet lists the RobotStreamer accounts this person already signed in with on another of their
+// slots, and one tap copies that sign-in to this slot here on the server: the token never reaches the
+// page and nothing is asked of RobotStreamer (the robot list then loads as usual, from the cache).
+const rsAccountKey = (row) => (row?.owner_id ? `id:${row.owner_id}`
+    : row?.owner_name ? `name:${String(row.owner_name).toLowerCase()}` : '');
+
+router.get('/accounts', requireAuth, async (req, res) => {
+    try {
+        const slotId = await requireSlotId(req, res);
+        if (slotId === false) return;
+        const rows = await db.listRobotStreamerSignInsByUserId(req.user.id);
+        const own = rsAccountKey(rows.find(r => r.managed_stream_id === slotId));
+        const seen = new Set(own ? [own] : []);
+        const accounts = [];
+        for (const row of rows) {
+            const account = rsAccountKey(row);
+            if (!account || seen.has(account) || row.managed_stream_id === slotId) continue;
+            seen.add(account);
+            accounts.push({
+                account, owner_name: row.owner_name || '',
+                from_managed_stream_id: row.managed_stream_id, from_slot_title: row.slot_title || '',
+            });
+        }
+        res.set('Cache-Control', 'private, no-store').json({ accounts: accounts.slice(0, 20) });
+    } catch {
+        res.set('Cache-Control', 'private, no-store').status(500).json({ error: 'Could not load your RobotStreamer accounts' });
+    }
+});
+
+router.post('/integration/reuse', requireAuth, async (req, res) => {
+    try {
+        const slotId = await requireSlotId(req, res);
+        if (slotId === false) return;
+        const userId = req.user.id;
+        const fromId = Number(req.body?.from_managed_stream_id);
+        const account = typeof req.body?.account === 'string' ? req.body.account : '';
+        if (!Number.isSafeInteger(fromId) || fromId <= 0 || fromId === slotId || !account) {
+            return res.status(400).json({ error: 'Choose an account from another of your slots' });
+        }
+        const ownSlot = async (id) => (await db.getManagedStreamById(id))?.user_id === userId;
+        if (!await ownSlot(fromId)) return res.status(403).json({ error: 'Not your stream slot' });
+        await withSlotRequest(userId, slotId, 'write', async (op) => {
+            const result = await op.run(async () => {
+                // Read both again right before the write: either slot may have gone, or the other
+                // slot may have signed in to another account since the sheet listed it.
+                if (!await ownSlot(slotId) || !await ownSlot(fromId)) {
+                    throw Object.assign(new Error('Not your stream slot'), { status: 403 });
+                }
+                const source = await db.getRobotStreamerIntegrationBySlot(userId, fromId);
+                if (!source?.token) throw Object.assign(new Error('That slot is no longer signed in to RobotStreamer'), { status: 404 });
+                if (rsAccountKey(source) !== account) {
+                    throw Object.assign(new Error('That slot now uses another RobotStreamer account. Reload and try again.'), { status: 409 });
+                }
+                const current = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
+                op.check();
+                const sameAccount = robotStreamerService.isSameAccount(current, { user_id: source.owner_id, user_name: source.owner_name });
+                const updates = { token: source.token, owner_id: source.owner_id, owner_name: source.owner_name };
+                if (!sameAccount) {
+                    Object.assign(updates, {
+                        robot_id: '', stream_name: '', chat_url: '', control_url: '', rtc_sfu_url: '', last_validated_at: null,
+                    });
+                }
+                const changed = !current || Object.entries(updates).some(([field, value]) => String(current[field] ?? '') !== String(value ?? ''));
+                const row = changed ? await db.upsertRobotStreamerIntegration(userId, updates, slotId) : current;
+                const bindingChanged = String(current?.robot_id || '') !== String(row?.robot_id || '')
+                    || (!sameAccount && !!current?.robot_id);
+                const saved = { row, changed, bindingChanged };
+                if (changed) robotStreamerService.clearRsViewerCount(userId, slotId);
+                if (bindingChanged) await syncActiveStreams(userId, slotId, saved);
+                return saved;
+            });
+            op.check();
+            res.set('Cache-Control', 'private, no-store').json({
+                success: true, changed: result.changed, binding_changed: result.bindingChanged,
+                user_name: result.row.owner_name || '',
+                integration: robotStreamerService.sanitizeIntegration(result.row),
+            });
+        });
+    } catch (err) {
+        if (sendStaleSettings(res, err)) return;
+        res.status([403, 404, 409].includes(err.status) ? err.status : 500)
+            .json({ error: err.status ? err.message : 'Could not use that RobotStreamer account' });
+    }
+});
+
 router.put('/integration', requireAuth, async (req, res) => {
     try {
         const slotId = await requireSlotId(req, res);
