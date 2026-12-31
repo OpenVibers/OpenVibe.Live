@@ -280,6 +280,9 @@ const inPage = [setup, rewind, stage, vertical, measure, preview, tabbed].map((f
                     const c = Object.values(f)[0], x = (c.left + c.right) / 2, y = (c.top + c.bottom) / 2;
                     if (touch) { await finger('touchStart', x, y); await finger('touchEnd'); } else { await mouse('mouseMoved', x, y); await sleep(200); await mouse('mousePressed', x, y); await mouse('mouseReleased', x, y); }
                     await h.eventually(async () => assert.ok(await p.evaluate('document.fullscreenElement === document.getElementById("video-container")'), `${L}: the full screen control fills the screen with the player`), { timeout: 3000, every: 50 });
+                    // The press shows on the button (.vc-btn:active, 0.92 of its size) until Chrome lets the tap go, up to
+                    // 0.9 s later on a loaded machine: the row is measured once nothing in it is pressed (it read 39 px).
+                    await h.eventually(async () => assert.ok(await p.evaluate('!document.querySelector("#video-container :active")'), `${L}: the press on full screen lets go`), { timeout: 3000, every: 50 });
                     await sleep(300);
                 }
                 if (state === 'stage') { await p.evaluate('window.__stage(true)'); await sleep(300); }
