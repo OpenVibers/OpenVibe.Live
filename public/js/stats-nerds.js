@@ -107,7 +107,10 @@
             try { tip = JSON.parse(chip.dataset.tip || '{}'); } catch { /* */ }
             const numEl = chip.querySelector('.hero-stat-num');
             const aiEl = chip.querySelector('.hero-stat-ai');
-            out.push({ metric, label: tip.label || metric, desc: tip.desc || tip.title || '', unit: tip.recent?.unit || (metric === 'hours' || metric === 'hoursWatched' ? 'h' : ''), now: numEl ? Number(numEl.dataset.n) : null, ai: aiEl ? Number(aiEl.dataset.ai) || 0 : 0 });
+            // data-ai-included is the part of the AI viewers the number counts (a streamer can leave theirs out); a chip
+            // drawn without it (an older page or server) counted them all.
+            const aiIncluded = aiEl && aiEl.dataset.aiIncluded != null && aiEl.dataset.aiIncluded !== '' && Number.isFinite(Number(aiEl.dataset.aiIncluded)) ? Number(aiEl.dataset.aiIncluded) : null;
+            out.push({ metric, label: tip.label || metric, desc: tip.desc || tip.title || '', unit: tip.recent?.unit || (metric === 'hours' || metric === 'hoursWatched' ? 'h' : ''), now: numEl ? Number(numEl.dataset.n) : null, ai: aiEl ? Number(aiEl.dataset.ai) || 0 : 0, aiIncluded });
         });
         return out;
     }
@@ -348,10 +351,14 @@
         if (d.kind === 'reading') {
             const unit = m.unit || '';
             const aiHist = d.ai_peak != null && Number(d.ai_peak) > 0;
+            // The current count says how many AI viewers it counts, in the home Watching title's words. The recorded
+            // samples hold every AI viewer, so with AI history the current part is said only when some are left out.
             const aiNow = Number(m.ai) > 0;
-            const aiNote = aiHist
+            const aiAll = m.aiIncluded == null || m.aiIncluded >= Number(m.ai);
+            const nowWords = aiNow ? currentAiWords(m) : '';
+            const aiNote = (aiHist
                 ? ` · total includes AI viewers (AI average ${exact(d.ai_avg, unit)}, separate AI peak ${exact(d.ai_peak, unit)})`
-                : aiNow ? ` · current count includes ${exact(m.ai, unit)} AI viewers` : '';
+                : '') + (nowWords && (!aiHist || !aiAll) ? ` · current count ${nowWords}` : '');
             note.textContent = `Sampled every 5 minutes · ${d.bucket === 'hour' ? 'hourly' : 'daily'} ${state.view === 'peak' ? 'peaks' : 'averages'}${d.coverage < 100 ? ` · ${d.coverage}% of this range has samples` : ''}${aiNote}`;
         } else {
             note.textContent = `${d.source === 'media' ? 'From OpenVibe.Media · ' : ''}days in UTC`;
@@ -360,6 +367,11 @@
         plot.hidden = state.table;
         table.hidden = !state.table;
         if (state.table) renderTable(); else drawChart();
+    }
+
+    /** The home's words for the counted AI part (app-home.js _homeAiCountWords); without them nothing is said, never a guess. */
+    function currentAiWords(m) {
+        return typeof _homeAiCountWords === 'function' ? _homeAiCountWords(m.ai, m.aiIncluded) : '';
     }
 
     function tileSpecs(d, m) {
