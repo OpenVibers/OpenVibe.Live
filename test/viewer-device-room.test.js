@@ -223,6 +223,23 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         assert.deepEqual(r.stages, ['on0', 'on1'], 'no more steps than there are');
         assert.equal(r.store.getItem('ov_room'), '2', 'kept for this visit');
     });
+    await check('C1b each step is logged by the monitor itself, not by the player (the embed\'s scripts have a size cap)', async () => {
+        const warned = [];
+        const realWarn = console.warn;
+        console.warn = (...a) => warned.push(a.join(' '));
+        try {
+            const r = rig({ drawn: weak, dropped: 6 });
+            await r.run(22);
+            assert.deepEqual(r.stages, ['on0', 'on1']);
+        } finally { console.warn = realWarn; }
+        const rooms = warned.filter((w) => w.includes('this device does not draw them'));
+        assert.deepEqual(rooms, [
+            '[Player] SFU pictures arrive but this device does not draw them — page room step (level 1)',
+            '[Player] SFU pictures arrive but this device does not draw them — page room step (level 2)',
+        ]);
+        const player = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'stream-player.js'), 'utf8');
+        assert.ok(!player.includes('this device does not draw them'), 'the player carries no copy of the line');
+    });
     await check('C2 a step that helps is the last one; five well minutes give the page back', async () => {
         const r = rig({ drawn: weak, dropped: 6 });
         await r.run(11);

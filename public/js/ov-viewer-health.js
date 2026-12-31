@@ -972,7 +972,11 @@
             } else if (did === 'undo') {
                 note('the device kept up for five minutes: the page is as it was');
             }
-            if ((did === 'step' || did === 'undo') && opts.onStage) opts.onStage('device', { action: did, level: room.level });
+            if (did === 'step' || did === 'undo') {
+                // Logged here, not in the player: stream-player.js is also the embed's, which has a size cap (channel-embed.test.js).
+                console.warn(`[Player] SFU pictures arrive but this device does not draw them — page room ${did} (level ${room.level})`);
+                if (opts.onStage) opts.onStage('device', { action: did, level: room.level });
+            }
         };
 
         const sendTelemetry = () => {
