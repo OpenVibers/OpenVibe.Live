@@ -265,9 +265,9 @@ has **What it does on your stream**:
 - **Say "NAME pressed LABEL" in chat**: a system line in your chat (not kept, not read out).
 - **Play it on your stage**: a word for the game on the stage of the robot this slot shows on OpenVibe.Bot (the slot's
   own robot, else the channel's; none, nothing): `up`, `down`, `left`, `right`, `a`, `b` or one of the game's own
-  buttons. Live sends it as Bot's `stageRelay` with the presser as an `rs` guest player, the way a relayed chat `!word`
-  goes (`server/integrations/chat-relay-service.js`), so the game's **Guests may play** decides, and a key takes one
-  step. When the stage has no such word Bot answers `handled: false` and nothing happens. The robot the slot shows is
+  buttons. Live sends it as Bot's `stageRelay` with the presser as an `rs` anon player, the way a relayed chat `!word`
+  goes (`server/integrations/chat-relay-service.js`), so the game's switch for signed-out players (`settings.guests`)
+  decides, and a key takes one step. When the stage has no such word Bot answers `handled: false` and nothing happens. The robot the slot shows is
   read again at most every 5 seconds; when two reads overlap the newer one is the answer, and an older read that ends
   later steers nothing and is not kept.
 
