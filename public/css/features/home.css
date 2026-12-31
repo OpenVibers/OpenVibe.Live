@@ -2099,6 +2099,11 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 /* As wide as the hero, not as the window: 100vw counts the scrollbar, so beside a classic one the row sat 7.5 px to the left. */
 .hero { container: hero / inline-size; }
 .hero-apps { width: 100vw; width: 100cqw; max-width: none; margin: 10px calc(50% - 50vw) 8px; margin-inline: calc(50% - 50cqw); min-height: 196px; }
+/* Shared centers the first app when it mounts. The printed scroller starts at that same center,
+   using the row's own step and the kept hero width (no viewport scrollbar in the calculation).
+   Its links still work and scroll if no script arrives. */
+.hero-apps .ov-app-row:not([data-mounted]) .ov-row-track { padding-inline-start: max(0px, calc((100cqw - var(--row-step)) / 2)); }
+.hero-apps .ov-row-description { margin-top: -2px; }
 /* openvibe-shared 4.545.0's row is 218 px before it mounts and 216 px after (its words step up 2 px): the place holds both. */
 @media (min-width: 700px) { .hero-apps { min-height: 220px; } }
 .hero-primary { display: grid; justify-items: center; gap: 12px; width: 100%; }
@@ -2128,8 +2133,9 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-methods a:hover { border-color: var(--accent-light); background: var(--bg-hover); }
 .hero-methods a:active, .hb-stream:active { box-shadow: inset 0 0 0 2px currentColor; }
 .hero .hero-golive-note { margin: 0; font-size: .8125rem; color: var(--text-secondary); }
-.hero-golive-note a { position: relative; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
-.hero-golive-note a::before { content: ''; position: absolute; inset: -12px 0; }
+/* Its lower hit slop reaches the next row's empty top padding, not an app tile. */
+.hero-golive-note a { position: relative; z-index: 1; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
+.hero-golive-note a::before { content: ''; position: absolute; inset: -13px 0; }
 .hero :is(.hero-copy-pause, .hb-stream, .hero-methods a, .hero-golive-note a):focus-visible { outline: 2px solid var(--accent-light); outline-offset: 2px; }
 @media (max-width: 640px) {
     #page-home .hero { padding-inline: 12px; }

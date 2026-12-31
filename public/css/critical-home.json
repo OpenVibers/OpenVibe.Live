@@ -138,6 +138,8 @@
   ".hero .hero-tagline",
   ".hero :is(.hero-copy-pause, .hb-stream, .hero-methods a, .hero-golive-note a):focus-visible",
   ".hero-apps",
+  ".hero-apps .ov-app-row:not([data-mounted]) .ov-row-track",
+  ".hero-apps .ov-row-description",
   ".hero-aurora::after",
   ".hero-aurora::before",
   ".hero-copy-controls",

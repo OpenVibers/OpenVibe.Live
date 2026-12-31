@@ -56,6 +56,8 @@ const SERVER_DRAWN = { 'features/home.css': [
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
     '.hero-apps',
+    // Before Shared mounts the row, its first link already rests in the middle.
+    '.hero-apps .ov-app-row:not([data-mounted]) .ov-row-track', '.hero-apps .ov-row-description',
     // Only the generated headline has it, and a run may see the authored one.
     '.hero-rotate',
     // The headline's measuring copies (app-home.js _measureHeroCopy) are there for a moment between two frames: unstyled
