@@ -69,6 +69,12 @@ function _homeFeedMount(feed, glimpse, viewerKey, tryMore = true) {
             entry.until = Date.now() + (ready ? HOME_FEED_RECENT_MS : 0);
             resolve(ready);
         };
+        const openButton = () => {
+            const button = document.createElement('button');
+            button.className = 'ovfd-glimpse-more'; button.type = 'button'; button.textContent = 'Open the feed';
+            button.addEventListener('click', openHomeFeed);
+            return button;
+        };
         const check = () => {
             if (el.querySelector('.ovfd-glimpse-more')) { finish(true); return; }
             // Shared leaves its partial page in place when a later page fails. Keep the actual
@@ -77,14 +83,29 @@ function _homeFeedMount(feed, glimpse, viewerKey, tryMore = true) {
             if (!tail) return;
             const cards = el.querySelector('.ovfd-list')?.children.length;
             if (!cards) { finish(false); return; }
-            const button = document.createElement('button');
-            button.className = 'ovfd-glimpse-more'; button.type = 'button'; button.textContent = 'Open the feed';
-            button.addEventListener('click', openHomeFeed); tail.replaceWith(button);
+            tail.replaceWith(openButton());
             finish(true);
         };
         // The pinned Shared feed owns its transport and may finish late. Its one instance only
-        // writes to this private mount. After the deadline that element can never rejoin the page.
-        timer = setTimeout(() => finish(false), tryMore ? HOME_FEED_TIMEOUT_MS : HOME_FEED_DIVERSITY_MS);
+        // writes to this private mount. After the deadline that element can never rejoin the page,
+        // except for the cards a first page already drew: those stay, with the way into the full feed.
+        const timeUp = () => {
+            const list = el.querySelector('.ovfd-list'), tail = el.querySelector('.ovfd-more');
+            const cards = list ? [...list.querySelectorAll(':scope > .ovfd-post')] : [];
+            // A look-ahead mount that runs out leaves the original glimpse in place.
+            if (!tryMore || ended || !cards.length || !tail) { finish(false); return; }
+            observer?.disconnect();
+            // Shared still holds its own list and end and will write a late page into them.
+            // Swap both for empty copies so that page lands on nodes that are off the page.
+            const kept = list.cloneNode(false), end = tail.cloneNode(false);
+            kept.append(...cards); end.append(openButton());
+            list.replaceWith(kept); tail.replaceWith(end);
+            // Shared counts its list to know when to stop: one empty stand-in per card it lent us,
+            // so a late page asks for no more pages than it would have.
+            list.append(...cards.map(() => document.createElement('span')));
+            finish(true);
+        };
+        timer = setTimeout(timeUp, tryMore ? HOME_FEED_TIMEOUT_MS : HOME_FEED_DIVERSITY_MS);
         try {
             if (typeof MutationObserver === 'function') { observer = new MutationObserver(check); observer.observe(el, { childList: true, subtree: true }); }
             const nav = window.OpenVibeNavbar;
