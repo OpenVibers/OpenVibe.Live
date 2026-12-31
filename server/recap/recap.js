@@ -760,15 +760,26 @@ async function announce(recap, tickState = null) {
         // the start of the tick): its streamer may have taken the AI's words out meanwhile ("Remove what's already
         // there", dropAiWriteup), and the AI headline must not reach chat after that. A report that is gone or cannot be
         // read now is not announced (an unread one is asked again next tick).
-        const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
-        if (!row) return false;
-        const now = JSON.parse(row.json);
-        if (!now || !now.write || !now.stream) return false;
-        // Anybody reads that chat: the headline names only people who still have an account, checked now (one
-        // erased while the audience was asked is not sent).
-        await withoutErased(now);
-        // Nor a clip that is no longer public: the headline is the one the report page serves now (withClipsNow).
-        const { write } = await withClipsNow(now);
+        // The checks below wait (the erased people, then Media's clip lists, up to CLIP_CHECK_MS a part): the stored
+        // report is read again after them, and one that changed meanwhile (the AI's words removed, a rebuild, an erase)
+        // is checked again from its new version before anything is sent (2026-12-31 review: a removal made while the
+        // clips were asked let the AI headline through). Still changing after a few tries: not sent this tick.
+        let now = null, write = null;
+        for (let attempt = 0; ; attempt++) {
+            if (attempt >= ANNOUNCE_READS) return false;
+            const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
+            if (!row) return false;
+            now = JSON.parse(row.json);
+            if (!now || !now.write || !now.stream) return false;
+            // Anybody reads that chat: the headline names only people who still have an account, checked now (one
+            // erased while the audience was asked is not sent).
+            await withoutErased(now);
+            // Nor a clip that is no longer public: the headline is the one the report page serves now (withClipsNow).
+            ({ write } = await withClipsNow(now));
+            const again = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
+            if (!again) return false;
+            if (again.json === row.json) break;
+        }
         const delivery = require('../chat/chat-delivery');
         const g = write.grade;
         const frame = { type: 'system', message: `📋 After-show report for "${now.stream.title}" is in — grade ${g}: ${write.headline}. Read it: /recap/${recap.stream.id}` };
@@ -780,6 +791,8 @@ async function announce(recap, tickState = null) {
         return taken;
     } catch (e) { console.warn('[Recap] announce:', e.message); return false; }
 }
+
+const ANNOUNCE_READS = 3;
 
 let _timer = null, _busy = false;
 async function tick() {
