@@ -3,6 +3,7 @@
 // on both ways a relayed line goes to Chat: the public log (relay-log) and the room (/messages). RobotStreamer's answer
 // comes from the robot's page data (a fake here: nothing goes to robotstreamer.com), Twitch/Kick/YouTube from the
 // message. Chat refuses fields it does not know: then the line is sent once more without it and still arrives once.
+process.env.NODE_ENV = 'test';   // run alone too, nothing here may reach an outside platform
 const assert = require('node:assert/strict');
 const { WebSocketServer } = require('ws');
 
@@ -90,6 +91,13 @@ process.on('beforeExit', () => { if (!finished) { console.log = quietLog; consol
     reset();
     const unnamed = loader(() => ({ status: 'ok', title_data: { owner_id: '42', owner_name: 'robot-owner' } }));
     assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: unnamed }), null, 'page data that names no robot');
+    reset();
+    // An offline room, as RobotStreamer answered for one on 12-31: title_data names the robot and its owner, `robots` lists
+    // only the owners on air at that moment, this robot not among them.
+    const offline = loader((id) => ({ status: true, title_data: { owner_id: '42', owner_name: 'robot-owner', robot_id: id, robot_name: 'A robot' }, robots: [{ robots: [{ robot_id: '7' }] }] }));
+    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'Robot-Owner', load: offline }), true, 'the owner of a room that is offline');
+    reset();
+    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'somebody', load: offline }), null, 'somebody else in it');
     reset();
     assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: async () => { throw new Error('down'); } }), null, 'an error');
 

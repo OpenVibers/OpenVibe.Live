@@ -3,6 +3,7 @@
 // control addresses. The log listener hears every robot, so one chatter typing code-shaped lines at thirty robots
 // must not empty it: owner lookups take at most five calls a minute across all robots, and the streamer's own page
 // load still goes out. A fake RobotStreamer on 127.0.0.1 answers; nothing goes to robotstreamer.com.
+process.env.NODE_ENV = 'test';   // RS_API_TEST_ORIGIN counts only then: run alone, this file asked the real RobotStreamer
 const assert = require('node:assert/strict');
 const http = require('http');
 
