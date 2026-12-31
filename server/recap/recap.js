@@ -775,7 +775,11 @@ async function announce(recap, tickState = null) {
             // erased while the audience was asked is not sent).
             await withoutErased(now);
             // Nor a clip that is no longer public: the headline is the one the report page serves now (withClipsNow).
-            ({ write } = await withClipsNow(now));
+            // Media could not say which clips are public (an error, silence, a part not read): a headline that names one
+            // of its clips is not sent reworded as if all were gone, since chat is told once; the next tick asks again.
+            const shown = await clipsNowAnswer(now);
+            if (shown == null && withoutGoneClips(now, []).write.headline !== now.write.headline) return false;
+            ({ write } = withoutGoneClips(now, shown || []));
             const again = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
             if (!again) return false;
             if (again.json === row.json) break;

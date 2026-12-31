@@ -323,6 +323,49 @@ async function check(name, fn) {
         } finally { [hidden.forUser, vis.effective, delivery.event] = saved; }
     });
 
+    await check('clips-unknown: Media failing on the clip list leaves the announcement for the next tick, not a reworded headline sent once', async () => {
+        const ch = await db.getChannelByUserId(3);
+        const hidden = require('../server/media-proxy/hidden-streams'), vis = require('../server/rundown/visibility'), delivery = require('../server/chat/chat-delivery');
+        const saved = [hidden.forUser, vis.effective, delivery.event];
+        hidden.forUser = async () => ({ hidden: new Set(), audiences: new Map(), complete: true });
+        vis.effective = async () => ({ audience: 'public', vod: 'public' });
+        const sent = [];
+        delivery.event = async (_to, frame) => { sent.push(frame.message); return { ok: true }; };
+        const stored = async (title, ai) => {
+            const sid = Number((await db.createStream({ user_id: 3, channel_id: ch.id, title, protocol: 'rtmp' })).lastInsertRowid);
+            await raw.prepare("UPDATE streams SET started_at = to_char((now() AT TIME ZONE 'UTC') - interval '1 hour', 'YYYY-MM-DD HH24:MI:SS') WHERE id = ?").run(sid);
+            await db.endStream(sid);
+            const j = report(sid, 3, 'alice', { ai });
+            j.stream.title = title;
+            j.clips = [{ id: 9000 + sid, title: 'Big Win' }];
+            if (ai) j.write = { ...AI_WRITE, headline: 'Big Win stole the show' };
+            await raw.prepare('INSERT INTO stream_recaps (stream_id, user_id, json, ai) VALUES (?, ?, ?, ?)').run(sid, 3, JSON.stringify(j), ai ? 1 : 0);
+            listed = [{ id: 9000 + sid, title: 'Big Win', visibility: 'public' }];
+            return j;
+        };
+        const told = async (sid) => (await raw.prepare('SELECT announced_at FROM stream_recaps WHERE stream_id = ?').get(sid)).announced_at;
+        try {
+            // An AI headline naming a clip Media still lists as public, while Media answers the clip list with an error.
+            const j = await stored('Clip night', true);
+            mediaDown = true;
+            assert.strictEqual(await recap.announce(j), false, 'not announced while Media cannot say which clips are public');
+            assert.deepStrictEqual(sent, [], `nothing reaches chat: ${sent[0]}`);
+            assert.strictEqual(await told(j.stream.id), null, 'not marked told: the next tick tries again');
+            // Media answers again: the headline as written, once.
+            mediaDown = false;
+            assert.strictEqual(await recap.announce(j), true);
+            assert.deepStrictEqual(sent, [`📋 After-show report for "Clip night" is in — grade A: Big Win stole the show. Read it: /recap/${j.stream.id}`]);
+
+            // A stats headline names no clip: Media failing does not hold it up.
+            sent.length = 0;
+            const t = await stored('Stats night', false);
+            mediaDown = true;
+            assert.strictEqual(await recap.announce(t), true, 'a headline that names no clip is announced');
+            assert.strictEqual(sent.length, 1);
+            assert.ok(sent[0].includes(`alice went 30m on "Stream ${t.stream.id}"`), sent[0]);
+        } finally { [hidden.forUser, vis.effective, delivery.event] = saved; mediaDown = false; }
+    });
+
     server.close();
     quiet(failures ? `\n${failures} failed` : '\nAll passed');
     process.exit(failures ? 1 : 0);
