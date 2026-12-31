@@ -1104,8 +1104,10 @@ router.get('/discover', optionalAuth, async (req, res) => {
             const fresh = all.filter(c => Date.parse(String(c.created_at || '').replace(' ', 'T') + 'Z') >= weekAgo);
             clips = (fresh.length >= 4 ? fresh : all).slice(0, 8).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), username: c.streamer_username || c.channel_username || c.username || null, display_name: c.streamer_display_name || c.channel_display_name || c.display_name || null, created_at: c.created_at, fresh: fresh.length >= 4 }));
         } catch { clips = []; }
-        let recaps = [];
-        try { recaps = await require('../recap/recap').listRecentRecaps(6, exclude); } catch { recaps = []; }
+        // Each report is checked with OpenVibe.Media (recap.shownToEveryone, up to 5 s a page), so it gets the budget the
+        // digest's report links have: one not answered by then is left out this time, and that shorter list is not kept.
+        let recaps = [], recapsCut = false;
+        try { recaps = await require('../recap/recap').listRecentRecaps(6, exclude, { budgetMs: 900, onLate: () => { recapsCut = true; } }); } catch { recaps = []; }
         let star = null;
         try {
             const starJob = require('./star-job');
@@ -1141,8 +1143,8 @@ router.get('/discover', optionalAuth, async (req, res) => {
                 .sort((a, b) => b.score - a.score).slice(0, 8);
         } catch { similar = []; }
         const data = { channel: me ? { username: me.username, display_name: me.display_name || me.username } : null, live, clips, recaps, star, similar };
-        _discoverCache.set(uname, { at: Date.now(), data });
-        res.set('Cache-Control', 'public, max-age=30');
+        if (!recapsCut) _discoverCache.set(uname, { at: Date.now(), data });
+        res.set('Cache-Control', recapsCut ? 'no-store' : 'public, max-age=30');
         res.json(data);
     } catch (err) {
         console.error('[Home] discover error:', err.message);
