@@ -372,6 +372,13 @@ function forgetPerson(r, { userId, username = null, handles = [], madeAt = null 
 }
 
 // ── The write-up ─────────────────────────────────────────────
+/** The template's "moment" line: the first clip shown, else chat's busiest five minutes, else nothing. */
+function templateMoment(clips, chat) {
+    const c = Array.isArray(clips) ? clips[0] : null;
+    const busiest = Number(chat && chat.busiest_n) || 0;
+    return c ? `Clip: ${c.title}` : (busiest >= 10 ? `Chat hit ${busiest} lines in five minutes.` : '');
+}
+
 function templateWriteup(g) {
     const s = g.stream, name = g.streamer.display_name;
     const bits = [];
@@ -382,7 +389,7 @@ function templateWriteup(g) {
     return {
         headline: `${name} went ${fmtDur(s.duration_seconds)} on "${String(s.title).slice(0, 40)}"`,
         summary: bits.join(' ').slice(0, 420),
-        moment: g.clips[0] ? `Clip: ${g.clips[0].title}` : (g.chat.busiest_n >= 10 ? `Chat hit ${g.chat.busiest_n} lines in five minutes.` : ''),
+        moment: templateMoment(g.clips, g.chat),
         tags: [s.category || 'stream', g.chat.messages >= 100 ? 'chatty' : 'chill', g.takes.length ? 'on the Rundown' : 'good vibes'],
         grade,
     };
@@ -391,10 +398,13 @@ function templateWriteup(g) {
 async function aiWriteup(g) {
     let llm = null; try { llm = require('../ai/llm'); } catch { return null; }
     if (!llm || !await llm.isEnabled() || !await llm.withinBudget()) return null;
+    // The clip titles are asked of Media again right before they go to the model: a clip deleted or made private,
+    // link-only or people-only since the report was gathered is not named to it. Media silent: no titles at all.
+    const clipsNow = await publicClipsNow(g);
     const facts = {
         streamer: g.streamer.display_name, title: g.stream.title, category: g.stream.category, duration: fmtDur(g.stream.duration_seconds),
         viewers: { peak: g.stream.peak_viewers, avg: g.viewers.avg }, chat: { messages: g.chat.messages, chatters: g.chat.chatters, top: g.chat.top.map(t => `${t.display_name} (${t.n})`), sound_commands: g.chat.sounds },
-        best_lines: g.takes.map(t => t.text || t.title), clips: g.clips.map(c => c.title), tips: g.love.tips_total ? `${g.love.tips} tips, ${g.love.tips_total} total` : 'none', new_follows: g.love.follows,
+        best_lines: g.takes.map(t => t.text || t.title), clips: clipsNow.map(c => c.title), tips: g.love.tips_total ? `${g.love.tips} tips, ${g.love.tips_total} total` : 'none', new_follows: g.love.follows,
         what_was_said: g.speech.sample || '(no transcript)',
     };
     // The prompt lives in OpenVibe.AI (workflow live.stream.recap).
@@ -459,6 +469,40 @@ async function publicClipsNow(r) {
     } catch { return []; }
 }
 const CLIP_CHECK_MS = 5000;
+
+/**
+ * The report as it may be served when only `shown` of its stored clips are still public: its clips are `shown`, and
+ * the write-up no longer names a clip that is gone. The template's "moment" line is made again from the clips shown;
+ * an AI write-up loses each gone clip's title ("a clip" instead), and its "moment" line, if it named one, is the
+ * template's. A title a shown clip also has, and the bare default "Clip", are left. Returns a copy; `r` is not changed.
+ */
+function withoutGoneClips(r, shown) {
+    const list = Array.isArray(shown) ? shown : [];
+    const out = { ...r, clips: list };
+    const kept = new Set(list.filter((c) => c && c.id != null).map((c) => String(c.id)));
+    const gone = (Array.isArray(r && r.clips) ? r.clips : []).filter((c) => c && !(c.id != null && kept.has(String(c.id))));
+    if (!gone.length || !r.write || typeof r.write !== 'object') return out;
+    const shownTitles = new Set(list.map((c) => (c && typeof c.title === 'string' ? c.title.trim().toLowerCase() : '')));
+    const titles = [...new Set(gone.map((c) => (typeof c.title === 'string' ? c.title.trim() : ''))
+        .filter((t) => t.length >= 2 && t.toLowerCase() !== 'clip' && !shownTitles.has(t.toLowerCase())))]
+        .sort((a, b) => b.length - a.length);
+    const re = titles.length
+        ? new RegExp(`(^|[^\\p{L}\\p{N}_])["'\u201c\u2018\u00ab]?(?:${titles.map(reEscape).join('|')})["'\u201d\u2019\u00bb]?(?![\\p{L}\\p{N}_])`, 'giu')
+        : null;
+    const scrub = (text) => (re && typeof text === 'string' ? text.replace(re, (m, pre) => `${pre}a clip`) : text);
+    const write = { ...r.write };
+    const ai = r.ai === true;
+    if (!ai || (typeof write.moment === 'string' && scrub(write.moment) !== write.moment)) write.moment = templateMoment(list, r.chat);
+    if (ai) { write.headline = scrub(write.headline); write.summary = scrub(write.summary); }
+    out.write = write;
+    return out;
+}
+
+/** The report with only the clips Media lists as public now (publicClipsNow), and a write-up that names no other. */
+async function withClipsNow(r) {
+    if (!r || typeof r !== 'object') return r;
+    return withoutGoneClips(r, await publicClipsNow(r));
+}
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
@@ -595,9 +639,11 @@ async function announce(recap, tickState = null) {
         // Anybody reads that chat: the headline names only people who still have an account, checked now (one
         // erased while the audience was asked is not sent).
         await withoutErased(recap);
+        // Nor a clip that is no longer public: the headline is the one the report page serves now (withClipsNow).
+        const { write } = await withClipsNow(recap);
         const delivery = require('../chat/chat-delivery');
-        const g = recap.write.grade;
-        const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
+        const g = write.grade;
+        const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${write.headline}. Read it: /recap/${recap.stream.id}` };
         const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true, once: true });
         const taken = Boolean(out && out.ok === true);
         if (!taken && !(out && out.terminal === true)) { if (tickState) tickState.chatDown = true; return false; }
@@ -635,5 +681,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, withClipsNow, withoutGoneClips, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

@@ -644,7 +644,8 @@ async function contextRecap(req, data) {
     if (!sid) return { recap: null, own: false };
     try {
         const recaps = require('../recap/recap');
-        const r = await recaps.getRecap(sid);
+        // Its "moment" line and headline name only clips Media lists as public now (withClipsNow).
+        const r = await recaps.withClipsNow(await recaps.getRecap(sid));
         if (!r || !r.write) return { recap: null, own: false };
         const view = { stream_id: sid, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null };
         // Asked of the stored report itself (exact): the same chain read decides, and a superseded one is not shown.
@@ -1763,3 +1764,4 @@ module.exports.isGhostVod = isGhostVod;
 module.exports.chunkOpensVod = chunkOpensVod;
 module.exports.pipsForVod = pipsForVod;
 module.exports.presentRecordingShape = presentRecordingShape;
+module.exports.contextRecap = contextRecap;

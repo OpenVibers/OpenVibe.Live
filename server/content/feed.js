@@ -227,7 +227,7 @@ async function aiPasteShown(p, meta) {
 }
 
 async function recapItem(r) {
-    const j = parseJson(r.json);
+    let j = parseJson(r.json);
     if (!j || !j.write || !j.stream) return null;
     // The write-up and its frame come from the stream's recording: shown while all of it is public.
     if (!await shownNow.streamShown(r.stream_id, j.vod && j.vod.id != null ? [j.vod.id] : [])) return null;
@@ -237,6 +237,8 @@ async function recapItem(r) {
     if (!owner || banned(owner)) return null;
     // The headline and summary may name a top chatter or tipper: only people who still have an account.
     await require('../recap/recap').withoutErased(j);
+    // Nor a clip that is no longer public: its title is not in the headline or the summary.
+    j = await require('../recap/recap').withClipsNow(j);
     return {
         kind: 'recap', id: Number(r.stream_id), href: `/recap/${Number(r.stream_id)}`,
         title: clean(j.write.headline || j.stream.title, 140) || 'After-show report',

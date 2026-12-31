@@ -352,8 +352,9 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
             const again = await mayRead(reportId, reportStream.user_id, reader);
             if (!again.ok || visibility.stricter(again.eff.audience, gate.eff.audience) !== gate.eff.audience) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
         }
-        // The clips as Media lists them now: one deleted or made private, link-only or people-only since is not shown.
-        r = { ...r, clips: await recap.publicClipsNow(r) };
+        // The clips as Media lists them now: one deleted or made private, link-only or people-only since is not shown,
+        // and the write-up does not name it either.
+        r = await recap.withClipsNow(r);
         res.set('Cache-Control', everyone ? 'public, max-age=120' : 'private, no-store');
         const more = await recap.everyoneOnly((await recap.listRecaps(r.streamer.id, recap.lookAt(6))).filter((y) => y.stream_id !== reportId), 6);
         res.json({ recap: r, more });
