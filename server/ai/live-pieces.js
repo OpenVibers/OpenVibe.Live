@@ -12,7 +12,8 @@
  * Parakeet weights and the language, so the same sound is decoded once, also when two streams carry it at once (one
  * run, the other waits for it), and whichever host decoded it, the node or this one. A decode that failed is never
  * kept: the next piece with that sound is decoded again. A decode with no answer in RUN_MS is a failed piece, and its
- * late answer is dropped.
+ * late answer is dropped. Lines with no timed words (whisper took the piece after Parakeet failed) are the piece's
+ * lines, as before, and are not kept.
  *
  *   live().take(streamId, seg, { language }) → { ok, segments }   segments: [{ start, end, text }] in stream seconds
  *   live().finish(streamId, { language })   → { ok, segments }   the stream ended: the rest of its sound (the same
@@ -63,7 +64,10 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
             tx = await transcribe().transcribeWavDetailed(file, { offsetSec: 0, timeoutMs: 180000, live: true, streamKey: given.streamKey, language, words: true });
         } finally { try { fs.unlinkSync(file); } catch { /* */ } }
         if (!tx || !tx.ok) throw new Error((tx && tx.error) || 'no answer');
-        if (!Array.isArray(tx.words)) throw new Error('the decoder gave no timed words');
+        // Lines with no timed words: whisper took the piece after Parakeet failed (transcribe.js _decode, "a failure must
+        // not leave a hole"). They are this piece's words all the same and are used as lines, as before; thrown, so
+        // they are never kept under the Parakeet weights' key and the next piece with this sound asks Parakeet again.
+        if (!Array.isArray(tx.words)) throw Object.assign(new Error('the decoder gave lines, not timed words'), { lines: Array.isArray(tx.segments) ? tx.segments : [], cached: !!tx.cached });
         given.seen.cached = !!tx.cached;
         const ms = (sec) => Math.max(0, Math.round(Number(sec) * 1000));
         return tx.words.filter((w) => Number.isFinite(w.t0) && Number.isFinite(w.t1)).map((w) => ({ t0: ms(w.t0), t1: Math.max(ms(w.t0), ms(w.t1)), text: String(w.text) }));
@@ -80,19 +84,24 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
         let rel;
         try {
             rel = await pieceWords.of({ t0: 0, bytes: wavBuffer(piece.pcm), streamKey: st.id, seen }, { model: model(), language, options: { words: true } });
-        } catch {
+        } catch (e) {
+            if (e && Array.isArray(e.lines)) return keep(st, piece, e.lines.map((x) => ({ t0: piece.at(x.start), t1: piece.at(x.end), text: x.text, ends: x.end })), !seen.ran || e.cached, false);
             // A failed piece keeps nothing, and the next piece keeps all of its own words (nobody else heard them).
             st.failed++; st.joiner.miss(); return [];
         }
-        if (!seen.ran || seen.cached) st.cached++; else st.sent++;
         // Decoded on the piece's own clock, then each time is put on the stream's (piece.at) word by word.
-        const words = rel.map((w) => ({ t0: piece.at(w.t0 / 1000), t1: piece.at(w.t1 / 1000), text: w.text, ends: w.t1 / 1000 }));
+        return keep(st, piece, rel.map((w) => ({ t0: piece.at(w.t0 / 1000), t1: piece.at(w.t1 / 1000), text: w.text, ends: w.t1 / 1000 })), !seen.ran || seen.cached, true);
+    }
+
+    // A piece's words (or lines) on the stream's clock: joined, timed from sound to text, and given back as lines.
+    function keep(st, piece, words, cached, byWord) {
+        if (cached) st.cached++; else st.sent++;
         const kept = st.joiner.take(words, piece);
         // A segment with no wall time (sound drained after its capture stopped) measures nothing.
         const at = now();
         for (const w of kept) { const said = piece.wallAt(w.ends); if (said != null) st.delays.push(at - said); }
         if (st.delays.length > DELAYS) st.delays.splice(0, st.delays.length - DELAYS);
-        return transcribe().phrasesOfWords(kept);
+        return byWord ? transcribe().phrasesOfWords(kept) : kept.map((w) => ({ start: w.t0, end: w.t1, text: w.text }));
     }
 
     async function run(st, pieces, language) {

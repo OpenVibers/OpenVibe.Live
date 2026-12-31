@@ -2,13 +2,26 @@
 // Live pieces decode through openvibe-sdk/timed-pieces createPieceWords (server/ai/live-pieces.js): the same sound in
 // two streams at once is decoded once and lands at each stream's own time; a failed decode is never kept, so the same
 // sound is decoded again; a decode that never answers is a failed piece by runMs and its late answer changes nothing;
-// the node's own cache counts as cached; an answer with no timed words is a failure, not "no words". stats() counts
-// pieces, and of them sent, cached, silent and failed, per stream.
+// the node's own cache counts as cached; an answer with lines but no timed words (whisper took the piece after Parakeet
+// failed) gives those lines and is not kept. stats() counts pieces, and of them sent, cached, silent and failed, per
+// stream. The last part runs the real transcribe.js with a fake parakeet-cli that fails and a fake whisper-cli.
 //   node test/live-piece-words.test.js
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+
+// The engines transcribe.js finds at load: a parakeet-cli that always fails, a whisper-cli that hears one line.
+const engines = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-piece-engines-'));
+const fakeParakeet = path.join(engines, 'parakeet-cli');
+fs.writeFileSync(fakeParakeet, '#!/bin/sh\necho broken 1>&2\nexit 3\n');
+const fakeWhisper = path.join(engines, 'whisper-cli');
+fs.writeFileSync(fakeWhisper, '#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ "$1" = "-of" ]; then out="$2"; fi; shift; done\n'
+    + 'echo \'{"transcription":[{"offsets":{"from":1000,"to":3300},"text":" hello there friend."}]}\' > "$out.json"\n');
+fs.chmodSync(fakeParakeet, 0o755); fs.chmodSync(fakeWhisper, 0o755);
+for (const f of ['parakeet.bin', 'whisper.bin']) fs.writeFileSync(path.join(engines, f), 'x');
+Object.assign(process.env, { PARAKEET_BIN: fakeParakeet, PARAKEET_MODEL: path.join(engines, 'parakeet.bin'), WHISPER_BIN: fakeWhisper, WHISPER_MODEL: path.join(engines, 'whisper.bin'), WHISPER_MODEL_LIVE: path.join(engines, 'whisper.bin'), WHISPER_VAD: '0' });
+for (const k of ['ASR_RUN_URL', 'ASR_RUN_SUBJECT', 'ASR_RUN_PROJECT']) delete process.env[k];
 const { createLivePieces } = require('../server/ai/live-pieces');
 const { wavPcm, RATE } = require('../server/ai/speech-pieces');
 const { wavBuffer } = require('../server/ai/caption-sessions');
@@ -88,12 +101,12 @@ function fakeTranscribe() {
     assert.deepStrictEqual(await hear(lp2, 'g', other, 0), [[1, 'hello there friend.']], 'the failure was not remembered as "no words"');
     assert.deepStrictEqual([tx2.calls, lp2.stats('g').sent], [2, 1]);
 
-    // ── An answer with no timed words is a failed piece, and is not kept ────────────────────────────────────────────
+    // ── Lines with no timed words (whisper after a Parakeet failure): the piece's lines, not kept ───────────────────
     const tx3 = fakeTranscribe();
     tx3.plan.push({ wordless: true }, { nodeCached: true });
     const lp3 = createLivePieces({ transcribe: () => tx3, tmpDir: tmp });
-    assert.deepStrictEqual(await hear(lp3, 'w', other, 0), []);
-    assert.strictEqual(lp3.stats('w').failed, 1);
+    assert.deepStrictEqual(await hear(lp3, 'w', other, 30), [[31, 'hello there friend.']], 'whisper\'s lines are this piece\'s lines, on the stream\'s clock');
+    assert.deepStrictEqual([lp3.stats('w').sent, lp3.stats('w').failed], [1, 0]);
     // The node answered from its own cache (asr-run.js): cached here too, not sent.
     assert.deepStrictEqual(await hear(lp3, 'n', other, 0), [[1, 'hello there friend.']]);
     assert.deepStrictEqual([tx3.calls, lp3.stats('n').cached, lp3.stats('n').sent], [2, 1, 0]);
@@ -113,6 +126,13 @@ function fakeTranscribe() {
     assert.deepStrictEqual(await hear(lp4, 'i', other, 0), [[1, 'hello there friend.']], 'the next piece with that sound is decoded again');
     assert.strictEqual(tx4.calls, 2);
 
+    // ── The real transcribe.js: Parakeet fails, whisper hears the piece, its line is written ─────────────────────────
+    console.warn = () => {};
+    const real = createLivePieces({ tmpDir: tmp });
+    assert.deepStrictEqual(await hear(real, 'r', segFile('real.wav', sound()), 20), [[21, 'hello there friend.']], 'a Parakeet failure whisper covered leaves no hole');
+    assert.deepStrictEqual([real.stats('r').sent, real.stats('r').failed], [1, 0]);
+
     fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(engines, { recursive: true, force: true });
     console.log('live-piece-words: ok');
 })().catch((e) => { console.error(e); process.exit(1); });
