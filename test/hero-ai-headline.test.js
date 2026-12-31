@@ -337,7 +337,7 @@ const read = `(() => {
             const turning = await page.evaluate(`(async () => {
                 heroFixture.advance(5200);
                 await new Promise((ok) => requestAnimationFrame(ok));   // the copies are laid over the line in the Frame's beat
-                const copies = [...document.querySelectorAll('.hero-ghost')], line = document.getElementById('hero-tagline-generated');
+                const copies = [...document.querySelectorAll('.hero-tagline .hero-ghost')], line = document.getElementById('hero-tagline-generated');
                 const at = line.getBoundingClientRect(), drawn = copies.map((c) => c.getBoundingClientRect());
                 return { copies: copies.length, words: copies.map((c) => c.querySelectorAll('.hero-w').length), last: copies[1]?.textContent.includes('weekend astronomy clubs'),
                     quiet: copies.every((c) => c.getAttribute('aria-hidden') === 'true' && c.inert && !c.querySelector('[id]')), line: getComputedStyle(line).opacity,
@@ -355,7 +355,7 @@ const read = `(() => {
             const off = await expect(true, 'Motion Off during rotation keeps the displayed AI copy', 'weekend astronomy clubs with handheld telescopes');
             assert.deepEqual([off.motion, off.pause, await page.evaluate('heroFixture.intervals()')], ['off', false, []]);
             await mode('reduced');
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [10400], 'Calm rotates at half pace');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [4800, 10400], 'Calm rotates at half pace, the ways to go live too');
             // While the hero rests (data-fx-rest, nobody there) the turn waits; with someone back the next one swaps.
             const resting = on => "document.querySelector('#page-home .hero').toggleAttribute('data-fx-rest', " + on + ')';
             await page.evaluate(resting(true) + "; heroFixture.advance(10400, { untouched: true })");
@@ -376,10 +376,10 @@ const read = `(() => {
             await page.evaluate('heroFixture.initial(' + JSON.stringify(overdueWithQuips) + ')');
             await h.eventually(async () => assert.equal(await page.evaluate("!document.getElementById('hero-tagline-generated').hidden"), true), { timeout: 6000 });
             const beforeTimer = await expect(true, 'identical fresh response unlocks the generated audience');
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [5200, 6800], 'full motion starts both text loops');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [2400, 5200, 6800], 'full motion starts the text loops: the way to go live, the headline, the quip');
             // A device that asks for less motion decides for Auto only; a person who chose Full gets Full.
             await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-            for (const [motion, pace] of [['full', [5200, 6800]], ['auto', [10400, 13600]]]) {
+            for (const [motion, pace] of [['full', [2400, 5200, 6800]], ['auto', [4800, 10400, 13600]]]) {
                 await mode(motion);
                 assert.deepEqual(await page.evaluate('heroFixture.intervals()'), pace, motion + ' on a device that prefers less motion');
             }
@@ -398,7 +398,7 @@ const read = `(() => {
             assert.equal(await page.evaluate("document.getElementById('hero-quip').getAnimations().length"), 0, 'Pause cancels the effect');
             assert.equal(await page.evaluate("document.querySelectorAll('.hero-ghost').length"), 0, 'and takes the turning words away');
             await page.evaluate("document.getElementById('hero-copy-pause').click()");
-            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [5200, 6800], 'resume restarts both clocks');
+            assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [2400, 5200, 6800], 'resume restarts the clocks');
 
             // The fresh countdown arrives alongside a quip long enough to wrap on the phone.
             await page.evaluate('heroFixture.poll(' + JSON.stringify(future) + ', 60000)');
