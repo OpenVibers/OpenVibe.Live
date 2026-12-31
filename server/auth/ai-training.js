@@ -2,7 +2,8 @@
 /**
  * A channel owner's "Use my public posts for AI training" switch (OpenVibe.Network), for the pages Live shows about
  * them: the channel page (the live stream's page too) and its sections, a stream slot, the after-show report, and
- * their Markdown twins. Off means those pages say noai, noimageai (robots meta and X-Robots-Tag) and the twin says
+ * their Markdown twins, and the RSS/Atom feeds that list them (../seo/feeds.js: Content-Signal ai-train=no and noai).
+ * Off means those pages say noai, noimageai (robots meta and X-Robots-Tag) and the twin says
  * ai-train=no (openvibe-shared 4.505.0 `train: false`). The pages stay public and indexed.
  *
  *   trainNow(subject)  → undefined while LIVE_AI_TRAINING_SIGNALS is not on (pages say nothing new), else true only
