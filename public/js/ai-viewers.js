@@ -113,8 +113,16 @@
         try {
             const at = ++_askSeq;
             const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings: { local_only: on } } });
-            // Taken unless an answer sent after it is already shown (that one is newer and stays).
+            // Taken unless an answer sent after it is already shown. That one left later but may have been answered
+            // before this save landed (an Enable that showed the switch still on): read again now that this write is
+            // done, so the switch shows what the server holds after it (12-31 review). When that read fails, this
+            // save's own answer is the server's latest word on the switch.
             if (takeAnswer(at, data)) renderStatus(data.status, data.budget);
+            else {
+                const again = ++_askSeq;
+                try { const d = await api('/ai-viewers/config'); if (takeAnswer(again, d)) renderStatus(d.status, d.budget); }
+                catch { if (data && data.local_ai) _cfg = { ..._cfg, local_ai: data.local_ai }; }
+            }
             renderLocal(true);
             toast(on ? 'Nothing leaves this computer: jobs it cannot do are skipped' : 'AI viewer jobs may use the site again', 'success');
         } catch (e) {

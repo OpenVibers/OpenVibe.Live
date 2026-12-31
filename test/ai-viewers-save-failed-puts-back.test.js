@@ -11,7 +11,8 @@
 //   - a read sent before a later save's answer does not become the last saved state (stale-baseline);
 //   - "Nothing leaves this computer" turned off while a failed save's read is out stays off (local-during-recovery);
 //   - a confirmed save whose answer lands after a failed Enable's reread stays the last saved state (enable-between-saves);
-//   - an older save's late success does not replace a newer save's "Not known…" with "Saved ✓" (late-saved-label).
+//   - an older save's late success does not replace a newer save's "Not known…" with "Saved ✓" (late-saved-label);
+//   - "Nothing leaves this computer" turned off and answered after an Enable that still showed it on stays off (local-before-commit).
 // The page's own code (public/js/ai-viewers.js) runs here on a small fake page built from the markup it writes.
 //   node test/ai-viewers-save-failed-puts-back.test.js
 const assert = require('assert');
@@ -391,7 +392,40 @@ const failingPut = () => { throw new Error('Failed to save AI viewer config'); }
         assert.ok(controls(t, 'roster_size').every((el) => String(el.value) === '3'), 'the refused slider is back at 3');
     }
 
-    // ── enable-between-saves: a confirmed 5 whose answer lands after a failed Enable's reread stays confirmed ──
+    // ── local-before-commit: "Nothing leaves this computer" turned off, held before (or after) the server applies it,
+    //    while an Enable is answered with the switch still on; the local save's own answer then comes last ──
+    for (const hold of ['before', 'before, read fails', 'after', 'none']) {
+        const computer = (t) => { t.server.config.use_shared_key = 0; Object.assign(t.server.settings, { byo: { provider: 'node', machine: 'any' }, local_only: true }); };
+        const t = await open(computer);
+        const box = t.page.byId['aiv-local-only'];
+        assert.ok(box.checked, 'on as the server holds it');
+        const putLocal = gate();
+        t.net.put = async (body, answer) => {
+            if (body.enabled !== undefined) { t.server.config.enabled = body.enabled; return answer(); }
+            if (hold.startsWith('before')) await putLocal.held;                 // not applied yet
+            Object.assign(t.server.settings, body.settings);
+            const a = answer();
+            if (hold === 'after') await putLocal.held;                           // applied, its answer held
+            return a;
+        };
+        let saving = null;
+        if (hold !== 'none') { box.checked = false; saving = t.ctx.aivSetLocalOnly(box); await settle(); }
+        await t.ctx.aivSetEnabled(true);                                         // answered first
+        if (hold === 'before, read fails') t.net.get = () => fails('offline');
+        putLocal.release(); await saving; await settle();
+        const sends = t.page.byId['aiv-local-sends'].textContent;
+        if (hold === 'none') {
+            assert.ok(box.checked && !box.indeterminate, 'with no local change the switch stays on');
+            assert.strictEqual(sends, 'Nothing leaves this computer.');
+            continue;
+        }
+        assert.strictEqual(t.server.settings.local_only, false);
+        assert.ok(!box.checked && !box.indeterminate, `the Enable answer sent after the local save turned the switch back on (${hold})`);
+        assert.strictEqual(sends, 'Some jobs may use the site.', `the words still say nothing leaves (${hold})`);
+        assert.ok(t.ctx.document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]').every((el) => el.checked), 'Enable stays on');
+    }
+
+    // ── enable-between-saves:a confirmed 5 whose answer lands after a failed Enable's reread stays confirmed ──
     for (const savedFive of [true, false]) {
         const t = await open();
         const move = (v) => { for (const el of controls(t, 'roster_size')) el.value = String(v); t.ctx.aivSet('roster_size', v); };
