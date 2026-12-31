@@ -103,7 +103,7 @@ async function issueView(managedStreamId, { subject = null, via = 'owner', renew
 /**
  * The stream's link was rotated or its visibility changed: every guest's ticket (link or share) stops at once, so no
  * page, socket or WHEP offer can use or renew it. The owner's tickets (their page, their embed) keep going. Called in
- * the same transaction as the row's change.
+ * the same transaction as the row's change; the guests already watching are closed once it commits (service.update).
  */
 async function expireGuestViews(managedStreamId) {
     return await db.run(`UPDATE agent_view_tickets SET expires_at = now()
@@ -120,19 +120,27 @@ async function shareOpen(stream, subject) {
 
 /**
  * A share was changed on the Share sheet: the tickets of every person it no longer lets in stop at once, as
- * expireGuestViews does for a changed link or visibility. Tickets the link or the owner let in are not touched.
+ * expireGuestViews does for a changed link or visibility, and so do the viewers it let them in with (./viewers).
+ * Tickets the link or the owner let in are not touched.
  */
 async function expireEndedShares(stream) {
     if (!stream || stream.visibility === 'public') return 0;
     const held = await db.all(`SELECT DISTINCT subject FROM agent_view_tickets
         WHERE managed_stream_id = ? AND via = 'share' AND expires_at > now()`, [stream.managed_stream_id]);
+    // The people watching now count too, even once their tickets ran out (a WHEP player renews none).
+    const viewers = require('./viewers');
+    const subjects = new Set([...held.map((h) => h.subject), ...viewers.shareSubjects(stream.managed_stream_id)]);
     let ended = 0;
-    for (const { subject } of held) {
+    const gone = [];
+    for (const subject of subjects) {
         if (await shareOpen(stream, subject)) continue;
+        gone.push(subject);
         const done = await db.run(`UPDATE agent_view_tickets SET expires_at = now()
             WHERE managed_stream_id = ? AND via = 'share' AND subject IS NOT DISTINCT FROM ? AND expires_at > now()`, [stream.managed_stream_id, subject]);
         ended += Number(done && done.changes) || 0;
     }
+    // Their sockets and WHEP sessions end with the tickets.
+    if (gone.length) viewers.closeShares(stream.managed_stream_id, gone);
     return ended;
 }
 

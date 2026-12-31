@@ -84,6 +84,13 @@ Taking a person off the share on the Share sheet stops that person's tickets onc
 ticket is minted, first or renewed, only while the sharing system still lets its person in, so a share that ran out by
 its own date stops at the next renewal (ten minutes at most).
 
+The viewers already watching go with the change too (`server/agent-streams/viewers.js`). Each viewer socket and WHEP
+session notes how it came in: as the owner, with a link or share ticket, or to a public stream. A rotated link or a
+changed visibility closes every one but the owner's (the socket with `4003`, a WHEP session by closing its transport),
+unless the stream is public now. A share taken back closes the viewers it let that person in with, also once their
+ticket ran out. A join that was checked just before such a change and arrives just after it is refused, and the player
+asks again. A WHEP session from before this change has no note and counts as a guest.
+
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.
 

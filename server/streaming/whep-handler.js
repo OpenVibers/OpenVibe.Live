@@ -16,6 +16,7 @@ const crypto = require('crypto');
 const config = require('../config');
 const webrtcSFU = require('./webrtc-sfu');
 const whip = require('./whip-handler');
+const agentViewers = require('../agent-streams/viewers');
 
 let sdpTransform;
 try {
@@ -24,7 +25,7 @@ try {
     console.warn('[WHEP] sdp-transform not installed — WHEP endpoint disabled');
 }
 
-/** resourceId → { streamId, agentId, managedStreamId, peerId, transportId, consumerIds, createdAt } */
+/** resourceId → { streamId, agentId, managedStreamId, peerId, transportId, consumerIds, createdAt, admission } */
 const sessions = new Map();
 
 const WHEP_CORS_HEADERS = Object.freeze({
@@ -246,16 +247,20 @@ async function pauseUnderCurtain(sessionId, consumerId, curtainUp = null) {
 async function handleWhepPost(req, res) {
     if (!sdpTransform) return sendWhepError(res, 503, 'whep_unavailable', 'WHEP not available (sdp-transform not installed)');
     try {
+        // Read before the row: a change of who may watch from here on refuses this offer below (agent-streams/viewers.js).
+        const seen = agentViewers.generation();
         const target = await targetFor(req.params.id);
         if (!target) return sendWhepError(res, 404, 'agent_stream_not_found', 'No such agent stream');
         const { agent, live } = target;
 
-        if (agent.visibility !== 'public') {
-            const header = String(req.headers.authorization || '');
-            const bearer = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-            const ticket = bearer ? await require('../agent-streams/tickets').findViewById(bearer, agent.managed_stream_id) : null;
-            if (!ticket) return sendWhepError(res, 401, 'invalid_ticket', 'A view ticket is required to watch this stream');
-        }
+        // A public stream needs no ticket, but one presented is read: it says the viewer came in as the owner (their
+        // embed) and so stays when the stream is made private.
+        const header = String(req.headers.authorization || '');
+        const bearer = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+        const ticket = bearer ? await require('../agent-streams/tickets').findViewById(bearer, agent.managed_stream_id) : null;
+        if (agent.visibility !== 'public' && !ticket) return sendWhepError(res, 401, 'invalid_ticket', 'A view ticket is required to watch this stream');
+        // How it came in: a rotated link, a switch to private or a share taken back ends the session (closeAgentViewers).
+        const admission = agentViewers.admission(agent, { ticket });
         if (agent.state !== 'live' || !live) return sendWhepError(res, 409, 'not_live', 'This agent stream is not publishing');
         if (!webrtcSFU.ready) return sendWhepError(res, 503, 'sfu_unavailable', 'WebRTC SFU unavailable');
 
@@ -278,7 +283,7 @@ async function handleWhepPost(req, res) {
 
         const resource = resourceId();
         const peerId = `whep-${resource}`;
-        const record = { streamId: Number(live.id), agentId: agent.public_id, managedStreamId: agent.managed_stream_id, createdAt: Date.now(), resourceId: resource };
+        const record = { streamId: Number(live.id), agentId: agent.public_id, managedStreamId: agent.managed_stream_id, createdAt: Date.now(), resourceId: resource, admission };
         let transportInfo;
         try {
             // The session rides on the transport, so a media plane hands it to the next Live (docs/media-plane.md).
@@ -330,6 +335,12 @@ async function handleWhepPost(req, res) {
             console.error('[WHEP] answer generation failed:', err.message);
             await cleanupWhepSession(resource);
             return sendWhepError(res, 500, 'answer_generation_failed', 'Failed to generate the SDP answer');
+        }
+
+        // Who may watch changed while this was set up: the session is gone (closed by the change, or never seen by it).
+        if (agentViewers.moved(null, seen, admission)) {
+            await cleanupWhepSession(resource);
+            return sendWhepError(res, 401, 'invalid_ticket', 'A view ticket is required to watch this stream');
         }
 
         console.log(`[WHEP] Session ${resource} for ${agent.public_id} (stream ${live.id}, ${session.consumerIds.length} consumer(s))`);
@@ -430,6 +441,17 @@ function countForStream(streamId) {
     return n;
 }
 
+/** The WHEP sessions of this agent stream that `keep(admission)` does not keep end now (agent-streams/viewers.js). */
+function closeAgentViewers(managedStreamId, keep) {
+    let closed = 0;
+    for (const [resource, session] of [...sessions]) {
+        if (Number(session.managedStreamId) !== Number(managedStreamId) || keep(session.admission)) continue;
+        closed++;
+        cleanupWhepSession(resource).catch(() => {});
+    }
+    return closed;
+}
+
 function closeAllForStream(streamId) {
     for (const [resource, session] of sessions) {
         if (session.streamId === Number(streamId)) cleanupWhepSession(resource).catch(() => {});
@@ -450,6 +472,7 @@ module.exports = {
     dropPlaneSessions,
     countForStream,
     closeAllForStream,
+    closeAgentViewers,
     available: !!sdpTransform,
     _capabilitiesFromOffer: capabilitiesFromOffer,
     _buildWhepAnswer: buildWhepAnswer,

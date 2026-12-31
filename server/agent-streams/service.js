@@ -322,7 +322,15 @@ async function update(row, { set = {}, event = null, expireGuestViews = false })
         if (stepEnv) stepOutbox = await require('../events/stream-events').enqueue(stepEnv);
     });
     if (outbox || stepOutbox) require('../events/stream-events').kick();
-    return await getByManagedStreamId(row.managed_stream_id);
+    // And the guests already watching go too: their sockets and WHEP sessions, not only their next join (./viewers).
+    // A row that cannot be read back counts as not public.
+    let next;
+    try { next = await getByManagedStreamId(row.managed_stream_id); } catch (err) {
+        if (expireGuestViews) require('./viewers').closeGuests(row.managed_stream_id, null);
+        throw err;
+    }
+    if (expireGuestViews) require('./viewers').closeGuests(row.managed_stream_id, next);
+    return next;
 }
 
 /**
