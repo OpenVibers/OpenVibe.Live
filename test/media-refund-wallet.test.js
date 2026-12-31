@@ -179,11 +179,15 @@ globalThis.fetch = async (url, opts = {}) => {
         assert.strictEqual(r.status, 200, JSON.stringify(r.json));
         assert.strictEqual(r.json.request.status, 'failed');
         assert.strictEqual(Number(r.json.request.refunded), 1, 'the refund is done before the answer');
-        assert.strictEqual(r.json.request.last_error, 'The media could not be loaded Refunded.');
+        // The answer says it failed; the reason with "Refunded." is kept on the row (answers carry no last_error).
+        assert.strictEqual(r.json.request.failed, true);
+        assert.strictEqual(r.json.request.last_error, undefined);
+        assert.strictEqual((await row(f)).last_error, 'The media could not be loaded Refunded.');
         assert.strictEqual(net.balance, 54);
         // A late second report changes nothing and refunds nothing more.
         r = await refund(f, 'fail', { error: 'again' });
-        assert.strictEqual(r.json.request.last_error, 'The media could not be loaded Refunded.');
+        assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+        assert.strictEqual((await row(f)).last_error, 'The media could not be loaded Refunded.');
         assert.strictEqual(net.balance, 54);
 
         // A server-side failure that cannot play (the extraction path) with the wallet up.
@@ -216,7 +220,7 @@ globalThis.fetch = async (url, opts = {}) => {
         const tookMs = Date.now() - startedAt;
         assert.strictEqual(r.status, 200, JSON.stringify(r.json));
         assert.ok(tookMs < 1500, `a long whitespace run is cleaned in linear time (took ${tookMs} ms)`);
-        assert.strictEqual(r.json.request.last_error, `${spaces}x Refunded.`);
+        assert.strictEqual((await row(m)).last_error, `${spaces}x Refunded.`);
         assert.strictEqual(net.balance, 63);
         // The fixed-length suffix check still drops a claimed "Refunded." with whitespace round it, any case.
         const p = await paidRequest(1);
