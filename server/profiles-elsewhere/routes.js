@@ -7,11 +7,12 @@
  *   PUT  /managed/:id/elsewhere/:site            { name?, description?, category?, panels?, page_ref } → { changed, page }
  *        page_ref from the GET: a page that is not there any more (the broadcast ended) is 409 code page-moved, and
  *        YouTube needs it; take-back takes it too
- *        panels: [{ label, from?, buttons: [{ label, command, price, style: { bg, text }, from? }] }]: `from` names the
- *        row (its index) or button ([row, button]) it came from in the GET, whose other fields (sound …) it keeps
+ *        panels: [{ label, from?, buttons: [{ label, command, price, style: { bg, text }, from?, keycode?, alt_keycodes? }] }]:
+ *        `from` names the row (its index) or button ([row, button]) it came from in the GET, whose other fields (sound,
+ *        keycode …) it keeps; a new button (no `from`) takes its keycode and alt_keycodes from what is sent
  *   POST /managed/:id/elsewhere/:site/take-back  { field, page_ref } → { changed, page }
  *   POST /managed/:id/elsewhere/:site/check      { field, value } → { problems }: the site's rules as you type (no call there)
- *   GET  /managed/:id/elsewhere/robotstreamer/presses → { on, cooldown, commands: { <command>: { label, does, sound?, say? } } }
+ *   GET  /managed/:id/elsewhere/robotstreamer/presses → { on, cooldown, commands: { <command>: { label, does, sound?, say?, stage? } } }
  *   PUT  /managed/:id/elsewhere/robotstreamer/presses   the same → the same, or { error, problems } (400): what a press does
  *
  * :site is robotstreamer, twitch, youtube or kick. A refusal answers { error, problems | refused, retry_after } with

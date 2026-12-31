@@ -10,7 +10,9 @@
  *  - the problems show as you type, in plain words with where; Save waits until there are none;
  *  - nothing below the text moves while typing (the count, the problems, the preview and Save keep their place);
  *  - a ready part asks for a picture on i.imgur.com, refuses another address there and then, and goes in at the cursor;
- *  - Save and Take back; the button rows tab draws a row in its colours and saves where each button came from.
+ *  - Save and Take back; the button rows tab draws a row in its colours and saves where each button came from;
+ *  - Add steering buttons: a row of six mapped to the stage, in the form only, the buttons there kept; Save sends their
+ *    keys (the arrows, Space and X, W S A D as alt_keycodes), which the server writes for a new button.
  *
  *   ov test test/page-there-chrome.test.js      (OV_PAGE_THERE_SHOTS=<dir> keeps screenshots)
  */
@@ -213,7 +215,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             const doesFacts = () => p.evaluate(`(() => { const s = document.querySelector('.pt-does select');
                 return { does: s.value, options: s.options.length, extra: [...document.querySelectorAll('.pt-does-extra input')].map((i) => i.value),
                     on: document.querySelector('.pt-presses-on').checked, sounds: [...document.querySelectorAll('#pt-sounds option')].map((o) => o.value) }; })()`);
-            assert.deepStrictEqual(await doesFacts(), { does: 'say', options: 5, extra: ['Forward we go'], on: false, sounds: ['airhorn', 'bonk'] }, `${at}: the button says what it does`);
+            assert.deepStrictEqual(await doesFacts(), { does: 'say', options: 6, extra: ['Forward we go'], on: false, sounds: ['airhorn', 'bonk'] }, `${at}: the button says what it does`);
             const putsBefore = puts.length;
             await p.evaluate(`document.querySelector('.pt-presses-on').closest('label').click()`);
             await p.evaluate(`(() => { const s = document.querySelector('.pt-does select'); s.value = 'sound'; s.dispatchEvent(new Event('change')); })()`);
@@ -232,6 +234,34 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             assert.deepStrictEqual(pressPuts.at(-1), { on: true, cooldown: 10, commands: { f: { label: 'Fwd', does: 'sound', sound: 'bonk' } } }, `${at}: saved as chosen`);
             assert.strictEqual(puts.length, putsBefore, 'only what a press does changed: nothing is sent to RobotStreamer');
             assert.deepStrictEqual((await doesFacts()).extra, ['bonk'], 'shown again as saved');
+            // Add steering buttons: one row of six played on the stage, in the form only; the buttons there stay.
+            const putsAt = puts.length, pressAt = pressPuts.length;
+            await p.evaluate(`document.querySelector('.pt-steer').click()`);
+            const steerFacts = () => p.evaluate(`(() => { const rows = [...document.querySelectorAll('.pt-rows > fieldset.pt-row:not(.pt-presses)')], last = rows.at(-1);
+                return { rows: rows.length, first: [...rows[0].querySelectorAll('.pt-rs-btn')].map((b) => b.textContent), labels: [...last.querySelectorAll('.pt-rs-btn')].map((b) => b.textContent),
+                    does: [...last.querySelectorAll('.pt-does select')].map((x) => x.value), words: [...last.querySelectorAll('.pt-does-extra input')].map((i) => i.value),
+                    wordList: [...document.querySelectorAll('#pt-stage-words option')].map((o) => o.value), status: document.querySelector('.pt-status').textContent }; })()`);
+            assert.deepStrictEqual(await steerFacts(), { rows: 2, first: ['Fwd'], labels: ['Forward', 'Back', 'Left', 'Right', 'Harvest', 'Water'], does: Array(6).fill('stage'),
+                words: ['up', 'down', 'left', 'right', 'a', 'b'], wordList: ['up', 'down', 'left', 'right', 'a', 'b'], status: 'Steering buttons added. Save to put them on RobotStreamer.' }, `${at}: a steering row`);
+            assert.deepStrictEqual([puts.length, pressPuts.length], [putsAt, pressAt], 'Add steering buttons saves nothing by itself');
+            f = await facts(p);
+            assert.ok(f.pageW <= width && f.bodyOver <= 0, `${at}: steering, no sideways scroll`);
+            assert.deepStrictEqual(f.small, [], `${at}: steering, every control is a 44 px target`);
+            await p.evaluate(`document.querySelectorAll('.pt-rows > fieldset.pt-row')[2].scrollIntoView({ block: 'start' })`);
+            await shot(p, `steer-row-${width}-${t}`);
+            await p.evaluate(`document.querySelector('.pt-steer').scrollIntoView({ block: 'end' })`);
+            await shot(p, `steer-${width}-${t}`);
+            await h.eventually(async () => assert.strictEqual(await p.evaluate(`document.querySelector('.pt-save').disabled`), false), { timeout: 4000, every: 50 });
+            await p.evaluate(`document.querySelector('.pt-save').click()`);
+            await h.eventually(async () => assert.ok(/^Saved\./.test(await p.evaluate(`document.querySelector('.pt-status').textContent`))), { timeout: 4000, every: 50 });
+            const KEYS = [['Forward', 'forward', 38, 87], ['Back', 'back', 40, 83], ['Left', 'left', 37, 65], ['Right', 'right', 39, 68], ['Harvest', 'harvest', 32], ['Water', 'water', 88]];
+            const sentRows = puts.at(-1).panels;
+            assert.deepStrictEqual(sentRows[1], { label: 'Steer the game', buttons: KEYS.map(([label, command, keycode, alt]) => ({ label, command, price: 0, keycode, ...(alt ? { alt_keycodes: [alt] } : {}), style: { bg: '', text: '' } })) },
+                `${at}: the new buttons go with their keys`);
+            assert.deepStrictEqual(rs.prepare('panels', sentRows, { panels: ROWS })[1].buttons.map((b) => [b.keycode, b.alt_keycodes]), KEYS.map((k) => [k[2], k[3] ? [k[3]] : undefined]),
+                'the server writes a new button\'s keys');
+            assert.deepStrictEqual(pressPuts.at(-1).commands, { f: { label: 'Fwd', does: 'sound', sound: 'bonk' },
+                ...Object.fromEntries(KEYS.map(([label, command], i) => [command, { label, does: 'stage', stage: ['up', 'down', 'left', 'right', 'a', 'b'][i] }])) }, `${at}: each played on the stage`);
             // Two questions at once: the first answer comes last, and is about a name that is not there any more.
             const name = (v) => p.evaluate(`(() => { const i = document.querySelector('#pt-name'); i.value = ${JSON.stringify(v)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
             const said = () => p.evaluate(`document.querySelector('#pt-name-problem').textContent`);

@@ -155,7 +155,7 @@
     }
     const doesOf = (command) => {
         const m = st.presses && Object.hasOwn(st.presses.commands, String(command ?? '')) ? st.presses.commands[command] : null;
-        return m ? { does: m.does, sound: m.sound || '', say: m.say || '' } : { does: 'nothing', sound: '', say: '' };
+        return m ? { does: m.does, sound: m.sound || '', say: m.say || '', stage: m.stage || '' } : { does: 'nothing', sound: '', say: '', stage: '' };
     };
     function drawRow(row) {
         return el('div', { class: 'pt-rs-row', 'aria-hidden': 'true' },
@@ -170,7 +170,10 @@
     }
     // ── What a press does on your stream (server/integrations/rs-presses.js): the choice is Live's, kept by command ──
     const DOES = [['nothing', 'Nothing here'], ['sound', 'Play one of your sounds'], ['say', 'Read out a line you write'],
-        ['overlay', 'Show "NAME pressed LABEL" on your overlay'], ['chat', 'Say "NAME pressed LABEL" in chat']];
+        ['overlay', 'Show "NAME pressed LABEL" on your overlay'], ['chat', 'Say "NAME pressed LABEL" in chat'], ['stage', 'Play it on your stage']];
+    // Add steering buttons: a key each on robotstreamer.com (keycode, and W S A D as alt_keycodes), each played on the stage.
+    const STEER = [['Forward', 38, 87, 'up'], ['Back', 40, 83, 'down'], ['Left', 37, 65, 'left'], ['Right', 39, 68, 'right'],
+        ['Harvest', 32, 0, 'a'], ['Water', 88, 0, 'b']];
     const pressed = () => { st.pressDirty = true; sync(); };
     function doesEdit(b, ri, bi) {
         const id = `pt-does-${ri}-${bi}`;
@@ -179,7 +182,8 @@
             const input = (label, key, attrs) => el('div', { class: 'pt-field' }, el('label', { for: `${id}-${key}`, text: label }),
                 el('input', { id: `${id}-${key}`, class: 'form-input', value: b[key] || '', autocomplete: 'off', ...attrs, on: { input: (e) => { b[key] = e.target.value; pressed(); } } }));
             extra.replaceChildren(b.does === 'sound' ? input('Which sound (its !command)', 'sound', { list: 'pt-sounds', spellcheck: 'false', autocapitalize: 'off', maxlength: 40 })
-                : b.does === 'say' ? input('The line it reads out (only your words are read)', 'say', { maxlength: 200 }) : '');
+                : b.does === 'say' ? input('The line it reads out (only your words are read)', 'say', { maxlength: 200 })
+                    : b.does === 'stage' ? input('The word it plays: up, down, left, right, a, b or your game\'s own', 'stage', { list: 'pt-stage-words', spellcheck: 'false', autocapitalize: 'off', maxlength: 40 }) : '');
         };
         drawExtra();
         return el('div', { class: 'pt-does' }, el('div', { class: 'pt-field' }, el('label', { for: id, text: 'What it does on your stream' }),
@@ -191,20 +195,32 @@
         return el('fieldset', { class: 'pt-row pt-presses' }, el('legend', { text: 'Presses on your stream' }),
             el('label', { class: 'ovk-set-row ovk-set-switch' },
                 el('span', { class: 'ovk-set-text' }, el('b', { text: 'Buttons do something while you are live' }),
-                    el('small', { text: 'Only the buttons you choose below. One press in 5 seconds a person.' })),
+                    el('small', { text: 'Only the buttons you choose below. One press in 5 seconds a person, on your stage one in 0.3 seconds.' })),
                 el('input', { type: 'checkbox', class: 'ovk-switch pt-presses-on', role: 'switch', checked: p.on, on: { change: (e) => { p.on = e.target.checked; pressed(); } } })),
             el('div', { class: 'pt-field' }, el('label', { for: 'pt-cooldown', text: 'Seconds before the same button works again' }),
                 el('input', { id: 'pt-cooldown', class: 'form-input', inputmode: 'numeric', pattern: '[0-9]*', value: String(p.cooldown || 0),
                     on: { input: (e) => { p.cooldown = Number(e.target.value) || 0; pressed(); } } })),
-            el('datalist', { id: 'pt-sounds' }, (st.sounds || []).map((c) => el('option', { value: c }))));
+            el('datalist', { id: 'pt-sounds' }, (st.sounds || []).map((c) => el('option', { value: c }))),
+            el('datalist', { id: 'pt-stage-words' }, ['up', 'down', 'left', 'right', 'a', 'b'].map((w) => el('option', { value: w }))));
     }
     function commandsOf() {
         const commands = {};
         for (const row of st.rows) for (const b of row.buttons) {
             if (!b.command || !b.does || b.does === 'nothing') continue;
-            commands[b.command] = { label: b.label, does: b.does, ...(b.does === 'sound' ? { sound: b.sound || '' } : {}), ...(b.does === 'say' ? { say: b.say || '' } : {}) };
+            commands[b.command] = { label: b.label, does: b.does, ...(b.does === 'sound' ? { sound: b.sound || '' } : {}), ...(b.does === 'say' ? { say: b.say || '' } : {}),
+                ...(b.does === 'stage' ? { stage: b.stage || '' } : {}) };
         }
         return commands;
+    }
+    // One row of six, added to the form only (nothing is saved until Save); the buttons there stay.
+    function addSteering() {
+        const taken = new Set(st.rows.flatMap((r) => r.buttons.map((b) => b.command)));
+        const free = (c) => { let n = c; for (let i = 2; taken.has(n); i++) n = `${c}${i}`; taken.add(n); return n; };
+        st.rows.push({ label: 'Steer the game', buttons: STEER.map(([label, keycode, alt, stage]) => ({ label, command: free(label.toLowerCase()), price: 0,
+            keycode, ...(alt ? { alt_keycodes: [alt] } : {}), style: { bg: '', text: '' }, does: 'stage', sound: '', say: '', stage })) });
+        st.rowsDirty = true; st.pressDirty = true;
+        drawRows(); rowsChanged(); sync();
+        say(`Steering buttons added. Save to put them on ${st.label}.${st.presses.on ? '' : ' Turn on "Buttons do something while you are live" too.'}`, 'ok');
     }
 
     const rowsChanged = debounce(async () => {
@@ -252,8 +268,10 @@
                         on: { click: () => { row.buttons.push({ label: '', command: '', price: 0, style: { bg: '', text: '' } }); drawRows(); touched(); } } }),
                     el('button', { type: 'button', class: 'ovk-btn ovk-btn--danger', text: `Remove row ${ri + 1}`,
                         on: { click: () => { st.rows.splice(ri, 1); drawRows(); touched(); } } })));
-        }), el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', disabled: st.rows.length >= max.rows, text: 'Add a row',
-            on: { click: () => { st.rows.push({ label: '', buttons: [] }); drawRows(); touched(); } } }));
+        }), el('div', { class: 'pt-actions' }, el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet', disabled: st.rows.length >= max.rows, text: 'Add a row',
+            on: { click: () => { st.rows.push({ label: '', buttons: [] }); drawRows(); touched(); } } }),
+            st.presses ? el('button', { type: 'button', class: 'ovk-btn ovk-btn--quiet pt-steer', disabled: st.rows.length >= max.rows || max.buttons < STEER.length,
+                text: 'Add steering buttons', on: { click: addSteering } }) : null));
         if (window.OpenVibeColorPicker) window.OpenVibeColorPicker.init(list);
     }
 
@@ -309,7 +327,7 @@
         }
         return run(async () => {
             // The rows are RobotStreamer's (one save a minute); what a press does is Live's own, saved right after.
-            const panels = st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, ...b }) => b) }));
+            const panels = st.rows.map((r) => ({ ...r, buttons: r.buttons.map(({ does, sound, say, stage, ...b }) => b) }));
             const out = st.rowsDirty ? await api(base(), { method: 'PUT', body: named({ panels }) }) : { changed: false };
             // Saved with every change of the rows too: a press finds its button by the command, says it by the label.
             if (st.presses && (st.pressDirty || st.rowsDirty)) {

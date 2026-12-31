@@ -10,8 +10,11 @@
  *
  * Only a command the streamer mapped does anything, on `down` only, and only what the streamer chose for it: one of
  * the channel's sounds (Chat plays it), a line the streamer wrote read aloud (Chat speaks it), the overlay's "NAME
- * pressed LABEL" moment, or that line in chat. One press in 5 s per person, one in a second per robot, and the
- * streamer's own wait per button. The presser's name is text, cleaned like a relayed chat name; a hidden or banned
+ * pressed LABEL" moment, that line in chat, or a word played on the stage of the robot the slot shows on OpenVibe.Bot
+ * (up, down, left, right, a, b or one of the game's buttons; Bot's stageRelay, the presser as an `rs` guest player, as
+ * a relayed chat `!word` is). One press in 5 s per person, one in a second per robot, and the streamer's own wait per
+ * button; steering the stage goes faster: one press in 300 ms per person and at most ten a second per robot, and the
+ * streamer's wait is not for it. The presser's name is text, cleaned like a relayed chat name; a hidden or banned
  * RobotStreamer name and a name the word filter flags do nothing. Nothing a presser sends is ever spoken.
  */
 const WebSocket = require('ws');
@@ -21,7 +24,10 @@ const overlay = require('../overlay/overlay-alerts');
 const chatReads = require('../chat/chat-reads');
 const wordFilter = require('../chat/word-filter');
 
-const DOES = ['sound', 'say', 'overlay', 'chat'];
+const DOES = ['sound', 'say', 'overlay', 'chat', 'stage'];
+// A stage word, as Bot's stage/chat route takes one (and chat-relay-service's !word).
+const STAGE_WORD = /^[a-z0-9][a-z0-9_.-]{0,39}$/;
+const STAGE_PERSON_MS = 300, STAGE_PER_SECOND = 10, STAGE_ROBOT_MS = 5000;
 const PERSON_MS = 5000, ROBOT_MS = 1000, MAX_COOLDOWN = 600, MAX_COMMANDS = 72;
 const FIRST_WAIT_MS = 2000, MAX_WAIT_MS = 60000, STEADY_MS = 30000, ASK_MS = 5000, NOWHERE_MS = 600000;
 const RS_ORIGIN = 'https://robotstreamer.com';
@@ -74,6 +80,10 @@ function check(body) {
             out.say = plain(m.say);
             if (!out.say || [...out.say].length > 200) problems.push(`${who}: write the line it says, 1 to 200 characters.`);
         }
+        if (does === 'stage') {
+            out.stage = String(m.stage || '').trim().toLowerCase().replace(/^!+/, '');
+            if (!STAGE_WORD.test(out.stage)) problems.push(`${who}: write the word it plays on your stage, like up, left or a.`);
+        }
         commands[command] = out;
     }
     if (problems.length) return { problems };
@@ -93,6 +103,7 @@ async function press(l, data) {
     if (l.channelId && [String(data.user ?? ''), name].some((n) => chatReads.isRelayUserHidden(l.channelId, 'rs', n))) return 'hidden';
     const now = clock();
     const person = String(data.user_id ?? '0') !== '0' ? `id:${data.user_id}` : `name:${name.toLowerCase()}`;
+    if (map.does === 'stage') return await stagePress(l, map.stage, name, person, now);
     if (now - l.lastAny < ROBOT_MS) return 'robot';
     if (now - (l.people.get(person) ?? -Infinity) < PERSON_MS) return 'person';
     if (now - (l.commandAt.get(command) ?? -Infinity) < l.settings.cooldown * 1000) return 'cooldown';
@@ -115,6 +126,41 @@ async function press(l, data) {
         await delivery.event(target, { type: 'system', message: `${name} pressed ${map.label}`, timestamp: new Date(now).toISOString() });
     }
     return map.does;
+}
+
+/**
+ * The robot this slot shows (server/bot/embed.js robotFor: the slot's own, none, or the channel's), read again at most
+ * every 5 s so a slot or channel that changed robots steers the new one. A failed read is no robot, and is not kept.
+ */
+async function shownRobot(l, now) {
+    if (l.stageRobot && now - l.stageRobot.at < STAGE_ROBOT_MS) return l.stageRobot.id;
+    try {
+        const embed = require('../bot/embed');
+        const channel = l.channelId ? await db.getChannelById(l.channelId) : null;
+        const slot = l.msId ? await db.get('SELECT bot_attach FROM managed_streams WHERE id = ?', [l.msId]) : null;
+        l.stageRobot = { id: embed.robotFor(channel, slot) || null, at: now };
+        return l.stageRobot.id;
+    } catch { return null; }
+}
+
+/** A press mapped to the stage: its own pace, then the word on the robot's stage; Bot's handled false does nothing. */
+async function stagePress(l, word, name, person, now) {
+    if (!word) return null;
+    if (now - (l.stagePeople.get(person) ?? -Infinity) < STAGE_PERSON_MS) return 'person';
+    while (l.stageTimes.length && now - l.stageTimes[0] >= 1000) l.stageTimes.shift();
+    if (l.stageTimes.length >= STAGE_PER_SECOND) return 'robot';
+    l.stageTimes.push(now);
+    l.stagePeople.set(person, now);
+    if (l.stagePeople.size > 1000) for (const [k, t] of l.stagePeople) if (now - t >= STAGE_PERSON_MS) l.stagePeople.delete(k);
+    const robot = await shownRobot(l, now);
+    if (!robot || l.stopped) return 'no-stage';
+    let out;
+    try { out = await require('../bot/bot-client').stageRelay(robot, { platform: 'rs', name }, word); } catch (e) {
+        // Bot away or refusing: said once a minute, not at the pace of a held arrow.
+        if (now - (l.stageWarnedAt ?? -Infinity) >= 60000) { l.stageWarnedAt = now; console.warn(`[RS presses] robot ${l.robotId}: stage:`, e && e.message); }
+        return 'unavailable';
+    }
+    return out && out.handled ? 'stage' : 'not-stage';
 }
 
 async function connect(l) {
@@ -169,7 +215,8 @@ async function start(stream, integration) {
     const l = { streamId: stream.id, userId: stream.user_id, slotId: integration.managed_stream_id || null, robotId,
         token: integration.token, ownerId: String(integration.owner_id || ''), url: integration.control_url || '', settings,
         stopped: false, ws: null, timer: null, wait: FIRST_WAIT_MS, openedAt: 0, lastAny: -Infinity,
-        people: new Map(), commandAt: new Map(), channelId: null, ownerName: '' };
+        people: new Map(), commandAt: new Map(), channelId: null, ownerName: '',
+        msId: stream.managed_stream_id || integration.managed_stream_id || null, stageRobot: null, stageTimes: [], stagePeople: new Map() };
     listeners.set(robotId, l);
     try {
         const channel = stream.channel_id ? await db.getChannelById(stream.channel_id) : await db.getChannelByUserId(stream.user_id);
@@ -214,5 +261,5 @@ async function save(userId, slotId, body) {
     return out.settings;
 }
 
-module.exports = { start, stop, press, check, read, save, settingsOf, nameOf, listeners, PERSON_MS, ROBOT_MS,
+module.exports = { start, stop, press, check, read, save, settingsOf, nameOf, listeners, PERSON_MS, ROBOT_MS, STAGE_PERSON_MS, STAGE_PER_SECOND,
     _set: (o) => { if (o.Socket) Socket = o.Socket; if (o.clock) clock = o.clock; if (o.later) later = o.later; if (o.address) address = o.address; } };
