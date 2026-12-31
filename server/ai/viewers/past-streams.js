@@ -25,6 +25,11 @@ const MAX_DIGEST = 240;
 const PERSONA_MEMORY_LIMIT = 700;
 const SOURCE_SCAN = 12;
 const VERIFY_BUDGET_MS = 3000;
+// The most past streams one saved memory may cite. The fold asks Media about each one (six at a time, see
+// lookups.publicPartsForStreams) inside VERIFY_BUDGET_MS, so 12 is two rounds. A memory is never trimmed to fit: the
+// fold starts it over from the current streams instead (fold.js), so every source its words came from stays listed and
+// a withdrawn one still clears it. A memory saved with more (before this cap) is not sent until a fold replaces it.
+const MAX_SOURCES = 12;
 
 function clip(value, max) {
     return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
@@ -157,7 +162,8 @@ async function freshPublicRecordings(streamIds) {
  * recorded, a non-public default with no recording, a stream that is gone or not this channel's, or Media answering
  * that it lists no public recording. `unknown` is everything not proven either way (Media down or slow, a partial page,
  * a failed local read, or a recording a local-only check cannot settle): it never reaches a prompt, and a memory built
- * on it is kept, never cleared.
+ * on it is kept, never cleared. When the database itself could not be read, the answer also says `failed: true`
+ * (every stream unknown), so a caller can tell a failed read from a local check that cannot settle a recording.
  */
 async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = null, localOnly = false } = {}) {
     const out = emptyAssessment();
@@ -187,7 +193,7 @@ async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = n
             LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
             LEFT JOIN rundown_visibility v ON v.stream_id = s.id
             WHERE s.user_id = ? AND s.id IN (${marks})`, [uid, ...ids]);
-        if (!Array.isArray(rows)) { for (const id of ids) out.unknown.add(id); return out; }
+        if (!Array.isArray(rows)) { for (const id of ids) out.unknown.add(id); out.failed = true; return out; }
         const found = new Set();
         const toVerify = [];
         for (const row of rows) {
@@ -230,6 +236,7 @@ async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = n
     } catch {
         const failed = emptyAssessment();
         for (const id of ids) failed.unknown.add(id);
+        failed.failed = true;
         return failed;
     }
 }
@@ -314,6 +321,11 @@ function memoryStatus(ids, status) {
     return 'unknown';
 }
 
+/** Does a memory built on these sources cite more than the fold can check with Media in time? */
+function tooManySources(ids) {
+    return Array.isArray(ids) && ids.length > MAX_SOURCES;
+}
+
 /** Normalize provenance stored beside a persisted memory. */
 function sourceIds(value) {
     let list = value;
@@ -332,6 +344,6 @@ function memoryWithHistory(memory, pastDigest) {
 }
 
 module.exports = {
-    loadPastStreams, digest, formatDigest, memoryWithHistory, sourceStatus, memoryStatus, sourceIds,
-    MAX_ITEMS, MAX_TITLE, MAX_SUMMARY, MAX_DIGEST, PERSONA_MEMORY_LIMIT,
+    loadPastStreams, digest, formatDigest, memoryWithHistory, sourceStatus, memoryStatus, sourceIds, tooManySources,
+    MAX_ITEMS, MAX_SOURCES, MAX_TITLE, MAX_SUMMARY, MAX_DIGEST, PERSONA_MEMORY_LIMIT,
 };

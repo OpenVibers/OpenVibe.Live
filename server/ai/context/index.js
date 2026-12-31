@@ -203,7 +203,8 @@ async function savedChannel(userId) {
  * Stored memories that cite past-stream sources (brain_json.past_stream_ids, settings_json.past_stream_ids) must
  * stop contributing as soon as a source is withdrawn (deleted write-up, hidden/out episode, private audience,
  * opt-out), and a source that cannot be settled keeps its memory out of the prompt too. A local check (no Media
- * call); the fold re-verifies fresh with Media. `channel` is savedChannel's answer.
+ * call); the fold re-verifies fresh with Media, so a memory with more sources than it checks is never sent.
+ * `channel` is savedChannel's answer.
  * → { allowedBots: Set(bot id) | null, channelAllowed, channelMemory, settled }
  */
 async function trustedMemories(userId, bots, channel) {
@@ -225,8 +226,11 @@ async function trustedMemories(userId, bots, channel) {
     try { status = await ps.sourceStatus(userId, [...wanted], { localOnly: true }); } catch { status = null; }
     if (!status) status = { eligible: new Set(), withdrawn: new Set(), unknown: new Set(wanted) };
     const allowedBots = new Set();
-    for (const [id, ids] of botIds) if (ps.memoryStatus(ids, status) === 'eligible') allowedBots.add(id);
-    const channelAllowed = !channelIds.length || ps.memoryStatus(channelIds, status) === 'eligible';
+    // A memory citing more sources than the fold can check with Media (saved before the cap) is not sent: only the
+    // fold's Media check can see some withdrawals, and it does not ask about these. The next fold replaces it.
+    const trusted = (ids) => !ps.tooManySources(ids) && ps.memoryStatus(ids, status) === 'eligible';
+    for (const [id, ids] of botIds) if (trusted(ids)) allowedBots.add(id);
+    const channelAllowed = !channelIds.length || trusted(channelIds);
     return { allowedBots, channelAllowed, channelMemory: channelAllowed ? channelMemory : '', settled: settled && !status.unknown.size };
 }
 
