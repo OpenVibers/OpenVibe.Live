@@ -117,6 +117,10 @@
         let firstPacketAt = null;     // when this transport's first video packet arrived (null until then)
         let lastFreezeFresh = false;  // the last freeze began before this transport showed a frame
         let device = false;           // pictures arrive but this device does not draw them (deviceCase): no recovery
+        // Whose the last freeze was when it began: 'device' for one the ladder let be because this device does not draw
+        // what arrives, '' for any other (a start-up without a first frame among them). Kept with the freeze like
+        // lastFreezeFresh: a first frame that comes before the telemetry does not make a start-up freeze the device's.
+        let lastFreezeCause = '';
 
         // A late first packet cannot extend the deadline of a transport the ladder already restarted.
         const inFirstFrameGrace = (at) => !hasFrame && firstPacketAt !== null
@@ -141,6 +145,8 @@
             get hasFrame() { return hasFrame; },
             /** The last freeze began on a transport that had not shown a frame yet (its first frame never came in time). */
             get lastFreezeFresh() { return lastFreezeFresh; },
+            /** Whose the last freeze was when it began: 'device' (the ladder let it be, see setDevice) or ''. */
+            get lastFreezeCause() { return lastFreezeCause; },
             /**
              * This transport has not shown a frame yet and is inside its first-frame grace: starting, not frozen (the rule
              * tick() waits on). The telemetry carries it, so the server does not count what the player is waiting out.
@@ -225,6 +231,7 @@
                 lastPacketAt = now();
                 firstPacketAt = null;
                 lastFreezeFresh = false;
+                lastFreezeCause = '';
             },
             /** A new decoded frame: the picture moved. */
             markFrame(at) {
@@ -249,7 +256,7 @@
                 if (held) {
                     // Waiting for the source. A picture that is still counts as a freeze (once), tagged with the reason.
                     if (stalledFor >= th.freezeMs) {
-                        if (freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; lastFreezeFresh = !hasFrame; }
+                        if (freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; lastFreezeFresh = !hasFrame; lastFreezeCause = ''; }
                     } else {
                         closeFreeze(t0);
                     }
@@ -257,7 +264,7 @@
                 }
                 // A fresh transport that has not shown a frame is probed as ever, on any device.
                 if (device && hasFrame) {
-                    if (stalledFor >= th.freezeMs && freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; lastFreezeFresh = !hasFrame; }
+                    if (stalledFor >= th.freezeMs && freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; lastFreezeFresh = !hasFrame; lastFreezeCause = 'device'; }
                     else if (stalledFor < th.freezeMs) closeFreeze(t0);
                     return { action: 'none', stage, stalledFor, reason: 'device' };
                 }
@@ -281,6 +288,7 @@
                     freezeStartedAt = lastFrameAt;
                     freezeCount++;
                     lastFreezeFresh = !hasFrame;
+                    lastFreezeCause = '';
                 }
                 if (stage === 0) {
                     stage = 1; stageAt = t0; keyframeAsks = 1; lastAskAt = t0;
@@ -394,6 +402,20 @@
      */
     function pageRoomSteps(keep) {
         const html = () => document.documentElement;
+        /**
+         * The data-ov-motion the person's setting puts on the page now, as the Shared loader paints it (theme-loader.js
+         * applyDisplay: Off → off, Calm (or Auto on a calm device) → reduced, Full → full, Auto → none), or undefined when
+         * the loader cannot say. Read at the moment the page is given back, so a setting changed meanwhile is the one shown.
+         */
+        const chosenMotion = () => {
+            try {
+                const L = typeof window !== 'undefined' && window.OpenVibeThemeLoader;
+                const D = L && L.display;
+                if (!D || typeof D.get !== 'function' || typeof D.motion !== 'function') return undefined;
+                const m = D.motion();
+                return m === 'off' ? 'off' : m === 'calm' ? 'reduced' : D.get().motion === 'full' ? 'full' : null;
+            } catch { return undefined; }
+        };
         let motionWas, motionSet = false, liteAdded = false;
         const paused = new Set();
         const other = (v) => v && v.tagName === 'VIDEO' && v !== (keep && keep()) && v.muted;
@@ -413,9 +435,15 @@
                 off() {
                     const el = html();
                     el.removeAttribute('data-ov-room');
-                    // The person's own choice made meanwhile stays.
-                    if (motionSet && el.getAttribute('data-ov-motion') === 'reduced') {
-                        if (motionWas) el.setAttribute('data-ov-motion', motionWas); else el.removeAttribute('data-ov-motion');
+                    // The person's own choice stays, made before or meanwhile (12-30, #2171's review: Full, then the room's
+                    // Calm, then the person chose Calm, came back as Full): their setting now, not the attribute before.
+                    if (motionSet) {
+                        const chosen = chosenMotion();
+                        if (chosen !== undefined) {
+                            if (chosen) el.setAttribute('data-ov-motion', chosen); else el.removeAttribute('data-ov-motion');
+                        } else if (el.getAttribute('data-ov-motion') === 'reduced') {
+                            if (motionWas) el.setAttribute('data-ov-motion', motionWas); else el.removeAttribute('data-ov-motion');
+                        }
                     }
                     if (liteAdded) el.classList.remove('rs-lite');
                     motionSet = liteAdded = false;
@@ -703,6 +731,10 @@
         let repaints = 0;
         // The decoder's counts over the last ten seconds (deviceCase), on screen and in front only, and the page's room.
         let counts = [];
+        // When the room last took a step: the next step is judged only on counts from then on. The counts themselves are
+        // kept, because they are also the stall clock that lets the device's verdict go (12-30, #2171's review: clearing them
+        // at a step held a decoder that had stopped for 21 s without a keyframe ask instead of 10).
+        let stepFrom = null;
         let store = null;
         try { store = opts.roomSteps && typeof sessionStorage !== 'undefined' ? sessionStorage : null; } catch { /* */ }
         const room = opts.roomSteps ? createRoom({ now, steps: opts.roomSteps, store, thresholds: opts.thresholds }) : null;
@@ -760,6 +792,7 @@
          */
         const unobserved = () => {
             counts = [];
+            stepFrom = null;
             if (room) room.unseen();
         };
 
@@ -930,10 +963,12 @@
                         : 'pictures stopped arriving or were lost: recovering as usual');
             }
             if (!room || (verdict !== 'device' && verdict !== 'ok')) return;
+            // The next verdict for the room is about the page as it is now: ten seconds of counts since the step.
+            if (stepFrom !== null && t - stepFrom < ladder.thresholds.deviceWindowMs) return;
             const did = room.update(verdict === 'device');
             if (did === 'step') {
                 note(`made room on the page: step ${room.level} of ${room.steps}`);
-                counts = [];   // the next verdict is about the page as it is now
+                stepFrom = t;
             } else if (did === 'undo') {
                 note('the device kept up for five minutes: the page is as it was');
             }
@@ -953,9 +988,10 @@
                 delayMs: lastDelayMs,
                 fresh: ladder.lastFreezeFresh,
                 starting: ladder.starting,
-                // From this transport's own state: one that has not shown a frame is probed by the ladder as ever
-                // (tick), so its freeze is not the device's even while the device's verdict stays.
-                cause: ladder.device && ladder.hasFrame && !held ? 'device' : '',
+                // The cause the last freeze had when it began, as fresh is (12-30, #2171's review: a start-up freeze on a
+                // fresh transport whose first frame came just before this message was sent as the device's), and only while
+                // the device's verdict still stands: a device freeze that is now read as stuck or lost is recovered as ours.
+                cause: ladder.lastFreezeCause === 'device' && ladder.device ? 'device' : '',
             });
             try { opts.send(t); } catch { /* the socket is gone; the ladder still runs */ }
         };

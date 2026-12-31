@@ -13,7 +13,8 @@
  *   D. The page's steps: Calm and lite on this page only (the person's setting stays), other muted videos pause.
  *   E. The server: a device freeze is named (cause=device) and not counted as ours.
  *   F. A fresh transport the player got for its own reasons (#2171's review): the monitor asks the new transport whether
- *      its video is on screen, a fresh transport without a frame is not cause=device, and the well minutes are watched.
+ *      its video is on screen, a fresh transport without a frame is not cause=device, and the well minutes are watched;
+ *      a step of room does not start the stall clock again; a start-up freeze keeps the cause it began with.
  *
  *   node test/viewer-device-room.test.js
  */
@@ -28,6 +29,7 @@ function fakeElement(tag) {
     const attrs = new Map(), classes = new Set();
     return {
         tagName: String(tag || '').toUpperCase(), children: [],
+        style: { getPropertyValue: () => '', setProperty() {}, removeProperty() {} },
         getAttribute: (n) => (attrs.has(n) ? attrs.get(n) : null),
         setAttribute: (n, v) => attrs.set(n, String(v)),
         removeAttribute: (n) => attrs.delete(n),
@@ -230,9 +232,10 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         await r.run(60);
         assert.equal(r.mon.ladder.device, false, 'the device keeps up again');
         assert.deepEqual(r.stages, ['on0'], 'no second step');
-        await r.run(250);
+        // The step at 11 s is judged on the ten seconds after it: well from 21 s.
+        await r.run(249);
         assert.deepEqual(r.stages, ['on0'], 'not yet five minutes');
-        await r.run(10);
+        await r.run(1);
         assert.deepEqual(r.stages, ['on0', 'off0'], 'five well minutes: given back');
         assert.equal(r.store.getItem('ov_room'), null, 'and forgotten');
     });
@@ -273,16 +276,34 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         r.mon.retarget({ codec: 'video/H264', onScreen: () => true });
         r.received = r.decoded = r.dropped = r.packets = 0;
         const asks = r.asks();
-        // B draws once, then nothing more is decoded for good while everything arrives, nothing lost.
+        // B decodes at seconds 1 and 2, then nothing more for good while everything arrives (30 a second), nothing lost.
         r.second = async () => { r.t += 1000; r.packets += 300; r.received += 30; if (r.received <= 60) r.decoded += 30; await r.mon.poll(); };
         await r.run(2);
         assert.equal(r.mon.ladder.hasFrame, true, 'B showed a frame');
-        // Its first ten seconds still hold the drawn burst (a device verdict, one more step, the counts start again);
-        // the next ten have nothing decoded at all.
-        await r.run(25);
-        assert.equal(r.mon.ladder.device, false, 'ten seconds of nothing decoded on B: stuck, the latch lets go');
-        assert.ok(r.asks() > asks, 'and a keyframe is asked');
+        await r.run(9);
+        // B+11: its first ten seconds still hold the drawn second (a device verdict, and one more step of room)…
+        assert.deepEqual(r.stages, ['on0', 'on1'], 'the second step at B+11');
+        assert.equal(r.asks() - asks, 0, 'B+11: no ask yet');
+        // …and the step does not start the stall clock again (#2171's review: the first ask came at B+22).
+        await r.run(1);
+        assert.equal(r.mon.ladder.device, false, 'B+12: ten seconds since the last decode, stuck, the latch lets go');
+        assert.equal(r.asks() - asks, 1, 'B+12: a keyframe is asked');
+        await r.run(1);
+        assert.equal(r.asks() - asks, 1, 'B+13: one ask in two seconds');
         assert.ok(String(r.mon.report()).includes('none is decoded'));
+    });
+    await check('F1b the same swap with a weak device on B: no keyframe ask, whatever the steps', async () => {
+        let aCarries = true;
+        const r = rig({ drawn: weak, dropped: 6, onScreen: () => aCarries });
+        await r.run(11);
+        aCarries = false;
+        r.mon.retarget({ codec: 'video/H264', onScreen: () => true });
+        r.received = r.decoded = r.dropped = r.packets = 0;
+        const asks = r.asks();
+        await r.run(60);
+        assert.equal(r.mon.ladder.device, true);
+        assert.equal(r.asks() - asks, 0, 'weak bursts are the device\'s: no ask');
+        assert.equal(r.restarts + r.rebuilds, 0);
     });
     await check('F2 the stuck-picture re-attach watches the new transport after a swap', async () => {
         let aCarries = true;
@@ -333,6 +354,50 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         }
     });
 
+    await check('first-frame-before-report: a start-up freeze on a fresh transport is ours even when its first frame comes before the report', async () => {
+        const broadcastServer = require('../server/streaming/broadcast-server');
+        const viewerHealth = require('../server/streaming/viewer-health');
+        // The swap at 11 s, the first packet at 12, the start-up freeze at 17 (five seconds of grace), the telemetry at 20
+        // and 25. The first frame comes at 19, 20 or 21; from then on B is the same weak device (a still picture every
+        // seven seconds, the device's freeze).
+        for (const firstAt of [19, 20, 21]) {
+            viewerHealth.reset();
+            const r = rig({ drawn: weak, dropped: 6 });
+            await r.run(11);
+            assert.equal(r.mon.ladder.device, true);
+            r.mon.retarget({ codec: 'video/H264', onScreen: () => true });
+            r.received = r.decoded = r.dropped = r.packets = 0;
+            const sent = r.telemetry().length;
+            const streamId = 4800 + firstAt;
+            // The server starts a new tracker for a fresh transport: a new client, the real handler.
+            const client = { role: 'viewer', peerId: `peer-b-${firstAt}`, streamId };
+            const ws = { readyState: 1, bufferedAmount: 0, send: () => {} };
+            const realLog = console.log;
+            const totals = [];
+            r.second = async () => {
+                r.t += 1000; r.packets += 300; r.received += 30;
+                const s = r.t / 1000;
+                if (s >= firstAt) { r.dropped += 6; r.decoded += weak[(s - firstAt) % weak.length]; }
+                await r.mon.poll();
+                for (const m of r.telemetry().slice(sent + totals.length)) {
+                    console.log = () => {};
+                    try { broadcastServer._handleSfuViewerTelemetry(ws, client, m, r.t); } finally { console.log = realLog; }
+                    totals.push({ at: s, freezeCount: m.data.freezeCount, cause: m.data.cause, total: viewerHealth.streamFreezes(streamId) });
+                }
+            };
+            await r.run(9);   // to 20 s
+            const at20 = totals.find((x) => x.at === 20);
+            assert.ok(at20 && at20.freezeCount === 1, `first frame at ${firstAt}: the start-up freeze is in the report at 20 s`);
+            assert.equal(at20.cause, '', `first frame at ${firstAt}: not the device's`);
+            assert.equal(at20.total, 1, `first frame at ${firstAt}: +1`);
+            await r.run(40);   // to 60 s: the device's own freezes
+            assert.ok(r.mon.ladder.freezeCount > 1, `first frame at ${firstAt}: the device froze again on B`);
+            assert.ok(totals.some((x) => x.cause === 'device'), `first frame at ${firstAt}: the later freeze is the device's`);
+            assert.equal(viewerHealth.streamFreezes(streamId), 1, `first frame at ${firstAt}: a later device freeze is +0`);
+        }
+        viewerHealth.reset();
+    });
+
     // ── D: the page's steps ──
     await check('D1 the page\'s own work: Calm and lite on this page, the person\'s setting untouched, given back as it was', () => {
         const html = document.documentElement;
@@ -376,6 +441,48 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         assert.equal(idle.plays, 0, 'one that was not playing is not started');
         assert.equal(page.listeners.filter((l) => l.type === 'play').length, 0);
         page.videos = [];
+    });
+
+    await check('D1b the person changes the setting while the room is on: their setting now comes back, not the attribute before', () => {
+        // The real Shared theme-loader (the pinned release), painting the same page.
+        const html = document.documentElement;
+        const loaderStore = fakeStore();
+        const ctx = {
+            console, setTimeout, clearTimeout, localStorage: loaderStore,
+            getComputedStyle: () => ({ getPropertyValue: () => '' }), requestAnimationFrame: () => 0,
+            matchMedia: () => ({ matches: false, addEventListener() {}, addListener() {} }),
+            addEventListener() {}, dispatchEvent() {}, location: { hostname: 'openvibe.live', search: '', href: 'https://openvibe.live/' },
+            CustomEvent: class { constructor(type, o) { this.type = type; this.detail = o && o.detail; } },
+            document: { documentElement: html, head: null, readyState: 'complete', cookie: '', addEventListener() {},
+                querySelector: () => null, querySelectorAll: () => [], createElement: () => ({ setAttribute() {}, style: {} }) },
+        };
+        ctx.window = ctx; ctx.self = ctx;
+        vm.createContext(ctx);
+        vm.runInContext(fs.readFileSync(path.join(path.dirname(require.resolve('openvibe-shared/package.json')), 'theme-loader.js'), 'utf8'), ctx, { filename: 'theme-loader.js' });
+        const L = ctx.OpenVibeThemeLoader;
+        assert.ok(L && L.display, 'the Shared loader');
+        sandbox.window.OpenVibeThemeLoader = L;
+        try {
+            const steps = VH.pageRoomSteps(() => null);
+            L.display.set({ motion: 'full' });
+            assert.equal(html.getAttribute('data-ov-motion'), 'full');
+            steps[0].on();
+            assert.equal(html.getAttribute('data-ov-motion'), 'reduced', 'the room\'s Calm');
+            L.display.set({ motion: 'reduced' });   // the person chooses Calm meanwhile
+            steps[0].off();
+            assert.equal(html.getAttribute('data-ov-motion'), 'reduced', 'changed to Calm: Calm stays');
+            assert.equal(JSON.parse(loaderStore.getItem('ov_display')).motion, 'reduced', 'and it is their setting');
+            L.display.set({ motion: 'full' });
+            steps[0].on(); steps[0].off();
+            assert.equal(html.getAttribute('data-ov-motion'), 'full', 'untouched Full: Full');
+            steps[0].on();
+            L.display.set({ motion: 'auto' });   // back to Auto on a device that does not ask for calm
+            steps[0].off();
+            assert.equal(html.getAttribute('data-ov-motion'), null, 'changed to Auto: no attribute');
+        } finally {
+            delete sandbox.window.OpenVibeThemeLoader;
+            html.removeAttribute('data-ov-motion');
+        }
     });
 
     // ── E: the server ──

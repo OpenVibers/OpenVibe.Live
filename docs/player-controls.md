@@ -342,7 +342,14 @@ there is no third step.
 The verdict belongs to the device, not to one transport, so it stays when a fresh transport takes over; the watch then
 asks that transport's own `onScreen` (the player's answer is tied to its transport, and the first one's says "not on
 screen" for ever once another carries the picture, which also kept the stuck-picture re-attach off after every swap).
-A fresh transport that has not shown a frame is recovered as usual and is not reported as `cause=device`.
+A fresh transport that has not shown a frame is recovered as usual and is not reported as `cause=device`. A freeze keeps
+the cause it began with (as it keeps `fresh`): a start-up freeze whose first frame comes just before the report is still
+ours, and a device freeze is reported as the device's only while the device's verdict stands.
+
+A step of room is judged on the ten seconds after it, but the counts are not cleared: they are also what lets the
+verdict go, so a decoder that stops is asked for a keyframe ten seconds after its last decoded picture, step or no
+step. When the page is given back, Motion is what the person's setting says then (the Shared loader's display
+setting), not what the page showed before: a person who chose Calm while the room was on keeps Calm.
 
 The rig's row for it is `node scripts/playback-rig-webrtc.js off weak 1` (chat busy, drawn pictures a second at full
 speed and at 6x CPU slowdown, before and after the room). It was not run for this change: this PC's mediasoup has no
