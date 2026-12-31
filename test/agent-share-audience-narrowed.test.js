@@ -14,7 +14,8 @@
  *   - saving the sheet's audience again, unchanged, brings a stream left wider than it down (resave-legacy-link);
  *   - the narrowing commits with the sheet (the sharing system's onAudienceChange hook): a read that fails after the
  *     sheet answered cannot leave it undone, and a narrowing that fails refuses the sheet's write, so neither moves;
- *   - a caller that left before the answer reached them is followed all the same (their removed people's tickets).
+ *   - a caller that left before the answer reached them is followed all the same (their removed people's tickets);
+ *   - the viewers already watching go once the sheet's write commits, never before it and never when it rolls back.
  *
  * Sign-in is stubbed with an x-test-user header (as agent-share-ended-tickets.test.js does); everything after that is
  * production.
@@ -352,6 +353,42 @@ async function check(name, fn) {
             assert.deepStrictEqual(both.map((r) => r.status), [200, 200], JSON.stringify(both.map((r) => r.data)));
             assert.strictEqual(await visibilityOf(s), 'unlisted');
             assert.strictEqual((await read(s)).status, 404, 'without the link it is not found');
+        });
+        await check('watching-guests: the viewers already watching go once the sheet commits, and not when it rolls back', async () => {
+            // The viewer sockets and WHEP sessions (main's viewers.js): the doors are recorded, not real sockets.
+            const broadcast = require('../server/streaming/broadcast-server');
+            const whep = require('../server/streaming/whep-handler');
+            const privacy = require('../server/agent-streams/recording-privacy');
+            const doors = { broadcast: broadcast.closeAgentViewers, whep: whep.closeAgentViewers, queue: privacy.queue };
+            const closes = [];
+            broadcast.closeAgentViewers = (ms, keep) => {
+                closes.push({ ms, inTx: db.getDb().inTransaction(), link: keep({ via: 'link', subject: null }), owner: keep({ via: 'owner', subject: null }) });
+                return 0;
+            };
+            whep.closeAgentViewers = () => 0;
+            try {
+                const s = await make('unlisted');
+                await sheet(s.id, 'private');
+                const mine = closes.filter((c) => c.ms === s.ms);
+                assert.ok(mine.length >= 1, 'the narrowing closed the stream\'s guests');
+                assert.deepStrictEqual(mine.map((c) => c.inTx), mine.map(() => false), 'only after the sheet\'s transaction committed');
+                assert.ok(mine.every((c) => !c.link && c.owner), 'the link\'s viewers go, the owner\'s stay');
+                // A narrowing that fails after the stream's row was written rolls back with the sheet: nobody is closed.
+                const p = await make('public');
+                closes.length = 0;
+                let failed = 0;
+                privacy.queue = async (...a) => { if (!failed) { failed++; throw new Error('queue refused once'); } return await doors.queue(...a); };
+                const put = await call('PUT', `/api/v1/agent-stream/${p.id}/share`, { as: ANN, body: { audience: 'link' }, headers: { 'sec-fetch-site': 'same-origin' } });
+                await sharing._followed();
+                assert.strictEqual(failed, 1, 'the narrowing failed after its write');
+                assert.ok(put.status >= 400, `the sheet's write is refused (${put.status})`);
+                assert.strictEqual(await visibilityOf(p), 'public', 'the stream is unchanged');
+                assert.deepStrictEqual(closes.filter((c) => c.ms === p.ms && !c.link), [], 'and no viewer of the still-public stream was closed');
+            } finally {
+                broadcast.closeAgentViewers = doors.broadcast;
+                whep.closeAgentViewers = doors.whep;
+                privacy.queue = doors.queue;
+            }
         });
         await check('a refused Share sheet write changes nothing', async () => {
             const s = await make('unlisted');

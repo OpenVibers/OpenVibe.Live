@@ -84,6 +84,17 @@ Taking a person off the share on the Share sheet stops that person's tickets onc
 ticket is minted, first or renewed, only while the sharing system still lets its person in, so a share that ran out by
 its own date stops at the next renewal (ten minutes at most).
 
+The viewers already watching go with the change too (`server/agent-streams/viewers.js`). Each viewer socket and WHEP
+session notes how it came in: as the owner, with a link or share ticket, or to a public stream. A rotated link or a
+changed visibility closes every one but the owner's (the socket with `4003`, a WHEP session by closing its transport),
+unless the stream is public now. A share taken back closes the viewers it let that person in with, also once their
+ticket ran out. A join that was checked just before such a change and arrives just after it is refused, and the player
+asks again. A WHEP session from before this change has no note and counts as let in by the link, also when a share is taken back.
+A share taken back closes its viewers even when the tickets cannot be read or expired then, and at the socket and a
+WHEP offer a share's ticket counts only while the share still lets its person in, so a ticket left running lets nobody
+back. A switch to private asks again once the Share sheet's audience is saved: a viewer let in while it still said
+"everyone" goes then.
+
 A narrower audience chosen on the Share sheet narrows the stream too (`service.followShareAudience`): Only me or Specific
 people makes an unlisted or public stream private, and Anyone with the link makes a public one unlisted. It is the
 same change as the owner's own switch, so the old link stops opening it and every invited viewer's ticket stops at once;
@@ -95,6 +106,8 @@ before the save, in a transaction of its own (the sharing system asks Network fo
 transaction): a stream left wider than its sheet (by an older release, or a sheet narrowed before it followed) comes
 down to it, and a stream that already matches, or is narrower, is left as it is. When that check fails the save is
 refused and nothing moves.
+The viewers already watching a stream the sheet narrowed are closed once the sheet's write commits, and the share's
+viewers are asked again after its answer.
 
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.

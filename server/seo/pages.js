@@ -876,7 +876,8 @@ async function _recapMeta(streamId) {
         const found = await recap.getRecap(streamId);
         // Asked of the stored report the page would show (exact), so a broadcast that resumes past it does not approve it.
         if (found && !(found.stream && await recap.shownToEveryone(found.stream.id, { exact: true }).catch(() => false))) return null;
-        return found;
+        // The recording's picture as Media names it now (a name stored before it was made private is gone).
+        return found && await recap.vodPictureNow(found);
     });
     if (r === UNAVAILABLE) return _unavailableMeta(`/recap/${streamId}`, 'After-show report', 'this report', [['/moments', 'AI Moments'], ['/content', 'Content']]);
     if (!r) return null;

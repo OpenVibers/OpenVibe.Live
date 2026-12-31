@@ -322,7 +322,20 @@ async function update(row, { set = {}, event = null, expireGuestViews = false })
         if (stepEnv) stepOutbox = await require('../events/stream-events').enqueue(stepEnv);
     });
     if (outbox || stepOutbox) require('../events/stream-events').kick();
-    return await getByManagedStreamId(row.managed_stream_id);
+    // And the guests already watching go too: their sockets and WHEP sessions, not only their next join (./viewers).
+    // A row that cannot be read back counts as not public. A change made inside a caller's transaction (the Share
+    // sheet's, service.followShareAudience) closes them once that commits: closed before, a guest joining again in
+    // between still found the old row and its ticket running, and stayed; a write rolled back closes nobody.
+    let next;
+    try { next = await getByManagedStreamId(row.managed_stream_id); } catch (err) {
+        if (expireGuestViews) require('./viewers').closeGuests(row.managed_stream_id, null);
+        throw err;
+    }
+    if (expireGuestViews) {
+        const close = () => require('./viewers').closeGuests(row.managed_stream_id, next);
+        if (db.getDb().inTransaction()) db.getDb().afterCommit(close); else close();
+    }
+    return next;
 }
 
 /**
@@ -478,6 +491,13 @@ async function setVisibility(row, visibility) {
     if (!VISIBILITIES.includes(visibility)) return null;
     const { next, secret } = await writeVisibility(row, visibility);
     await sharing.setAudience(row, visibility);
+    // The sharing system's audience follows the row only now: until it did, it still said "everyone" (or "anyone with
+    // the link") to a page asking for a share ticket, and a viewer let in with that ticket came after the guests were
+    // closed above. Its share viewers are asked again against the saved audience (tickets.expireEndedShares). A
+    // narrowing made on the Share sheet (followShareAudience) is asked again after the sheet's answer (watchShareWrite).
+    if (visibility !== 'public') {
+        try { await require('./tickets').expireEndedShares(next); } catch (e) { console.warn('[AgentStream] share viewers after visibility:', e.message); }
+    }
     await afterVisibility(row, next, visibility);
     if (secret) next.unlisted_secret = secret;
     return next;

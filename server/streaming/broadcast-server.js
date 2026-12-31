@@ -46,6 +46,7 @@ const SFU_SEND_DOWN_TELL_MS = 2000;
 const SFU_SEND_DOWN_CLOSE_MS = 30000;
 const { turnEntries } = require('../net/turn');
 const whipHandler = require('./whip-handler');
+const agentViewers = require('../agent-streams/viewers');
 const viewerHealth = require('./viewer-health');
 // M30 step 3: the server caption engine's sessions (created lazily, nothing at load beyond this).
 const { createCaptionSessions, sanitizeCue, makeCueRateLimiter } = require('../ai/caption-sessions');
@@ -430,6 +431,8 @@ class BroadcastServer extends EventEmitter {
         // RTC port range and locked out real viewers and ingest.
         const ip = String(req.headers['cf-connecting-ip'] || (req.socket && req.socket.remoteAddress) || '');
         let agentStream = null;
+        let agentSeen = 0;
+        let agentAdmission = null;
         if (role === 'viewer') {
             let stream = null;
             try { stream = await db.getStreamById(streamId); } catch { stream = null; }
@@ -441,21 +444,30 @@ class BroadcastServer extends EventEmitter {
             // in, or the holder of an unlisted link's secret (all of whom the page exchanged for a view ticket). The
             // route already refuses to hand out the live session id to anybody else; this is the second check, on the
             // socket itself, so a page that forgets its ticket still shows nothing.
+            // Read before the row: a change of who may watch from here on is seen below (agent-streams/viewers.js).
+            agentSeen = stream.managed_stream_id ? agentViewers.generation(stream.managed_stream_id) : 0;
             agentStream = await agentRowForStream(stream);
-            if (agentStream && agentStream.visibility !== 'public') {
+            if (agentStream) {
                 const isOwner = !!(user && Number(user.id) === Number(agentStream.user_id));
-                let ticketed = false;
-                if (!isOwner) {
-                    const vt = url.searchParams.get('vt');
-                    if (vt) {
-                        try { ticketed = !!await require('../agent-streams/tickets').findViewById(vt, agentStream.managed_stream_id); } catch { ticketed = false; }
-                    }
+                // A public stream needs no ticket, but one presented is read: it says the viewer came in as the owner (their
+                // embed) and so stays when the stream is made private.
+                let ticket = null;
+                const vt = isOwner ? '' : url.searchParams.get('vt');
+                if (vt) {
+                    try {
+                        const tickets = require('../agent-streams/tickets');
+                        ticket = await tickets.findViewById(vt, agentStream.managed_stream_id);
+                        // A share's ticket only while the share still lets its person in (tickets.shareLetsIn).
+                        if (ticket && !await tickets.shareLetsIn(agentStream, ticket)) ticket = null;
+                    } catch { ticket = null; }
                 }
-                if (!isOwner && !ticketed) {
+                if (!isOwner && agentStream.visibility !== 'public' && !ticket) {
                     console.warn(`[Broadcast] Viewer refused for agent stream ${agentStream.public_id}: no view ticket`);
                     ws.close(4003, 'View ticket required');
                     return;
                 }
+                // How it came in: a rotated link, a switch to private or a share taken back closes it (closeAgentViewers).
+                agentAdmission = agentViewers.admission(agentStream, { user, ticket });
             }
             // Any other stream's picture asks what every read of a stream by its number asks (stream-gate.js): a named
             // unlisted slot's joins with its name (&slot=, which the player and the PIP add), and a session kept unlisted
@@ -489,9 +501,17 @@ class BroadcastServer extends EventEmitter {
             return;
         }
 
+        // Who may watch this agent stream changed while it was checked: its ticket may be one that change ended. Refused,
+        // and the player asks again with what it has now.
+        if (agentStream && agentViewers.moved(agentStream.managed_stream_id, agentSeen, agentAdmission)) {
+            ws.close(4003, 'View ticket required');
+            return;
+        }
+
         const peerId = `peer-${this.nextPeerId++}`;
 
         const clientInfo = { user, streamId, role, peerId, ip, ws, page, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
+        if (agentStream) clientInfo.agent = { managedStreamId: Number(agentStream.managed_stream_id), admission: agentAdmission };
         this.clients.set(ws, clientInfo);
 
         // Set up room
@@ -629,6 +649,22 @@ class BroadcastServer extends EventEmitter {
             return 'duel';
         }
         return !!page && !take ? 'elsewhere' : false;
+    }
+
+    /**
+     * The viewer sockets of this agent stream that `keep(admission)` does not keep are closed (4003) and their picture
+     * stops now, not after the close handshake (agent-streams/viewers.js). Returns how many.
+     */
+    closeAgentViewers(managedStreamId, keep) {
+        let closed = 0;
+        for (const [ws, info] of [...this.clients]) {
+            if (!info || info.role !== 'viewer' || !info.agent || info.agent.managedStreamId !== Number(managedStreamId)) continue;
+            if (keep(info.agent.admission)) continue;
+            closed++;
+            try { ws.close(4003, 'View ticket required'); } catch { /* gone */ }
+            this.handleDisconnect(ws);
+        }
+        return closed;
     }
 
     /** M30 step 4: one caption cue to every viewer socket of a stream. */

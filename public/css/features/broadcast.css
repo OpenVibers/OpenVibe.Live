@@ -2046,6 +2046,9 @@ body .bc-restream-overlay {
 .bc-restream-robot-list { display: grid; gap: 6px; }
 .bc-restream-robot-card span { flex: 1; overflow-wrap: anywhere; }
 .bc-restream-robot-online { color: var(--success-text, var(--success)); }
+.bc-restream-account { width: 100%; font: inherit; text-align: start; }
+.bc-restream-account:disabled { cursor: progress; opacity: .6; }
+.bc-restream-account small { min-width: 0; overflow-wrap: anywhere; text-align: end; }
 .bc-restream-disclosure {
     margin-bottom: 12px;
     padding: 0 12px;

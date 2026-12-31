@@ -3561,6 +3561,18 @@ async function getRobotStreamerIntegrationBySlot(userId, managedStreamId) {
     return await get('SELECT * FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ?', [userId, managedStreamId]);
 }
 
+/**
+ * The RobotStreamer sign-ins this person saved on their own slots (newest first), with each slot's
+ * title. Account-level rows (no slot) and rows of a slot that is not theirs are left out. Rows carry
+ * the token: callers never send them on as they are.
+ */
+async function listRobotStreamerSignInsByUserId(userId) {
+    return await all(`SELECT r.*, m.title AS slot_title FROM robotstreamer_integrations r
+        JOIN managed_streams m ON m.id = r.managed_stream_id AND m.user_id = r.user_id
+        WHERE r.user_id = ? AND r.token IS NOT NULL AND r.token <> ''
+        ORDER BY r.updated_at DESC NULLS LAST, r.id DESC LIMIT 200`, [userId]);
+}
+
 // Users already warned about an unmigrated account-level row (once per process each).
 const _rsAccountRowWarned = new Set();
 
@@ -5632,7 +5644,7 @@ module.exports = {
     getChannelVodRecordingPolicyByUserId, resolveStreamRecordingMode, resolveStreamVodVisibility, resolveStreamClipVisibility, isStreamClipRecordingEnabled,
     // RobotStreamer integration
     getRobotStreamerIntegrationByUserId, upsertRobotStreamerIntegration,
-    getRobotStreamerIntegrationBySlot, getRobotStreamerIntegrationForStream,
+    getRobotStreamerIntegrationBySlot, getRobotStreamerIntegrationForStream, listRobotStreamerSignInsByUserId,
     deleteRobotStreamerIntegrationForSlot, refreshRobotStreamerIntegrationIfCurrent,
     // Restream destinations
     getRestreamDestinationsByUserId, getRestreamDestinationById,

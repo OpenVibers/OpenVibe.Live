@@ -260,7 +260,10 @@
     function applyClip(frame, message) {
         try {
             if (!frame || !frame.style) return;
-            const path = message && message.mode === 'overlay' ? clipPathFor(message.hit) : null;
+            const overlay = message && message.mode === 'overlay';
+            // An explicit empty list is a zero-area overlay, not a request to remove clipping.
+            const path = overlay && Array.isArray(message.hit) && !message.hit.length
+                ? 'path("M0 0 Z")' : overlay ? clipPathFor(message.hit) : null;
             frame.style.clipPath = path || '';
         } catch { /* a fake frame in the tests */ }
     }
