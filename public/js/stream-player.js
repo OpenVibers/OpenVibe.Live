@@ -2549,6 +2549,9 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                 restarts: _recentViewerRestarts(streamRef?.id),
                 getReceiver: () => player?._sfuVideoReceiver || null,
                 send: (m) => sendPlayerSignal(m),
+                // A device that does not draw what arrives (12-30): the page makes room around this video, step by step.
+                // Placed here because the embed's scripts are within bytes of their cap (channel-embed.test.js).
+                roomSteps: window.OVViewerHealth.pageRoomSteps?.(() => video),
                 notice: () => document.getElementById('ov-mini-player') || document.getElementById('video-container') || document.body,
                 onFrame: () => { if (player) player._viewerRestarts = 0; },
                 // A picture stuck on the screen while frames decode (12-10): the stream attached again, and a picture the

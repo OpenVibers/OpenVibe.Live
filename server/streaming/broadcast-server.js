@@ -1914,11 +1914,13 @@ class BroadcastServer extends EventEmitter {
             reason: seen.reason,
             detail: seen.detail,
             hold: seen.hold,
+            cause: seen.cause,
             fresh: seen.fresh,
         });
         // hold= says why the player's ladder was waiting rather than recovering: the source's picture was paused, black or
-        // gone (a freeze the viewer cannot fix), or it was held for a source that sends nothing.
-        console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} browser=${client.browser || 'unknown'} hold=${seen.hold || 'none'} | ${seen.detail} | ${total} freeze(s) on this stream`);
+        // gone (a freeze the viewer cannot fix), or it was held for a source that sends nothing. cause=device: the pictures
+        // arrived and the viewer's device did not draw them (not counted as ours).
+        console.log(`[Broadcast] Viewer ${client.peerId} froze on stream ${client.streamId} — ${seen.reason} | codec=${codec} decoder=${seen.decoder || 'unknown'} browser=${client.browser || 'unknown'} hold=${seen.hold || 'none'} cause=${seen.cause || 'none'} | ${seen.detail} | ${total} freeze(s) on this stream`);
     }
 
     /**
