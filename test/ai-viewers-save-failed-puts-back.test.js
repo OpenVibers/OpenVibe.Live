@@ -16,7 +16,9 @@
 //   - "Nothing leaves this computer" turned off while a refused save's recovery read, sent after it, still saw it on
 //     stays off, whether that read comes back before or after the local save's answer (recovery-straddles-commit);
 //   - a refused Enable or setting while an older one is still on its way reads the server only once that older one
-//     answered, and shows what it landed (older-write-lands-after).
+//     answered, and shows what it landed (older-write-lands-after);
+//   - an Enable that saved while an older one was still on its way reads the server once both answered, and shows
+//     what landed last; the older answer paints nothing (older-write-lands-after::both-success).
 // The page's own code (public/js/ai-viewers.js) runs here on a small fake page built from the markup it writes.
 //   node test/ai-viewers-save-failed-puts-back.test.js
 const assert = require('assert');
@@ -266,8 +268,9 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('ai-
         for (const el of boxes) el.checked = true;
         const first = t.ctx.aivSetEnabled(true);
         await settle();
-        await t.ctx.aivSetEnabled(true);
-        release(); await first; await settle();
+        const second = t.ctx.aivSetEnabled(true);                              // saved; it reads again once the first answered
+        await settle();
+        release(); await first; await second; await settle();
         assert.ok(boxes.every((el) => el.checked === true), 'an older failed Enable put back a newer one that was saved');
         // Unreadable after a failure: marked as not known.
         t.net.put = failingPut; t.net.get = () => { throw new Error('offline'); };
@@ -420,9 +423,10 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('ai-
         };
         let saving = null;
         if (hold !== 'none') { box.checked = false; saving = t.ctx.aivSetLocalOnly(box); await settle(); }
-        await t.ctx.aivSetEnabled(true);                                         // answered first
+        const enabling = t.ctx.aivSetEnabled(true);                              // answered first; reads again once the local save answered
+        await settle();
         if (hold === 'before, read fails') t.net.get = () => fails('offline');
-        putLocal.release(); await saving; await settle();
+        putLocal.release(); await saving; await enabling; await settle();
         const sends = t.page.byId['aiv-local-sends'].textContent;
         if (hold === 'none') {
             assert.ok(box.checked && !box.indeterminate, 'with no local change the switch stays on');
@@ -546,6 +550,41 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.error('ai-
             assert.strictEqual(String(t.page.byId['aivs-roster_size-val'].textContent), '5');
             assert.strictEqual(String(t.page.byId['aivslot-roster-val'].textContent), '5');
         }
+    }
+
+    // ── older-write-lands-after::both-success: On is still on its way when Off saves and answers; once every write
+    //    answered the Enable switches show what the server holds, and the older answer paints nothing itself ──
+    for (const when of ['before commit', 'after commit', 'unreadable']) {
+        const t = await open();
+        const older = gate();
+        const boxes = t.ctx.document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]');
+        t.net.put = async (body, answer) => {
+            if (body.enabled === 1) {
+                if (when !== 'after commit') await older.held;                   // On lands after Off
+                t.server.config.enabled = 1; const a = answer();
+                if (when === 'after commit') await older.held;                   // On landed first; its answer is held
+                return a;
+            }
+            t.server.config.enabled = body.enabled; return answer();            // Off saves and answers
+        };
+        if (when === 'unreadable') t.net.get = () => fails('offline');
+        const from = t.calls.length;
+        for (const el of boxes) el.checked = true;
+        const first = t.ctx.aivSetEnabled(true);
+        await settle();
+        for (const el of boxes) el.checked = false;
+        const second = t.ctx.aivSetEnabled(false);
+        await settle();
+        assert.ok(boxes.every((el) => el.checked === false), `Off's own answer shows off meanwhile (${when})`);
+        older.release(); await first; await second; await settle();
+        const want = when === 'after commit' ? 0 : 1;
+        assert.strictEqual(t.server.config.enabled, want);
+        if (when === 'unreadable') {
+            assert.ok(boxes.every((el) => el.indeterminate), `an older click may have landed last and the server cannot be read: not known (${when})`);
+            continue;
+        }
+        assert.ok(boxes.every((el) => el.checked === !!want && !el.indeterminate), `the Enable switches show ${want ? 'on' : 'off'} as the server holds it (${when}: ${boxes.map((el) => el.checked)})`);
+        assert.strictEqual(t.calls.slice(from).filter(([m, p]) => m === 'GET' && p === '/ai-viewers/config').length, 1, `one reread once the writes answered (${when})`);
     }
 
     finished = true;

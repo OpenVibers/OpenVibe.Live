@@ -45,9 +45,10 @@
     // older write is out may be read before that write lands, and would put a control back to what the server no
     // longer holds (12-31 review: an older Enable landed after a refused Off's reread had shown both switches off).
     let _writesOut = 0;
+    let _writesSent = 0;        // every config write sent so far: one sent while another was out may land after it
     const _writesIdle = [];
     async function putConfig(body) {
-        _writesOut++;
+        _writesOut++; _writesSent++;
         try { return await api('/ai-viewers/config', { method: 'PUT', body }); }
         finally { if (!--_writesOut) _writesIdle.splice(0).forEach((r) => r()); }
     }
@@ -309,12 +310,28 @@
         const mine = ++_enabledSeq, savedFor = whoAmI();
         try {
             const at = ++_askSeq;
+            const outBefore = _writesOut, sentBefore = _writesSent;
             const data = await putConfig({ enabled: on ? 1 : 0 });
             // A later click, or another account, owns both switches now: an older answer neither paints nor says
             // "enabled" (12-31 review: it turned both back on after the server had them off).
             if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
+            // Another write was out beside this one (an older click among them): it may land after this one, whatever
+            // order the answers come in.
+            const overlapped = outBefore > 0 || _writesOut > 0 || _writesSent !== sentBefore + 1;
             if (takeAnswer(at, data)) renderStatus(data.status, data.budget);
             document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; el.indeterminate = false; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success');
+            if (!overlapped) return;
+            // So once every write has answered, both switches show what the server holds then, not this click's
+            // guess; the older answers paint nothing themselves (12-31 review: an older On landed after a
+            // successful Off and the switches stayed off).
+            await writesDone();
+            const again = ++_askSeq;
+            const saved = await readSaved();
+            if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
+            if (saved && takeAnswer(again, { settings: saved.settings, config: saved.config, local_ai: saved.local_ai || (_cfg && _cfg.local_ai) })) { renderStatus(saved.status, saved.budget); renderLocal(); }
+            const now = saved ? !!(_cfg && _cfg.config && _cfg.config.enabled) : !!on;
+            document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]').forEach((el) => { el.checked = now; el.indeterminate = !saved; });
+            if (saved && now !== !!on) toast(now ? 'An earlier click landed last: AI viewers are on' : 'An earlier click landed last: AI viewers are off', 'info');
         } catch (e) {
             toast(e.message || 'Failed', 'error');
             // Both "Enable" switches (the dashboard's and the Broadcast slot section's) go back to what the server holds,
