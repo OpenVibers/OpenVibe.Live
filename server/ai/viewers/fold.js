@@ -85,20 +85,42 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     // would run out of time on every fold and never update: it gets the local check (withdrawn clears it), is not
     // sent, and this fold's new memory for that bot replaces it.
     const tooMany = pastStreams.tooManySources;
-    const storedIds = new Set();
+    // The cap is per memory, but every memory is checked in this one fold. Media is asked first about the memories
+    // this fold sends (the channel's, then each bot with lines), at most MAX_SOURCES sources in all, so a quiet bot's
+    // old sources cannot use up the budget they need. The rest are asked after; a memory to send that did not fit and
+    // could not be settled then starts over (not sent, replaced) rather than waiting for a check that never fits.
+    const firstIds = new Set();
+    const laterIds = new Set();
     const localIds = new Set();
-    const addIds = (ids) => { for (const id of ids) (tooMany(ids) ? localIds : storedIds).add(id); };
-    addIds(channelProvenance);
-    for (const state of botStates.values()) addIds(state.priorIds);
-    let status = { eligible: new Set(), withdrawn: new Set(), unknown: new Set() };
-    let local = { eligible: new Set(), withdrawn: new Set(), unknown: new Set() };
-    if (storedIds.size) status = await pastStreams.sourceStatus(worker.userId, [...storedIds]);
+    const deferred = new Set();
+    const plan = (ids, sends) => {
+        if (!ids.length) return;
+        if (tooMany(ids)) { for (const id of ids) localIds.add(id); return; }
+        const extra = ids.filter((id) => !firstIds.has(id));
+        if (sends && firstIds.size + extra.length <= pastStreams.MAX_SOURCES) { for (const id of extra) firstIds.add(id); return; }
+        if (sends) deferred.add(ids);
+        for (const id of extra) laterIds.add(id);
+    };
+    const talking = new Set(candidates.map((e) => e.state));
+    plan(channelProvenance, true);
+    for (const state of talking) plan(state.priorIds, true);
+    for (const state of botStates.values()) if (!talking.has(state)) plan(state.priorIds, false);
+    const none = () => ({ eligible: new Set(), withdrawn: new Set(), unknown: new Set() });
+    let first = none();
+    let later = none();
+    let local = none();
+    if (firstIds.size) first = await pastStreams.sourceStatus(worker.userId, [...firstIds]);
+    const laterList = [...laterIds].filter((id) => !firstIds.has(id));
+    if (laterList.length) later = await pastStreams.sourceStatus(worker.userId, laterList);
     if (localIds.size) local = await pastStreams.sourceStatus(worker.userId, [...localIds], { localOnly: true });
     if (!await allowed()) return null;
+    const both = (key) => new Set([...first[key], ...later[key]]);
+    const status = { eligible: both('eligible'), withdrawn: both('withdrawn'), unknown: both('unknown') };
     const verdictOf = (ids) => {
         if (!ids.length) return 'eligible';
-        if (!tooMany(ids)) return pastStreams.memoryStatus(ids, status);
-        return ids.some((id) => local.withdrawn.has(id) || status.withdrawn.has(id)) ? 'withdrawn' : 'over';
+        if (tooMany(ids)) return ids.some((id) => local.withdrawn.has(id) || status.withdrawn.has(id)) ? 'withdrawn' : 'over';
+        const verdict = pastStreams.memoryStatus(ids, status);
+        return verdict === 'unknown' && deferred.has(ids) ? 'over' : verdict;
     };
     // Kept, a memory cites its old sources plus the current ones. When that would pass MAX_SOURCES, it starts over
     // from the current ones instead (it is not sent): no source is ever dropped while words from it remain.
