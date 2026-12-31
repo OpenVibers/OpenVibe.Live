@@ -393,7 +393,9 @@ router.get('/transcript/:streamId', async (req, res) => {
             const media = require('../media-client');
             const out = await media.listVods({ stream_id: sid, limit: 1 });
             const rows = out?.vods || (Array.isArray(out) ? out : []);
-            vodId = rows[0] ? rows[0].id : null;
+            // lookups.isPublic, the rule of every public list: a recording shared with named people only (share.v1
+            // audience 'people') may still read 'public' in Media's list, and is not linked to strangers here.
+            vodId = rows[0] && require('../media-proxy/lookups').isPublic(rows[0]) ? rows[0].id : null;
         } catch { /* Media down: the transcript still loads, without the VOD link */ }
         // Sound events ride alongside the speech segments so the transcript view can show
         // "what was heard" as well as "what was said". Empty for streams captured before
@@ -403,13 +405,14 @@ router.get('/transcript/:streamId', async (req, res) => {
         let coverageSec = 0;
         try { coverageSec = await db.getTimelineCoverage(sid) || 0; } catch { /* */ }
         // A stream recorded in parts (its broadcaster reconnected): each part's VOD and where it starts in stream time, so
-        // a line links into the part that recorded it. Public parts only, like vodId.
+        // a line links into the part that recorded it. Public parts only (lookups.isPublic, like vodId): not a private or
+        // unlisted one, nor one shared with named people only. A part whose read fails is left out.
         let parts = [];
         try {
             const media = require('../media-client');
-            const { isPrivate } = require('../media-proxy/access');
+            const { isPublic } = require('../media-proxy/lookups');
             const h = await require('../streaming/stream-history').forStream(sid);
-            const shown = await Promise.all(h.parts.map((p) => (p.vod_id ? media.getVod(p.vod_id).then((v) => (v && !isPrivate(v) ? p : null), () => null) : null)));
+            const shown = await Promise.all(h.parts.map((p) => (p.vod_id ? media.getVod(p.vod_id).then((v) => (isPublic(v) ? p : null), () => null) : null)));
             parts = shown.filter(Boolean).map((p) => ({ vod_id: p.vod_id, at: p.at, end: p.end }));
         } catch { /* no history: vodId alone */ }
         res.json({ streamId: sid, vodId, parts, segments, events, coverageSec });

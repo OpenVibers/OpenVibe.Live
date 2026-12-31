@@ -272,6 +272,32 @@ const advance = (ms) => { nowOffset += ms; };
         assert.deepStrictEqual(t.json.parts.map((p) => [p.vod_id, p.at]), [[6025, 28], [6026, 709]]);
     });
 
+    await check('the stream transcript lists and links only parts everyone may see: not one shared with named people (12-24)', async () => {
+        // The stream is live, so hidden-streams lets it through: this answer's own check is what keeps a part out.
+        const listVods = media.listVods;
+        media.listVods = async (q, o) => (q && q.stream_id ? { vods: [{ ...VODS[6025] }] } : listVods(q, o));
+        try {
+            const open = await call('GET', `/api/chat-ai/transcript/${sid}`);
+            assert.deepStrictEqual([open.json.vodId, open.json.parts.map((p) => p.vod_id)], [6025, [6025, 6026]]);
+            // share.v1: Media's visibility still says public, the audience is named people.
+            VODS[6025].audience = 'people';
+            const shared = await call('GET', `/api/chat-ai/transcript/${sid}`);
+            assert.strictEqual(shared.status, 200, shared.text);
+            assert.deepStrictEqual(shared.json.parts.map((p) => p.vod_id), [6026], 'the part shared with named people is not listed');
+            assert.strictEqual(shared.json.vodId, null, 'nor linked');
+            VODS[6025].audience = 'link';
+            assert.deepStrictEqual((await call('GET', `/api/chat-ai/transcript/${sid}`)).json.parts.map((p) => p.vod_id), [6026], 'nor one shared by link');
+            VODS[6025].audience = 'public';
+            const getVod = media.getVod;
+            media.getVod = async (id) => { if (Number(id) === 6026) throw new media.MediaApiError('Media timed out', 0); return getVod(id); };
+            try {
+                assert.deepStrictEqual((await call('GET', `/api/chat-ai/transcript/${sid}`)).json.parts.map((p) => p.vod_id), [6025], 'a part whose read failed is left out');
+            } finally { media.getVod = getVod; }
+            delete VODS[6025].audience;
+            assert.deepStrictEqual((await call('GET', `/api/chat-ai/transcript/${sid}`)).json.parts.map((p) => p.vod_id), [6025, 6026], 'a row from before audiences is listed by its visibility');
+        } finally { media.listVods = listVods; delete VODS[6025].audience; }
+    });
+
     await check('a VOD without its full transcript yet shows the live captions, in its own time', async () => {
         media.listClips = async () => ({ clips: [] });
         const r = await call('GET', '/api/vods/6026');
