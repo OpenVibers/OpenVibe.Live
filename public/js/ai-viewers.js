@@ -14,11 +14,51 @@
     let _logTimer = null;
     let _statusTimer = null;
     const _dirty = {};          // pending settings edits (key → value)
+    const _edits = {};          // key → how many times the streamer changed or typed into it (a save compares)
     let _saveTimer = null;
     let _budgetShown = null;    // the daily budget the server last confirmed, as the field shows it; null until a config read or save answered
     let _budgetTypedEl = null;  // the budget field the streamer typed into since the server last confirmed it: a draft
     let _budgetFor = null;      // whose budget the field holds (the signed-in id when it was shown or typed)
     let _budgetEpoch = 0;       // bumped by each save's answer and account change: a config read sent before it paints no budget
+    let _askSeq = 0;            // numbers each config request the saves (and their rereads) send, in the order they leave
+    let _cfgAt = 0;             // the number of the request whose answer _cfg last took: an older answer is not newer
+    let _localSaving = 0;       // "Nothing leaves this computer" saves on their way: no other answer moves that switch meanwhile
+    let _localAt = 0;           // the last request number out when a local-only save was answered: those may have been read before it
+    // Each answer (a save's or a reread's) is all of it: settings, config and local_ai together, as the server holds
+    // them. It is kept only when no request sent after it has answered already; every save and reread takes part, or
+    // an older reread would put back what a newer save changed (12-31 review: the local-only switch came back on).
+    // A local-only save's answer is the server's word on that switch after the write. Any request already out when
+    // it came may have been read before the write landed, whatever its number (a failed save's recovery read sent
+    // after it): the rest of such an answer is taken, its local-only switch is not (12-31 review).
+    function takeAnswer(at, patch) {
+        if (at < _cfgAt) return false;
+        _cfgAt = at;
+        const next = { ..._cfg, ...patch };
+        if (at <= _localAt && _cfg) {
+            next.local_ai = _cfg.local_ai;
+            if (next.settings && _cfg.settings) next.settings = { ...next.settings, local_only: _cfg.settings.local_only };
+        }
+        _cfg = next;
+        return true;
+    }
+    // Config writes still on their way. A failed save's recovery read waits until none is out: a read sent while an
+    // older write is out may be read before that write lands, and would put a control back to what the server no
+    // longer holds (12-31 review: an older Enable landed after a refused Off's reread had shown both switches off).
+    let _writesOut = 0;
+    let _writesSent = 0;        // every config write sent so far: one sent while another was out may land after it
+    const _writesIdle = [];
+    async function putConfig(body) {
+        _writesOut++; _writesSent++;
+        try { return await api('/ai-viewers/config', { method: 'PUT', body }); }
+        finally { if (!--_writesOut) _writesIdle.splice(0).forEach((r) => r()); }
+    }
+    const writesDone = () => (_writesOut ? new Promise((r) => _writesIdle.push(r)) : Promise.resolve());
+    function takeLocal(data) {
+        _localAt = _askSeq;
+        if (!data) return;
+        if (data.local_ai) _cfg = { ..._cfg, local_ai: data.local_ai };
+        if (data.settings && _cfg && _cfg.settings) _cfg.settings = { ..._cfg.settings, local_only: data.settings.local_only };
+    }
 
     const GROUPS = [
         { id: 'activity', title: 'Activity', icon: 'fa-gauge-high', keys: ['activity', 'lines_per_min', 'director_interval_sec', 'idle_interval_sec', 'lines_per_tick', 'min_gap_sec'] },
@@ -48,6 +88,9 @@
     document.addEventListener('input', (e) => {
         const t = e && e.target;
         if (t && t.id === 'aiv-budget') { _budgetTypedEl = t; _budgetFor = whoAmI(); }
+        // A setting typed into (or dragged) since its save went out is a newer draft, also before its onchange fired:
+        // a failed save never puts it back (12-31 review).
+        if (t && t.dataset && t.dataset.skey) _edits[t.dataset.skey] = (_edits[t.dataset.skey] || 0) + 1;
     }, true);
     // Another account: the budget typed or shown for the last one is not this one's, and is never sent for it.
     window.addEventListener('openvibe-auth-changed', (e) => {
@@ -83,29 +126,44 @@
     window._aivToggleKeyMode = _aivToggleKeyMode;
 
     // The words are the server's (viewers/local-only.js builds them from the routing the jobs use).
-    function renderLocal() {
+    // `own`: the local-only save itself paints; any other answer leaves that switch alone while such a save is out.
+    function renderLocal(own) {
         const la = _cfg && _cfg.local_ai; if (!la) return;
         const sends = $('aiv-local-sends'); if (sends) sends.textContent = la.sentence || '';
-        const box = $('aiv-local-only'); if (box) { box.checked = !!la.on; box.indeterminate = false; }
+        const box = $('aiv-local-only'); if (box && (own || !_localSaving)) { box.checked = !!la.on; box.indeterminate = false; }
         const rests = $('aiv-local-rests'); if (rests) { rests.textContent = la.resting_sentence || ''; rests.hidden = !la.resting_sentence; }
         _aivToggleKeyMode();
     }
     window.aivSetLocalOnly = async function aivSetLocalOnly(box) {
         const on = !!box.checked;
         box.disabled = true;
+        _localSaving++;
         try {
-            const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings: { local_only: on } } });
-            _cfg = { ..._cfg, ...data };
-            renderLocal(); renderStatus(data.status, data.budget);
+            const at = ++_askSeq;
+            const data = await putConfig({ settings: { local_only: on } });
+            // Taken unless an answer sent after it is already shown. That one left later but may have been answered
+            // before this save landed (an Enable that showed the switch still on): read again now that this write is
+            // done, so the switch shows what the server holds after it (12-31 review). Its switch is the server's
+            // latest word either way, and no answer to a request out now puts back an older one.
+            const took = takeAnswer(at, data);
+            takeLocal(data);
+            if (took) renderStatus(data.status, data.budget);
+            else {
+                const again = ++_askSeq;
+                try { const d = await api('/ai-viewers/config'); if (takeAnswer(again, d)) renderStatus(d.status, d.budget); }
+                catch { /* this save's own answer stands */ }
+            }
+            renderLocal(true);
             toast(on ? 'Nothing leaves this computer: jobs it cannot do are skipped' : 'AI viewer jobs may use the site again', 'success');
         } catch (e) {
             // The answer got lost, the save may not have: say what the server holds now, and when that cannot be read
             // either, say so. A privacy switch never shows a guess.
             toast(e.message || 'Save failed', 'error');
-            try { _cfg = { ..._cfg, ...await api('/ai-viewers/config') }; renderLocal(); }
+            const at = ++_askSeq;
+            try { takeAnswer(at, await api('/ai-viewers/config')); renderLocal(true); }
             catch { box.indeterminate = true; const s = $('aiv-local-sends'); if (s) s.textContent = 'Not known right now whether this is on. Reload the page to see it.'; }
         }
-        finally { box.disabled = false; }
+        finally { _localSaving--; box.disabled = false; }
     };
 
     // ── status / meter ─────────────────────────────────────────
@@ -167,8 +225,8 @@
         const s = _cfg.settings || {}; const byKey = {}; (_cfg.schema || []).forEach(sp => { byKey[sp.key] = sp; });
         root.innerHTML = `
             <div class="aiv-topline">
-                <label class="staff-inline-toggle"><input type="checkbox" id="aiv-enabled" ${_cfg.config && _cfg.config.enabled ? 'checked' : ''} onchange="aivSetEnabled(this.checked)"> <b>Enable AI chat viewers</b></label>
-                <label class="aiv-field aiv-inline"><span>Viewers</span><input type="range" id="aivs-roster_size" min="0" max="${byKey.roster_size ? byKey.roster_size.max : 12}" step="1" value="${s.roster_size ?? 3}" oninput="document.getElementById('aivs-roster_size-val').textContent=this.value" onchange="aivSet('roster_size', parseInt(this.value,10))"><b id="aivs-roster_size-val">${s.roster_size ?? 3}</b></label>
+                <label class="staff-inline-toggle"><input type="checkbox" id="aiv-enabled" data-aiv-enabled ${_cfg.config && _cfg.config.enabled ? 'checked' : ''} onchange="aivSetEnabled(this.checked)"> <b>Enable AI chat viewers</b></label>
+                <label class="aiv-field aiv-inline"><span>Viewers</span><input type="range" id="aivs-roster_size" data-skey="roster_size" min="0" max="${byKey.roster_size ? byKey.roster_size.max : 12}" step="1" value="${s.roster_size ?? 3}" oninput="document.getElementById('aivs-roster_size-val').textContent=this.value" onchange="aivSet('roster_size', parseInt(this.value,10))"><b id="aivs-roster_size-val">${s.roster_size ?? 3}</b></label>
                 <span id="aiv-status-pill" class="aiv-status off">…</span>
             </div>
             <div class="aiv-senses" id="aiv-senses"></div>
@@ -182,27 +240,112 @@
     }
 
     // Debounced write-through save of individual settings.
+    let _saveSeq = 0;           // numbers each settings save
+    let _enabledSeq = 0;        // numbers each "Enable AI chat viewers" save
     window.aivSet = function aivSet(key, value) {
         _dirty[key] = value;
+        _edits[key] = (_edits[key] || 0) + 1;
         const st = $('aiv-save-state'); if (st) st.textContent = 'Saving…';
         clearTimeout(_saveTimer);
         _saveTimer = setTimeout(flushSettings, 600);
     };
+    // What the server holds now, or null when that cannot be read: a failed save's answer may be lost while the save
+    // itself landed (or half of it did), so a field goes back to what the server says, not to a guess.
+    async function readSaved() {
+        try { const d = await api('/ai-viewers/config'); return d && d.settings && d.config ? d : null; } catch { return null; }
+    }
+    // Every control that shows this setting (the dashboard's and the Broadcast slot section's) shows `val`; a switch
+    // whose state is not known (`unsure`) says so instead of looking settled.
+    function showSetting(key, val, unsure) {
+        if (val === undefined) return;
+        document.querySelectorAll(`[data-skey="${key}"]`).forEach((el) => {
+            if (el.type === 'checkbox') {
+                el.checked = el.dataset.slot !== undefined ? !(val && val[el.dataset.slot] === false) : !!val;
+                el.indeterminate = !!unsure;
+            } else if (el.type === 'radio') el.checked = String(el.value) === String(val);
+            else {
+                el.value = val == null ? '' : val;
+                const out = $(el.dataset.sval || `${el.id}-val`);
+                if (out && el.type === 'range') out.textContent = key === 'bot_to_bot_ratio' || key === 'reply_probability' ? `${Math.round(val * 100)}%` : val;
+            }
+        });
+    }
     async function flushSettings() {
         const settings = { ..._dirty }; for (const k of Object.keys(_dirty)) delete _dirty[k];
         if (!Object.keys(settings).length) return;
+        const mine = ++_saveSeq, savedFor = whoAmI();
+        const sentAt = {}; for (const k of Object.keys(settings)) sentAt[k] = _edits[k];
         try {
-            const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings } });
-            _cfg = { ..._cfg, ...data };
-            const st = $('aiv-save-state'); if (st) { st.textContent = 'Saved ✓'; setTimeout(() => { if (st.textContent === 'Saved ✓') st.textContent = ''; }, 2500); }
+            const at = ++_askSeq;
+            const data = await putConfig({ settings });
+            if (whoAmI() !== savedFor) return;   // another account now: this answer is not its settings
+            const took = takeAnswer(at, data);  // false: an answer sent after this one is already taken and shown
+            // "Saved ✓" is the latest save's word, with nothing waiting: an older success that lands late does not
+            // replace a newer save's "Not known…" or "Saving…" (12-31 review).
+            const st = $('aiv-save-state');
+            if (st && mine === _saveSeq && !Object.keys(_dirty).length) { st.textContent = 'Saved ✓'; setTimeout(() => { if (st.textContent === 'Saved ✓') st.textContent = ''; }, 2500); }
+            if (!took) return;
             // The words follow the senses, the voice and PowerChat: a setting saved here changes what still leaves.
             renderStatus(data.status, data.budget); renderLocal();
             if (settings.activity && settings.activity !== 'custom' && data.settings) { const el = $('aivs-lines_per_min'); if (el) { el.value = data.settings.lines_per_min; const v = $('aivs-lines_per_min-val'); if (v) v.textContent = data.settings.lines_per_min; } }
-        } catch (e) { toast(e.message || 'Save failed', 'error'); }
+        } catch (e) {
+            toast(e.message || 'Save failed', 'error');
+            // Not saved: each switch goes back, unless it was changed or typed into since this save went out (that
+            // is newer: waiting, on its way, or a draft not sent yet), or another account is signed in now (the
+            // fields are not this save's any more). A read older than an answer already taken does not replace it:
+            // the field goes back to that newer answer. Read once the writes still out have answered.
+            await writesDone();
+            const at = ++_askSeq;
+            const saved = await readSaved();
+            if (whoAmI() !== savedFor) return;
+            const fresh = !!saved && takeAnswer(at, { settings: saved.settings, config: saved.config, local_ai: saved.local_ai || (_cfg && _cfg.local_ai) });
+            const known = (_cfg && _cfg.settings) || {};
+            for (const k of Object.keys(settings)) if (_edits[k] === sentAt[k]) showSetting(k, known[k], !saved);
+            if (fresh) renderLocal();
+            const st = $('aiv-save-state');
+            if (st && !Object.keys(_dirty).length && mine === _saveSeq) st.textContent = saved ? '' : 'Not known right now whether that saved. Reload the page to see it.';
+        }
     }
     window.aivSetEnabled = async function aivSetEnabled(on) {
-        try { const data = await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } }); _cfg = { ..._cfg, ...data }; renderStatus(data.status, data.budget); document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success'); }
-        catch (e) { toast(e.message || 'Failed', 'error'); }
+        const mine = ++_enabledSeq, savedFor = whoAmI();
+        try {
+            const at = ++_askSeq;
+            const outBefore = _writesOut, sentBefore = _writesSent;
+            const data = await putConfig({ enabled: on ? 1 : 0 });
+            // A later click, or another account, owns both switches now: an older answer neither paints nor says
+            // "enabled" (12-31 review: it turned both back on after the server had them off).
+            if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
+            // Another write was out beside this one (an older click among them): it may land after this one, whatever
+            // order the answers come in.
+            const overlapped = outBefore > 0 || _writesOut > 0 || _writesSent !== sentBefore + 1;
+            if (takeAnswer(at, data)) renderStatus(data.status, data.budget);
+            document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; el.indeterminate = false; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success');
+            if (!overlapped) return;
+            // So once every write has answered, both switches show what the server holds then, not this click's
+            // guess; the older answers paint nothing themselves (12-31 review: an older On landed after a
+            // successful Off and the switches stayed off).
+            await writesDone();
+            const again = ++_askSeq;
+            const saved = await readSaved();
+            if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
+            if (saved && takeAnswer(again, { settings: saved.settings, config: saved.config, local_ai: saved.local_ai || (_cfg && _cfg.local_ai) })) { renderStatus(saved.status, saved.budget); renderLocal(); }
+            const now = saved ? !!(_cfg && _cfg.config && _cfg.config.enabled) : !!on;
+            document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]').forEach((el) => { el.checked = now; el.indeterminate = !saved; });
+            if (saved && now !== !!on) toast(now ? 'An earlier click landed last: AI viewers are on' : 'An earlier click landed last: AI viewers are off', 'info');
+        } catch (e) {
+            toast(e.message || 'Failed', 'error');
+            // Both "Enable" switches (the dashboard's and the Broadcast slot section's) go back to what the server holds,
+            // read once the writes still out (an older click among them) have answered.
+            await writesDone();
+            const at = ++_askSeq;
+            const saved = await readSaved();
+            if (mine !== _enabledSeq || whoAmI() !== savedFor) return;
+            // All of the reread is kept, the settings too: it is newer than any answer still on its way, which is
+            // therefore not taken (12-31 review: a confirmed 5 was lost and a later unknown failure showed 3).
+            if (saved && takeAnswer(at, { settings: saved.settings, config: saved.config, local_ai: saved.local_ai || (_cfg && _cfg.local_ai) })) renderLocal();
+            const was = !!(_cfg && _cfg.config && _cfg.config.enabled);
+            document.querySelectorAll('#aiv-enabled, input[data-aiv-enabled]').forEach((el) => { el.checked = was; el.indeterminate = !saved; });
+        }
     };
 
     // ── activity feed ──────────────────────────────────────────
@@ -317,8 +460,9 @@
         }
         if (btn) btn.disabled = true;
         try {
-            const data = await api('/ai-viewers/config', { method: 'PUT', body });
-            _cfg = { ..._cfg, ...data };
+            const at = ++_askSeq;
+            const data = await putConfig(body);
+            takeAnswer(at, data);   // an older reread still out does not put this save's answer back
             // An answer for the account this save went out for; after a switch the field is the new account's.
             if (whoAmI() === savedFor) { _budgetEpoch++; if (data.config) showBudget(data.config, typedAtSave); }
             toast('Saved', 'success'); renderStatus(data.status, data.budget); renderLocal();
@@ -437,16 +581,16 @@
             const s = d.settings || {}, st = d.status || {}, c = d.config || {};
             const slotOn = !(s.slots && s.slots[String(managedStreamId)] === false);
             const pill = st.kill_switch ? ['off', 'Disabled by admin'] : st.running ? [st.paused ? 'warn' : 'ok', st.paused ? 'Paused' : `Running · ${st.bots} viewers · ${String(st.mode).replace('_', ' ')}`] : c.enabled ? ['warn', 'Enabled · joins when live'] : ['off', 'Off'];
-            const seg = (name, key, list, value) => `<div class="ovk-seg gl-seg" role="radiogroup" aria-label="${name}">${list.map(([v, label]) => `<label><input type="radio" name="aiv-${key}" value="${v}"${String(value) === v ? ' checked' : ''} onchange="aivSet('${key}', this.value)"><span>${label}</span></label>`).join('')}</div>`;
-            const row = (title, line, key, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span><input type="checkbox" class="ovk-switch" role="switch" ${on ? 'checked' : ''} onchange="aivSet('${key}', this.checked)"></label>`;
+            const seg = (name, key, list, value) => `<div class="ovk-seg gl-seg" role="radiogroup" aria-label="${name}">${list.map(([v, label]) => `<label><input type="radio" name="aiv-${key}" data-skey="${key}" value="${v}"${String(value) === v ? ' checked' : ''} onchange="aivSet('${key}', this.value)"><span>${label}</span></label>`).join('')}</div>`;
+            const row = (title, line, key, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span><input type="checkbox" class="ovk-switch" role="switch" data-skey="${key}" ${on ? 'checked' : ''} onchange="aivSet('${key}', this.checked)"></label>`;
             container.innerHTML = `
                 <div class="aiv-slot-head"><span class="aiv-status ${pill[0]}">${esc(pill[1])}</span></div>
                 <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>AI viewers on your channel</b><small>Bots that watch and chat like viewers</small></span><input type="checkbox" class="ovk-switch" role="switch" data-aiv-enabled ${c.enabled ? 'checked' : ''} onchange="aivSetEnabled(this.checked)"></label>
-                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>On this slot</b><small>Off keeps them out of this slot's streams</small></span><input type="checkbox" class="ovk-switch" role="switch" ${slotOn ? 'checked' : ''} onchange="aivSetSlot('${managedStreamId}', this.checked)"></label>
-                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>Count AI viewers in my viewer number</b><small>AI viewers stay visible beside the count when off</small></span><input type="checkbox" class="ovk-switch" role="switch" ${s.count_ai_viewers !== false ? 'checked' : ''} onchange="aivSet('count_ai_viewers', this.checked)"></label>
+                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>On this slot</b><small>Off keeps them out of this slot's streams</small></span><input type="checkbox" class="ovk-switch" role="switch" data-skey="slots" data-slot="${esc(String(managedStreamId))}" ${slotOn ? 'checked' : ''} onchange="aivSetSlot('${managedStreamId}', this.checked)"></label>
+                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>Count AI viewers in my viewer number</b><small>AI viewers stay visible beside the count when off</small></span><input type="checkbox" class="ovk-switch" role="switch" data-skey="count_ai_viewers" ${s.count_ai_viewers !== false ? 'checked' : ''} onchange="aivSet('count_ai_viewers', this.checked)"></label>
                 <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Activity</b><small>How often they talk</small></span>${seg('Activity', 'activity', [['quiet', 'Quiet'], ['normal', 'Normal'], ['lively', 'Lively'], ['chaos', 'Chaos'], ['custom', 'Custom']], s.activity || 'normal')}</div>
-                <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Viewers <output id="aivslot-roster-val">${s.roster_size ?? 3}</output></b><small>How many bots are in your chat</small></span><input type="range" class="gl-q-range" min="0" max="12" step="1" value="${s.roster_size ?? 3}" oninput="document.getElementById('aivslot-roster-val').textContent=this.value" onchange="aivSet('roster_size', Number(this.value))"></label>
-                <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Bots talking to each other <output id="aivslot-ratio-val">${Math.round((s.bot_to_bot_ratio || 0) * 100)}%</output></b><small>The rest of the time they talk to you and your viewers</small></span><input type="range" class="gl-q-range" min="0" max="0.8" step="0.05" value="${s.bot_to_bot_ratio || 0}" oninput="document.getElementById('aivslot-ratio-val').textContent=Math.round(this.value*100)+'%'" onchange="aivSet('bot_to_bot_ratio', Number(this.value))"></label>
+                <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Viewers <output id="aivslot-roster-val">${s.roster_size ?? 3}</output></b><small>How many bots are in your chat</small></span><input type="range" class="gl-q-range" data-skey="roster_size" data-sval="aivslot-roster-val" min="0" max="12" step="1" value="${s.roster_size ?? 3}" oninput="document.getElementById('aivslot-roster-val').textContent=this.value" onchange="aivSet('roster_size', Number(this.value))"></label>
+                <label class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Bots talking to each other <output id="aivslot-ratio-val">${Math.round((s.bot_to_bot_ratio || 0) * 100)}%</output></b><small>The rest of the time they talk to you and your viewers</small></span><input type="range" class="gl-q-range" data-skey="bot_to_bot_ratio" data-sval="aivslot-ratio-val" min="0" max="0.8" step="0.05" value="${s.bot_to_bot_ratio || 0}" oninput="document.getElementById('aivslot-ratio-val').textContent=Math.round(this.value*100)+'%'" onchange="aivSet('bot_to_bot_ratio', Number(this.value))"></label>
                 <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Look at the screen</b><small>When they see your stream's picture</small></span>${seg('Look at the screen', 'vision_policy', [['off', 'Never'], ['thumbnail', 'Thumbnail'], ['when_addressed', 'When you talk to chat'], ['periodic', 'Every so often']], s.vision_policy || 'when_addressed')}</div>
                 ${row('Hear the stream', 'They react to what you say', 'hear_enabled', s.hear_enabled)}
                 ${row('Read aloud (TTS)', 'Their lines are spoken on stream', 'tts_enabled', s.tts_enabled)}

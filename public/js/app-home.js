@@ -5,14 +5,21 @@
    route (public/features.json); it runs after app.js and relies on app.js globals.
    ═══════════════════════════════════════════════════════════════ */
 
+/** How many of the AI viewers the Watching number counts: '' with none, else "includes N AI viewers", "includes X of N
+ *  AI viewers" or "N AI viewers not counted". No included count (a server before it) counts them all, as it did then.
+ *  The home's Watching title and the stats panel (stats-nerds.js) both say it with these words. */
+function _homeAiCountWords(aiNow, aiIncludedNow) {
+    const raw = Math.max(0, Number(aiNow) || 0);
+    if (!raw) return '';
+    const included = aiIncludedNow == null || aiIncludedNow === '' || !Number.isFinite(Number(aiIncludedNow)) ? raw : Math.max(0, Number(aiIncludedNow));
+    if (included >= raw) return `includes ${raw} AI viewers`;
+    if (included > 0) return `includes ${included} of ${raw} AI viewers`;
+    return `${raw} AI viewers not counted`;
+}
 /** Title for the Watching reading: the raw AI share stays visible, but only the counted part is said to be included. */
 function _homeWatchTitle(aiNow, aiIncludedNow) {
-    const raw = Math.max(0, Number(aiNow) || 0);
-    if (!raw) return 'Viewers watching right now';
-    const included = aiIncludedNow == null || aiIncludedNow === '' || !Number.isFinite(Number(aiIncludedNow)) ? raw : Math.max(0, Number(aiIncludedNow));
-    if (included >= raw) return `Viewers watching right now · includes ${raw} AI viewers`;
-    if (included > 0) return `Viewers watching right now · includes ${included} of ${raw} AI viewers`;
-    return `Viewers watching right now · ${raw} AI viewers not counted`;
+    const words = _homeAiCountWords(aiNow, aiIncludedNow);
+    return `Viewers watching right now${words ? ` · ${words}` : ''}`;
 }
 /**
  * Stale-while-revalidate for public GET payloads.
@@ -511,7 +518,7 @@ function _renderHeroStats(stats) {
     // anon name) shown twice, so they are one chip; the weekly figures say only how they compare with the week before.
     const now = [
         { key: 'liveNow', metric: 'liveNow', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h), cls: stats.liveNow > 0 ? 'hero-stat--live' : '', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
-        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow) },
+        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, aiIncluded: stats.aiViewersIncludedNow, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow) },
         { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anons and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         ...(stats.streamedWeek != null ? [{ key: 'streamedWeek', icon: 'fa-tower-broadcast', num: stats.streamedWeek, label: 'Went live', title: 'People who went live in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.streamedWeek, stats.prevStreamedWeek) }] : []),
     ];
@@ -640,7 +647,9 @@ function _renderHeroStats(stats) {
         const unknown = (r.key === 'chatMessages' || r.key === 'weeklyActive') && !Number.isFinite(r.num);
         const clickable = !!r.metric;
         const aiNow = Number(r.ai) || 0;
-        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
+        // The counted part rides beside the raw share, so the stats panel can say how many are counted; none from the server: all.
+        const aiIncluded = r.aiIncluded == null || !Number.isFinite(Number(r.aiIncluded)) ? aiNow : Math.max(0, Number(r.aiIncluded));
+        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}" data-ai-included="${aiIncluded}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
         const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
         return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" ${unknown ? 'aria-label="Unavailable"' : `data-n="${r.num || 0}"`}>${unknown ? '—' : _heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${unknown ? '' : r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
     };
@@ -656,7 +665,7 @@ function _renderHeroStats(stats) {
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
+        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, aiIncluded: stats.aiViewersIncludedNow, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
         { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
         { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
@@ -930,7 +939,7 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
         chip.classList.toggle('hero-stat--live', n > 0);
         if (chip.dataset.stat !== 'viewersNow') return;
         const ai = chip.querySelector('.hero-stat-ai');
-        if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.hidden = !(aiNow > 0); }
+        if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.dataset.aiIncluded = String(aiIncludedNow); ai.hidden = !(aiNow > 0); }
         let tip = null; try { tip = JSON.parse(chip.dataset.tip || 'null'); } catch { tip = null; }
         if (tip) {
             tip.title = _homeWatchTitle(aiNow, aiIncludedNow);
@@ -938,6 +947,8 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
         }
         chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
     });
+    // An open stats panel says the same current numbers as the board (stats-nerds.js, loaded on the first chart click).
+    if (typeof window !== 'undefined' && typeof window.refreshStatsNerds === 'function') window.refreshStatsNerds();
 }
 function _startHeroStatsLive() {
     if (_heroStatsTimer) return;
@@ -1985,9 +1996,27 @@ function initHomeNetwork() {
     } catch { /* the built list stands */ }
 }
 
+// The row's links to this site (Build & Mod → /documentation) change page inside it, like every other link on Live; the
+// other apps' links leave as links. One listener on the place, so the server's row, a fetched one and the shared row's
+// copies of its first and last apps are all covered. A drag of the row is not a click: ov-app-row.js stops that click
+// before it gets here (and says so with preventDefault).
+function _heroAppsLinks(place) {
+    if (place._ovSameSite) return;
+    place._ovSameSite = true;
+    place.addEventListener('click', (e) => {
+        if (e.defaultPrevented) return;
+        const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a || !place.contains(a) || (a.target && a.target !== '_self') || a.hasAttribute('download')) return;
+        const href = a.getAttribute('href');
+        if (!/^\/(?![/\\])/.test(href)) return;   // another site, or one written as //host or /\host
+        handleLinkClick(e, href);
+    });
+}
+
 // The apps row: in the page when the server drew "/"; fetched once for someone who came from another page of the site.
 async function _heroAppsRow() {
     const place = document.getElementById('hero-apps');
+    if (place) _heroAppsLinks(place);
     if (!place || place.dataset.filled != null) return;
     place.dataset.filled = '';
     try {
@@ -2776,10 +2805,17 @@ function renderRecentlyOnline(containerId, streamers, append) {
             else if (unrecorded) row.title = 'This stream was not recorded';
             else if (partial) row.title = `Only ${formatDuration(rec)} of this ${formatDuration(len)} stream was recorded`;
             const thumb = el('span', 'recent-stream-thumb');
-            const made = replay ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
-            const src = _sgThumbSrc(h.thumbnail_url) || made;
+            const dark = replay && h.picture_dark === true;
+            const made = replay && !dark ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
+            const src = dark ? null : _sgThumbSrc(h.thumbnail_url) || made;
             const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : didntStart ? 'fa-video-slash' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
-            if (src) {
+            let darkBody = null;
+            if (dark) {
+                thumb.classList.add('is-blank', 'is-dark');
+                darkBody = el('span', 'recent-stream-dark-body');
+                darkBody.append(el('span', 'recent-stream-no-picture', 'No picture'));
+                thumb.append(darkBody);
+            } else if (src) {
                 const img = el('img');
                 img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
                 img.onerror = () => { if (made && img.dataset.made !== '1') { img.dataset.made = '1'; img.src = made; } else blank(); };
@@ -2794,7 +2830,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
                 : unrecorded ? 'Not recorded' + span(len)
                     : replay ? 'Replay' + (partial ? ` · ${formatDuration(rec)} of ${formatDuration(len)}` : span(rec))
                         : 'Stream' + span(len);
-            thumb.append(el('span', 'recent-stream-tag', tag));
+            (darkBody || thumb).append(el('span', 'recent-stream-tag', tag));
             row.append(thumb, el('span', 'recent-stream-title', h.title || 'Stream'));
             history.append(row);
         }
@@ -2805,9 +2841,14 @@ function renderRecentlyOnline(containerId, streamers, append) {
                 row.href = channelHref + (ms.slug ? '/' + encodeURIComponent(ms.slug) : '');
                 row.title = 'Open this channel';
                 const thumb = el('span', 'recent-stream-thumb is-blank');
-                if (ms.vod_thumbnail) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = _sgThumbSrc(ms.vod_thumbnail); img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
+                const liveThumb = ms.is_live && ms.live_thumbnail;
+                const dark = !liveThumb && ms.picture_dark === true;
+                const src = dark ? null : _sgThumbSrc(liveThumb || ms.vod_thumbnail);
+                let darkBody = null;
+                if (dark) { thumb.classList.add('is-dark'); darkBody = el('span', 'recent-stream-dark-body'); darkBody.append(el('span', 'recent-stream-no-picture', 'No picture')); thumb.append(darkBody); }
+                else if (src) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = src; img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
                 else { const i = el('i', 'fa-solid fa-tower-broadcast'); i.setAttribute('aria-hidden', 'true'); thumb.append(i); }
-                thumb.append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
+                (darkBody || thumb).append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
                 row.append(thumb, el('span', 'recent-stream-title', ms.title));
                 history.append(row);
             }

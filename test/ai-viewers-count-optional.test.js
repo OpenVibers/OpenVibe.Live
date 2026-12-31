@@ -196,10 +196,12 @@ const path = require('path');
     // The home hero says only the included AI count is included; raw AI still shows in the · N AI share.
     const homeJs = fs.readFileSync(path.join(__dirname, '..', 'public/js/app-home.js'), 'utf8');
     const helperSrc = /\nfunction _homeWatchTitle\([\s\S]*?\n\}/.exec(homeJs);
-    assert.ok(helperSrc, 'the home hero title helper exists');
+    const wordsSrc = /\nfunction _homeAiCountWords\([\s\S]*?\n\}/.exec(homeJs);
+    assert.ok(helperSrc && wordsSrc, 'the home hero title helper and its AI words exist');
     const vm = require('vm');
     const hctx = { Number, Math };
     vm.createContext(hctx);
+    vm.runInContext(wordsSrc[0], hctx);
     vm.runInContext(helperSrc[0], hctx);
     assert.strictEqual(hctx._homeWatchTitle(12, 12), 'Viewers watching right now · includes 12 AI viewers');
     assert.strictEqual(hctx._homeWatchTitle(12, 0), 'Viewers watching right now · 12 AI viewers not counted');
