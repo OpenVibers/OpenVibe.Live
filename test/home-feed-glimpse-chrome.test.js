@@ -57,7 +57,7 @@ const expectedTitles = ['A Live post', 'Chat update', 'Wiki page', 'News story',
 const slice = (width) => (width === 390 ? 3 : width >= 1500 ? 8 : 6);
 const fixtureScript = [
     'var currentUser = null;',
-    'window.__feedRequests = []; window.__open = []; window.__shared = []; window.__auth = []; window.__signin = 0; window.__held = null; window.__hold = location.pathname === "/held";',
+    'window.__feedRequests = []; window.__open = []; window.__shared = []; window.__auth = []; window.__signin = 0; window.__held = null; window.__hold = location.pathname === "/held"; window.__heldNext = null; window.__holdNext = location.pathname === "/held-next";',
     'window.__routeHome = document.getElementById("page-home");',
     'Object.defineProperty(navigator, "share", {value: async (data) => window.__shared.push(data)});',
     'document.getElementById("openvibe-login-btn").onclick = () => { window.__signin++; };',
@@ -77,10 +77,12 @@ const fixtureScript = [
     '  if (u.pathname !== "/api/frame/feed") return Promise.reject(new Error("Unexpected feed request " + u.pathname));',
     '  const key = u.searchParams.get("cursor") || ""; window.__feedRequests.push(key);',
     '  if (window.__hold && !key) return new Promise((resolve) => { window.__held = resolve; });',
+    '  if (window.__holdNext && key === "p2") return new Promise((resolve) => { window.__heldNext = resolve; });',
     '  return Promise.resolve(Response.json(networkPages[key]));',
     '};',
     'window.endHold = () => { window.__hold = false; window.__held?.(Response.json({ items: [',
     '  {...networkPages[""].items[1], id:"f:live:post:outdated", title:"Detached stale result"}], next_cursor:null })); };',
+    'window.endHoldNext = () => window.__heldNext?.(Response.json(networkPages.p2));',
     'window.OpenVibeNavbar.openSearch = (...args) => window.__open.push(args);',
     'window.leaveHome = () => { ov.nextRoute(); window.__routeHome.classList.remove("active"); };',
     'window.enterHome = () => { window.__routeHome.classList.add("active"); loadHomeFeedGlimpse(); };',
@@ -103,7 +105,7 @@ const server = http.createServer((req, res) => {
     const p = url.pathname;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://openvibe.media data:; frame-src 'none'");
-    if (p === '/' || p === '/held') { res.setHeader('content-type', 'text/html'); return res.end(markup); }
+    if (p === '/' || p === '/held' || p === '/held-next') { res.setHeader('content-type', 'text/html'); return res.end(markup); }
     if (p === '/fixture.js') { res.setHeader('content-type', 'text/javascript'); return res.end(fixtureScript); }
     const s = p.startsWith('/shared/') && p.split('/').length === 3 ? path.basename(p) : null;
     if (localAssets.has(p) || (s && shared.isBrowserFile(s))) {
@@ -298,7 +300,42 @@ async function checkCard(page, width) {
         assert.equal(await held.evaluate('document.getElementById("home-feed-glimpse-list").textContent.includes("Detached stale result")'), false);
         assert.deepEqual(await held.evaluate('window.__feedRequests'), ['', ''], 'retry after a real failure, not for ordinary revisits');
         await held.close();
-        console.log('home-feed-glimpse-chrome: 390/1280/1600 Shared marks, level, picture, actions; 3/6/8 in full rows, lazy/paged, fresh SPA reuse, resize, timeout and stale result suppression');
+        // The second page does not answer in 8 seconds: the first page's cards stay, with Open the feed,
+        // and the second page answering after that changes nothing on the page.
+        for (const theme of ['dark', 'light']) {
+            const next = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await imageFixture(next);
+            await captureTimer(next, { kind: 'timeout', contains: 'finish(false)', period: 8000 });
+            await next.goto(base + '/held-next', { maxMs: 5500 });
+            await next.evaluate(`document.documentElement.dataset.themeMode = ${JSON.stringify(theme)}`);
+            await scrollToGlimpse(next);
+            await wait(next, '!!window.__heldNext');
+            assert.equal(await next.evaluate(count(0)), true, 'nothing is shown while the first glimpse is still filling');
+            assert.equal(await next.evaluate('advanceFixtureTimer()'), true);
+            await wait(next, count(4) + ' && !!document.querySelector("#home-feed-glimpse-list .ovfd-glimpse-more")');
+            const shown = () => next.evaluate(`(() => {
+                const section = document.getElementById('home-feed-glimpse'), box = document.getElementById('home-feed-glimpse-list');
+                const buttons = [...box.querySelectorAll('.ovfd-glimpse-more')];
+                return { hidden: section.hidden, ready: box.classList.contains('is-ready'),
+                    titles: [...box.querySelectorAll('.ovfd-list > article')].map(x => (x.querySelector('.ovfd-title') || x.querySelector('.ovfd-who > b')).textContent),
+                    skeletons: box.querySelectorAll('.ovfd-skel').length, buttons: buttons.map(b => b.textContent.trim()),
+                    target: Math.min(...buttons.map(b => b.getBoundingClientRect().height)),
+                    sideways: document.documentElement.scrollWidth > innerWidth + 1 };
+            })()`);
+            const first = await shown();
+            const { target, sideways, ...rest } = first;
+            assert.deepEqual(rest, { hidden: false, ready: true, titles: expectedTitles.slice(0, 4), skeletons: 0, buttons: ['Open the feed'] },
+                theme + ': the cards that came stay, with Open the feed');
+            assert.ok(target >= 44 && !sideways, theme + ': 44 px target, no sideways scroll');
+            await next.evaluate('endHoldNext()');
+            await next.evaluate('new Promise(resolve => setTimeout(resolve, 500))');
+            assert.deepEqual(await next.evaluate('window.__feedRequests'), ['', 'p2']);
+            assert.deepEqual(await shown(), first, theme + ': a second page that answers late adds no card and no second button');
+            await next.evaluate("document.querySelector('.ovfd-glimpse-more').click(); document.querySelector('.ovfd-like').click();");
+            assert.deepEqual(await next.evaluate('[window.__open, window.__signin]'), [[['', 'feed']], 1], theme + ': the kept cards keep their actions');
+            await next.close();
+        }
+        console.log('home-feed-glimpse-chrome: 390/1280/1600 Shared marks, level, picture, actions; 3/6/8 in full rows, lazy/paged, fresh SPA reuse, resize, timeout and stale result suppression, a held second page keeps the first');
     } finally {
         try { await browser?.close(); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
     }
