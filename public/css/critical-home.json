@@ -117,6 +117,8 @@
   ".empty-state .ovg-firstlive-go",
   ".hb-stream",
   ".hb-stream small",
+  ".hero-way",
+  ".hero-way::after",
   ".hb-stream:active",
   ".hb-stream:hover",
   ".hero",

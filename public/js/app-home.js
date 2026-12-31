@@ -264,14 +264,14 @@ function _heroGhost(line, at) {
     }
     return { ghost, words };
 }
-function _heroTurn(line, old, at, { rise, blur, step }) {
+function _heroTurn(line, old, at, { rise, blur, step, wait = 230 }) {
     const was = _heroGhost(old, at), now = _heroGhost(line, at), moves = [], place = line.parentElement;
     place.append(was.ghost, now.ghost);
     was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: `translateY(-${rise}em)`, filter: `blur(${blur}px)` }],
         { duration: 280, delay: i * step * .3, easing: 'cubic-bezier(.4,0,.8,.5)', fill: 'both' })));
     now.words.forEach((w, i) => {
         moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)`, filter: `blur(${blur}px)` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
-            { duration: 640, delay: 230 + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
+            { duration: 640, delay: wait + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
         moves.push(w.animate([{ backgroundPosition: '100% 0' }, { backgroundPosition: '0% 0' }], { duration: 820, delay: 560 + i * step * 1.3, easing: 'ease-in-out', fill: 'both' }));
     });
     const all = 560 + now.words.length * step * 1.3 + 820, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
@@ -294,6 +294,22 @@ function _stopHeroCopyTimers(copy) {
     }
 }
 
+// One line of the hero says its next words, with the turn where it can be seen.
+function _turnHeroLine(track, timer, line, calm, head) {
+    // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
+    // Pause remove both clocks. A headline nobody has in view just changes.
+    const old = !calm && line?.animate && !line.hidden && line.cloneNode(true);
+    track.show(track.values[track.index]);
+    if (old) _heroBeat(head ? 'ov-hero-turn' : track.beat || 'ov-hero-turn-quip', () => {
+        const box = line.getBoundingClientRect();
+        const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
+            && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
+        return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, track.turn || (head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 })); });
+    });
+}
+
+const _heroTalks = copy => [copy.audience, copy.quip].some(t => t.node && t.values.length > 1);
+
 function _syncHeroCopy(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
@@ -311,28 +327,29 @@ function _syncHeroCopy(view) {
             track.index = Math.max(0, track.values.indexOf(track.node.textContent));
             track.show(track.values[track.index]);
         }
+        if (track === copy.way && !_heroTalks(copy)) {   // no lines that turn, so no Pause either: Go live names the browser,
+            const k = track.held ? Math.max(0, track.values.indexOf(track.held.dataset.way)) : 0;   // or the way held
+            if (track.index !== k) track.show(track.values[track.index = k]);
+            continue;
+        }
         if (stopped || track.values.length < 2) continue;
         const timer = track.timer = setInterval(function rotateHeroCopy() {
-            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden || _heroResting()) return;
-            track.index = (track.index + 1) % track.values.length;
-            track.animation?.cancel();
-            track.animation = null;
-            const head = track === copy.audience, line = head ? copy.generated : track.node;
-            // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
-            // Pause remove both clocks. A headline nobody has in view just changes.
-            const old = !calm && line?.animate && !line.hidden && line.cloneNode(true);
-            track.show(track.values[track.index]);
-            if (old) _heroBeat(head ? 'ov-hero-turn' : 'ov-hero-turn-quip', () => {
-                const box = line.getBoundingClientRect();
-                const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
-                    && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
-                return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 }); });
-            });
+            if (track.timer !== timer || track.held || !_heroSlogansCurrent(view)) return;
+            const turn = (index) => {
+                track.index = index;
+                track.animation?.cancel();
+                track.animation = null;
+                const head = track === copy.audience;
+                _turnHeroLine(track, timer, head ? copy.generated : track.node, calm, head);
+            };
+            if (track === copy.way && track.index && _heroResting()) return turn(0);   // Go live rests at the browser
+            if (document.hidden || _heroResting()) return;
+            turn((track.index + 1) % track.values.length);
         }, track.interval * (calm ? 2 : 1));
     }
     if (copy.authored && copy.tracks.some(t => t.node && t.kept !== t.values)) _measureHeroCopy(copy);
     if (copy.button) {
-        copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
+        copy.button.hidden = motion === 'off' || !_heroTalks(copy);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
         copy.button.firstElementChild.dataset.ovIcon = _heroCopyPaused ? 'play' : 'pause';
     }
@@ -344,8 +361,16 @@ function _mountHeroCopy(view) {
     const track = (id, interval) => ({ node: find(id), interval, values: none, kept: none, index: 0 });
     const audience = track('hero-rotate', 5200);
     const quip = track('hero-quip', 6800);
+    // The third track (the owner, 12-31: "make this text change … since there is many dif ways to stream"): the words behind
+    // Go live are the ways under it, one after the other; the way they name is marked there, and a way a hand or the
+    // keyboard is on is named at once and stays.
+    const way = track('hero-way', 2400), ways = [...view.page.querySelectorAll('.hero-methods a[data-way]')];
+    way.values = way.kept = ways.map(a => a.dataset.way);
+    way.beat = 'ov-hero-turn-way';
+    way.turn = { rise: .7, blur: 3, step: 40, wait: 90 };   // small words: Go live never stands alone for long
+    way.show = words => { way.node.textContent = words; ways.forEach(a => a.classList.toggle('is-way', a.dataset.way === words)); };
     const copy = view.copy = {
-        audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
+        audience, quip, way, tracks: [audience, quip, way], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
     const fit = () => { if (copy.authored) _measureHeroCopy(copy, 1); };
@@ -367,6 +392,20 @@ function _mountHeroCopy(view) {
     copy.sync = () => _syncHeroCopy(view);
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
+    if (way.node && ways.length) { way.index = Math.max(0, way.values.indexOf(way.node.textContent)); way.show(way.values[way.index]); }
+    // A hand and the keyboard hold apart: the hand's way is named while it is there, and when it leaves the way the
+    // keyboard is still on comes back; only when neither holds does the change go on.
+    const hold = () => {
+        const a = way.held = way.hand || way.key || null;
+        const k = a ? ways.indexOf(a) : _heroTalks(copy) ? way.index : 0;   // let go with no lines that turn: the browser again
+        if (k !== way.index) { way.index = k; way.animation?.cancel(); way.animation = null; way.show(way.values[k]); }
+    };
+    for (const a of way.node ? ways : []) {
+        a.addEventListener('pointerenter', () => { way.hand = a; hold(); });
+        a.addEventListener('focus', () => { way.key = a; hold(); });
+        a.addEventListener('pointerleave', () => { if (way.hand === a) way.hand = null; hold(); });
+        a.addEventListener('blur', () => { if (way.key === a) way.key = null; hold(); });
+    }
     copy.display = () => { copy.sync(); fit(); };   // a new text size or theme font needs its own room
     window.addEventListener('ov:display', copy.display);
 }
@@ -1092,7 +1131,7 @@ function _applyHeroSlogans(view, input) {
         view.confirmed = false;
         view.activities = [];
         _stopHeroCopyTimers(copy);
-        for (const track of copy.tracks) {
+        for (const track of [copy.audience, copy.quip]) {   // the ways to go live are the page's own words
             track.next = null;
             track.values = [];
         }
