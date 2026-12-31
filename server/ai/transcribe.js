@@ -429,7 +429,8 @@ async function _parakeetOnce(wavPath, opts = {}) {
         const remote = require('./asr-run').asrRun();
         if (remote.configured()) {
             if (_gated(opts) && !await _mayDecode(opts)) return _revoked();
-            const r = await remote.decode(wavPath, { timeoutMs: Math.min(opts.timeoutMs || 15000, 15000), language: opts.language });
+            // words: a timed piece (live-pieces.js), for which the node's answer with no tokens is never kept nor reused.
+            const r = await remote.decode(wavPath, { timeoutMs: Math.min(opts.timeoutMs || 15000, 15000), language: opts.language, words: !!opts.words });
             if (r.ok) {
                 const segments = _cleanSegments(parseParakeet(r.stderr, offsetSec));
                 const out = { text: _joinSegments(segments), segments, ok: true, engine: 'parakeet', on: 'node', cached: !!r.cached };

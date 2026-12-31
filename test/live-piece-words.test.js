@@ -4,7 +4,8 @@
 // sound is decoded again; a decode that never answers is a failed piece by runMs and its late answer changes nothing;
 // the node's own cache counts as cached; an answer with lines but no timed words (whisper took the piece after Parakeet
 // failed) gives those lines and is not kept, nor is a clean answer with no words for a voiced piece. stats() counts
-// pieces, and of them sent, cached, silent and failed, per stream. The last part runs the real transcribe.js with a fake parakeet-cli that fails and a fake whisper-cli.
+// pieces, and of them sent, cached, silent and failed, per stream. The last parts run the real transcribe.js with a fake
+// parakeet-cli that fails and a fake whisper-cli, then on the shared node (asr-run.js) whose first job hears nothing.
 //   node test/live-piece-words.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -144,6 +145,49 @@ function fakeTranscribe() {
     const real = createLivePieces({ tmpDir: tmp });
     assert.deepStrictEqual(await hear(real, 'r', segFile('real.wav', sound()), 20), [[21, 'hello there friend.']], 'a Parakeet failure whisper covered leaves no hole');
     assert.deepStrictEqual([real.stats('r').sent, real.stats('r').failed], [1, 0]);
+
+    // ── live-piece-words::node-empty-then-words: the real transcribe.js on the configured node (asr-run.js), a fake
+    // Run that keeps a job per idempotency key, as Run does. The node's first job of a voiced piece ends clean with no
+    // tokens, a new one hears it: the empty answer is neither kept nor reused, the next decode is a new job, and its
+    // words are kept (a third stream: no job). A quiet piece sends no job.
+    const ENV = { ASR_RUN_URL: 'http://127.0.0.1:4920', ASR_RUN_SUBJECT: 'usr_01KKT9AC60KM7CRTB3WN1Z8P56', ASR_RUN_PROJECT: 'prj_01M7A6T4Y2ZNWTMM8VR6HW5T17' };
+    const tok = (t0, t1, text) => `  [ 0] id=    1 frame=  0 dur_idx= 1 dur_val= 1 p=0.9 plog=-1 t0= ${t0} t1= ${t1} word_start=true "\u2581${text}"`;
+    const node = { answers: ['model loaded\n', [tok(100, 140, 'hello'), tok(200, 250, 'there'), tok(300, 330, 'friend.')].join('\n')], jobs: new Map(), keys: [] };
+    const fakeRunFetch = async (url, o = {}) => {
+        if (o.method === 'POST' && url.endsWith('/api/v1/jobs')) {
+            const key = JSON.parse(o.body).idempotency_key;
+            node.keys.push(key);
+            if (!node.jobs.has(key)) node.jobs.set(key, { id: `job_${node.jobs.size + 1}`, stderr: node.answers.shift() || '' });
+            return { status: 201, json: async () => ({ job: { id: node.jobs.get(key).id, state: 'queued' } }) };
+        }
+        const job = [...node.jobs.values()].find((j) => url.endsWith(`/api/v1/jobs/${j.id}`));
+        if (!job) return { status: 404, json: async () => ({}) };
+        return { status: 200, json: async () => ({ id: job.id, state: 'succeeded', result: { code: 0, stderr: job.stderr } }) };
+    };
+    const asrRunPath = require.resolve('../server/ai/asr-run');
+    const realAsrRun = require('../server/ai/asr-run');
+    const onNode = realAsrRun.createAsrRun({ env: { ...ENV, LIVE_ASR_LOCAL_FALLBACK: 'off' }, fetchImpl: fakeRunFetch, tokens: { getToken: async () => 'tok', invalidate() {} }, sleep: async () => {}, log: { warn() {} } });
+    require.cache[asrRunPath].exports = { ...realAsrRun, asrRun: () => onNode };
+    const viaNode = createLivePieces({ tmpDir: tmp });
+    const voicedOnce = segFile('node.wav', sound({ amp: 9000 }));
+    assert.deepStrictEqual(await hear(viaNode, 'x1', voicedOnce, 0), [], 'the node heard nothing: nothing written');
+    assert.deepStrictEqual([node.jobs.size, viaNode.stats('x1').failed], [1, 0]);
+    assert.deepStrictEqual(await hear(viaNode, 'x2', voicedOnce, 0), [[1, 'hello there friend.']], 'the second decode hears hello: the empty answer was not reused');
+    assert.strictEqual(node.jobs.size, 2, 'a new job, not the same completed one');
+    assert.notStrictEqual(node.keys[0], node.keys[1], 'the retry asked Run with a new idempotency key');
+    assert.deepStrictEqual(await hear(viaNode, 'x3', voicedOnce, 40), [[41, 'hello there friend.']]);
+    assert.deepStrictEqual([node.jobs.size, node.keys.length, viaNode.stats('x3').cached], [2, 2, 1], 'the words were kept: no job');
+    // Two good answers of one sound on the node (a restart of live pieces' own cache): one job, the second from the
+    // node's cache.
+    node.answers.push(tok(100, 140, 'hello'));
+    const good = segFile('node-good.wav', sound({ amp: 9500 }));
+    const first = await onNode.decode(good, { words: true });
+    const second = await onNode.decode(good, { words: true });
+    assert.deepStrictEqual([first.ok, first.cached, second.ok, second.cached, second.stderr], [true, false, true, true, first.stderr]);
+    assert.deepStrictEqual([node.jobs.size, node.keys.length], [3, 3], 'two good answers, one job');
+    assert.deepStrictEqual(await hear(viaNode, 'q', segFile('node-quiet.wav', sound({ silent: true })), 0), []);
+    assert.deepStrictEqual([node.keys.length, viaNode.stats('q').silent], [3, 2], 'a quiet piece sends no job');
+    require.cache[asrRunPath].exports = realAsrRun;
 
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(engines, { recursive: true, force: true });
