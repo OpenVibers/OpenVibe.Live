@@ -491,6 +491,12 @@ async function setVisibility(row, visibility) {
         expireGuestViews: true,
     });
     await sharing.setAudience(row, visibility);
+    // The sharing system's audience follows the row only now: until it did, it still said "everyone" (or "anyone with
+    // the link") to a page asking for a share ticket, and a viewer let in with that ticket came after the guests were
+    // closed above. Its share viewers are asked again against the saved audience (tickets.expireEndedShares).
+    if (visibility !== 'public') {
+        try { await require('./tickets').expireEndedShares(next); } catch (e) { console.warn('[AgentStream] share viewers after visibility:', e.message); }
+    }
     // Who may see its sessions changed (database.js hiddenSlotSql): the public pages' 60 s answer goes now, and Search
     // hears it now. Its scan keys on streams, follows, users and channels moving, never on this row, so a document
     // that said "live" with the title stayed until the daily refresh (as streaming/unlisted.js does for a slot).

@@ -454,7 +454,12 @@ class BroadcastServer extends EventEmitter {
                 let ticket = null;
                 const vt = isOwner ? '' : url.searchParams.get('vt');
                 if (vt) {
-                    try { ticket = await require('../agent-streams/tickets').findViewById(vt, agentStream.managed_stream_id); } catch { ticket = null; }
+                    try {
+                        const tickets = require('../agent-streams/tickets');
+                        ticket = await tickets.findViewById(vt, agentStream.managed_stream_id);
+                        // A share's ticket only while the share still lets its person in (tickets.shareLetsIn).
+                        if (ticket && !await tickets.shareLetsIn(agentStream, ticket)) ticket = null;
+                    } catch { ticket = null; }
                 }
                 if (!isOwner && agentStream.visibility !== 'public' && !ticket) {
                     console.warn(`[Broadcast] Viewer refused for agent stream ${agentStream.public_id}: no view ticket`);

@@ -122,26 +122,49 @@ async function shareOpen(stream, subject) {
  * A share was changed on the Share sheet: the tickets of every person it no longer lets in stop at once, as
  * expireGuestViews does for a changed link or visibility, and so do the viewers it let them in with (./viewers).
  * Tickets the link or the owner let in are not touched.
+ *
+ * The viewers go even when the database fails here (the tickets read or written): the sharing system's answer is
+ * known, and a door asks it again for a share ticket (shareLetsIn), so a ticket left running cannot let them back in.
+ * The error is thrown once they are closed. A viewer with no note of how it came in (a WHEP session from an older
+ * release) counts as a guest and goes too.
  */
 async function expireEndedShares(stream) {
     if (!stream || stream.visibility === 'public') return 0;
-    const held = await db.all(`SELECT DISTINCT subject FROM agent_view_tickets
-        WHERE managed_stream_id = ? AND via = 'share' AND expires_at > now()`, [stream.managed_stream_id]);
-    // The people watching now count too, even once their tickets ran out (a WHEP player renews none).
     const viewers = require('./viewers');
+    let failed = null;
+    let held = [];
+    try {
+        held = await db.all(`SELECT DISTINCT subject FROM agent_view_tickets
+            WHERE managed_stream_id = ? AND via = 'share' AND expires_at > now()`, [stream.managed_stream_id]);
+    } catch (err) { failed = err; }
+    // The people watching now count too, even once their tickets ran out (a WHEP player renews none).
     const subjects = new Set([...held.map((h) => h.subject), ...viewers.shareSubjects(stream.managed_stream_id)]);
     let ended = 0;
     const gone = [];
     for (const subject of subjects) {
         if (await shareOpen(stream, subject)) continue;
         gone.push(subject);
-        const done = await db.run(`UPDATE agent_view_tickets SET expires_at = now()
-            WHERE managed_stream_id = ? AND via = 'share' AND subject IS NOT DISTINCT FROM ? AND expires_at > now()`, [stream.managed_stream_id, subject]);
-        ended += Number(done && done.changes) || 0;
+        try {
+            const done = await db.run(`UPDATE agent_view_tickets SET expires_at = now()
+                WHERE managed_stream_id = ? AND via = 'share' AND subject IS NOT DISTINCT FROM ? AND expires_at > now()`, [stream.managed_stream_id, subject]);
+            ended += Number(done && done.changes) || 0;
+        } catch (err) { failed = failed || err; }
     }
     // Their sockets and WHEP sessions end with the tickets.
-    if (gone.length) viewers.closeShares(stream.managed_stream_id, gone);
+    if (gone.length || viewers.unnoted(stream.managed_stream_id)) viewers.closeShares(stream.managed_stream_id, gone);
+    if (failed) throw failed;
     return ended;
+}
+
+/**
+ * Whether a view ticket found for this stream still lets its holder in at a door (the viewer socket, a WHEP offer). A
+ * share's ticket counts only while the sharing system still lets its person in: a ticket a failed expiry left running
+ * after the share was taken back (expireEndedShares) is not a way back in.
+ */
+async function shareLetsIn(stream, ticket) {
+    if (!ticket) return false;
+    if (ticket.via !== 'share') return true;
+    return await shareOpen(stream, ticket.subject);
 }
 
 /** The live view ticket this raw value names, for this stream, or null. */
@@ -161,5 +184,5 @@ async function prune() {
 module.exports = {
     PUBLISH_TICKET_TTL_MS, VIEW_TICKET_TTL_MS,
     issuePublish, findPublish, bindSession, revokeAll, currentExpiry,
-    issueView, expireGuestViews, expireEndedShares, findViewById, prune,
+    issueView, expireGuestViews, expireEndedShares, shareLetsIn, findViewById, prune,
 };

@@ -77,4 +77,18 @@ function shareSubjects(managedStreamId) {
     return [...out];
 }
 
-module.exports = { generation, moved, admission, close, closeGuests, closeShares, shareSubjects };
+/** Whether an open viewer of this stream has no note of how it came in (a WHEP session from an older release). */
+function unnoted(managedStreamId) {
+    const id = Number(managedStreamId);
+    try {
+        for (const info of require('../streaming/broadcast-server').clients.values()) {
+            if (info.role === 'viewer' && info.agent && info.agent.managedStreamId === id && !info.agent.admission) return true;
+        }
+    } catch { /* */ }
+    try {
+        for (const s of require('../streaming/whep-handler').sessions.values()) if (Number(s.managedStreamId) === id && !s.admission) return true;
+    } catch { /* */ }
+    return false;
+}
+
+module.exports = { generation, moved, admission, close, closeGuests, closeShares, shareSubjects, unnoted };

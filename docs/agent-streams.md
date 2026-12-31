@@ -89,7 +89,11 @@ session notes how it came in: as the owner, with a link or share ticket, or to a
 changed visibility closes every one but the owner's (the socket with `4003`, a WHEP session by closing its transport),
 unless the stream is public now. A share taken back closes the viewers it let that person in with, also once their
 ticket ran out. A join that was checked just before such a change and arrives just after it is refused, and the player
-asks again. A WHEP session from before this change has no note and counts as a guest.
+asks again. A WHEP session from before this change has no note and counts as a guest, also when a share is taken back.
+A share taken back closes its viewers even when the tickets cannot be read or expired then, and at the socket and a
+WHEP offer a share's ticket counts only while the share still lets its person in, so a ticket left running lets nobody
+back. A switch to private asks again once the Share sheet's audience is saved: a viewer let in while it still said
+"everyone" goes then.
 
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.

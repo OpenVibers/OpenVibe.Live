@@ -257,7 +257,10 @@ async function handleWhepPost(req, res) {
         // embed) and so stays when the stream is made private.
         const header = String(req.headers.authorization || '');
         const bearer = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-        const ticket = bearer ? await require('../agent-streams/tickets').findViewById(bearer, agent.managed_stream_id) : null;
+        const tickets = require('../agent-streams/tickets');
+        const found = bearer ? await tickets.findViewById(bearer, agent.managed_stream_id) : null;
+        // A share's ticket only while the share still lets its person in (tickets.shareLetsIn).
+        const ticket = found && await tickets.shareLetsIn(agent, found) ? found : null;
         if (agent.visibility !== 'public' && !ticket) return sendWhepError(res, 401, 'invalid_ticket', 'A view ticket is required to watch this stream');
         // How it came in: a rotated link, a switch to private or a share taken back ends the session (closeAgentViewers).
         const admission = agentViewers.admission(agent, { ticket });

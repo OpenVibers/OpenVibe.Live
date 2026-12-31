@@ -11,7 +11,10 @@
  *   - a switch to public keeps everyone; a switch from public to private closes the viewers the public stream let in;
  *   - a share taken back closes that person's viewers, also once their ticket ran out, and nobody else's;
  *   - a join whose ticket was checked just before the change, and registered just after it, is refused;
- *   - a WHEP session carried over from an older release (no admission) counts as a guest.
+ *   - a WHEP session carried over from an older release (no admission) counts as a guest, also when a share is taken back;
+ *   - a share taken back closes its viewers when the database fails to read or expire the tickets, and a ticket left
+ *     running then lets nobody back in through a door (both ask the sharing system again);
+ *   - a viewer let in while the sharing system still had the old audience goes once a switch to private is saved.
  *
  * Sign-in is stubbed with an x-test-user header, the SFU with an in-memory room and the sharing system's answer with a
  * set of people; the doors, the routes, the tickets and the closing are production.
@@ -302,6 +305,77 @@ const OFFER = sdpTransform.write({
             await setVisibility('private');
             assert.strictEqual(whep.sessions.has(owner.w.resource), false, 'the session is gone');
             assert.strictEqual(owner.w.transport.closed, true);
+        });
+        await check('a share taken back ends a WHEP-only session from an older release, its ticket run out', async () => {
+            await setVisibility('private');
+            shared.add(SID.bob);
+            const w = await whepWith(await shareTicket(SID.bob));
+            assert.strictEqual(w.status, 201, w.error);
+            // Carried over from the release before (no admission); a WHEP player renews nothing, so its ticket ran out.
+            whep.sessions.get(w.resource).admission = undefined;
+            await db.run("UPDATE agent_view_tickets SET expires_at = now() - interval '1 second' WHERE managed_stream_id = ? AND subject = ?", [msid, SID.bob]);
+            shared.delete(SID.bob);
+            await tickets.expireEndedShares(await service.getByManagedStreamId(msid));
+            assert.strictEqual(whep.sessions.has(w.resource), false, 'the older session is gone');
+            assert.strictEqual(w.transport.closed, true, 'its transport is closed');
+        });
+        await check('a share taken back closes its viewers when the tickets cannot be expired, and the ticket left running lets nobody back', async () => {
+            await setVisibility('private');
+            shared.add(SID.bob);
+            const ticket = await shareTicket(SID.bob);
+            const bob = await watch(ticket);
+            shared.delete(SID.bob);
+            const run = db.run;
+            db.run = async (sql, ...rest) => { if (/UPDATE agent_view_tickets/.test(sql)) throw new Error('pool timeout'); return await run(sql, ...rest); };
+            try {
+                await assert.rejects(tickets.expireEndedShares(await service.getByManagedStreamId(msid)), /pool timeout/, 'the failure is still told');
+            } finally { db.run = run; }
+            assertClosed(bob, 'expiry failed');
+            assert.ok(await tickets.findViewById(ticket, msid), 'the ticket is still running (its expiry failed)');
+            const again = await socketWith(ticket);
+            assert.strictEqual(again.closed && again.closed.code, 4003, `the socket is refused (${JSON.stringify(again.closed)})`);
+            const offer = await whepWith(ticket);
+            assert.strictEqual(offer.status, 401, 'the WHEP offer is refused');
+        });
+        await check('a share taken back closes its viewers when the tickets cannot be read', async () => {
+            await setVisibility('private');
+            shared.add(SID.bob);
+            const bob = await watch(await shareTicket(SID.bob));
+            shared.delete(SID.bob);
+            const all = db.all;
+            db.all = async (sql, ...rest) => { if (/agent_view_tickets/.test(sql)) throw new Error('pool timeout'); return await all(sql, ...rest); };
+            try {
+                await assert.rejects(tickets.expireEndedShares(await service.getByManagedStreamId(msid)), /pool timeout/, 'the failure is still told');
+            } finally { db.all = all; }
+            assertClosed(bob, 'read failed');
+        });
+        await check('a stranger let in while the sharing system still said "everyone" goes once the switch to private is saved', async () => {
+            await setVisibility('public');
+            // The sharing system's answer as openvibe-sdk/share gives it: everyone while the audience is public or link.
+            let audience = 'public';
+            const canView = sharing.canView;
+            const setAudience = sharing.setAudience;
+            sharing.canView = async (ref, viewer) => ['public', 'link'].includes(audience) || shared.has(viewer && viewer.subject && viewer.subject.id);
+            let release;
+            const gate = new Promise((ok) => { release = ok; });
+            let reached;
+            const atGate = new Promise((ok) => { reached = ok; });
+            sharing.setAudience = async (row, visibility) => { reached(); await gate; audience = sharing.audienceFor(visibility); };
+            try {
+                const put = call('PUT', `/api/streams/agent/${id}/visibility`, { body: { visibility: 'private' } });
+                await atGate;
+                // The row says private, the sharing system still says everyone: the page hands a stranger a share ticket.
+                const read = await call('GET', `/api/streams/agent/${id}`, { as: CAT });
+                assert.strictEqual(read.status, 200, JSON.stringify(read.data));
+                const stranger = await watch(read.data.view_ticket);
+                release();
+                assert.strictEqual((await put).status, 200);
+                assertClosed(stranger, 'the stranger');
+            } finally {
+                sharing.canView = canView;
+                sharing.setAudience = setAudience;
+                release();
+            }
         });
     } finally {
         for (const { ws } of done) if (!ws.closed) ws.close(1000, 'test done');
