@@ -362,11 +362,16 @@ async function forgetInRecaps(d, uid, handles) {
     const { forgetPerson } = require('../recap/recap');
     let n = 0;
     for (const row of rows) {
-        let r;
-        try { r = JSON.parse(row.json); } catch { continue; }
-        if (!forgetPerson(r, { userId: uid, handles, madeAt: row.created_at })) continue;
-        await d.prepare('UPDATE stream_recaps SET json = ? WHERE stream_id = ?').run(JSON.stringify(r), row.stream_id);
-        n++;
+        // Written only over the report as read: one its streamer changed in between ("Remove what's already there" took
+        // the AI's words out, recap.js dropAiWriteup) is read again, so that change is not undone. The last try holds the row.
+        let cur = row;
+        for (let tries = 0; cur; tries++) {
+            let r;
+            try { r = JSON.parse(cur.json); } catch { break; }
+            if (!forgetPerson(r, { userId: uid, handles, madeAt: cur.created_at })) break;
+            if ((await d.prepare('UPDATE stream_recaps SET json = ? WHERE stream_id = ? AND json = ?').run(JSON.stringify(r), cur.stream_id, cur.json)).changes) { n++; break; }
+            cur = await d.prepare(`SELECT stream_id, json, created_at FROM stream_recaps WHERE stream_id = ?${tries >= 2 ? ' FOR UPDATE' : ''}`).get(cur.stream_id);
+        }
     }
     return n;
 }

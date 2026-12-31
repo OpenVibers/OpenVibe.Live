@@ -1596,7 +1596,8 @@ async function saveAiDerivationSetting(box) {
 
 /* "Remove what's already there": the AI clips of my streams, through OpenVibe.Media like a normal delete
    (/api/clips/my-stream/ai-removal). It says how many and asks once; the run goes on on the server, and coming back
-   (a reload, another tab) shows its count again. Clips a person made stay. */
+   (a reload, another tab) shows its count again. Clips a person made stay. The same run swaps the AI's write-up of my
+   after-show reports for the plain stats one: the reports stay. */
 let _aiRemovalTimer = null;
 function _aiRemovalShow(run) {
     const status = document.getElementById('dash-ai-remove-status');
@@ -1604,12 +1605,15 @@ function _aiRemovalShow(run) {
     if (!status || !btn) return false;
     const n = (k) => Number(run && run[k]) || 0;
     const clips = (x) => `${x} AI clip${x === 1 ? '' : 's'}`;
+    const rc = (run && run.recaps) || {};
+    const recaps = Number(rc.removed) ? ` Took the AI's words out of ${rc.removed} report${Number(rc.removed) === 1 ? '' : 's'}.` : '';
+    const recapsLeft = Number(rc.failed) ? ` ${rc.failed} report${Number(rc.failed) === 1 ? '' : 's'} could not be changed just now.` : '';
     const running = !!run && run.state === 'running';
     btn.disabled = running;
     if (!run) status.textContent = '';
     else if (running) status.textContent = run.total == null ? 'Finding the AI clips…' : `Removing… ${n('removed') + n('kept') + n('failed')} of ${run.total}`;
-    else if (run.state === 'failed') status.textContent = `${n('removed') ? `Removed ${clips(n('removed'))}. ` : ''}${run.error || 'Stopped.'}`;
-    else status.textContent = `Removed ${clips(n('removed'))}.${n('failed') ? ` ${n('failed')} could not be removed just now: press again to try them again.` : ''}`;
+    else if (run.state === 'failed') status.textContent = `${n('removed') ? `Removed ${clips(n('removed'))}. ` : ''}${recaps.trim() ? `${recaps.trim()} ` : ''}${run.error || 'Stopped.'}`;
+    else status.textContent = `Removed ${clips(n('removed'))}.${recaps}${n('failed') ? ` ${n('failed')} clip${n('failed') === 1 ? '' : 's'} could not be removed just now: press again to try them again.` : ''}${recapsLeft}`;
     return running;
 }
 async function loadAiRemovalStatus() {
@@ -1638,8 +1642,12 @@ async function removeAiClipsAlreadyMade(btn) {
         const data = await api('/clips/my-stream/ai-removal?count=1');
         if (data.run && data.run.state === 'running') { following = true; loadAiRemovalStatus(); return; }
         const n = Number(data.count) || 0;
-        if (!n) { toast('There are no AI clips of your streams to remove', 'info'); return; }
-        if (!confirm(`Remove ${n} AI clip${n === 1 ? '' : 's'} cut from your streams? They go for good, with their pages. Clips people made stay.`)) return;
+        const r = Number(data.recaps) || 0;
+        if (!n && !r) { toast('There is nothing the AI made from your streams to remove', 'info'); return; }
+        const parts = [];
+        if (n) parts.push(`Remove ${n} AI clip${n === 1 ? '' : 's'} cut from your streams? They go for good, with their pages. Clips people made stay.`);
+        if (r) parts.push(`${n ? 'Also take' : 'Take'} the AI's words out of ${r} after-show report${r === 1 ? '' : 's'}? The report${r === 1 ? '' : 's'} stay, with the stats.`);
+        if (!confirm(parts.join('\n\n'))) return;
         if (!currentUser || currentUser.id !== me) return;
         const out = await api('/clips/my-stream/ai-removal', { method: 'POST', headers: { 'X-OV-Expected-Account': String(me) } });
         following = true;
