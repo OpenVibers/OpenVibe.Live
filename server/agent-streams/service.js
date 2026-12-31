@@ -476,13 +476,35 @@ async function setPaused(row, { paused, by }) {
 
 async function setVisibility(row, visibility) {
     if (!VISIBILITIES.includes(visibility)) return null;
+    return await applyVisibility(row, visibility, { tellShares: true });
+}
+
+/** The widest visibility each Share sheet audience allows ("Specific people" is a private stream with a share). */
+const SHEET_CEILING = { private: 'private', people: 'private', link: 'unlisted', public: 'public' };
+const OPENNESS = { private: 0, unlisted: 1, public: 2 };
+
+/**
+ * The Share sheet narrowed the stream's audience (Only me or Specific people on an unlisted or public stream, Anyone
+ * with the link on a public one): the visibility follows it down, as the owner's own switch does, so the old link
+ * stops opening it and every guest's ticket stops at once. The sheet already holds the audience, so it is not told
+ * again (that would turn Specific people into Only me). A wider audience on the sheet never widens the stream.
+ * `audience` null (no share row) changes nothing.
+ */
+async function followShareAudience(row, audience) {
+    if (!row || audience == null) return row;
+    const ceiling = SHEET_CEILING[audience] || 'private';
+    if (OPENNESS[ceiling] >= (OPENNESS[row.visibility] ?? 0)) return row;
+    return await applyVisibility(row, ceiling, { tellShares: false });
+}
+
+async function applyVisibility(row, visibility, { tellShares }) {
     const secret = visibility === 'unlisted' && !row.unlisted_secret_hash ? linkSecret() : null;
     const next = await update(row, {
         set: { visibility, ...(secret ? { unlisted_secret_hash: sha256(secret) } : {}) },
         event: { kind: 'visibility', extra: { visibility } },
         expireGuestViews: true,
     });
-    await sharing.setAudience(row, visibility);
+    if (tellShares) await sharing.setAudience(row, visibility);
     // Who may see its sessions changed (database.js hiddenSlotSql): the public pages' 60 s answer goes now, and Search
     // hears it now. Its scan keys on streams, follows, users and channels moving, never on this row, so a document
     // that said "live" with the title stayed until the daily refresh (as streaming/unlisted.js does for a slot).
@@ -652,6 +674,6 @@ module.exports = {
     sha256, token, agentId, iso, pageUrl, whipUrl, shareRef,
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
-    create, update, wipeEnabled, requestWipe, confirmWipe, markPublishing, end, pendingBotStops, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
+    create, update, wipeEnabled, requestWipe, confirmWipe, markPublishing, end, pendingBotStops, setVisibility, followShareAudience, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
     mayView, mayWatch, clipClosedTo, clipClosedFor, syncChatRoom, closeChatRoom,
 };

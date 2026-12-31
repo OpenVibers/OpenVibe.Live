@@ -118,10 +118,22 @@ function router(options) {
     return shares.router({ service: SERVICE, ...options });
 }
 
+/** The Share sheet's audience for this stream, read straight from its share row; null when it has none. A failed read throws. */
+async function audienceOf(publicId) {
+    const row = await db.get('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', [SERVICE, KIND, String(publicId)]);
+    return row ? row.audience : null;
+}
+
+/** The follow-ups of Share sheet writes still running (tests wait for them; nothing else reads this). */
+const following = new Set();
+
 /**
  * A Share sheet write about an agent stream (PUT, POST, DELETE … /api/v1/agent-stream/<id>/share): once it is answered
- * (the SDK commits before it answers), the view tickets of everyone it no longer lets in stop (tickets.expireEndedShares).
- * Called by server/index.js before the share router.
+ * (the SDK commits before it answers), a narrower audience moves the stream's visibility down with it
+ * (service.followShareAudience: the old link stops and every guest's ticket with it), and the view tickets of everyone
+ * it no longer lets in stop (tickets.expireEndedShares). It is followed when the router ends its answer, not when the
+ * answer reaches the caller: a caller that left first ('finish' never comes) changed the share all the same.
+ * Following an unchanged share changes nothing. Called by server/index.js before the share router.
  */
 function watchShareWrite(req, res) {
     if (!req || !res || req.method === 'GET' || req.method === 'HEAD') return false;
@@ -132,15 +144,34 @@ function watchShareWrite(req, res) {
     let kind, id;
     try { kind = decodeURIComponent(m[1]); id = decodeURIComponent(m[2]); } catch { return false; }
     if (kind !== KIND) return false;
-    res.once('finish', () => {
-        if (res.statusCode >= 400) return;
-        (async () => {
-            const row = await require('./service').getByPublicId(id);
-            if (row) await require('./tickets').expireEndedShares(row);
+    let done = false;
+    const follow = () => {
+        if (done || res.statusCode >= 400) return;
+        done = true;
+        const job = (async () => {
+            const service = require('./service');
+            let row = await service.getByPublicId(id);
+            if (!row) return;
+            try {
+                row = await service.followShareAudience(row, await audienceOf(id));
+            } finally {
+                await require('./tickets').expireEndedShares(row);
+            }
         })().catch((err) => console.warn(`[AgentStream] tickets after a share change on ${id}: ${err.message}`));
-    });
+        following.add(job);
+        job.finally(() => following.delete(job));
+    };
+    const end = res.end;
+    res.end = function endThenFollow(...args) {
+        const answered = end.apply(this, args);
+        follow();
+        return answered;
+    };
     return true;
 }
+
+/** Tests: wait until every Share sheet follow-up started so far is done. */
+async function _followed() { await Promise.allSettled([...following]); }
 
 /** Send the sharing system's queued deliveries (events and notices). Called by the housekeeping loop, never inline. */
 async function flushDeliveries() {
@@ -149,4 +180,4 @@ async function flushDeliveries() {
     return await shares.flush();
 }
 
-module.exports = { SERVICE, KIND, available, register, setAudience, canView, router, watchShareWrite, flushDeliveries, audienceFor, _setNetwork, _reset() { store = undefined; loaded = false; networkOverride = null; } };
+module.exports = { SERVICE, KIND, available, register, setAudience, canView, router, watchShareWrite, audienceOf, flushDeliveries, audienceFor, _followed, _setNetwork, _reset() { store = undefined; loaded = false; networkOverride = null; } };

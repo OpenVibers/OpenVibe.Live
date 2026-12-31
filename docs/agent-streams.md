@@ -84,6 +84,11 @@ Taking a person off the share on the Share sheet stops that person's tickets onc
 ticket is minted, first or renewed, only while the sharing system still lets its person in, so a share that ran out by
 its own date stops at the next renewal (ten minutes at most).
 
+A narrower audience chosen on the Share sheet narrows the stream too (`service.followShareAudience`): Only me or Specific
+people makes an unlisted or public stream private, and Anyone with the link makes a public one unlisted. It is the
+same change as the owner's own switch, so the old link stops opening it and every invited viewer's ticket stops at once;
+the sheet keeps the audience it was given. A wider audience on the sheet never widens the stream.
+
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.
 

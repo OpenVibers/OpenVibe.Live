@@ -1,0 +1,205 @@
+'use strict';
+/**
+ * Agent streams: narrowing the audience on the Share sheet narrows the stream (12-31).
+ *
+ * The Share sheet keeps its own audience (Only me, Specific people, Anyone with the link), but an unlisted stream's link
+ * and a public stream are Live's visibility column, which only the owner's own switch moved. So choosing Only me or
+ * Specific people on the sheet of an unlisted stream left the old link opening it, and every link ticket renewing for
+ * four hours. Now the sheet's narrower audience moves the visibility down with it:
+ *
+ *   - unlisted, then Only me: the link no longer opens it, the link tickets stop (renew 403, read 404); the owner's go on;
+ *   - unlisted, then Specific people: the link stops; the person on the share opens it;
+ *   - public, then Anyone with the link: it is unlisted, so it is no longer open to all;
+ *   - a wider audience on the sheet never widens the stream;
+ *   - a caller that left before the answer reached them is followed all the same.
+ *
+ * Sign-in is stubbed with an x-test-user header (as agent-share-ended-tickets.test.js does); everything after that is
+ * production.
+ *
+ *   node test/agent-share-audience-narrowed.test.js
+ */
+const assert = require('assert');
+const http = require('http');
+const express = require('express');
+
+process.env.NODE_ENV = 'test';
+const quiet = console.log;
+console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
+console.warn = () => {};
+console.error = () => {};
+
+const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0SNA1', bob: 'usr_01JAB2C3D4E5F6G7H8J9K0SNB2', cat: 'usr_01JAB2C3D4E5F6G7H8J9K0SNC3' };
+// Ids of this file's own, so it runs beside the other agent-stream tests on one database.
+const ANN = 9391;
+const BOB = 9392;
+const CAT = 9393;
+
+let failures = 0;
+async function check(name, fn) {
+    try { await fn(); quiet('  ✓', name); }
+    catch (e) { failures++; quiet('  ✗', name, '\n     ', (e.stack || String(e)).split('\n').slice(0, 8).join('\n      ')); }
+}
+
+(async () => {
+    const db = require('../server/db/database');
+    await db.initDb();
+    const raw = db.getDb();
+    const addUser = async (id, username, role) => await raw.prepare(
+        `INSERT INTO users (id, username, display_name, email, password_hash, role, is_owner) OVERRIDING SYSTEM VALUE
+         VALUES (?, ?, ?, ?, 'x', ?, 0) ON CONFLICT (id) DO NOTHING`).run(id, username, username, `${username}@x`, role);
+    await addUser(ANN, 'snann', 'streamer');
+    await addUser(BOB, 'snbob', 'user');
+    await addUser(CAT, 'sncat', 'user');
+    const link = async (uid, sid) => await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', ?, ?) ON CONFLICT DO NOTHING").run(uid, String(100 + uid), sid);
+    await link(ANN, SID.ann); await link(BOB, SID.bob); await link(CAT, SID.cat);
+
+    const service = require('../server/agent-streams/service');
+    const tickets = require('../server/agent-streams/tickets');
+    const sharing = require('../server/agent-streams/sharing');
+    const names = { [SID.ann]: 'snann', [SID.bob]: 'snbob', [SID.cat]: 'sncat' };
+    sharing._setNetwork({
+        json: async ({ path, json }) => {
+            if (path === '/internal/identity/resolve-batch') {
+                const results = {};
+                for (const id of (json && json.subject_ids) || []) results[id] = { subject: { type: 'user', id }, username: names[id] || 'someone', display_name: names[id] || 'someone', avatar_url: null };
+                return { results };
+            }
+            return {};
+        },
+    });
+    const users = { [ANN]: await db.getUserById(ANN), [BOB]: await db.getUserById(BOB), [CAT]: await db.getUserById(CAT) };
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => { req.user = users[req.get('x-test-user')] || null; next(); });
+    app.use('/api/streams/agent', require('../server/agent-streams/routes'));
+    // The sharing system's own router, as server/index.js mounts it, with the same watcher in front.
+    const shareRouter = sharing.router({
+        authenticate: async (req) => {
+            const user = users[req.get('x-test-user')] || null;
+            if (!user) return null;
+            const subject = await require('../server/agent-streams/auth').viewerSubject(user);
+            return subject ? { subject: { type: 'user', id: subject }, staff: false } : null;
+        },
+        describe: async () => ({}),
+    });
+    assert.ok(shareRouter, 'the pinned openvibe-sdk has sharing');
+    app.use((req, res, next) => { sharing.watchShareWrite(req, res); shareRouter(req, res, next); });
+    const server = await new Promise((ok) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => ok(s)); });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const call = async (method, path, { as = ANN, body, headers = {} } = {}) => {
+        const res = await fetch(`${base}${path}`, {
+            method,
+            headers: { 'Content-Type': 'application/json', 'x-test-user': String(as), ...headers },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        const text = await res.text();
+        let data; try { data = JSON.parse(text); } catch { data = text; }
+        return { status: res.status, data };
+    };
+
+    const make = async (visibility) => {
+        const row = await service.create({ user: users[ANN], title: 'Narrowed desk', task: { source: 'node', ref: 'sn1', title: 'Work' }, visibility });
+        return { id: row.public_id, ms: row.managed_stream_id, k: row.unlisted_secret || null };
+    };
+    // The owner's Share sheet saves an audience (and its people), and its follow-up is waited for.
+    const sheet = async (id, audience, members = []) => {
+        const put = await call('PUT', `/api/v1/agent-stream/${id}/share`, {
+            as: ANN,
+            body: { audience, members: members.map((s) => ({ subject: { type: 'user', id: s }, role: 'viewer' })) },
+            headers: { 'sec-fetch-site': 'same-origin' },
+        });
+        assert.strictEqual(put.status, 200, `share PUT answered ${put.status} ${JSON.stringify(put.data)}`);
+        await sharing._followed();
+    };
+    const read = async (s, { as = 0, k = null, vt = null } = {}) => {
+        const q = new URLSearchParams();
+        if (k) q.set('k', k);
+        if (vt) q.set('vt', vt);
+        return await call('GET', `/api/streams/agent/${s.id}${q.size ? `?${q}` : ''}`, { as });
+    };
+    const renew = async (s, ticket, as = 0) => await call('POST', `/api/streams/agent/${s.id}/view-ticket`, { as, body: { renew: ticket } });
+    const visibilityOf = async (s) => (await service.getByManagedStreamId(s.ms)).visibility;
+
+    try {
+        quiet('agent streams: a narrower audience on the Share sheet narrows the stream');
+        await check('unlisted, then Only me: the link and its tickets stop; the owner\'s go on', async () => {
+            const s = await make('unlisted');
+            const guest = await read(s, { k: s.k });
+            assert.strictEqual(guest.status, 200, `the link opens it first (${JSON.stringify(guest.data)})`);
+            const linkTicket = guest.data.view_ticket;
+            assert.match(linkTicket, /^wvt_/);
+            const renewed = (await renew(s, linkTicket)).data.ticket;
+            assert.match(renewed, /^wvt_/, 'and the link ticket renews');
+            const owner = (await read(s, { as: ANN })).data.view_ticket;
+
+            await sheet(s.id, 'private');
+            assert.strictEqual(await visibilityOf(s), 'private', 'the stream is private now');
+            assert.strictEqual((await read(s, { k: s.k })).status, 404, 'the old link no longer opens it');
+            assert.strictEqual((await read(s, { k: s.k, as: BOB })).status, 404, 'not signed in either');
+            for (const [label, t] of [['the first ticket', linkTicket], ['a renewed ticket', renewed]]) {
+                assert.strictEqual((await renew(s, t)).status, 403, `${label} no longer renews`);
+                assert.strictEqual((await read(s, { vt: t })).status, 404, `${label} no longer reads`);
+                assert.strictEqual(await tickets.findViewById(t, s.ms), null, `${label} is over`);
+            }
+            assert.strictEqual((await renew(s, owner, ANN)).status, 200, 'the owner\'s ticket still renews');
+        });
+        await check('unlisted, then Specific people: the link stops; the person on the share opens it', async () => {
+            const s = await make('unlisted');
+            const linkTicket = (await read(s, { k: s.k })).data.view_ticket;
+            assert.match(linkTicket, /^wvt_/);
+            await sheet(s.id, 'people', [SID.cat]);
+            assert.strictEqual(await visibilityOf(s), 'private');
+            assert.strictEqual((await read(s, { k: s.k, as: BOB })).status, 404, 'the link no longer opens it');
+            assert.strictEqual((await renew(s, linkTicket)).status, 403, 'the link ticket no longer renews');
+            const cat = await read(s, { as: CAT });
+            assert.strictEqual(cat.status, 200, `the person on the share opens it (${JSON.stringify(cat.data)})`);
+            assert.strictEqual((await renew(s, cat.data.view_ticket, CAT)).status, 200, 'and renews');
+            const share = await db.get('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', ['live', 'agent-stream', s.id]);
+            assert.strictEqual(share.audience, 'people', 'the sheet still says Specific people (not told Only me back)');
+        });
+        await check('public, then Anyone with the link: it is no longer open to all', async () => {
+            const s = await make('public');
+            assert.strictEqual((await read(s)).status, 200, 'public: anyone opens it');
+            await sheet(s.id, 'link');
+            assert.strictEqual(await visibilityOf(s), 'unlisted');
+            assert.strictEqual((await read(s)).status, 404, 'without the link it is not found');
+        });
+        await check('a wider audience on the sheet never widens the stream', async () => {
+            const s = await make('private');
+            await sheet(s.id, 'link');
+            assert.strictEqual(await visibilityOf(s), 'private');
+            const u = await make('unlisted');
+            await sheet(u.id, 'public');
+            assert.strictEqual(await visibilityOf(u), 'unlisted');
+        });
+        await check('a caller that left before the answer reached them is followed all the same', async () => {
+            const s = await make('unlisted');
+            const linkTicket = (await read(s, { k: s.k })).data.view_ticket;
+            // The sheet's write, made by the router before it answers.
+            await db.run('UPDATE shares SET audience = ? WHERE service = ? AND kind = ? AND resource_id = ?', ['private', 'live', 'agent-stream', s.id]);
+            // The router ends its answer to a socket that is gone: 'finish' never comes.
+            const { EventEmitter } = require('events');
+            const res = Object.assign(new EventEmitter(), { statusCode: 200, end() { this.emit('close'); return this; } });
+            assert.strictEqual(sharing.watchShareWrite({ method: 'PUT', url: `/api/v1/agent-stream/${s.id}/share` }, res), true);
+            res.end('{}');
+            await sharing._followed();
+            assert.strictEqual(await visibilityOf(s), 'private', 'the stream followed the sheet');
+            assert.strictEqual((await renew(s, linkTicket)).status, 403, 'and the link ticket stopped');
+        });
+        await check('a refused Share sheet write changes nothing', async () => {
+            const s = await make('unlisted');
+            const put = await call('PUT', `/api/v1/agent-stream/${s.id}/share`, { as: BOB, body: { audience: 'private' }, headers: { 'sec-fetch-site': 'same-origin' } });
+            assert.ok(put.status >= 400, `someone else's sheet is refused (${put.status})`);
+            await sharing._followed();
+            assert.strictEqual(await visibilityOf(s), 'unlisted');
+            assert.strictEqual((await read(s, { k: s.k })).status, 200, 'the link still opens it');
+        });
+    } finally {
+        server.close();
+    }
+
+    if (failures) { quiet(`${failures} agent share audience check(s) failed`); process.exit(1); }
+    quiet('agent streams (a narrower Share sheet audience): ok');
+    process.exit(0);
+})().catch((e) => { quiet(e && e.stack || String(e)); process.exit(1); });
