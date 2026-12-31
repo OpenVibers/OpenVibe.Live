@@ -49,6 +49,9 @@ You don't need any of the following:
 - **Turn the phone whenever you like.** Viewers' players take your picture's shape, upright or sideways, and ease from
   one to the other when you turn. The recording keeps each part in its own shape too.
 - **End** asks before it ends the stream.
+- When a line in your chat reads like somebody may need help, the same calm card as on your dashboard sits at the top
+  of the chat, with the help numbers, Answer in chat, Open the line (in a new tab, so the stream goes on) and Done. Only
+  you see it, never your viewers: it is not part of the picture, and while you share a screen or a tab it waits.
 - Keep the OpenVibe tab open and in front while you are live. A phone pauses the camera in other tabs and apps, and
   the stream ends after a minute away, so "Watch as a viewer" opens over the studio instead of in a new tab.
 

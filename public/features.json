@@ -377,7 +377,8 @@
         "/shared/kit.css",
         "/css/features/broadcast.css",
         "/css/broadcast.css",
-        "/css/features/page-there.css"
+        "/css/features/page-there.css",
+        "/css/features/help-notices.css"
       ],
       "deps": [
         "money",
@@ -399,7 +400,8 @@
         "/js/broadcast-cam-pip.js",
         "/shared/ov-float.js",
         "/js/live-captions.js",
-        "/js/broadcast-studio.js"
+        "/js/broadcast-studio.js",
+        "/js/dashboard-help-notices.js"
       ]
     },
     "pastes": {
@@ -435,6 +437,7 @@
       "css": [
         "/shared/kit.css",
         "/css/features/dashboard.css",
+        "/css/features/help-notices.css",
         "/css/broadcast.css"
       ],
       "deps": [

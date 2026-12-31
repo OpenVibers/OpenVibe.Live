@@ -831,12 +831,18 @@ async function toggleCallScreen() {
     if (callState.forceCameraOff) { _callSystemMessage('Your camera is disabled by the streamer'); return; }
     if (!navigator.mediaDevices?.getDisplayMedia) { _callSystemMessage('This browser cannot share its screen'); return; }
     let display;
+    // This tab may be what the call sees: the studio's help notices leave before the picker opens (dashboard-help-notices.js).
+    const ask = {};
+    const asking = (on, stream) => { try { document.dispatchEvent(new CustomEvent('ov:display-capture', { detail: { asking: on, ask, stream } })); } catch { /* */ } };
+    asking(true);
     try {
         display = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 15, max: 30 }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
     } catch (err) {
+        asking(false);
         if (err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') _callSystemMessage('Could not share the screen');
         return;   // the picker was closed
     }
+    asking(false, display);
     const track = display.getVideoTracks()[0];
     if (!track) return;
     try { track.contentHint = 'detail'; } catch { /* older browsers */ }
