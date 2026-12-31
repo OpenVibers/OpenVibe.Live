@@ -7,7 +7,11 @@
  *     (og:image in the page head) and its Moments card; a clip made private and public again too;
  *   - a reader let in as Everyone gets no picture of a recording Media now says is private, a link reader one of an
  *     unlisted recording but not of a private one;
- *   - Media not answering, or the recording gone: no picture, never the stored name; the report is still served.
+ *   - Media not answering, or the recording gone: no picture, never the stored name; the report is still served;
+ *   - a recording made private while its report was read: the reply carrying its signed private picture (the streamer's)
+ *     or no picture (a stranger's) is kept by no shared cache, though the report was approved for Everyone before;
+ *   - the channel's list, a report's "more" and the home digest show the names Media gives now too, the streamer's own
+ *     list also a private recording's; Media silent: no pictures, and the list is not kept.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/recap-picture-now.test.js
  */
@@ -54,23 +58,29 @@ const db = require('../server/db/database');
     };
     const mine = await stream(71, 'private');      // the streamer made it private: Only me
     const back = await stream(72, 'public');       // made private, then public again
+    const also = await stream(73, 'public');       // another public night, for the lists
     await report(mine, 71);
     await report(back, 72, [{ id: 801, title: 'Big laugh', thumbnail_url: '/t/clip-801-old.jpg', duration_seconds: 20 }]);
+    await report(also, 73);
 
     // OpenVibe.Media now: 71 private with a new signed name, 72 public with its new name, clip 801 public with its new name.
     const media = require('../server/media-client');
     const VODS = {
         71: { id: 71, user_id: 61, stream_id: mine, visibility: 'private', is_public: false, status: 'ready', duration_seconds: 3600, thumbnail_url: '/t/vod-71-new.jpg?exp=1&sig=abc' },
         72: { id: 72, user_id: 61, stream_id: back, visibility: 'public', is_public: true, status: 'ready', duration_seconds: 3600, thumbnail_url: '/t/vod-72-new.jpg' },
+        73: { id: 73, user_id: 61, stream_id: also, visibility: 'public', is_public: true, status: 'ready', duration_seconds: 3600, thumbnail_url: '/t/vod-73-new.jpg' },
     };
-    let down = false;
+    // `flipped`: Media made that recording private after the report's audience was read (the list still said public).
+    let down = false, listDown = false, flipped = null;
     media.getVod = async (id) => {
         if (down) throw new media.MediaApiError('Media unreachable', 0);
         const v = VODS[Number(id)];
         if (!v) throw new media.MediaApiError('Not found', 404);
+        if (Number(id) === flipped) return { ...v, visibility: 'private', is_public: false, thumbnail_url: `/t/vod-${id}-private.jpg?exp=2&sig=def` };
         return { ...v };
     };
     media.listVods = async (q = {}) => {
+        if (listDown && q.include_private) throw new media.MediaApiError('Media unreachable', 0);
         const list = Object.values(VODS).filter((v) => (q.include_private || v.is_public) && (!q.stream_id || v.stream_id === Number(q.stream_id)));
         return { vods: list.map((v) => ({ ...v })), total: list.length };
     };
@@ -87,7 +97,7 @@ const db = require('../server/db/database');
     const get = async (p, as = null) => {
         hidden._reset(); media._forgetSharedReads();
         const r = await fetch(`http://127.0.0.1:${server.address().port}${p}`, { headers: as ? { 'x-as': String(as) } : {} });
-        return { status: r.status, json: await r.json().catch(() => null) };
+        return { status: r.status, cache: r.headers.get('cache-control'), json: await r.json().catch(() => null) };
     };
     try {
         // The streamer's own report of a recording made private: Media's new name, not the stored one.
@@ -114,6 +124,43 @@ const db = require('../server/db/database');
         const card = await feed._items.recapItem(row);
         assert.ok(card, 'the Moments card is there');
         assert.strictEqual(card.thumbnail_url, now('/t/vod-72-new.jpg'), 'the Moments card shows the new name');
+
+        // A public report, with its whole "more", may be kept by a shared cache.
+        got = await get(`/api/recap/${back}`);
+        assert.strictEqual(got.cache, 'public, max-age=120', 'a report everybody may read is cached');
+        // The recording is made private while the report is read: Everyone was decided before the picture was read.
+        flipped = 72;
+        got = await get(`/api/recap/${back}`, 61);
+        assert.strictEqual(got.status, 200);
+        assert.strictEqual(got.json.recap.vod.thumbnail_url, now('/t/vod-72-private.jpg?exp=2&sig=def'), 'the streamer gets Media\'s signed name');
+        assert.strictEqual(got.cache, 'private, no-store', 'the reply with a signed private picture is kept by no shared cache');
+        got = await get(`/api/recap/${back}`);
+        assert.strictEqual(got.json.recap.vod.thumbnail_url, null, 'a stranger gets no picture of it');
+        assert.strictEqual(got.cache, 'private, no-store', 'nor is the stranger\'s reply kept');
+        flipped = null;
+
+        // The lists: the channel's, a report's "more" and the home digest show the names Media gives now.
+        const shownIn = (rows) => Object.fromEntries(rows.map((x) => [Number(x.stream_id), x.thumbnail_url]));
+        got = await get('/api/recap/channel/wren');
+        assert.deepStrictEqual(shownIn(got.json.recaps), { [back]: now('/t/vod-72-new.jpg'), [also]: now('/t/vod-73-new.jpg') }, 'the channel list');
+        assert.strictEqual(got.cache, 'public, max-age=60', 'a whole list is still kept a minute');
+        got = await get('/api/recap/channel/wren', 61);
+        assert.deepStrictEqual(shownIn(got.json.recaps), { [mine]: now('/t/vod-71-new.jpg?exp=1&sig=abc'), [back]: now('/t/vod-72-new.jpg'), [also]: now('/t/vod-73-new.jpg') },
+            'the streamer\'s own list, a private recording\'s signed name too');
+        got = await get(`/api/recap/${back}`);
+        assert.deepStrictEqual(shownIn(got.json.more), { [also]: now('/t/vod-73-new.jpg') }, '"more" beside a report');
+        hidden._reset(); media._forgetSharedReads();
+        const recapLists = require('../server/recap/recap');
+        assert.deepStrictEqual(shownIn(await recapLists.listRecentRecaps(6, null)), { [back]: now('/t/vod-72-new.jpg'), [also]: now('/t/vod-73-new.jpg') }, 'the home digest');
+        // Media silent for the pictures: none, never the stored names, and the list is said not to be whole.
+        hidden._reset(); listDown = true;
+        let late = 0;
+        const silentList = await recapLists.listPicturesNow(await recapLists.listRecaps(61, 6), { own: true, budgetMs: 900, onLate: () => { late += 1; } });
+        assert.ok(silentList.length === 3 && silentList.every((x) => x.thumbnail_url === null), JSON.stringify(silentList));
+        assert.strictEqual(late, 1, 'a list without Media\'s pictures is not kept');
+        listDown = false;
+        got = await get('/api/recap/channel/wren', 61);
+        assert.ok(!JSON.stringify(got.json).includes('-old.jpg') && !JSON.stringify(got.json).includes('vod_id'), 'no stored name, and the recording ids stay inside');
 
         // Media does not answer: no picture, never the stored name; the report is still served to its streamer.
         down = true;

@@ -20,7 +20,11 @@ Every stream that ran at least 8 minutes gets a report a couple of minutes after
   shared link previews with the headline and the VOD thumbnail.
 - Pictures are read from OpenVibe.Media each time a report is served (the page, its share picture and
   its Moments card), never from the stored row: Media renames a recording's or clip's pictures when it is
-  made private, so a stored name would be blank. Media silent or the recording gone: no picture.
+  made private, so a stored name would be blank. Media silent or the recording gone: no picture. The channel's
+  list, a report's "more" and the home digest take theirs from the same Media answer that says which reports
+  strangers may see (`recap.listPicturesNow`); a list Media gave no pictures for is not kept by a shared cache.
+  A report is publicly cacheable only while Media's answer for the picture it sends says Everyone too: one made
+  private while the report was read carries a signed private picture (`recap.vodPictureAt`).
 
 API: `GET /api/recap/:streamId` (builds on first view if missing), `GET /api/recap/channel/:username`.
 Client: `public/js/recap.js`, `public/css/recap.css`. The home digest's "streamed" chips link to

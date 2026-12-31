@@ -7,9 +7,10 @@
  * 2026-12-23 a private stream's whole transcript, its moments and their pictures still answered anybody who asked with
  * its number, and the channel's AI Timeline listed the numbers. Every public reader of those rows asks here first.
  *
- *   forUser(userId, { fresh }) → { hidden: Set<stream id>, audiences: Map<stream id, audience>, complete }   complete is false when
- *                         Media did not answer: show nothing. `audiences` is what Media says each stream's recordings are
- *                         now (the strictest of its parts), for readers Live lets in by link or by name.
+ *   forUser(userId, { fresh }) → { hidden: Set<stream id>, audiences: Map<stream id, audience>, pictures, complete }   complete is
+ *                         false when Media did not answer: show nothing. `audiences` is what Media says each stream's recordings are
+ *                         now (the strictest of its parts), for readers Live lets in by link or by name. `pictures`: recording id →
+ *                         { url, audience }, the picture name Media gives each recording now (one made private has new names).
  *   overviewFor(userId) → the stored AI overview of the person, or null while it may still tell of a stream that is hidden now
  *   overviewShown(userId) → overviewFor, or null too when the streamer set their AI overview to hide (hidesOverview)
  *   isHidden(streamId)  → true when nothing of that stream may be shown to everybody (also when it cannot be known)
@@ -45,6 +46,7 @@ async function read(userId) {
     const open = new Map();   // recording id → public now
     const hidden = new Set();
     const audiences = new Map();   // stream id → the strictest audience Media gives any of its recordings (a gone one is Only me)
+    const pictures = new Map();    // recording id → { url: its picture as Media names it now, audience: that recording's }
     const narrow = (sid, audience) => audiences.set(sid, visibility.stricter(audiences.get(sid) || audience, audience));
     for (let offset = 0; ; offset += PAGE) {
         if (offset >= MAX_ROWS) throw new Error('Media listed more recordings than can be read');
@@ -54,6 +56,7 @@ async function read(userId) {
         for (const v of rows) {
             const id = idOf(v && v.id), sid = idOf(v && v.stream_id);
             if (id) open.set(id, isPublic(v));
+            if (id) pictures.set(id, { url: v.thumbnail_url || null, audience: rowAudience(v) });
             if (sid && !isPublic(v)) hidden.add(sid);
             if (sid) narrow(sid, rowAudience(v));
         }
@@ -68,7 +71,7 @@ async function read(userId) {
     }
     for (const row of await db.all('SELECT id FROM streams WHERE user_id = ? AND is_live = 1', [userId])) { hidden.delete(Number(row.id)); audiences.delete(Number(row.id)); }
     for (const row of await db.all(`SELECT s.id FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ? AND (s.kept_unlisted OR COALESCE(${db.hiddenSlotSql('ms')}, false))`, [userId])) hidden.add(Number(row.id));
-    return { hidden, audiences };
+    return { hidden, audiences, pictures };
 }
 
 /**
@@ -80,22 +83,22 @@ async function read(userId) {
  */
 async function forUser(userId, { fresh = false } = {}) {
     const uid = idOf(userId);
-    if (!uid) return { hidden: new Set(), audiences: new Map(), complete: false };
+    if (!uid) return { hidden: new Set(), audiences: new Map(), pictures: new Map(), complete: false };
     if (fresh) {
         let got;
-        try { got = await read(uid); } catch { return { hidden: new Set(), audiences: new Map(), complete: false }; }
-        return { hidden: got.hidden, audiences: got.audiences, complete: true };
+        try { got = await read(uid); } catch { return { hidden: new Set(), audiences: new Map(), pictures: new Map(), complete: false }; }
+        return { hidden: got.hidden, audiences: got.audiences, pictures: got.pictures, complete: true };
     }
     let entry = kept.get(uid);
-    if (entry && entry.value && Date.now() - entry.at < KEEP_MS) return { hidden: entry.value, audiences: entry.audiences, complete: true };
+    if (entry && entry.value && Date.now() - entry.at < KEEP_MS) return { hidden: entry.value, audiences: entry.audiences, pictures: entry.pictures, complete: true };
     if (!entry) {
-        entry = { at: 0, value: null, audiences: null, asking: null };
+        entry = { at: 0, value: null, audiences: null, pictures: null, asking: null };
         kept.set(uid, entry);
         if (kept.size > MAX_KEPT) kept.delete(kept.keys().next().value);
     }
-    entry.asking = entry.asking || read(uid).then((got) => { entry.value = got.hidden; entry.audiences = got.audiences; entry.at = Date.now(); return true; }, () => false).finally(() => { entry.asking = null; });
-    if (await entry.asking) return { hidden: entry.value, audiences: entry.audiences, complete: true };
-    return { hidden: new Set(), audiences: new Map(), complete: false };
+    entry.asking = entry.asking || read(uid).then((got) => { entry.value = got.hidden; entry.audiences = got.audiences; entry.pictures = got.pictures; entry.at = Date.now(); return true; }, () => false).finally(() => { entry.asking = null; });
+    if (await entry.asking) return { hidden: entry.value, audiences: entry.audiences, pictures: entry.pictures, complete: true };
+    return { hidden: new Set(), audiences: new Map(), pictures: new Map(), complete: false };
 }
 
 async function isHidden(streamId) {
