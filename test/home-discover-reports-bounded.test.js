@@ -53,7 +53,9 @@ const db = require('../server/db/database');
         return silent && q.include_private ? new Promise((resolve) => { waiting.push(resolve); }) : Promise.resolve(vods);
     };
     const clipRows = { clips: [{ id: 5, title: 'Wave', status: 'ready', visibility: 'public', is_public: true, user_id: uid, created_at: '2026-12-30 10:00:00' }], total: 1 };
-    media.listClips = () => (clipsFailing ? Promise.reject(Object.assign(new Error('Media answered 502'), { status: 502 }))
+    let clipsBody;   // set: Media's next clip-list answer, once (null = an HTTP 200 whose body did not parse, media-client.js request)
+    media.listClips = () => (clipsBody !== undefined ? Promise.resolve((() => { const b = clipsBody; clipsBody = undefined; return b; })())
+        : clipsFailing ? Promise.reject(Object.assign(new Error('Media answered 502'), { status: 502 }))
         : clipsSilent ? new Promise(() => {}) : Promise.resolve(clipRows));
 
     const express = require('express');
@@ -127,6 +129,54 @@ const db = require('../server/db/database');
         assert.strictEqual(clipsErr.cache, 'no-store', 'and that answer is not kept');
         clipsFailing = false;
         assert.deepStrictEqual((await discover('clips-error')).clips.map((c) => Number(c.id)), [5], 'the clips are back once Media answers');
+
+        // unreadable-clips: Media answers 200 with a body that does not parse (media-client.js gives null). That is no clip
+        // list, not an empty one: the row is empty this time and not kept, so the clip is there a second later.
+        clipsBody = null;
+        const unreadable = await discover('clips-unreadable');
+        assert.deepStrictEqual(unreadable.clips, [], 'an unreadable clip list shows no clips');
+        assert.deepStrictEqual(unreadable.recaps.map((r) => Number(r.stream_id)), [sid], 'the reports are complete');
+        assert.strictEqual(unreadable.cache, 'no-store', 'an unreadable clip list is not kept by the browser');
+        assert.deepStrictEqual((await discover('clips-unreadable')).clips.map((c) => Number(c.id)), [5], 'nor here: the clip is back on the next request');
+        clipsBody = { total: 3 };
+        assert.strictEqual((await discover('clips-no-list')).cache, 'no-store', 'an answer without a clips list is not kept either');
+        // A real empty list is an answer: kept as before.
+        clipsBody = { clips: [], total: 0 };
+        const none = await discover('clips-none');
+        assert.deepStrictEqual(none.clips, []);
+        assert.strictEqual(none.cache, 'public, max-age=30', 'Media saying there are no clips is kept');
+
+        // audience-read-recovery: Media answers, but Live's own read of the recording's audience fails once. That is not
+        // known, not Only me: the report is left out this time and the answer is not kept, so it is back on the next request.
+        const realGet = db.get;
+        let throwsLeft = 1;
+        db.get = function (sql, ...rest) {
+            if (throwsLeft > 0 && /SELECT vod_audience FROM rundown_visibility/.test(String(sql))) { throwsLeft -= 1; return Promise.reject(new Error('connection reset')); }
+            return realGet.call(this, sql, ...rest);
+        };
+        try {
+            const unread = await discover('audience');
+            assert.strictEqual(throwsLeft, 0, 'the audience read failed');
+            assert.deepStrictEqual(unread.recaps, [], 'a report whose audience could not be read is not shown');
+            assert.strictEqual(unread.cache, 'no-store', 'and that shorter list is not kept by the browser');
+            const recovered = await discover('audience');
+            assert.deepStrictEqual(recovered.recaps.map((r) => Number(r.stream_id)), [sid], 'nor here: the report is back once the read works');
+        } finally { db.get = realGet; }
+        // The fail-closed answer for everyone else is unchanged: a failed read still reads as Only me.
+        throwsLeft = 1;
+        db.get = function (sql, ...rest) {
+            if (throwsLeft > 0 && /SELECT vod_audience FROM rundown_visibility/.test(String(sql))) { throwsLeft -= 1; return Promise.reject(new Error('connection reset')); }
+            return realGet.call(this, sql, ...rest);
+        };
+        try {
+            assert.strictEqual((await require('../server/rundown/visibility').effective(sid)).audience, 'private', 'effective() still fails closed');
+        } finally { db.get = realGet; }
+        // A confirmed Only me recording is left out and that answer is kept: it is the whole list.
+        await db.run("UPDATE rundown_visibility SET vod_audience = 'private' WHERE stream_id = ?", [sid]);
+        const privateOne = await discover('audience-private');
+        assert.deepStrictEqual(privateOne.recaps, [], 'an Only me report is not shown');
+        assert.strictEqual(privateOne.cache, 'public, max-age=30', 'and that answer is kept');
+        await db.run("UPDATE rundown_visibility SET vod_audience = 'public' WHERE stream_id = ?", [sid]);
 
         // everyoneOnly: a report it knows is not everyone's (no such stream) does not make a list short, and neither does
         // an unanswered one after `limit` shown rows; an unanswered one inside them does.

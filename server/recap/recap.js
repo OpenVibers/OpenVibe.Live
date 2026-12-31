@@ -487,7 +487,9 @@ async function everyoneAnswer(streamId, { exact = false } = {}) {
         const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
         if (!complete) return null;
         if (chain.some((s) => hidden.has(Number(s.id)))) return false;
-        return (await require('../rundown/visibility').effective(terminal)).audience === 'public';
+        // A failed local read of the audience is not known, not no: null, so the list it is left out of is not kept.
+        const eff = await require('../rundown/visibility').effective(terminal, { unknownAsNull: true });
+        return eff ? eff.audience === 'public' : null;
     } catch { return null; }
 }
 

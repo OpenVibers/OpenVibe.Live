@@ -1105,7 +1105,11 @@ router.get('/discover', optionalAuth, async (req, res) => {
                 media.listClips({ order: 'views', limit: 40 }, { timeoutMs: 900 }),
                 new Promise((resolve, reject) => { clipsTimer = setTimeout(reject, 900, new Error('Media did not answer in time')); }),
             ]).finally(() => clearTimeout(clipsTimer));
-            const all = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => (c.status === 'ready' || !c.status) && lookups.isPublic(c) && (c.channel_user_id || c.user_id) !== exclude);
+            // An answer that is neither a list nor { clips: [...] } (an HTTP 200 whose body did not parse reaches here as
+            // null) says nothing about the clips: shown empty this time and not kept, like an error. { clips: [] } is a real "none".
+            const rows = Array.isArray(co) ? co : Array.isArray(co?.clips) ? co.clips : null;
+            if (!rows) clipsCut = true;
+            const all = (rows || []).filter(c => (c.status === 'ready' || !c.status) && lookups.isPublic(c) && (c.channel_user_id || c.user_id) !== exclude);
             const weekAgo = Date.now() - 7 * 86400000;
             const fresh = all.filter(c => Date.parse(String(c.created_at || '').replace(' ', 'T') + 'Z') >= weekAgo);
             clips = (fresh.length >= 4 ? fresh : all).slice(0, 8).map(c => ({ id: c.id, title: c.title, thumbnail_url: c.thumbnail_url ? media.publicUrl(c.thumbnail_url) : null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), username: c.streamer_username || c.channel_username || c.username || null, display_name: c.streamer_display_name || c.channel_display_name || c.display_name || null, created_at: c.created_at, fresh: fresh.length >= 4 }));
