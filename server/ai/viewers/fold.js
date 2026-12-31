@@ -81,14 +81,31 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     // private, deleted, hidden or opted out. Check every recorded source before sending or keeping that memory.
     // Only a positive "withdrawn" answer clears it from the database. When a source cannot be settled now (Media
     // down or slow), the memory is kept as it is but sits this fold out: it is not sent, and nothing replaces it.
-    const storedIds = new Set(channelProvenance);
-    for (const state of botStates.values()) for (const id of state.priorIds) storedIds.add(id);
+    // A memory citing more than MAX_SOURCES streams (saved before the cap) is not asked about with Media, where it
+    // would run out of time on every fold and never update: it gets the local check (withdrawn clears it), is not
+    // sent, and this fold's new memory for that bot replaces it.
+    const tooMany = pastStreams.tooManySources;
+    const storedIds = new Set();
+    const localIds = new Set();
+    const addIds = (ids) => { for (const id of ids) (tooMany(ids) ? localIds : storedIds).add(id); };
+    addIds(channelProvenance);
+    for (const state of botStates.values()) addIds(state.priorIds);
     let status = { eligible: new Set(), withdrawn: new Set(), unknown: new Set() };
+    let local = { eligible: new Set(), withdrawn: new Set(), unknown: new Set() };
     if (storedIds.size) status = await pastStreams.sourceStatus(worker.userId, [...storedIds]);
+    if (localIds.size) local = await pastStreams.sourceStatus(worker.userId, [...localIds], { localOnly: true });
     if (!await allowed()) return null;
+    const verdictOf = (ids) => {
+        if (!ids.length) return 'eligible';
+        if (!tooMany(ids)) return pastStreams.memoryStatus(ids, status);
+        return ids.some((id) => local.withdrawn.has(id) || status.withdrawn.has(id)) ? 'withdrawn' : 'over';
+    };
+    // Kept, a memory cites its old sources plus the current ones. When that would pass MAX_SOURCES, it starts over
+    // from the current ones instead (it is not sent): no source is ever dropped while words from it remain.
+    const overflows = (ids) => tooMany(uniqueIds(ids, currentIds));
     for (const state of botStates.values()) {
-        state.verdict = state.priorIds.length ? pastStreams.memoryStatus(state.priorIds, status) : 'eligible';
-        if (state.verdict === 'eligible') state.trustedMemory = state.memory;
+        state.verdict = verdictOf(state.priorIds);
+        if (state.verdict === 'eligible' && !overflows(state.priorIds)) state.trustedMemory = state.memory;
         if (state.verdict !== 'withdrawn') continue;
         try {
             await db.updateChannelAiBot(state.bot.id, { brain_json: { ...state.brain, memory: '', past_stream_ids: [] } });
@@ -100,9 +117,9 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     }
     // An unsettled bot memory is not sent and no fold output overwrites it; that bot's lines wait for the next fold.
     const entries = candidates.filter((e) => e.state.verdict !== 'unknown');
-    // The channel memory follows the same rule; when it cannot be settled, it is left out and left alone.
+    // The channel memory follows the same rules; when it cannot be settled, it is left out and left alone.
     let writeChannel = channelKnown;
-    const channelVerdict = channelProvenance.length ? pastStreams.memoryStatus(channelProvenance, status) : 'eligible';
+    const channelVerdict = verdictOf(channelProvenance);
     if (channelVerdict === 'withdrawn') {
         try {
             await db.mergeChannelAiConfigSettings(worker.userId, (current) => ({
@@ -115,6 +132,9 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     } else if (channelVerdict === 'unknown') {
         channelMemory = '';
         writeChannel = false;
+    } else if (channelVerdict === 'over' || (channelMemory && overflows(channelProvenance))) {
+        // Not sent; a new channel memory from this fold replaces it and cites only the current sources.
+        channelMemory = '';
     }
     if (!entries.length) return null;
     if (!await admitted()) return null;

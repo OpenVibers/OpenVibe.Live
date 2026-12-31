@@ -25,6 +25,11 @@ const MAX_DIGEST = 240;
 const PERSONA_MEMORY_LIMIT = 700;
 const SOURCE_SCAN = 12;
 const VERIFY_BUDGET_MS = 3000;
+// The most past streams one saved memory may cite. The fold asks Media about each one (six at a time, see
+// lookups.publicPartsForStreams) inside VERIFY_BUDGET_MS, so 12 is two rounds. A memory is never trimmed to fit: the
+// fold starts it over from the current streams instead (fold.js), so every source its words came from stays listed and
+// a withdrawn one still clears it. A memory saved with more (before this cap) is not sent until a fold replaces it.
+const MAX_SOURCES = 12;
 
 function clip(value, max) {
     return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, max);
@@ -314,6 +319,11 @@ function memoryStatus(ids, status) {
     return 'unknown';
 }
 
+/** Does a memory built on these sources cite more than the fold can check with Media in time? */
+function tooManySources(ids) {
+    return Array.isArray(ids) && ids.length > MAX_SOURCES;
+}
+
 /** Normalize provenance stored beside a persisted memory. */
 function sourceIds(value) {
     let list = value;
@@ -332,6 +342,6 @@ function memoryWithHistory(memory, pastDigest) {
 }
 
 module.exports = {
-    loadPastStreams, digest, formatDigest, memoryWithHistory, sourceStatus, memoryStatus, sourceIds,
-    MAX_ITEMS, MAX_TITLE, MAX_SUMMARY, MAX_DIGEST, PERSONA_MEMORY_LIMIT,
+    loadPastStreams, digest, formatDigest, memoryWithHistory, sourceStatus, memoryStatus, sourceIds, tooManySources,
+    MAX_ITEMS, MAX_SOURCES, MAX_TITLE, MAX_SUMMARY, MAX_DIGEST, PERSONA_MEMORY_LIMIT,
 };
