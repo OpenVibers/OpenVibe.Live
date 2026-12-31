@@ -477,6 +477,12 @@ async function _rdEpisode(root, id) {
     _rdOwner = d.mine && u ? String(u.username).toLowerCase() : null;
     _rdPreset = u ? { key: 'streamer', value: u.username, label: _rdName(u) } : null;
     const title = e ? e.title : (s.is_live ? `${_rdName(u)} is live` : `${_rdName(u)}'s stream`);
+    // The shared chip names only the public episode on this page, using its own canonical link.
+    // Its question remains unsent; an unwritten or non-public episode offers no context here.
+    const K = window.OpenVibeKit;
+    const ask = e && e.audience === 'public' && typeof title === 'string' && title.trim() && K && typeof K.askAgent === 'function'
+        ? K.askAgent({ text: `About the Rundown episode “${title}” on OpenVibe.Live (${location.origin}/rundown/e/${encodeURIComponent(s.id)}): `, small: false })
+        : '';
     root.innerHTML = `<article class="rd-page"${_rdViewAttr('episode', e, 'data-ov-view-open')}>
         <p class="rd-crumbs">${_rdA('/rundown', 'The Rundown')} / ${u ? _rdA(_rdUserHref(u), _rdEsc(_rdName(u))) : ''}</p>
         <header class="rd-page-head rd-ep-head">
@@ -484,7 +490,7 @@ async function _rdEpisode(root, id) {
             <h1 class="rd-h1">${_rdEsc(title)}</h1>
             ${e && e.logline ? `<p class="rd-deck">${_rdEsc(e.logline)}</p>` : ''}
             ${e ? _rdPicture(e, 'rd-ep-pic-big') : ''}
-            <p class="rd-actions">${e ? _rdWatch(e.vod_id, 0, 'Watch the stream') : ''}${s.is_live && u ? _rdA(_rdChannelHref(u), '<i class="fa-solid fa-tower-broadcast" aria-hidden="true"></i> Watch live', 'rd-watch') : ''}</p>
+            <p class="rd-actions">${e ? _rdWatch(e.vod_id, 0, 'Watch the stream') : ''}${s.is_live && u ? _rdA(_rdChannelHref(u), '<i class="fa-solid fa-tower-broadcast" aria-hidden="true"></i> Watch live', 'rd-watch') : ''}${ask}</p>
             ${e && d.mine ? _rdOwnTools(e) : ''}
         </header>
         ${e && e.recap ? `<div class="rd-recap">${_rdParas(e.recap)}</div>` : (s.is_live ? '<p class="rd-quiet">The episode is written when the stream ends. Here is what the desk has heard so far.</p>' : '')}
