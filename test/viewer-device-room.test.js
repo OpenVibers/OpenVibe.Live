@@ -12,6 +12,8 @@
  *   C. The room: one step at a time, ten seconds apart, kept for this visit, given back after five well minutes.
  *   D. The page's steps: Calm and lite on this page only (the person's setting stays), other muted videos pause.
  *   E. The server: a device freeze is named (cause=device) and not counted as ours.
+ *   F. A fresh transport the player got for its own reasons (#2171's review): the monitor asks the new transport whether
+ *      its video is on screen, a fresh transport without a frame is not cause=device, and the well minutes are watched.
  *
  *   node test/viewer-device-room.test.js
  */
@@ -115,15 +117,15 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
 
     // ── B: the monitor, one poll a second ──
     // received: 30 a second. decoded: what the device draws each second (an array, one per second, repeating).
-    const rig = ({ drawn, dropped = 0, lost = 0, store = fakeStore(), steps } = {}) => {
+    const rig = ({ drawn, dropped = 0, lost = 0, store = fakeStore(), steps, onScreen = () => true, isHidden = () => false } = {}) => {
         const r = { t: 0, received: 0, decoded: 0, dropped: 0, lost: 0, packets: 0, sent: [], restarts: 0, rebuilds: 0, repaints: 0, stages: [], n: 0 };
         const made = steps || [0, 1].map((i) => ({ on: () => r.stages.push(`on${i}`), off: () => r.stages.push(`off${i}`) }));
         sandbox.sessionStorage = store;
         r.store = store;
         r.mon = VH.createMonitor({
             now: () => r.t,
-            isHidden: () => false,
-            onScreen: () => true,
+            isHidden,
+            onScreen,
             getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: r.packets,
                 framesReceived: r.received, framesDecoded: r.decoded, framesDropped: r.dropped, packetsLost: r.lost }]]) }),
             send: (m) => r.sent.push(m),
@@ -256,6 +258,79 @@ const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ 
         hidden = false; await r.run(5);
         assert.equal(r.mon.ladder.device, false);
         assert.deepEqual(r.stages, []);
+    });
+
+    // ── F: across a transport swap, and the well minutes ──
+    // The player's onScreen is tied to one transport (inFront() compares the current one with its own): once another
+    // takes over, the first one's answer is false for ever.
+    await check('F1 a device latched on the old transport, swapped by an event: the new transport\'s onScreen un-latches it', async () => {
+        let aCarries = true;
+        const r = rig({ drawn: weak, dropped: 6, onScreen: () => aCarries });
+        await r.run(11);
+        assert.equal(r.mon.ladder.device, true);
+        // The source moved: the player got a fresh transport, B, and joined the monitor already watching.
+        aCarries = false;
+        r.mon.retarget({ codec: 'video/H264', onScreen: () => true });
+        r.received = r.decoded = r.dropped = r.packets = 0;
+        const asks = r.asks();
+        // B draws once, then nothing more is decoded for good while everything arrives, nothing lost.
+        r.second = async () => { r.t += 1000; r.packets += 300; r.received += 30; if (r.received <= 60) r.decoded += 30; await r.mon.poll(); };
+        await r.run(2);
+        assert.equal(r.mon.ladder.hasFrame, true, 'B showed a frame');
+        // Its first ten seconds still hold the drawn burst (a device verdict, one more step, the counts start again);
+        // the next ten have nothing decoded at all.
+        await r.run(25);
+        assert.equal(r.mon.ladder.device, false, 'ten seconds of nothing decoded on B: stuck, the latch lets go');
+        assert.ok(r.asks() > asks, 'and a keyframe is asked');
+        assert.ok(String(r.mon.report()).includes('none is decoded'));
+    });
+    await check('F2 the stuck-picture re-attach watches the new transport after a swap', async () => {
+        let aCarries = true;
+        let repaintsB = 0;
+        const r = rig({ drawn: [30], onScreen: () => aCarries });
+        await r.run(3);
+        aCarries = false;
+        r.mon.retarget({ codec: 'video/H264', onScreen: () => true, repaint: () => { repaintsB++; } });
+        r.received = r.decoded = r.dropped = r.packets = 0;
+        await r.run(2);
+        r.mon.markPresented();   // B's first frame reached the screen; then the picture stands still while frames decode
+        await r.run(10);
+        assert.ok(repaintsB >= 1, 'B\'s picture is attached again');
+        assert.equal(r.repaints, 0, 'not the old transport\'s');
+    });
+    await check('F3 a fresh transport with packets but no first frame is not cause=device, while the latch stays', async () => {
+        const r = rig({ drawn: weak, dropped: 6 });
+        await r.run(11);
+        assert.equal(r.mon.ladder.device, true);
+        r.mon.retarget({ codec: 'video/H264', onScreen: () => true });
+        r.received = r.decoded = r.dropped = r.packets = 0;
+        const sent = r.telemetry().length;
+        r.second = async () => { r.t += 1000; r.packets += 300; r.received += 30; await r.mon.poll(); };
+        await r.run(12);
+        const after = r.telemetry().slice(sent);
+        assert.ok(after.length >= 2, 'telemetry went out');
+        assert.equal(r.mon.ladder.hasFrame, false);
+        assert.equal(r.mon.ladder.device, true, 'the device\'s verdict stays');
+        assert.ok(after.every((m) => m.data.cause === ''), after.map((m) => m.data.cause).join(','));
+        assert.ok(r.asks() > 0, 'the ladder recovers it');
+    });
+    await check('F4 one good verdict, then five minutes hidden or off screen, does not give the page back', async () => {
+        for (const away of ['hidden', 'off screen']) {
+            let hidden = false, seen = true;
+            const r = rig({ drawn: weak, dropped: 6, isHidden: () => hidden, onScreen: () => seen });
+            await r.run(11);
+            assert.deepEqual(r.stages, ['on0'], away);
+            r.second = async () => { r.t += 1000; r.packets += 300; r.received += 30; r.decoded += 30; await r.mon.poll(); };
+            await r.run(11);   // the first verdict after the step: the device keeps up
+            assert.equal(r.mon.ladder.device, false, away);
+            if (away === 'hidden') hidden = true; else seen = false;
+            await r.run(300);
+            hidden = false; seen = true;
+            await r.run(15);
+            assert.deepEqual(r.stages, ['on0'], `${away}: the minutes away were not watched`);
+            await r.run(300);
+            assert.deepEqual(r.stages, ['on0', 'off0'], `${away}: five watched minutes give it back`);
+        }
     });
 
     // ── D: the page's steps ──

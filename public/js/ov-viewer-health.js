@@ -346,8 +346,8 @@
     /**
      * The page makes room for a device that cannot keep up. `steps` ({ on(), off() }, cheapest first) are taken one at a
      * time: the first at once, each next one when the device still could not keep up ten seconds after the one before.
-     * Five minutes of a device that keeps up give everything back. How far it went is kept for this visit (`store`,
-     * sessionStorage), so the next stream starts there (resume()).
+     * Five minutes of a device that keeps up, watched the whole time (unseen() starts them again), give everything back.
+     * How far it went is kept for this visit (`store`, sessionStorage), so the next stream starts there (resume()).
      *   update(strained)  one fresh verdict: true = still not drawing, false = keeping up → 'step' | 'wait' | 'well' | 'undo' | 'none'
      */
     function createRoom({ now = () => Date.now(), steps = [], store = null, thresholds } = {}) {
@@ -379,6 +379,8 @@
                 down(); save();
                 return 'undo';
             },
+            /** The device is not watched for a while (hidden, off screen, held): the well minutes start again. */
+            unseen() { wellSince = null; },
             /** The stream is left: the page is given back; how far it went stays kept for this visit. */
             release() { down(); },
         };
@@ -670,6 +672,9 @@
         let codec = opts.codec;
         let repaint = opts.repaint;
         let ensurePlaying = opts.ensurePlaying;
+        // Is this transport's video on screen? The player's answer is tied to one transport (it compares the current
+        // one with its own), so the first transport's answer is false for ever once another takes over (12-30).
+        let onScreen = opts.onScreen;
         // Bumped by retarget: a sample still being read from the transport that was just replaced is dropped.
         let generation = 0;
         // Waiting for the source (its picture is paused, black, gone, or it sends nothing): the ladder does not climb.
@@ -744,16 +749,29 @@
             if (opts.onFrame) { try { opts.onFrame(); } catch { /* the caller's bookkeeping never breaks playback */ } }
         };
 
+        const isOnScreen = () => {
+            try { return onScreen ? !!onScreen() : true; } catch { return false; }
+        };
+
+        /**
+         * The device is not watched now (behind another app, off screen, the source held, no frame on this transport):
+         * the counts start again, and so do the well minutes that give the room back (12-30: one good sample, then five
+         * hidden minutes, gave the page back on the first verdict after coming back).
+         */
+        const unobserved = () => {
+            counts = [];
+            if (room) room.unseen();
+        };
+
         const checkPicture = () => {
             if (ensurePlaying) {
                 try { if (ensurePlaying()) note('the browser had paused the picture: playing it again'); } catch { /* */ }
             }
             // A device that does not draw what arrives is not helped by a re-attach or a new session.
             if (presentedAt === null || !repaint || ladder.device) return;
-            let onScreen = true;
-            try { onScreen = opts.onScreen ? !!opts.onScreen() : true; } catch { onScreen = false; }
+            const seen = isOnScreen();
             const t = now();
-            if (!onScreen) { presentedAt = t; return; }   // off screen or paused: nothing is presented, and that is fine
+            if (!seen) { presentedAt = t; return; }   // off screen or paused: nothing is presented, and that is fine
             if (t - lastDecodedAt > 2000 || t - presentedAt < T.stuckMs || t - lastRepaintAt < T.stuckMs) return;
             lastRepaintAt = t;
             repaints++;
@@ -813,7 +831,7 @@
                 // Nothing is presented behind another app: the stuck-picture count starts again too.
                 if (presentedAt !== null) presentedAt = now();
                 lastRepaintAt = 0;
-                counts = [];   // a hidden page decodes nothing: those ten seconds say nothing about the device
+                unobserved();   // a hidden page decodes nothing: that time says nothing about the device
             }
             polling = true;
             const gen = generation;
@@ -896,9 +914,7 @@
 
         /** Nothing arrives, or it arrives and is not drawn (deviceCase)? Only the second makes room, and stops the ladder. */
         const judgeDevice = (sample) => {
-            let onScreen = true;
-            try { onScreen = opts.onScreen ? !!opts.onScreen() : true; } catch { onScreen = false; }
-            if (!onScreen || held || !ladder.hasFrame) { counts = []; return; }
+            if (!isOnScreen() || held || !ladder.hasFrame) { unobserved(); return; }
             const t = now();
             counts.push({ at: t, framesReceived: sample.framesReceived, framesDecoded: sample.framesDecoded, framesDropped: sample.framesDropped, packetsLost: sample.packetsLost });
             while (counts.length > 2 && t - counts[1].at >= ladder.thresholds.deviceWindowMs) counts.shift();
@@ -937,7 +953,9 @@
                 delayMs: lastDelayMs,
                 fresh: ladder.lastFreezeFresh,
                 starting: ladder.starting,
-                cause: ladder.device && !held ? 'device' : '',
+                // From this transport's own state: one that has not shown a frame is probed by the ladder as ever
+                // (tick), so its freeze is not the device's even while the device's verdict stays.
+                cause: ladder.device && ladder.hasFrame && !held ? 'device' : '',
             });
             try { opts.send(t); } catch { /* the socket is gone; the ladder still runs */ }
         };
@@ -988,7 +1006,7 @@
              * and again), the steps taken and the telemetry's cadence.
              *
              * `next` is the options object createMonitor takes; only the parts that belong to one transport are read
-             * (codec, repaint, ensurePlaying), plus `restarts` (how many restarts this viewer needed lately) and
+             * (codec, repaint, ensurePlaying, onScreen), plus `restarts` (how many restarts this viewer needed lately) and
              * `startStage` (2 when the keyframe asks were already spent on the transport before). Returns false for a
              * monitor that was stopped.
              */
@@ -997,6 +1015,7 @@
                 if (typeof next.codec === 'string' && next.codec) codec = next.codec;
                 if (next.repaint !== undefined) repaint = next.repaint;
                 if (next.ensurePlaying !== undefined) ensurePlaying = next.ensurePlaying;
+                if (next.onScreen !== undefined) onScreen = next.onScreen;
                 if (next.restarts !== undefined) ladder.setRestarts(next.restarts);
                 ladder.freshTransport(next.startStage);
                 generation++;
@@ -1011,7 +1030,7 @@
                 presentedAt = null;
                 lastRepaintAt = 0;
                 repaints = 0;
-                counts = [];   // the device's verdict stays: a fresh transport does not make it faster
+                unobserved();   // the device's verdict stays: a fresh transport does not make it faster
                 note('a fresh transport takes over: its first frame gets the usual grace');
                 return true;
             },

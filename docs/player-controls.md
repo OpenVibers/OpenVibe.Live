@@ -335,8 +335,14 @@ for a keyframe: the watch lets go and the usual cure runs. Then the player asks 
 The page makes room instead, one step every ten seconds that the one before did not help: Calm and lite on this page
 only (the person's Motion setting stays as it is) with no glass blur and no motion in chat, then the other muted videos
 on the page pause. How far it went is kept for this visit (sessionStorage `ov_room`) and given back after five minutes
-of a device that keeps up. A device that keeps up sees nothing change. No viewer stream has a smaller picture yet, so
+of a device that keeps up, watched the whole time (behind another app, off screen or waiting for the source, the
+five minutes start again). A device that keeps up sees nothing change. No viewer stream has a smaller picture yet, so
 there is no third step.
+
+The verdict belongs to the device, not to one transport, so it stays when a fresh transport takes over; the watch then
+asks that transport's own `onScreen` (the player's answer is tied to its transport, and the first one's says "not on
+screen" for ever once another carries the picture, which also kept the stuck-picture re-attach off after every swap).
+A fresh transport that has not shown a frame is recovered as usual and is not reported as `cause=device`.
 
 The rig's row for it is `node scripts/playback-rig-webrtc.js off weak 1` (chat busy, drawn pictures a second at full
 speed and at 6x CPU slowdown, before and after the room). It was not run for this change: this PC's mediasoup has no
