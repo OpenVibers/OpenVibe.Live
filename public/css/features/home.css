@@ -1869,7 +1869,7 @@ html[data-ov-motion=off] #page-home .home-feed-glimpse .ovfd-post:is(:hover,:foc
 
 /* ── The home stats, flat (12-11, the owner: "make it more flat … fill up the bottom space half and half … make it all
    consistent … hide the background on show all 23 stats … a cool link with a text shadow, without the bordering").
-   Tiles lose their border and lift; every tile ends in two equal halves across its width (_heroPairHTML); a legend
+   Tiles lose their border and lift; every tile ends in two equal halves across its width (home-hero-copy.js board.pair); a legend
    says what the halves mean; "Show all" is a plain glowing link. */
 #page-home .hero-stats .hero-stat { border-color: transparent; box-shadow: none; background: color-mix(in srgb, var(--bg-secondary) 72%, transparent); }
 #page-home .hero-stats .hero-stat > i { border-color: transparent; }

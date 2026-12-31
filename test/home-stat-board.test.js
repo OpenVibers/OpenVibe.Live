@@ -1,5 +1,5 @@
 /**
- * The home page's stat board (public/js/app-home.js) and its charts (public/js/stats-nerds.js), after the 2026-10-27
+ * The home page's stat board (public/js/app-home.js, its cells and pills from public/js/home-hero-copy.js `board`) and its charts (public/js/stats-nerds.js), after the 2026-10-27
  * review: every number appears once, a seven-day figure's pill is only its comparison with the week before, and a
  * daily headcount's chart has no running total.
  *
@@ -11,20 +11,13 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 
+const { drawBoard } = require('./helpers/home-stat-page');
+
 const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
-const fnSource = (name) => {
-    const start = src.indexOf(`function ${name}(`);
-    assert.ok(start >= 0, name);
-    let i = src.indexOf('{', start), depth = 0;
-    for (; i < src.length; i++) { if (src[i] === '{') depth++; else if (src[i] === '}' && --depth === 0) break; }
-    return src.slice(start, i + 1);
-};
-// eslint-disable-next-line no-new-func
-const PAIR = ['_heroHalf', '_heroPairHTML', '_heroTrendHalf'].map(fnSource).join('\n');
-const build = (name) => new Function('_fmtCount', 'esc', `${PAIR}\n${fnSource(name)}; return ${name};`)((n) => String(n), (s) => String(s));
-const windowDelta = build('_heroWindowDeltaHTML');
-const recentDelta = build('_heroRecentDeltaHTML');
-const baseline = build('_baselineDeltaHTML');
+const { board: B } = require('../public/js/home-hero-copy');
+const windowDelta = B.week;
+const recentDelta = B.recent;
+const baseline = B.baseline;
 const halves = (html) => [...html.matchAll(/<span class="hsp ([a-z-]+)">(.*?)<\/span>/g)].map((m) => `${m[1]}:${m[2].replace(/<[^>]+>/g, '')}`);
 
 // 12-11, the owner: "1.1k what? … these percentages look weird … fill up the bottom space half and half … make it all
@@ -38,8 +31,8 @@ assert.deepStrictEqual(halves(windowDelta(5, 0)), ['is-flat:7 days', 'is-new:new
 assert.strictEqual(windowDelta(5, undefined), '', 'no previous week: no pill');
 assert.deepStrictEqual(halves(windowDelta(4, 4)), ['is-flat:7 days', 'is-flat:0%']);
 // A running total (Messages): the 7 days' gain, and how it compares with the 7 days before.
-assert.deepStrictEqual(halves(recentDelta({ w: 1100, pw: 2750 })), ['is-up:+1100', 'is-down:60%']);
-assert.match(recentDelta({ w: 1100, pw: 2750 }), /title="1100 in the last 7 days, against 2750 the seven days before"/);
+assert.deepStrictEqual(halves(recentDelta({ w: 1100, pw: 2750 })), ['is-up:+1.1k', 'is-down:60%']);
+assert.match(recentDelta({ w: 1100, pw: 2750 }), /title="1.1k in the last 7 days, against 2.8k the seven days before"/);
 assert.deepStrictEqual(halves(recentDelta({ w: 123, pw: 112 }, 'h')), ['is-up:+123h', 'is-up:10%'], 'hours keep their unit');
 assert.deepStrictEqual(halves(recentDelta({ w: 4 })), ['is-up:+4'], 'no week before: the gain alone');
 assert.strictEqual(recentDelta({ w: 0 }), '', 'nothing and no week before: no pill');
@@ -48,7 +41,7 @@ assert.deepStrictEqual(halves(baseline(0, 0.4, 3)), ['is-flat:avg 0.4', 'is-flat
 assert.deepStrictEqual(halves(baseline(3, 2, 5)), ['is-flat:avg 2', 'is-up:50%']);
 assert.deepStrictEqual(halves(baseline(2, 0, 0)), ['is-flat:24 h', 'is-up:first']);
 // One builder for the board and the poller, and a legend in words.
-assert.match(src, /const recDelta = _heroRecentDeltaHTML;/, 'the board uses the shared builder');
+assert.match(src, /function _heroRecentDeltaHTML\(rec, u = ''\) \{ return _heroBoard\(\)\.recent\(rec, u\); \}/, 'the poller uses the board builder');
 assert.match(src, /const html = _heroRecentDeltaHTML\(rec, key === 'hoursWatched' \? 'h' : ''\);/, 'the poller rebuilds the same pair');
 // The key (12-12, the owner: "key cards … match the things they represent"): the tiles' own pills, each with its meaning.
 assert.match(src, /<div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">/);
@@ -61,18 +54,27 @@ assert.match(src, /<span class="hsp is-flat">quiet<\/span><span class="hsk-t">no
 
 // The board: each chart metric once, and visitors are one chip (the same table was "Visitors" and "Anons").
 // (The 24-hour viewers line opens the Watching chart too: it is a picture of that metric, not another number.)
-const boardAll = src.slice(src.indexOf('// ── Right now ──'), src.indexOf('// Rolling-window deltas'));
-const board = boardAll.slice(0, boardAll.indexOf('const trend = Array.isArray')) + boardAll.slice(boardAll.indexOf("groups.push({ kicker: 'Right now'"));
-const metrics = [...board.matchAll(/metric: '([a-zA-Z]+)'/g)].map((m) => m[1]);
+const day = { d: 1, w: 9, m: 30, pw: 7 };
+const drawn = drawBoard({
+    liveNow: 1, viewersNow: 4, aiViewersNow: 1, weeklyActive: 40, prevWeeklyActive: 30, streamedWeek: 5, prevStreamedWeek: 4,
+    anons: 900, users: 80, streamers: 20, follows: 70, chatMessages: 5000, hoursWatched: 300, liveSessions: 120, vods: 60, clips: 30,
+    streamHours: 200, aiMemories: 900, pastes: 12, pasteText: 10, pasteImages: 2, emotes: 14, coinsEarned: 5000, coinsSpent: 300,
+    coinHolders: 20, pointsEarned: 7000, pointsSpent: 100, redemptions: 3, paymentsOpen: false, concurrency: {},
+    recent: { anons: day, users: day, streamers: day, follows: day, messages: day, hoursWatched: day, sessions: day, vods: day, clips: day, hours: day, aiMoments: day },
+    viewerTrend: [{ viewers: 2 }, { viewers: 4 }],
+});
+const cellMetrics = (html) => [...html.matchAll(/<div class="hero-stat(?![^"]*hero-stat--spark)[^"]*"[^>]*? data-metric="([a-zA-Z]+)"/g)].map((m) => m[1]);
+const metrics = cellMetrics(drawn.full);
+assert.ok(metrics.length >= 15, `the full board's charts are read (${metrics.length})`);
 const twice = metrics.filter((m, i) => metrics.indexOf(m) !== i);
 assert.deepStrictEqual(twice, [], `each metric once on the board (twice: ${twice.join(', ')})`);
 assert.ok(metrics.includes('visitors') && !metrics.includes('anons'), 'one visitors chip');
-assert.ok(!/label: 'Coins Held'|label: 'Coins held'/.test(board), 'coins held was coins earned less 50: gone');
-assert.ok(board.includes("label: 'Hours watched'") && board.includes("label: 'Hours archived'"), 'the two hours say which');
-const strip = src.slice(src.indexOf('const HEADLINE = ['), src.indexOf('];', src.indexOf('const HEADLINE = [')));
-const stripMetrics = [...strip.matchAll(/metric: '([a-zA-Z]+)'/g)].map((m) => m[1]);
+assert.ok(!/Coins held/i.test(drawn.full), 'coins held was coins earned less 50: gone');
+assert.ok(drawn.full.includes('hero-stat-label">Hours watched ') && drawn.full.includes('hero-stat-label">Hours archived '), 'the two hours say which');
+const stripMetrics = cellMetrics(drawn.strip);
+assert.ok(stripMetrics.length >= 14, `the strip's charts are read (${stripMetrics.length})`);
 assert.strictEqual(new Set(stripMetrics).size, stripMetrics.length, 'the strip shows each metric once');
-assert.strictEqual(stripMetrics.length, 9, 'nine chips: three rows of three on a phone');
+assert.strictEqual((drawn.strip.match(/<div class="hero-stat[ "](?![^>]*hero-stat--spark)/g) || []).length, 15, 'the strip: three right now, twelve totals');
 // Every site's numbers (openvibe.network/stats, Network#359) under the board and in the chart dialog.
 assert.ok(src.includes('<a class="hero-stat-all-sites" href="https://openvibe.network/stats">'), 'the board links every site\'s numbers');
 

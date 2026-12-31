@@ -14,6 +14,7 @@ const path = require('path');
 const vm = require('vm');
 
 const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
+const copySrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'home-hero-copy.js'), 'utf8');
 
 /** Render the stat board for `stats` with a stand-in page; returns the board's markup. */
 function board(stats) {
@@ -29,6 +30,9 @@ function board(stats) {
         // app.js's globals the board uses.
         esc: (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
         _fmtCount: (n) => String(Number(n) || 0) });
+    // The board's cells and pills are home-hero-copy.js's (`board`), loaded before app-home.js as on the page.
+    vm.runInContext(copySrc, ctx, { filename: 'home-hero-copy.js' });
+    ctx.OVHomeHeroCopy = window.OVHomeHeroCopy;
     vm.runInContext(src, ctx, { filename: 'app-home.js' });
     vm.runInContext('_renderHeroStats', ctx)(stats);
     // The full board is built on its first open: its markup waits beside the board.
