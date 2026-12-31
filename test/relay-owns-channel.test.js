@@ -58,6 +58,9 @@ const page = (robotId, ownerId, ownerName) => ({ status: 'ok', title_data: { rob
 const loader = (answer) => async (token, robotId) => { loads++; return answer(robotId); };
 const CODE = 'here is my code ov-claim-ab2z';
 
+let finished = false;
+process.on('beforeExit', () => { if (!finished) { console.log = quietLog; console.error('relay-owns-channel: stopped before its last check'); process.exit(1); } });
+
 (async () => {
     // ── 1. The code, and RobotStreamer's owner from the robot's page data ────────────────────────────────────────────
     assert.equal(owner.hasCode('OV-ROOM-K7QX please'), true);
@@ -110,9 +113,14 @@ const CODE = 'here is my code ov-claim-ab2z';
     let signal = null;
     const hang = (t, id, o) => { signal = o.signal; return new Promise(() => {}); };
     const t0 = realNow();
-    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: hang }), null, 'a timeout');
-    assert.ok(realNow() - t0 < 1000, 'the wait is bounded');
-    await waitFor(() => signal && signal.aborted, 'the page call to be aborted');
+    // room-owner's own timers are unref'd (a server has other handles); without one held here the event loop emptied
+    // at this await and node exited 0 with everything below unrun.
+    const alive = setInterval(() => {}, 1000);
+    try {
+        assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: hang }), null, 'a timeout');
+        assert.ok(realNow() - t0 < 1000, 'the wait is bounded');
+        await waitFor(() => signal && signal.aborted, 'the page call to be aborted');
+    } finally { clearInterval(alive); }
     owner._reset();
 
     // ── 2. Twitch, Kick and YouTube: what the message itself says ────────────────────────────────────────────────────
@@ -137,8 +145,13 @@ const CODE = 'here is my code ov-claim-ab2z';
     const id = await delivery.message({ stream_id: 5, username: '[Twitch] somechannel', message: CODE, source_platform: 'twitch', owns_channel: true });
     assert.equal(id, lines()[0].id, 'the room line is answered with its id');
     assert.equal(lines().length, 1);
-    assert.equal(attempts('messages', () => true).length, 1, 'the field rests: one send, without it');
-    assert.equal(attempts('messages', (b) => 'owns_channel' in b).length, 0);
+    // The field rests per kind of call (Chat may take it on one endpoint first): the room line is tried with it once.
+    assert.equal(attempts('messages', () => true).length, 2, 'the room line: once with the field, once without');
+    assert.equal(lines()[0].owns_channel, undefined);
+    await delivery.message({ stream_id: 5, username: '[Twitch] somechannel', message: CODE, source_platform: 'twitch', owns_channel: true });
+    assert.equal(lines().length, 2);
+    assert.equal(attempts('messages', () => true).length, 3, 'then the field rests for room lines too: one send, without it');
+    assert.equal(attempts('messages', (b) => 'owns_channel' in b).length, 1);
     logRelay({ platform: 'twitch', channel: 'somechannel', username: 'somechannel', message: CODE, ownsChannel: true });
     await waitFor(() => logs().length === 2, 'the next log line');
     assert.equal(attempts('moderation', (b) => b.action === 'relay-log').length, 3, 'resting: the next log line goes once, without the field');
@@ -206,6 +219,52 @@ const CODE = 'here is my code ov-claim-ab2z';
     assert.equal(logs().find((b) => b.message === 'ov-room-k7qx').owns_channel, undefined);
     assert.equal(posts.some((p) => p.body.owns_channel === false), false, 'never false');
 
+    // ── 5. What each platform's frame says: Twitch's IRC tags and login, Kick's badges and slug, YouTube's owner badge ──
+    // A second copy of the relay with a fake socket, so nothing connects to Twitch or Kick.
+    const { EventEmitter } = require('events');
+    class FakeSocket extends EventEmitter { constructor() { super(); FakeSocket.last = this; } send() {} close() {} }
+    const wsPath = require.resolve('ws');
+    const relayPath = require.resolve('../server/integrations/chat-relay-service');
+    const realWs = require.cache[wsPath];
+    const realRelay = require.cache[relayPath];
+    require.cache[wsPath] = { id: wsPath, filename: wsPath, loaded: true, exports: FakeSocket };
+    delete require.cache[relayPath];
+    const parse = require('../server/integrations/chat-relay-service');
+    require.cache[wsPath] = realWs;
+    require.cache[relayPath] = realRelay;
+    assert.notEqual(parse, relay, 'a separate copy of the relay');
+    const heard = [];
+    parse._broadcastMessage = async (b, name, text, extras) => { heard.push({ name, owns: owner.relayOwnsRoom(b.platform, b.channelName, extras && extras.owner, text) }); };
+    const tw = { platform: 'twitch', streamId: 1, channelName: 'somechannel', stopped: false };
+    parse._connectTwitch(tw);
+    const irc = (tags, login) => FakeSocket.last.emit('message', Buffer.from(`@${tags} :${login}!${login}@${login}.tmi.twitch.tv PRIVMSG #somechannel :${CODE}\r\n`));
+    irc('badge-info=;badges=broadcaster/1,premium/1;display-name=Some_Name', 'somechannel');
+    irc('badge-info=;badges=;display-name=x', 'somechannel');
+    irc('badge-info=subscriber/3;badges=subscriber/3;display-name=somechannel', 'a_viewer');
+    irc('badges=vip/1;source-badges=broadcaster/1;source-room-id=2;display-name=Other', 'otherchannel');
+    assert.deepEqual(heard.splice(0).map((h) => h.owns), [true, true, null, null], 'Twitch: badge, login; never a display name or another room’s badge');
+    parse._kickPusherConfig = async () => ({ cluster: 'us2', key: 'k' });
+    await parse._connectKick({ platform: 'kick', streamId: 2, channelName: 'some-channel', chatroomId: 5, stopped: false });
+    const kick = (sender) => FakeSocket.last.emit('message', Buffer.from(JSON.stringify({ event: 'App\\Events\\ChatMessageEvent', data: JSON.stringify({ content: CODE, sender }) })));
+    kick({ username: 'Some_Channel', slug: 'x-1', identity: { badges: [{ type: 'broadcaster', text: 'Broadcaster' }] } });
+    kick({ username: 'Other', slug: 'some-channel', identity: { badges: [] } });
+    kick({ username: 'some-channel', slug: 'a-viewer', identity: { badges: [{ type: 'moderator' }] } });
+    kick({ username: 'y', slug: 'y', identity: null });
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(heard.splice(0).map((h) => h.owns), [true, true, null, null], 'Kick: badge, slug; never the shown name');
+    const yt = { platform: 'youtube', streamId: 3, channelName: 'Some Channel', stopped: false };
+    const said = (name, badges) => ({ addChatItemAction: { item: { liveChatTextMessageRenderer: { authorName: { simpleText: name }, message: { runs: [{ text: CODE }] }, authorBadges: badges } } } });
+    parse._httpPost = async () => JSON.stringify({ continuationContents: { liveChatContinuation: { actions: [
+        said('Some Channel', [{ liveChatAuthorBadgeRenderer: { icon: { iconType: 'OWNER' } } }]),
+        said('Some Channel', [{ liveChatAuthorBadgeRenderer: { icon: { iconType: 'MODERATOR' } } }]),
+        said('Some Channel'),
+    ] } } });
+    const ytHeard = parse._broadcastMessage;
+    parse._broadcastMessage = async (...a) => { await ytHeard(...a); if (heard.length === 3) yt.stopped = true; };
+    await parse._pollYouTubeChat(yt, 'continuation');
+    assert.deepEqual(heard.splice(0).map((h) => h.owns), [true, null, null], 'YouTube: the owner badge only');
+
+    finished = true;
     console.log = quietLog;
     console.log('relay-owns-channel: a log code from the room’s owner carries owns_channel both ways; anything else leaves it out; a refusal still delivers the line once');
     process.exit(0);
