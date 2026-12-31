@@ -58,8 +58,38 @@ function networkKeys(tmp) {
     return { publicKeyPath, sign, env: { OV_NETWORK_PUBLIC_KEY: publicKeyPath, OV_NETWORK_URL: ISSUER } };
 }
 
-function freePort() {
-    return new Promise((resolve) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+/** The port a net.Server#listen call asks for, or null (a socket file, a handle, an fd). */
+function listenPort(args) {
+    const a = args[0];
+    if (a && typeof a === 'object') return a.path != null || a.fd != null || a.handle != null ? null : Number(a.port);
+    return typeof a === 'number' || (typeof a === 'string' && /^\d+$/.test(a)) ? Number(a) : null;
+}
+
+/**
+ * A free loopback port, kept bound until the drill listens on it. Letting go of it first left it
+ * free for the seconds server/index.js takes to load and migrate, and on a busy runner a test beside
+ * this one got it from its own listen(0) in that time: the drill's listen then failed with
+ * EADDRINUSE and the process exited 1 (security-stream-keys, CI of 2026-12-29). Here the holder is
+ * closed inside the drill's own listen call, just before the bind, so nobody else is handed the port
+ * while this process is booting. → { port, held() }
+ */
+function holdPort() {
+    return new Promise((resolve, reject) => {
+        const holder = net.createServer();
+        holder.once('error', reject);
+        UNGUARDED.listen.call(holder, 0, '127.0.0.1', () => {
+            const port = holder.address().port;
+            let held = true;
+            const underneath = net.Server.prototype.listen;
+            // Stays in the chain (the drill's guard wraps whatever is here when it installs); after the
+            // release it only passes calls through.
+            net.Server.prototype.listen = function heldPortListen(...args) {
+                if (held && this !== holder && listenPort(args) === port) { held = false; holder.close(); }
+                return underneath.apply(this, args);
+            };
+            resolve({ port, held: () => held });
+        });
+    });
 }
 
 /**
@@ -68,7 +98,7 @@ function freePort() {
  * request(method, path, { headers, timeoutMs }).
  */
 async function boot(tmp, env = {}) {
-    const port = await freePort();
+    const { port } = await holdPort();
     Object.assign(process.env, env, { LIVE_DRILL: '1', DATA_DIR: tmp.DATA_DIR, HOST: '127.0.0.1', PORT: String(port) });
     delete process.env.LISTEN_FDS;
     let app = null;
@@ -233,4 +263,4 @@ function findings(reports) {
     return out;
 }
 
-module.exports = { REPO, ISSUER, tempEnv, seed, networkKeys, boot, walk, pages, findings, captureLogs };
+module.exports = { REPO, ISSUER, tempEnv, seed, networkKeys, holdPort, boot, walk, pages, findings, captureLogs };

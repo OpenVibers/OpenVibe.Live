@@ -176,6 +176,10 @@ const ulid = () => ids.ulid();
         assert.deepStrictEqual(sent[1].body.files, [], 'no Live account: an empty part, so the export does not wait');
 
         // ── Deletion ──
+        // The sandbox registry and its check-in history name people by subject: seed Dana's (under the event's subject
+        // and under the older subject linked to her Live account) and Xena's, prove only Dana's go, under both.
+        await d.prepare("INSERT INTO agent_sandbox_workers (id, subject, service, isolation, status, last_seen_at) VALUES ('sbw_dana', ?, 'svc:sandbox', '{}'::jsonb, 'ready', 1), ('sbw_dana_old', ?, 'svc:sandbox', '{}'::jsonb, 'ready', 1), ('sbw_xena', ?, 'svc:sandbox', '{}'::jsonb, 'ready', 1)").run(DANA, DANA_OLD, XENA);
+        await d.prepare("INSERT INTO agent_sandbox_worker_checkins (id, worker_id, subject, service, principal, isolation, assets, checked_at) VALUES ('sbwc_dana', 'sbw_dana', ?, 'svc:sandbox', 'svc:sandbox', '{}'::jsonb, 'null'::jsonb, 2), ('sbwc_dana_old', 'sbw_dana_old', ?, 'svc:sandbox', 'svc:sandbox', '{}'::jsonb, 'null'::jsonb, 2), ('sbwc_xena', 'sbw_xena', ?, 'svc:sandbox', 'svc:sandbox', '{}'::jsonb, 'null'::jsonb, 2)").run(DANA, DANA_OLD, XENA);
         const del = envelope('network.account.deleted', { deletion_id: `del_${ulid()}`, subject: DANA, requested_at: new Date(Date.now() - 30 * 86400000).toISOString(), deleted_at: new Date().toISOString() });
         failNext = true;
         await assert.rejects(accountData.apply(del, { send }), /confirmation refused: 503/, 'a failed confirmation is redelivered');
@@ -189,6 +193,8 @@ const ulid = () => ids.ulid();
         assert.strictEqual((await n('SELECT COUNT(*) AS n FROM managed_streams WHERE user_id = 20')) + (await n('SELECT COUNT(*) AS n FROM api_tokens WHERE user_id = 20')) + (await n("SELECT COUNT(*) AS n FROM linked_accounts WHERE user_id = 20")), 0);
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM linked_accounts WHERE subject_id = ?', DANA), 0, 'no link still names her Network subject');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM coin_transactions WHERE user_id = 20'), 2, 'points history kept');
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_sandbox_workers WHERE subject IN (?, ?)', DANA, DANA_OLD) + await n('SELECT COUNT(*) AS n FROM agent_sandbox_worker_checkins WHERE subject IN (?, ?)', DANA, DANA_OLD), 0, 'the sandbox registry and its check-in history go with the person, under both subjects');
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_sandbox_worker_checkins WHERE subject = ?', XENA), 1, "another person's check-in history stays");
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id IN (?, ?)', DANA, DANA_OLD), 0, 'her reminders go, under both subjects');
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', XENA), 1, "others' reminders stay");
         const tomb = await d.prepare('SELECT username, email, bio, deleted_at FROM users WHERE id = 20').get();

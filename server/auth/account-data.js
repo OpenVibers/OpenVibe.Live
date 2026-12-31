@@ -76,7 +76,8 @@ const EXEMPT = Object.freeze({
     share_access_requests: 'sharing: access requests by subject, erased by subject (eraseSharing)',
     share_transfers: 'sharing: offers by subject, erased by subject (eraseSharing)',
     agent_view_tickets: 'agent streams: view tickets carry the viewer\'s subject; the rows go with the stream (managed_streams cascade)',
-    agent_sandbox_workers: 'agent streams: the sandbox worker registry names the person it works for; the row goes when the worker stops (it is not an account row)',
+    agent_sandbox_workers: 'agent streams: the sandbox worker registry names the person it works for by canonical subject; erased by subject in the same deletion (eraseSandboxWorkers)',
+    agent_sandbox_worker_checkins: 'agent streams: the sandbox worker authorization records name the person the worker works for by canonical subject; erased by subject with the registry row in the same deletion (eraseSandboxWorkers)',
     subject_projection: 'a copy of the person\'s Network profile (Network exports the original); erased by subject in the same deletion',
 });
 // A kept table that is not a ledger, table → why (the rest of RETAIN are ledgers the law keeps).
@@ -296,6 +297,40 @@ async function eraseSharing(d, subjects) {
 }
 
 /**
+ * The person's sandbox worker registry and its check-in history (agent_sandbox_workers /
+ * agent_sandbox_worker_checkins) name people by canonical subject, which the user_id scan cannot
+ * see, so they are erased here by subject in the same deletion, by every subject the person goes by here
+ * (subjectsOf, the owner rule of BY_SUBJECT). The check-ins are the audit trail of who attested what
+ * bytes — kept while the person is here, erased with them.
+ *
+ * Fenced with the check-in (server/agent-streams/sandbox.js): one transaction takes each subject's
+ * sandbox lock, erases the rows and removes the subjects' projection rows, which a check-in needs to
+ * write anything. A heartbeat in flight therefore either committed before this (and its rows go here)
+ * or runs after it (and finds the subject gone): none can land between the deletes.
+ */
+async function eraseSandboxWorkers(d, subjects, { linked = [] } = {}) {
+    const valid = [...new Set([...subjects, ...linked].map(String).filter((s) => SUBJECT_RE.test(s)))].sort();
+    const has = async (table) => !!(await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?").get(table));
+    return await d.tx(async () => {
+        const { lockSubject } = require('../agent-streams/sandbox');
+        for (const subject of valid) await lockSubject(subject);
+        let n = 0;
+        if (await has('agent_sandbox_workers')) {
+            const records = await has('agent_sandbox_worker_checkins');
+            for (const subject of valid) {
+                if (records) n += (await d.prepare('DELETE FROM agent_sandbox_worker_checkins WHERE subject = ?').run(subject)).changes;
+                n += (await d.prepare('DELETE FROM agent_sandbox_workers WHERE subject = ?').run(subject)).changes;
+            }
+        }
+        const projected = [...new Set([...subjects, ...valid])];
+        if (projected.length && await has('subject_projection')) {
+            await d.prepare(`DELETE FROM subject_projection WHERE subject_id IN (${projected.map(() => '?').join(',')})`).run(...projected);
+        }
+        return n;
+    });
+}
+
+/**
  * The handles a person held, each with when (ms, NaN = open): their username now and every earlier one in
  * username_history. Read first in their erase, before its scan clears that history, and it holds their user row until
  * the erase commits, so a report being written now either waits for the erase or is written before it and found.
@@ -436,9 +471,10 @@ async function apply(ev, { send = networkCall } = {}) {
             const counts = await eraseUsers(d, ids, { subjects: linked });
             const sharing = await eraseSharing(d, subjects);
             if (sharing) counts.erased.shares = (counts.erased.shares || 0) + sharing;
-            if (await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'subject_projection'").get()) {
-                await d.prepare(`DELETE FROM subject_projection WHERE subject_id IN (${subjects.map(() => '?').join(',')})`).run(...subjects);
-            }
+            // Erases the sandbox rows (by every subject the person goes by) and the subject projection together,
+            // under the check-in fence.
+            const sandbox = await eraseSandboxWorkers(d, subjects, { linked });
+            if (sandbox) counts.erased.agent_sandbox_workers = (counts.erased.agent_sandbox_workers || 0) + sandbox;
             await d.prepare('INSERT INTO account_data_events (id, kind, subject, outcome) VALUES (?, ?, ?, ?)').run(p.deletion_id, 'deletion', p.subject, JSON.stringify({ users: ids, ...counts }));
             rec = await d.prepare('SELECT * FROM account_data_events WHERE id = ?').get(p.deletion_id);
             result = 'erased';
@@ -457,4 +493,4 @@ async function apply(ev, { send = networkCall } = {}) {
 
 async function hasColumn(d, table, col) { return (await columnNames(d, table)).includes(col); }
 
-module.exports = { apply, exportPart, eraseUsers, eraseSharing, eraseBySubject, personColumns, coverage, FROZEN, RETAIN, BY_SUBJECT };
+module.exports = { apply, exportPart, eraseUsers, eraseSharing, eraseBySubject, eraseSandboxWorkers, personColumns, coverage, FROZEN, RETAIN, BY_SUBJECT };
