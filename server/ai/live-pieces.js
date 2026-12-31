@@ -105,7 +105,8 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
         return { p50Ms: pct(sorted, 0.5), p95Ms: pct(sorted, 0.95), sent: st.sent, cached: st.cached, silent: st.silent, failed: st.failed };
     }
 
-    return { take, finish, stats, has: (id) => streams.has(id), drop: (id) => streams.delete(id), dropAll: () => streams.clear() };
+    // ids(): the streams it holds now, for the admin page that shows each one's stats (GET /api/admin/ai/live-pieces).
+    return { take, finish, stats, ids: () => [...streams.keys()], has: (id) => streams.has(id), drop: (id) => streams.delete(id), dropAll: () => streams.clear() };
 }
 
 let shared = null;

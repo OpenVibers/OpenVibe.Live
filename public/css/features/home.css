@@ -144,6 +144,12 @@
 a.recent-stream-row:hover .recent-stream-thumb { transform: translateY(-2px); box-shadow: 0 8px 18px -10px rgba(0, 0, 0, .6); }
 .recent-stream-row.is-live .recent-stream-thumb { box-shadow: 0 0 0 2px var(--live, #ef4444); }
 .recent-stream-tag { position: absolute; left: 6px; bottom: 6px; padding: 2px 7px; border-radius: 6px; font-size: .75rem; font-weight: 700; color: #fff; background: rgba(0, 0, 0, .66); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+/* A dark replay still has its own link and duration. Keep the words in flow so a long, wrapped duration cannot cover them. */
+.recent-stream-thumb.is-dark { aspect-ratio: auto; grid-template-columns: minmax(0, 1fr); place-items: stretch; }
+.recent-stream-thumb.is-dark::before { content: ''; grid-area: 1 / 1; padding-top: 56.25%; }
+.recent-stream-dark-body { grid-area: 1 / 1; display: flex; flex-direction: column; justify-content: space-between; gap: 3px; min-width: 0; padding: 6px; }
+.recent-stream-thumb.is-dark .recent-stream-tag { position: static; align-self: start; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
+.recent-stream-no-picture { align-self: center; margin-block: auto; text-align: center; font-size: .75rem; font-weight: 600; line-height: 1.2; color: var(--text-primary); }
 .recent-stream-row.is-live .recent-stream-tag { background: var(--live-red-fill); }
 /* A stream with no recording says so on its picture, and the picture is the struck-out camera, quieter. */
 .recent-stream-row.is-unrecorded .recent-stream-thumb { background: repeating-linear-gradient(135deg, var(--bg-tertiary) 0 10px, var(--bg-secondary) 10px 20px); }
@@ -2128,8 +2134,10 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-methods a:hover { border-color: var(--accent-light); background: var(--bg-hover); }
 .hero-methods a:active, .hb-stream:active { box-shadow: inset 0 0 0 2px currentColor; }
 .hero .hero-golive-note { margin: 0; font-size: .8125rem; color: var(--text-secondary); }
-.hero-golive-note a { position: relative; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
-.hero-golive-note a::before { content: ''; position: absolute; inset: -12px 0; }
+.hero-golive-note a { position: relative; z-index: 1; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
+/* A 44 px place to tap around 19.5 px of words: 12 px up (the gap to the ways to go live, so it covers none of them) and
+   13 px down, over the empty top edge of the row of apps (z-index: 1 puts it above that row's track). */
+.hero-golive-note a::before { content: ''; position: absolute; inset: -12px 0 -13px; }
 .hero :is(.hero-copy-pause, .hb-stream, .hero-methods a, .hero-golive-note a):focus-visible { outline: 2px solid var(--accent-light); outline-offset: 2px; }
 @media (max-width: 640px) {
     #page-home .hero { padding-inline: 12px; }

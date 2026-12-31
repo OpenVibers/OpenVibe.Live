@@ -81,6 +81,13 @@ assert.match(live, /data-stat="anons"[^]*?>98,765</, 'under 100k a total is writ
 assert.match(live, /data-stat="chatMessages"[^]*?>1\.2M</, 'a million is 1.2M');
 assert.match(serverStrip(cases['Chat unreadable']), /data-stat="chatMessages"[^]*?aria-label="Unavailable">—<\/span><span class="hero-stat-label">Messages<\/span><\/div><\/div>/, 'an unreadable Chat count is a dash with no pill, never a zero');
 assert.ok(serverStrip(cases['nobody live, the quiet panel']).includes('Maya &lt;b&gt;'), 'a name in the quiet panel is escaped');
+// The Watching cell carries the counted part of its AI viewers beside the raw share (the stats panel says "2 of 3"),
+// on both sides; an answer without the counted part counts them all.
+for (const [side, draw] of [['server', serverStrip], ['browser', (st) => browserStrip(st, 'en-US').strip]]) {
+    assert.match(draw(base), /<span class="hero-stat-ai" data-ai="3" data-ai-included="2">· 3 AI<\/span>/, `${side}: the Watching cell carries the counted part`);
+    const { aiViewersIncludedNow, ...older } = base;
+    assert.match(draw(older), /data-ai="3" data-ai-included="3"/, `${side}: no counted part from the server counts all AI viewers`);
+}
 
 // One copy: neither side draws a cell or a pill of its own any more.
 for (const [file, src] of [['server/seo/pages.js', read('server/seo/pages.js')], ['public/js/app-home.js', homeSrc]]) {

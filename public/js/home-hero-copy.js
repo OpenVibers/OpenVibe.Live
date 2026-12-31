@@ -206,7 +206,9 @@
         const unknown = (r.key === 'chatMessages' || r.key === 'weeklyActive') && !Number.isFinite(r.num);
         const clickable = !!(live && r.metric);
         const ai = r.ai == null ? null : Number(r.ai) || 0;
-        const aiSpan = ai == null ? '' : ` <span class="hero-stat-ai" data-ai="${ai}"${ai > 0 ? '' : ' hidden'}>· ${ai} AI</span>`;
+        // The counted part rides beside the raw share, so the stats panel can say how many are counted; none from the server: all.
+        const aiIncluded = ai == null ? null : r.aiIncluded == null || !Number.isFinite(Number(r.aiIncluded)) ? ai : Math.max(0, Number(r.aiIncluded));
+        const aiSpan = ai == null ? '' : ` <span class="hero-stat-ai" data-ai="${ai}" data-ai-included="${aiIncluded}"${ai > 0 ? '' : ' hidden'}>· ${ai} AI</span>`;
         let attrs = r.key ? ` data-stat="${r.key}"` : '';
         if (live) {
             const tip = { label: r.label, title: r.title || '', desc: r.desc || '', recent: r.recent ? { d: r.recent.d, w: r.recent.w, m: r.recent.m, unit: r.unit || '' } : null, metric: r.metric || null };
@@ -238,7 +240,7 @@
         const live = (n) => (n > 0 ? 'hero-stat--live' : '');
         return {
             liveNow: { key: 'liveNow', metric: 'liveNow', icon: s.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: live(s.liveNow), num: s.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: baseline(s.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-            viewersNow: { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: live(s.viewersNow), num: s.viewersNow, label: 'Watching', ai: Number(s.aiViewersNow) || 0, title: watchTitle ? watchTitle(s.aiViewersNow, s.aiViewersIncludedNow) : 'Viewers watching right now', deltaHTML: baseline(s.viewersAnalyticsNow ?? s.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', s.viewersNow) },
+            viewersNow: { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: live(s.viewersNow), num: s.viewersNow, label: 'Watching', ai: Number(s.aiViewersNow) || 0, aiIncluded: s.aiViewersIncludedNow, title: watchTitle ? watchTitle(s.aiViewersNow, s.aiViewersIncludedNow) : 'Viewers watching right now', deltaHTML: baseline(s.viewersAnalyticsNow ?? s.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', s.viewersNow) },
             weeklyActive: { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: s.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: week(s.weeklyActive, s.prevWeeklyActive) },
             anons: { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: s.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
             users: { key: 'users', metric: 'users', icon: 'fa-user-group', num: s.users, label: 'Accounts', title: 'People with an account on OpenVibe.Live', recent: R.users },
