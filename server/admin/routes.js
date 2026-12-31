@@ -15,6 +15,7 @@
  * POST   /api/admin/money/freeze           - Owner: freeze/unfreeze Live money writes { on, reason }
  * POST   /api/admin/money/actions/:id/resolve - Owner: re-send a Billing action whose outcome is unknown
  * GET    /api/admin/security/stream-key-exposure - Owner: slots whose key may still be one exposed until 2026-09-17
+ * GET    /api/admin/ai/live-pieces         - Live speech pieces per stream: p50/p95 delay, sent, cached, silent, failed
  * GET    /api/admin/settings               - Get all site settings
  * PUT    /api/admin/settings               - Update site settings (bulk)
  * PUT    /api/admin/settings/:key          - Update a single setting
@@ -564,6 +565,40 @@ router.get('/ai/status', async (req, res) => {
     } catch (err) {
         res.status(500).json({ error: err.message || 'AI status check failed' });
     }
+});
+
+// Live speech pieces (LIVE_ASR_CUT=silence, server/ai/live-pieces.js), for the admin AI tab: for each stream it holds
+// now, the delay from speech to words (p50, p95 of its last 500 words, ms) and its pieces sent, answered from the cache,
+// silent and failed — what the [AI-Timeline] log line says. It only reads; nothing is turned on here. A stream dropped
+// while this runs is left out, never shown as zeros. Names that could not be read say so (names_read: false); the
+// numbers are shown anyway.
+router.get('/ai/live-pieces', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const pieces = require('../ai/live-pieces');
+    const held = pieces.live();
+    const streams = [];
+    for (const id of held.ids()) {
+        const stats = held.stats(id);
+        if (stats) streams.push({ stream_id: id, username: null, is_live: null, stats });
+    }
+    let namesRead = true;
+    const ids = streams.map((s) => Number(s.stream_id)).filter(Number.isSafeInteger);
+    if (ids.length) {
+        try {
+            const rows = await db.all(`SELECT s.id, s.is_live, u.username FROM streams s JOIN users u ON u.id = s.user_id
+                WHERE s.id IN (${ids.map(() => '?').join(', ')})`, ids);
+            const byId = new Map(rows.map((r) => [Number(r.id), r]));
+            for (const s of streams) {
+                const r = byId.get(Number(s.stream_id));
+                if (r) { s.username = r.username; s.is_live = Number(r.is_live) === 1; }
+            }
+        } catch (err) {
+            console.warn('[Admin] live pieces: stream names not read:', err.message);
+            namesRead = false;
+        }
+    }
+    streams.sort((a, b) => Number(a.stream_id) - Number(b.stream_id));
+    res.json({ cut: pieces.enabled() ? 'silence' : 'off', names_read: namesRead, streams });
 });
 
 // Browse a streamer's AI-relevant data: memories, AI-analyzed pastes, VODs, overview.
