@@ -6,16 +6,19 @@
  * credentials (the owner's account by default; RS_CHAT_LOG_USER names another), reconnecting with backoff. Every chat
  * frame it receives, from any robot and any sender, goes to Chat's relay_log with the robot as its channel. The
  * per-stream bridges (robotstreamer-service.js) still mirror their robot's chat into OpenVibe rooms and log too; Chat
- * folds the same message seen twice. Off in tests, under LIVE_DRILL and with RS_CHAT_LOG=0.
+ * folds the same message seen twice. Off in tests, under LIVE_DRILL and with RS_CHAT_LOG=0. A line holding a log
+ * code waits (five seconds at most) for room-owner.js to say whether its sender owns the robot; every other line is
+ * logged at once.
  */
 const WebSocket = require('ws');
 const db = require('../db/database');
 const drill = require('../drill');
 const { logRelay } = require('../chat/relay-log');
+const roomOwner = require('./room-owner');
 
 const RS_ORIGIN = 'https://robotstreamer.com';
 const SKIP_TYPES = new Set(['history', 'privileges', 'your_info', 'RS_PING']);
-const state = { ws: null, timer: null, delay: 5000, stopped: true, failures: 0, received: 0, robots: new Set(), connectedAt: null, lastError: null };
+const state = { ws: null, timer: null, delay: 5000, stopped: true, failures: 0, received: 0, robots: new Set(), connectedAt: null, lastError: null, token: null };
 
 async function credentials() {
     const name = process.env.RS_CHAT_LOG_USER || process.env.OWNER_USERNAME || 'alex';
@@ -38,7 +41,11 @@ function frame(raw) {
         username, message: text, avatarUrl: d.avatar || null, sentAt: new Date().toISOString() };
     state.received++;
     if (entry.channel) state.robots.add(entry.channel);
-    logRelay(entry);
+    if (!roomOwner.hasCode(text)) { logRelay(entry); return entry; }
+    roomOwner.rsOwnsRoom({ robotId: entry.channel, senderId: d.user_id, senderName: d.username, text, token: state.token,
+        load: (...a) => require('./robotstreamer-service').robotPageLoad(...a) })
+        .catch(() => null)
+        .then((owns) => logRelay(owns === true ? { ...entry, ownsChannel: true } : entry));
     return entry;
 }
 
@@ -62,6 +69,7 @@ async function connect() {
     let ws;
     try { ws = new WebSocket(integ.chat_url, { headers: { Origin: RS_ORIGIN } }); } catch (err) { state.failures++; state.lastError = err.message; return schedule(); }
     state.ws = ws;
+    state.token = integ.token;
     ws.on('open', () => {
         state.delay = 5000; state.failures = 0; state.connectedAt = new Date().toISOString();
         ws.send(JSON.stringify({ type: 'connect', message: 'joined', token: integ.token, robot_id: integ.robot_id, owner_id: integ.owner_id }));
