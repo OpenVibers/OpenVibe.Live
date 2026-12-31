@@ -476,7 +476,11 @@ async function setPaused(row, { paused, by }) {
 
 async function setVisibility(row, visibility) {
     if (!VISIBILITIES.includes(visibility)) return null;
-    return await applyVisibility(row, visibility, { tellShares: true });
+    const { next, secret } = await writeVisibility(row, visibility);
+    await sharing.setAudience(row, visibility);
+    await afterVisibility(row, next, visibility);
+    if (secret) next.unlisted_secret = secret;
+    return next;
 }
 
 /** The widest visibility each Share sheet audience allows ("Specific people" is a private stream with a share). */
@@ -486,25 +490,41 @@ const OPENNESS = { private: 0, unlisted: 1, public: 2 };
 /**
  * The Share sheet narrowed the stream's audience (Only me or Specific people on an unlisted or public stream, Anyone
  * with the link on a public one): the visibility follows it down, as the owner's own switch does, so the old link
- * stops opening it and every guest's ticket stops at once. The sheet already holds the audience, so it is not told
- * again (that would turn Specific people into Only me). A wider audience on the sheet never widens the stream.
- * `audience` null (no share row) changes nothing.
+ * stops opening it and every guest's ticket stops at once. The sharing system's onAudienceChange hook
+ * (sharing.js), so it runs inside the sheet's own transaction: the narrowing commits with the sheet's audience or
+ * neither does, and the sheet never answers 200 for a change the stream did not follow. The row is locked and read
+ * there, so it narrows the latest state, never a copy read before. The sheet already holds the audience, so it is not
+ * told again (that would turn Specific people into Only me). A wider audience on the sheet never widens the stream.
+ * What reaches other services (Search, Chat, Media, the stream events) waits for the commit; the recordings' narrowing
+ * is written down inside it, so the sweep finishes it if the process stops first. A stream with no row changes nothing.
  */
-async function followShareAudience(row, audience) {
-    if (!row || audience == null) return row;
+async function followShareAudience(publicId, audience) {
+    if (!AGENT_ID_RE.test(String(publicId || ''))) return null;
+    await db.get(`SELECT a.managed_stream_id FROM agent_streams a JOIN managed_streams ms ON ms.id = a.managed_stream_id
+        WHERE ms.public_id = ? FOR UPDATE OF a`, [publicId]);
+    const row = await getByPublicId(publicId);
+    if (!row) return null;
     const ceiling = SHEET_CEILING[audience] || 'private';
     if (OPENNESS[ceiling] >= (OPENNESS[row.visibility] ?? 0)) return row;
-    return await applyVisibility(row, ceiling, { tellShares: false });
+    const { next } = await writeVisibility(row, ceiling);
+    await require('./recording-privacy').queue(row.managed_stream_id);
+    db.getDb().afterCommit(() => afterVisibility(row, next, ceiling));
+    return next;
 }
 
-async function applyVisibility(row, visibility, { tellShares }) {
+/** The visibility's own write: the row, its event, and the guests' tickets, in one commit (update). */
+async function writeVisibility(row, visibility) {
     const secret = visibility === 'unlisted' && !row.unlisted_secret_hash ? linkSecret() : null;
     const next = await update(row, {
         set: { visibility, ...(secret ? { unlisted_secret_hash: sha256(secret) } : {}) },
         event: { kind: 'visibility', extra: { visibility } },
         expireGuestViews: true,
     });
-    if (tellShares) await sharing.setAudience(row, visibility);
+    return { next, secret };
+}
+
+/** What follows a committed visibility change outside the database: caches, Search, the stream events, Chat, Media. */
+async function afterVisibility(row, next, visibility) {
     // Who may see its sessions changed (database.js hiddenSlotSql): the public pages' 60 s answer goes now, and Search
     // hears it now. Its scan keys on streams, follows, users and channels moving, never on this row, so a document
     // that said "live" with the title stayed until the daily refresh (as streaming/unlisted.js does for a slot).
@@ -521,8 +541,6 @@ async function applyVisibility(row, visibility, { tellShares }) {
     // What was recorded goes private with the stream; a stream made public never widens its recording (plan 319).
     // Written down before Media is asked, and a slow Media never holds the owner's answer (./recording-privacy).
     if (visibility !== 'public') await require('./recording-privacy').narrowSoon(next);
-    if (secret) next.unlisted_secret = secret;
-    return next;
 }
 
 /**

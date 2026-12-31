@@ -87,7 +87,10 @@ its own date stops at the next renewal (ten minutes at most).
 A narrower audience chosen on the Share sheet narrows the stream too (`service.followShareAudience`): Only me or Specific
 people makes an unlisted or public stream private, and Anyone with the link makes a public one unlisted. It is the
 same change as the owner's own switch, so the old link stops opening it and every invited viewer's ticket stops at once;
-the sheet keeps the audience it was given. A wider audience on the sheet never widens the stream.
+the sheet keeps the audience it was given. A wider audience on the sheet never widens the stream. The narrowing is made
+in the sheet's own transaction (the sharing system's `onAudienceChange` hook, on the stream's locked row): when the sheet
+answers `200` the stream is already narrowed, and when the narrowing cannot be made the sheet's write is refused and
+neither changes, so saving again is the retry.
 
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.

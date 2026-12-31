@@ -11,7 +11,9 @@
  *   - unlisted, then Specific people: the link stops; the person on the share opens it;
  *   - public, then Anyone with the link: it is unlisted, so it is no longer open to all;
  *   - a wider audience on the sheet never widens the stream;
- *   - a caller that left before the answer reached them is followed all the same.
+ *   - the narrowing commits with the sheet (the sharing system's onAudienceChange hook): a read that fails after the
+ *     sheet answered cannot leave it undone, and a narrowing that fails refuses the sheet's write, so neither moves;
+ *   - a caller that left before the answer reached them is followed all the same (their removed people's tickets).
  *
  * Sign-in is stubbed with an x-test-user header (as agent-share-ended-tickets.test.js does); everything after that is
  * production.
@@ -173,19 +175,69 @@ async function check(name, fn) {
             await sheet(u.id, 'public');
             assert.strictEqual(await visibilityOf(u), 'unlisted');
         });
-        await check('a caller that left before the answer reached them is followed all the same', async () => {
+        await check('read-fails-once: the follow-up\'s read fails after the sheet answered; the stream is narrowed all the same', async () => {
+            const s = await make('public');
+            // The sheet commits and answers; the first read the follow-up makes afterwards (outside the sheet's
+            // transaction) is refused once, then reads work again. The narrowing must not hang on that read.
+            const get = db.get;
+            let refused = 0;
+            db.get = async function (sql, ...rest) {
+                if (!refused && !db.getDb().inTransaction() && /\bFROM shares\b|ms\.public_id = \?/.test(String(sql))) {
+                    refused++;
+                    throw new Error('read refused once');
+                }
+                return await get.call(this, sql, ...rest);
+            };
+            try { await sheet(s.id, 'link'); } finally { db.get = get; }
+            assert.strictEqual(refused, 1, 'the follow-up\'s read was refused');
+            assert.strictEqual(await visibilityOf(s), 'unlisted', 'the stream is unlisted after the acknowledged change');
+            assert.strictEqual((await read(s)).status, 404, 'without the link it is not found');
+        });
+        await check('read-fails-once: a refused narrowing refuses the sheet\'s write; both stay as they were, and a retry narrows', async () => {
+            const s = await make('public');
+            const get = db.get;
+            let refused = 0;
+            db.get = async function (sql, ...rest) {
+                if (!refused && /FOR UPDATE OF a\b/.test(String(sql))) { refused++; throw new Error('lock refused once'); }
+                return await get.call(this, sql, ...rest);
+            };
+            let put;
+            try {
+                put = await call('PUT', `/api/v1/agent-stream/${s.id}/share`, { as: ANN, body: { audience: 'link' }, headers: { 'sec-fetch-site': 'same-origin' } });
+                await sharing._followed();
+            } finally { db.get = get; }
+            assert.strictEqual(refused, 1, 'the narrowing\'s read was refused');
+            assert.ok(put.status >= 400, `the sheet's write is refused (${put.status})`);
+            const share = await db.get('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', ['live', 'agent-stream', s.id]);
+            assert.strictEqual(share.audience, 'public', 'the sheet still says Everyone');
+            assert.strictEqual(await visibilityOf(s), 'public', 'the stream is unchanged');
+            assert.strictEqual((await read(s)).status, 200, 'anyone still opens it');
+            await sheet(s.id, 'link');
+            assert.strictEqual(await visibilityOf(s), 'unlisted', 'the retry narrows it');
+        });
+        await check('the owner\'s own switch still moves the sheet, and the sheet\'s hook leaves it there', async () => {
             const s = await make('unlisted');
-            const linkTicket = (await read(s, { k: s.k })).data.view_ticket;
-            // The sheet's write, made by the router before it answers.
-            await db.run('UPDATE shares SET audience = ? WHERE service = ? AND kind = ? AND resource_id = ?', ['private', 'live', 'agent-stream', s.id]);
+            const next = await service.setVisibility(await service.getByManagedStreamId(s.ms), 'public');
+            assert.strictEqual(next.visibility, 'public');
+            const share = await db.get('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', ['live', 'agent-stream', s.id]);
+            assert.strictEqual(share.audience, 'public', 'the sheet follows the switch');
+            assert.strictEqual(await visibilityOf(s), 'public', 'and the stream stays public');
+        });
+        await check('a caller that left before the answer reached them is followed all the same', async () => {
+            const s = await make('private');
+            await sheet(s.id, 'people', [SID.cat]);
+            const cat = (await read(s, { as: CAT })).data.view_ticket;
+            assert.match(cat, /^wvt_/, 'the person on the share opens it');
+            // The sheet's write, made by the router before it answers: the person is taken off the share.
+            await db.run('DELETE FROM share_members WHERE service = ? AND kind = ? AND resource_id = ?', ['live', 'agent-stream', s.id]);
             // The router ends its answer to a socket that is gone: 'finish' never comes.
             const { EventEmitter } = require('events');
             const res = Object.assign(new EventEmitter(), { statusCode: 200, end() { this.emit('close'); return this; } });
             assert.strictEqual(sharing.watchShareWrite({ method: 'PUT', url: `/api/v1/agent-stream/${s.id}/share` }, res), true);
             res.end('{}');
             await sharing._followed();
-            assert.strictEqual(await visibilityOf(s), 'private', 'the stream followed the sheet');
-            assert.strictEqual((await renew(s, linkTicket)).status, 403, 'and the link ticket stopped');
+            assert.strictEqual(await tickets.findViewById(cat, s.ms), null, 'that person\'s ticket stopped');
+            assert.strictEqual((await renew(s, cat, CAT)).status, 403, 'and no longer renews');
         });
         await check('a refused Share sheet write changes nothing', async () => {
             const s = await make('unlisted');
