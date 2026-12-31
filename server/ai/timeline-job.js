@@ -194,7 +194,7 @@ async function _processSegment(stream, seg) {
         // it covers. This is the number to watch when tuning AI_HEAR_SEGMENT_SEC / POLL_MS.
         const lag = seg.endedAtMs ? `${Math.round((Date.now() - seg.endedAtMs) / 1000)}s behind live` : 'lag unknown';
         const st = pieces.live().stats(stream.id);
-        const measured = st ? `; speech to words p50 ${st.p50Ms == null ? '-' : (st.p50Ms / 1000).toFixed(1)}s p95 ${st.p95Ms == null ? '-' : (st.p95Ms / 1000).toFixed(1)}s, pieces ${st.sent} sent ${st.cached} cached ${st.silent} silent ${st.failed} failed` : '';
+        const measured = st ? `; speech to words p50 ${st.p50Ms == null ? '-' : (st.p50Ms / 1000).toFixed(1)}s p95 ${st.p95Ms == null ? '-' : (st.p95Ms / 1000).toFixed(1)}s, pieces ${st.pieces}: ${st.sent} sent ${st.cached} cached ${st.silent} silent ${st.failed} failed` : '';
         console.log(`[AI-Timeline] stream ${stream.id} +${seg.offsetSec}s (${lag}${measured}): ${spoken} speech, ${heard} sound` +
             (preview ? ` — ${JSON.stringify(String(preview.text).slice(0, 80))}` : ''));
     }

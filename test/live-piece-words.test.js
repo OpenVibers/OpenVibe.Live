@@ -1,0 +1,118 @@
+'use strict';
+// Live pieces decode through openvibe-sdk/timed-pieces createPieceWords (server/ai/live-pieces.js): the same sound in
+// two streams at once is decoded once and lands at each stream's own time; a failed decode is never kept, so the same
+// sound is decoded again; a decode that never answers is a failed piece by runMs and its late answer changes nothing;
+// the node's own cache counts as cached; an answer with no timed words is a failure, not "no words". stats() counts
+// pieces, and of them sent, cached, silent and failed, per stream.
+//   node test/live-piece-words.test.js
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { createLivePieces } = require('../server/ai/live-pieces');
+const { wavPcm, RATE } = require('../server/ai/speech-pieces');
+const { wavBuffer } = require('../server/ai/caption-sessions');
+const { phrasesOfWords } = require('../server/ai/transcribe');
+
+const WORDS = [[1.0, 1.4, 'hello'], [2.0, 2.5, 'there'], [3.0, 3.3, 'friend.']];
+
+/** 8 s of sound: three loud words (the amplitude says which), quiet around them. */
+function sound({ silent = false, amp = 5000 } = {}) {
+    const pcm = Buffer.alloc(8 * RATE * 2);
+    if (!silent) WORDS.forEach(([a, b], i) => { for (let n = Math.round(a * RATE); n < Math.round(b * RATE); n++) pcm.writeInt16LE(n % 2 ? amp + i * 100 : -(amp + i * 100), n * 2); });
+    return pcm;
+}
+
+/** A decoder that hears the words in what it is given; each answer can be held, failed, cached or wordless. */
+function fakeTranscribe() {
+    const t = {
+        calls: 0, plan: [],
+        phrasesOfWords,
+        parakeetModel: () => 'parakeet/test.bin',
+        async transcribeWavDetailed(file, opts) {
+            t.calls++;
+            const pcm = wavPcm(fs.readFileSync(file));
+            assert.strictEqual(opts.live, true);
+            const step = t.plan.shift() || {};
+            if (step.wait) await step.wait;
+            if (step.fail) return { ok: false, error: 'the node did not answer' };
+            if (step.wordless) return { ok: true, segments: [{ start: 1, end: 3.3, text: 'hello there friend.' }] };
+            const words = WORDS.filter(([a]) => Math.abs(pcm.readInt16LE(Math.round(a * RATE + 1) * 2)) > 1000).map(([t0, t1, text]) => ({ t0, t1, text }));
+            return { ok: true, cached: !!step.nodeCached, words };
+        },
+    };
+    return t;
+}
+
+(async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-piece-words-'));
+    const segFile = (name, pcm) => { const f = path.join(tmp, name); fs.writeFileSync(f, wavBuffer(pcm)); return f; };
+    // A stream's segment, then its end: the voiced piece is cut at the pause after 6 s, the quiet rest is a silent piece.
+    const hear = async (lp, id, file, offsetSec) => {
+        const out = [...(await lp.take(id, { path: file, index: 0, offsetSec })).segments, ...(await lp.finish(id)).segments];
+        return out.map((s) => [s.start, s.text]);
+    };
+
+    // ── The same sound in two streams at once: one decode, each stream's own time ───────────────────────────────────
+    const tx = fakeTranscribe();
+    let release;
+    tx.plan.push({ wait: new Promise((r) => { release = r; }) });
+    const lp = createLivePieces({ transcribe: () => tx, tmpDir: tmp });
+    const same = segFile('same.wav', sound());
+    const both = Promise.all([hear(lp, 'a', same, 0), hear(lp, 'b', same, 100)]);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(tx.calls, 1, 'two streams carrying the same sound at once: decoded once');
+    release();
+    const [a, b] = await both;
+    assert.strictEqual(tx.calls, 1);
+    assert.deepStrictEqual(a, [[1, 'hello there friend.']]);
+    assert.deepStrictEqual(b, [[101, 'hello there friend.']], 'the words land at the second stream\'s own time');
+    assert.deepStrictEqual(lp.stats('a'), { p50Ms: null, p95Ms: null, pieces: 2, sent: 1, cached: 0, silent: 1, failed: 0 });
+    assert.deepStrictEqual(lp.stats('b'), { p50Ms: null, p95Ms: null, pieces: 2, sent: 0, cached: 1, silent: 1, failed: 0 });
+    // Later, a third stream with that sound: answered from the kept words, no decode.
+    assert.deepStrictEqual(await hear(lp, 'c', same, 50), [[51, 'hello there friend.']]);
+    assert.strictEqual(tx.calls, 1);
+    assert.strictEqual(lp.stats('c').cached, 1);
+
+    // ── A silent piece is a piece, never decoded ────────────────────────────────────────────────────────────────────
+    assert.deepStrictEqual(await hear(lp, 's', segFile('quiet.wav', sound({ silent: true })), 0), []);
+    assert.deepStrictEqual([lp.stats('s').pieces, lp.stats('s').silent, tx.calls], [2, 2, 1], 'two pieces of quiet, both silent');
+
+    // ── A failed decode is never kept: the same sound is decoded again ──────────────────────────────────────────────
+    const tx2 = fakeTranscribe();
+    tx2.plan.push({ fail: true });
+    const lp2 = createLivePieces({ transcribe: () => tx2, tmpDir: tmp });
+    const other = segFile('other.wav', sound({ amp: 7000 }));
+    assert.deepStrictEqual(await hear(lp2, 'f', other, 0), []);
+    assert.deepStrictEqual([lp2.stats('f').pieces, lp2.stats('f').failed, lp2.stats('f').sent], [2, 1, 0]);
+    assert.deepStrictEqual(await hear(lp2, 'g', other, 0), [[1, 'hello there friend.']], 'the failure was not remembered as "no words"');
+    assert.deepStrictEqual([tx2.calls, lp2.stats('g').sent], [2, 1]);
+
+    // ── An answer with no timed words is a failed piece, and is not kept ────────────────────────────────────────────
+    const tx3 = fakeTranscribe();
+    tx3.plan.push({ wordless: true }, { nodeCached: true });
+    const lp3 = createLivePieces({ transcribe: () => tx3, tmpDir: tmp });
+    assert.deepStrictEqual(await hear(lp3, 'w', other, 0), []);
+    assert.strictEqual(lp3.stats('w').failed, 1);
+    // The node answered from its own cache (asr-run.js): cached here too, not sent.
+    assert.deepStrictEqual(await hear(lp3, 'n', other, 0), [[1, 'hello there friend.']]);
+    assert.deepStrictEqual([tx3.calls, lp3.stats('n').cached, lp3.stats('n').sent], [2, 1, 0]);
+
+    // ── A decode that never answers: a failed piece by runMs; its late answer changes nothing ───────────────────────
+    const tx4 = fakeTranscribe();
+    let late;
+    tx4.plan.push({ wait: new Promise((r) => { late = r; }) });
+    const lp4 = createLivePieces({ transcribe: () => tx4, tmpDir: tmp, runMs: 50 });
+    const t0 = Date.now();
+    assert.deepStrictEqual(await hear(lp4, 'h', other, 0), []);
+    assert.ok(Date.now() - t0 < 2000, 'not held past runMs');
+    assert.deepStrictEqual([lp4.stats('h').failed, lp4.stats('h').sent], [1, 0]);
+    late();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepStrictEqual(lp4.stats('h'), { p50Ms: null, p95Ms: null, pieces: 2, sent: 0, cached: 0, silent: 1, failed: 1 }, 'the late answer counted nothing');
+    assert.deepStrictEqual(await hear(lp4, 'i', other, 0), [[1, 'hello there friend.']], 'the next piece with that sound is decoded again');
+    assert.strictEqual(tx4.calls, 2);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+    console.log('live-piece-words: ok');
+})().catch((e) => { console.error(e); process.exit(1); });

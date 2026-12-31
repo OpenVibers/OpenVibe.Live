@@ -86,6 +86,10 @@ async function speechLanguage(userId, { local = true } = {}) {
     return engineFor(lang) === 'parakeet' || multilingualModel() ? lang : 'en';
 }
 
+/** The Parakeet weights live pieces are decoded with, by file name (the shared node runs the same ones): the model a
+ *  cached piece's words are kept under (live-pieces.js), so new weights never answer from the old ones' words. */
+function parakeetModel() { return `parakeet/${path.basename(PARAKEET_MODEL)}`; }
+
 /** The engine a decode in `language` uses: 'parakeet' or 'whisper'. */
 function engineFor(language = 'en') {
     return parakeetAvailable() && parakeetDecodes(language) ? 'parakeet' : 'whisper';
@@ -634,4 +638,4 @@ function describe() {
 
 function isLowPower() { return _lowPower; }
 
-module.exports = { _isNoise, speechLanguage, available, describe, engineFor, parakeetDecodes, threadsFor: _threads, parseParakeet, parakeetWords, phrasesOfWords, laneStatus, multilingualModel, transcribeWav, transcribeWavDetailed, transcribeMedia, transcribeMediaDetailed, killActive, setLowPower, isLowPower };
+module.exports = { _isNoise, speechLanguage, available, describe, engineFor, parakeetDecodes, parakeetModel, threadsFor: _threads, parseParakeet, parakeetWords, phrasesOfWords, laneStatus, multilingualModel, transcribeWav, transcribeWavDetailed, transcribeMedia, transcribeMediaDetailed, killActive, setLowPower, isLowPower };

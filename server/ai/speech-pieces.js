@@ -1,8 +1,10 @@
 'use strict';
 /**
  * Speech pieces (plan-captions-1223 §2–4): live sound in, pieces cut at a pause out, and the timed words of those
- * pieces joined once. The SDK has no such module yet (openvibe-sdk v0.237.0), so this file is its local stand-in with
- * the same shape: pure, no I/O, 16 kHz mono s16le PCM.
+ * pieces joined once. Pure, no I/O, 16 kHz mono s16le PCM. openvibe-sdk/timed-pieces has a cutter and a joiner too
+ * (v0.246.0), on frame levels and one clock: they know no segment, so a dropped segment or a capture restart is not a
+ * gap there and a piece has no wall time to measure delay from; these stay until it does. Its createPieceWords, the
+ * words cache, is what live-pieces.js decodes through.
  *
  *   createCutter({ minSec: 6, maxSec: 14, overlapSec: 0.5 })
  *     .push(pcm, { index, offsetSec, endedAtMs }) → pieces   each spooled segment in order

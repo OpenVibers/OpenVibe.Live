@@ -4,22 +4,32 @@
  * 10 s segment is decoded as it is, as before. On, the timeline job hands each segment here in order: the stream's
  * cutter (speech-pieces.js) makes pieces of 6 to 11.5 s (the most the shared node takes) that end at a pause, a
  * silent piece is answered with no decoder, the rest go to transcribe.js (the shared node first, its 7-day answer
- * cache in asr-run.js), and the words where two pieces overlap are kept once. Per stream it counts pieces sent, answered from the cache, silent and failed, and the
- * delay from a word's sound ending to its words being ready (p50, p95 of the last 500 words).
+ * cache in asr-run.js), and the words where two pieces overlap are kept once. Per stream it counts pieces, and of them
+ * those sent, answered from a cache, silent and failed, and the delay from a word's sound ending to its words being
+ * ready (p50, p95 of the last 500 words).
+ *
+ * Each piece's words come through openvibe-sdk/timed-pieces createPieceWords: kept 7 days by the sound's sha256, the
+ * Parakeet weights and the language, so the same sound is decoded once, also when two streams carry it at once (one
+ * run, the other waits for it), and whichever host decoded it, the node or this one. A decode that failed is never
+ * kept: the next piece with that sound is decoded again. A decode with no answer in RUN_MS is a failed piece, and its
+ * late answer is dropped.
  *
  *   live().take(streamId, seg, { language }) → { ok, segments }   segments: [{ start, end, text }] in stream seconds
  *   live().finish(streamId, { language })   → { ok, segments }   the stream ended: the rest of its sound (the same
  *                                                                  lines again until drop, so a failed write can retry)
  *   live().drop(streamId) / dropAll()                              forget it (written, or hearing turned off)
- *   live().stats(streamId) → { p50Ms, p95Ms, sent, cached, silent, failed }
+ *   live().stats(streamId) → { p50Ms, p95Ms, pieces, sent, cached, silent, failed }
  */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { createPieceWords } = require('openvibe-sdk/timed-pieces');
 const { createCutter, createJoiner, voiced, wavPcm } = require('./speech-pieces');
 const { wavBuffer } = require('./caption-sessions');
 
 const DELAYS = 500;
+// A piece's decode answers within transcribe.js's own 180 s, or it is a failed piece (its words lost, the next one asked).
+const RUN_MS = 200000;
 // The lines of a stream's last segments, by index, for a segment the job hands over again (its write failed): more than
 // the spool keeps (stream-audio.js MAX_SPOOL_FILES, 40 by default).
 const TAKEN = 64;
@@ -32,37 +42,57 @@ function enabled(env = process.env) { return /^silence$/i.test(String(env.LIVE_A
 
 const pct = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))] : null);
 
-function createLivePieces({ transcribe = () => require('./transcribe'), now = Date.now, tmpDir = os.tmpdir() } = {}) {
+function createLivePieces({ transcribe = () => require('./transcribe'), now = Date.now, tmpDir = os.tmpdir(), runMs = RUN_MS, cache = null } = {}) {
     const streams = new Map();
     let seq = 0;
     const of = (id) => {
-        if (!streams.has(id)) streams.set(id, { id, cutter: createCutter({ maxSec: MAX_PIECE_SEC }), joiner: createJoiner(), delays: [], sent: 0, cached: 0, silent: 0, failed: 0, taken: new Map(), lastIndex: -1 });
+        if (!streams.has(id)) streams.set(id, { id, cutter: createCutter({ maxSec: MAX_PIECE_SEC }), joiner: createJoiner(), delays: [], pieces: 0, sent: 0, cached: 0, silent: 0, failed: 0, taken: new Map(), lastIndex: -1 });
         return streams.get(id);
     };
 
-    async function decode(st, piece, language) {
-        if (!voiced(piece.pcm)) { st.silent++; st.joiner.take([], piece); return []; }
+    // The decoder behind the words cache: the piece's WAV to a file, transcribe.js on the live lane, its timed words on
+    // the piece's own clock in ms. Anything but timed words throws, so a failure is never kept as "no words".
+    async function decodeBytes(given, { language }) {
+        given.seen.ran = true;
         const file = path.join(tmpDir, `ov-piece-${process.pid}-${++seq}.wav`);
         let tx;
         try {
-            fs.writeFileSync(file, wavBuffer(piece.pcm));
-            // Decoded on the piece's own clock, then each time is put on the stream's (piece.at) word by word. streamKey:
-            // the stream's decodes take one turn at a time, shared with its Studio captions, beside other streams'
-            // (transcribe.js); unnamed, every stream's pieces would queue behind one key.
-            tx = await transcribe().transcribeWavDetailed(file, { offsetSec: 0, timeoutMs: 180000, live: true, streamKey: st.id, language, words: true });
-        } catch (e) { tx = { ok: false, error: e.message }; } finally { try { fs.unlinkSync(file); } catch { /* */ } }
-        // A failed piece keeps nothing, and the next piece keeps all of its own words (nobody else heard them).
-        if (!tx || !tx.ok) { st.failed++; st.joiner.miss(); return []; }
-        if (tx.cached) st.cached++; else st.sent++;
-        const byWord = Array.isArray(tx.words);
-        const words = (byWord ? tx.words : (tx.segments || []).map((x) => ({ t0: x.start, t1: x.end, text: x.text })))
-            .map((w) => ({ t0: piece.at(w.t0), t1: piece.at(w.t1), text: w.text, ends: w.t1 }));
+            fs.writeFileSync(file, given.bytes);
+            // streamKey: the stream's decodes take one turn at a time, shared with its Studio captions, beside other
+            // streams' (transcribe.js); unnamed, every stream's pieces would queue behind one key.
+            tx = await transcribe().transcribeWavDetailed(file, { offsetSec: 0, timeoutMs: 180000, live: true, streamKey: given.streamKey, language, words: true });
+        } finally { try { fs.unlinkSync(file); } catch { /* */ } }
+        if (!tx || !tx.ok) throw new Error((tx && tx.error) || 'no answer');
+        if (!Array.isArray(tx.words)) throw new Error('the decoder gave no timed words');
+        given.seen.cached = !!tx.cached;
+        const ms = (sec) => Math.max(0, Math.round(Number(sec) * 1000));
+        return tx.words.filter((w) => Number.isFinite(w.t0) && Number.isFinite(w.t1)).map((w) => ({ t0: ms(w.t0), t1: Math.max(ms(w.t0), ms(w.t1)), text: String(w.text) }));
+    }
+    const pieceWords = createPieceWords({ run: decodeBytes, cache, runMs, log: console });
+    const model = () => { const t = transcribe(); return typeof t.parakeetModel === 'function' ? t.parakeetModel() : require('./transcribe').parakeetModel(); };
+
+    async function decode(st, piece, language) {
+        st.pieces++;
+        if (!voiced(piece.pcm)) { st.silent++; st.joiner.take([], piece); return []; }
+        // seen: whether this call ran the decoder itself (else another call's run or the cache answered it) and whether
+        // the node answered from its own cache (asr-run.js).
+        const seen = { ran: false, cached: false };
+        let rel;
+        try {
+            rel = await pieceWords.of({ t0: 0, bytes: wavBuffer(piece.pcm), streamKey: st.id, seen }, { model: model(), language, options: { words: true } });
+        } catch {
+            // A failed piece keeps nothing, and the next piece keeps all of its own words (nobody else heard them).
+            st.failed++; st.joiner.miss(); return [];
+        }
+        if (!seen.ran || seen.cached) st.cached++; else st.sent++;
+        // Decoded on the piece's own clock, then each time is put on the stream's (piece.at) word by word.
+        const words = rel.map((w) => ({ t0: piece.at(w.t0 / 1000), t1: piece.at(w.t1 / 1000), text: w.text, ends: w.t1 / 1000 }));
         const kept = st.joiner.take(words, piece);
         // A segment with no wall time (sound drained after its capture stopped) measures nothing.
         const at = now();
         for (const w of kept) { const said = piece.wallAt(w.ends); if (said != null) st.delays.push(at - said); }
         if (st.delays.length > DELAYS) st.delays.splice(0, st.delays.length - DELAYS);
-        return byWord ? transcribe().phrasesOfWords(kept) : kept.map((w) => ({ start: w.t0, end: w.t1, text: w.text }));
+        return transcribe().phrasesOfWords(kept);
     }
 
     async function run(st, pieces, language) {
@@ -102,7 +132,7 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
         const st = streams.get(streamId);
         if (!st) return null;
         const sorted = [...st.delays].sort((a, b) => a - b);
-        return { p50Ms: pct(sorted, 0.5), p95Ms: pct(sorted, 0.95), sent: st.sent, cached: st.cached, silent: st.silent, failed: st.failed };
+        return { p50Ms: pct(sorted, 0.5), p95Ms: pct(sorted, 0.95), pieces: st.pieces, sent: st.sent, cached: st.cached, silent: st.silent, failed: st.failed };
     }
 
     return { take, finish, stats, has: (id) => streams.has(id), drop: (id) => streams.delete(id), dropAll: () => streams.clear() };
@@ -111,4 +141,4 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
 let shared = null;
 function live() { if (!shared) shared = createLivePieces(); return shared; }
 
-module.exports = { enabled, createLivePieces, live, MAX_PIECE_SEC };
+module.exports = { enabled, createLivePieces, live, MAX_PIECE_SEC, RUN_MS };
