@@ -508,30 +508,48 @@ async function getRecap(streamId) {
  * link-only or people-only after the report was written is left out. One public clip list per part of the broadcast,
  * matched by id; a part Media does not answer for leaves no clip it cannot vouch for.
  */
-async function publicClipsNow(r) {
+async function publicClipsNow(r) { return (await clipsNowAnswer(r)) || []; }
+/** publicClipsNow's answer, with one that could not be known (Media silent or answering an error, a failed read of the
+ *  parts) as null rather than "none", so a caller that keeps a list knows it is not the whole answer. */
+async function clipsNowAnswer(r) {
     const stored = Array.isArray(r && r.clips) ? r.clips : [];
     if (!stored.length || !r.stream || r.stream.id == null) return [];
     try {
         const { chain, complete } = await broadcastChain(r.stream.id);
-        if (!complete || !chain.length) return [];
+        if (!complete || !chain.length) return null;
         const media = require('../media-client');
         const outs = await Promise.all(chain.map((s) => media.listClips({ stream_id: Number(s.id), limit: 500 }, { timeoutMs: CLIP_CHECK_MS })));
         const listed = new Set();
         for (const out of outs) {
             const rows = Array.isArray(out) ? out : (out && Array.isArray(out.clips) ? out.clips : null);
-            if (!rows) return [];
+            if (!rows) return null;
             for (const c of rows) if (c && c.id != null && isPublic(c)) listed.add(String(c.id));
         }
         return stored.filter((c) => c && c.id != null && listed.has(String(c.id)));
-    } catch { return []; }
+    } catch { return null; }
 }
 const CLIP_CHECK_MS = 5000;
 
 /**
+ * A pattern finding any of `titles` as words of their own (with the quotes around one), or null when there is none to
+ * look for. Any title with a letter or a digit is looked for, one letter long too (2026-12-31 review: an AI "moment"
+ * "Clip: W" kept a gone clip's title); one with neither says nothing of the clip, and the bare default "Clip" is left.
+ */
+function clipTitlesRe(titles) {
+    const list = [...new Set((titles || []).map((t) => (typeof t === 'string' ? t.trim() : ''))
+        .filter((t) => /[\p{L}\p{N}]/u.test(t) && t.toLowerCase() !== 'clip'))]
+        .sort((a, b) => b.length - a.length);
+    return list.length
+        ? new RegExp(`(^|[^\\p{L}\\p{N}_])["'\u201c\u2018\u00ab]?(?:${list.map(reEscape).join('|')})["'\u201d\u2019\u00bb]?(?![\\p{L}\\p{N}_])`, 'giu')
+        : null;
+}
+
+/**
  * The report as it may be served when only `shown` of its stored clips are still public: its clips are `shown`, and
  * the write-up no longer names a clip that is gone. The template's "moment" line is made again from the clips shown;
- * an AI write-up loses each gone clip's title ("a clip" instead), and its "moment" line, if it named one, is the
- * template's. A title a shown clip also has, and the bare default "Clip", are left. Returns a copy; `r` is not changed.
+ * an AI write-up loses each gone clip's title ("a clip" instead) from its headline and summary, a tag that named one
+ * is left out, and its "moment" line, if it named one, is the template's. A title a shown clip also has, and the bare
+ * default "Clip", are left. Returns a copy; `r` is not changed.
  */
 function withoutGoneClips(r, shown) {
     const list = Array.isArray(shown) ? shown : [];
@@ -540,17 +558,18 @@ function withoutGoneClips(r, shown) {
     const gone = (Array.isArray(r && r.clips) ? r.clips : []).filter((c) => c && !(c.id != null && kept.has(String(c.id))));
     if (!gone.length || !r.write || typeof r.write !== 'object') return out;
     const shownTitles = new Set(list.map((c) => (c && typeof c.title === 'string' ? c.title.trim().toLowerCase() : '')));
-    const titles = [...new Set(gone.map((c) => (typeof c.title === 'string' ? c.title.trim() : ''))
-        .filter((t) => t.length >= 2 && t.toLowerCase() !== 'clip' && !shownTitles.has(t.toLowerCase())))]
-        .sort((a, b) => b.length - a.length);
-    const re = titles.length
-        ? new RegExp(`(^|[^\\p{L}\\p{N}_])["'\u201c\u2018\u00ab]?(?:${titles.map(reEscape).join('|')})["'\u201d\u2019\u00bb]?(?![\\p{L}\\p{N}_])`, 'giu')
-        : null;
+    const re = clipTitlesRe(gone.map((c) => (c && typeof c.title === 'string' ? c.title : ''))
+        .filter((t) => !shownTitles.has(t.trim().toLowerCase())));
     const scrub = (text) => (re && typeof text === 'string' ? text.replace(re, (m, pre) => `${pre}a clip`) : text);
     const write = { ...r.write };
     const ai = r.ai === true;
     if (!ai || (typeof write.moment === 'string' && scrub(write.moment) !== write.moment)) write.moment = templateMoment(list, r.chat);
-    if (ai) { write.headline = scrub(write.headline); write.summary = scrub(write.summary); }
+    if (ai) {
+        write.headline = scrub(write.headline);
+        write.summary = scrub(write.summary);
+        // A tag is printed as it is ("#moonrise"): one that names a gone clip is left out, not reworded.
+        if (Array.isArray(write.tags)) write.tags = write.tags.filter((t) => typeof t !== 'string' || scrub(t) === t);
+    }
     out.write = write;
     return out;
 }
@@ -560,6 +579,30 @@ async function withClipsNow(r) {
     if (!r || typeof r !== 'object') return r;
     return withoutGoneClips(r, await publicClipsNow(r));
 }
+
+/**
+ * The headline each listed report (`items`, each `{ j: stored report }`, replaced in place) may be shown with now: an AI
+ * headline that names one of its stored clips is asked of Media (withClipsNow's check) and loses a clip gone since; any
+ * other is left as it is and costs no read. `until` (a time in ms): one Media has not answered by then, or could not
+ * answer, is shown as if all its clips were gone, and `onLate` is told, so the shorter answer is not kept.
+ */
+async function headlinesNow(items, { until = 0, onLate = null } = {}) {
+    let timer = null;
+    const late = until > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, until - Date.now()), LATE); }) : null;
+    try {
+        await Promise.all(items.map(async (x) => {
+            const j = x && x.j;
+            if (!j || j.ai !== true || !j.write || typeof j.write.headline !== 'string') return;
+            const re = clipTitlesRe((Array.isArray(j.clips) ? j.clips : []).map((c) => c && c.title));
+            if (!re || j.write.headline.search(re) === -1) return;
+            const ask = clipsNowAnswer(j);
+            const shown = late ? await Promise.race([ask, late]) : await ask;
+            if (shown === LATE || shown == null) { if (onLate) onLate(); x.j = withoutGoneClips(j, []); return; }
+            x.j = withoutGoneClips(j, shown);
+        }));
+    } finally { clearTimeout(timer); }
+}
+const LATE = Symbol('late');
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
@@ -643,6 +686,8 @@ async function listRecaps(userId, limit = 6) {
         .map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
     // The headline may name a top chatter or tipper: only people who still have an account (withoutErasedAll).
     await withoutErasedAll(rows.map((x) => x.j));
+    // Nor a clip that is no longer public (headlinesNow): the channel list and "more nights like this" print it.
+    await headlinesNow(rows);
     return rows.map(({ r, j }) => {
         try { return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
     }).filter(Boolean);
@@ -653,8 +698,11 @@ async function listRecentRecaps(limit = 6, excludeUserId = null, { budgetMs = 0,
     const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
         ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
+    const until = budgetMs > 0 ? Date.now() + budgetMs : 0;
     const shown = (await everyoneOnly(rows, limit, { budgetMs, onLate })).map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
     await withoutErasedAll(shown.map((x) => x.j));
+    // Nor a clip that is no longer public (headlinesNow), asked within what is left of the same budget.
+    await headlinesNow(shown, { until, onLate });
     return shown.map(({ r, j }) => { try { return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
 }
 

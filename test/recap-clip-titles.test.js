@@ -6,6 +6,9 @@
  *   - an AI report: the gone clip's title is out of the headline and summary, and its "moment" line is the template's,
  *     on the report page, the recording page, the Moments feed and the chat announcement;
  *   - the model is sent only the clip titles Media lists right before the call (none when Media is silent);
+ *   - an AI tag that named the gone clip is left out, and a one-letter title is looked for too (review of 6108536d);
+ *   - the readers of the stored headline do the same: the crawler head and its Markdown twin, the report page's "more
+ *     nights like this", the channel's list and the home's Discover list (a silent Media there: no title, not kept);
  *   - a report stored before clips were kept, and a gone clip whose title a shown one shares, are left as they are.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/recap-clip-titles.test.js
@@ -110,7 +113,7 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
         const sentFacts = [];
         ai.structured = async (_wf, { facts }) => {
             sentFacts.push(facts);
-            return { headline: 'Big Win stole the show', summary: 'The "Big Win" clip went everywhere, then Epic fail.', moment: 'Clip of the night: Big Win', tags: ['chill'], grade: 'A' };
+            return { headline: 'Big Win stole the show', summary: 'The "Big Win" clip went everywhere, then Epic fail.', moment: 'Clip of the night: Big Win', tags: ['Big Win', 'chill'], grade: 'A' };
         };
         const a = await recap.buildRecap(sidA, { ai: true });
         assert.strictEqual(a.ai, true);
@@ -124,6 +127,7 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
         assert.strictEqual(w.headline, 'a clip stole the show');
         assert.strictEqual(w.summary, 'The a clip clip went everywhere, then Epic fail.', 'the clip still shown keeps its name');
         assert.strictEqual(w.moment, 'Clip: Epic fail', 'a moment that named it is the template\'s, from the clips shown');
+        assert.deepStrictEqual(w.tags, ['chill'], 'a tag that named it is left out (printed as #big win)');
         assert.ok(!JSON.stringify(shown.json).includes('Big Win'), 'the report page does not name it');
 
         // The twin paths: the recording page, the Moments feed and the chat announcement.
@@ -141,6 +145,50 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
         await recap.announce(JSON.parse((await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [sidA])).json));
         assert.strictEqual(sent.length, 1, 'the report is announced');
         assert.ok(sent[0].includes('a clip stole the show') && !sent[0].includes('Big Win'), 'the announcement does not name it');
+
+        // The crawler head of /recap/:id (and its Markdown twin, the same builder): title, description, snapshot.
+        const seo = require('../server/seo/pages');
+        seo._clearCache();
+        const head = await seo._pageMeta(`/recap/${sidA}`);
+        assert.ok(head && !head.unavailable, 'the crawler head is built');
+        assert.ok(head.title.startsWith('a clip stole the show'), head.title);
+        assert.ok(!JSON.stringify(head).includes('Big Win'), 'the crawler head does not name it');
+        const twinPage = await require('../server/agent-pages').createAgentPages().renderPublicPage(`/recap/${sidA}`);
+        assert.ok(twinPage && !JSON.stringify(twinPage).includes('Big Win'), 'the Markdown twin does not name it');
+
+        // The other reports listed beside one: "more nights like this" on the template report's page.
+        const other = await get(sidT);
+        assert.strictEqual(other.status, 200);
+        const moreA = (other.json.more || []).find((y) => Number(y.stream_id) === sidA);
+        assert.ok(moreA, 'the AI report is listed beside the other one');
+        assert.strictEqual(moreA.headline, 'a clip stole the show');
+        assert.ok(!JSON.stringify(other.json).includes('Big Win'), '"more" does not name it');
+
+        // The channel's list of reports.
+        const listRes = await fetch(`http://127.0.0.1:${server.address().port}/api/recap/channel/cliphost${run}`);
+        const list = await listRes.json();
+        const listedA = (list.recaps || []).find((y) => Number(y.stream_id) === sidA);
+        assert.ok(listedA, JSON.stringify(list));
+        assert.strictEqual(listedA.headline, 'a clip stole the show');
+        assert.ok(!JSON.stringify(list).includes('Big Win'), 'the channel list does not name it');
+
+        // The home's Discover list (listRecentRecaps): checked now; Media silent or failing, no title and not kept.
+        const recentOf = async (opts) => (await recap.listRecentRecaps(60, null, opts)).find((y) => Number(y.stream_id) === sidA);
+        let lateCalls = 0;
+        const onLate = () => { lateCalls++; };
+        assert.strictEqual((await recentOf({ budgetMs: 2000, onLate })).headline, 'a clip stole the show');
+        assert.strictEqual(lateCalls, 0, 'Media answered: the list may be kept');
+        clipsOf.set(sidA, 'down');
+        assert.strictEqual((await recentOf({ budgetMs: 2000, onLate })).headline, 'a clip stole the show', 'Media failing: no clip is vouched for');
+        assert.strictEqual(lateCalls, 1, 'Media failing: the list is not kept');
+        const hang = media.listClips;
+        media.listClips = async ({ stream_id }) => (Number(stream_id) === sidA ? new Promise(() => {}) : hang({ stream_id }));
+        assert.strictEqual((await recentOf({ budgetMs: 200, onLate })).headline, 'a clip stole the show', 'Media silent: no title, within the budget');
+        assert.strictEqual(lateCalls, 2, 'Media silent: the list is not kept');
+        media.listClips = hang;
+        clipsOf.set(sidA, [win, fail]);
+        assert.strictEqual((await recentOf({})).headline, 'Big Win stole the show', 'public again: named again');
+        clipsOf.set(sidA, [fail]);
 
         // ── Right before the model: only what Media lists then ───────────────────
         clipsOf.set(sidA, [win, fail]);
@@ -162,6 +210,16 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
         // A template line is made again whatever the title: one too short to look for is not kept by chance.
         const short = { stream: { id: 1 }, ai: false, chat: { busiest_n: 0 }, clips: [{ id: 1, title: 'W' }], write: { headline: 'h', summary: 's', moment: 'Clip: W', grade: 'C' } };
         assert.strictEqual(recap.withoutGoneClips(short, []).write.moment, '', 'a template moment of a gone clip is made again');
+        // An AI write-up: a one-letter title is looked for too, in the moment, the headline, the summary and the tags.
+        const shortAi = { stream: { id: 1 }, ai: true, chat: { busiest_n: 0 }, clips: [{ id: 1, title: 'W' }], write: { headline: 'W won it', summary: 'Then "W" again.', moment: 'Clip: W', tags: ['W', 'chill'], grade: 'C' } };
+        const shortOut = recap.withoutGoneClips(shortAi, []).write;
+        assert.strictEqual(shortOut.moment, '', 'an AI moment naming a one-letter clip is the template\'s');
+        assert.strictEqual(shortOut.headline, 'a clip won it');
+        assert.strictEqual(shortOut.summary, 'Then a clip again.');
+        assert.deepStrictEqual(shortOut.tags, ['chill']);
+        // A title is looked for as written: "A.B" is not a pattern that also finds "AxB"; one with no letter or digit says nothing.
+        const dotted = { stream: { id: 1 }, ai: true, clips: [{ id: 1, title: 'A.B' }, { id: 2, title: '!!' }], write: { headline: 'A.B and AxB !!', summary: 's', moment: 'm', grade: 'B' } };
+        assert.strictEqual(recap.withoutGoneClips(dotted, []).write.headline, 'a clip and AxB !!');
     } finally {
         server.close();
     }

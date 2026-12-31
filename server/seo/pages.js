@@ -876,7 +876,9 @@ async function _recapMeta(streamId) {
         const found = await recap.getRecap(streamId);
         // Asked of the stored report the page would show (exact), so a broadcast that resumes past it does not approve it.
         if (found && !(found.stream && await recap.shownToEveryone(found.stream.id, { exact: true }).catch(() => false))) return null;
-        return found;
+        // Its headline, summary and tags name only clips Media lists as public now (withClipsNow; Media silent: none),
+        // as on the report page: crawlers, link previews and the Markdown twin read this head.
+        return found ? await recap.withClipsNow(found) : found;
     });
     if (r === UNAVAILABLE) return _unavailableMeta(`/recap/${streamId}`, 'After-show report', 'this report', [['/moments', 'AI Moments'], ['/content', 'Content']]);
     if (!r) return null;
