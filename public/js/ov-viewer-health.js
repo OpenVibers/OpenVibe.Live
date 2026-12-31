@@ -58,6 +58,14 @@
         behindLiveMs: 1500,
         behindLiveSamples: 3,
         catchUpEveryMs: 120000,  // …and never a catch-up more often than this, for as long as the viewer stays on
+        // Pictures that arrive but are not drawn (12-30, Chrome 159: packetsLost=0 framesReceived=11254 framesDecoded=5235
+        // framesDropped=2214 for an hour): more than a third of them over ten seconds, with nothing lost, is a device that
+        // cannot keep up. A keyframe or a new transport cannot help it; the page makes room instead, one step every ten
+        // seconds that the one before did not help, and gives it back after five minutes of a device that keeps up.
+        deviceWindowMs: 10000,
+        deviceShare: 1 / 3,
+        roomStepMs: 10000,
+        roomWellMs: 300000,
     };
 
     const STAGE_LABEL = {
@@ -108,6 +116,7 @@
         let lastPacketAt = now();
         let firstPacketAt = null;     // when this transport's first video packet arrived (null until then)
         let lastFreezeFresh = false;  // the last freeze began before this transport showed a frame
+        let device = false;           // pictures arrive but this device does not draw them (deviceCase): no recovery
 
         // A late first packet cannot extend the deadline of a transport the ladder already restarted.
         const inFirstFrameGrace = (at) => !hasFrame && firstPacketAt !== null
@@ -143,6 +152,18 @@
             get held() { return held; },
             get holdReason() { return holdReason; },
             get backoff() { return backoff; },
+            get device() { return device; },
+            /**
+             * Pictures arrive but this device does not draw them (deviceCase): a keyframe, a new transport or a new session
+             * cannot help, so the ladder does not climb. A still picture is still a freeze, counted once (and reported as
+             * cause=device, so it is not read as ours).
+             */
+            setDevice(on) {
+                const next = !!on;
+                if (next === device) return;
+                device = next;
+                stage = 0; stageAt = 0; keyframeAsks = 0; lastAskAt = 0;
+            },
             /**
              * The source's picture is paused, black, gone or not sending: the viewer is not at fault, and nothing it does
              * (keyframe asks, a new transport, a new session) can bring the picture back. The ladder waits until the source
@@ -234,6 +255,12 @@
                     }
                     return { action: 'none', stage, stalledFor, held: true, reason: 'source-held' };
                 }
+                // A fresh transport that has not shown a frame is probed as ever, on any device.
+                if (device && hasFrame) {
+                    if (stalledFor >= th.freezeMs && freezeStartedAt === null) { freezeStartedAt = lastFrameAt; freezeCount++; lastFreezeFresh = !hasFrame; }
+                    else if (stalledFor < th.freezeMs) closeFreeze(t0);
+                    return { action: 'none', stage, stalledFor, reason: 'device' };
+                }
                 if (stalledFor < th.freezeMs) {
                     closeFreeze(t0);
                     return { action: 'none', stage, stalledFor };
@@ -280,6 +307,126 @@
                 return { action: 'wait', stage, stalledFor, keyframeAsks };
             },
         };
+    }
+
+    /* ── the device, not the network (12-30) ─────────────────────────────── */
+
+    /**
+     * Nothing arrives, or it arrives and is not drawn? From the decoder's own counts (cumulative, oldest first:
+     * { at, framesReceived, framesDecoded, framesDropped, packetsLost }) over the last ten seconds:
+     *   'device'   pictures arrive, none is lost, and more than a third of them are dropped or not decoded;
+     *   'network'  nothing arrives, or some is lost: today's cure (a keyframe, a new transport) is right;
+     *   'ok'       the device keeps up;
+     *   ''         not enough to say (under ten seconds of counts, a browser without them, or nothing decoded at all:
+     *              a decoder that cannot decode this stream is not a slow one).
+     */
+    function deviceCase(samples, opts = {}) {
+        const th = Object.assign({}, T, opts.thresholds || {});
+        const list = (samples || []).filter((x) => x && typeof x.at === 'number');
+        const last = list[list.length - 1];
+        if (!last) return '';
+        let base = null;
+        for (let i = list.length - 2; i >= 0 && !base; i--) if (last.at - list[i].at >= th.deviceWindowMs) base = list[i];
+        if (!base) return '';
+        const d = (k) => { const a = num(last[k]), b = num(base[k]); return a === null || b === null ? null : a - b; };
+        const received = d('framesReceived'), decoded = d('framesDecoded');
+        if (received === null || decoded === null) return '';
+        if (!(received > 0) || (d('packetsLost') || 0) > 0) return 'network';
+        const share = (Math.max(0, received - decoded) + Math.max(0, d('framesDropped') || 0)) / received;
+        if (share <= th.deviceShare) return 'ok';
+        return decoded > 0 ? 'device' : '';
+    }
+
+    const ROOM_KEY = 'ov_room';
+
+    /**
+     * The page makes room for a device that cannot keep up. `steps` ({ on(), off() }, cheapest first) are taken one at a
+     * time: the first at once, each next one when the device still could not keep up ten seconds after the one before.
+     * Five minutes of a device that keeps up give everything back. How far it went is kept for this visit (`store`,
+     * sessionStorage), so the next stream starts there (resume()).
+     *   update(strained)  one fresh verdict: true = still not drawing, false = keeping up → 'step' | 'wait' | 'well' | 'undo' | 'none'
+     */
+    function createRoom({ now = () => Date.now(), steps = [], store = null, thresholds } = {}) {
+        const th = Object.assign({}, T, thresholds || {});
+        let level = 0, stepAt = 0, wellSince = null;
+        const save = () => { try { if (store) { if (level) store.setItem(ROOM_KEY, String(level)); else store.removeItem(ROOM_KEY); } } catch { /* */ } };
+        const up = (to) => { while (level < Math.min(to, steps.length)) { try { steps[level].on(); } catch { /* */ } level++; } stepAt = now(); };
+        const down = () => { while (level > 0) { level--; try { steps[level].off(); } catch { /* */ } } wellSince = null; };
+        return {
+            get level() { return level; },
+            get steps() { return steps.length; },
+            resume() {
+                let kept = 0;
+                try { kept = Number(store && store.getItem(ROOM_KEY)) || 0; } catch { /* */ }
+                if (kept > level) up(kept);
+                return level;
+            },
+            update(strained) {
+                const t = now();
+                if (strained) {
+                    wellSince = null;
+                    if (level >= steps.length || (level && t - stepAt < th.roomStepMs)) return 'wait';
+                    up(level + 1); save();
+                    return 'step';
+                }
+                if (!level) return 'none';
+                if (wellSince === null) wellSince = t;
+                if (t - wellSince < th.roomWellMs) return 'well';
+                down(); save();
+                return 'undo';
+            },
+            /** The stream is left: the page is given back; how far it went stays kept for this visit. */
+            release() { down(); },
+        };
+    }
+
+    /**
+     * The page's steps, on a page that shows `keep()` (the stream's own video):
+     *   1. the page's own work: Calm (data-ov-motion=reduced) and lite (.rs-lite) on this page only, never the person's
+     *      setting, with no glass blur and no motion in chat;
+     *   2. other videos on the page (previews, moving thumbnails: the muted ones) pause, and stay paused while it lasts.
+     */
+    function pageRoomSteps(keep) {
+        const html = () => document.documentElement;
+        let motionWas, motionSet = false, liteAdded = false;
+        const paused = new Set();
+        const other = (v) => v && v.tagName === 'VIDEO' && v !== (keep && keep()) && v.muted;
+        const onPlay = (e) => { const v = e.target; if (other(v)) { paused.add(v); try { v.pause(); } catch { /* */ } } };
+        return [
+            {
+                on() {
+                    const el = html();
+                    ensureStyles();
+                    el.setAttribute('data-ov-room', '');
+                    motionWas = el.getAttribute('data-ov-motion');
+                    motionSet = !motionWas || motionWas === 'full';
+                    if (motionSet) el.setAttribute('data-ov-motion', 'reduced');
+                    liteAdded = !el.classList.contains('rs-lite');
+                    if (liteAdded) el.classList.add('rs-lite');
+                },
+                off() {
+                    const el = html();
+                    el.removeAttribute('data-ov-room');
+                    // The person's own choice made meanwhile stays.
+                    if (motionSet && el.getAttribute('data-ov-motion') === 'reduced') {
+                        if (motionWas) el.setAttribute('data-ov-motion', motionWas); else el.removeAttribute('data-ov-motion');
+                    }
+                    if (liteAdded) el.classList.remove('rs-lite');
+                    motionSet = liteAdded = false;
+                },
+            },
+            {
+                on() {
+                    document.querySelectorAll('video').forEach((v) => { if (other(v) && !v.paused) { paused.add(v); try { v.pause(); } catch { /* */ } } });
+                    document.addEventListener('play', onPlay, true);
+                },
+                off() {
+                    document.removeEventListener('play', onPlay, true);
+                    paused.forEach((v) => { if (v.isConnected && v.paused) { try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch { /* */ } } });
+                    paused.clear();
+                },
+            },
+        ];
     }
 
     /* ── the telemetry sample ───────────────────────────────────────────── */
@@ -354,7 +501,7 @@
     }
 
     /** A telemetry message, ready to be sent over the signaling websocket. */
-    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '', delayMs = null, fresh = false, starting = false }) {
+    function buildTelemetry({ streamId, stats = {}, freezeCount = 0, freezeMs = 0, codec = '', decoder = '', hold = '', delayMs = null, fresh = false, starting = false, cause = '' }) {
         return {
             type: 'sfu-viewer-telemetry',
             streamId: str(streamId, 32),
@@ -373,6 +520,9 @@
                 // This transport has not shown a frame yet and is inside its first-frame grace: the server must not count
                 // it as frozen while it waits.
                 starting: !!starting,
+                // 'device': pictures arrive but this device does not draw them (no keyframe asks, no new transport), so a
+                // freeze in this sample is the device's, not ours. '' otherwise.
+                cause: cause === 'device' ? 'device' : '',
                 at: Date.now(),
             },
         };
@@ -404,6 +554,9 @@
             'background:rgba(255,255,255,.12);color:#fff;cursor:pointer}',
             '.ov-freeze-notice button:hover,.ov-freeze-notice button:focus-visible{background:rgba(255,255,255,.24);outline:none}',
             '.ov-freeze-notice button svg{width:16px;height:16px}',
+            // A device that cannot keep up (pageRoomSteps): no glass blur anywhere, no motion in chat.
+            'html[data-ov-room] *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}',
+            'html[data-ov-room] .chat-messages *{animation:none!important;transition:none!important}',
             '@keyframes ov-freeze-in{from{opacity:0;transform:translate(-50%,-6px) scale(.96)}}',
             '@keyframes ov-freeze-turn{to{transform:rotate(360deg)}}',
         ].join('');
@@ -539,6 +692,12 @@
         let presentedAt = null;   // no frame presented yet (or no requestVideoFrameCallback)
         let lastRepaintAt = 0;
         let repaints = 0;
+        // The decoder's counts over the last ten seconds (deviceCase), on screen and in front only, and the page's room.
+        let counts = [];
+        let store = null;
+        try { store = opts.roomSteps && typeof sessionStorage !== 'undefined' ? sessionStorage : null; } catch { /* */ }
+        const room = opts.roomSteps ? createRoom({ now, steps: opts.roomSteps, store, thresholds: opts.thresholds }) : null;
+        if (room && room.resume()) setTimeout(() => note(`this device had a hard time earlier in this visit: the page keeps ${room.level} step(s) of room`), 0);
 
         const note = (step) => {
             steps.push(`${new Date(now()).toISOString()} — ${step}`);
@@ -585,7 +744,8 @@
             if (ensurePlaying) {
                 try { if (ensurePlaying()) note('the browser had paused the picture: playing it again'); } catch { /* */ }
             }
-            if (presentedAt === null || !repaint) return;
+            // A device that does not draw what arrives is not helped by a re-attach or a new session.
+            if (presentedAt === null || !repaint || ladder.device) return;
             let onScreen = true;
             try { onScreen = opts.onScreen ? !!opts.onScreen() : true; } catch { onScreen = false; }
             const t = now();
@@ -649,6 +809,7 @@
                 // Nothing is presented behind another app: the stuck-picture count starts again too.
                 if (presentedAt !== null) presentedAt = now();
                 lastRepaintAt = 0;
+                counts = [];   // a hidden page decodes nothing: those ten seconds say nothing about the device
             }
             polling = true;
             const gen = generation;
@@ -700,6 +861,7 @@
                 // the picture is behind the source. It stays telemetry (delayMs/onStage); only a real live-edge measure
                 // may restart the transport.
                 if (behind > 0 && opts.onStage) opts.onStage('buffer-delay', { action: 'telemetry', delayMs: behind });
+                judgeDevice(sample);
                 const step = ladder.tick();
                 if (step.action === 'none' && !held) checkPicture();
                 if (step.action === 'keyframe') {
@@ -728,6 +890,34 @@
             }
         };
 
+        /** Nothing arrives, or it arrives and is not drawn (deviceCase)? Only the second makes room, and stops the ladder. */
+        const judgeDevice = (sample) => {
+            let onScreen = true;
+            try { onScreen = opts.onScreen ? !!opts.onScreen() : true; } catch { onScreen = false; }
+            if (!onScreen || held || !ladder.hasFrame) { counts = []; return; }
+            const t = now();
+            counts.push({ at: t, framesReceived: sample.framesReceived, framesDecoded: sample.framesDecoded, framesDropped: sample.framesDropped, packetsLost: sample.packetsLost });
+            while (counts.length > 2 && t - counts[1].at >= ladder.thresholds.deviceWindowMs) counts.shift();
+            const verdict = deviceCase(counts, { thresholds: opts.thresholds });
+            if (verdict === 'device' && !ladder.device) {
+                ladder.setDevice(true);
+                hideFreezeNotice();
+                note('pictures arrive but this device does not draw a third of them: no keyframe asks, the page makes room');
+            } else if ((verdict === 'ok' || verdict === 'network') && ladder.device) {
+                ladder.setDevice(false);
+                note(verdict === 'ok' ? 'the device keeps up again' : 'pictures stopped arriving or were lost: recovering as usual');
+            }
+            if (!room || (verdict !== 'device' && verdict !== 'ok')) return;
+            const did = room.update(verdict === 'device');
+            if (did === 'step') {
+                note(`made room on the page: step ${room.level} of ${room.steps}`);
+                counts = [];   // the next verdict is about the page as it is now
+            } else if (did === 'undo') {
+                note('the device kept up for five minutes: the page is as it was');
+            }
+            if ((did === 'step' || did === 'undo') && opts.onStage) opts.onStage('device', { action: did, level: room.level });
+        };
+
         const sendTelemetry = () => {
             if (!opts.send) return;
             const t = buildTelemetry({
@@ -741,6 +931,7 @@
                 delayMs: lastDelayMs,
                 fresh: ladder.lastFreezeFresh,
                 starting: ladder.starting,
+                cause: ladder.device && !held ? 'device' : '',
             });
             try { opts.send(t); } catch { /* the socket is gone; the ladder still runs */ }
         };
@@ -814,6 +1005,7 @@
                 presentedAt = null;
                 lastRepaintAt = 0;
                 repaints = 0;
+                counts = [];   // the device's verdict stays: a fresh transport does not make it faster
                 note('a fresh transport takes over: its first frame gets the usual grace');
                 return true;
             },
@@ -837,9 +1029,12 @@
                 stopped = true;
                 if (timer) { clearInterval(timer); timer = null; }
                 hideFreezeNotice();
+                if (room) room.release();
             },
             /** One poll by hand (the test drives it, and a page that comes back to the front polls at once). */
             poll,
+            /** The page's room for a device that cannot keep up (null when the player gave no steps). */
+            get room() { return room; },
             /** True while the page is hidden and the ladder waits (12-10). */
             get away() { return away; },
             report() {
@@ -885,6 +1080,9 @@
         thresholds: T,
         createLadder,
         createMonitor,
+        deviceCase,
+        createRoom,
+        pageRoomSteps,
         readStats,
         bufferMs,
         delayMs,

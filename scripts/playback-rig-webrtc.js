@@ -18,6 +18,8 @@
  *   freeze      hidden, frozen 20 s, shown              quality       the camera goes 4:3, then 16:9 again
  *   pip         picture in picture and back             fullscreen    the row's full screen, the row in it, and back
  *   volume      mute, unmute, 30 % on the slider, kept after a reload
+ *   weak        (asked by name) chat busy, pictures drawn a second at full speed, then at 6x CPU slowdown before and after
+ *               the page made room, and how many keyframe asks, new transports and new sessions the player made meanwhile
  *
  * OV_RIG_LOG=1 adds the page's last 40 player lines to each JSON line (and, in a freeze, when the rig woke and showed it).
  * OV_RIG_PAGE=embed opens the player other sites embed (/embed/rigcam), popout the popout (/@rigcam/popout), instead of
@@ -63,6 +65,7 @@ if (process.env.OV_RIG_NS !== '1') {   // outside: one namespace per switch sett
         quality: (o) => `${s(o.down)}, ${s(o.back)}${o.downRow && o.backRow ? '' : ', row lost'}`,
         pip: (o) => (o.inPip && o.whilePip.moving && o.back.s >= 0 && o.rowBack ? 'plays, back' : 'NO'),
         fullscreen: (o) => (o.full && o.whileFull.moving && o.muteInFull && o.back.s >= 0 ? `plays, row in it, back` : 'NO'),
+        weak: (o) => `${o.keeps}/s; 6x: ${o.before}/s, then ${o.after}/s, room ${o.room ? 'made' : 'none'}, ${o.recoveries} recoveries${o.chat ? '' : ', no chat'}`,
         volume: (o) => (o.muted.muted && !o.unmuted.muted && o.at30.vol === 0.3 && o.kept.vol === 0.3 && o.kept.moving ? 'muted, unmuted, 30 %, kept' : 'NO'),
     };
     said.muted = said.sound;
@@ -128,6 +131,8 @@ async function tab(br) {
     p.id = id; p.errors = [];
     p.log = [];
     p.on((ev) => { if (process.env.OV_RIG_LOG && ev.method === 'Runtime.consoleAPICalled') { const t = (ev.params.args || []).map((a) => a.value).join(' '); if (/^\[(Player|PlaybackLife|ViewerHealth)/.test(t)) p.log.push(`${Date.now() % 100000} ${t.slice(0, 160)}`); } });
+    p.recoveries = 0;   // keyframe asks, new transports and new sessions, as the player says them
+    p.on((ev) => { if (ev.method === 'Runtime.consoleAPICalled' && /asking for a keyframe|restarting the receive transport|rebuilding the viewer session/.test((ev.params.args || []).map((a) => a.value).join(' '))) p.recoveries++; });
     p.on((ev) => { if (ev.method === 'Runtime.exceptionThrown') p.errors.push(String((ev.params.exceptionDetails.exception || {}).description || ev.params.exceptionDetails.text).slice(0, 200)); });
     await p.send('Runtime.enable'); await p.send('Page.enable'); await p.send('Network.enable');
     return p;
@@ -159,6 +164,14 @@ const PROBE = `(async () => {
     return { moving: decoded >= 6 && (document.visibilityState !== 'visible' || shown >= 6), decoded, shown, muted: v.muted, vol: Math.round(v.volume * 100) / 100,
         w: v.videoWidth, h: v.videoHeight, row: document.getElementById('video-container').classList.contains('ov-shared-row') ? 'shared' : 'own' };
 })()`;
+// Pictures that reach the screen a second, over ms.
+const DRAWN = (ms) => `(async () => { const v = document.getElementById('video-element'); if (!v) return null; let n = 0, on = true;
+    const tick = () => { if (on) { n++; v.requestVideoFrameCallback(tick); } }; v.requestVideoFrameCallback(tick);
+    await new Promise((r) => setTimeout(r, ${ms})); on = false; return Math.round(n / ${ms / 10000}) / 10; })()`;
+// A busy chat: ten new lines a second, each with its entrance (the rig runs no OpenVibe.Chat).
+const CHAT_BUSY = `(() => { const box = document.querySelector('.chat-messages'); if (!box) return false; let i = 0;
+    setInterval(() => { const d = document.createElement('div'); d.className = 'chat-msg chat-msg-new'; d.textContent = 'anon: line ' + (++i);
+        box.appendChild(d); if (box.children.length > 200) box.firstElementChild.remove(); box.scrollTop = box.scrollHeight; }, 100); return true; })()`;
 const untilMoving = async (p, ms, ok = (q) => q.moving) => {
     const t0 = Date.now();
     while (Date.now() - t0 < ms) { const q = await evalIn(p, PROBE); if (q && ok(q)) return { s: Math.round((Date.now() - t0) / 100) / 10, p: q }; }
@@ -238,6 +251,17 @@ async function scenario(br, pub, scn, pubPort) {
         await evalIn(p, 'document.exitFullscreen().then(() => "ok", (e) => e.message)', true);
         await wait(1000);
         out.back = await untilMoving(p, 10000);
+    } else if (scn === 'weak') {
+        out.chat = await evalIn(p, CHAT_BUSY);
+        out.keeps = await evalIn(p, DRAWN(10000));
+        await p.send('Emulation.setCPUThrottlingRate', { rate: 6 });
+        const r0 = p.recoveries;
+        out.before = await evalIn(p, DRAWN(10000));   // the page as it was, while the player tells the two apart
+        await wait(30000);                             // the room's steps, ten seconds each
+        out.room = await evalIn(p, 'document.documentElement.hasAttribute("data-ov-room")');
+        out.after = await evalIn(p, DRAWN(10000));
+        out.recoveries = p.recoveries - r0;
+        await p.send('Emulation.setCPUThrottlingRate', { rate: 1 });
     } else if (scn === 'volume') {
         await press(p, SEL.mute);
         await wait(500);

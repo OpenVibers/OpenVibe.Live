@@ -322,6 +322,24 @@ against a fake signaling server:
 The rig's freeze row (`OV_RIG_PAGE=embed node scripts/playback-rig-webrtc.js off freeze 2`, the page as before) was not
 run for this change: this PC's mediasoup has no worker binary.
 
+### A weak device: the page makes room (2026-12-30)
+
+One viewer froze again and again for over an hour while everything arrived (`packetsLost=0 framesReceived=11254
+framesDecoded=5235 framesDropped=2214`, Chrome 159): the device could not keep up, and the keyframe asks and new
+transports the player made could not help. The player's watch (`public/js/ov-viewer-health.js`, `deviceCase`) now
+tells the two apart from the decoder's counts over ten seconds: more than a third of the pictures dropped or not
+decoded, with nothing lost, is the device. Then the player asks for no keyframe and no new transport, its reports say
+`cause=device`, and the server logs it so but does not count it as one of ours (`live_viewer_freezes_total{hold="device"}`).
+The page makes room instead, one step every ten seconds that the one before did not help: Calm and lite on this page
+only (the person's Motion setting stays as it is) with no glass blur and no motion in chat, then the other muted videos
+on the page pause. How far it went is kept for this visit (sessionStorage `ov_room`) and given back after five minutes
+of a device that keeps up. A device that keeps up sees nothing change. No viewer stream has a smaller picture yet, so
+there is no third step.
+
+The rig's row for it is `node scripts/playback-rig-webrtc.js off weak 1` (chat busy, drawn pictures a second at full
+speed and at 6x CPU slowdown, before and after the room). It was not run for this change: this PC's mediasoup has no
+worker binary.
+
 ### What #2148's readers found
 
 - **An empty timeline was kept:** a rewind that went away and came back the same to the second drew no shared bar

@@ -1,0 +1,315 @@
+'use strict';
+/**
+ * A stream on a weak device (12-30): "nothing arrives" and "it arrives but is not drawn" are told apart.
+ *
+ * Production, 2026-12-30: one viewer of an OBS stream (H264, about 3 Mbit/s, 30 a second) froze again and again for more
+ * than an hour although everything arrived: packetsLost=0 framesReceived=11254 framesDecoded=5235 framesDropped=2214
+ * rttMs=60. The player asked for keyframes and fresh transports, which cannot help a device that cannot keep up.
+ *
+ *   A. deviceCase, with invented numbers (the ones above among them).
+ *   B. The monitor: a device that does not draw asks for no keyframe and no transport, and says cause=device; a network
+ *      that loses packets still gets today's cure; a device that keeps up sees nothing change.
+ *   C. The room: one step at a time, ten seconds apart, kept for this visit, given back after five well minutes.
+ *   D. The page's steps: Calm and lite on this page only (the person's setting stays), other muted videos pause.
+ *   E. The server: a device freeze is named (cause=device) and not counted as ours.
+ *
+ *   node test/viewer-device-room.test.js
+ */
+
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+// ── a page just big enough for the steps ─────────────────────────────────────────────────────────
+function fakeElement(tag) {
+    const attrs = new Map(), classes = new Set();
+    return {
+        tagName: String(tag || '').toUpperCase(), children: [],
+        getAttribute: (n) => (attrs.has(n) ? attrs.get(n) : null),
+        setAttribute: (n, v) => attrs.set(n, String(v)),
+        removeAttribute: (n) => attrs.delete(n),
+        hasAttribute: (n) => attrs.has(n),
+        classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) },
+        appendChild(c) { this.children.push(c); return c; },
+    };
+}
+function fakeVideo({ muted = true, paused = false } = {}) {
+    const v = fakeElement('video');
+    Object.assign(v, { muted, paused, isConnected: true, plays: 0, pauses: 0 });
+    v.pause = () => { v.paused = true; v.pauses++; };
+    v.play = () => { v.paused = false; v.plays++; return Promise.resolve(); };
+    return v;
+}
+const page = { videos: [], listeners: [] };
+const document = {
+    documentElement: fakeElement('html'),
+    head: fakeElement('head'),
+    visibilityState: 'visible',
+    createElement: fakeElement,
+    querySelectorAll: (sel) => (sel === 'video' ? page.videos.slice() : []),
+    addEventListener: (type, fn) => page.listeners.push({ type, fn }),
+    removeEventListener: (type, fn) => { page.listeners = page.listeners.filter((l) => l.type !== type || l.fn !== fn); },
+};
+function fakeStore() {
+    const m = new Map();
+    return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), map: m };
+}
+
+const src = fs.readFileSync(path.join(__dirname, '../public/js/ov-viewer-health.js'), 'utf8');
+const sandbox = {
+    window: {}, document, sessionStorage: fakeStore(), console,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    Date, Math, JSON, Object, Array, String, Number, isFinite, parseInt, Promise, Map, Set,
+};
+sandbox.window.window = sandbox.window;
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox, { filename: 'ov-viewer-health.js' });
+const VH = sandbox.window.OVViewerHealth;
+
+let failures = 0;
+async function check(name, fn) {
+    try { await fn(); console.log('  ✓', name); }
+    catch (e) { failures++; console.log('  ✗', name, '\n     ', e && e.stack ? e.stack.split('\n').slice(0, 3).join('\n      ') : e); }
+}
+const at = (t, framesReceived, framesDecoded, framesDropped, packetsLost) => ({ at: t, framesReceived, framesDecoded, framesDropped, packetsLost });
+
+(async () => {
+    // ── A ──
+    await check('A1 the production numbers: everything arrives, most is not drawn → the device', () => {
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 11254, 5235, 2214, 0)]), 'device');
+    });
+    await check('A2 ten seconds at its rate: 300 arrive, 140 decoded, 59 dropped, none lost → the device', () => {
+        assert.equal(VH.deviceCase([at(0, 9000, 4200, 1770, 0), at(5000, 9150, 4270, 1800, 0), at(10000, 9300, 4340, 1829, 0)]), 'device');
+    });
+    await check('A3 a device that keeps up: 300 arrive, 299 decoded, 2 dropped → ok', () => {
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 299, 2, 0)]), 'ok');
+    });
+    await check('A4 exactly a third not drawn is not above a third → ok', () => {
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 200, 0, 0)]), 'ok');
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 300, 100, 0)]), 'ok');
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 300, 101, 0)]), 'device', 'decoded but dropped counts too');
+    });
+    await check('A5 the same undrawn share with a packet lost is the network (today\'s cure)', () => {
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 140, 59, 1)]), 'network');
+    });
+    await check('A6 nothing arrives → the network', () => {
+        assert.equal(VH.deviceCase([at(0, 500, 480, 0, 0), at(10000, 500, 480, 0, 0)]), 'network');
+    });
+    await check('A7 under ten seconds, no counts, or nothing decoded at all → not enough to say', () => {
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(9000, 300, 100, 50, 0)]), '');
+        assert.equal(VH.deviceCase([]), '');
+        assert.equal(VH.deviceCase([at(0, null, 0, 0, 0), at(10000, null, 100, 0, 0)]), '', 'a browser without framesReceived');
+        assert.equal(VH.deviceCase([at(0, 0, 0, 0, 0), at(10000, 300, 0, 0, 0)]), '', 'a decoder that cannot decode this stream is not a slow one');
+    });
+
+    // ── B: the monitor, one poll a second ──
+    // received: 30 a second. decoded: what the device draws each second (an array, one per second, repeating).
+    const rig = ({ drawn, dropped = 0, lost = 0, store = fakeStore(), steps } = {}) => {
+        const r = { t: 0, received: 0, decoded: 0, dropped: 0, lost: 0, packets: 0, sent: [], restarts: 0, rebuilds: 0, repaints: 0, stages: [], n: 0 };
+        const made = steps || [0, 1].map((i) => ({ on: () => r.stages.push(`on${i}`), off: () => r.stages.push(`off${i}`) }));
+        sandbox.sessionStorage = store;
+        r.store = store;
+        r.mon = VH.createMonitor({
+            now: () => r.t,
+            isHidden: () => false,
+            onScreen: () => true,
+            getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: r.packets,
+                framesReceived: r.received, framesDecoded: r.decoded, framesDropped: r.dropped, packetsLost: r.lost }]]) }),
+            send: (m) => r.sent.push(m),
+            restartTransport: () => { r.restarts++; },
+            rebuild: () => { r.rebuilds++; },
+            repaint: () => { r.repaints++; },
+            roomSteps: made,
+        });
+        r.second = async () => {
+            r.t += 1000; r.packets += 300; r.received += 30; r.dropped += dropped; r.lost += lost;
+            r.decoded += drawn[r.n++ % drawn.length];
+            await r.mon.poll();
+        };
+        r.run = async (s) => { for (let i = 0; i < s; i++) await r.second(); };
+        r.asks = () => r.sent.filter((m) => m.type === 'sfu-viewer-keyframe').length;
+        r.telemetry = () => r.sent.filter((m) => m.type === 'sfu-viewer-telemetry');
+        return r;
+    };
+    // A device that draws in bursts: 4 seconds at 30, then 3 seconds of nothing (a still picture), and drops 6 a second.
+    const weak = [30, 30, 30, 30, 0, 0, 0];
+    await check('B1 a weak device: no keyframe ask, no new transport, no new session; telemetry says cause=device', async () => {
+        const r = rig({ drawn: weak, dropped: 6 });
+        await r.run(11);
+        assert.equal(r.mon.ladder.device, true, 'after ten seconds of counts the monitor knows it is the device');
+        const before = { asks: r.asks(), restarts: r.restarts };   // the first ten seconds are judged as today
+        await r.run(60);
+        assert.equal(r.mon.ladder.device, true);
+        assert.equal(r.asks(), before.asks, 'no keyframe ask from then on');
+        assert.equal(r.restarts, before.restarts, 'no new transport');
+        assert.equal(r.rebuilds + r.repaints, 0, 'no new session, no re-attach');
+        assert.ok(r.mon.ladder.freezeCount > 0, 'a still picture is still a freeze, counted');
+        const last = r.telemetry().pop();
+        assert.equal(last.data.cause, 'device');
+    });
+    await check('B1b the verdict belongs to the device: a fresh transport does not start the asks again', async () => {
+        const r = rig({ drawn: weak, dropped: 6 });
+        await r.run(11);
+        assert.equal(r.mon.ladder.device, true);
+        r.mon.retarget({ codec: 'video/H264' });
+        r.received = r.decoded = r.dropped = r.packets = 0;   // the new receiver counts from zero
+        const asks = r.asks();
+        await r.run(40);
+        assert.equal(r.mon.ladder.device, true);
+        assert.equal(r.asks(), asks, 'no keyframe ask on the new transport either');
+        assert.equal(r.restarts, 0);
+    });
+    await check('B2 the same stalls with packets lost: today\'s cure, keyframes first', async () => {
+        const r = rig({ drawn: weak, dropped: 6, lost: 3 });
+        await r.run(30);
+        assert.equal(r.mon.ladder.device, false);
+        assert.ok(r.asks() > 0, 'a lossy network still gets its keyframe asks');
+        assert.equal(r.mon.room.level, 0, 'and the page is left alone');
+        assert.ok(r.telemetry().every((m) => m.data.cause === ''), 'no cause=device');
+    });
+    await check('B3 a device that keeps up: nothing changes', async () => {
+        const r = rig({ drawn: [30], dropped: 0 });
+        await r.run(120);
+        assert.equal(r.mon.ladder.device, false);
+        assert.equal(r.mon.room.level, 0);
+        assert.deepEqual(r.stages, []);
+        assert.equal(r.asks() + r.restarts + r.rebuilds, 0);
+        assert.equal(r.store.getItem('ov_room'), null, 'nothing kept for the visit');
+        assert.ok(r.telemetry().every((m) => m.data.cause === ''));
+    });
+
+    // ── C: the room ──
+    await check('C1 one step at a time: the page first, the other videos ten seconds later if it did not help', async () => {
+        const r = rig({ drawn: weak, dropped: 6 });
+        await r.run(10);
+        assert.deepEqual(r.stages, [], 'under ten seconds of counts: nothing yet');
+        await r.run(1);
+        assert.deepEqual(r.stages, ['on0'], 'the page\'s own work first');
+        await r.run(9);
+        assert.deepEqual(r.stages, ['on0'], 'the step gets its ten seconds');
+        await r.run(2);
+        assert.deepEqual(r.stages, ['on0', 'on1'], 'it did not help: the other videos');
+        await r.run(40);
+        assert.deepEqual(r.stages, ['on0', 'on1'], 'no more steps than there are');
+        assert.equal(r.store.getItem('ov_room'), '2', 'kept for this visit');
+    });
+    await check('C2 a step that helps is the last one; five well minutes give the page back', async () => {
+        const r = rig({ drawn: weak, dropped: 6 });
+        await r.run(11);
+        assert.deepEqual(r.stages, ['on0']);
+        // Calm helped: the same viewer now draws everything.
+        r.second = async () => { r.t += 1000; r.packets += 300; r.received += 30; r.decoded += 30; await r.mon.poll(); };
+        await r.run(60);
+        assert.equal(r.mon.ladder.device, false, 'the device keeps up again');
+        assert.deepEqual(r.stages, ['on0'], 'no second step');
+        await r.run(250);
+        assert.deepEqual(r.stages, ['on0'], 'not yet five minutes');
+        await r.run(10);
+        assert.deepEqual(r.stages, ['on0', 'off0'], 'five well minutes: given back');
+        assert.equal(r.store.getItem('ov_room'), null, 'and forgotten');
+    });
+    await check('C3 the next stream in this visit starts with the room kept; leaving the stream gives the page back', async () => {
+        const store = fakeStore();
+        store.setItem('ov_room', '2');
+        const r = rig({ drawn: [30], store });
+        assert.deepEqual(r.stages, ['on0', 'on1'], 'both steps at once');
+        r.mon.stop();
+        assert.deepEqual(r.stages, ['on0', 'on1', 'off1', 'off0'], 'left: the page is as it was');
+        assert.equal(store.getItem('ov_room'), '2', 'still kept for this visit');
+    });
+    await check('C4 a hidden page says nothing about the device', async () => {
+        const r = rig({ drawn: weak, dropped: 6 });
+        let hidden = false;
+        r.mon = VH.createMonitor({ now: () => r.t, isHidden: () => hidden, onScreen: () => true, send: (m) => r.sent.push(m),
+            getReceiver: () => ({ getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: r.packets,
+                framesReceived: r.received, framesDecoded: r.decoded, framesDropped: r.dropped, packetsLost: 0 }]]) }),
+            roomSteps: [{ on: () => r.stages.push('on0'), off: () => {} }] });
+        r.second = async () => { r.t += 1000; r.packets += 300; r.received += 30; r.decoded += hidden ? 0 : 30; await r.mon.poll(); };
+        await r.run(3);
+        hidden = true; await r.run(20);
+        hidden = false; await r.run(5);
+        assert.equal(r.mon.ladder.device, false);
+        assert.deepEqual(r.stages, []);
+    });
+
+    // ── D: the page's steps ──
+    await check('D1 the page\'s own work: Calm and lite on this page, the person\'s setting untouched, given back as it was', () => {
+        const html = document.documentElement;
+        const steps = VH.pageRoomSteps(() => null);
+        steps[0].on();
+        assert.equal(html.getAttribute('data-ov-motion'), 'reduced', 'Calm');
+        assert.ok(html.classList.contains('rs-lite'), 'lite');
+        assert.ok(html.hasAttribute('data-ov-room'));
+        assert.ok(document.head.children.some((s) => /html\[data-ov-room\] \*\{[^}]*backdrop-filter:none/.test(s.textContent || '')), 'no glass blur');
+        assert.ok(document.head.children.some((s) => /html\[data-ov-room\] \.chat-messages \*\{animation:none/.test(s.textContent || '')), 'no motion in chat');
+        steps[0].off();
+        assert.equal(html.getAttribute('data-ov-motion'), null, 'Auto again (no attribute)');
+        assert.equal(html.classList.contains('rs-lite'), false);
+        assert.equal(html.hasAttribute('data-ov-room'), false);
+        assert.equal(sandbox.sessionStorage.getItem('ov_display'), null, 'no setting written');
+        html.setAttribute('data-ov-motion', 'off');
+        steps[0].on();
+        assert.equal(html.getAttribute('data-ov-motion'), 'off', 'a person who chose Off keeps Off');
+        steps[0].off();
+        assert.equal(html.getAttribute('data-ov-motion'), 'off');
+        html.setAttribute('data-ov-motion', 'full');
+        steps[0].on(); steps[0].off();
+        assert.equal(html.getAttribute('data-ov-motion'), 'full', 'Full comes back as Full');
+        html.removeAttribute('data-ov-motion');
+    });
+    await check('D2 other videos: playing muted previews pause and come back; the stream and a video with sound stay', async () => {
+        const stream = fakeVideo({ muted: false }), preview = fakeVideo(), idle = fakeVideo({ paused: true }), withSound = fakeVideo({ muted: false });
+        page.videos = [stream, preview, idle, withSound];
+        const steps = VH.pageRoomSteps(() => stream);
+        steps[1].on();
+        assert.equal(stream.paused, false, 'the stream plays on');
+        assert.equal(preview.paused, true, 'the preview pauses');
+        assert.equal(withSound.paused, false, 'a video with sound is not a preview');
+        const late = fakeVideo();
+        page.videos.push(late);
+        page.listeners.filter((l) => l.type === 'play').forEach((l) => l.fn({ target: late }));
+        assert.equal(late.paused, true, 'a preview that starts while it lasts pauses too');
+        steps[1].off();
+        assert.equal(preview.paused, false, 'given back');
+        assert.equal(late.paused, false);
+        assert.equal(idle.plays, 0, 'one that was not playing is not started');
+        assert.equal(page.listeners.filter((l) => l.type === 'play').length, 0);
+        page.videos = [];
+    });
+
+    // ── E: the server ──
+    const viewerHealth = require('../server/streaming/viewer-health');
+    await check('E1 the server names a device freeze (cause=device) and does not count it as ours', () => {
+        viewerHealth.reset();
+        const tracker = new viewerHealth.ViewerTracker();
+        const seen = tracker.observe({ framesDecoded: 5235, framesReceived: 11254, framesDropped: 2214, packetsLost: 0, rttMs: 60, freezeCount: 1, cause: 'device' }, 1000);
+        assert.equal(seen.freeze, true);
+        assert.equal(seen.cause, 'device');
+        viewerHealth.noteFreeze({ streamId: 4700, codec: 'video/H264', cause: seen.cause });
+        assert.equal(viewerHealth.streamFreezes(4700), 0, 'not ours');
+        viewerHealth.noteFreeze({ streamId: 4700, codec: 'video/H264' });
+        assert.equal(viewerHealth.streamFreezes(4700), 1, 'a freeze of ours still counts');
+        assert.equal(viewerHealth.normalize({ cause: 'anything' }).cause, '', 'the browser names only the one cause');
+        viewerHealth.reset();
+    });
+    await check('E2 the freeze line says cause=device', () => {
+        const broadcastServer = require('../server/streaming/broadcast-server');
+        const logged = [];
+        const realLog = console.log;
+        console.log = (...a) => logged.push(a.join(' '));
+        try {
+            const ws = { readyState: 1, bufferedAmount: 0, send: () => {} };
+            broadcastServer._handleSfuViewerTelemetry(ws, { role: 'viewer', peerId: 'peer-weak', streamId: 4701 },
+                { data: { framesDecoded: 5235, framesReceived: 11254, framesDropped: 2214, packetsLost: 0, freezeCount: 1, cause: 'device', codec: 'video/H264' } }, 1000);
+        } finally { console.log = realLog; }
+        const line = logged.find((l) => l.includes('froze on stream 4701'));
+        assert.ok(line && line.includes('cause=device'), line);
+        assert.equal(viewerHealth.streamFreezes(4701), 0);
+        viewerHealth.reset();
+    });
+
+    if (failures) { console.log(`\n${failures} failed`); process.exit(1); }
+    console.log('\nviewer-device-room: all passed');
+    process.exit(0);
+})();

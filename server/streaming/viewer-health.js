@@ -114,6 +114,9 @@ function normalize(sample) {
         fresh: s.fresh === true,
         // The player's transport has not shown a frame yet and is inside its first-frame grace.
         starting: s.starting === true,
+        // 'device': the pictures arrived but the viewer's device did not draw them (more than a third dropped or not
+        // decoded over ten seconds, nothing lost), so the player asked for no keyframe and no transport.
+        cause: s.cause === 'device' ? 'device' : '',
     };
 }
 
@@ -137,7 +140,7 @@ class ViewerTracker {
      */
     observe(sample, now = Date.now()) {
         const s = normalize(sample);
-        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, fresh: false, bufferMs: bufferMs(s), delayMs: s.delayMs };
+        const out = { freeze: false, first: false, reason: '', detail: '', codec: s.codec, decoder: s.decoder, hold: s.hold, cause: s.cause, fresh: false, bufferMs: bufferMs(s), delayMs: s.delayMs };
         const prev = this.last;
         this.last = { ...s, at: now };
         // What tells a decoder waiting for a keyframe (no keyframe decoded) from one that cannot keep up (keyframes
@@ -190,14 +193,17 @@ class ViewerTracker {
     }
 }
 
-/** Count a freeze for a stream (and for the metric). */
-function noteFreeze({ streamId, peerId, codec, reason, detail, decoder, hold, fresh = false }) {
+/**
+ * Count a freeze for a stream (and for the metric). A freeze of a device that could not draw what arrived
+ * (cause 'device') is not ours: it is kept apart (byHold.device, the metric's hold="device") and not in the total.
+ */
+function noteFreeze({ streamId, peerId, codec, reason, detail, decoder, hold, cause = '', fresh = false }) {
     const key = String(streamId || 'unknown');
     const c = String(codec || 'unknown').slice(0, 32) || 'unknown';
-    const h = String(hold || '').slice(0, 32);
+    const h = cause === 'device' ? 'device' : String(hold || '').slice(0, 32);
     let s = streams.get(key);
     if (!s) { s = { total: 0, byCodec: {}, byHold: {}, recent: [] }; streams.set(key, s); }
-    s.total++;
+    if (h !== 'device') s.total++;
     s.byCodec[c] = (s.byCodec[c] || 0) + 1;
     s.byHold[h || 'none'] = (s.byHold[h || 'none'] || 0) + 1;
     s.recent.push({ at: Date.now(), peerId: String(peerId || ''), codec: c, decoder: String(decoder || ''), hold: h, fresh: !!fresh, reason: String(reason || ''), detail: String(detail || '') });
