@@ -4883,6 +4883,7 @@ function _deployCss() {
 .chat-deploy-reload{flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px 0 9px;border:0;border-radius:999px;background:var(--accent-strong, var(--accent, #3472d8));color:var(--on-accent-strong, var(--on-accent,#fff));font:700 .74rem/1 inherit;cursor:pointer;transition:filter .15s,transform .15s}
 .chat-deploy-reload i{font-size:.8rem;transition:transform .45s var(--ov-ease-out,ease)}.chat-deploy-reload:hover i{transform:rotate(calc(180deg * var(--ov-move,1)))}.chat-deploy-reload:active{transform:scale(.96)}
 @media (pointer:coarse){.chat-deploy-reload{height:36px}}
+.chat-deploy-short .chat-deploy-h{cursor:default}.chat-deploy-short .chat-deploy-h::after{display:none}.chat-deploy-short .chat-deploy-reload{min-height:44px;min-width:44px}
 .chat-deploy-d{margin:6px 0 0;font-size:.8rem;line-height:1.35;color:var(--text-secondary,#a8b3c4);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.chat-deploy.is-open .chat-deploy-d,.chat-deploy:not(.is-collapsed) .chat-deploy-d{-webkit-line-clamp:unset}
 .chat-deploy-f a:focus-visible,.chat-deploy-more:focus-visible,.chat-deploy-reload:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:2px;border-radius:6px}
 @container (max-width:300px){.chat-deploy li{grid-template-columns:minmax(0,1fr)}.chat-deploy li a{display:none}.chat-deploy-a{margin-left:0;width:100%;justify-content:space-between}}`;
@@ -4902,15 +4903,19 @@ function renderDeployCard(data, opts = {}) {
     // Raw event subjects remain in the full patch notes. Only visitor news belongs on the card.
     // If the helper has not loaded, do not fall back to showing internal prose.
     const commits = _deployVisible(data.commits);
-    if (!commits.length) { if (el) el.remove(); return; }
+
     // A redraw (Live named workshop-only commits) changes what the card lists, nothing else: it stays where it is,
     // is not announced again, and keeps the Reload button a live update gave it.
     const redraw = !!opts.redraw;
     const live = redraw ? !!(el && el._ovLive) : !!opts.live;
+    // Chat already filtered the whole event. Only that literal empty live payload gets the short notice.
+    const shortOnly = live && Array.isArray(data.commits) && !data.commits.length && Array.isArray(data.fresh) && data.fresh.length > 0 && typeof OpenVibeDeployNews !== 'undefined';
+    if (!commits.length && !shortOnly) { if (el) el.remove(); return; }
+    if (shortOnly && el && el._ovLive && !redraw && el._ovDeploy?.updated_at === data.updated_at && el.classList.contains('chat-deploy-short')) return el;
     const fresh = new Set(data.fresh || []);
     // An old Chat consumer can fold a workshop-only release into an existing visible card.
     // Do not move or re-announce that card when no fresh commit is visitor news.
-    if (live && !redraw && fresh.size && !commits.some(c => fresh.has(c.hash))) return;
+    if (live && !redraw && !shortOnly && fresh.size && !commits.some(c => fresh.has(c.hash))) return;
     const first = _parseMsgTime(data.first_at) || new Date(), last = _parseMsgTime(data.updated_at) || first;
     const SHOW = 3;
     const wasOpen = el && el.classList.contains('is-open');
@@ -4918,6 +4923,7 @@ function renderDeployCard(data, opts = {}) {
     const wasExpanded = !el || !el.classList.contains('is-collapsed');
     if (!el) { el = document.createElement('div'); el.className = 'chat-msg system chat-deploy'; if (id) el.dataset.deployId = id.replace(/[^\w-]/g, ''); }
     el._ovLive = live;
+    el.classList.toggle('chat-deploy-short', shortOnly);
     el._ovDeploy = data;   // redrawn from this when Live names a commit as workshop-only (_deployRedraw)
     const range = first.getTime() === last.getTime() || Math.abs(last - first) < 60000 ? _deployTime(last) : _deployTime(first, first.toDateString() !== last.toDateString()) + ' – ' + _deployTime(last, first.toDateString() !== last.toDateString());
     const deploys = Number(data.deploys) || 1;
@@ -4932,8 +4938,9 @@ function renderDeployCard(data, opts = {}) {
     }
     const make = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
     const top = make('div', 'chat-deploy-top');
-    const toggle = make('button', 'chat-deploy-h'); toggle.type = 'button'; toggle.setAttribute('aria-expanded', String(!!wasExpanded));
-    const title = commits.length + ' update' + (commits.length === 1 ? '' : 's') + ' shipped';
+    const toggle = make(shortOnly ? 'div' : 'button', 'chat-deploy-h');
+    if (!shortOnly) { toggle.type = 'button'; toggle.setAttribute('aria-expanded', String(!!wasExpanded)); }
+    const title = shortOnly ? 'Updates shipped' : commits.length + ' update' + (commits.length === 1 ? '' : 's') + ' shipped';
     const clock = make('span', 'chat-deploy-t', range + (deploys > 1 ? ' · ' + deploys + ' deploys' : '')); clock.title = last.toLocaleString();
     toggle.append(make('b', '', '🚀 ' + title), clock); top.append(toggle);
     if (reloadable) { const reload = _chatActionBtn('chat-deploy-reload','fa-rotate-right','Reload'); reload.append(make('span','','Reload')); top.append(reload); }
@@ -4948,15 +4955,16 @@ function renderDeployCard(data, opts = {}) {
     const foot = make('div','chat-deploy-f');
     if (rest > 0) { const more=make('button','chat-deploy-more',wasOpen?'Show fewer':'and '+rest+' more'); more.type='button'; more.setAttribute('aria-expanded',String(!!wasOpen)); foot.append(more); }
     const links=make('span','chat-deploy-a'); const notes=make('a','','Patch notes'); notes.href='/updates'; notes.target='_blank'; notes.rel='noopener'; links.append(notes); foot.append(links);
-    el.replaceChildren(top,desc,list,foot);
+    if (shortOnly) el.replaceChildren(top);
+    else el.replaceChildren(top,desc,list,foot);
     _chatRowReply(el,_chatEventReply('chat', data.id, title, '/updates', '🚀'));
     for (const alias of data.ids || []) _chatReplyAlias(el,_chatEventReply('chat', alias, title, '/updates','🚀'));
     if (id) el.dataset.msgId = id;
-    _deploySummary(el, commits);
+    if (!shortOnly) _deploySummary(el, commits);
     if (wasOpen) el.classList.add('is-open');
-    el.classList.toggle('is-collapsed', !wasExpanded);
+    el.classList.toggle('is-collapsed', !shortOnly && !wasExpanded);
     const head = el.querySelector('.chat-deploy-h');
-    head.addEventListener('click', () => { const open = el.classList.toggle('is-collapsed') === false; head.setAttribute('aria-expanded', String(open)); });
+    if (!shortOnly) head.addEventListener('click', () => { const open = el.classList.toggle('is-collapsed') === false; head.setAttribute('aria-expanded', String(open)); });
     const more = el.querySelector('.chat-deploy-more');
     if (more) more.addEventListener('click', () => { const open = el.classList.toggle('is-open'); more.textContent = open ? 'Show fewer' : 'and ' + rest + ' more'; more.setAttribute('aria-expanded', String(open)); });
     const reload = el.querySelector('.chat-deploy-reload');
