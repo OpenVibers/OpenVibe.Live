@@ -95,6 +95,39 @@ const tokens = { getToken: async () => 'tok-run', invalidate() {} };
     assert.ok(both.every((x) => x.ok));
     assert.strictEqual(new Set(pair.calls.filter((x) => x.method === 'POST').map((x) => x.body.idempotency_key)).size, 1);
 
+    // A timed piece (words: true) and a clean answer with no tokens: neither kept nor reused, and the next decode of
+    // that sound is a new job (Run gives the same job back for the same key), counted in the shared cache, so a
+    // restart or another host asks anew too. A segment decoded without words keeps its tokenless answer, as before.
+    const shelf = new Map();
+    const sharedCache = { get: async (k) => shelf.get(k), set: async (k, v) => { shelf.set(k, v); } };
+    const runJobs = new Map();
+    const keysAsked = [];
+    const replies = ['', 'model loaded', 'model loaded', TOKEN_LINE];
+    const perKey = async (url, o = {}) => {
+        if (o.method === 'POST') {
+            const key = JSON.parse(o.body).idempotency_key;
+            keysAsked.push(key);
+            if (!runJobs.has(key)) runJobs.set(key, { id: `job_k${runJobs.size + 1}`, stderr: replies.shift() });
+            return { status: 201, json: async () => ({ job: { id: runJobs.get(key).id, state: 'queued' } }) };
+        }
+        const job = [...runJobs.values()].find((j) => url.endsWith(`/${j.id}`));
+        return { status: 200, json: async () => ({ id: job.id, state: 'succeeded', result: { code: 0, stderr: job.stderr } }) };
+    };
+    const hostA = createAsrRun({ env: ENV, fetchImpl: perKey, tokens, now, sleep, log: quiet, cache: sharedCache });
+    const hostB = createAsrRun({ env: ENV, fetchImpl: perKey, tokens, now, sleep, log: quiet, cache: sharedCache });
+    const plain = await hostA.decode(seg);
+    assert.deepStrictEqual([plain.ok, plain.stderr, (await hostA.decode(seg)).cached], [true, '', true], 'without words, a tokenless answer is kept as before');
+    const w1 = await hostA.decode(seg, { words: true });
+    assert.deepStrictEqual([w1.ok, w1.cached, w1.stderr], [true, false, 'model loaded'], 'the kept tokenless answer is not a timed piece\'s hit');
+    const w2 = await hostB.decode(seg, { words: true });
+    assert.deepStrictEqual([w2.ok, w2.cached], [true, false], 'another host asks anew too');
+    const w3 = await hostA.decode(seg, { words: true });
+    assert.deepStrictEqual([w3.ok, w3.cached, w3.stderr], [true, false, TOKEN_LINE]);
+    const base = keysAsked[0];
+    assert.deepStrictEqual(keysAsked, [base, `${base}:1`, `${base}:2`, `${base}:3`], 'each retry a new idempotency key, so a new job');
+    const w4 = await hostB.decode(seg, { words: true });
+    assert.deepStrictEqual([w4.cached, w4.stderr, keysAsked.length], [true, TOKEN_LINE, 4], 'the words are kept: no job');
+
     // A failed job: { ok: false }, then five minutes local without asking Run, then the node again.
     const bad = fakeRun({ states: ['running', 'failed'] });
     const b = createAsrRun({ env: ENV, fetchImpl: bad.fetchImpl, tokens, now, sleep, log: quiet });
