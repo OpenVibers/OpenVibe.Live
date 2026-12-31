@@ -69,7 +69,7 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
     media.listVods = async () => ({ vods: [], total: 0 });
     media.request = async (method, p) => {
         assert.strictEqual(p, '/vods/latest-thumbs');
-        return { thumbs: { [picSlot]: { vod_id: 9, thumbnail_url: '/t/vod-9-new.jpg', audio_only: true } } };
+        return { thumbs: { [picSlot]: { vod_id: 9, thumbnail_url: '/t/vod-9-new.jpg', audio_only: true, picture_dark: true } } };
     };
     const lookups = require('../server/media-proxy/lookups');
     const loadParts = lookups.publicPartsForStreams;
@@ -80,8 +80,8 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         assert.strictEqual(requireFresh, true, 'cards need current public authority');
         asked = ids;
         return new Map([
-            [picOld, [{ id: 7, duration_seconds: 40, thumbnail_url: null, audio_only: false }, { id: 8, duration_seconds: 20.4, thumbnail_url: '/t/vod-8.jpg', audio_only: false }]],
-            [picNew, [{ id: 9, duration_seconds: 32, thumbnail_url: '/t/vod-9-new.jpg', audio_only: true }]],
+            [picOld, [{ id: 7, duration_seconds: 40, thumbnail_url: null, audio_only: false, picture_dark: true }, { id: 8, duration_seconds: 20.4, thumbnail_url: '/t/vod-8.jpg', audio_only: false, picture_dark: false }]],
+            [picNew, [{ id: 9, duration_seconds: 32, thumbnail_url: '/t/vod-9-new.jpg', audio_only: true, picture_dark: true }]],
             ...(!missThird && ids.includes(picThird) ? [[picThird, [{ id: 10, duration_seconds: 12.5 }]]] : []),
             [novId, []],
             [delId, []],
@@ -94,6 +94,13 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
     const app = express();
     app.use('/api/streams', require('../server/streaming/routes'));
     const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
+    const fixtureOrigin = `http://127.0.0.1:${server.address().port}`;
+    const nativeFetch = globalThis.fetch;
+    globalThis.fetch = (input, opts) => {
+        const url = new URL(typeof input === 'string' ? input : input.url || String(input));
+        if (url.origin !== fixtureOrigin) throw Error('External request blocked by card fixture');
+        return nativeFetch(input, opts);
+    };
     try {
         const res = await fetch(`http://127.0.0.1:${server.address().port}/api/streams/recently-online?limit=10`);
         assert.strictEqual(res.status, 200);
@@ -129,6 +136,9 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         const [newer, older] = p.recent_facts.streams;
         assert.deepStrictEqual([newer.id, older.id], [picNew, picOld]);
         assert.ok(String(newer.thumbnail_url).endsWith('/t/vod-9-new.jpg'), newer.thumbnail_url);
+        assert.strictEqual(p.managed_streams.find(m=>Number(m.managed_stream_id)===picSlot).picture_dark, true, 'the latest thumbnail carries its confirmed dark status');
+        assert.strictEqual(newer.picture_dark, true, 'the visible replay row carries its selected dark picture');
+
         assert.deepStrictEqual([newer.vod_id, newer.recorded, newer.recorded_seconds, newer.audio_only, newer.didnt_start, newer.media_seen_at],
             [9, true, 32, true, false, null], 'verified partial audio-only replay still plays with no ingest stamp');
         assert.deepStrictEqual([p.recent_facts.streams_this_week, p.recent_facts.hours_this_week, p.recent_facts.last_stream_seconds],
@@ -136,6 +146,7 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         // Two parts: the row opens the first and counts both; the picture is the first part that has one.
         assert.deepStrictEqual([older.vod_id, older.recorded, older.recorded_seconds, older.audio_only], [7, true, 60, false]);
         assert.ok(String(older.thumbnail_url).endsWith('/t/vod-8.jpg'), older.thumbnail_url);
+        assert.strictEqual(older.picture_dark, false, 'the selected second part has a usable picture even if the first part is marked dark');
         // No recording: Media's "none" is said; nulls, never a dead address.
         assert.strictEqual(n.recent_facts.streams.length, 1);
         assert.deepStrictEqual(
@@ -145,6 +156,8 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         const liveRow = l.recent_facts.streams.find((h) => h.is_live);
         assert.ok(liveRow, 'the live row is listed');
         assert.strictEqual(liveRow.thumbnail_url, '/api/thumbnails/stream-9104-live.jpg');
+        assert.strictEqual(liveRow.picture_dark, null, 'the live capture never inherits the recording’s darkness');
+        assert.strictEqual(n.recent_facts.streams[0].picture_dark, null, 'no picture decision is unknown');
         assert.strictEqual(liveRow.audio_only, null, 'a live row never borrows an old recording\u2019s flag');
         assert.deepStrictEqual([liveRow.vod_id, liveRow.recorded], [null, null], 'a live row claims no recording');
 
@@ -225,6 +238,6 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
         assert.strictEqual((await loadParts([picThird], { requireFresh: true })).has(picThird), false, 'malformed response is not a confirmed empty list');
 
         console.log('recently-online cards: all checks passed');
-    } finally { server.close(); }
+    } finally { globalThis.fetch = nativeFetch; server.close(); }
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

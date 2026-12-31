@@ -1733,7 +1733,10 @@ router.get('/recently-online', async (req, res) => {
                 for (const s of streamers) {
                     for (const ms of (s.managed_streams || [])) {
                         const t = thumbs[ms.managed_stream_id];
-                        if (t && !ms.vod_thumbnail) ms.vod_thumbnail = media.publicUrl(t.thumbnail_url);
+                        if (t && !ms.vod_thumbnail) {
+                            ms.vod_thumbnail = media.publicUrl(t.thumbnail_url);
+                            ms.picture_dark = typeof t.picture_dark === 'boolean' ? t.picture_dark : null;
+                        }
                         // The recording the row's picture is from: the row opens its replay (with the chat in time).
                         if (t && t.vod_id && !ms.vod_id) ms.vod_id = t.vod_id;
                         if (t && t.audio_only != null && ms.audio_only == null) ms.audio_only = !!t.audio_only;
@@ -1751,7 +1754,10 @@ router.get('/recently-online', async (req, res) => {
                 const vods = await require('../media-proxy/lookups').publicVodsForStreams(loose.map(ms => ms.stream_id), { budgetMs: 3000 });
                 loose.forEach((ms) => {
                     const v = vods.get(Number(ms.stream_id));
-                    if (v && v.thumbnail_url) ms.vod_thumbnail = media.publicUrl(v.thumbnail_url);
+                    if (v) {
+                        if (v.thumbnail_url) ms.vod_thumbnail = media.publicUrl(v.thumbnail_url);
+                        ms.picture_dark = typeof v.picture_dark === 'boolean' ? v.picture_dark : null;
+                    }
                     if (v && v.id) ms.vod_id = v.id;
                     if (v && v.audio_only != null && ms.audio_only == null) ms.audio_only = !!v.audio_only;
                 });
@@ -1830,6 +1836,7 @@ router.get('/recently-online', async (req, res) => {
                 for (const h of s.recent_facts.streams) {
                     h.vod_id = null;
                     h.audio_only = null;
+                    h.picture_dark = null;
                     h.recorded = null;
                     h.recorded_seconds = null;
                     h.didnt_start = false;
@@ -1855,6 +1862,10 @@ router.get('/recently-online', async (req, res) => {
                     h.vod_id = vod.id;
                     const pic = list.find(v => v.thumbnail_url);
                     h.thumbnail_url = pic ? media.publicUrl(pic.thumbnail_url) : null;
+                    // The visible thumbnail can be from a later part than the replay's opening part.
+                    // If there is no thumbnail, the fallback would be generated from the opening part.
+                    const picture = pic || vod;
+                    h.picture_dark = typeof picture.picture_dark === 'boolean' ? picture.picture_dark : null;
                     h.audio_only = vod.audio_only != null ? !!vod.audio_only : null;
                 }
                 if (incomplete) {
