@@ -11,6 +11,7 @@
  *   - unlisted, then Specific people: the link stops; the person on the share opens it;
  *   - public, then Anyone with the link: it is unlisted, so it is no longer open to all;
  *   - a wider audience on the sheet never widens the stream;
+ *   - saving the sheet's audience again, unchanged, brings a stream left wider than it down (resave-legacy-link);
  *   - the narrowing commits with the sheet (the sharing system's onAudienceChange hook): a read that fails after the
  *     sheet answered cannot leave it undone, and a narrowing that fails refuses the sheet's write, so neither moves;
  *   - a caller that left before the answer reached them is followed all the same (their removed people's tickets).
@@ -174,6 +175,60 @@ async function check(name, fn) {
             const u = await make('unlisted');
             await sheet(u.id, 'public');
             assert.strictEqual(await visibilityOf(u), 'unlisted');
+        });
+        await check('resave-legacy-link: a sheet already at link on a public stream, saved at link again, makes it unlisted', async () => {
+            // The persisted state an older release's failed follow-up left: the sheet says Anyone with the link, the
+            // stream is still public. Saving the same audience again is the retry the doc promises.
+            const s = await make('public');
+            const where = ['live', 'agent-stream', s.id];
+            await db.run("UPDATE shares SET audience = 'link' WHERE service = ? AND kind = ? AND resource_id = ?", where);
+            assert.strictEqual(await visibilityOf(s), 'public', 'the mismatch to repair');
+            await sheet(s.id, 'link');
+            assert.strictEqual(await visibilityOf(s), 'unlisted', 'the resave narrows it');
+            assert.strictEqual((await read(s)).status, 404, 'without the link it is not found');
+            const share = await db.get('SELECT audience FROM shares WHERE service = ? AND kind = ? AND resource_id = ?', where);
+            assert.strictEqual(share.audience, 'link', 'the sheet keeps its audience');
+            // Only me left on an unlisted stream: saved again, the link stops.
+            const u = await make('unlisted');
+            await db.run("UPDATE shares SET audience = 'private' WHERE service = ? AND kind = ? AND resource_id = ?", ['live', 'agent-stream', u.id]);
+            await sheet(u.id, 'private');
+            assert.strictEqual(await visibilityOf(u), 'private');
+            assert.strictEqual((await read(u, { k: u.k })).status, 404, 'the old link no longer opens it');
+        });
+        await check('resave-legacy-link: an aligned resave changes nothing, and a private stream is never widened', async () => {
+            const u = await make('unlisted');
+            await sheet(u.id, 'link');
+            await sheet(u.id, 'link');
+            assert.strictEqual(await visibilityOf(u), 'unlisted', 'aligned: unchanged');
+            assert.strictEqual((await read(u, { k: u.k })).status, 200, 'the link still opens it');
+            const p = await make('private');
+            await db.run("UPDATE shares SET audience = 'link' WHERE service = ? AND kind = ? AND resource_id = ?", ['live', 'agent-stream', p.id]);
+            await sheet(p.id, 'link');
+            assert.strictEqual(await visibilityOf(p), 'private', 'private stays private');
+            assert.strictEqual((await read(p)).status, 404);
+        });
+        await check('resave-legacy-link: a refused reconciliation refuses the resave, and nothing moves', async () => {
+            const s = await make('public');
+            const where = ['live', 'agent-stream', s.id];
+            await db.run("UPDATE shares SET audience = 'link' WHERE service = ? AND kind = ? AND resource_id = ?", where);
+            const get = db.get;
+            let refused = 0;
+            db.get = async function (sql, ...rest) {
+                if (!refused && /FOR UPDATE OF a\b/.test(String(sql))) { refused++; throw new Error('lock refused once'); }
+                return await get.call(this, sql, ...rest);
+            };
+            let put;
+            try {
+                put = await call('PUT', `/api/v1/agent-stream/${s.id}/share`, { as: ANN, body: { audience: 'link', members: [{ subject: { type: 'user', id: SID.cat }, role: 'viewer' }] }, headers: { 'sec-fetch-site': 'same-origin' } });
+                await sharing._followed();
+            } finally { db.get = get; }
+            assert.strictEqual(refused, 1, 'the reconciliation\'s lock was refused');
+            assert.ok(put.status >= 400, `the resave is refused (${put.status})`);
+            assert.strictEqual(await visibilityOf(s), 'public', 'the stream is unchanged');
+            const people = await db.all('SELECT subject FROM share_members WHERE service = ? AND kind = ? AND resource_id = ?', where);
+            assert.strictEqual(people.length, 0, 'the save\'s people rolled back with it');
+            await sheet(s.id, 'link');
+            assert.strictEqual(await visibilityOf(s), 'unlisted', 'saving again narrows it');
         });
         await check('read-fails-once: the follow-up\'s read fails after the sheet answered; the stream is narrowed all the same', async () => {
             const s = await make('public');

@@ -57,6 +57,30 @@ async function onAudienceChange(ref, audience) {
     await require('./service').followShareAudience(ref.id, audience);
 }
 
+/**
+ * A Share sheet save that names an audience also brings the stream down to it when the two disagree already, in the
+ * same transaction as the save. The SDK calls onAudienceChange only when the audience moves, so saving the same
+ * audience again never reached the stream: a sheet left at "Anyone with the link" on a public stream (an older
+ * release's follow-up that failed after the answer, or a sheet narrowed before the stream followed it at all) stayed
+ * public on every resave. The save is the sheet's own transaction (its db.tx joins this one as a savepoint), so the
+ * stream's locked row is checked against what was just saved: a 200 means the stream is no wider than the sheet, and a
+ * narrowing that fails refuses the save. followShareAudience only ever narrows. Only the router's saves are wrapped;
+ * setAudience (the owner's own switch, which moves the stream first) calls the store's update directly.
+ */
+function reconcileSaves(shares) {
+    const update = shares.update;
+    shares.update = async (viewer, input, body, options) => {
+        if (!input || input.service !== SERVICE || input.kind !== KIND || !body || typeof body !== 'object' || body.audience === undefined) {
+            return await update(viewer, input, body, options);
+        }
+        return await db.tx(async () => {
+            const result = await update(viewer, input, body, options);
+            await onAudienceChange(input, body.audience);
+            return result;
+        });
+    };
+}
+
 function sdk() {
     if (loaded) return store;
     loaded = true;
@@ -65,6 +89,7 @@ function sdk() {
     if (!mod || typeof mod.createShares !== 'function') return (store = null);
     try {
         store = mod.createShares({ db: db.getDb(), network: networkClient(), events, notify: async () => {}, onAudienceChange });
+        reconcileSaves(store);
     } catch (err) {
         console.warn(`[AgentStream] sharing unavailable: ${err.message}`);
         store = null;

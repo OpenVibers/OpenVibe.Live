@@ -90,7 +90,9 @@ same change as the owner's own switch, so the old link stops opening it and ever
 the sheet keeps the audience it was given. A wider audience on the sheet never widens the stream. The narrowing is made
 in the sheet's own transaction (the sharing system's `onAudienceChange` hook, on the stream's locked row): when the sheet
 answers `200` the stream is already narrowed, and when the narrowing cannot be made the sheet's write is refused and
-neither changes, so saving again is the retry.
+neither changes, so saving again is the retry. Saving the sheet's audience again unchanged checks the stream too, in
+the same transaction: a stream left wider than its sheet (by an older release, or a sheet narrowed before it followed)
+comes down to it, and a stream that already matches, or is narrower, is left as it is.
 
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.
