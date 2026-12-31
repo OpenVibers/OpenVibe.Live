@@ -403,7 +403,57 @@ async function aiWriteup(g) {
     return { headline: String(out.headline).trim().slice(0, 90), summary: String(out.summary).trim().slice(0, 500), moment: String(out.moment || '').trim().slice(0, 200), tags: (Array.isArray(out.tags) ? out.tags : []).map(t => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 4), grade: ['S', 'A', 'B', 'C'].includes(out.grade) ? out.grade : 'B' };
 }
 
+/** The stored report a stats write-up can be made from: one written by an older release may lack a part. */
+function templateOf(r) {
+    const chat = { messages: 0, chatters: 0, top: [], busiest_n: 0, ...(r.chat || {}) };
+    if (!Array.isArray(chat.top)) chat.top = [];
+    return templateWriteup({
+        ...r, chat, love: { follows: 0, tips: 0, ...(r.love || {}) },
+        clips: Array.isArray(r.clips) ? r.clips : [], takes: Array.isArray(r.takes) ? r.takes : [],
+        stream: { title: '', duration_seconds: 0, ...(r.stream || {}) },
+        streamer: { display_name: (r.streamer && (r.streamer.display_name || r.streamer.username)) || 'The streamer', ...(r.streamer || {}) },
+    });
+}
+
+/**
+ * "Remove what's already there" beside the AI Moments switch: the stored reports of this person's streams whose
+ * write-up the AI made (ai = 1). A failed read throws: it is never "none".
+ */
+async function aiRecapIds(userId, limit = 5000) {
+    const rows = await db.all('SELECT stream_id FROM stream_recaps WHERE user_id = ? AND ai = 1 ORDER BY stream_id LIMIT ?', [Number(userId), limit]);
+    if (!Array.isArray(rows)) throw new Error('stream_recaps could not be read');
+    return rows.map((r) => Number(r.stream_id));
+}
+
+/**
+ * Take the AI's write-up out of one stored report of this person's: the report stays, with the stats write-up a channel
+ * with AI Moments off gets (templateWriteup), and leaves AI Moments (ai = 0). One that is no longer this person's or no
+ * longer AI-written is left as it is. The write lands only on the report as it was read (a rebuild or an erase that
+ * wrote in between makes it read again), and the people it names are held first, then the report, in the order a
+ * build takes them (buildRecap), so the two never wait on each other. `ai_removed_at` tells a build that began before
+ * this (its AI call takes seconds) not to put its AI write-up back. → 'removed' | 'none' | 'failed'.
+ */
+async function dropAiWriteup(streamId, userId) {
+    const id = Number(streamId);
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const out = await db.tx(async () => {
+            const row = await db.get('SELECT user_id, json, ai FROM stream_recaps WHERE stream_id = ?', [id]);
+            if (!row || Number(row.user_id) !== Number(userId) || Number(row.ai) !== 1) return 'none';
+            const r = JSON.parse(row.json);
+            await withoutErased(r, { lock: true });
+            r.write = templateOf(r);
+            r.ai = false;
+            r.ai_removed_at = new Date().toISOString();
+            const done = await db.run('UPDATE stream_recaps SET json = ?, ai = 0 WHERE stream_id = ? AND ai = 1 AND json = ?', [JSON.stringify(r), id, row.json]);
+            return done && done.changes ? 'removed' : null;
+        });
+        if (out) return out;
+    }
+    return 'failed';
+}
+
 async function buildRecap(streamId, { ai = true } = {}) {
+    const began = Date.now();
     const g = await gather(streamId);
     if (!g) return null;
     // One report per broadcast: it is stored under the broadcast's terminal stream, whichever part asked.
@@ -411,16 +461,23 @@ async function buildRecap(streamId, { ai = true } = {}) {
     // A channel that turned AI Moments off gets the stats report only (no model, not an AI Moment).
     let derivationOn = true;
     try { derivationOn = await db.isAiDerivationEnabled(g.streamer.id); } catch { /* default on */ }
-    let write = ai && derivationOn ? await aiWriteup(g) : null;
-    const usedAi = !!write;
-    if (!write) write = templateWriteup(g);
-    const recap = { ...g, write, ai: usedAi, generated_at: new Date().toISOString() };
+    const aiWrite = ai && derivationOn ? await aiWriteup(g) : null;
+    const recap = { ...g, write: aiWrite || templateWriteup(g), ai: !!aiWrite, generated_at: new Date().toISOString() };
     // The people it names are checked again right before the write: one erased while the write-up was made (the AI
     // call takes seconds) is not stored, since the channel list, the feed and chat read the stored headline as it is.
     // Their rows are held until the write commits: an erase running now either waits for it and then finds the row,
     // or erased first and is seen here.
     await db.tx(async () => {
         await withoutErased(recap, { lock: true });
+        // The streamer removed the AI's write-up of this report while this one was being made (dropAiWriteup): it does
+        // not come back. The report row is held from here to the write, after the people, as dropAiWriteup holds them.
+        if (recap.ai) {
+            const prior = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ? FOR UPDATE', [reportId]);
+            let removedAt = NaN;
+            try { removedAt = Date.parse(JSON.parse(prior.json).ai_removed_at); } catch { /* none */ }
+            if (removedAt >= began) { recap.write = templateWriteup(recap); recap.ai = false; recap.ai_removed_at = new Date(removedAt).toISOString(); }
+        }
+        const usedAi = recap.ai;
         await db.run(`INSERT INTO stream_recaps (stream_id, user_id, json, ai, created_at) VALUES (?, ?, ?, ?, ov_now())
             ON CONFLICT(stream_id) DO UPDATE SET json = excluded.json, ai = excluded.ai, created_at = ov_now()`, [reportId, g.streamer.id, JSON.stringify(recap), usedAi ? 1 : 0]);
     });
@@ -473,15 +530,24 @@ async function ensureRecap(streamId) { return await getRecap(streamId) || await 
  * (2026-12-23 review of 6f340e3e: a resume between two reads let the new public part approve an Only me report).
  */
 async function shownToEveryone(streamId, { exact = false } = {}) {
+    return (await everyoneAnswer(streamId, { exact })) === true;
+}
+/** shownToEveryone's answer, with what could not be known (Media silent or answering an error, a failed read of the parts
+ *  or the audience) as null rather than no, so a caller that keeps a list knows it is not the whole list. */
+async function everyoneAnswer(streamId, { exact = false } = {}) {
     try {
         const { chain, complete: allParts } = await broadcastChain(streamId);
-        if (!allParts || !chain.length) return false;
+        if (!chain.length) return false;
+        if (!allParts) return null;
         const terminal = Number(chain[chain.length - 1].id);
         if (exact && terminal !== Number(streamId)) return false;
         const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
-        if (!complete || chain.some((s) => hidden.has(Number(s.id)))) return false;
-        return (await require('../rundown/visibility').effective(terminal)).audience === 'public';
-    } catch { return false; }
+        if (!complete) return null;
+        if (chain.some((s) => hidden.has(Number(s.id)))) return false;
+        // A failed local read of the audience is not known, not no: null, so the list it is left out of is not kept.
+        const eff = await require('../rundown/visibility').effective(terminal, { unknownAsNull: true });
+        return eff ? eff.audience === 'public' : null;
+    } catch { return null; }
 }
 
 /**
@@ -505,16 +571,22 @@ async function notStricterAtMedia(streamId, audience) {
 /** The first `limit` of `rows` (each a stored report, with its stream_id) a stranger may see; hidden and superseded ones
  *  do not use up the limit. Asked all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one
  *  wait, not one per row. `budgetMs`: a row not answered by then is not shown, and an answer that comes later is not
- *  used here (hidden-streams.js still keeps it for the next reader). */
-async function everyoneOnly(rows, limit, { budgetMs = 0 } = {}) {
+ *  used here (hidden-streams.js still keeps it for the next reader). `onLate()` is called once when a row was left out
+ *  unanswered: not answered within the budget, or Media (or a read) failed, so a caller that keeps the list does not keep
+ *  one cut short. */
+async function everyoneOnly(rows, limit, { budgetMs = 0, onLate = null } = {}) {
     const list = Array.isArray(rows) ? rows : [];
     let timer = null;
-    const late = budgetMs > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, false); }) : null;
+    const LATE = Symbol('late');
+    const late = budgetMs > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, LATE); }) : null;
     try {
         const shown = await Promise.all(list.map((r) => {
-            const ask = shownToEveryone(r.stream_id, { exact: true });
+            const ask = everyoneAnswer(r.stream_id, { exact: true });
             return late ? Promise.race([ask, late]) : ask;
         }));
+        // Only a row that would have been shown counts: one after `limit` shown rows changes nothing.
+        let before = 0;
+        for (const x of shown) { if (before >= limit) break; if (x === true) before += 1; else if (x === LATE || x === null) { if (onLate) onLate(); break; } }
         return list.filter((r, i) => shown[i] === true).slice(0, limit);
     } finally { clearTimeout(timer); }
 }
@@ -532,12 +604,12 @@ async function listRecaps(userId, limit = 6) {
     }).filter(Boolean);
 }
 
-/** Latest recaps site-wide (for discovery surfaces): only those strangers may see. */
-async function listRecentRecaps(limit = 6, excludeUserId = null) {
+/** Latest recaps site-wide (for discovery surfaces): only those strangers may see. `budgetMs`, `onLate`: see everyoneOnly. */
+async function listRecentRecaps(limit = 6, excludeUserId = null, { budgetMs = 0, onLate = null } = {}) {
     const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
         ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
-    const shown = (await everyoneOnly(rows, limit)).map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
+    const shown = (await everyoneOnly(rows, limit, { budgetMs, onLate })).map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
     await withoutErasedAll(shown.map((x) => x.j));
     return shown.map(({ r, j }) => { try { return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
 }
@@ -592,12 +664,20 @@ async function announce(recap, tickState = null) {
     try {
         if (tickState && tickState.chatDown) return false;
         if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
+        // The report as it is stored now, not the copy this was handed (the build's, or the row unannounced() read at
+        // the start of the tick): its streamer may have taken the AI's words out meanwhile ("Remove what's already
+        // there", dropAiWriteup), and the AI headline must not reach chat after that. A report that is gone or cannot be
+        // read now is not announced (an unread one is asked again next tick).
+        const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
+        if (!row) return false;
+        const now = JSON.parse(row.json);
+        if (!now || !now.write || !now.stream) return false;
         // Anybody reads that chat: the headline names only people who still have an account, checked now (one
         // erased while the audience was asked is not sent).
-        await withoutErased(recap);
+        await withoutErased(now);
         const delivery = require('../chat/chat-delivery');
-        const g = recap.write.grade;
-        const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
+        const g = now.write.grade;
+        const frame = { type: 'system', message: `📋 After-show report for "${now.stream.title}" is in — grade ${g}: ${now.write.headline}. Read it: /recap/${recap.stream.id}` };
         const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true, once: true });
         const taken = Boolean(out && out.ok === true);
         if (!taken && !(out && out.terminal === true)) { if (tickState) tickState.chatDown = true; return false; }
@@ -635,5 +715,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

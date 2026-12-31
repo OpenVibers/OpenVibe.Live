@@ -15,9 +15,14 @@
  *
  * Media has what this needs: GET /clips?channel_user_id&auto_generated=1&include_private=1 (the app's call lists every
  * status) and DELETE /clips/:id. There is no "delete the AI clips of this owner" call, so it is one delete per clip.
+ *
+ * The same run takes the AI's write-up out of the person's after-show reports (server/recap/recap.js dropAiWriteup):
+ * each report stays with its stats write-up and leaves AI Moments. That is Live's own table, so it goes first and does
+ * not wait on Media: a Media that cannot be reached still leaves the reports done.
  */
 const media = require('../media-client');
 const purge = require('./purge');
+const recap = require('../recap/recap');
 
 const PAGE = 100;
 const MAX = 5000;                  // one run's ceiling; pressing again takes the rest
@@ -29,7 +34,7 @@ const clips = () => require('./clips')._internals;
 function view(run) {
     if (!run) return null;
     const { state, total, removed, kept, failed, error, started_at, finished_at } = run;
-    return { state, total, removed, kept, failed, error, started_at, finished_at };
+    return { state, total, removed, kept, failed, error, started_at, finished_at, recaps: { ...run.recaps } };
 }
 
 /** The AI clips of this person's streams, as Media lists them (each is checked again before its delete). */
@@ -128,7 +133,24 @@ async function removeOne(userId, id) {
     return await gone(clip.id);
 }
 
+/** The AI write-ups of this person's reports, one at a time; a failed list is a failed part, never "none". */
+async function removeRecaps(job) {
+    const r = job.recaps;
+    let ids;
+    try { ids = await recap.aiRecapIds(job.userId, MAX); }
+    catch (err) { console.warn(`[AI recaps] removal for user ${job.userId}: list failed:`, err && err.message); r.error = true; return; }
+    r.total = ids.length;
+    for (const id of ids) {
+        let out;
+        try { out = await recap.dropAiWriteup(id, job.userId); }
+        catch (err) { console.warn(`[AI recaps] report ${id}:`, err && err.message); out = 'failed'; }
+        if (out === 'removed') r.removed++;
+        else if (out === 'failed') r.failed++;
+    }
+}
+
 async function run(job) {
+    await removeRecaps(job);
     try {
         // What the last press could not remove goes first: Media may have deleted it after all and no longer lists it.
         const ids = [...new Set([...job.retry, ...(await listAiClips(job.userId)).map((c) => c.id)])].slice(0, MAX);
@@ -138,7 +160,8 @@ async function run(job) {
             job[out]++;
             if (out === 'failed') job.failedIds.push(id);
         }
-        job.state = 'done';
+        job.state = job.recaps.error ? 'failed' : 'done';
+        if (job.recaps.error) job.error = 'The after-show reports could not be read just now: press again to go on.';
     } catch (err) {
         console.warn(`[AI clips] removal for user ${job.userId} stopped:`, err && err.message);
         job.state = 'failed';
@@ -157,10 +180,16 @@ function start(userId) {
     const uid = Number(userId);
     const running = current(uid);
     if (running && running.state === 'running') return { run: running, started: false };
-    const job = { userId: uid, state: 'running', total: null, removed: 0, kept: 0, failed: 0, error: null, started_at: new Date().toISOString(), finished_at: null, retry: carried(uid), failedIds: [] };
+    const job = { userId: uid, state: 'running', total: null, removed: 0, kept: 0, failed: 0, error: null, started_at: new Date().toISOString(), finished_at: null, retry: carried(uid), failedIds: [],
+        recaps: { total: null, removed: 0, failed: 0, error: false } };
     runs.set(uid, job);
     job.promise = run(job);
     return { run: job, started: true };
 }
 
-module.exports = { start, current, count, view, _runs: runs };
+/** How many after-show reports of this person's still carry the AI's write-up. Throws when they cannot be read. */
+async function countRecaps(userId) {
+    return (await recap.aiRecapIds(userId, MAX)).length;
+}
+
+module.exports = { start, current, count, countRecaps, view, _runs: runs };

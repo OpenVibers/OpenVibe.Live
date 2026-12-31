@@ -206,7 +206,10 @@ it for going live.
 `panels` is the list of rows of the robot's first panel: `[{ label, from?, buttons: [{ label, command, price, style:
 { bg, text }, from? }] }]`. `from` names where a row (its index) or a button (`[row, button]`) was in the GET's
 `panels`: the fields we do not know (`keycode`, `alt_keycodes`, `sound` …) come from there, never from what is sent. A
-new button has none. The panel's other fields and any further panel stay as they were.
+new button (no `from`) has none of them but its keys: a `keycode` and up to four `alt_keycodes` sent with it (key codes
+8 to 255; see [Keys on robotstreamer.com](#keys-on-robotstreamercom)). The panel's other fields and any further panel
+stay as they were. A button's keys count in "what changed": rows that differ only in their keys are written, and a
+page there that does not keep them answers 502 ("did not keep your panels").
 
 ### The screen
 
@@ -221,10 +224,19 @@ tabs:
   sandboxed frame without scripts whose own policy lets pictures come from i.imgur.com only (Live's own `img-src` names
   i.imgur.com for it). On a computer the preview is beside the text.
 - **Buttons**: each row with its label and buttons (label, command it sends, price, colour, text colour), the row drawn
-  in its colours under it; add or remove buttons and rows.
+  in its colours under it; add or remove buttons and rows. **Add steering buttons** adds one row, "Steer the game":
+  Forward, Back, Left, Right, Harvest and Water, on the keys 38, 40, 37, 39, 32 and 88 (the arrows, Space, X) with W, S,
+  A and D as the arrows' `alt_keycodes`, each set to **Play it on your stage** with up, down, left, right, a and b. It
+  only fills the form (a command already used gets a number after it); Save puts it on RobotStreamer, and the buttons
+  that were there stay.
 
-Save sends only what changed; Take back puts the open tab's field back as before the last save. Every box keeps its
-height while you type, so nothing below the text moves.
+Save sends only what changed; Take back puts the open tab's field back as before the last save. While a save runs the
+sheet holds still (nothing in it takes typing), so the rows written on RobotStreamer and what each press does here are
+the ones shown when Save was pressed. What a press does is checked (`…/presses/check`) before the rows are written, so
+a choice that would be refused, such as a stage button with no word, stops the save with nothing written. A save
+belongs to the slot it was pressed on: closing the sheet and opening another slot's while it runs leaves the other slot
+untouched (every write names the first slot and its `page_ref`, and nothing is drawn on the other sheet). Every box
+keeps its height while you type, so nothing below the text moves.
 
 Twitch, YouTube and Kick open the same sheet from their destination card, when the destination has a linked account:
 **Your Twitch page**, **Your YouTube broadcast**, **Your Kick channel** (`page_there` on the destination,
@@ -251,6 +263,13 @@ has **What it does on your stream**:
 - **Read out a line you write**: up to 200 characters, read aloud by Chat's speech as your own line.
 - **Show "NAME pressed LABEL" on your overlay**: the overlay alert feed's `element` moment.
 - **Say "NAME pressed LABEL" in chat**: a system line in your chat (not kept, not read out).
+- **Play it on your stage**: a word for the game on the stage of the robot this slot shows on OpenVibe.Bot (the slot's
+  own robot, else the channel's; none, nothing): `up`, `down`, `left`, `right`, `a`, `b` or one of the game's own
+  buttons. Live sends it as Bot's `stageRelay` with the presser as an `rs` anon player, the way a relayed chat `!word`
+  goes (`server/integrations/chat-relay-service.js`), so the game's switch for signed-out players (`settings.guests`)
+  decides, and a key takes one step. When the stage has no such word Bot answers `handled: false` and nothing happens. The robot the slot shows is
+  read again at most every 5 seconds; when two reads overlap the newer one is the answer, and an older read that ends
+  later steers nothing and is not kept.
 
 `server/integrations/rs-presses.js` does it. While a slot with a RobotStreamer connection is live and the switch is on,
 Live keeps one socket per robot to `control_service` (`wss://host:port/echo`, first message `{ type: 'connect', token,
@@ -264,19 +283,36 @@ What a press may do, and nothing more:
 - Only a command you mapped, on `down` only (never `up`), from your own robot. Any other command, as a stranger can
   send any, does nothing and counts for nothing.
 - One press in 5 seconds a person (by RobotStreamer id, or by name for an anonymous visitor), one in a second a robot,
-  and your own wait per button.
+  and your own wait per button. Steering is faster: a button that plays on your stage takes one press in 300 ms a
+  person and at most ten a second a robot, counted apart from the others, and your wait per button is not for it.
 - The presser's name is text: one line, control characters out, 40 characters at most, `anon` for none. A name your
   channel hid or banned on RobotStreamer, and a name the word filter flags, do nothing.
 - Nothing a presser sends is ever read aloud: a spoken line is only the words you wrote.
 
 | Call | Body | Answer |
 | --- | --- | --- |
-| `GET /api/streams/managed/:id/elsewhere/robotstreamer/presses` | | `{ on, cooldown, commands: { <command>: { label, does, sound?, say? } } }` |
+| `GET /api/streams/managed/:id/elsewhere/robotstreamer/presses` | | `{ on, cooldown, commands: { <command>: { label, does, sound?, say?, stage? } } }` |
 | `PUT /api/streams/managed/:id/elsewhere/robotstreamer/presses` | the same | the same, or `{ error, problems }` (400) |
+| `POST /api/streams/managed/:id/elsewhere/robotstreamer/presses/check` | the same | `{ problems }`: the same rules, nothing saved |
 
 The slot's owner only (403 for anybody else), behind `LIVE_PAGES_ELSEWHERE` like the rest of this section. The choice
 is Live's own (`robotstreamer_integrations.button_presses`, migration 0099), so saving it sends nothing to RobotStreamer;
 a save of the button rows saves it again, since a press finds its button by command and names it by label.
+
+### Keys on robotstreamer.com
+
+Measured 12-31 on robot 6980 in a real page (headless Chrome, an anonymous visitor, 1280 px wide), and read in the
+page's own code (`makeButton`, `setupHotkey` in `rs_bundle*.js`):
+
+- A key presses a button: one press of G (the gavel button's `keycode` 71) sent `{ type: 'command', command: 'gavel',
+  key_position: 'down' }` and then `up` on the control socket, the same as a click. So the arrows (38, 40, 37, 39),
+  Space (32) and X (88) work once a button has them.
+- `alt_keycodes` work the same, on a free button only (price 0); a paid button answers its `keycode` alone.
+- Keys do nothing while anything on the page has focus: a viewer typing in chat steers nothing.
+- The arrows and Space do not scroll it: robot 6980's page was exactly the window's height at 1280 × 800 and at
+  1280 × 420, and ArrowDown moved nothing. The page stops them scrolling (`preventDefault`) only after the viewer has
+  clicked the video, so a page that is taller than its window may still scroll on an arrow until then. Phones have no
+  keys: their viewers tap the buttons.
 
 ### RobotStreamer's rules
 
