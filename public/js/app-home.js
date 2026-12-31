@@ -5,14 +5,21 @@
    route (public/features.json); it runs after app.js and relies on app.js globals.
    ═══════════════════════════════════════════════════════════════ */
 
+/** How many of the AI viewers the Watching number counts: '' with none, else "includes N AI viewers", "includes X of N
+ *  AI viewers" or "N AI viewers not counted". No included count (a server before it) counts them all, as it did then.
+ *  The home's Watching title and the stats panel (stats-nerds.js) both say it with these words. */
+function _homeAiCountWords(aiNow, aiIncludedNow) {
+    const raw = Math.max(0, Number(aiNow) || 0);
+    if (!raw) return '';
+    const included = aiIncludedNow == null || aiIncludedNow === '' || !Number.isFinite(Number(aiIncludedNow)) ? raw : Math.max(0, Number(aiIncludedNow));
+    if (included >= raw) return `includes ${raw} AI viewers`;
+    if (included > 0) return `includes ${included} of ${raw} AI viewers`;
+    return `${raw} AI viewers not counted`;
+}
 /** Title for the Watching reading: the raw AI share stays visible, but only the counted part is said to be included. */
 function _homeWatchTitle(aiNow, aiIncludedNow) {
-    const raw = Math.max(0, Number(aiNow) || 0);
-    if (!raw) return 'Viewers watching right now';
-    const included = aiIncludedNow == null || aiIncludedNow === '' || !Number.isFinite(Number(aiIncludedNow)) ? raw : Math.max(0, Number(aiIncludedNow));
-    if (included >= raw) return `Viewers watching right now · includes ${raw} AI viewers`;
-    if (included > 0) return `Viewers watching right now · includes ${included} of ${raw} AI viewers`;
-    return `Viewers watching right now · ${raw} AI viewers not counted`;
+    const words = _homeAiCountWords(aiNow, aiIncludedNow);
+    return `Viewers watching right now${words ? ` · ${words}` : ''}`;
 }
 /**
  * Stale-while-revalidate for public GET payloads.
@@ -257,14 +264,14 @@ function _heroGhost(line, at) {
     }
     return { ghost, words };
 }
-function _heroTurn(line, old, at, { rise, blur, step }) {
+function _heroTurn(line, old, at, { rise, blur, step, wait = 230 }) {
     const was = _heroGhost(old, at), now = _heroGhost(line, at), moves = [], place = line.parentElement;
     place.append(was.ghost, now.ghost);
     was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: `translateY(-${rise}em)`, filter: `blur(${blur}px)` }],
         { duration: 280, delay: i * step * .3, easing: 'cubic-bezier(.4,0,.8,.5)', fill: 'both' })));
     now.words.forEach((w, i) => {
         moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)`, filter: `blur(${blur}px)` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
-            { duration: 640, delay: 230 + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
+            { duration: 640, delay: wait + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
         moves.push(w.animate([{ backgroundPosition: '100% 0' }, { backgroundPosition: '0% 0' }], { duration: 820, delay: 560 + i * step * 1.3, easing: 'ease-in-out', fill: 'both' }));
     });
     const all = 560 + now.words.length * step * 1.3 + 820, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
@@ -287,6 +294,22 @@ function _stopHeroCopyTimers(copy) {
     }
 }
 
+// One line of the hero says its next words, with the turn where it can be seen.
+function _turnHeroLine(track, timer, line, calm, head) {
+    // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
+    // Pause remove both clocks. A headline nobody has in view just changes.
+    const old = !calm && line?.animate && !line.hidden && line.cloneNode(true);
+    track.show(track.values[track.index]);
+    if (old) _heroBeat(head ? 'ov-hero-turn' : track.beat || 'ov-hero-turn-quip', () => {
+        const box = line.getBoundingClientRect();
+        const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
+            && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
+        return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, track.turn || (head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 })); });
+    });
+}
+
+const _heroTalks = copy => [copy.audience, copy.quip].some(t => t.node && t.values.length > 1);
+
 function _syncHeroCopy(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
@@ -304,28 +327,29 @@ function _syncHeroCopy(view) {
             track.index = Math.max(0, track.values.indexOf(track.node.textContent));
             track.show(track.values[track.index]);
         }
+        if (track === copy.way && !_heroTalks(copy)) {   // no lines that turn, so no Pause either: Go live names the browser,
+            const k = track.held ? Math.max(0, track.values.indexOf(track.held.dataset.way)) : 0;   // or the way held
+            if (track.index !== k) track.show(track.values[track.index = k]);
+            continue;
+        }
         if (stopped || track.values.length < 2) continue;
         const timer = track.timer = setInterval(function rotateHeroCopy() {
-            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden || _heroResting()) return;
-            track.index = (track.index + 1) % track.values.length;
-            track.animation?.cancel();
-            track.animation = null;
-            const head = track === copy.audience, line = head ? copy.generated : track.node;
-            // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
-            // Pause remove both clocks. A headline nobody has in view just changes.
-            const old = !calm && line?.animate && !line.hidden && line.cloneNode(true);
-            track.show(track.values[track.index]);
-            if (old) _heroBeat(head ? 'ov-hero-turn' : 'ov-hero-turn-quip', () => {
-                const box = line.getBoundingClientRect();
-                const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
-                    && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
-                return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 }); });
-            });
+            if (track.timer !== timer || track.held || !_heroSlogansCurrent(view)) return;
+            const turn = (index) => {
+                track.index = index;
+                track.animation?.cancel();
+                track.animation = null;
+                const head = track === copy.audience;
+                _turnHeroLine(track, timer, head ? copy.generated : track.node, calm, head);
+            };
+            if (track === copy.way && track.index && _heroResting()) return turn(0);   // Go live rests at the browser
+            if (document.hidden || _heroResting()) return;
+            turn((track.index + 1) % track.values.length);
         }, track.interval * (calm ? 2 : 1));
     }
     if (copy.authored && copy.tracks.some(t => t.node && t.kept !== t.values)) _measureHeroCopy(copy);
     if (copy.button) {
-        copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
+        copy.button.hidden = motion === 'off' || !_heroTalks(copy);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
         copy.button.firstElementChild.dataset.ovIcon = _heroCopyPaused ? 'play' : 'pause';
     }
@@ -337,8 +361,16 @@ function _mountHeroCopy(view) {
     const track = (id, interval) => ({ node: find(id), interval, values: none, kept: none, index: 0 });
     const audience = track('hero-rotate', 5200);
     const quip = track('hero-quip', 6800);
+    // The third track (the owner, 12-31: "make this text change … since there is many dif ways to stream"): the words behind
+    // Go live are the ways under it, one after the other; the way they name is marked there, and a way a hand or the
+    // keyboard is on is named at once and stays.
+    const way = track('hero-way', 2400), ways = [...view.page.querySelectorAll('.hero-methods a[data-way]')];
+    way.values = way.kept = ways.map(a => a.dataset.way);
+    way.beat = 'ov-hero-turn-way';
+    way.turn = { rise: .7, blur: 3, step: 40, wait: 90 };   // small words: Go live never stands alone for long
+    way.show = words => { way.node.textContent = words; ways.forEach(a => a.classList.toggle('is-way', a.dataset.way === words)); };
     const copy = view.copy = {
-        audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
+        audience, quip, way, tracks: [audience, quip, way], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
     const fit = () => { if (copy.authored) _measureHeroCopy(copy, 1); };
@@ -360,6 +392,20 @@ function _mountHeroCopy(view) {
     copy.sync = () => _syncHeroCopy(view);
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
+    if (way.node && ways.length) { way.index = Math.max(0, way.values.indexOf(way.node.textContent)); way.show(way.values[way.index]); }
+    // A hand and the keyboard hold apart: the hand's way is named while it is there, and when it leaves the way the
+    // keyboard is still on comes back; only when neither holds does the change go on.
+    const hold = () => {
+        const a = way.held = way.hand || way.key || null;
+        const k = a ? ways.indexOf(a) : _heroTalks(copy) ? way.index : 0;   // let go with no lines that turn: the browser again
+        if (k !== way.index) { way.index = k; way.animation?.cancel(); way.animation = null; way.show(way.values[k]); }
+    };
+    for (const a of way.node ? ways : []) {
+        a.addEventListener('pointerenter', () => { way.hand = a; hold(); });
+        a.addEventListener('focus', () => { way.key = a; hold(); });
+        a.addEventListener('pointerleave', () => { if (way.hand === a) way.hand = null; hold(); });
+        a.addEventListener('blur', () => { if (way.key === a) way.key = null; hold(); });
+    }
     copy.display = () => { copy.sync(); fit(); };   // a new text size or theme font needs its own room
     window.addEventListener('ov:display', copy.display);
 }
@@ -511,7 +557,7 @@ function _renderHeroStats(stats) {
     // anon name) shown twice, so they are one chip; the weekly figures say only how they compare with the week before.
     const now = [
         { key: 'liveNow', metric: 'liveNow', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h), cls: stats.liveNow > 0 ? 'hero-stat--live' : '', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
-        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow) },
+        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, aiIncluded: stats.aiViewersIncludedNow, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow) },
         { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anons and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         ...(stats.streamedWeek != null ? [{ key: 'streamedWeek', icon: 'fa-tower-broadcast', num: stats.streamedWeek, label: 'Went live', title: 'People who went live in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.streamedWeek, stats.prevStreamedWeek) }] : []),
     ];
@@ -640,7 +686,9 @@ function _renderHeroStats(stats) {
         const unknown = (r.key === 'chatMessages' || r.key === 'weeklyActive') && !Number.isFinite(r.num);
         const clickable = !!r.metric;
         const aiNow = Number(r.ai) || 0;
-        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
+        // The counted part rides beside the raw share, so the stats panel can say how many are counted; none from the server: all.
+        const aiIncluded = r.aiIncluded == null || !Number.isFinite(Number(r.aiIncluded)) ? aiNow : Math.max(0, Number(r.aiIncluded));
+        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}" data-ai-included="${aiIncluded}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
         const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
         return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" ${unknown ? 'aria-label="Unavailable"' : `data-n="${r.num || 0}"`}>${unknown ? '—' : _heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${unknown ? '' : r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
     };
@@ -656,7 +704,7 @@ function _renderHeroStats(stats) {
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
+        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, aiIncluded: stats.aiViewersIncludedNow, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
         { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
         { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
@@ -930,7 +978,7 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
         chip.classList.toggle('hero-stat--live', n > 0);
         if (chip.dataset.stat !== 'viewersNow') return;
         const ai = chip.querySelector('.hero-stat-ai');
-        if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.hidden = !(aiNow > 0); }
+        if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.dataset.aiIncluded = String(aiIncludedNow); ai.hidden = !(aiNow > 0); }
         let tip = null; try { tip = JSON.parse(chip.dataset.tip || 'null'); } catch { tip = null; }
         if (tip) {
             tip.title = _homeWatchTitle(aiNow, aiIncludedNow);
@@ -938,6 +986,8 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
         }
         chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
     });
+    // An open stats panel says the same current numbers as the board (stats-nerds.js, loaded on the first chart click).
+    if (typeof window !== 'undefined' && typeof window.refreshStatsNerds === 'function') window.refreshStatsNerds();
 }
 function _startHeroStatsLive() {
     if (_heroStatsTimer) return;
@@ -1244,7 +1294,7 @@ function _applyHeroSlogans(view, input) {
         view.confirmed = false;
         view.activities = [];
         _stopHeroCopyTimers(copy);
-        for (const track of copy.tracks) {
+        for (const track of [copy.audience, copy.quip]) {   // the ways to go live are the page's own words
             track.next = null;
             track.values = [];
         }
@@ -1985,9 +2035,27 @@ function initHomeNetwork() {
     } catch { /* the built list stands */ }
 }
 
+// The row's links to this site (Build & Mod → /documentation) change page inside it, like every other link on Live; the
+// other apps' links leave as links. One listener on the place, so the server's row, a fetched one and the shared row's
+// copies of its first and last apps are all covered. A drag of the row is not a click: ov-app-row.js stops that click
+// before it gets here (and says so with preventDefault).
+function _heroAppsLinks(place) {
+    if (place._ovSameSite) return;
+    place._ovSameSite = true;
+    place.addEventListener('click', (e) => {
+        if (e.defaultPrevented) return;
+        const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a || !place.contains(a) || (a.target && a.target !== '_self') || a.hasAttribute('download')) return;
+        const href = a.getAttribute('href');
+        if (!/^\/(?![/\\])/.test(href)) return;   // another site, or one written as //host or /\host
+        handleLinkClick(e, href);
+    });
+}
+
 // The apps row: in the page when the server drew "/"; fetched once for someone who came from another page of the site.
 async function _heroAppsRow() {
     const place = document.getElementById('hero-apps');
+    if (place) _heroAppsLinks(place);
     if (!place || place.dataset.filled != null) return;
     place.dataset.filled = '';
     try {
@@ -2776,10 +2844,17 @@ function renderRecentlyOnline(containerId, streamers, append) {
             else if (unrecorded) row.title = 'This stream was not recorded';
             else if (partial) row.title = `Only ${formatDuration(rec)} of this ${formatDuration(len)} stream was recorded`;
             const thumb = el('span', 'recent-stream-thumb');
-            const made = replay ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
-            const src = _sgThumbSrc(h.thumbnail_url) || made;
+            const dark = replay && h.picture_dark === true;
+            const made = replay && !dark ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
+            const src = dark ? null : _sgThumbSrc(h.thumbnail_url) || made;
             const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : didntStart ? 'fa-video-slash' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
-            if (src) {
+            let darkBody = null;
+            if (dark) {
+                thumb.classList.add('is-blank', 'is-dark');
+                darkBody = el('span', 'recent-stream-dark-body');
+                darkBody.append(el('span', 'recent-stream-no-picture', 'No picture'));
+                thumb.append(darkBody);
+            } else if (src) {
                 const img = el('img');
                 img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
                 img.onerror = () => { if (made && img.dataset.made !== '1') { img.dataset.made = '1'; img.src = made; } else blank(); };
@@ -2794,7 +2869,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
                 : unrecorded ? 'Not recorded' + span(len)
                     : replay ? 'Replay' + (partial ? ` · ${formatDuration(rec)} of ${formatDuration(len)}` : span(rec))
                         : 'Stream' + span(len);
-            thumb.append(el('span', 'recent-stream-tag', tag));
+            (darkBody || thumb).append(el('span', 'recent-stream-tag', tag));
             row.append(thumb, el('span', 'recent-stream-title', h.title || 'Stream'));
             history.append(row);
         }
@@ -2805,9 +2880,14 @@ function renderRecentlyOnline(containerId, streamers, append) {
                 row.href = channelHref + (ms.slug ? '/' + encodeURIComponent(ms.slug) : '');
                 row.title = 'Open this channel';
                 const thumb = el('span', 'recent-stream-thumb is-blank');
-                if (ms.vod_thumbnail) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = _sgThumbSrc(ms.vod_thumbnail); img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
+                const liveThumb = ms.is_live && ms.live_thumbnail;
+                const dark = !liveThumb && ms.picture_dark === true;
+                const src = dark ? null : _sgThumbSrc(liveThumb || ms.vod_thumbnail);
+                let darkBody = null;
+                if (dark) { thumb.classList.add('is-dark'); darkBody = el('span', 'recent-stream-dark-body'); darkBody.append(el('span', 'recent-stream-no-picture', 'No picture')); thumb.append(darkBody); }
+                else if (src) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = src; img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
                 else { const i = el('i', 'fa-solid fa-tower-broadcast'); i.setAttribute('aria-hidden', 'true'); thumb.append(i); }
-                thumb.append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
+                (darkBody || thumb).append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
                 row.append(thumb, el('span', 'recent-stream-title', ms.title));
                 history.append(row);
             }

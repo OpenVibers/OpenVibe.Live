@@ -260,7 +260,10 @@
     function applyClip(frame, message) {
         try {
             if (!frame || !frame.style) return;
-            const path = message && message.mode === 'overlay' ? clipPathFor(message.hit) : null;
+            const overlay = message && message.mode === 'overlay';
+            // An explicit empty list is a zero-area overlay, not a request to remove clipping.
+            const path = overlay && Array.isArray(message.hit) && !message.hit.length
+                ? 'path("M0 0 Z")' : overlay ? clipPathFor(message.hit) : null;
             frame.style.clipPath = path || '';
         } catch { /* a fake frame in the tests */ }
     }
@@ -433,6 +436,46 @@
             tokens['--color-scheme'] = scheme;
             return tokens;
         } catch { return null; }
+    }
+
+    // Ordinary player controls in the overlay's own CSS pixels. The old bottom strip remains unchanged.
+    // Clip to the frame, and round outwards so a fractional edge doesn't leave a visible strip unaccounted for.
+    function safeAreaSender({ frame, player, win, bottom, send }) {
+        let last = null;
+        function boxes() {
+            if (!player || !frame || !frame.getBoundingClientRect) return [];
+            const f = frame.getBoundingClientRect();
+            const out = [];
+            for (const [kind, selector] of [['sound', '.unmute-overlay .unmute-pill, .muted-hint'], ['pip', '.ov-pip:not(.is-tucked), .ov-pip.is-tucked .ov-pip-tab, .ov-player-pip']]) {
+                for (const el of player.querySelectorAll(selector)) {
+                    let hidden = false;
+                    for (let node = el; node && node !== player.parentElement; node = node.parentElement) {
+                        const css = win && win.getComputedStyle ? win.getComputedStyle(node) : null;
+                        if (node.hidden || (css && (css.display === 'none' || css.visibility === 'hidden' || css.visibility === 'collapse' || css.opacity === '0'))) { hidden = true; break; }
+                    }
+                    if (hidden) continue;
+                    const r = el.getBoundingClientRect();
+                    const l = Math.max(r.left, f.left), t = Math.max(r.top, f.top);
+                    const right = Math.min(r.right, f.right), down = Math.min(r.bottom, f.bottom);
+                    if (!(right > l && down > t)) continue;
+                    const x = Math.floor(l - f.left), y = Math.floor(t - f.top);
+                    out.push({ kind, x, y, w: Math.ceil(right - f.left) - x, h: Math.ceil(down - f.top) - y });
+                }
+            }
+            return out;
+        }
+        return {
+            reset() { last = null; },
+            send() {
+                if (typeof bottom !== 'function' && !player) return;
+                const px = typeof bottom === 'function' ? Math.max(0, Math.round(Number(bottom()) || 0)) : 0;
+                const data = { type: 'ov-bot-safe', bottom: px, boxes: boxes() };
+                const key = JSON.stringify(data);
+                if (key === last) return;
+                last = key;
+                send(data);
+            },
+        };
     }
 
     function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, safeBottom = null, video = null, canvas = null, win = typeof window !== 'undefined' ? window : null }) {
@@ -658,17 +701,11 @@
         };
         // How much of the frame's foot the page's own controls cover (12-12, Maticus: a stage's join card sat under the
         // player's scrub bar): the stage keeps its sheets and chips above it. Sent with the shape, when it changes.
-        let safeSent = -1;
-        const sendSafe = () => {
-            if (typeof safeBottom !== 'function') return;
-            const px = Math.max(0, Math.round(Number(safeBottom()) || 0));
-            if (px === safeSent) return;
-            safeSent = px;
-            reply({ type: 'ov-bot-safe', bottom: px });
-        };
-        const shapeLoad = () => { shapeSent = ''; safeSent = -1; sendShape(); sendSafe(); };
+        const safeArea = safeAreaSender({ frame, player: frame.closest ? frame.closest('#video-container') : null, win, bottom: safeBottom, send: reply });
+        const sendSafe = () => safeArea.send();
+        const shapeLoad = () => { shapeSent = ''; safeArea.reset(); sendShape(); sendSafe(); };
         if ((video || safeBottom) && typeof frame.addEventListener === 'function') frame.addEventListener('load', shapeLoad);
-        const shapeTimer = (video || safeBottom) && typeof win.setInterval === 'function' ? win.setInterval(() => { sendShape(); sendSafe(); }, 2000) : 0;   // a new <video> after a reconnect; the bar's height
+        const shapeTimer = (video || safeBottom) && typeof win.setInterval === 'function' ? win.setInterval(() => { sendShape(); sendSafe(); }, 2000) : 0;   // a new element or a moved control
         if (video) sendShape();
         sendSafe();
         // A new size of the window moves the drawn picture: say it again at once (the interval is the fallback).
@@ -692,5 +729,5 @@
         };
     }
 
-    return { createAvailability, watchStatus, OFFLINE_GRACE_MS, drawnRect, shownPicture, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
+    return { createAvailability, watchStatus, OFFLINE_GRACE_MS, drawnRect, shownPicture, safeAreaSender, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
 });

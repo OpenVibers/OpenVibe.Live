@@ -3,6 +3,8 @@ const db = require('../db/database');
 const mediaQueue = require('./media-queue');
 const { requireAuth, optionalAuth } = require('../auth/auth');
 const downloader = require('./media-downloader');
+// Every request row this router answers with goes through publicMediaRequest: no file_path, no raw last_error.
+const { publicMediaRequest } = require('../web/serializers');
 
 const router = express.Router();
 
@@ -248,7 +250,7 @@ router.post('/request', requireAuth, async (req, res) => {
 
         const remaining = await require('../monetization/wallet-client')
             .balanceForToken(require('../auth/auth').extractToken(req)).catch(() => null);
-        res.status(201).json({ request, remaining: remaining ?? 0 });
+        res.status(201).json({ request: publicMediaRequest(request), remaining: remaining ?? 0 });
     } catch (err) {
         if (err && err.code === 'api_token_refused') return res.status(403).json({ error: err.message, code: err.code });
         res.status(400).json({ error: err.message || 'Failed to add request' });
@@ -258,7 +260,7 @@ router.post('/request', requireAuth, async (req, res) => {
 router.post('/start', requireAuth, async (req, res) => {
     try {
         const request = await mediaQueue.startNext(await resolveQueueTarget(req));
-        res.json({ request });
+        res.json({ request: publicMediaRequest(request) });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message || 'Failed to start next request' });
     }
@@ -269,7 +271,7 @@ router.post('/advance', requireAuth, async (req, res) => {
         const target = await resolveQueueTarget(req);
         const ended = await mediaQueue.finishCurrent(target, req.body.status === 'skipped' ? 'skipped' : 'played');
         const next = await mediaQueue.startNext(target);
-        res.json({ ended, next });
+        res.json({ ended: publicMediaRequest(ended), next: publicMediaRequest(next) });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message || 'Failed to advance queue' });
     }
@@ -286,7 +288,7 @@ router.post('/queue/:id/play', requireAuth, async (req, res) => {
         await db.updateMediaRequest(request.id, { queue_position: 0 });
         await db.renormalizePendingMediaRequestPositions(target);
         const started = await mediaQueue.startNext(target);
-        res.json({ request: started });
+        res.json({ request: publicMediaRequest(started) });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message || 'Failed to start request' });
     }
@@ -295,7 +297,7 @@ router.post('/queue/:id/play', requireAuth, async (req, res) => {
 router.post('/queue/:id/skip', requireAuth, async (req, res) => {
     try {
         const request = await mediaQueue.skip(await resolveQueueTarget(req), cleanInt(req.params.id, 0));
-        res.json({ request });
+        res.json({ request: publicMediaRequest(request) });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message || 'Failed to skip request' });
     }
@@ -305,7 +307,7 @@ router.post('/queue/:id/move', requireAuth, async (req, res) => {
     try {
         const direction = req.body.direction === 'down' ? 'down' : 'up';
         const request = await mediaQueue.move(await resolveQueueTarget(req), cleanInt(req.params.id, 0), direction);
-        res.json({ request });
+        res.json({ request: publicMediaRequest(request) });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message || 'Failed to reorder request' });
     }
@@ -314,7 +316,7 @@ router.post('/queue/:id/move', requireAuth, async (req, res) => {
 router.delete('/queue/:id', requireAuth, async (req, res) => {
     try {
         const request = await mediaQueue.skip(await resolveQueueTarget(req), cleanInt(req.params.id, 0));
-        res.json({ request });
+        res.json({ request: publicMediaRequest(request) });
     } catch (err) {
         res.status(err.status || 400).json({ error: err.message || 'Failed to remove request' });
     }
@@ -398,7 +400,7 @@ router.post('/queue/:id/refund', requireAuth, async (req, res) => {
         // Played to the end is paid for: a press from a page that still shows it gives nothing back.
         if (request.status === 'played') return res.status(409).json({ error: 'It already played to the end, so there is nothing to refund.' });
         const amount = await mediaQueue.refund(request.id);
-        res.json({ refunded: amount, request: await db.getMediaRequestById(request.id) });
+        res.json({ refunded: amount, request: publicMediaRequest(await db.getMediaRequestById(request.id)) });
     } catch (err) {
         res.status(400).json({ error: err.message || 'Failed to refund' });
     }
@@ -413,7 +415,7 @@ router.post('/queue/:id/fail', requireAuth, async (req, res) => {
             return res.status(403).json({ error: 'Only the channel owner or its mods can report failures' });
         }
         const failed = await mediaQueue.failRequest(request.id, req.body.error || 'Playback failed');
-        res.json({ request: failed });
+        res.json({ request: publicMediaRequest(failed) });
     } catch (err) {
         res.status(400).json({ error: err.message || 'Failed to report failure' });
     }

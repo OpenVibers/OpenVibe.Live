@@ -144,6 +144,12 @@
 a.recent-stream-row:hover .recent-stream-thumb { transform: translateY(-2px); box-shadow: 0 8px 18px -10px rgba(0, 0, 0, .6); }
 .recent-stream-row.is-live .recent-stream-thumb { box-shadow: 0 0 0 2px var(--live, #ef4444); }
 .recent-stream-tag { position: absolute; left: 6px; bottom: 6px; padding: 2px 7px; border-radius: 6px; font-size: .75rem; font-weight: 700; color: #fff; background: rgba(0, 0, 0, .66); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+/* A dark replay still has its own link and duration. Keep the words in flow so a long, wrapped duration cannot cover them. */
+.recent-stream-thumb.is-dark { aspect-ratio: auto; grid-template-columns: minmax(0, 1fr); place-items: stretch; }
+.recent-stream-thumb.is-dark::before { content: ''; grid-area: 1 / 1; padding-top: 56.25%; }
+.recent-stream-dark-body { grid-area: 1 / 1; display: flex; flex-direction: column; justify-content: space-between; gap: 3px; min-width: 0; padding: 6px; }
+.recent-stream-thumb.is-dark .recent-stream-tag { position: static; align-self: start; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
+.recent-stream-no-picture { align-self: center; margin-block: auto; text-align: center; font-size: .75rem; font-weight: 600; line-height: 1.2; color: var(--text-primary); }
 .recent-stream-row.is-live .recent-stream-tag { background: var(--live-red-fill); }
 /* A stream with no recording says so on its picture, and the picture is the struck-out camera, quieter. */
 .recent-stream-row.is-unrecorded .recent-stream-thumb { background: repeating-linear-gradient(135deg, var(--bg-tertiary) 0 10px, var(--bg-secondary) 10px 20px); }
@@ -2103,13 +2109,20 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 @media (min-width: 700px) { .hero-apps { min-height: 220px; } }
 .hero-primary { display: grid; justify-items: center; gap: 12px; width: 100%; }
 .hb-stream {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 24px;
+    position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 24px;
     min-height: 48px; border: 0; border-radius: var(--radius-pill); font: inherit; font-size: 1.125rem; font-weight: 750;
     color: oklch(from var(--live-red) .19 .04 h);
     background: linear-gradient(105deg, oklch(from var(--live-red) .73 c h), oklch(from var(--warning) .8 c 52));
     box-shadow: 0 6px 16px -8px var(--live-red);
 }
 .hb-stream small { font-size: .8125rem; font-weight: 550; }
+/* The way to go live turns through all five (app-home.js, the hero's third track); its place is as wide as the longest from
+   the first paint on, so the button and all around it stand still. */
+.hero-way { display: inline-grid; justify-items: start; text-align: start; white-space: nowrap; }
+.hero-way::after { content: attr(data-room); height: 0; overflow: hidden; visibility: hidden; }
+.hero .hb-stream .hero-ghost { display: block; text-align: start; white-space: nowrap; --hw: oklch(from var(--live-red) .19 .04 h); }
+.hero-way.hero-ghost::after { content: none; }
+.hb-stream .hero-w { background-image: linear-gradient(100deg, var(--hw) 42%, color-mix(in oklab, var(--hw) 35%, #fff) 50%, var(--hw) 58%); }
 .hb-stream:hover { filter: brightness(1.06); }
 /* Five across at the default text size, down to a 360 px phone (3.5rem: five 56 px columns and their gaps fit 336 px);
    larger text (Display text size) wraps the row instead of cutting a name.
@@ -2125,11 +2138,15 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 }
 .hero-methods a > i { font-size: 18px; margin-bottom: 4px; color: var(--accent-light); }
 .hero-methods small { color: var(--text-secondary); font-size: .75rem; }
+.hero-methods a { transition: border-color .35s, background-color .35s; }
+.hero-methods a.is-way { border-color: color-mix(in srgb, var(--accent-light) 60%, transparent); }
 .hero-methods a:hover { border-color: var(--accent-light); background: var(--bg-hover); }
 .hero-methods a:active, .hb-stream:active { box-shadow: inset 0 0 0 2px currentColor; }
 .hero .hero-golive-note { margin: 0; font-size: .8125rem; color: var(--text-secondary); }
-.hero-golive-note a { position: relative; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
-.hero-golive-note a::before { content: ''; position: absolute; inset: -12px 0; }
+.hero-golive-note a { position: relative; z-index: 1; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
+/* A 44 px place to tap around 19.5 px of words: 12 px up (the gap to the ways to go live, so it covers none of them) and
+   13 px down, over the empty top edge of the row of apps (z-index: 1 puts it above that row's track). */
+.hero-golive-note a::before { content: ''; position: absolute; inset: -12px 0 -13px; }
 .hero :is(.hero-copy-pause, .hb-stream, .hero-methods a, .hero-golive-note a):focus-visible { outline: 2px solid var(--accent-light); outline-offset: 2px; }
 @media (max-width: 640px) {
     #page-home .hero { padding-inline: 12px; }

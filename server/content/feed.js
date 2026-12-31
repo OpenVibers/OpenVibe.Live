@@ -226,6 +226,12 @@ async function aiPasteShown(p, meta) {
     return await shownNow.streamShown(sid);
 }
 
+async function recapPictureNow(userId, vodId) {
+    const got = await hiddenStreams.forUser(userId).catch(() => null);
+    const p = got && got.complete && got.pictures ? got.pictures.get(Number(vodId)) : null;
+    return p && p.audience === 'public' ? media.publicUrl(p.url) || null : null;
+}
+
 async function recapItem(r) {
     let j = parseJson(r.json);
     if (!j || !j.write || !j.stream) return null;
@@ -239,12 +245,16 @@ async function recapItem(r) {
     await require('../recap/recap').withoutErased(j);
     // Nor a clip that is no longer public: its title is not in the headline or the summary.
     j = await require('../recap/recap').withClipsNow(j);
+    // Its picture as Media names it now: a recording made private since the report was written has new picture names.
+    // Taken from the streamer's recordings as Media listed them for the check above (hidden-streams.forUser, kept 60 s and
+    // asked once for pages at once), so a card costs no Media read of its own. Only a public recording's; unknown: none.
+    const pic = j.vod ? await recapPictureNow(r.user_id, j.vod.id) : null;
     return {
         kind: 'recap', id: Number(r.stream_id), href: `/recap/${Number(r.stream_id)}`,
         title: clean(j.write.headline || j.stream.title, 140) || 'After-show report',
         created_at: iso(r.created_at), views: num(j.stream.peak_viewers),
         duration_seconds: Math.round(num(j.stream.duration_seconds)),
-        thumbnail_url: j.vod && j.vod.thumbnail_url ? media.publicUrl(j.vod.thumbnail_url) : null,
+        thumbnail_url: pic,
         excerpt: j.write.summary ? clean(j.write.summary, 260) : null,
         grade: ['S', 'A', 'B', 'C'].includes(j.write.grade) ? j.write.grade : null,
         stream_title: clean(j.stream.title, 120) || null,

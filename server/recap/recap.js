@@ -519,13 +519,15 @@ async function clipsNowAnswer(r) {
         if (!complete || !chain.length) return null;
         const media = require('../media-client');
         const outs = await Promise.all(chain.map((s) => media.listClips({ stream_id: Number(s.id), limit: 500 }, { timeoutMs: CLIP_CHECK_MS })));
-        const listed = new Set();
+        const listed = new Map();
         for (const out of outs) {
             const rows = Array.isArray(out) ? out : (out && Array.isArray(out.clips) ? out.clips : null);
             if (!rows) return null;
-            for (const c of rows) if (c && c.id != null && isPublic(c)) listed.add(String(c.id));
+            for (const c of rows) if (c && c.id != null && isPublic(c)) listed.set(String(c.id), c);
         }
-        return stored.filter((c) => c && c.id != null && listed.has(String(c.id)));
+        // Its picture as Media names it now, not the stored name: one made private and public again has new names.
+        return stored.filter((c) => c && c.id != null && listed.has(String(c.id)))
+            .map((c) => ({ ...c, thumbnail_url: media.publicUrl(listed.get(String(c.id)).thumbnail_url) || null }));
     } catch { return null; }
 }
 const CLIP_CHECK_MS = 5000;
@@ -603,6 +605,33 @@ async function headlinesNow(items, { until = 0, onLate = null } = {}) {
     } finally { clearTimeout(timer); }
 }
 const LATE = Symbol('late');
+
+/**
+ * The report with its recording's picture as OpenVibe.Media names it now. Media gives a recording made private new
+ * picture names and takes the old ones away, and signs a private one's names for some hours only (OpenVibe.Media
+ * private-pictures.js), so the name stored when the report was written may be a blank picture by now.
+ * `audience`: what the reader was let in by. A picture of a recording Media now says is stricter than that is left out;
+ * the streamer passes null. When Media does not answer, or the recording is gone, the report has no picture, never the
+ * stored name.
+ */
+async function vodPictureNow(r, opts = {}) { return (await vodPictureAt(r, opts)).report; }
+/** vodPictureNow, and `audience`: the one Media gave the recording in that same answer (null when there is no recording,
+ *  Media did not answer or it is gone). A reply that may be kept in a shared cache is decided by it, not by an audience
+ *  read before: a recording made private while the report was read has a signed private picture now. */
+async function vodPictureAt(r, { audience = 'public', timeoutMs = PICTURE_CHECK_MS } = {}) {
+    if (!r || !r.vod) return { report: r, audience: null };
+    let url = null, at = null;
+    try {
+        const id = Number(r.vod.id);
+        const media = require('../media-client');
+        const v = Number.isSafeInteger(id) && id > 0 ? await media.getVod(id, { timeoutMs }) : null;
+        at = v && Number(v.id) === id ? require('../media-proxy/hidden-streams').rowAudience(v) : null;
+        const shown = at && (audience == null || require('../rundown/visibility').stricter(audience, at) === audience);
+        url = shown ? media.publicUrl(v.thumbnail_url) || null : null;
+    } catch { url = null; at = null; }
+    return { report: { ...r, vod: { ...r.vod, thumbnail_url: url } }, audience: at };
+}
+const PICTURE_CHECK_MS = 3000;
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
@@ -697,13 +726,53 @@ async function listRecaps(userId, limit = 6) {
     // Nor a clip that is no longer public (headlinesNow): the channel list and "more nights like this" print it.
     await headlinesNow(rows);
     return rows.map(({ r, j }) => {
-        try { return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
+        try { return listed({ stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: null }, userId, j); } catch { return null; }
     }).filter(Boolean);
+}
+
+// A list row → the streamer and the recording its stored report names, for listPicturesNow; never sent to a reader.
+const listedVod = new WeakMap();
+function listed(row, userId, j) { listedVod.set(row, { userId: Number(userId), vodId: j.vod ? Number(j.vod.id) : null }); return row; }
+
+/**
+ * List rows (from listRecaps or listRecentRecaps) with their recording's picture as OpenVibe.Media names it now, never the
+ * stored name: Media gives a recording made private new picture names and takes the old ones away, so a stored name is
+ * blank after that, also once it is public again. Read from the same answer of Media that tells which reports strangers
+ * may see (hidden-streams.forUser, kept 60 s and dropped when a recording changes), so a list costs no extra Media read.
+ * `own`: the streamer's own list, which also shows a picture of a recording that is not public; anybody else gets only a
+ * public recording's. A streamer Media has not answered for within `budgetMs`, or did not answer for: no pictures this
+ * time, and `onLate()` is called once so the list is not kept in a shared cache.
+ */
+async function listPicturesNow(rows, { own = false, budgetMs = 0, onLate = null } = {}) {
+    const list = Array.isArray(rows) ? rows : [];
+    const refs = list.map((r) => (r && listedVod.get(r)) || null);
+    const people = [...new Set(refs.filter((x) => x && x.vodId).map((x) => x.userId))];
+    const LATE = Symbol('late');
+    let timer = null;
+    const late = budgetMs > 0 && people.length ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, LATE); }) : null;
+    let found;
+    try {
+        const hidden = require('../media-proxy/hidden-streams');
+        found = new Map(await Promise.all(people.map(async (uid) => {
+            const ask = hidden.forUser(uid).catch(() => null);
+            const got = late ? await Promise.race([ask, late]) : await ask;
+            return [uid, got && got !== LATE && got.complete ? (got.pictures || new Map()) : null];
+        })));
+    } finally { clearTimeout(timer); }
+    if (onLate && [...found.values()].some((p) => p === null)) onLate();
+    const media = require('../media-client');
+    return list.map((r, i) => {
+        const ref = refs[i];
+        const pics = ref && ref.vodId ? found.get(ref.userId) : null;
+        const p = pics ? pics.get(ref.vodId) : null;
+        const url = p && (own || p.audience === 'public') ? media.publicUrl(p.url) || null : null;
+        return { ...r, thumbnail_url: url };
+    });
 }
 
 /** Latest recaps site-wide (for discovery surfaces): only those strangers may see. `budgetMs`, `onLate`: see everyoneOnly. */
 async function listRecentRecaps(limit = 6, excludeUserId = null, { budgetMs = 0, onLate = null } = {}) {
-    const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
+    const rows = await db.all(`SELECT r.stream_id, r.user_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
         ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
     const until = budgetMs > 0 ? Date.now() + budgetMs : 0;
@@ -711,7 +780,9 @@ async function listRecentRecaps(limit = 6, excludeUserId = null, { budgetMs = 0,
     await withoutErasedAll(shown.map((x) => x.j));
     // Nor a clip that is no longer public (headlinesNow), asked within what is left of the same budget.
     await headlinesNow(shown, { until, onLate });
-    return shown.map(({ r, j }) => { try { return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
+    const out = shown.map(({ r, j }) => { try { return listed({ stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: null }, r.user_id, j); } catch { return null; } }).filter(Boolean);
+    // Their pictures as Media names them now (listPicturesNow), in the same budget: Media's answer is already kept by now.
+    return await listPicturesNow(out, { budgetMs, onLate });
 }
 
 /** Streams that ended recently, ran long enough, and have no recap yet. */
@@ -834,5 +905,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, withClipsNow, withoutGoneClips, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, withClipsNow, withoutGoneClips, vodPictureNow, vodPictureAt, listRecaps, listPicturesNow, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };
