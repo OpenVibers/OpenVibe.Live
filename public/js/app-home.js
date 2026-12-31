@@ -327,8 +327,9 @@ function _syncHeroCopy(view) {
             track.index = Math.max(0, track.values.indexOf(track.node.textContent));
             track.show(track.values[track.index]);
         }
-        if (track === copy.way && !_heroTalks(copy)) {   // no lines that turn, so no Pause either: Go live names the browser
-            if (track.index) track.show(track.values[track.index = 0]);
+        if (track === copy.way && !_heroTalks(copy)) {   // no lines that turn, so no Pause either: Go live names the browser,
+            const k = track.held ? Math.max(0, track.values.indexOf(track.held.dataset.way)) : 0;   // or the way held
+            if (track.index !== k) track.show(track.values[track.index = k]);
             continue;
         }
         if (stopped || track.values.length < 2) continue;
@@ -395,8 +396,9 @@ function _mountHeroCopy(view) {
     // A hand and the keyboard hold apart: the hand's way is named while it is there, and when it leaves the way the
     // keyboard is still on comes back; only when neither holds does the change go on.
     const hold = () => {
-        const a = way.held = way.hand || way.key || null, k = ways.indexOf(a);
-        if (a && k !== way.index) { way.index = k; way.animation?.cancel(); way.animation = null; way.show(way.values[k]); }
+        const a = way.held = way.hand || way.key || null;
+        const k = a ? ways.indexOf(a) : _heroTalks(copy) ? way.index : 0;   // let go with no lines that turn: the browser again
+        if (k !== way.index) { way.index = k; way.animation?.cancel(); way.animation = null; way.show(way.values[k]); }
     };
     for (const a of way.node ? ways : []) {
         a.addEventListener('pointerenter', () => { way.hand = a; hold(); });

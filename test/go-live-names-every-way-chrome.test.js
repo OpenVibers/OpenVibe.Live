@@ -4,7 +4,8 @@
  * animation/transition since there is many dif ways to stream"). In a real Chrome, at 390 and 1280 px, on the booted app:
  *   - the page sends "in your browser" (the first paint, crawlers, no script); the five ways follow, each with its tile marked;
  *   - the change is drawn by the hero's own turn, and the button and all under it keep their boxes to the pixel;
- *   - a hand or the keyboard on a way names it at once and holds it; a hand that leaves gives the keyboard's way back;
+ *   - a hand or the keyboard on a way names it at once and holds it, across the AI's lines withdrawn and back; a hand
+ *     that leaves gives the keyboard's way back;
  *     Pause and motion Off stop the change;
  *   - a screen reader hears "Go live" all the while.
  *   node --import ./test/helpers/pg-preload.mjs test/go-live-names-every-way-chrome.test.js
@@ -66,6 +67,24 @@ const said = `(() => { const w = document.getElementById('hero-way'); return { t
 
             await p.evaluate(`document.querySelector('.hero-methods a[data-way="with FFmpeg"]').focus(), 1`);
             assert.strictEqual((await p.evaluate(said)).text, 'with FFmpeg', `${L}: the way the keyboard is on is named at once`);
+            // held-across-withdrawal: the AI's lines go and a fresh batch comes while the keyboard stays on FFmpeg.
+            const way = () => p.evaluate(said).then(({ text, marked }) => ({ text, marked })), ffmpeg = { text: 'with FFmpeg', marked: ['with FFmpeg'] };
+            const withdraw = (n) => p.evaluate(`_applyHeroSlogans(_heroSloganView, { state: 'disabled', observed_at: ${LINES.observed_at + n} })`);
+            const fresh = (n) => p.evaluate(`_applyHeroSlogans(_heroSloganView, ${JSON.stringify({ ...LINES, updated_at: LINES.updated_at + n, observed_at: LINES.observed_at + n })})`);
+            assert.strictEqual(await withdraw(1), true, `${L}: the AI's lines are withdrawn`);
+            assert.deepStrictEqual(await way(), ffmpeg, `${L}: held-across-withdrawal: the keyboard's way stays named and marked`);
+            assert.strictEqual(await p.evaluate(`_heroSloganView.copy.sync(), 1`), 1);
+            assert.deepStrictEqual(await way(), ffmpeg, `${L}: held-across-withdrawal: a sync with no lines keeps it`);
+            await p.evaluate(`document.activeElement.blur(), 1`);
+            assert.deepStrictEqual(await way(), { text: 'in your browser', marked: ['in your browser'] }, `${L}: let go with no lines that turn, Go live names the browser`);
+            await p.evaluate(`document.querySelector('.hero-methods a[data-way="with FFmpeg"]').focus(), 1`);
+            assert.deepStrictEqual(await way(), ffmpeg, `${L}: the keyboard names it again`);
+            assert.strictEqual(await fresh(2), true, `${L}: a fresh batch of lines came`);
+            assert.deepStrictEqual(await way(), ffmpeg, `${L}: held-across-withdrawal: still FFmpeg with the fresh batch`);
+            assert.strictEqual(await withdraw(3), true, `${L}: withdrawn once more`);
+            assert.deepStrictEqual(await way(), ffmpeg, `${L}: held-across-withdrawal: and again`);
+            assert.strictEqual(await fresh(4), true, `${L}: the lines come back for the rest`);
+            assert.deepStrictEqual(await way(), ffmpeg, `${L}: held-across-withdrawal: held through it all`);
             await p.evaluate('new Promise((r) => setTimeout(() => r(1), 4200))');
             assert.strictEqual((await p.evaluate(said)).text, 'with FFmpeg', `${L}: and held`);
             // focus-survives-pointerleave: a hand passes over another way and goes, the keyboard is still on FFmpeg.
