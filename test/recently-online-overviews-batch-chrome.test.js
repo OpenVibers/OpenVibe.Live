@@ -60,7 +60,7 @@ const server = http.createServer((req,res) => {
         await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
         browser=await h.launch({tmpDir:dir});
         for(const width of [390,1280]) for(const theme of ['vibe','daylight']) for(const frame of ['no','yes']) {
-            const tab=await h.openPage(browser,await browser.newContext(),{width,height:900});
+            const tab=await h.openPage(browser,await browser.newContext(),{width,height:width===390?844:900});
             await tab.goto(`http://127.0.0.1:${server.address().port}/?theme=${theme}&frame=${frame}`);
             for (const mode of ['initial','append','replace']) {
                 const {observed,cards}=await tab.evaluate(`run('${mode}')`);
@@ -78,7 +78,9 @@ const server = http.createServer((req,res) => {
             for (const type of ['rawKeyDown','keyUp']) await tab.send('Input.dispatchKeyEvent',{type,key:' ',code:'Space',windowsVirtualKeyCode:32});
             await new Promise(resolve=>setTimeout(resolve,100));
             assert.deepEqual(await tab.evaluate(`[${button}.textContent,${button}.getAttribute('aria-expanded')]`),['Less','true']);
-            const point=await tab.evaluate(`(()=>{const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+            // The open summary can push Less below the fold (font metrics differ by machine): tap it where a person would see it.
+            const point=await tab.evaluate(`(()=>{${button}.scrollIntoView({block:'center',behavior:'instant'});const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+            assert.ok(await tab.evaluate(`document.elementFromPoint(${point.x},${point.y})===${button}`),'Less is on screen where it is tapped');
             if(width===390){await tab.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await tab.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await tab.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
             else {await tab.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});await tab.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});}
             await new Promise(resolve=>setTimeout(resolve,300));
