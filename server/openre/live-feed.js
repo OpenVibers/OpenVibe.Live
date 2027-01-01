@@ -12,8 +12,10 @@
  *   stop(id)   the consumers close and the session there ends.
  *   move(id)   a new OpenRestream worker took the feed (PUT /internal/openre/feeds/:id): its session was made with
  *              the old consumers' RTP parameters and new consumers get new SSRCs, so the feed is announced again.
- * A Live restart closes the consumers (the plane keeps untagged transports of no one); the boot's resume announces
- * again, and a 200 (a session OpenRestream kept from before, with parameters that are not these) is ended first.
+ * A Live restart: the consumers' transports are tagged `appData.openreFeed` (the stream, the session, the kinds), so the
+ * plane keeps them and the next Live takes them back (adopt(), from webrtc-sfu.js _adoptPlane): the RTP never stops
+ * and no platform reconnects. A feed the plane did not carry whole is announced again by the boot's resume, and a 200
+ * (a session OpenRestream kept from before, with parameters that are not these) is ended first.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -89,7 +91,8 @@ async function announce(feed) {
         }
         for (const p of [video, audio].filter(Boolean)) {
             if (!current(feed)) break;
-            feed.transports.push(await s.createPlainConsumer(feed.roomId, p.id, null, null, null, { paused: true }));
+            feed.transports.push(await s.createPlainConsumer(feed.roomId, p.id, null, null, null,
+                { paused: true, appData: { openreFeed: { streamId: feed.streamId, kind: p === video ? 'video' : 'audio' } } }));
         }
         if (!current(feed)) { closeConsumers(feed); return 'busy'; }
         const body = { live_slot_id: String(feed.slotId), live_stream_id: String(feed.streamId),
@@ -108,6 +111,10 @@ async function announce(feed) {
             await s.setPlainConsumerPaused(feed.roomId, t.transportId, false);
         }
         Object.assign(feed, { state: 'fed', lastError: null, attempts: 0 });
+        const tag = { streamId: feed.streamId, sessionId: feed.sessionId, kinds: feed.transports.map((t) => t.kind) };
+        for (const t of feed.transports) {
+            s.tagPlainTransport(feed.roomId, t.transportId, { openreFeed: { ...tag, kind: t.kind } }).catch(() => { /* the plane went: nothing to carry */ });
+        }
         console.log(`[OpenRe.Stream] stream ${feed.streamId} feeds session ${feed.sessionId} (${feed.transports.map((t) => t.kind).join('+')}); Live runs no restream for it`);
         return 'fed';
     } catch (err) {
@@ -156,8 +163,44 @@ function move(streamId, { sessionId } = {}) {
     return true;
 }
 
+/**
+ * After Live (re)attaches to a media plane: the feed's tagged transports the plane still holds ({ roomId, transport,
+ * info } each, info as createPlainConsumer's) are this process's feed again, on the same session there. A feed with a
+ * kind missing is closed (the boot's resume announces it anew); one of a stream no longer live is closed and its
+ * session there ended. A failed read closes it too: the resume decides then, as after a restart without a plane.
+ */
+async function adopt(carried = []) {
+    const byStream = new Map();
+    for (const c of carried) {
+        const tag = (c.transport.appData && c.transport.appData.openreFeed) || {};
+        const id = Number(tag.streamId);
+        byStream.set(id, [...(byStream.get(id) || []), { c, tag }]);
+    }
+    for (const [id, parts] of byStream) {
+        const close = () => parts.forEach(({ c }) => sfu().closePlainConsumer(c.roomId, c.transport.id));
+        const { sessionId, kinds = [] } = parts[0].tag;
+        const whole = !!sessionId && kinds.includes('video') && parts.every(({ c, tag }) => c.info && tag.sessionId === sessionId)
+            && kinds.every((k) => parts.some(({ tag }) => tag.kind === k));
+        if (!whole || feeds.has(id)) { close(); continue; }
+        let stream, subject;
+        try {
+            stream = await db.getStreamById(id);
+            subject = stream && await require('../auth/identity-sync').subjectOf(stream.user_id);
+        } catch { close(); continue; }
+        const roomId = parts[0].c.roomId;
+        const feed = { streamId: id, userId: stream && stream.user_id, slotId: stream && stream.managed_stream_id, roomId, subject, state: 'fed',
+            sessionId, transports: parts.map(({ c }) => c.info), lastError: null, attempts: 0, since: Date.now(), timer: null };
+        if (!stream || !stream.is_live || !subject) { close(); await endThere(feed, subject ? sessionId : null, 'stream_ended'); continue; }
+        feeds.set(id, feed);
+        console.log(`[OpenRe.Stream] stream ${id} feeds session ${sessionId} again after the restart (${kinds.join('+')}): the platforms stay connected`);
+    }
+}
+
+/** The OpenRestream session a stream feeds now, or null. */
+const sessionOf = (streamId) => { const f = feeds.get(Number(streamId)); return f && f.state === 'fed' ? f.sessionId : null; };
+
 /** For the admin page: who is fed, where, and the last error. */
 const list = () => [...feeds.values()].map((f) => ({ stream_id: f.streamId, user_id: f.userId, state: f.state, session_id: f.sessionId,
     kinds: f.transports.map((t) => t.kind), last_error: f.lastError, since: new Date(f.since).toISOString() }));
 
-module.exports = { start, stop, move, list, settings, _feeds: feeds };
+module.exports = { start, stop, move, adopt, sessionOf, list, settings, _feeds: feeds };

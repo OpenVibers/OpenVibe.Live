@@ -256,6 +256,9 @@ class RestreamManager extends EventEmitter {
      * earlier run (a callback, a refresh in flight) can never be read as the current one, and Stop → Start is a
      * new attempt even on the same destination.
      */
+    /** The next attempt number of this process, for a run Live does not make itself (OpenRestream's, server/openre/destinations.js). */
+    nextAttempt() { return ++this._attempts; }
+
     _newAttempt(session) {
         session.attempt = ++this._attempts;
         return session.attempt;

@@ -104,6 +104,19 @@ The stream-slot settings form (`broadcast-workspace.js`) exposes per destination
 quality preset, video/audio bitrate, fps, x264 encoder speed, and for `srt://` URLs the latency
 and passphrase.
 
+## A person on OpenRestream
+
+For a person whose restreams go through OpenRestream (`LIVE_RESTREAM_BY`, `users.restream_by`:
+`server/openre/restream-by.js`), the Restream sheet, the Go live panel, the slot settings and every
+`/api/restream/*` route read and write their destinations at OpenRestream, as that person
+(`server/openre/destinations.js`, through `openvibe-sdk/openre`). The answers keep Live's shape: each
+destination keeps a number (`openre_destination_refs`: the id of the Live row it was moved from, or a
+new one), the key shows only its last four, and `/status` is the stream's outputs there in the words
+of Live's own status. Live's own switches of a destination (chat relay, keep the title, PowerChat)
+stay in that table. Turning a destination on, or pressing Start, during a stream hands the stream's
+one feed over (`server/openre/live-feed.js`); the feed's plain transports are tagged
+`appData.openreFeed`, so a Live restart takes them back and no platform reconnects.
+
 ## Your page there
 
 `server/profiles-elsewhere/` keeps your page on another site in step with what you set on OpenVibe.Live: one small

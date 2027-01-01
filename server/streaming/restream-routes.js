@@ -16,6 +16,12 @@ const restreamPlaces = require('./restream-places');
 const billingActions = require('../monetization/billing-actions');
 const money = require('../monetization/money-authority');
 const chatRelayService = require('../integrations/chat-relay-service');
+// Where a person's destinations are: Live's rows, or OpenRestream for a person on it (server/openre/destinations.js).
+// Both answer Live's row shape, so every answer below is the same for both.
+const { forUser: destinationsOf } = require('../openre/destinations');
+const liveFeed = require('../openre/live-feed');
+// An answer OpenRestream gave that the person can act on (an address it refuses, a held destination) keeps its status.
+const failStatus = (err) => (err && err.status >= 400 && err.status < 500 ? err.status : 500);
 
 const router = express.Router();
 
@@ -194,6 +200,7 @@ router.get('/presets', requireAuth, (req, res) => {
 router.get('/destinations', requireAuth, async (req, res) => {
     try {
         const managedStreamId = req.query.managed_stream_id ? parseInt(req.query.managed_stream_id) : null;
+        const store = await destinationsOf(req.user.id);
         let dests;
         if (managedStreamId) {
             // Verify ownership
@@ -201,11 +208,11 @@ router.get('/destinations', requireAuth, async (req, res) => {
             if (!ms || ms.user_id !== req.user.id) {
                 return res.status(403).json({ error: 'Not your stream slot' });
             }
-            dests = await db.getRestreamDestinationsForSlot(req.user.id, managedStreamId) || [];
+            dests = await store.forSlot(req.user.id, managedStreamId) || [];
         } else if (req.query.all === '1' || req.query.all === 'true') {
-            dests = await db.getRestreamDestinationsByUserId(req.user.id) || [];
+            dests = await store.ofUser(req.user.id) || [];
         } else {
-            dests = await db.getRestreamDestinationsForSlot(req.user.id, null) || [];
+            dests = await store.forSlot(req.user.id, null) || [];
         }
         res.json({ destinations: dests.map(sanitizeDest) });
     } catch (err) {
@@ -283,9 +290,10 @@ router.post('/destinations', requireAuth, async (req, res) => {
         if (resolvedSlotId && await refuseIfOpenre(res, resolvedSlotId)) return;
 
         // Enforce a reasonable limit per slot (or globally if no slot)
+        const store = await destinationsOf(req.user.id);
         const existing = resolvedSlotId
-            ? (await db.getRestreamDestinationsByManagedStream(resolvedSlotId) || [])
-            : (await db.getRestreamDestinationsByUserId(req.user.id) || []);
+            ? (await store.ofSlot(resolvedSlotId) || [])
+            : (await store.ofUser(req.user.id) || []);
         if (existing.length >= MAX_DESTINATIONS) {
             return res.status(400).json({ error: `Maximum ${MAX_DESTINATIONS} restream destinations allowed` });
         }
@@ -314,7 +322,7 @@ router.post('/destinations', requireAuth, async (req, res) => {
         if (!checked.ok) return res.status(400).json({ error: checked.error });
         finalUrl = checked.value;
 
-        const dest = await db.createRestreamDestination(req.user.id, {
+        const dest = await store.create(req.user.id, {
             platform,
             managed_stream_id: resolvedSlotId,
             name: name?.trim() || PLATFORM_PRESETS[platform]?.name || platform,
@@ -340,14 +348,15 @@ router.post('/destinations', requireAuth, async (req, res) => {
         res.json({ destination: sanitizeDest(dest) });
     } catch (err) {
         console.error('[Restream] Create destination error:', err.message);
-        res.status(500).json({ error: err.message || 'Failed to create restream destination' });
+        res.status(failStatus(err)).json({ error: err.message || 'Failed to create restream destination' });
     }
 });
 
 // ── PUT /destinations/:id — update a destination ─────────────
 router.put('/destinations/:id', requireAuth, async (req, res) => {
     try {
-        const dest = await db.getRestreamDestinationById(parseInt(req.params.id));
+        const store = await destinationsOf(req.user.id);
+        const dest = await store.get(parseInt(req.params.id));
         if (!dest || dest.user_id !== req.user.id) {
             return res.status(404).json({ error: 'Destination not found' });
         }
@@ -416,9 +425,10 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
 
         if (updates.keep_title !== undefined) {
             const site = require('../profiles-elsewhere').sites[dest.platform];
-            await db.setRestreamDestinationPageError(dest.id, relinkUrl ? `${site.label} needs one more permission to change your title. Link ${site.label} again to give it.` : null);
+            await store.setPageError(dest, relinkUrl ? `${site.label} needs one more permission to change your title. Link ${site.label} again to give it.` : null);
         }
-        const updated = await db.updateRestreamDestination(dest.id, updates);
+        const updated = await store.update(dest, updates);
+        if (!updated) return res.status(404).json({ error: 'Destination not found' });
         const changed = (key) => updates[key] !== undefined && updates[key] !== dest[key];
         const relayRetargeted = changed('channel_url') || changed('managed_stream_id');
         const relayDisabled = changed('chat_relay') && updates.chat_relay === 0;
@@ -431,7 +441,7 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         // Fixing a broken destination (new stream key, or re-enabling it) is the streamer's signal
         // that it should work now — lift any failure cooldown so it retries on the next go-live.
         if (updates.stream_key !== undefined || updates.server_url !== undefined || updates.enabled === 1) {
-            try { await db.clearRestreamDestinationCooldown(dest.id); } catch { /* */ }
+            try { await store.clearCooldown(dest); } catch { /* */ }
         }
 
         // If the destination was just DISABLED, stop any active video restream to it right now —
@@ -457,14 +467,15 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         res.json({ destination: sanitizeDest(updated), ...(relinkUrl ? { relink_url: relinkUrl } : {}) });
     } catch (err) {
         console.error('[Restream] Update destination error:', err.message);
-        res.status(500).json({ error: err.message || 'Failed to update destination' });
+        res.status(failStatus(err)).json({ error: err.message || 'Failed to update destination' });
     }
 });
 
 // ── DELETE /destinations/:id — delete a destination ──────────
 router.delete('/destinations/:id', requireAuth, async (req, res) => {
     try {
-        const dest = await db.getRestreamDestinationById(parseInt(req.params.id));
+        const store = await destinationsOf(req.user.id);
+        const dest = await store.get(parseInt(req.params.id));
         if (!dest || dest.user_id !== req.user.id) {
             return res.status(404).json({ error: 'Destination not found' });
         }
@@ -477,12 +488,12 @@ router.delete('/destinations/:id', requireAuth, async (req, res) => {
             chatRelayService.stopBridge(stream.id, dest.id);
         }
 
-        await db.deleteRestreamDestination(dest.id);
+        await store.remove(dest);
         restreamManager.clearDestinationViewerCount(dest.id);
         res.json({ ok: true });
     } catch (err) {
         console.error('[Restream] Delete destination error:', err.message);
-        res.status(500).json({ error: err.message || 'Failed to delete destination' });
+        res.status(failStatus(err)).json({ error: err.message || 'Failed to delete destination' });
     }
 });
 
@@ -492,7 +503,8 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
     // still reading the database cancels this start (startRestream refuses a stale ticket).
     const ticket = restreamManager.startTicket();
     try {
-        const dest = await db.getRestreamDestinationById(parseInt(req.params.id));
+        const store = await destinationsOf(req.user.id);
+        const dest = await store.get(parseInt(req.params.id));
         if (!dest || dest.user_id !== req.user.id) {
             return res.status(404).json({ error: 'Destination not found' });
         }
@@ -503,7 +515,7 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
 
         // Manual start = the streamer explicitly asking to retry. Lift any failure cooldown now,
         // regardless of whether they're live yet, so the next go-live isn't circuit-broken either.
-        try { await db.clearRestreamDestinationCooldown(dest.id); } catch { /* */ }
+        try { await store.clearCooldown(dest); } catch { /* */ }
 
         const stream = await getLiveStreamForDestination(dest, req.user.id, req.body?.streamId);
         if (!stream) {
@@ -511,6 +523,12 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
                 ? 'No live stream found for this stream slot. Go live on that slot first.'
                 : 'This destination has no stream slot assigned. Edit the destination and assign it to a stream slot, then go live on that slot.';
             return res.status(400).json({ error: message });
+        }
+        // On OpenRestream: the stream's one feed (handed over now if nothing was on) and this destination's output there.
+        if (store.by === 'openre') {
+            const r = await store.start(dest, stream);
+            if (!r) return res.status(404).json({ error: 'Destination not found' });
+            return res.json({ ok: true, status: r.status, attempt: r.attempt, ...restreamManager.statusSample() });
         }
 
         if (stream.protocol === 'webrtc') {
@@ -553,11 +571,13 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
 // ── POST /destinations/:id/stop — stop restream ─────────────
 router.post('/destinations/:id/stop', requireAuth, async (req, res) => {
     try {
-        const dest = await db.getRestreamDestinationById(parseInt(req.params.id));
+        const store = await destinationsOf(req.user.id);
+        const dest = await store.get(parseInt(req.params.id));
         if (!dest || dest.user_id !== req.user.id) {
             return res.status(404).json({ error: 'Destination not found' });
         }
         if (await refuseIfOpenre(res, dest.managed_stream_id)) return;
+        if (store.by === 'openre') await store.stop(dest);
 
         const liveStreams = await getLiveStreamsForDestination(dest, req.user.id);
         for (const stream of liveStreams) {
@@ -568,7 +588,7 @@ router.post('/destinations/:id/stop', requireAuth, async (req, res) => {
         res.json({ ok: true, ...restreamManager.statusSample() });
     } catch (err) {
         console.error('[Restream] Stop restream error:', err.message);
-        res.status(500).json({ error: err.message || 'Failed to stop restream' });
+        res.status(failStatus(err)).json({ error: err.message || 'Failed to stop restream' });
     }
 });
 
@@ -582,8 +602,12 @@ router.get('/status', requireAuth, async (req, res) => {
         const slots = {};
         // Everything below is read without a pause, so this one sample orders the whole answer.
         const sample = restreamManager.statusSample();
+        const store = liveStreams.length ? await destinationsOf(req.user.id) : null;
         for (const stream of liveStreams) {
-            allStatuses[stream.id] = restreamManager.getStreamStatus(stream.id);
+            // A stream fed to OpenRestream: its outputs there, in the same words (a stream Live restreams itself: Live's).
+            allStatuses[stream.id] = store.by === 'openre' && liveFeed.sessionOf(stream.id)
+                ? await store.statusOf(stream).catch((err) => { console.warn('[Restream] OpenRe.Stream outputs:', err.message); return []; })
+                : restreamManager.getStreamStatus(stream.id);
             slots[stream.id] = stream.managed_stream_id || null;
         }
         res.set('Cache-Control', 'no-store');
@@ -847,8 +871,9 @@ router.get('/oauth/:platform/callback', async (req, res) => {
             }
         }
         let destProvisioned = false;
-        if (managedStreamId) {
-            const existing = (await db.getRestreamDestinationsByManagedStream(managedStreamId))
+        const store = await destinationsOf(userId);
+        if (managedStreamId) try {
+            const existing = (await store.ofSlot(managedStreamId))
                 .find((d) => d.platform === platform);
             // A destination the person entered by hand belongs to them: linking an account never pairs its key
             // with the platform's default ingest URL or takes it over. Only destinations this link owns change.
@@ -869,20 +894,26 @@ router.get('/oauth/:platform/callback', async (req, res) => {
                     destFields.stream_key = info.stream_key;
                 }
                 if (existing) {
-                    await db.updateRestreamDestination(existing.id, destFields);
+                    await store.update(existing, destFields);
                     // A link again may carry the permission Keep title asked for: the next title says how it went.
-                    await db.setRestreamDestinationPageError(existing.id, null);
+                    await store.setPageError(existing, null);
                 } else {
-                    await db.createRestreamDestination(userId, {
+                    await store.create(userId, {
                         managed_stream_id: managedStreamId,
                         platform,
                         enabled: 1,
                         auto_start: 0,
+                        // OpenRestream keeps no destination without an address: the platform's own until a key fills it.
+                        ...(store.by === 'openre' && PLATFORM_PRESETS[platform].defaultServerUrl ? { server_url: PLATFORM_PRESETS[platform].defaultServerUrl } : {}),
                         ...destFields,
                     });
                 }
                 destProvisioned = true;
             }
+        } catch (err) {
+            // The account is linked either way; on OpenRestream a destination it would not take is added by hand.
+            if (store.by !== 'openre') throw err;
+            console.warn(`[Restream OAuth] ${platform}: OpenRe.Stream kept no destination for slot ${managedStreamId}: ${err.message}`);
         }
 
         return send({
@@ -922,7 +953,8 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
         if (destId == null || !Number.isFinite(destId)) {
             return res.status(422).json({ error: `Pick the linked ${name} destination to update`, live_status: conn.live_status || null });
         }
-        const dest = await db.getRestreamDestinationById(destId);
+        const store = await destinationsOf(req.user.id);
+        const dest = await store.get(destId);
         if (!dest || Number(dest.user_id) !== Number(req.user.id) || dest.platform !== platform
             || dest.connection_id == null || Number(dest.connection_id) !== Number(conn.id)) {
             return res.status(422).json({ error: `That destination is not linked to this ${name} account`, live_status: conn.live_status || null });
@@ -978,12 +1010,11 @@ router.post('/oauth/:platform/retry', requireAuth, async (req, res) => {
             await db.tx(async () => {
                 const stillSameChannel = await db.updatePlatformConnectionLiveStatusIfChannel(conn.id, null, conn.platform_user_id, conn.generation);
                 if (!stillSameChannel) { const e = new Error('channel changed'); e.code = 'restream_changed'; throw e; }
-                const saved = await db.updateRestreamDestination(dest.id, {
-                    server_url: checkedUrl.value,
-                    stream_key: ingest.stream_key,
-                    connection_id: conn.id,
-                }, dest.revision != null ? Number(dest.revision) : 1);
-                if (!saved || saved.stream_key !== ingest.stream_key) { const e = new Error('destination changed'); e.code = 'restream_changed'; throw e; }
+                const fields = { server_url: checkedUrl.value, stream_key: ingest.stream_key, connection_id: conn.id };
+                // OpenRestream gives a key back as its last four only.
+                const saved = store.by === 'openre' ? await store.update(dest, fields)
+                    : await db.updateRestreamDestination(dest.id, fields, dest.revision != null ? Number(dest.revision) : 1);
+                if (!saved || saved.stream_key !== (store.by === 'openre' ? ingest.stream_key.slice(-4) : ingest.stream_key)) { const e = new Error('destination changed'); e.code = 'restream_changed'; throw e; }
             });
         } catch (err) {
             if (err && err.code === 'restream_changed') {
