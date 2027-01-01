@@ -1,0 +1,32 @@
+/* Everybody plays (public/js/everybody-plays.js): the stream's poll under the player and in the studio's live controls. */
+.ov-poll { margin: 10px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); min-width: 0; }
+.ov-poll[hidden] { display: none; }
+.ov-poll-q { margin: 0 0 4px; font-size: 1rem; overflow-wrap: anywhere; }
+.ov-poll-how, .ov-poll-meta { margin: 0 0 8px; font-size: 0.85rem; color: var(--text-secondary); }
+.ov-poll-meta { margin: 8px 0 0; }
+.ov-poll-say { margin: 6px 0 0; font-size: 0.85rem; color: var(--text-secondary); }
+.ov-poll-say:empty { display: none; }
+.ov-poll-opts { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ov-poll-opt { position: relative; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 8px 12px;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--bg-secondary); color: var(--text-primary); font: inherit; text-align: start; overflow: hidden; }
+button.ov-poll-opt { cursor: pointer; }
+button.ov-poll-opt:hover { border-color: var(--accent); }
+button.ov-poll-opt:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ov-poll-opt.is-mine { border-color: var(--accent); }
+.ov-poll-bar { position: absolute; inset: 0 auto 0 0; width: 0; background: color-mix(in srgb, var(--accent) 22%, transparent); transition: width var(--ov-dur-2, 200ms) var(--ov-ease-out, ease-out); pointer-events: none; }
+.ov-poll-label, .ov-poll-count { position: relative; }
+.ov-poll-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ov-poll-count { flex: none; font-size: 0.85rem; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.ov-poll-opt.is-mine .ov-poll-label { font-weight: 600; }
+.ov-poll-studio .ov-poll-end { margin-top: 8px; min-height: 44px; }
+.ov-poll-form { display: grid; gap: 8px; }
+.ov-poll-answers { display: grid; gap: 8px; }
+.ov-poll-field { display: grid; gap: 4px; font-size: 0.85rem; color: var(--text-secondary); }
+.ov-poll-field .form-input { min-height: 44px; }
+.ov-poll-time { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 0; border: 0; }
+.ov-poll-time legend { padding: 0; margin-bottom: 4px; font-size: 0.85rem; color: var(--text-secondary); }
+.ov-poll-time label { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; cursor: pointer; }
+.ov-poll-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ov-poll-actions .btn, .ov-poll-form > .btn, .ov-poll-say .btn { min-height: 44px; }
+html[data-ov-motion="off"] .ov-poll-bar, html[data-ov-motion="calm"] .ov-poll-bar { transition: none; }
+@media (prefers-reduced-motion: reduce) { .ov-poll-bar { transition: none; } }

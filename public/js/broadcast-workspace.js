@@ -72,6 +72,7 @@ async function _wsLoadManagedStreams() {
         const [data, ch] = await Promise.all([api('/streams/managed'), api('/streams/channel').catch(() => null)]);
         _wsState.managedStreams = data.managed_streams || [];
         _wsState.chatMomentsOffered = !!data.chat_moments_offered;   // the server's switch for "Clip when chats jump"
+        _wsState.pollsOffered = !!data.everybody_plays_offered;   // the server's switch for "Ask everybody" (LIVE_POLLS)
         // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;
@@ -979,6 +980,16 @@ function _wsRenderPanel() {
                                     Clip when chats jump at once
                                 </label>
                                 <p class="muted" style="font-size:0.78rem;margin:4px 0 0">When people here and on Twitch, Kick or YouTube all react within the same 20 seconds, the AI may make a clip. Same limits as other automatic clips, and only while clips are allowed.</p>
+                            </div>
+                        </div>` : ''}
+                        ${_wsState.pollsOffered ? `<div class="bc-ws-row">
+                            <div class="form-group" style="flex:1">
+                                <label class="bc-toggle-label">
+                                    <input type="checkbox" id="bc-ws-everybody-plays" ${ms.everybody_plays ? 'checked' : ''}
+                                        onchange="_wsSlotSettingChanged()">
+                                    Ask everybody
+                                </label>
+                                <p class="muted" style="font-size:0.78rem;margin:4px 0 0">A poll button in your live controls. People vote under your stream, or by typing 1 or 2 in your Twitch and Kick chat. Each person counts once.</p>
                             </div>
                         </div>` : ''}
                         ${_wsState.openreRecording ? '' : `<div class="bc-ws-row">
@@ -4113,6 +4124,7 @@ async function _wsSaveAll() {
             unlisted: !!ms.unlisted,
             where_from: !!ms.where_from,
             ...(_wsState.chatMomentsOffered ? { chat_moments: !!ms.chat_moments } : {}),
+            ...(_wsState.pollsOffered ? { everybody_plays: !!ms.everybody_plays } : {}),
             slot_powerchat_relay: ms.slot_powerchat_relay !== undefined ? ms.slot_powerchat_relay : 1,
             weather_zip: ms.weather_zip || null,
             weather_detail: ms.weather_detail || 'basic',
@@ -4274,6 +4286,7 @@ function _wsSlotSettingChanged() {
     ms.slot_clip_notify_enabled = document.getElementById('bc-ws-clip-notify')?.checked ? 1 : 0;
     { const el = document.getElementById('bc-ws-unlisted'); if (el) ms.unlisted = el.checked; }
     { const el = document.getElementById('bc-ws-chat-moments'); if (el) ms.chat_moments = el.checked; }
+    { const el = document.getElementById('bc-ws-everybody-plays'); if (el) ms.everybody_plays = el.checked; }
     { const el = document.getElementById('bc-ws-where-from'); if (el) { ms.where_from = el.checked; const sum = document.getElementById('gl-where-from-sum'); if (sum) sum.textContent = el.checked ? 'On' : 'Off'; } }
     { const pc = document.getElementById('bc-ws-powerchat-relay'); if (pc) ms.slot_powerchat_relay = pc.checked ? 1 : 0; }
     ms.weather_zip = document.getElementById('bc-ws-weather-zip')?.value.trim() || null;

@@ -185,6 +185,7 @@
         "/css/chat-shared.css",
         "/css/i18n-star.css",
         "/css/features/channel.css",
+        "/css/features/everybody-plays.css",
         "/shared/kit.css",
         "/css/features/agent-stream.css"
       ],
@@ -207,6 +208,7 @@
         "/js/app-channel.js",
         "/js/viewer-deck.js",
         "/js/bench-stream-watch.js",
+        "/js/everybody-plays.js",
         "/js/agent-cards.js",
         "/js/dvr-chat-replay.js",
         "/js/dvr-recap.js"
@@ -375,6 +377,7 @@
       "css": [
         "/shared/kit.css",
         "/css/features/broadcast.css",
+        "/css/features/everybody-plays.css",
         "/css/broadcast.css",
         "/css/features/page-there.css",
         "/css/features/help-notices.css"
@@ -400,6 +403,7 @@
         "/shared/ov-float.js",
         "/js/live-captions.js",
         "/js/broadcast-studio.js",
+        "/js/everybody-plays.js",
         "/js/dashboard-help-notices.js"
       ]
     },

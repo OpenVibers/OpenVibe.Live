@@ -309,6 +309,25 @@ Tests: `test/pages-elsewhere-more-sites.test.js` (stubs of the three APIs answer
 never a real site) and `test/page-there-sites-chrome.test.js` (the sheet at 390 and 1280 px, dark and light, over a stub;
 never a real site).
 
+## Everybody plays: a poll every chat can vote in
+
+Off unless `LIVE_POLLS=1` (with OpenRestream configured and `OPENRE_POLLS=on` there), and for each stream off until its
+streamer switches on **Ask everybody** (Go live, Stream settings; `managed_streams.everybody_plays`). Then the live
+controls have an **Ask everybody** button: a question, 2 to 5 answers, 1, 2 or 5 minutes. One poll runs at a time.
+
+OpenRestream keeps the poll and counts it (its `server/polls.js`): on Twitch and Kick people type `1`, `!1`, the
+answer's words or an emote; on OpenVibe they press an answer under the player. Each person counts once, and a new vote
+replaces their old one until the end. Live keeps no poll and no vote (`server/polls/routes.js`): it starts and ends the
+poll in the streamer's name and passes on a signed-in person's vote as theirs. The page gets the counts only, never a
+name; the result stays under the player for a minute. An anon is asked to sign in to vote here.
+
+- `GET /api/polls/stream/:id` — `{ on, poll }` for whoever may see the stream (an unlisted one needs `?slot=`)
+- `POST /api/polls/:pollId/votes` — `{ choice }`, signed in (not an API token)
+- `POST /api/polls/slot/:id` — `{ question, options, seconds }`, the streamer while live; `POST /api/polls/slot/:id/end`
+
+Tests: `test/everybody-plays.test.js` (the routes over a fake OpenRestream) and `test/everybody-plays-chrome.test.js`
+(the studio and the channel page at 390 and 1280 px, light and dark, by keyboard, with what a screen reader hears).
+
 ## Tests
 
 - `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,

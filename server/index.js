@@ -986,6 +986,7 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 // A stream's popout: only its picture and sound, the whole window, a volume (12-02; a browser source or a window).
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
+app.use('/api/polls', require('./polls/routes').router);   // Everybody plays: one poll from every chat (LIVE_POLLS, off)
 app.use('/api/comments', commentRoutes);
 // Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
 require('./streaming/capabilities').mountAdminCapabilities(app, {

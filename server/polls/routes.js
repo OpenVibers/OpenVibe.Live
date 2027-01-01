@@ -1,0 +1,173 @@
+'use strict';
+/**
+ * Everybody plays (design "One system for every outside platform", Further 2): one poll a stream, counted by
+ * OpenRestream (its server/polls.js: "!1", "1", "left" or an emote from every chat it reads, each person once) and by
+ * the buttons under the player here. Live keeps no poll and no vote: it asks OpenRestream in the streamer's name to
+ * start and end one, and passes on a signed-in person's vote as theirs.
+ *
+ * Off unless LIVE_POLLS=1 with OpenRestream configured (OpenRestream needs OPENRE_POLLS=on): every route answers 404.
+ * For each slot off until its streamer switches it on (managed_streams.everybody_plays, migration 0115).
+ *
+ *   GET  /api/polls/stream/:id        whoever may see the stream: { on, poll } — the running poll, or the last one for a
+ *                                     minute after its end: { id, question, state, options: [{ n, label, votes }],
+ *                                     total, ends_at, ended_at }. Nobody's name, only how many.
+ *   POST /api/polls/:pollId/votes     signed in (not an API token): { choice: 1… }, as themselves; a new vote replaces theirs
+ *   POST /api/polls/slot/:id          the streamer, while live: { question, options: [2–5], seconds: 60 | 120 | 300 }
+ *   POST /api/polls/slot/:id/end      the streamer ends it now
+ */
+const express = require('express');
+const db = require('../db/database');
+const { requireAuth, optionalAuth } = require('../auth/auth');
+const client = require('../openre/openre-client');
+const { unlistedStreamClosed, STREAM_GATE_SQL } = require('../streaming/stream-gate');
+
+const POLL_ID = /^pol_[0-9A-HJKMNP-TV-Z]{26}$/;
+const SECONDS = [60, 120, 300];
+const KEEP_MS = 60 * 1000;       // the result stays on the page this long
+const FRESH_MS = 1500;           // every viewer of a stream shares one read this long
+const DEF_MS = 5 * 60 * 1000;    // a slot's OpenRestream definition, remembered
+const settings = { now: () => Date.now() };   // tests move the clock
+
+const on = () => process.env.LIVE_POLLS === '1' && client.enabled();
+const reads = new Map();   // Live stream id → { at, promise }
+const defs = new Map();    // slot id → { at, id }
+
+class PollError extends Error { constructor(status, message) { super(message); this.status = status; } }
+
+/** The poll as the page draws it, or null (none, not OpenRestream's shape, or ended more than a minute ago). */
+function shown(p) {
+    if (!p || !POLL_ID.test(String(p.id)) || !Array.isArray(p.options)) return null;
+    const open = p.state === 'open';
+    if (!open && !(Date.parse(p.ended_at) > settings.now() - KEEP_MS)) return null;
+    const options = p.options.map((o, i) => ({ n: i + 1, label: String(o.label || '').slice(0, 40), votes: Math.max(0, Number(o.votes) || 0) }));
+    return { id: p.id, question: String(p.question || '').slice(0, 200), state: open ? 'open' : 'ended', options,
+        total: options.reduce((a, o) => a + o.votes, 0), ends_at: p.ends_at || null, ended_at: open ? null : p.ended_at || null };
+}
+
+async function definitionOf(slotId) {
+    const d = defs.get(slotId);
+    if (d && settings.now() - d.at < (d.id ? DEF_MS : 30000)) return d.id;
+    let def;
+    try { def = await client.streamForSlot(slotId); } catch { throw new PollError(502, 'Polls cannot be reached right now. Try again in a moment.'); }
+    const id = def && typeof def.id === 'string' ? def.id : null;
+    defs.set(slotId, { at: settings.now(), id });
+    return id;
+}
+
+/** OpenRestream's answer, or a PollError in plain words. */
+async function ask(method, path, body, subject) {
+    try {
+        return await client.request(method, path, { body, subject });
+    } catch (err) {
+        if (err.code === 'openre.polls_off') throw new PollError(404, 'Polls are not on here.');
+        if (err.code === 'openre.poll_running') throw new PollError(409, 'A poll is running: end it first.');
+        if (err.code === 'openre.poll_ended') throw new PollError(409, 'This poll has ended.');
+        if (err.code === 'openre.poll_choice') throw new PollError(400, 'Pick one of the answers.');
+        if (err.code === 'openre.poll_not_found') throw new PollError(404, 'There is no such poll.');
+        if (err.status === 400 && err.code === 'openre.poll_invalid') throw new PollError(400, err.message);
+        throw new PollError(502, 'Polls cannot be reached right now. Try again in a moment.');
+    }
+}
+
+async function current(stream) {
+    const slot = stream.managed_stream_id ? await db.get('SELECT everybody_plays FROM managed_streams WHERE id = ?', [stream.managed_stream_id]) : null;
+    if (!slot || !slot.everybody_plays) return { on: false, poll: null };
+    const def = await definitionOf(stream.managed_stream_id);
+    if (!def) return { on: false, poll: null };
+    const r = await ask('GET', `/api/v1/streams/${encodeURIComponent(def)}/polls/current`);
+    return { on: true, poll: shown(r && r.poll) };
+}
+
+function read(stream) {
+    const hit = reads.get(stream.id);
+    if (hit && settings.now() - hit.at < FRESH_MS) return hit.promise;
+    const promise = current(stream);
+    reads.set(stream.id, { at: settings.now(), promise });
+    promise.catch(() => reads.delete(stream.id));
+    if (reads.size > 1000) reads.delete(reads.keys().next().value);
+    return promise;
+}
+
+/** The slot the streamer names, its live stream and their subject; a PollError otherwise. */
+async function mySlot(req) {
+    if (req.authSource === 'api_token') throw new PollError(403, 'Sign in to run a poll.');
+    const slot = await db.getManagedStreamById(Number(req.params.id) || 0);
+    if (!slot || Number(slot.user_id) !== Number(req.user.id)) throw new PollError(404, 'Stream not found.');
+    if (!slot.everybody_plays) throw new PollError(409, 'Switch on "Ask everybody" for this stream first (Go live, Stream settings).');
+    const stream = await db.get('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1 ORDER BY id DESC LIMIT 1', [slot.id]);
+    if (!stream) throw new PollError(409, 'Go live first.');
+    const def = await definitionOf(slot.id);
+    if (!def) throw new PollError(409, 'Polls work once your restreams go through OpenRestream.');
+    const subject = await require('../auth/identity-sync').subjectOf(req.user.id);
+    if (!subject) throw new PollError(409, 'Your account is not linked to OpenVibe.Network yet.');
+    return { slot, stream, def, subject };
+}
+
+/** A poll as the streamer typed it: a PollError in plain words, or { question, options, seconds }. */
+function checked(b) {
+    const question = typeof b.question === 'string' ? b.question.replace(/\s+/g, ' ').trim() : '';
+    if (!question || question.length > 200) throw new PollError(400, 'Write a question of at most 200 characters.');
+    const options = (Array.isArray(b.options) ? b.options : []).map((o) => (typeof o === 'string' ? o.replace(/\s+/g, ' ').trim() : '')).filter(Boolean);
+    if (options.length < 2 || options.length > 5 || options.some((o) => o.length > 40)) throw new PollError(400, 'Give 2 to 5 answers of at most 40 characters each.');
+    if (new Set(options.map((o) => o.toLowerCase())).size !== options.length) throw new PollError(400, 'Two answers are the same.');
+    const seconds = Number(b.seconds);
+    if (!SECONDS.includes(seconds)) throw new PollError(400, 'Choose 1, 2 or 5 minutes.');
+    return { question, options, seconds };
+}
+
+const router = express.Router();
+router.use((req, res, next) => (on() ? next() : res.status(404).json({ error: 'Polls are not on here.' })));
+const send = (res, err) => {
+    if (err instanceof PollError) return res.status(err.status).json({ error: err.message });
+    console.error('[Polls]', err && err.message);
+    return res.status(500).json({ error: 'Something went wrong. Try again.' });
+};
+
+router.get('/stream/:id', optionalAuth, async (req, res) => {
+    try {
+        const stream = await db.get(STREAM_GATE_SQL, [Number(req.params.id) || 0]);
+        if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found.' });
+        res.set('Cache-Control', 'no-store');
+        return res.json(stream.is_live ? await read(stream) : { on: false, poll: null });
+    } catch (err) { return send(res, err); }
+});
+
+router.post('/slot/:id', requireAuth, async (req, res) => {
+    try {
+        const poll = checked(req.body || {});
+        const { stream, def, subject } = await mySlot(req);
+        const r = await ask('POST', `/api/v1/streams/${encodeURIComponent(def)}/polls`, poll, subject);
+        reads.delete(stream.id);
+        return res.status(201).json({ poll: shown(r && r.poll) });
+    } catch (err) { return send(res, err); }
+});
+
+router.post('/slot/:id/end', requireAuth, async (req, res) => {
+    try {
+        const { stream, def, subject } = await mySlot(req);
+        const now = await ask('GET', `/api/v1/streams/${encodeURIComponent(def)}/polls/current`, undefined, subject);
+        const p = now && now.poll;
+        if (!p || p.state !== 'open' || !POLL_ID.test(String(p.id))) return res.json({ poll: shown(p) });
+        const r = await ask('POST', `/api/v1/polls/${p.id}/end`, {}, subject);
+        reads.delete(stream.id);
+        return res.json({ poll: shown(r && r.poll) });
+    } catch (err) { return send(res, err); }
+});
+
+router.post('/:pollId/votes', requireAuth, async (req, res) => {
+    try {
+        if (req.authSource === 'api_token') throw new PollError(403, 'Sign in to vote.');
+        if (!POLL_ID.test(req.params.pollId)) throw new PollError(404, 'There is no such poll.');
+        const choice = Number(req.body && req.body.choice);
+        if (!Number.isInteger(choice) || choice < 1 || choice > 10) throw new PollError(400, 'Pick one of the answers.');
+        const voter = await require('../auth/identity-sync').subjectOf(req.user.id);
+        if (!voter) throw new PollError(409, 'Your account is not linked to OpenVibe.Network yet.');
+        // As Live, naming the voter: OpenRestream counts them once, as themselves, with the votes from every chat.
+        const r = await ask('POST', `/api/v1/polls/${req.params.pollId}/votes`, { choice, voter });
+        return res.json({ counted: true, poll: shown(r && r.poll) });
+    } catch (err) { return send(res, err); }
+});
+
+function _reset() { reads.clear(); defs.clear(); }
+
+module.exports = { router, on, shown, settings, _reset };
