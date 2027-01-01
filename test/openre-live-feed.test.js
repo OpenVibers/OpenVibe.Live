@@ -37,13 +37,14 @@ const SUBJECT = 'usr_01J0000000000000000000000F';
             assert.strictEqual(opts.paused, true, 'paused until it has one');
             const kind = producerId === 'pv' ? 'video' : 'audio';
             const t = { transportId: `t${++seq}`, kind, rtpParameters: { mid: kind === 'video' ? '0' : '1', codecs: [{ mimeType: kind === 'video' ? 'video/VP8' : 'audio/opus', payloadType: 100 + seq }], encodings: [{ ssrc: 1000 + seq }], rtcp: { cname: 'x' } } };
-            plain.set(t.transportId, { roomId, kind, to: null, paused: true });
+            plain.set(t.transportId, { roomId, kind, to: null, paused: true, tag: opts.appData });
             return t;
         },
         async connectPlainConsumer(_room, id, ip, port, rtcpPort) { plain.get(id).to = { ip, port, rtcpPort }; return true; },
         async setPlainConsumerPaused(_room, id, paused) { plain.get(id).paused = paused; },
         hasPlainConsumer: (_room, id) => plain.has(id),
         closePlainConsumer: (_room, id) => plain.delete(id),
+        async tagPlainTransport(_room, id, appData) { Object.assign(plain.get(id).tag, appData); },
     };
     const feed = require('../server/openre/live-feed');
     Object.assign(feed.settings, { sfu, retryMs: 20, audioWaitMs: 0 });
@@ -100,6 +101,8 @@ const SUBJECT = 'usr_01J0000000000000000000000F';
         video: { mid: '0', codecs: [{ mimeType: 'video/VP8', payloadType: 101 }], headerExtensions: [], encodings: [{ ssrc: 1001 }], rtcp: { cname: 'x' } },
         audio: { mid: '1', codecs: [{ mimeType: 'audio/opus', payloadType: 102 }], headerExtensions: [], encodings: [{ ssrc: 1002 }], rtcp: { cname: 'x' } } } }, subject: SUBJECT }]);
     assert.deepStrictEqual([...plain.values()].map((p) => [p.kind, p.to.port, p.paused]), [['video', 41000, false], ['audio', 41002, false]]);
+    // Tagged for the next Live (webrtc-sfu.js _adoptPlane): the stream, the session and its kinds.
+    assert.deepStrictEqual([...plain.values()].map((p) => p.tag.openreFeed), ['video', 'audio'].map((kind) => ({ streamId: s2, sessionId: 'ses_1', kinds: ['video', 'audio'], kind })));
     assert.deepStrictEqual(feed.list().map((f) => [f.stream_id, f.state, f.session_id]), [[s2, 'fed', 'ses_1']]);
     await restreams.resumeForStream(s2, 901, { protocol: 'webrtc' });
     assert.strictEqual(calls.length, 1, 'a studio reconnect while the feed runs announces nothing again');
@@ -161,14 +164,12 @@ const SUBJECT = 'usr_01J0000000000000000000000F';
     await feed.stop(s5);
     console.log('  ✓ no destination on: nothing sent; OpenRestream unavailable: tried again');
 
-    // A stream that cannot be handed over is restreamed by Live as before.
+    // A stream that cannot be handed over is restreamed by Live as before (RTMP and JSMPEG: test/openre-live-feed-source.test.js).
     startedByLive.length = 0;
-    const s6 = await live(901, slot, 'rtmp');
-    await restreams.autoStartForStream(s6, 901, { protocol: 'rtmp' });
     onPlane = false;
     const s7 = await live(901, slot);
     await restreams.autoStartForStream(s7, 901, { protocol: 'webrtc' });
-    assert.deepStrictEqual(startedByLive, [[s6, 901], [s7, 901]]);
+    assert.deepStrictEqual(startedByLive, [[s7, 901]]);
     onPlane = true;
     // No video producer yet: the studio is asked to produce, and nothing falls back to Live.
     producers = {};
@@ -178,7 +179,7 @@ const SUBJECT = 'usr_01J0000000000000000000000F';
     startedByLive.length = 0;
     await restreams.autoStartForStream(s8, 901, { protocol: 'webrtc' });
     assert.deepStrictEqual([asked, startedByLive], [[s8], []]);
-    console.log('  ✓ RTMP, Live\'s own worker: Live restreams; no producer yet: the studio is asked, nothing else starts');
+    console.log('  ✓ Live\'s own worker: Live restreams; no producer yet: the studio is asked, nothing else starts');
 
     console.log('openre-live-feed: all passed');
     process.exit(0);
