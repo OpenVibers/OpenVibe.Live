@@ -172,7 +172,7 @@ const enabled = (stream) => stream.getTracks().map((t) => t.enabled);
 // _glTestCarry is the test's hand-over, shared by Go live now and any other go-live while a test is open; taken when it
 // is there, so the checks below fail on what goes out rather than on a missing name.
 const hasFn = (src, n) => new RegExp(`function ${n}\\(`).test(src);
-const wsFns = ['_glTestHold', '_glTestCarry', '_glTestStudio', '_glTestGoLive', '_glPreviewStart'].filter((n) => n !== '_glTestCarry' || hasFn(workspaceSrc, n)).map((n) => extract(workspaceSrc, n)).join('\n');
+const wsFns = ['_glTestHold', '_glTestCarry', '_glTestStudio', '_glTestNoCamera', '_glTestGoLive', '_glPreviewStart'].filter((n) => !['_glTestCarry', '_glTestNoCamera'].includes(n) || hasFn(workspaceSrc, n)).map((n) => extract(workspaceSrc, n)).join('\n');
 
 /** The private test and the card's preview camera, loaded together against fakes. */
 function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {

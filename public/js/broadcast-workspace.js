@@ -2966,7 +2966,13 @@ function _glTestStudio() {
         btn('more', 'fa-sliders', 'Settings', () => _glPreviewControl('more')));
     const note = e('p', { class: 'bcs-test-note', text: 'Change anything here: Go live uses it.' });
     const go = e('button', { type: 'button', class: 'bcs-test-go', onclick: () => _glTestGoLive() }, ic('fa-tower-broadcast'), e('span', { text: 'Go live now' }));
-    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Your studio, privately' }, top, rail, e('div', { class: 'bcs-test-foot' }, note, go));
+    // No live camera (none here, a refusal, one that stopped or did not reopen): the test says so over the black picture
+    // rather than seeming to wait for one (12-12 walk at 390: "Turning on the camera…" with nothing turning on).
+    const noneTitle = e('b', { text: 'No camera' });
+    const noneWhy = e('span', { class: 'bcs-test-none-why' });
+    const none = e('div', { class: 'bcs-test-none', role: 'status' }, ic('fa-video-slash'), noneTitle, noneWhy);
+    none.hidden = true;
+    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Your studio, privately' }, top, none, rail, e('div', { class: 'bcs-test-foot' }, note, go));
     document.body.append(video, root);
     document.body.classList.add('bc-testing');
     _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0, micOff: false, camOff: false };
@@ -2986,6 +2992,7 @@ function _glTestStudio() {
         let mirror = false;
         try { mirror = localStorage.getItem('ov_bc_mirror_preview') === '1' && facing === 'user'; } catch { /* */ }
         video.classList.toggle('bcs-mirror', mirror);
+        _glTestNoCamera(none, noneTitle, noneWhy);
     };
     follow();
     _glTS.poll = setInterval(follow, 500);
@@ -2995,7 +3002,22 @@ function _glTestStudio() {
         left.textContent = `0:${String(Math.max(0, _glTS.left)).padStart(2, '0')}`;
         if (_glTS.left <= 0) _glTestStudioEnd();
     }, 1000);
-    if (!stream) _glTestLabel('Turning on the camera…');
+}
+
+/** The test's "No camera" state, read from the card's camera each time the picture is followed: hidden while a camera
+ *  is live (turned off with the test's Camera button counts as live) or one is opening (Flip, Settings); otherwise what
+ *  is missing, and the card's own words when the camera failed to open. */
+function _glTestNoCamera(box, title, why) {
+    const s = _glPv.stream;
+    const live = (list) => list.some((t) => t.readyState === 'live');
+    const cam = !!s && live(s.getVideoTracks());
+    box.hidden = cam || !!_glPv.starting;
+    if (box.hidden) return;
+    const mic = !!s && live(s.getAudioTracks());
+    const note = document.getElementById('gl-pv-note');
+    const said = _glPv.failed && note ? String(note.textContent || '').trim() : '';
+    title.textContent = mic ? 'No camera' : 'No camera or microphone';
+    why.textContent = mic ? 'Viewers will only hear you.' : (said || 'End the test, then turn them on in the card.');
 }
 
 /* Go live from the test (12-11, the owner: "other than just end test, you should be able to just start the official
