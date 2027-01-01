@@ -90,13 +90,31 @@ function moments(minutes) {
     return out.slice(0, 50);
 }
 
+/**
+ * The streamer's own clock: minute ('2027-11-07 08:30', UTC) → minutes since their midnight, as their clock stood then (the
+ * hour it gains or loses twice a year belongs to the day it happened, not to today's offset). Asked once per hour of the data.
+ */
+function clockOf(timeZone) {
+    const make = (tz) => new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', hour: '2-digit', minute: '2-digit' });
+    let format;
+    try { format = make(/^[\w+\-/]{1,64}$/.test(String(timeZone || '')) ? timeZone : 'UTC'); } catch { format = make('UTC'); }
+    const hours = new Map();
+    return (minute) => {
+        const hour = minute.slice(0, 13);
+        if (!hours.has(hour)) {
+            const at = Object.fromEntries(format.formatToParts(new Date(`${hour.replace(' ', 'T')}:00:00Z`)).map((p) => [p.type, p.value]));
+            hours.set(hour, Number(at.hour) * 60 + Number(at.minute));
+        }
+        return (hours.get(hour) + Number(minute.slice(14, 16))) % 1440;
+    };
+}
+
 /** Average viewers per place for each title, category and hour (the streamer's own clock), the busiest eight. */
-function sideBySide(rows, tzOffsetMin) {
+function sideBySide(rows, timeZone) {
+    const clock = clockOf(timeZone);
     const groups = { title: new Map(), category: new Map(), hour: new Map() };
     for (const r of rows) {
-        const [h, mi] = r.minute.slice(11, 16).split(':').map(Number);
-        const local = ((((h * 60 + mi - tzOffsetMin) % 1440) + 1440) % 1440);
-        const keys = { title: r.title || 'No title', category: r.category || 'No category', hour: `${String(Math.floor(local / 60)).padStart(2, '0')}:00` };
+        const keys = { title: r.title || 'No title', category: r.category || 'No category', hour: `${String(Math.floor(clock(r.minute) / 60)).padStart(2, '0')}:00` };
         for (const [kind, key] of Object.entries(keys)) {
             const g = groups[kind].get(key) || { key, minutes: 0, sums: {}, counted: {} };
             g.minutes += 1;
@@ -117,7 +135,7 @@ function sideBySide(rows, tzOffsetMin) {
     return out;
 }
 
-async function report(userId, streamId = null, { tzOffsetMin = 0 } = {}) {
+async function report(userId, streamId = null, { timeZone = 'UTC' } = {}) {
     const streams = await db.all(`SELECT s.id, s.title, s.started_at, s.is_live FROM streams s
         WHERE s.user_id = ? AND EXISTS (SELECT 1 FROM stream_where_minutes w WHERE w.stream_id = s.id)
         ORDER BY s.id DESC LIMIT 20`, [userId]);
@@ -138,7 +156,7 @@ async function report(userId, streamId = null, { tzOffsetMin = 0 } = {}) {
         names: NAMES,
         minutes,
         moments: moments(minutes),
-        side: sideBySide(month, tzOffsetMin),
+        side: sideBySide(month, timeZone),
     };
 }
 

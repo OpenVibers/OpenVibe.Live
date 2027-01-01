@@ -80,7 +80,7 @@
         clearTimeout(timer);
         const body = document.getElementById('dash-wf-body');
         if (!body) return;
-        const q = new URLSearchParams({ tzo: String(new Date().getTimezoneOffset()) });
+        const q = new URLSearchParams({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' });
         if (streamId) q.set('stream', String(streamId));
         let data;
         try { data = await api(`/analytics/where-from?${q}`); } catch { body.replaceChildren(h('p', { class: 'muted' }, 'Could not load this. Try again in a minute.')); return; }

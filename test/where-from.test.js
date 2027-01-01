@@ -47,7 +47,7 @@ console.warn = () => {};
         .then(async (r) => ({ status: r.status, body: await r.json() }));
     const hourStart = Math.floor(Date.now() / 3600_000) * 3600_000 - 2 * 3600_000;   // two hours ago, on the hour
     const at = (m) => new Date(hourStart + m * 60_000);
-    const localHour = `${String((new Date(hourStart).getUTCHours() + 1) % 24).padStart(2, '0')}:00`;   // tzo=-60: UTC+1
+    const localHour = `${String((new Date(hourStart).getUTCHours() + 1) % 24).padStart(2, '0')}:00`;   // Etc/GMT-1: UTC+1
     try {
         // Off to begin with: a minute passes and nothing is kept.
         assert.strictEqual((await db.get('SELECT where_from FROM managed_streams WHERE id = ?', [slot])).where_from, false);
@@ -74,7 +74,7 @@ console.warn = () => {};
         const empty = await call('GET', '/analytics/where-from', OTHER);
         assert.strictEqual(empty.body.stream, null, 'a streamer with nothing counted gets nothing');
 
-        const r = await call('GET', '/analytics/where-from?tzo=-60', UID);
+        const r = await call('GET', '/analytics/where-from?tz=Etc%2FGMT-1', UID);
         assert.strictEqual(r.status, 200, JSON.stringify(r.body));
         assert.strictEqual(r.body.stream.id, Number(stream));
         assert.strictEqual(r.body.sentence, 'Kick brought the most people: 16 at a time on average, 20 at most. That is 3 times as many as on Twitch. YouTube gave no number.');
@@ -87,6 +87,13 @@ console.warn = () => {};
         assert.deepStrictEqual(r.body.side.hour.map((g) => g.key), [localHour], 'by hour on the streamer\'s own clock');
         assert.deepStrictEqual(r.body.side.title.find((g) => g.key === 'Boss fight').average, { openvibe: 2, twitch: 6, kick: 20 }, 'OpenVibe: the larger of the stored count and the open players');
         assert.ok(!JSON.stringify(r.body).includes('wfstreamer'), 'counts only, nobody named');
+
+        // The hour as the clock stood that day: 1:30 in Los Angeles twice on the night it is set back, whatever the offset is today.
+        const row = (minute) => ({ minute, title: 'T', category: 'C', counts: { openvibe: 1 } });
+        const night = ['2027-11-07 07:30', '2027-11-07 08:30', '2027-11-07 09:30', '2027-11-07 10:30'].map(row), by = (tz) => Object.fromEntries(require('../server/analytics/where-from').sideBySide(night, tz).hour.map((g) => [g.key, g.minutes]));
+        assert.deepStrictEqual(by('America/Los_Angeles'), { '00:00': 1, '01:00': 2, '02:00': 1 });
+        assert.deepStrictEqual(by('Asia/Kolkata'), { '13:00': 1, '14:00': 1, '15:00': 1, '16:00': 1 }, 'a zone with half an hour');
+        for (const bad of ['', 'Nowhere/Land', 'x'.repeat(200), undefined]) assert.deepStrictEqual(Object.keys(by(bad)).sort(), ['07:00', '08:00', '09:00', '10:00'], 'no such zone: UTC');
 
         // The sentence's other forms.
         assert.strictEqual(whereFrom.sentence(whereFrom.places([{ counts: { twitch: null } }])), 'Nobody was counted yet. Twitch gave no number.');
