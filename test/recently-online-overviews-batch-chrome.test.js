@@ -76,13 +76,14 @@ const server = http.createServer((req,res) => {
             await tab.evaluate(`${button}.focus()`);
             assert.ok(await tab.evaluate(`document.activeElement===${button}`),'More receives keyboard focus');
             for (const type of ['rawKeyDown','keyUp']) await tab.send('Input.dispatchKeyEvent',{type,key:' ',code:'Space',windowsVirtualKeyCode:32});
+            // Asked until the press has arrived (a busy machine took longer than any fixed wait), and again after the next one.
+            const says=async(want)=>{let got;for(let t=Date.now();Date.now()-t<8000;await new Promise(r=>setTimeout(r,25))){got=await tab.evaluate(`[${button}.textContent,${button}.getAttribute('aria-expanded')]`);if(String(got)===String(want))return;}assert.deepEqual(got,want);};
+            await says(['Less','true']);
             await new Promise(resolve=>setTimeout(resolve,100));
-            assert.deepEqual(await tab.evaluate(`[${button}.textContent,${button}.getAttribute('aria-expanded')]`),['Less','true']);
             const point=await tab.evaluate(`(()=>{const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
             if(width===390){await tab.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await tab.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await tab.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
             else {await tab.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});await tab.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});}
-            await new Promise(resolve=>setTimeout(resolve,300));
-            assert.deepEqual(await tab.evaluate(`[${button}.textContent,${button}.getAttribute('aria-expanded')]`),['More','false']);
+            await says(['More','false']);
             assert.ok(await tab.evaluate('document.documentElement.scrollWidth<=innerWidth'),'no page overflow');
             console.log(`${width} ${theme} Frame=${frame}: read/write order + three render modes and controls passed`);
             await tab.close();
