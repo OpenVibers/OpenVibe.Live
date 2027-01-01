@@ -3630,8 +3630,10 @@ function _applyBotEmbed(botEmbed, username) {
     _applyBotEmbed.setBar = setBar;
     function mountIn(container, mode, toggleSection) {
         stopFrame();
+        const before = container && container.firstChild;
         // The full panel without its activity feed: that has its own tab now (12-05).
         const frame = BotEmbed.mount(container, botEmbed, { mode: mode === 'panel' ? 'panel-tabbed' : mode, toggleSection });
+        if (frame && frame !== before) keysFresh();
         if (frame && typeof BotEmbed.listen === 'function') {
             _botEmbedStop = BotEmbed.listen({
                 frame, botEmbed,
@@ -3749,7 +3751,7 @@ function _applyBotEmbed(botEmbed, username) {
     // A stage game's keys (12-31): on a phone held upright they get a strip of their own under the picture, with the
     // frame over it (channel.css .ch-bot-keys), as high as the frame says (bot-embed.js keysRoom), and only while the
     // controls are on the video. What it said is kept per robot, so the next visit holds the strip before the frame
-    // loads; a kept strip the frame does not confirm within 15 s goes. A robot without such a game changes nothing.
+    // loads; a kept strip a new frame does not confirm within 15 s goes (keysFresh). A robot without such a game changes nothing.
     function keysPlace() {
         if (!pageEl || !pageEl.classList) return;
         const room = robotId && _applyBotEmbed.keysFor === robotId ? _applyBotEmbed.keys : 0;
@@ -3758,12 +3760,21 @@ function _applyBotEmbed(botEmbed, username) {
         if (!pageEl.style || typeof pageEl.style.setProperty !== 'function') return;
         if (on) pageEl.style.setProperty('--ch-bot-keys-h', `${room}px`); else pageEl.style.removeProperty('--ch-bot-keys-h');
     }
+    // A new frame (a robot's first, or the same robot's again after Hidden, a move to the panel or a new stage) says
+    // its keys anew: until it does, the strip held is only kept, and goes if that frame does not confirm it within 15 s.
+    // The same frame kept by a redraw (BotEmbed.mount keeps one with the same address) has said it already.
+    function keysFresh() {
+        if (!robotId || _applyBotEmbed.keysFor !== robotId) return;
+        _applyBotEmbed.keysSaid = false;
+        clearTimeout(_applyBotEmbed.keysWait);
+        _applyBotEmbed.keysWait = _applyBotEmbed.keys ? setTimeout(() => setKeys(0), 15000) : null;
+    }
     function setKeys(room) {
         if (!robotId || _applyBotEmbed.keysFor !== robotId) return;
         clearTimeout(_applyBotEmbed.keysWait);
         // The frame says it again on every load of its stage: the same answer, once this visit has kept it, writes
-        // nothing (localStorage is synchronous). The first answer of a visit is written even when it is the kept one,
-        // so a game that still takes keys is not forgotten after two weeks.
+        // nothing (localStorage is synchronous). The first answer of each new frame is written even when it is the kept
+        // one, so a game that still takes keys is not forgotten after two weeks.
         if (room === _applyBotEmbed.keys && _applyBotEmbed.keysSaid) return;
         _applyBotEmbed.keysSaid = true;
         if (BotEmbed.writeKeys) BotEmbed.writeKeys(window, robotId, room);
@@ -3851,8 +3862,8 @@ function _applyBotEmbed(botEmbed, username) {
             _applyBotEmbed.keysFor = robotId;
             _applyBotEmbed.keysSaid = false;
             clearTimeout(_applyBotEmbed.keysWait);
+            _applyBotEmbed.keysWait = null;
             _applyBotEmbed.keys = robotId && BotEmbed.readKeys ? BotEmbed.readKeys(window, robotId) : 0;
-            if (_applyBotEmbed.keys) _applyBotEmbed.keysWait = setTimeout(() => setKeys(0), 15000);
         }
         const stored = BotEmbed.readChoice(window, username, robotId);
         let mode = BotEmbed.effectiveMode(botEmbed, stored, { phone: !!(phoneMq && phoneMq.matches) });

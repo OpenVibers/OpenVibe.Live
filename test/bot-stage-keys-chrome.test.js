@@ -11,7 +11,8 @@
  *   - a game with keys, upright: a 190 px strip right under the picture, above chat; the picture keeps its place and
  *     size, all of it in view and none of it under a key; a held key with a moving thumb scrolls nothing; chat's box
  *     takes the focus and the strip folds; the next visit holds the strip from the start (no shift), and a kept strip
- *     the frame does not confirm goes; the frame saying it again writes nothing more to storage;
+ *     the frame does not confirm goes; the frame saying it again writes nothing more to storage; the controls hidden and
+ *     shown again (a new frame of the same robot, no reload) are checked anew: confirmed, it stays; silent, it goes;
  *   - the same, in full screen (the player fills the screen; the strip is outside it): the frame keeps to the picture
  *     and every key stays on the screen, over the picture, as before the strip; out of full screen the strip is back;
  *   - on its side and on a computer the same game changes nothing.
@@ -51,8 +52,9 @@ var _botEmbedStop=null,_botSetupStop=null,currentUser=null;
 window.ov={scope:()=>({onDispose(){}}),gen:()=>1,isCurrent:()=>true,load:()=>Promise.resolve()};
 window.api=async()=>{throw Error('no services in this fixture')}; window.toggleChannelChat=()=>{};
 window.WebSocket=class{constructor(){}send(){}close(){}};
-const realSet=setTimeout.bind(window); let keysTimer=null;
-window.setTimeout=(fn,ms,...a)=>{if(ms===15000){keysTimer=fn;return realSet(()=>{},2147483647);}return realSet(fn,ms,...a);};
+const realSet=setTimeout.bind(window),realClear=clearTimeout.bind(window); let keysTimer=null,keysHandle=null;
+window.setTimeout=(fn,ms,...a)=>{if(ms===15000){keysTimer=fn;return keysHandle=realSet(()=>{},2147483647);}return realSet(fn,ms,...a);};
+window.clearTimeout=(t)=>{if(t!=null&&t===keysHandle){keysTimer=null;keysHandle=null;}return realClear(t);};
 window.advanceKeys=()=>{const f=keysTimer;keysTimer=null;if(f)f();return !!f;};
 window.held=[];window.spoofs=0;window.keyWrites=0;window.againDone=0;
 {const set=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='ov:live:bot-keys:${ROBOT}')keyWrites++;return set.call(this,k,v);};}
@@ -79,7 +81,7 @@ window.before=facts();
 
 // The robot's frame, as Bot's stage draws it once the page gives it room under the picture: the game on the picture's
 // rect (ov-bot-video), the pad at the frame's foot, the page's theme tokens (ov-bot-theme), the keys as its hit area.
-const panel = (pageOrigin) => `<!doctype html><meta charset="utf-8"><style>
+const panel = (pageOrigin, silent = false) => `<!doctype html><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:700 14px system-ui}[hidden]{display:none!important}
 .game{position:absolute;box-sizing:border-box;border:2px dashed var(--accent,#fc0);pointer-events:none}
 .pad{position:absolute;left:8px;right:8px;bottom:8px;display:flex;justify-content:space-between;align-items:flex-end}
@@ -89,7 +91,7 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:700 1
 .acts{display:flex;flex-direction:column-reverse;gap:8px;align-items:flex-end}.act{width:auto;min-width:64px;height:52px;border-radius:999px;padding:0 14px}
 </style><div class="game" id="game" hidden></div><div class="pad" id="pad" hidden><div class="dirs">${['up', 'left', 'right', 'down'].map((k) => `<button class="k" data-k="${k}" aria-label="${k[0].toUpperCase() + k.slice(1)}" style="grid-area:${k}"><svg viewBox="0 0 24 24" style="transform:rotate(${{ up: 0, right: 90, down: 180, left: 270 }[k]}deg)"><path d="M12 5l7 12H5z"/></svg></button>`).join('')}</div><div class="acts"><button class="k act" data-k="a">A Harvest</button><button class="k act" data-k="b">B Water</button></div></div>
 <script>
-const keys=new URLSearchParams(location.search).get('keys')==='1',P=${JSON.stringify(pageOrigin)},robot=${JSON.stringify(ROBOT)};
+const keys=!${silent}&&new URLSearchParams(location.search).get('keys')==='1',P=${JSON.stringify(pageOrigin)},robot=${JSON.stringify(ROBOT)};
 const say=(m)=>parent.postMessage(Object.assign({robot_id:robot},m),P);
 const box=(el)=>{const r=el.getBoundingClientRect();return {x:r.left,y:r.top,w:r.width,h:r.height,k:el.dataset.k};};
 let rect=null;
@@ -107,6 +109,8 @@ addEventListener('resize',report);report();
 // Someone else saying the robot's game has keys: the page's own origin, and Bot's origin from a frame that is not the robot's.
 const spoof = `<!doctype html><script>parent.postMessage({type:'ov-bot-keys',robot_id:${JSON.stringify(ROBOT)},keys:true,height:300},'*');parent.postMessage({type:'fixture-spoof-done'},'*');</script>`;
 
+// The robot's game changed on Bot's side (the same robot, the same frame address): its next frame takes no keys.
+const fixture = { silent: false };
 const server = http.createServer((req, res) => {
     const port = server.address().port;
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src http://localhost:* http://127.0.0.1:*; connect-src 'none'; img-src 'self' data:");
@@ -114,7 +118,7 @@ const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     if (assets[u.pathname]) { res.setHeader('Content-Type', u.pathname.endsWith('.js') ? 'application/javascript' : 'text/css'); return res.end(read(assets[u.pathname])); }
     res.setHeader('Content-Type', 'text/html');
-    if (u.pathname === `/panel/${ROBOT}/embed`) return res.end(panel(`http://127.0.0.1:${port}`));
+    if (u.pathname === `/panel/${ROBOT}/embed`) return res.end(panel(`http://127.0.0.1:${port}`, fixture.silent));
     if (u.pathname === '/spoof') return res.end(spoof);
     return res.end(page(port, u.searchParams));
 });
@@ -272,7 +276,36 @@ const touch = (p, type, x, y) => p.send('Input.dispatchTouchEvent', { type, touc
             const gone = await p.evaluate('facts()');
             assert.ok(!gone.keys && gone.room.height === 0 && gone.kept === null, `${name}: unconfirmed, the strip goes ${JSON.stringify(gone.room)}`);
             near(gone.frame.bottom, gone.video.bottom, `${name}: the frame ends with the picture again`);
-            console.log(`bot-stage-keys-chrome ${name} (${how}): picture ${f.video.height}px, strip ${f.room.height}px under it, chat at ${f.chat.top}px; held key, chat box, next visit and stale strip pass`);
+
+            // same-robot-remount: the controls hidden and shown again bring a new frame of the same robot, without a
+            // reload. A frame that says its keys again renews the kept answer once and the strip stays; one whose game
+            // has no keys any more (silent) has 15 s like a fresh visit, then the strip goes and is forgotten.
+            const mode = (m) => p.evaluate(`document.querySelector('#ch-bot-card-bar [data-bot-mode="${m}"]').click()`);
+            await gotoReady(p, url(theme, 1), { mounted: '#video-container' });
+            await framed(p, true);
+            await h.eventually(async () => { const g = await p.evaluate('facts()'); assert.ok(g.keys && g.room.height === 190 && g.writes === 1, `${name} remount: confirmed first ${JSON.stringify(g.room)}`); }, { timeout: 5000, every: 25 });
+            assert.equal(await p.evaluate('advanceKeys()'), false, `${name} remount: a confirmed strip waits on nothing`);
+            await mode('hidden');
+            assert.equal((await p.evaluate('facts()')).room.height, 0, `${name} remount: hidden, no strip`);
+            await mode('overlay');
+            const back = await framed(p, true);
+            assert.equal(back.mode, 'overlay', `${name} remount: on the video again`);
+            await h.eventually(async () => assert.equal(await p.evaluate('facts().writes'), 2, `${name} remount: the new frame's first answer renews the kept one`), { timeout: 5000, every: 25 });
+            assert.equal(await p.evaluate('advanceKeys()'), false, `${name} remount: the new frame confirmed, nothing waits`);
+            assert.equal((await p.evaluate('facts()')).room.height, 190, `${name} remount: confirmed again, the strip stays`);
+            await mode('hidden');
+            fixture.silent = true;
+            try {
+                await mode('overlay');
+                const silent = await framed(p, false);
+                assert.ok(silent.keys && silent.room.height === 190 && silent.kept, `${name} remount silent: kept at first ${JSON.stringify(silent.room)}`);
+                assert.equal(await p.evaluate('advanceKeys()'), true, `${name} remount silent: a 15 s wait for the new frame to confirm`);
+                const bare = await p.evaluate('facts()');
+                assert.ok(!bare.keys && bare.room.height === 0 && bare.kept === null, `${name} remount silent: unconfirmed, the strip goes ${JSON.stringify(bare.room)}`);
+                near(bare.chat.top, none.chat.top, `${name} remount silent: chat is back in its place`);
+                near(bare.frame.bottom, bare.video.bottom, `${name} remount silent: the frame ends with the picture`);
+            } finally { fixture.silent = false; }
+            console.log(`bot-stage-keys-chrome ${name} (${how}): picture ${f.video.height}px, strip ${f.room.height}px under it, chat at ${f.chat.top}px; held key, chat box, next visit, stale strip and same-robot remount pass`);
             await p.close(); await ctx.dispose();
         }
     } finally { await browser.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
