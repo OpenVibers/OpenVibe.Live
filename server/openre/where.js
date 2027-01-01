@@ -11,6 +11,15 @@
  * The choice applies only where OpenRestream sends the slot's restreams: a slot ingested there (ingest_authority
  * 'openre') or a person on OpenRestream's one feed (restream-by.js). While Live's own FFmpeg restreams them
  * (LIVE_RESTREAM_BY=live, the default) the tab looks as before: 'own' there would change nothing.
+ *
+ * The sheet's one command (pairing()): a pairing code OpenVibe.Network makes for this person right then (POST
+ * /api/v1/machines/pairings, which only the person's own session may call: Live forwards the Network session requireAuth
+ * verified for this request, as server/me/arrange.js does) with Link's --restream, which pairs, installs and turns on
+ * "Send my streams from this machine" in one go. The code is in the command only: never logged, never kept here. With
+ * no session to ask with, or no answer, it is today's command with the two words (`-s -- --restream`).
+ *
+ * If the machine goes away, OpenVibe's server takes over (OpenRestream's own_fallback, on by default there): the switch
+ * and how many places our server took (GET /api/v1/own-machines `places`) are drawn only when OpenRestream sends them.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -21,6 +30,13 @@ const { restreamBy } = require('./restream-by');
 const WHERE = Object.freeze(['server', 'own']);
 // OpenVibe.Link's installer and its page that picks the visitor's system (OpenVibe.Link README).
 const GET_LINK = Object.freeze({ command: 'curl -fsSL https://openvibe.link/install | sh', download: 'https://openvibe.link/#install' });
+
+// A Link installer line from Network: the one command, with what Network added after `sh -s --` (its URL, pairing,
+// code) as plain words: nothing a shell would read as another command.
+const INSTALLER = /^curl -fsSL https:\/\/openvibe\.link\/install \| sh(?: -s --(?: [\w./:=%+@-]+)*)?$/;
+const RESTREAM_FLAG = '--restream';
+const FALLBACK_COMMAND = `${GET_LINK.command} -s -- ${RESTREAM_FLAG}`;
+const PAIR_TIMEOUT_MS = 8000;
 
 const switchedOn = () => /^(1|true|on|yes)$/i.test(String(process.env.LIVE_OWN_MACHINES || '').trim()) && client.enabled();
 
@@ -41,15 +57,26 @@ async function contextOf(userId, managedStreamId) {
     return { slot, subject, stream };
 }
 
-/** The person's machines that can carry something now: a name they know and how many places each carries. */
-async function machinesOf(subject) {
+/**
+ * The person's machines that can carry something now (a name they know, how many places each carries, and how many its
+ * upload test says it can, when it sends that) and, when OpenRestream says where each place runs now, those places.
+ */
+async function ownOf(subject) {
     const r = await client.request('GET', '/api/v1/own-machines', { subject });
-    return (Array.isArray(r && r.machines) ? r.machines : []).filter((m) => m && m.state === 'ready' && typeof m.id === 'string')
-        .map((m) => ({ id: m.id, name: String(m.name || '').slice(0, 80) || 'Your machine', carries: Number.isFinite(Number(m.carries)) ? Number(m.carries) : 0 }));
+    const machines = (Array.isArray(r && r.machines) ? r.machines : []).filter((m) => m && m.state === 'ready' && typeof m.id === 'string')
+        .map((m) => {
+            const out = { id: m.id, name: String(m.name || '').slice(0, 80) || 'Your machine', carries: Number.isFinite(Number(m.carries)) ? Number(m.carries) : 0 };
+            if (Number.isInteger(m.fits) && m.fits >= 0) out.fits = m.fits;
+            return out;
+        });
+    return { machines, places: Array.isArray(r && r.places) ? r.places : null };
 }
 
-function answer(stream, machines) {
-    return { available: true, where: stream.where === 'own' ? 'own' : 'server', machines, get_link: GET_LINK };
+function answer(stream, { machines, places }) {
+    const out = { available: true, where: stream.where === 'own' ? 'own' : 'server', machines, get_link: GET_LINK };
+    if (typeof stream.own_fallback === 'boolean') out.own_fallback = stream.own_fallback;
+    if (places) out.taken_over = places.filter((p) => p && p.stream_id === stream.id && p.taken_over === true && p.runs_on === 'server').length;
+    return out;
 }
 
 /** GET: { available: false } or { available, where, machines, get_link }. OpenRestream with own machines off = not available. */
@@ -57,7 +84,7 @@ async function read(userId, managedStreamId) {
     const ctx = await contextOf(userId, managedStreamId);
     if (!ctx) return { available: false };
     try {
-        return answer(ctx.stream, await machinesOf(ctx.subject));
+        return answer(ctx.stream, await ownOf(ctx.subject));
     } catch (err) {
         if (err.status === 404 && err.code === 'openre.own_machines_off') return { available: false };
         throw err;
@@ -74,8 +101,8 @@ async function set(userId, managedStreamId, where) {
         if (live) throw new WhereError(409, 'Change this when this slot is not live', 'live');
     };
     await refuseLive();
-    const machines = await machinesOf(ctx.subject);
-    if (where === 'own' && !machines.length) throw new WhereError(409, 'Your machine is not there yet. Start OpenVibe.Link on it first.', 'no_machine');
+    const own = await ownOf(ctx.subject);
+    if (where === 'own' && !own.machines.length) throw new WhereError(409, 'Your machine is not there yet. Start OpenVibe.Link on it first.', 'no_machine');
     try {
         // The slot can go live while OpenRestream is asked for the machines: the last live check and the write run under
         // the locks every go-live takes, in its order (the slot, then the person's broadcast lifecycle: db.createStream,
@@ -88,7 +115,7 @@ async function set(userId, managedStreamId, where) {
                 return await client.updateStream(ctx.stream.id, { where }, { subject: ctx.subject });
             });
         });
-        return answer(updated || { where }, machines);
+        return answer(updated || { where }, own);
     } catch (err) {
         if (err instanceof WhereError) throw err;
         if (err.code === 'openre.too_many_destinations') throw new WhereError(409, 'OpenVibe\'s server takes at most 10 places. Turn some off, then try again.', err.code);
@@ -97,4 +124,56 @@ async function set(userId, managedStreamId, where) {
     }
 }
 
-module.exports = { read, set, switchedOn, WhereError, GET_LINK };
+/**
+ * PUT fallback: "If it goes away, OpenVibe's server takes over" on or off (OpenRestream's own_fallback). It can change
+ * while live: OpenRestream reads it when a place has waited for the machine. Refused while OpenRestream has no such field.
+ */
+async function setFallback(userId, managedStreamId, on) {
+    if (typeof on !== 'boolean') throw new WhereError(400, 'Say on or off');
+    const ctx = await contextOf(userId, managedStreamId);
+    if (!ctx || typeof ctx.stream.own_fallback !== 'boolean') throw new WhereError(409, 'OpenVibe\'s server cannot take over from your machine yet');
+    const updated = await client.updateStream(ctx.stream.id, { own_fallback: on }, { subject: ctx.subject });
+    return answer(updated || { ...ctx.stream, own_fallback: on }, await ownOf(ctx.subject));
+}
+
+/** Network's installer line with --restream, or null for anything that is not one. */
+function withRestream(installer) {
+    const line = String(installer || '').trim();
+    if (!INSTALLER.test(line)) return null;
+    if (line.split(' ').includes(RESTREAM_FLAG)) return line;
+    return line.includes(' sh -s --') ? `${line} ${RESTREAM_FLAG}` : `${line} -s -- ${RESTREAM_FLAG}`;
+}
+
+/**
+ * POST pairing: { command, expires_at, fresh }. fresh: a code made for this person now, valid until expires_at. Not
+ * fresh: today's command with --restream (no Network session on this request, or Network made no code).
+ */
+async function pairing(userId, managedStreamId, token, { fetchImpl = (...a) => globalThis.fetch(...a),
+    networkUrl = require('../config').openvibeToolsInternalUrl } = {}) {
+    const ctx = await contextOf(userId, managedStreamId);
+    if (!ctx) throw new WhereError(409, 'This slot cannot run its restreams on your own machine yet');
+    const fallback = { command: FALLBACK_COMMAND, expires_at: null, fresh: false };
+    if (!token) return fallback;
+    let r;
+    try {
+        r = await fetchImpl(`${String(networkUrl || '').replace(/\/+$/, '')}/api/v1/machines/pairings`, {
+            method: 'POST', body: '{}', signal: AbortSignal.timeout(PAIR_TIMEOUT_MS),
+            headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json' },
+        });
+    } catch {
+        console.warn('[Restream] no pairing code: OpenVibe.Network did not answer');
+        return fallback;
+    }
+    const out = await r.json().catch(() => null);
+    const p = r.ok && out && out.pairing;
+    const command = p ? withRestream(p.installer) : null;
+    const until = p ? Date.parse(p.expires_at) : NaN;
+    if (!command || !Number.isFinite(until)) {
+        // The status only: the answer holds the code.
+        console.warn(`[Restream] no pairing code: OpenVibe.Network answered ${r.status}`);
+        return fallback;
+    }
+    return { command, expires_at: new Date(until).toISOString(), fresh: true };
+}
+
+module.exports = { read, set, setFallback, pairing, switchedOn, WhereError, GET_LINK, FALLBACK_COMMAND };

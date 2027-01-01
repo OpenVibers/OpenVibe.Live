@@ -9,7 +9,7 @@ const express = require('express');
 
 const db = require('../db/database');
 const { can } = require('../auth/permissions');
-const { requireAuth } = require('../auth/auth');
+const { requireAuth, verifiedNetworkToken } = require('../auth/auth');
 const restreamManager = require('./restream-manager');
 const restreamIssues = require('./restream-issues');
 const restreamPlaces = require('./restream-places');
@@ -281,6 +281,12 @@ const whereAnswer = async (res, run) => {
 };
 router.get('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.read(req.user.id, parseInt(req.query.managed_stream_id, 10))));
 router.put('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.set(req.user.id, parseInt(req.body && req.body.managed_stream_id, 10), String((req.body && req.body.where) || ''))));
+// POST /where/pairing { managed_stream_id } → { command, expires_at, fresh }: the sheet's one command, with a pairing
+// code OpenVibe.Network makes for this person now, asked with the Network session this request was verified with.
+router.post('/where/pairing', requireAuth, (req, res) => whereAnswer(res, (w) => w.pairing(req.user.id, parseInt(req.body && req.body.managed_stream_id, 10),
+    req.authSource === 'network' ? verifiedNetworkToken(req) : null)));
+// PUT /where/fallback { managed_stream_id, on }: if the machine goes away, OpenVibe's server takes over (own_fallback).
+router.put('/where/fallback', requireAuth, (req, res) => whereAnswer(res, (w) => w.setFallback(req.user.id, parseInt(req.body && req.body.managed_stream_id, 10), req.body && req.body.on)));
 
 // ── POST /destinations — create a new restream destination ───
 router.post('/destinations', requireAuth, async (req, res) => {
