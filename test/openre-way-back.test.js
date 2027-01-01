@@ -87,16 +87,33 @@ let server;
     assert.deepStrictEqual([Number(kick.enabled), Number(kick.chat_relay), kick.stream_key], [0, 0, 'sk_us-west-2_kick42'], 'turned off there: off here, the key kept');
     const custom = await row(ids.custom);
     assert.deepStrictEqual([custom.name, Number(custom.enabled), custom.custom_video_bitrate], ['My server (new)', 1, 4500], 'a change made on openre.stream comes back too');
-    assert.strictEqual(await row(ids.srt), null, 'removed on openre.stream: removed here');
+    const srt = await row(ids.srt);
+    assert.ok(srt && Number(srt.enabled) === 0, 'removed on openre.stream: off here, still in the list');
     const backup = await row(addedId);
     assert.deepStrictEqual([backup.name, backup.stream_key, Number(backup.auto_start), Number(backup.managed_stream_id)], ['Backup server', ADDED, 1, slotId]);
     const yt = await row(ids.youtube);
     assert.deepStrictEqual([yt.server_url, yt.stream_key, Number(yt.keep_title)], ['rtmp://b.rtmp.youtube.com/live2', YT_NEW, 1], 'the refreshed address and key, and Live\'s own fields');
     assert.deepStrictEqual(byLive.sort(), [ids.youtube, ids.twitch, ids.custom, addedId].sort(), 'Live restreams from the rows as the person left them');
     assert.deepStrictEqual((await move.report()).back.map((b) => [b.user_id, b.may_be_old]), [[userId, []]], 'nothing may be old');
+    assert.deepStrictEqual((await move.compare(userId)).sort(), ['count', 'destination'], 'the one place only Live still has is the only difference');
+    await db.run('DELETE FROM restream_destinations WHERE id = ?', [ids.srt]);   // they remove it here as well
     assert.deepStrictEqual(await move.compare(userId), [], 'the check after it sees the two sides the same');
     for (const key of [TYPED, ADDED, YT_NEW]) assert.ok(!logged.some((l) => l.includes(key)), 'no key in a log');
     quiet('  ✓ going back by themselves: every change made after the move is on Live\'s rows first, no key in a log');
+
+    // ── OpenRestream answers an empty list, or none, by mistake: nobody loses a place ──────
+    await db.run("UPDATE users SET restream_by = 'openre' WHERE id = ?", [userId]);
+    assert.strictEqual((await api('GET', `/api/restream/destinations?managed_stream_id=${slotId}`)).status, 200);
+    const listOf = client.outputs.list;
+    const had = await db.all('SELECT id, name, stream_key FROM restream_destinations WHERE user_id = ? ORDER BY id', [userId]);
+    client.outputs.list = async () => null;
+    assert.ok((await wayBack.pull(userId)).includes('places'), 'no list: not read');
+    client.outputs.list = async () => [];
+    await wayBack.pull(userId);
+    assert.deepStrictEqual(await db.all('SELECT id, name, stream_key FROM restream_destinations WHERE user_id = ? ORDER BY id', [userId]), had, 'an empty list: every place is still here, with its key');
+    client.outputs.list = listOf;
+    await wayBack.pull(userId);   // and read again, as they are there
+    quiet('  ✓ an empty or missing list deletes nothing');
 
     // ── LIVE_RESTREAM_BY set back while OpenRestream cannot be read ────────────────────────
     await db.run("UPDATE users SET restream_by = 'openre' WHERE id = ?", [userId]);

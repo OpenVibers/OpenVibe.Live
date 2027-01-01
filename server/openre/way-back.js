@@ -8,8 +8,9 @@
  *   pull(userId)         every destination of the person's slots there → Live's row of the same number (the one it was
  *                        moved from, or a new one for a place added after the move): on/off, auto start, the name, the
  *                        address, quality, SRT latency, and Live's own fields from the ref (chat relay and channel, keep
- *                        the title, the site's answer, PowerChat, the linked account). A place removed there (its ref
- *                        says it was there) goes here too. The ref rows of the rows written go: a later move matches
+ *                        the title, the site's answer, PowerChat, the linked account). A place no longer there (its ref
+ *                        says it was) is switched off here and stays in the person's list: nothing is deleted on what
+ *                        another service did not say. The ref rows of the rows written go: a later move matches
  *                        the rows again (refOf) and takes Live's own fields from them. Answers the names of the
  *                        fields that may be old (never a value): OpenRestream cannot be read (Live's own fields are
  *                        still written, they are Live's), or a key or SRT passphrase that never went through Live.
@@ -72,7 +73,8 @@ async function pull(userId) {
             if (!subject || !client.enabled()) throw new Error('not configured');
             const def = await client.streamForSlot(slot.id);
             if (!def) continue;   // nothing of this slot there: Live's rows are all it has
-            dests = await client.outputs.list(def.id, { subject }) || [];
+            dests = await client.outputs.list(def.id, { subject });
+            if (!Array.isArray(dests)) throw new Error('no list');
         } catch (err) {
             console.warn(`[OpenRe.Stream] way back of user ${uid}: slot ${slot.id} not read there (${err.message}); Live's rows kept`);
             for (const k of ['places', ...THERE]) stale.add(k);
@@ -92,11 +94,10 @@ async function pull(userId) {
             else if (!row || !row.srt_passphrase) stale.add('srt_passphrase');
             await write(uid, ref, values, d);
         }
-        // Removed there (on openre.stream): a place its ref says was there goes here too.
+        // No longer there (removed on openre.stream): off here, so nothing is sent to it, and still in the list.
         for (const ref of refs) {
             if (Number(ref.managed_stream_id) !== Number(slot.id) || there.has(ref.openre_id)) continue;
-            await db.run('DELETE FROM restream_destinations WHERE id = ? AND user_id = ?', [ref.id, uid]);
-            await db.run('DELETE FROM openre_destination_refs WHERE id = ?', [ref.id]);
+            await write(uid, ref, { enabled: 0 });
         }
         await db.run(`DELETE FROM openre_destination_refs WHERE user_id = ? AND managed_stream_id = ?
             AND id IN (SELECT id FROM restream_destinations WHERE user_id = ?)`, [uid, slot.id, uid]);
