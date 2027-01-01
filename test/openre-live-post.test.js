@@ -154,6 +154,22 @@ let server;
     assert.deepStrictEqual([r.body.live_post.places[2].state, r.body.live_post.places[2].on], ['connected', false], 'connected, and still off');
     assert.ok(!JSON.stringify(r.body).includes('secret=s'), 'the address is never answered back');
 
+    // ── Disconnect: OpenRestream forgets the place in the person's name, then the places again ─────
+    there['DELETE /api/v1/live-post/nostr'] = () => { Object.assign(places.nostr, { state: 'not_connected', handle: null }); return { place: 'nostr', removed: true }; };
+    asked.length = 0;
+    r = await call('DELETE', '/live-post/nostr');
+    assert.deepStrictEqual(asked.map((a) => [a.method, a.path, a.subject]), [['DELETE', '/api/v1/live-post/nostr', fake.SUBJECT], ['GET', '/api/v1/live-post', fake.SUBJECT]]);
+    assert.deepStrictEqual([r.status, r.body.live_post.places[2].state], [200, 'not_connected']);
+    there['DELETE /api/v1/live-post/nostr'] = problem(503, 'x');
+    r = await call('DELETE', '/live-post/nostr');
+    assert.strictEqual(r.status, 502);
+    assert.match(r.body.error, /Nothing changed/);
+    asked.length = 0;
+    r = await call('DELETE', '/live-post/myspace');
+    assert.deepStrictEqual([r.status, asked.length], [404, 0], 'no such place: OpenRestream is not asked');
+    r = await call('DELETE', '/live-post/mastodon', null, { 'x-test-token': '1' });
+    assert.deepStrictEqual([r.status, asked.length], [403, 0], 'an API token disconnects nothing');
+
     // ── An API token: nothing to read, nothing to change ──────────────────────────────────────────
     asked.length = 0;
     r = await call('GET', '/live-post', null, { 'x-test-token': '1' });

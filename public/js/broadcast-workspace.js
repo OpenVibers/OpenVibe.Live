@@ -5077,7 +5077,7 @@ function _wsSyncKeyByAccount() {
         key.placeholder = 'Optional';
         line.textContent = `The key comes from your ${a.name} account by itself. Paste one only to use another.`;
     } else if (a.connect_url && typeof _glOneConnectUrl === 'function') {
-        line.append(document.createTextNode(`Or connect ${a.name}, and the key comes by itself. `), _glOneGo(_glOneConnectUrl(a, !!_glOne.chat),
+        line.append(document.createTextNode(`Or connect ${a.name}, and the key comes by itself. `), _glOneGo(_glOneConnectUrl(a),
             a.state === 'connect_again' ? 'Connect again' : 'Connect', `${a.state === 'connect_again' ? 'Connect again' : 'Connect'} ${a.name}`));
     } else return;
     key.after(line);
@@ -5788,6 +5788,7 @@ const _glOneLanes = {};
 let _glOneBusy = 0;     // saves not answered yet, either switch
 let _glOneMissed = false;   // one failed: once every save is answered, read what the server has
 let _glOneAway = false;
+let _glOneBanOff = false;   // Chat said Ban once is not on for OpenVibe yet: not drawn again on this page
 const _glOne = { chat: null, accounts: null, title: null, post: null };
 
 function _glOneEl(tag, props = {}, ...kids) {
@@ -5815,7 +5816,8 @@ async function _glOneDraw() {
     if (!_glOneTitleSaving) _glOneTitleSeq++;   // a title read begun before this one draws nothing (a save under way keeps its answer)
     // It writes as the connected accounts: for a person who has no such part (their restreams still run on Live) there is
     // nothing it could do, so it is not offered.
-    _glOne.chat = accounts && chat && chat.available === true ? chat : null;
+    // Chat's answer holds One chat (while Chat has it on) and Ban once (while its answer has the field).
+    _glOne.chat = accounts && chat && (chat.available === true || typeof chat.ban_once === 'boolean') ? chat : null;
     _glOne.accounts = accounts;
     _glOne.title = accounts ? (_glOneTitleSaving ? _glOne.title : title) : null;   // beside the accounts only; a save under way draws its own answer
     _glOne.post = post;
@@ -5828,8 +5830,10 @@ function _glOneRender() {
     const add = document.getElementById('ws-add-restream-destination');
     let box = document.getElementById('gl-one');
     const { accounts } = _glOne;
-    const chat = _glOne.chat && _glOneShown(_glOne.chat);
-    if (!add || (!chat && !accounts)) { if (box) box.remove(); return; }
+    const shown = _glOne.chat && _glOneShown(_glOne.chat);
+    const chat = shown && shown.available === true ? shown : null;
+    const ban = shown && !_glOneBanOff && typeof shown.ban_once === 'boolean' ? shown : null;
+    if (!add || !accounts) { if (box) box.remove(); return; }
     if (!box) {
         box = _glOneEl('details', { id: 'gl-one', class: 'gl-one' });
         add.after(box);
@@ -5838,11 +5842,13 @@ function _glOneRender() {
     if (chat) sum.push(chat.on ? 'One chat on' : 'One chat off');
     if (accounts) sum.push(`${accounts.filter((a) => a.state === 'connected').length} of ${accounts.length} connected`);
     if (accounts && _glOne.title && _glOne.title.on) sum.push('One title on');
+    if (ban && ban.ban_once) sum.push('Ban once on');
     const title = chat && accounts ? 'One chat and your accounts' : (chat ? 'One chat everywhere' : 'Your accounts');
     box.replaceChildren(
         _glOneEl('summary', {}, _glOneEl('span', { class: 'gl-one-t', text: title }), _glOneEl('small', { class: 'gl-one-v', text: sum.join(' · ') }),
             _glOneEl('i', { class: 'fa-solid fa-chevron-down gl-one-chev', 'aria-hidden': 'true' })),
-        _glOneEl('div', { class: 'gl-one-body' }, chat ? _glOneChat(chat, accounts) : null, accounts ? _glOneAccounts(accounts, !!chat) : null),
+        _glOneEl('div', { class: 'gl-one-body' }, _glOneAccounts(accounts), chat ? _glOneChat(chat, accounts) : null,
+            _glOne.title ? _glOneTitle(_glOne.title) : null, ban ? _glOneBan(ban) : null),
     );
 }
 
@@ -5869,9 +5875,16 @@ function _glOneChat(chat, accounts) {
         const names = accounts.filter((a) => a.state === 'connected' && (a.can || []).includes('chat')).map((a) => a.name);
         const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
         part.append(_glOneEl('p', { class: 'gl-one-where', text: list ? `It writes to ${list} now.`
-            : 'It writes nowhere yet. Connect an account below and allow chat.' }));
+            : 'It writes nowhere yet. Connect an account above and allow chat.' }));
     }
     return part;
+}
+
+/** Ban once (Chat's ban_once, beside One chat in /api/chat/one-chat): its own switch, in its own lane. Off by default. */
+function _glOneBan(chat) {
+    return _glOneEl('div', { class: 'gl-one-ban', role: 'group', 'aria-label': 'Ban once' },
+        _glOneSwitch('gl-one-ban', 'Ban once', 'A ban or time-out in your chat here also counts on your Twitch and Kick.',
+            chat.ban_once === true, (e) => _glOneSave({ ban_once: e.target.checked }, e.target), _glOneLanes.ban_once && _glOneLanes.ban_once.busy));
 }
 
 async function _glOneSave(body, input) {
@@ -5888,12 +5901,14 @@ async function _glOneSave(body, input) {
     try {
         const s = await api('/chat/one-chat', { method: 'PUT', body });
         // Only the field this save wrote: the other switch's value in this answer may be older than its own answer.
-        if (s && s.available === true) _glOne.chat = { ...(_glOne.chat || s), available: true, [field]: s[field] };
+        if (s && (s.available === true || typeof s.ban_once === 'boolean')) _glOne.chat = { ...(_glOne.chat || s), available: s.available === true, [field]: s[field] };
         else if (body.on === false) _glOne.chat = null;
     } catch (e) {
         _glOneMissed = true;
         toast((e && e.message) || 'Could not save that. Try again.', 'error');
-        if (e && e.data && e.data.code === 'one_chat.off') _glOne.chat = null;
+        const code = e && e.data && e.data.code;
+        if (code === 'one_chat.off') _glOne.chat = _glOne.chat && typeof _glOne.chat.ban_once === 'boolean' ? { ..._glOne.chat, available: false } : null;
+        if (code === 'one_chat.ban_once_off') _glOneBanOff = true;
     } finally {
         over();
         lane.busy--;
@@ -5912,10 +5927,24 @@ async function _glOneSave(body, input) {
     if (again) { again.open = open; const same = document.getElementById(input.id); if (same) same.focus(); }
 }
 
-function _glOneConnectUrl(a, withChat) {
+/* The rights an account is asked for: video always, then what each switch that is on needs there, never more. */
+const _GL_ONE_NEEDS = [
+    ['chat', (c) => c && c.available === true && c.on, ['twitch', 'kick', 'youtube'], 'write in your chat'],
+    ['channel', () => !!(_glOneTitleSaving ? _glOneTitleSaving.on : _glOne.title && _glOne.title.on), ['twitch', 'kick'], 'change your title'],
+    ['moderate', (c) => c && !_glOneBanOff && c.ban_once === true, ['twitch', 'kick'], 'ban or time out'],
+];
+const _glOneNeeds = (platform) => {
+    const c = _glOne.chat && _glOneShown(_glOne.chat);
+    return _GL_ONE_NEEDS.filter(([, on, where]) => where.includes(platform) && on(c));
+};
+/** Connected, but without a right a switch that is on needs: those rights, else []. Live's own connection is not asked. */
+const _glOneLacks = (a) => (a.state !== 'connected' || a.from ? [] : _glOneNeeds(a.platform).filter(([right]) => !(a.can || []).includes(right)));
+
+function _glOneConnectUrl(a) {
     const u = new URL(a.connect_url);
-    // One title everywhere on: the account is asked for the right to change the channel as well.
-    u.searchParams.set('for', ['video', withChat && 'chat', _glOne.title && _glOne.title.on && 'channel'].filter(Boolean).join(','));
+    // Asked again: the missing rights together with the ones it has.
+    const had = ((_glOne.accounts || []).find((x) => x.platform === a.platform) || {}).can || [];
+    u.searchParams.set('for', [...new Set(['video', ..._glOneNeeds(a.platform).map(([right]) => right), ...had])].join(','));
     u.searchParams.set('next', `${location.origin}/broadcast?restreams=accounts`);
     return u.toString();
 }
@@ -5927,20 +5956,57 @@ function _glOneGo(href, text, label, quiet = text !== 'Connect') {
         ...(_glOneLive() ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}) });
 }
 
-function _glOneAccounts(accounts, withChat) {
+function _glOneAccounts(accounts) {
     const list = _glOneEl('ul', { class: 'gl-one-accts', 'aria-label': 'Your accounts' });
     for (const a of accounts) {
-        const state = a.state === 'connected' ? `Connected${a.login ? ` as ${a.login}` : ''}`
+        const lacks = _glOneLacks(a);
+        const as = `Connected${a.login ? ` as ${a.login}` : ''}`;
+        const state = a.state === 'connected' ? (lacks.length ? `${as}, but it may not ${lacks.map((n) => n[3]).join(' or ')} yet.` : as)
             : (a.state === 'connect_again' ? (a.message || 'It needs to be connected again.') : 'Not connected');
-        const word = a.state === 'connect_again' ? 'Connect again' : 'Connect';
-        const act = a.state === 'connected' || !a.connect_url ? null : _glOneGo(_glOneConnectUrl(a, withChat), word, `${word} ${a.name}`);
-        list.append(_glOneEl('li', { class: `gl-one-acct is-${a.state}`, 'data-platform': a.platform },
+        const word = a.state === 'connect_again' || lacks.length ? 'Connect again' : 'Connect';
+        const act = (a.state === 'connected' && !lacks.length) || !a.connect_url ? null : _glOneGo(_glOneConnectUrl(a), word, `${word} ${a.name}`);
+        const off = a.state === 'connected' && !a.from ? _glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-off', text: 'Disconnect',
+            'aria-label': `Disconnect ${a.name}`, onclick: (e) => _glOneDisconnect(a, e.currentTarget) }) : null;
+        list.append(_glOneEl('li', { class: `gl-one-acct is-${a.state}${lacks.length ? ' is-lacks' : ''}`, 'data-platform': a.platform },
             _glOneEl('span', { class: 'gl-one-acct-name' }, _glOneEl('i', { class: _GL_ONE_ICONS[a.platform] || 'fa-solid fa-globe', 'aria-hidden': 'true' }), ` ${a.name}`),
-            _glOneEl('span', { class: 'gl-one-acct-state', text: state }), act));
+            _glOneEl('span', { class: 'gl-one-acct-state', text: state }), act, off));
     }
     return _glOneEl('div', { class: 'gl-one-accounts' },
-        _glOneEl('p', { class: 'gl-one-line', text: 'Connect each account once. Your places and your chat use it from then on.' }), list,
-        _glOne.title ? _glOneTitle(_glOne.title, withChat) : null);
+        _glOneEl('p', { class: 'gl-one-line', text: 'Connect each account once. Your places and your chat use it from then on.' }), list);
+}
+
+/** One question first, saying what stops; then OpenRestream forgets the account, and the part shows what it has now. */
+async function _glOneDisconnect(a, button) {
+    const stops = `Your places on ${a.name} stop getting their key from it, and ${['twitch', 'kick'].includes(a.platform) ? 'your chat, title and bans no longer reach it'
+        : 'your chat no longer reaches it'}. You can connect it again later.`;
+    if (!await _glOneAsk(`Disconnect ${a.name}?`, stops)) return;
+    button.disabled = true;
+    try {
+        const r = await api(`/restream/accounts/${a.platform}`, { method: 'DELETE' });
+        _glOneSeq++;   // a read still under way may have been answered before this change
+        _glOne.accounts = r && Array.isArray(r.accounts) ? r.accounts
+            : (_glOne.accounts || []).map((x) => (x.platform === a.platform ? { ...x, state: 'not_connected', login: null, can: [] } : x));
+        toast(`${a.name} is disconnected.`, 'success');
+    } catch (e) {
+        toast((e && e.message) || 'Could not disconnect it. Try again.', 'error');
+        if (button.isConnected) button.disabled = false;
+        return;
+    }
+    _glOneRedraw();
+}
+
+function _glOneAsk(title, message) {
+    return typeof _wsConfirmAction === 'function' ? _wsConfirmAction(message, { title, okLabel: 'Disconnect' }) : Promise.resolve(confirm(`${title} ${message}`));
+}
+
+/** Drawn again as it is, kept open or closed; the focus on its summary, for the button it was on is gone. */
+function _glOneRedraw() {
+    const box = document.getElementById('gl-one');
+    const open = box ? box.open : false;
+    _glOneRender();
+    _glPostRender();
+    const again = document.getElementById('gl-one');
+    if (again) { again.open = open; again.querySelector('summary').focus(); }
 }
 
 /* One title everywhere (/api/restream/one-title, server/openre/one-title.js): the person's switch, and what each
@@ -5950,7 +6016,7 @@ let _glOneTitleTimer = null;
 // A save not answered yet ({ on }): like One chat's switches, it shows as pressed and cannot be pressed again, and a
 // read of the whole part meanwhile neither draws the older state nor drops the save's answer.
 let _glOneTitleSaving = null;
-function _glOneTitle(t, withChat) {
+function _glOneTitle(t) {
     const names = (t.platforms || []).join(' and ');
     const part = _glOneEl('div', { class: 'gl-one-title', role: 'group', 'aria-label': 'One title everywhere' },
         _glOneSwitch('gl-one-title-on', 'One title everywhere', `The title and category you set here also go to ${names}, just as you wrote them. Keep title rests there while this is on.`,
@@ -5961,7 +6027,7 @@ function _glOneTitle(t, withChat) {
     const list = _glOneEl('ul', { class: 'gl-one-said', 'aria-label': 'What each platform said', 'aria-live': 'polite' });
     for (const p of said) {
         const ok = p.state === 'set' || p.state === 'unchanged';
-        const go = p.connect_url ? _glOneEl('a', { class: 'btn btn-small btn-outline gl-one-said-go', href: _glOneConnectUrl(p, withChat),
+        const go = p.connect_url ? _glOneEl('a', { class: 'btn btn-small btn-outline gl-one-said-go', href: _glOneConnectUrl(p),
             text: 'Connect again', 'aria-label': `Connect ${p.name} again`, ...(_glOneLive() ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}) }) : null;
         list.append(_glOneEl('li', { class: `gl-one-said-row ${ok ? 'is-ok' : 'is-not'}`, 'data-platform': p.platform },
             _glOneEl('i', { class: `${_GL_ONE_ICONS[p.platform] || 'fa-solid fa-globe'} gl-one-said-mark`, 'aria-hidden': 'true' }),
@@ -6080,6 +6146,8 @@ function _glPostPlace(p) {
         }
         if (p.last) li.append(p.last.url ? _glOneEl('a', { class: 'gl-one-acct-state', href: p.last.url, target: '_blank', rel: 'noopener', text: 'Your last post' })
             : (p.last.message ? _glOneEl('span', { class: 'gl-one-acct-state', text: p.last.message }) : null));
+        li.append(_glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-off', text: 'Disconnect', 'aria-label': `Disconnect ${p.name}`,
+            onclick: (e) => _glPostDisconnect(p, e.currentTarget) }));
         return li;
     }
     if (p.message) li.append(_glOneEl('span', { class: 'gl-one-acct-state', text: p.message }));
@@ -6130,6 +6198,22 @@ async function _glPostSave(place, body, input) {
         else if (seq === _glPostSeq && code === 'live_post.not_connected') _glOneDraw();
     } finally {
         input.disabled = false;
+    }
+}
+
+/** One question first, saying what stops; then OpenRestream forgets the place and signs out there. */
+async function _glPostDisconnect(p, button) {
+    if (!await _glOneAsk(`Disconnect ${p.name}?`, `Nothing more is posted to ${p.name} when you go live, and OpenVibe signs out there. You can connect it again later.`)) return;
+    button.disabled = true;
+    try {
+        const r = await api(`/restream/live-post/${p.place}`, { method: 'DELETE' });
+        _glPostTake(r && r.saved && !r.live_post ? _glPostKept(p.place, { state: 'not_connected', on: false, handle: null, last: null }) : r);
+        toast(p.place === 'nostr' ? 'Nostr is disconnected. Also remove OpenVibe from your Nostr signer.' : `${p.name} is disconnected.`, 'success');
+        const box = document.getElementById('gl-post');
+        if (box) box.querySelector('summary').focus();
+    } catch (e) {
+        toast((e && e.message) || 'Could not disconnect it. Try again.', 'error');
+        if (button.isConnected) button.disabled = false;
     }
 }
 

@@ -830,6 +830,19 @@ router.get('/accounts', requireAuth, async (req, res) => {
     }
 });
 
+// DELETE /accounts/:platform — Disconnect: OpenRestream forgets that account (accounts.js disconnect); { accounts, removed }.
+router.delete('/accounts/:platform', requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Disconnect it on the Go live page.' });
+    try {
+        res.json(await require('../openre/accounts').disconnect(req.user.id, req.params.platform));
+    } catch (err) {
+        if (err.code === 'accounts.off') return res.status(404).json({ error: err.message, code: err.code });
+        console.warn(`[OpenRe.Stream] ${req.params.platform} not disconnected for user ${req.user.id}: ${err.message}`);
+        res.status(502).json({ error: 'Your accounts could not be reached right now. Nothing changed. Try again soon.', code: 'accounts.away' });
+    }
+});
+
 // ── GET/PUT /one-title — One title everywhere (server/openre/one-title.js), the person's own switch beside their
 // accounts: { one_title: null } while it cannot be shown (off on a server, restreams not on OpenRestream), else
 // { on, platforms, last, away }: what each platform said the last time. PUT { on } switches it.
@@ -857,7 +870,8 @@ router.put('/one-title', requireAuth, async (req, res) => {
 
 // ── /live-post — "Post when I go live" (server/openre/live-post.js): the person's Mastodon, Bluesky and Nostr on
 // OpenRestream, asked in their name. GET { live_post: null } while there is nothing to show (off there, not set up here,
-// away): the page then draws no row. PUT /live-post/:place { on, words?, at_end? }; POST /live-post/nostr { bunker }: the
+// away): the page then draws no row. PUT /live-post/:place { on, words?, at_end? }; POST /live-post/nostr { bunker };
+// DELETE /live-post/:place (Disconnect): the
 // places as they are now, or { live_post: null, saved: true } when OpenRestream took the change but the read after it failed.
 const livePostAnswer = async (req, res, run) => {
     res.set('Cache-Control', 'private, no-store');
@@ -883,6 +897,7 @@ router.get('/live-post', requireAuth, async (req, res) => {
 });
 router.post('/live-post/nostr', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.nostr(req.user.id, req.body && req.body.bunker)));
 router.put('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.set(req.user.id, req.params.place, req.body || {})));
+router.delete('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.remove(req.user.id, req.params.place)));
 
 // ── GET /oauth/:platform/start — begin authorization (opened in a popup)
 router.get('/oauth/:platform/start', requireAuth, async (req, res) => {

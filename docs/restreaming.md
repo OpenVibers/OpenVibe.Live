@@ -167,8 +167,9 @@ is moved again only by hand.
 ### One chat and your accounts
 
 Under the places in the Go live panel's Restreams fold there is one more part, closed to one line until
-it is opened. Each half is there only while its own server has it switched on. With both off, the tab is
-the same as before, pixel for pixel.
+it is opened. It is there only while OpenRestream has the accounts on, and each switch in it only while its own
+server has it on. With them off, the tab is the same as before, pixel for pixel. Opened, it has, in this order:
+the accounts, One chat everywhere, One title everywhere and Ban once ("Post when I go live" is its own row after it).
 
 - **One chat everywhere** reads and saves Chat's `/api/chat/one-chat` (`CHAT_OPENRE_OUT` on Chat). It has
   the streamer's switch, whether anons count, and where it writes now: the connected accounts that may
@@ -177,10 +178,17 @@ the same as before, pixel for pixel.
 - **Your accounts** reads `GET /api/restream/accounts` (`server/openre/accounts.js`). Live's server asks
   OpenRestream's `GET /api/v1/accounts` in the person's name (`OPENRE_ACCOUNTS` there; a 404 or no answer
   means no part). Each of Twitch, Kick and YouTube is connected, "connect again" with OpenRestream's reason,
-  or has a Connect link. The link goes to OpenRestream's `/accounts/<platform>/connect?for=video` (`video,chat`
-  while One chat everywhere is on) and comes back to `/broadcast?restreams=accounts`, which opens this part.
-  A platform Live already has a connection for counts as connected, so nobody is asked twice. While this
-  browser is live, the link opens a new tab so the stream goes on.
+  or has a Connect link. The link goes to OpenRestream's `/accounts/<platform>/connect?for=…` and comes back to
+  `/broadcast?restreams=accounts`, which opens this part. It asks for what is switched on, never more: `video`
+  always, `chat` while One chat everywhere is on, `channel` while One title everywhere is on and `moderate`
+  while Ban once is on (the last two on Twitch and Kick only). A connected account without the right a switch
+  that is on needs says so on its row ("Connected, but it may not change your title yet") with "Connect
+  again", which asks for the missing rights together with the ones it has (`can`). Nobody whose switches need
+  nothing new is asked again. A platform Live already has a connection for counts as connected, so nobody is
+  asked twice. While this browser is live, the link opens a new tab so the stream goes on.
+  **Disconnect** asks one question first, saying what stops, then `DELETE /api/restream/accounts/:platform`
+  (OpenRestream's `DELETE /api/v1/accounts/:platform`, in the person's name) answers `{ accounts, removed }`.
+  A connection only Live has is not offered a Disconnect here.
 - **One title everywhere** (`GET/PUT /api/restream/one-title`, `server/openre/one-title.js`) sits beside the
   accounts while OpenRestream has it on (`OPENRE_CHANNEL_INFO` and `OPENRE_ACCOUNTS` there: its
   `GET /api/v1/categories` answers 404 while off). Each streamer switches it on (`users.one_title`, off to begin
@@ -191,6 +199,10 @@ the same as before, pixel for pixel.
   one is does not change the channel. The part says per platform what happened, with a "Connect again" link that
   asks for `for=…,channel`. While it is on, Live's own Keep title rests on Twitch and Kick, so a channel never
   has two writers. OpenRestream away (no answer) is not off: the switch stays and Keep title keeps resting.
+- **Ban once** is Chat's `ban_once` on the same `/api/chat/one-chat` (OpenVibe.Chat's `server/chat/ban-once.js`):
+  a ban or time-out in the streamer's chat here also counts on their Twitch and Kick. It is drawn only when Chat's
+  answer has the field, is off to begin with, and saves in its own lane, as One chat's two switches do. A 503
+  `one_chat.ban_once_off` says so and the switch is not drawn again on that page.
 - **A key that comes by itself:** a destination on OpenRestream whose key the connected account gave at
   go-live (`OPENRE_ACCOUNT_KEYS`) says so on its card, and that a typed key wins. OpenRestream's
   `stream_key_note` says what the account could not do. Both fields are only in the answer when they
@@ -218,6 +230,7 @@ at the end and its choices, the connect address and the last post; never a token
 | `GET /api/restream/live-post` | | `{ live_post: null }` or `{ live_post: { places: [{ place, name, state, handle, on, words, at_end, at_end_choices, message, connect, last }] } }` |
 | `PUT /api/restream/live-post/:place` | `{ on, words?, at_end? }` | the same as the GET, read again after the change; `{ live_post: null, saved: true }` when the change was taken but that read failed |
 | `POST /api/restream/live-post/nostr` | `{ bunker: 'bunker://…' }` | the same |
+| `DELETE /api/restream/live-post/:place` | | the same: OpenRestream forgets the place and signs out there (Disconnect) |
 
 A change OpenRestream took stands even when the read after it fails: the answer is `saved: true`, never "Nothing
 changed", and the page keeps the switch (or Nostr connected) as the person left it.
@@ -227,7 +240,8 @@ stream and never for unlisted or private ones, and lets them choose the end (cha
 as each place can). Mastodon asks for the server and Bluesky for the handle, then go to OpenRestream's
 `/live-post/<place>/connect?server=` (or `?handle=`) `&next=` back to `/broadcast?restreams=post`; Nostr takes a
 `bunker://` address from the person's signer. Every place is off until the person switches it on. While this browser
-is live a Connect opens a new tab. A refusal is said in plain words (409 connect it first, 404 off, 502 away: nothing
+is live a Connect opens a new tab. A connected place has Disconnect, with one question first that says nothing more is
+posted there (for Nostr, the person also removes OpenVibe from their signer). A refusal is said in plain words (409 connect it first, 404 off, 502 away: nothing
 changed); an API token reads nothing and changes nothing.
 
 ## Your page there
@@ -322,19 +336,20 @@ never a real site).
 ## Tests
 
 - `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,
-  connect addresses, and a key from the account or typed.
+  connect addresses, a key from the account or typed, and Disconnect.
 - `test/openre-one-title.test.js`: One title everywhere off there, off for the person, on (one call, as written,
   Keep title resting), the same title again, staff, going live, another slot on air, away, a refusal.
 - `test/one-title-chrome.test.js`: its switch and what each platform said, in Chrome at 390 and 1280 px.
-- `test/openre-live-post.test.js`: `/api/restream/live-post` off, away, on, switched, refused, Nostr, an API token
+- `test/openre-live-post.test.js`: `/api/restream/live-post` off, away, on, switched, refused, Nostr, Disconnect, an API token
   and a person on Live; a change saved but not read again; a place without a key while connected, not connected,
   connected on Live only, or away, its Start during a stream, and its edit without a key.
 - `test/live-post-chrome.test.js`: "Post when I go live" and the key field in Chrome at 390 and 1280 px, light and
   dark: absent (the same tab) while off, the places, the switch, words and end, a switch saved but not read again,
-  Connect, Nostr, and a keyless place, made and then edited while its account needs connecting again.
+  Connect, Nostr, Disconnect, and a keyless place, made and then edited while its account needs connecting again.
 - `test/one-chat-accounts-chrome.test.js`: the part in Chrome at 390 and 1280 px, light and dark. It is
   absent and the tab is unchanged while switched off; it shows the switches, the accounts and the way back
-  when on. It also covers Chat's "Keep mine on OpenVibe".
+  when on, in their order, Ban once, the rights each Connect asks for, and Disconnect. It also covers Chat's
+  "Keep mine on OpenVibe".
 - `test/restream-manager-lifecycle.test.js` — URL building (RTMP/RTMPS/Kick/SRT), per-transport
   output flags, 1× VBV, friendly errors, and the progress-based live ACK against a real ffmpeg.
 - `test/restream-reconnect.test.js` — the reconnect decisions: which producer a start takes, fast source-change
