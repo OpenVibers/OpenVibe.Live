@@ -78,7 +78,7 @@ let server;
     assert.strictEqual(lists(), listed, 'asked again within the moment: OpenRestream is not asked');
     const store = await destinations.forUser(userId);
     const added = await store.create(userId, { platform: 'kick', name: 'Second Kick', server_url: 'rtmps://live.example.test/app', stream_key: 'sk_second_kick_1', managed_stream_id: slotId });
-    assert.ok(!(await db.getRestreamDestinationById(added.id)), 'added there: Live has no row of it');
+    assert.strictEqual(((await db.getRestreamDestinationById(added.id)) || {}).stream_key, 'sk_second_kick_1', 'added there: Live\'s row of its number keeps only what the way back needs');
     assert.ok((await destinations.slotRows(userId, slotId)).some((r) => r.id === added.id), 'a change through the tab is seen at once');
     // The broadcaster's page sends the counts it read: a destination added there is the person's own.
     assert.strictEqual((await api('POST', '/viewer-counts', { counts: [{ destId: added.id, count: 7 }, { destId: ids.twitch, count: 42 }] })).status, 200);
@@ -154,14 +154,14 @@ let server;
         manager.stopAllForStream(s);
         byLive.length = 0;
     }
-    // A Start pressed then: Live's own row, as before; one added since the move has none.
+    // A Start pressed then: Live's own row, as before; one added since the move has its row too (its key kept there).
     const s4 = await live('jsmpeg');
     answers.push(problem(404, 'openre.feed_source_off'));
     const ok = await api('POST', `/destinations/${ids.kick}/start`, { streamId: s4 });
     assert.deepStrictEqual([ok.status, byLive], [200, [[s4, ids.kick]]]);
     answers.push(problem(404, 'openre.feed_source_off'));
-    const none = await api('POST', `/destinations/${added.id}/start`, { streamId: s4 });
-    assert.deepStrictEqual([none.status, none.body.error], [409, 'This destination works with streams from your browser for now. Go live from the browser to send there.']);
+    const since = await api('POST', `/destinations/${added.id}/start`, { streamId: s4 });
+    assert.deepStrictEqual([since.status, byLive.map(([, id]) => id)], [200, [ids.kick, added.id]]);
     manager.stopAllForStream(s4);
     await db.run('UPDATE streams SET is_live = 0');
     console.info('  ✓ OpenRestream takes none: Live restreams it itself, the log says so, a Start uses Live\'s row');
@@ -183,7 +183,7 @@ let server;
     assert.deepStrictEqual([view.by, view.rows.length, view.statuses.map((x) => [x.destId, x.status])], ['openre', 6, [[ids.kick, 'starting']]]);
     process.env.LIVE_RESTREAM_BY = 'live';
     const before = await destinations.channelView(userId, [await db.getStreamById(s5)]);
-    assert.deepStrictEqual([before.by, before.rows.length, before.statuses], ['live', 6, null], 'on Live: its rows, as before');
+    assert.deepStrictEqual([before.by, before.rows.length, before.statuses], ['live', 7, null], 'on Live: its rows, the one added since the move too');
     process.env.LIVE_RESTREAM_BY = 'person';
     // The end of a stream drops the Starts still waiting for it.
     const s6 = await live('rtmp');
