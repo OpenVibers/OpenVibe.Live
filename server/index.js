@@ -1568,6 +1568,9 @@ async function start() {
         });
         try { require('./integrations/ai-chatbot-service').startForStream(stream); } catch (err) { console.warn(`[AI-Bots] Restore failed for stream ${stream.id}:`, err.message); }
     }
+    // RobotStreamer robots whose passthrough ended in the last 24 hours and were not seen offline there are looked at
+    // again: a restart in between lost their timer (rs-signoff.js).
+    require('./integrations/rs-signoff').resume().catch((err) => console.warn('[RS Sign-off] resume failed:', err.message));
 
     // 4e. Refresh heartbeats for streams surviving a server restart
     // After a deploy/restart, is_live=1 streams have stale heartbeats from before

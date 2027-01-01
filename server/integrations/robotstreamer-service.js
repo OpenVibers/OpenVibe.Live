@@ -1180,6 +1180,15 @@ class RobotStreamerService {
             return;
         }
 
+        // The browser's join goes upstream with the token: only to robotstreamer.com, its certificate checked (rs-tls.js).
+        let tlsOptions;
+        try { tlsOptions = await require('./rs-tls').prepare(upstreamUrl); } catch (err) {
+            console.warn('[RS Publish]', err.message);
+            if (ws.readyState === WebSocket.OPEN) ws.close(1011, 'video server not verified');
+            return;
+        }
+        if (ws.readyState !== WebSocket.OPEN) return;
+
         console.log('[RS Publish] Connecting upstream:', upstreamUrl);
         console.log('[RS Publish] Early messages buffered:', earlyMessages.length);
 
@@ -1190,7 +1199,7 @@ class RobotStreamerService {
                 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             },
             maxPayload: 512 * 1024,
-            rejectUnauthorized: false,
+            ...tlsOptions,
             handshakeTimeout: 15000,
         });
         publishEntry.upstream = upstream;

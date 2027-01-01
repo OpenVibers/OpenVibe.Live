@@ -590,7 +590,10 @@ router.get('/status', requireAuth, async (req, res) => {
             try { robotstreamer[stream.id] = require('../integrations/rs-passthrough-relay').status(stream.id); } catch { robotstreamer[stream.id] = null; }
         }
         res.set('Cache-Control', 'no-store');
-        res.json({ statuses: allStatuses, robotstreamer, slots, serverTime: Date.now(), ...sample });
+        // After a RobotStreamer restream ended: "still shows you live" while Live signs off there again, else null.
+        // `_pending`: the end is still being looked at, so a note may come yet and the page asks again.
+        const signoff = require('../integrations/rs-signoff');
+        res.json({ statuses: allStatuses, robotstreamer, robotstreamer_signoff: signoff.noteFor(req.user.id), robotstreamer_signoff_pending: signoff.pendingFor(req.user.id), slots, serverTime: Date.now(), ...sample });
     } catch (err) {
         console.error('[Restream] Status error:', err.message);
         res.status(500).json({ error: 'Failed to get restream status' });

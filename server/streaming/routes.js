@@ -157,9 +157,11 @@ const cache = require('openvibe-shared/cache-policy');
 
 // The PIPs a player draws over a live stream (stream_pips): every one its slot lists, each live or not (public/js/
 // stream-pip.js shows the live ones and picks up one that goes live), and the first live one as pip_overlay, the shape
-// the N-1 player reads.
-async function attachPips(stream) {
-    const pips = stream && stream.managed_stream_id ? await db.getPipsForManagedStream(stream.managed_stream_id) : [];
+// the N-1 player reads. `own`: the reader is the streamer or staff (ownsStream), who also get the streamer's own unlisted
+// slot over a listed one; nobody else learns its name (db.getPipsForManagedStream).
+const ownsStream = (req, userId) => !!(req && req.user && (Number(req.user.id) === Number(userId) || require('../auth/permissions').isStaff(req.user)));
+async function attachPips(stream, { own = false } = {}) {
+    const pips = stream && stream.managed_stream_id ? await db.getPipsForManagedStream(stream.managed_stream_id, { own }) : [];
     stream.pip_overlays = pips;
     const first = pips.find((p) => p.live);
     stream.pip_overlay = first ? { source_msid: first.source_msid, title: first.title, slug: first.slug, stream_id: first.stream_id, live: true, defaults: first.defaults } : null;
@@ -344,10 +346,12 @@ async function channelPage(req, res) {
             // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
             const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) liveStream.endpoint = endpoint;
+            // Its streamer's (or staff's) way into a JSMPEG picture no slot name opens: the relay's host gets no cookie.
+            await require('./jsmpeg-view-ticket').attach(liveStream, req, res);
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
             try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
-            await attachPips(liveStream);
+            await attachPips(liveStream, { own: ownsStream(req, liveStream.user_id) });
             delete liveStream.stream_key;
             delete liveStream.managed_stream_key;
         }
@@ -2520,7 +2524,7 @@ async function pipSlotFor(req, res) {
 router.get('/managed/:id/pips', requireAuth, async (req, res) => {
     const ms = await pipSlotFor(req, res);
     if (!ms) return;
-    res.json({ pips: await db.getPipsForManagedStream(ms.id), max: db.MAX_PIPS });
+    res.json({ pips: await db.getPipsForManagedStream(ms.id, { own: true }), max: db.MAX_PIPS });
 });
 router.put('/managed/:id/pips', requireAuth, async (req, res) => {
     try {
@@ -2550,7 +2554,7 @@ router.put('/managed/:id/pips', requireAuth, async (req, res) => {
         await db.setPipsForManagedStream(ms.id, list);
         // Open viewers of this slot re-read their picture-in-picture list now (M7-PIP), not on the next poll.
         try { void require('./live-events').emitPipsChanged(ms.id); } catch { /* the poll still settles it */ }
-        res.json({ pips: await db.getPipsForManagedStream(ms.id), max: db.MAX_PIPS });
+        res.json({ pips: await db.getPipsForManagedStream(ms.id, { own: true }), max: db.MAX_PIPS });
     } catch (err) {
         console.error('[PiP] Save error:', err.message);
         res.status(500).json({ error: 'Failed to save the picture-in-picture streams' });
@@ -2673,9 +2677,11 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
     // An unlisted stream's answer is for this reader only: a shared cache must not hand it to a read without the name.
     // So is an agent stream's, public or not: it may be made private in the next second. The player's push-triggered
     // re-reads revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
-    res.set('Cache-Control', stream.unlisted || stream.agent_hidden || stream.kept_unlisted || stream.managed_stream_kind === 'agent'
+    // The streamer's (and staff's) answer holds their own unlisted PIPs with their names: theirs only too.
+    const own = ownsStream(req, stream.user_id);
+    res.set('Cache-Control', own || stream.unlisted || stream.agent_hidden || stream.kept_unlisted || stream.managed_stream_kind === 'agent'
         ? 'private, max-age=15' : 'public, max-age=15');
-    res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
+    res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null }, { own })).pip_overlays });
 });
 
 // How a live stream reaches OpenVibe and whether its sound does (12-11; the owner: "see like what streaming method people
@@ -2848,6 +2854,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         if (stream.is_live) {
             const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) stream.endpoint = endpoint;
+            await require('./jsmpeg-view-ticket').attach(stream, req, res);
             await attachPlaybackOffers([stream], { baseUrl: config.baseUrl });
             if (stream.playback) res.set('Cache-Control', 'private, no-store');
         }
@@ -2868,7 +2875,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // which live stream to put in the overlay and where to start it. Null whenever
         // nothing is configured or the camera slot is not currently live, so the player
         // simply renders no overlay.
-        await attachPips(stream);
+        const ownPips = ownsStream(req, stream.user_id);
+        await attachPips(stream, { own: ownPips });
+        // The streamer's answer may hold their own unlisted PIPs' names: no shared cache keeps it.
+        if (ownPips && !/private/.test(res.get('Cache-Control') || '')) res.set('Cache-Control', 'private, no-cache');
 
         // One count everywhere (viewer-totals.js): live streams carry native, external, ai and their sum,
         // plus the places list so the watch page and taps agree.

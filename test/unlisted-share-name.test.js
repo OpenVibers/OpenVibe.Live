@@ -112,7 +112,8 @@ const db = require('../server/db/database');
             // Ann's own unlisted slot over her own stream: her choice, as before.
             const annHost = await slot(ann, `annhost${run}`, 'Ann host');
             assert.strictEqual((await call('PUT', `/streams/managed/${annHost}/pips`, { as: ann, body: { pips: [{ source_msid: room }] } })).status, 200);
-            assert.deepStrictEqual((await db.getPipsForManagedStream(annHost)).map((p) => p.source_msid), [room]);
+            assert.deepStrictEqual((await db.getPipsForManagedStream(annHost, { own: true })).map((p) => p.source_msid), [room], 'her own read (the editor, her player) lists it');
+            assert.deepStrictEqual(await db.getPipsForManagedStream(annHost), [], 'a viewer\'s read of her listed stream does not: its name is the key to it');
             // Listed again, Bob may pick it like any other.
             assert.strictEqual((await call('PUT', `/streams/managed/${room}`, { as: ann, body: { unlisted: false } })).status, 200);
             assert.strictEqual((await call('PUT', `/streams/managed/${host}/pips`, { as: bob, body: { pips: [{ source_msid: room }] } })).status, 200);

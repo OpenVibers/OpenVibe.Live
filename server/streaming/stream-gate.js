@@ -9,7 +9,7 @@ const db = require('../db/database');
 
 // A stream's number counts up: one of an unlisted slot is read by its streamer (or staff), or by a read that names the
 // slot (?slot=<name>), never by the number alone, which would tell its name, its PIPs and its parts. Every unlisted slot
-// has a name (the save names it, migration 0105 named the older ones); one that somehow has none opens to its streamer
+// has a name (the save names it, migration 0106 named the older ones); one that somehow has none opens to its streamer
 // and staff only. `stream` needs user_id, managed_stream_id, unlisted and managed_stream_slug. GET /:id, /:id/pips, /:id/health and /:id/history.
 // A private or unlisted agent stream's session (migration 0027) is read here by its streamer (or staff) only: its own page
 // (/agent/ags_…, server/agent-streams/routes.js) lets in the others it lets in, with a link secret, a share or a view

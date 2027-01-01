@@ -5,7 +5,7 @@
 //     (?slot=<name>), and to its streamer and staff; the link the channel page, the stream read and the studio hand out
 //     carries the name; a listed stream's plays by the number as before;
 //   - an unlisted slot made so before the save named it (and not saved since) has no name: its number opens it to its
-//     streamer and staff only, never to a stranger counting numbers; migration 0105 names it, and by that name it plays;
+//     streamer and staff only, never to a stranger counting numbers; migration 0106 names it, and by that name it plays;
 //   - the picture of a session kept unlisted after its slot was deleted (migration 0079), and of a private agent stream,
 //     goes to its streamer and staff only;
 //   - the channel's reads, /live?stream=<number> and ?slot=null, open a kept session to nobody; its streamer's own read
@@ -129,8 +129,8 @@ const db = require('../server/db/database');
         }
         assert.strictEqual(await picture(flv(oldSid), ann), 'plays', 'its streamer plays it by the number');
         assert.strictEqual(await picture(flv(oldSid), staff), 'plays', 'and staff');
-        // Migration 0105 names every such slot as the save would, so it has an address again; listed slots keep theirs.
-        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0105_unlisted_slots_named.sql'), 'utf8');
+        // Migration 0106 names every such slot as the save would, so it has an address again; listed slots keep theirs.
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0106_unlisted_slots_named.sql'), 'utf8');
         assert.match(sql, /^-- phase: migrate\n/, 'a migrate-phase migration');
         await db.run(sql.split('\n').filter((l) => !l.startsWith('--')).join('\n'));
         const oldName = (await db.get('SELECT slug FROM managed_streams WHERE id = ?', [old])).slug;

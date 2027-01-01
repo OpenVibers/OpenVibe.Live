@@ -132,7 +132,9 @@ player), `GET /api/streams/pip-sources?username=` (a streamer's slots; another s
 among them, cannot be picked by number, and one picked before it was unlisted no longer shows), and
 `GET /api/streams/:id/pips` (a live stream's PIPs now; for a named unlisted slot's stream, like `/:id/health`,
 `/:id/history`, `GET /api/streams/:id` and `/channel/:username/resolve/:ref`, only by `?slot=<its name>`, or for its
-streamer and staff). The stream objects carry `pip_overlays`.
+streamer and staff). The stream objects carry `pip_overlays`. A streamer's own unlisted slot shows as a PIP over their
+listed stream only to them and staff (its name is the only key to it); over a slot that is unlisted too, it shows to
+whoever has that slot's link.
 
 ### Viewer counts across platforms
 A live stream's viewers are counted wherever it goes out (`server/streaming/viewer-places.js`): OpenVibe itself (the

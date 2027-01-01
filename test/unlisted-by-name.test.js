@@ -9,8 +9,8 @@
 //     the name; the chat pop-out from /@u/<name> carries the name, so it still finds the stream;
 //   - by its name it is there, and the streamer (and their studio) sees it by any number;
 //   - a slot made unlisted before it had a name (born before #1888, and not saved since) opens by no number either:
-//     migration 0105 names it, and its streamer still sees it by any number (their chat pop-out's /live?stream=<number>
-//     too, before 0105 and after, answered private, no-store).
+//     migration 0106 names it, and its streamer still sees it by any number (their chat pop-out's /live?stream=<number>
+//     too, before 0106 and after, answered private, no-store).
 //   node test/unlisted-by-name.test.js
 const assert = require('assert');
 const http = require('http');
@@ -168,7 +168,7 @@ const db = require('../server/db/database');
         }
         assert.deepStrictEqual(liveIds((await call('GET', `/streams/channel/${A}?slot=${old}`, { as: ann })).body), [oldSid], 'its streamer finds it by the number');
         assert.strictEqual((await call('GET', `/streams/${oldSid}`, { as: ann })).status, 200, 'and reads it');
-        // owner-legacy-popout: the streamer's own chat pop-out (/live?stream=<number>) still finds it, before 0105 names it and
+        // owner-legacy-popout: the streamer's own chat pop-out (/live?stream=<number>) still finds it, before 0106 names it and
         // after; only for them, and never for a cache. Signed out and another account: nothing, before and after.
         const popout = async (as, q) => {
             const r = await fetch(`http://127.0.0.1:${server.address().port}/api/streams/channel/${A}/live?${q}`, { headers: as ? { 'x-test-user': String(as) } : {} });
@@ -185,12 +185,12 @@ const db = require('../server/db/database');
             }
         };
         await ownPopout('no name yet');
-        const sql0105 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0105_unlisted_slots_named.sql'), 'utf8');
+        const sql0105 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0106_unlisted_slots_named.sql'), 'utf8');
         await db.run(sql0105.split('\n').filter((l) => !l.startsWith('--')).join('\n'));
         const oldName = (await db.get('SELECT slug FROM managed_streams WHERE id = ?', [old])).slug;
-        assert.ok(oldName, 'migration 0105 named it');
-        await ownPopout('after 0105');
-        assert.deepStrictEqual((await popout(null, `stream=${oldSid}&slot=${oldName}`)).ids, [oldSid], 'after 0105: by its new name, anybody');
+        assert.ok(oldName, 'migration 0106 named it');
+        await ownPopout('after 0106');
+        assert.deepStrictEqual((await popout(null, `stream=${oldSid}&slot=${oldName}`)).ids, [oldSid], 'after 0106: by its new name, anybody');
         // A listed stream reads by its number as before.
         const open = await slot(bob, 'open', 'Open');
         const openSid = await live(bob, open, 'Open stream');

@@ -37,6 +37,7 @@ const goals = document.getElementById('ch-goal-widget'); goals.style.display = '
 goals.innerHTML = '<div class="cgw-viewport"><div class="cgw-track cgw-track-cycle"><div class="cgw-goal" style="height:28px">Goal one</div><div class="cgw-goal" style="height:28px">Goal two</div></div></div><button class="cgw-more"></button>';
 function mountActivity() { if (side.querySelector(':scope > .ch-bot-activity')) return; const b = document.createElement('div'); b.className = 'ch-bot-activity'; b.innerHTML = '<iframe></iframe>'; side.querySelector('.chat-header').after(b); }
 function moveInk() {}
+function keysPlace() {}   // the stage keys' strip, its neighbour there (bot-stage-keys-chrome checks it): it hides no pane
 ${pageClasses}
 const seen = (e, min) => { if (!e) return false; const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width >= 40 && r.height >= min && r.bottom <= innerHeight + 1 && r.top >= 0 && r.left >= -1 && r.right <= innerWidth + 1 && s.visibility !== 'hidden' && Number(s.opacity) > .5; };
 window.look = (mode, tab, upright, hidden, sheet) => {

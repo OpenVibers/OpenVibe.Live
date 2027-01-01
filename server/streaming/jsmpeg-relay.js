@@ -73,6 +73,39 @@ async function refusedByOpenre(streamKey) {
     }
 }
 
+/**
+ * Whether a viewer socket on the key's relay port is refused: it asks what every read of a stream by its number asks
+ * (stream-gate.js), as the FLV proxy and /ws/broadcast do. A named unlisted slot's picture opens with its name (?slot=,
+ * which the player adds), a private agent stream's or a deleted hidden slot's for its streamer and staff only (signed
+ * in by the ov_token cookie). The ports count up in pairs, so without this a port found by trying showed the picture
+ * without the name. No live JSMPEG stream for the key, or a lookup that fails, refuses.
+ * The server's own reader comes in as a recording reader does: straight to 127.0.0.1, no forwarded header, at the key's
+ * path (ws://127.0.0.1:<port>/<key>, live-thumbs.js generateJSMPEGThumbnail), so the cards its streamer and staff still
+ * see keep their live picture; the key is never handed out, and a socket that nginx passed on carries its header.
+ * The relay's host is not the site's, so the ov_token cookie may not come: a view ticket the page was given
+ * (?ticket=, jsmpeg-view-ticket.js) stands for its person, who is asked about as if signed in.
+ */
+async function viewerRefused(streamKey, req) {
+    if (isLocalReader(req) && matchesStreamPath(req.url, streamKey)) return false;
+    try {
+        const db = require('../db/database');
+        const gate = require('./stream-gate');
+        const id = await require('./first-media').jsmpegStreamIdForKey(streamKey, { live: true });
+        const stream = id ? await db.get(gate.STREAM_GATE_SQL, [id]) : null;
+        if (!stream || !stream.is_live) return true;
+        const ask = new URL(req.url || '/', 'http://localhost').searchParams;
+        const slot = ask.get('slot') || '';
+        const auth = require('../auth/auth');
+        const user = await auth.authenticateWs(auth.extractToken(req)).catch(() => null);
+        if (!gate.unlistedStreamClosed({ user, query: { slot } }, stream)) return false;
+        const ticketed = require('./jsmpeg-view-ticket').userIdFor(ask.get('ticket'), id);
+        const person = ticketed ? await db.getUserById(ticketed) : null;
+        return !person || !!person.is_banned || gate.unlistedStreamClosed({ user: person, query: { slot } }, stream);
+    } catch {
+        return true;
+    }
+}
+
 /** Resolves once the server accepts connections on host:port; rejects with the reason it cannot. */
 function listen(server, port, host) {
     return new Promise((resolve, reject) => {
@@ -101,6 +134,8 @@ class JSMPEGRelay {
         this._opening = new Map();   // streamKey → Promise of its channel
         // Whether the key's live stream records now; asked at each publisher request before its first byte is read.
         this.recordingWantedFor = (streamKey) => require('./recorder').jsmpegRecordingWanted(streamKey);
+        // Whether a viewer's socket is refused; asked at each upgrade, before it is taken.
+        this.viewerRefusedFor = viewerRefused;
     }
 
     /**
@@ -256,11 +291,25 @@ class JSMPEGRelay {
             }
         });
 
+        // A viewer socket is taken only once the gate lets it in (viewerRefused), and only while its port is still open
+        // and the viewer still there: a channel destroyed during the lookup has already closed its viewers.
+        const admit = async (server, req, socket, take) => {
+            socket.on('error', () => {});
+            let refused = true;
+            try { refused = await this.viewerRefusedFor(streamKey, req); } catch { refused = true; }
+            if (socket.destroyed) return;
+            if (refused || !server.listening) {
+                socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+                return;
+            }
+            take();
+        };
+
         // ── Video relay ──────────────────────────────────────
         const videoWss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
         const videoServer = makeServer('video', videoWss);
 
-        videoServer.on('upgrade', (req, socket, head) => {
+        videoServer.on('upgrade', (req, socket, head) => admit(videoServer, req, socket, () => {
             videoWss.handleUpgrade(req, socket, head, (ws) => {
                 videoWss.emit('connection', ws, req);
                 console.log(`[JSMPEG] Video viewer connected (${masked()}), total: ${videoWss.clients.size}`);
@@ -268,17 +317,17 @@ class JSMPEGRelay {
                     console.log(`[JSMPEG] Video viewer disconnected (${masked()}), total: ${videoWss.clients.size}`);
                 });
             });
-        });
+        }));
 
         // ── Audio relay ──────────────────────────────────────
         const audioWss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
         const audioServer = makeServer('audio', audioWss);
 
-        audioServer.on('upgrade', (req, socket, head) => {
+        audioServer.on('upgrade', (req, socket, head) => admit(audioServer, req, socket, () => {
             audioWss.handleUpgrade(req, socket, head, (ws) => {
                 audioWss.emit('connection', ws, req);
             });
-        });
+        }));
 
         return {
             videoWss, audioWss, videoServer, audioServer,

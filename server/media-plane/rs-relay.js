@@ -48,6 +48,7 @@ const sfu = Object.assign(new EventEmitter(), {
     },
 });
 relay._sfu = sfu;
+relay.checksSignOff = false;   // Live owns the look after an end (rs-signoff.js), also for the plane's relays
 // The stream's row is Live's: Live checks it and stops this relay when the stream ends (and at its attach).
 relay._sourceLiveOverride = async () => true;
 
@@ -57,7 +58,7 @@ const stop = () => {
     if (stopping) return;
     stopping = true;
     try { relay.stopAll(); } catch { /* gone */ }
-    setTimeout(() => process.exit(0), 300);   // the RobotStreamer socket's close frame goes out first
+    setTimeout(() => process.exit(0), 700);   // the line's close goes out first, then the video connection (≤ 500 ms)
 };
 
 process.on('message', (msg) => {
