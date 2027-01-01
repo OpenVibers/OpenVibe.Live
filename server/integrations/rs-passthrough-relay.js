@@ -56,6 +56,8 @@ const SOURCE_CHECK_MS = 5000;        // how often a running session re-checks th
 const DEBUG_MEDIA = process.env.LIVE_DEBUG_MEDIA === '1';
 const FLOW_LOG_EVERY = 30;           // stats ticks (10 s each) between flow lines when not debugging: 5 minutes
 
+const signoff = () => require('./rs-signoff');
+
 function log(streamId, ...a) { console.log(`[RS Passthrough ${streamId}]`, ...a); }
 
 /**
@@ -125,7 +127,9 @@ class ProtooPeer {
             if (msg.ok) p.resolve(msg.data); else p.reject(new Error(rsText(msg.errorReason || msg.errorCode, this.token) || `request ${msg.id} failed`));
             return;
         }
-        // RS may push notifications/requests (e.g. keepalive) — ack requests so it stays happy.
+        // RS may push notifications/requests (e.g. keepalive) — ack requests so it stays happy. onRequest hears them
+        // (rs-signoff.js: a newConsumer means somebody really sends to the room).
+        if (msg.request && this.onRequest) { try { this.onRequest(msg); } catch { /* the listener's own */ } }
         if (msg.request) { try { this.ws.send(JSON.stringify({ response: true, id: msg.id, ok: true, data: {} })); } catch {} }
     }
     request(method, data = {}) {
@@ -137,7 +141,26 @@ class ProtooPeer {
             setTimeout(() => { if (this.pending.has(id)) { this.pending.delete(id); reject(new Error(`request timeout: ${method}`)); } }, 15000);
         });
     }
-    close() { try { this.ws?.close(1000); } catch {} }
+    /**
+     * Close the line (1000). Resolves once its close is out (the close handshake is done), or after waitMs at most: the
+     * video connection is closed after it, in the order RobotStreamer's own page uses (room.close()).
+     */
+    close(waitMs = 500) {
+        const ws = this.ws;
+        if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+        return new Promise((resolve) => {
+            const timer = setTimeout(resolve, waitMs);
+            ws.once('close', () => { clearTimeout(timer); resolve(); });
+            try { ws.close(1000); } catch { clearTimeout(timer); resolve(); }
+        });
+    }
+}
+
+/** Line first, then the video connection (when the line's close is out, 500 ms at most). */
+function closeInOrder(peer, pc) {
+    const closePc = () => { try { pc?.close(); } catch { /* closed */ } };
+    if (!peer) { closePc(); return Promise.resolve(); }
+    return peer.close().then(closePc, closePc);
 }
 
 // ── SDP bridge (werift offer ↔ mediasoup transport params) ───────────────
@@ -402,6 +425,7 @@ class RsPassthroughRelay {
             state: 'starting', startedAt: 0, liveAt: 0, firstStartedAt: Date.now(),
             restarts: 0, lastError: null, lastRestartReason: null, nextRestartAt: 0,
             stats: null, rs: null,
+            integrationId: integration.id || null, userId: integration.user_id || stream.user_id || null,
         };
     }
 
@@ -510,6 +534,7 @@ class RsPassthroughRelay {
         }
         // A start that came in before the attach (the boot's restore, waiting for the SFU) is this relay.
         const s = session || this._newSession(stream, integration);
+        signoff().cancel(integration.robot_id);
         if (s.restartTimer) { clearTimeout(s.restartTimer); s.restartTimer = null; }
         this._teardown(s);
         Object.assign(s, { token: integration.token, state: 'live', stopped: false, waiting: false });
@@ -538,6 +563,7 @@ class RsPassthroughRelay {
 
     async start(stream, integration) {
         if (!werift) { log(stream.id, 'werift not installed — cannot start passthrough'); return false; }
+        signoff().cancel(integration.robot_id);   // a go-live ends a sign-off check of this robot at once
         const existing = this.sessions.get(stream.id);
         if (existing && existing.remote) {
             // The plane runs it, with its own restarts; one that gave up is started again there by a token (Retry).
@@ -601,6 +627,9 @@ class RsPassthroughRelay {
         }
         this.sessions.delete(streamId);
         log(streamId, 'stopped');
+        // Ended for good: Live looks whether RobotStreamer took the sign-off (rs-signoff.js). Live's process owns that
+        // check, also for a relay the media plane ran; the plane's relay process never makes one (checksSignOff).
+        if (this.checksSignOff !== false) signoff().ended({ robotId: s.robotId, token: s.token, integrationId: s.integrationId, userId: s.userId });
     }
 
     /**
@@ -748,9 +777,11 @@ class RsPassthroughRelay {
             try { sfu.closePlainConsumer(session.roomId, ing.transportId); } catch {}
         }
         session.ingests = [];
-        try { session.pc?.close(); } catch {}
-        try { session.peer?.close(); } catch {}
+        const { peer, pc } = session;
         session.pc = null; session.peer = null;
+        // Our own close is no reason to restart: a restart that is already on its way must not start a second one.
+        if (peer) peer.onClose = null;
+        closeInOrder(peer, pc);
     }
 
     /**
@@ -855,7 +886,7 @@ class RsPassthroughRelay {
         wsUrl.searchParams.set('roomId', session.robotId);
         wsUrl.searchParams.set('peerId', `p:${crypto.randomBytes(3).toString('hex')}`);
         const peer = new ProtooPeer(wsUrl.toString(), session.robotId, (code) => {
-            if (session.stopped) return;
+            if (session.stopped || session.peer !== peer) return;
             session.rtcSfuUrl = null; // The failed peer may be pinned to an address the provider moved.
             this._teardown(session); this._scheduleRestart(session, `RS protoo websocket closed (code ${code})`).catch(err => log(sid, 'restart check error:', err.message));
         }, session.token);
@@ -901,6 +932,7 @@ class RsPassthroughRelay {
         session.pc = pc;
         pc.connectionStateChange.subscribe(() => {
             log(sid, 'werift conn', pc.connectionState);
+            if (session.pc !== pc) return;   // a connection this session closed itself
             if ((pc.connectionState === 'failed' || pc.connectionState === 'disconnected') && !session.stopped) {
                 this._teardown(session); this._scheduleRestart(session, `werift connectionState=${pc.connectionState} (ICE/DTLS to RS lost)`).catch(err => log(sid, 'restart check error:', err.message));
             }
@@ -1466,4 +1498,4 @@ class RsPassthroughRelay {
 
 module.exports = new RsPassthroughRelay();
 // Exposed for the offline bridge test harness.
-module.exports._internals = { parseOffer, buildAnswer, buildProduceParams, rebaseFor, applyRebase, advanceLast, sendAudio, rsText, postJson, ProtooPeer };
+module.exports._internals = { parseOffer, buildAnswer, buildProduceParams, rebaseFor, applyRebase, advanceLast, sendAudio, rsText, postJson, ProtooPeer, closeInOrder };
