@@ -3,7 +3,7 @@
  * Who came from where (the owner's plan of 2027-01-01, "which platform, title and hour brought people").
  *
  * A slot's switch in Go live (managed_streams.where_from, off to begin with) keeps, once a minute while it is live,
- * how many watch on each place (stream_where_minutes, migration 0109): OpenVibe's own people (never AI viewers) and
+ * how many watch on each place (stream_where_minutes, migration 0110): OpenVibe's own people (never AI viewers) and
  * each platform the slot restreams to, as that platform counts them: the same reading the channel page shows
  * (viewer-totals.liveCounts: Live's restreams and OpenRestream's destination viewers). A place that gives no number is
  * kept as null and shown as "no number", never as a guess. Only counts are kept: nothing about a single person.
