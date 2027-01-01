@@ -2187,7 +2187,8 @@ router.get('/managed', requireAuth, async (req, res) => {
         const limit = await db.getManagedStreamLimit(req.user);
         // An account with no limit answers limit null and unlimited true (JSON has no Infinity).
         // chat_moments_offered: the server's LIVE_CHAT_MOMENTS switch; Go live shows the slot's own switch only with it on.
-        res.json({ managed_streams: managed.map(openreAuthority.serializeSlot), limit: Number.isFinite(limit) ? limit : null, unlimited: !Number.isFinite(limit), chat_moments_offered: require('../ai/chat-moments').serverOn() });
+        res.json({ managed_streams: managed.map(openreAuthority.serializeSlot), limit: Number.isFinite(limit) ? limit : null, unlimited: !Number.isFinite(limit), chat_moments_offered: require('../ai/chat-moments').serverOn(),
+            everybody_plays_offered: require('../polls/routes').on() });
     } catch (err) {
         console.error('[ManagedStreams] List error:', err.message);
         res.status(500).json({ error: 'Failed to list managed streams' });
@@ -2403,6 +2404,8 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         if (hasOwn(req.body, 'where_from')) fields.where_from = !!cleanBooleanFlag(req.body.where_from);
         // Moments from all chats (migration 0113): clips when several chats jump at once; off to begin with.
         if (hasOwn(req.body, 'chat_moments')) fields.chat_moments = !!cleanBooleanFlag(req.body.chat_moments);
+        // Everybody plays (migration 0116): "Ask everybody" in the live controls; off to begin with.
+        if (hasOwn(req.body, 'everybody_plays')) fields.everybody_plays = !!cleanBooleanFlag(req.body.everybody_plays);
         // An unlisted slot keeps its name, and one with none is named, in the write itself (db.updateManagedStream): a
         // check here would read the slot as it was before a save running beside this one named it.
         if (hasOwn(req.body, 'default_vod_visibility')) fields.default_vod_visibility = slotVisibility(req.body.default_vod_visibility);

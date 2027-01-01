@@ -79,4 +79,25 @@ async function givesKey(userId, platform) {
     return !!a && a.state === 'connected' && !a.from && a.can.includes('video');
 }
 
-module.exports = { accountsOf, givesKey, connectUrl, PLATFORMS, NAMES };
+/**
+ * Disconnect (the panel's question first): OpenRestream forgets the person's account of this platform
+ * (DELETE /api/v1/accounts/:platform, in their name), then the rows as they are now: { accounts, removed }. accounts is
+ * null when that read fails: the account is gone all the same. A connection only Live has is not OpenRestream's to
+ * forget; it stays, and reads connected (`from: 'live'`). Refused: { status: 404 } while the part is not there.
+ */
+async function disconnect(userId, platform) {
+    const off = () => Object.assign(new Error('Your accounts are not on right now.'), { status: 404, code: 'accounts.off' });
+    if (!PLATFORMS.includes(platform) || !client.enabled()) throw off();
+    if (await require('./restream-by').restreamBy(userId) !== 'openre') throw off();
+    const subject = await require('../auth/identity-sync').subjectOf(userId);
+    if (!subject) throw off();
+    try {
+        await client.request('DELETE', `/api/v1/accounts/${platform}`, { subject });
+    } catch (err) {
+        if (err.status === 404) throw off();
+        throw err;
+    }
+    return { accounts: await accountsOf(userId).catch(() => null), removed: true };
+}
+
+module.exports = { accountsOf, givesKey, connectUrl, disconnect, PLATFORMS, NAMES };

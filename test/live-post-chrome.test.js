@@ -4,7 +4,8 @@
 // /api/v1/live-post, OpenRestream #697).
 //  - "Post when I go live": absent while OpenRestream has it off (the same tab, pixel for pixel); on: one quiet line
 //    until opened, then what is posted and when, Mastodon, Bluesky and Nostr, each off until switched on; a Connect that
-//    comes back to this tab (a new tab while live here), a bunker:// address for Nostr.
+//    comes back to this tab (a new tab while live here), a bunker:// address for Nostr, and Disconnect with one question
+//    first that says what stops.
 //  - A place without a key: with Twitch connected for video the key is optional and the form says why; Kick, connected
 //    without video, asks for the key and offers Connect beside it; saved without a key, the card says where it comes from.
 // At 390 and 1280 px, light and dark, no sideways scroll, 44 px rows (and inputs and buttons on touch).
@@ -60,10 +61,12 @@ const part = section(workspace, '/* ── One chat everywhere, and your account
     const notFound = () => Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
     client.request = async (method, p, opts = {}) => {
         if (`${method} ${p}` === 'GET /api/v1/accounts') { if (!accounts) throw notFound(); return { accounts }; }
+        if (method === 'GET' && p.endsWith('/chat-places')) throw notFound();   // the chat places (test/chat-places-chrome): not on here
         if (!places) throw notFound();
         if (`${method} ${p}` === 'GET /api/v1/live-post') { if (readFails) throw Object.assign(new Error('away'), { status: 503 }); return { places, recent: [] }; }
         sent.push({ method, path: p, body: opts.body });
         if (method === 'PUT') { const x = places.find((q) => p.endsWith(`/${q.place}`)); Object.assign(x, opts.body); return x; }
+        if (method === 'DELETE') { const x = places.find((q) => p.endsWith(`/${q.place}`)); Object.assign(x, { state: 'not_connected', on: false, handle: null }); return { place: x.place, removed: true }; }
         if (p === '/api/v1/live-post/nostr') { Object.assign(places[2], { state: 'connected', handle: 'npub1qy…x9z4' }); return places[2]; }
         throw notFound();
     };
@@ -89,6 +92,7 @@ function _wsRenderRestreamConnect() {}
 function _wsShowOverlay(o) { document.body.appendChild(o); }
 function _wsHideOverlay(o) { o.remove(); }
 async function _wsConfirmUnsaved() { return 'discard'; }
+function _wsConfirmAction(message, o) { window.asked = [o.title, message, o.okLabel]; return Promise.resolve(window.answer === true); }
 function _glOpenFold(id) { const d = document.getElementById(id); if (d) d.open = true; }
 async function _wsLoadOAuthStatus() { return {}; }
 function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -240,6 +244,17 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await windo
             await h.eventually(async () => assert.deepEqual(sent.pop(), { method: 'POST', path: '/api/v1/live-post/nostr', body: { bunker: 'bunker://ab12?relay=wss://relay.example&secret=s' } }));
             await h.eventually(async () => assert.equal(await p.evaluate('document.getElementById("gl-post-nostr").checked'), false));
             assert.deepEqual(await p.evaluate('window.toasts.pop()'), ['Nostr is connected. Switch it on to post there.', 'success']);
+
+            // Disconnect: one question first that says what stops; No changes nothing, Yes forgets it there.
+            await p.evaluate('window.answer = false; document.querySelector("[data-place=nostr] .gl-one-off").click()');
+            await h.eventually(async () => assert.deepEqual(await p.evaluate('window.asked'),
+                ['Disconnect Nostr?', 'Nothing more is posted to Nostr when you go live, and OpenVibe signs out there. You can connect it again later.', 'Disconnect']));
+            assert.equal(sent.length, 0, 'No: nothing asked of OpenRestream');
+            await p.evaluate('window.answer = true; document.querySelector("[data-place=nostr] .gl-one-off").click()');
+            await h.eventually(async () => assert.deepEqual(sent.pop(), { method: 'DELETE', path: '/api/v1/live-post/nostr', body: undefined }));
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-ask-nostr")'), true, 'gone: it can be connected again'));
+            assert.deepEqual(await p.evaluate('[window.toasts.pop(), document.activeElement === document.querySelector("#gl-post > summary")]'),
+                [['Nostr is disconnected. Also remove OpenVibe from your Nostr signer.', 'success'], true]);
 
             // Live here: Connect opens a new tab, so the stream goes on.
             await p.evaluate('broadcastState.streams.set(1, {}); document.getElementById("gl-post-ask-bluesky").value = "alex.bsky.social"; document.querySelector("[data-place=bluesky] .gl-one-go").click()');
