@@ -1938,6 +1938,8 @@ async function start() {
     // 8d. User modules on Network (Contracts 0.41.0): live.profile and live.stats, written when they
     // change (server/auth/module-summaries.js). Off without OV_OAUTH_CLIENT_SECRET.
     try { require('./auth/module-summaries').init(); } catch (err) { console.warn('[Modules] summaries not started:', err.message); }
+    // Live now elsewhere (server/live-now): pushed as live.live_now.changed only with LIVE_NOW_EVENTS=1 (off by default).
+    try { require('./live-now').init(); } catch (err) { console.warn('[LiveNow] not started:', err.message); }
     // Auto title (12-11, server/streaming/auto-title.js): a slot with it on gets its live title kept current every minute's check.
     try { require('./streaming/auto-title').init(); } catch (err) { console.warn('[AutoTitle] not started:', err.message); }
     // Founders (12-07): the first 100 streamers keep 100 % for a year; Billing holds the seats (server/monetization/founders.js).
