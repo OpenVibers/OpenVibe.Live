@@ -94,11 +94,12 @@ const twitch = batcher('twitch', 100, async (ids) => {
     return found;
 });
 
-// Kick answers each channel with its stream; a channel it leaves out cannot be told.
+// Kick answers each channel with its stream; a channel it leaves out cannot be told. Its array parameters are named
+// with [] (broadcaster_user_id[]=…, as slug[]= in restream-manager.js); the bare name is not read as the list.
 const kick = batcher('kick', 50, async (ids) => {
     const app = await appToken('kick', 'https://id.kick.com/oauth/token');
     if (!app) return null;
-    const q = ids.map(id => `broadcaster_user_id=${encodeURIComponent(id)}`).join('&');
+    const q = ids.map(id => `broadcaster_user_id[]=${encodeURIComponent(id)}`).join('&');
     const out = await oauth().getJson(`https://api.kick.com/public/v1/channels?${q}`, { Authorization: `Bearer ${app.token}` });
     const found = new Map();
     for (const c of out.data || []) {
@@ -173,23 +174,33 @@ function fresh(subject, found) {
 /** The answer for one person (usr_…): asked of the sites at most once a minute. */
 async function liveNow(subject) {
     if (!SUBJECT_RE.test(String(subject || ''))) throw Object.assign(new Error('subject is a Network user (usr_…)'), { status: 400 });
-    watched.set(subject, clock());
+    if (pushing()) watched.set(subject, clock());   // only the minute's check (pushing on) reads and forgets it
     if (kept.size > 5000) for (const [s, k] of kept) if (clock() - k.at >= TTL_MS) kept.delete(s);
     return fresh(subject);
 }
 
 const pushing = () => ['1', 'on', 'true'].includes(String(process.env.LIVE_NOW_EVENTS || '').toLowerCase());
 
+// One person's changes are told one after another, so two checks in flight never both tell the same change.
+const telling = new Map();  // subject → the last tell in flight
+function changed(subject, a) {
+    const run = (telling.get(subject) || Promise.resolve()).then(() => tell(subject, a));
+    const tail = run.catch(() => {});
+    telling.set(subject, tail);
+    tail.then(() => { if (telling.get(subject) === tail) telling.delete(subject); });
+    return run;
+}
+
 // elsewhere: live on a linked site. A site that cannot be told keeps what was last seen rather than ending it.
-async function changed(subject, a) {
+// What was told moves on only once the change is in the outbox: a failed or unwired outbox leaves it for the next check.
+async function tell(subject, a) {
     const before = told.get(subject);
     const at = Date.parse(a.checked_at);
     if (before && at < before.at) return;   // an older, slower check never goes over a newer one
     const sites = [a.twitch, a.kick, a.youtube];
     const elsewhere = sites.includes(true) ? true : (sites.includes(null) ? !!before?.elsewhere : false);
     const now = { openvibe: a.openvibe, elsewhere, at };
-    told.set(subject, now);
-    if (!before || (before.openvibe === now.openvibe && before.elsewhere === now.elsewhere)) return;
+    if (!before || (before.openvibe === now.openvibe && before.elsewhere === now.elsewhere)) { told.set(subject, now); return; }
     const events = require('../events/stream-events');
     let queued = false;
     await db.getDb().tx(async () => {
@@ -199,7 +210,9 @@ async function changed(subject, a) {
             payload: { subject, openvibe: now.openvibe, elsewhere: now.elsewhere, changed_at: a.checked_at },
         }));
     });
-    if (queued) events.kick();
+    if (!queued) throw new Error('the outbox is not wired');
+    told.set(subject, now);
+    events.kick();
 }
 
 /** Everyone asked about in the last WATCH_MS, checked again; the others are forgotten. */
@@ -221,6 +234,6 @@ function init() {
     return true;
 }
 
-function _reset() { kept.clear(); watched.clear(); told.clear(); appTokens.clear(); if (stopWatch) stopWatch(); stopWatch = null; }
+function _reset() { kept.clear(); watched.clear(); told.clear(); telling.clear(); appTokens.clear(); if (stopWatch) stopWatch(); stopWatch = null; }
 
 module.exports = { liveNow, watchOnce, init, EVENT_TYPE, TTL_MS, WATCH_MS, _setClock: (fn) => { clock = fn; }, _reset };

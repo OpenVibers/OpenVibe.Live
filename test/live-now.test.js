@@ -12,6 +12,8 @@
  *    a person nobody asked about is never asked about.
  *  - With LIVE_NOW_EVENTS=1, a change seen by the minute's check is one live.live_now.changed event carrying only
  *    subject, openvibe, elsewhere and when; no change, or a site that cannot be told, is none. Off, nothing starts.
+ *  - Kick is asked with broadcaster_user_id[]= (its array form); the bare name is refused.
+ *  - A change the outbox did not take is told at the next check; with pushing off, nobody asked about is remembered.
  *  - No token is in an answer or a log line.
  *
  * Fails on main: there is no /internal/live-now.
@@ -75,7 +77,9 @@ global.fetch = async (url, opts = {}) => {
     }
     if (u.host === 'api.kick.com' && u.pathname === '/public/v1/channels') {
         if (auth !== KICK_APP) return res({ message: 'Unauthorized' }, 401);
-        const ids = u.searchParams.getAll('broadcaster_user_id');
+        // Kick's array parameters carry [] (as slug[]= in restream-manager.js); the bare name is not the list.
+        if (u.searchParams.has('broadcaster_user_id')) return res({ message: 'Invalid request' }, 400);
+        const ids = u.searchParams.getAll('broadcaster_user_id[]');
         assert(ids.length && ids.length <= 50);
         return res({ data: ids.map(id => ({ broadcaster_user_id: Number(id), slug: `k${id}`, stream: { is_live: !!site.kickLive[id], start_time: site.kickLive[id] || '0001-01-01T00:00:00Z', viewer_count: 0 } })) });
     }
@@ -146,7 +150,7 @@ const count = (host, p) => calls.filter(c => c.host === host && (!p || c.path ==
         assert.deepStrictEqual(shape(a.body), { openvibe: false, twitch: true, kick: false, youtube: false, since: '2027-01-01T08:00:00.000Z' });
         assert.deepStrictEqual(shape(c.body), { openvibe: false, twitch: false, kick: null, youtube: null, since: null });
         assert.deepStrictEqual(calls.filter(x => x.host === 'api.twitch.tv').map(x => x.query.getAll('user_id')), [['tw-a'], ['tw-c']]);
-        assert.deepStrictEqual(calls.filter(x => x.host === 'api.kick.com').map(x => x.query.getAll('broadcaster_user_id')), [['1001']]);
+        assert.deepStrictEqual(calls.filter(x => x.host === 'api.kick.com').map(x => x.query.getAll('broadcaster_user_id[]')), [['1001']]);
         assert.strictEqual(count('youtube.googleapis.com'), 1);
         assert.strictEqual(count('id.twitch.tv') + count('id.kick.com'), 2, 'one app token each');
     });
@@ -161,7 +165,13 @@ const count = (host, p) => calls.filter(c => c.host === host && (!p || c.path ==
         assert.deepStrictEqual(shape((await get(EVE)).body), { openvibe: true, twitch: null, kick: null, youtube: null, since: '2027-01-01T07:30:00.000Z' });
     });
 
+    const events = require('../server/events/stream-events');
     await check('the minute\'s check: everyone asked about is one Twitch call; within a minute, no call', async () => {
+        events.enqueue = async (env) => env;
+        events.kick = () => {};
+        process.env.LIVE_NOW_EVENTS = '1';   // the minute's check runs only with pushing on
+        later();
+        for (const s of [ALEX, BO, CY, EVE]) await get(s);
         const twitchBefore = count('api.twitch.tv');
         later();
         assert.strictEqual(await liveNow.watchOnce(), 4, 'alex, bo, cy and eve were asked about');
@@ -177,6 +187,7 @@ const count = (host, p) => calls.filter(c => c.host === host && (!p || c.path ==
         assert.strictEqual(a.kick, true);
         assert.strictEqual(a.since, '2027-01-01T07:45:00.000Z', 'the earliest start');
         assert.strictEqual(count('id.twitch.tv'), 1, 'the app token is kept');
+        delete process.env.LIVE_NOW_EVENTS;
     });
 
     await check('Twitch down: twitch null, the others still answer; YouTube live is true', async () => {
@@ -191,14 +202,23 @@ const count = (host, p) => calls.filter(c => c.host === host && (!p || c.path ==
         assert.strictEqual(liveNow.init(), false);
     });
 
+    await check('switched off, the people asked about are not kept for a check that never runs', async () => {
+        liveNow._reset();
+        later();
+        for (const s of [ALEX, BO, CY, EVE]) await get(s);
+        process.env.LIVE_NOW_EVENTS = '1';
+        assert.strictEqual(await liveNow.watchOnce(), 0, 'nobody was remembered while pushing was off');
+        delete process.env.LIVE_NOW_EVENTS;
+    });
+
     await check('pushed: a change is one event with subject, openvibe, elsewhere; no change or unknown is none', async () => {
-        const events = require('../server/events/stream-events');
         const sent = [];
         let kicks = 0;
         events.enqueue = async (env) => { sent.push(env); return env; };
         events.kick = () => { kicks++; };
         process.env.LIVE_NOW_EVENTS = '1';
         liveNow._reset();
+        site.twitchDown = false;   // a check above that failed midway leaves nothing behind
         site.kickLive = {}; site.ytLive = null;
         later();
         assert.strictEqual((await get(ALEX)).body.twitch, true);
@@ -230,8 +250,47 @@ const count = (host, p) => calls.filter(c => c.host === host && (!p || c.path ==
         delete process.env.LIVE_NOW_EVENTS;
     });
 
+    await check('a change the outbox did not take (it threw, or it is not wired) is told at the next check', async () => {
+        const sent = [];
+        let refuse = null;
+        events.enqueue = async (env) => {
+            if (refuse === 'throw') { refuse = null; throw new Error('outbox down'); }
+            if (refuse === 'unwired') { refuse = null; return null; }
+            sent.push(env); return env;
+        };
+        events.kick = () => {};
+        process.env.LIVE_NOW_EVENTS = '1';
+        liveNow._reset();
+        site.twitchDown = false;   // a check above that failed midway leaves nothing behind
+        site.twitchLive['tw-a'] = '2027-01-01T08:00:00Z';
+        later();
+        assert.strictEqual((await get(ALEX)).body.twitch, true);
+        delete site.twitchLive['tw-a'];
+        refuse = 'throw';
+        later();
+        await liveNow.watchOnce();
+        assert.strictEqual(sent.length, 0, 'the outbox threw');
+        later();
+        await liveNow.watchOnce();
+        assert.strictEqual(sent.length, 1, 'the same change, told at the next check');
+        assert.deepStrictEqual([sent[0].payload.openvibe, sent[0].payload.elsewhere], [false, false]);
+        site.twitchLive['tw-a'] = '2027-01-01T09:00:00Z';
+        refuse = 'unwired';
+        later();
+        await liveNow.watchOnce();
+        assert.strictEqual(sent.length, 1, 'the outbox was not wired');
+        later();
+        await liveNow.watchOnce();
+        assert.strictEqual(sent.length, 2, 'told once it is');
+        assert.strictEqual(sent[1].payload.elsewhere, true);
+        later();
+        await liveNow.watchOnce();
+        assert.strictEqual(sent.length, 2, 'and only once');
+        delete process.env.LIVE_NOW_EVENTS;
+    });
+
     await check('a person nobody asked about is never asked about; no token in a log line', async () => {
-        assert(!calls.some(c => c.query.getAll('user_id').includes('tw-d') || c.query.getAll('broadcaster_user_id').includes('4004')));
+        assert(!calls.some(c => c.query.getAll('user_id').includes('tw-d') || c.query.getAll('broadcaster_user_id[]').includes('4004')));
         for (const s of SECRETS) assert(!logged.some(l => l.includes(s)), `no ${s} in the log`);
         void DEE;
     });
