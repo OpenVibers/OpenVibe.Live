@@ -671,7 +671,8 @@ function _renderClipsTakenGrid(username, data) {
     const clips = data.clips || [];
     const oldCards = data.offset > 0 ? [...grid.children].filter((el) => !el.classList.contains('ch-rail-skeleton')) : [];
     const canManage = _channelCanManage(username);
-    _selSetContext(canManage, () => loadClipsTaken(username));
+    // A reload replaces the accumulated rail from page one, without dropping the chosen sort or filter.
+    _selSetContext(canManage, () => { _clipsTaken.page = 1; return loadClipsTaken(username); });
     if (!clips.length) {
         grid.innerHTML = '<p class="muted">No clips found for this filter.</p>';
         document.getElementById('ch-clips-pagination').style.display = 'none';
