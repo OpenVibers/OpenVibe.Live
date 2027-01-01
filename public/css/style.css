@@ -4566,8 +4566,6 @@ html.ov-has-appbar .mobile-chat-toggle { bottom: calc(var(--ovnav-appbar-h, 58px
 /* ── Cumulative Viewers (below video info bar) ──────────── */
 .ch-viewer-total i { color: var(--accent); }
 .ch-viewer-total strong { color: var(--text-primary); }
-.ch-rs-badge:hover { background: rgba(79, 195, 247, 0.16); filter: brightness(1.2); }
-.ch-rs-badge i { font-size: 0.7rem; }
 /* OpenVibe.Live-native viewer badge — brand green, sits first in the cumulative bar. */
 .ch-hs-badge {
     font-size: .75rem; font-weight: 600;
@@ -9982,8 +9980,6 @@ html.chat-hide-avatars .chat-rows > .chat-msg:has(> .chat-avatar-wrap) { padding
 .chat-rows > .chat-msg.is-cont .chat-user { position: absolute; top: 0; bottom: 0; left: 0; width: 28px; overflow: hidden; white-space: nowrap; opacity: 0; }
 .chat-rows > .chat-msg.is-cont > .chat-time-inline { float: none; position: absolute; top: 2px; right: 2px; margin: 0; visibility: hidden; }
 .chat-rows > .chat-msg.is-cont:is(:hover, :focus-within, .is-acting) > .chat-time-inline { visibility: visible; }
-/* RobotStreamer's own mark (Shared brands.js); its two letters until that has loaded. */
-.chat-relay-badge[data-relay="robotstreamer"] i:not([data-ovg])::before { content: 'RS'; font: 700 0.5rem/1 inherit; font-style: normal; letter-spacing: -0.02em; }
 html[data-ov-motion=off] .ov-conn-pill{transform: translate3d(-50%, 0, 0)}
 
 body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transform: scale(.85); transition: opacity var(--ov-dur-2, .15s), transform var(--ov-dur-2, .15s); }

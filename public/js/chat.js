@@ -188,13 +188,13 @@ let _chatReplyTo = null; // message id or typed event ref; the active composer o
 let _chatEditing = null; // { id, muted, draft }: your own message, being changed in the chat box
 
 // Relay username colors, keyed by source_platform. Used for BOTH live and history
-// so external (RS/Twitch/Kick/YouTube) names keep a consistent color — history rows
+// so external (Twitch/Kick/YouTube) names keep a consistent color — history rows
 // don't persist a color, so without this they'd fall back to grey.
-const PLATFORM_NAME_COLORS = { rs: '#7dd3fc', robotstreamer: '#7dd3fc', twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000', yt: '#ff0000' };
+const PLATFORM_NAME_COLORS = { twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000', yt: '#ff0000' };
 function relayColorFor(msg) {
     let sp = msg && msg.source_platform ? String(msg.source_platform).toLowerCase() : '';
     // Global-forwarded relay history messages can arrive without source_platform — fall back
-    // to the "[RS]/[Twitch]/…" username prefix so they keep their platform colour (not grey).
+    // to the "[Twitch]/[Kick]/…" username prefix so they keep their platform colour (not grey).
     if (!PLATFORM_NAME_COLORS[sp] && msg) {
         const fromName = parseRelayUsername(msg.username || msg.displayName || '').platform;
         if (fromName) sp = fromName.toLowerCase();
@@ -202,24 +202,20 @@ function relayColorFor(msg) {
     return PLATFORM_NAME_COLORS[sp] || null;
 }
 
-// Relay platform → icon badge (replaces the old "[Twitch]/[RS]" text prefixes).
+// Relay platform → icon badge (replaces the old "[Twitch]/[Kick]" text prefixes).
 const RELAY_BADGE = {
     twitch:        { icon: 'fa-brands fa-twitch',  color: '#9146ff', label: 'Twitch' },
     kick:          { icon: 'fa-solid fa-bolt',     color: '#53fc18', label: 'Kick' },
     youtube:       { icon: 'fa-brands fa-youtube', color: '#ff0000', label: 'YouTube' },
     yt:            { icon: 'fa-brands fa-youtube', color: '#ff0000', label: 'YouTube' },
-    rs:            { icon: 'fa-solid fa-robot',    color: '#7dd3fc', label: 'RobotStreamer' },
-    robotstreamer: { icon: 'fa-solid fa-robot',    color: '#7dd3fc', label: 'RobotStreamer' },
 };
-// The badge says where the line comes from (12-28, the owner: a robot did not say "RobotStreamer"): its hover tip and its
-// name for a screen reader are "from <site>"; RobotStreamer wears its own mark (Shared brands.js, drawn by ov-glyphs.js),
-// and its two letters when that has not loaded.
+// The badge says where the line comes from: its hover tip and its name for a screen reader are "from <site>".
 function relayBadgeHTML(platform) {
     const key = (platform || '').toLowerCase();
     const b = RELAY_BADGE[key];
     if (!b) return '';
-    const mark = key === 'rs' || key === 'robotstreamer' ? '<i data-ov-brand="robotstreamer" aria-hidden="true"></i>' : `<i class="${b.icon}" aria-hidden="true"></i>`;
-    return `<span class="chat-badge chat-relay-badge" data-relay="${key === 'rs' ? 'robotstreamer' : key}" data-tip="from ${b.label}" role="img" aria-label="from ${b.label}" style="--relay-color:${b.color}">${mark}</span>`;
+    const mark = `<i class="${b.icon}" aria-hidden="true"></i>`;
+    return `<span class="chat-badge chat-relay-badge" data-relay="${key}" data-tip="from ${b.label}" role="img" aria-label="from ${b.label}" style="--relay-color:${b.color}">${mark}</span>`;
 }
 
 // ── the chat settings moved to chat-core.js (2026-11-07): every page needs it, the chat UI does not.
@@ -836,7 +832,6 @@ function applyChannelEmoteScale(percent) {
 function _isTTSEnabledForSource(sourcePlatform) {
     const src = (sourcePlatform || '').toLowerCase();
     if (!src || src === 'native' || src === 'live') return chatSettings.ttsSrcNative !== false;
-    if (src === 'rs' || src === 'robotstreamer') return chatSettings.ttsSrcRS !== false;
     if (src === 'kick') return chatSettings.ttsSrcKick !== false;
     if (src === 'youtube') return chatSettings.ttsSrcYoutube !== false;
     if (src === 'twitch') return chatSettings.ttsSrcTwitch !== false;
@@ -3614,7 +3609,7 @@ function buildChatMessageEl(msg, opts = {}) {
     // Attach source platform for relay user identification
     // Live relay messages carry role 'external'; history-loaded ones don't (null role),
     // and messages forwarded to the GLOBAL feed can arrive without source_platform at all —
-    // so also detect relay from the "[RS]/[Twitch]/…" username prefix. Keep dataset.isRelay
+    // so also detect relay from the "[Twitch]/[Kick]/…" username prefix. Keep dataset.isRelay
     // and dataset.sourcePlatform in sync with the badge/avatar (which already use this
     // fallback) so the right-click menu shows the relay menu, not the generic profile one.
     const _relayPlatformDetected = (isRelayPlatform(msg.source_platform) ? msg.source_platform : '') ||
@@ -3707,11 +3702,11 @@ function buildChatMessageEl(msg, opts = {}) {
     const coreUsername = esc(msg.core_username || '');
     const nameAttrs = chatNameAttrs(msg);
     const nameMarked = !!nameAttrs;
-    // Avatar initial: strip any "[Twitch]/[Kick]/[RS]" relay prefix so external
+    // Avatar initial: strip any "[Twitch]/[Kick]" relay prefix so external
     // users show their real first letter instead of "[".
     const _rawName = chatPersonLabel(msg).replace(/^\[[^\]]+\]\s*/, '');
     const avatarInitial = esc((_rawName.charAt(0) || '?').toUpperCase());
-    // Relay platform badge (icon) replaces the "[Twitch]/[RS]" text prefix. The
+    // Relay platform badge (icon) replaces the "[Twitch]/[Kick]" text prefix. The
     // visible name is the clean name; data-username keeps the prefix so relay
     // moderation still identifies the platform + external user.
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || '').platform || '').toLowerCase();
@@ -4072,7 +4067,7 @@ function addSystemMessage(text, isError = false, source = null) {
 function getChatAvatarHTML(msg) {
     let nameColor = relayColorFor(msg) || msg.color || msg.profile_color || getRoleColor(msg.role);
     if (chatSettings.readableColors || _chatLightTheme()) nameColor = ensureReadableColor(nameColor);
-    // Strip any "[Twitch]/[Kick]/[RS]" relay prefix so the initial is the real letter.
+    // Strip any "[Twitch]/[Kick]" relay prefix so the initial is the real letter.
     const raw = chatPersonLabel(msg).replace(/^\[[^\]]+\]\s*/, '');
     const initial = esc((raw.charAt(0) || '?').toUpperCase());
     return msg.avatar_url
@@ -6000,7 +5995,7 @@ function showChatContextMenu(event) {
     const msgEl = target.closest('.chat-msg');
     const msgId = msgEl?.dataset?.msgId || null;
     const sourcePlatform = msgEl?.dataset?.sourcePlatform || '';
-    // Fall back to source_platform AND the "[RS]/[Twitch]/…" username prefix so relay
+    // Fall back to source_platform AND the "[Twitch]/[Kick]/…" username prefix so relay
     // users are recognised even when a message was forwarded to the global feed without
     // role/source_platform — otherwise they'd get the generic profile menu (Message/Channel)
     // instead of the relay menu with AI Insight.
@@ -6556,7 +6551,7 @@ function ctxDeleteRelayMessages(relayUsername) {
 // signal for BOTH cases.
 function isRelayPlatform(p) {
     p = (p || '').toLowerCase();
-    return p === 'rs' || p === 'twitch' || p === 'kick' || p === 'youtube';
+    return p === 'twitch' || p === 'kick' || p === 'youtube';
 }
 
 function parseRelayUsername(prefixedUsername) {
@@ -6625,7 +6620,7 @@ function ctxUnbanRelayUser(prefixedUsername) {
 }
 
 /**
- * Render context menu for relayed external users (Twitch, Kick, YouTube, RS).
+ * Render context menu for relayed external users (Twitch, Kick, YouTube).
  */
 function renderRelayContextMenu(menu, username, sourcePlatform) {
     const { platform, externalUsername } = parseRelayUsername(username);
@@ -8343,10 +8338,6 @@ function buildSettingsPanelHTML() {
             <label class="csp-row">
                 <span>Native chat</span>
                 <input type="checkbox" data-setting="ttsSrcNative" onchange="onChatSettingChange(this)">
-            </label>
-            <label class="csp-row">
-                <span>RobotStreamer relay</span>
-                <input type="checkbox" data-setting="ttsSrcRS" onchange="onChatSettingChange(this)">
             </label>
             <label class="csp-row">
                 <span>Kick relay</span>

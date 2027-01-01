@@ -17,7 +17,7 @@ path are deleted. Without Live's service credentials (development, tests) chat i
 
 - nginx sends `/ws/chat`, `/api/chat/`, `/api/dm/`, `/api/tts/` and `/api/sounds` to Chat; Live mounts
   none of them, and a `/ws/chat` upgrade that still lands on Live is destroyed.
-- Live's chat producers (AI viewer lines, relayed and RobotStreamer chat, donations and alert sounds,
+- Live's chat producers (AI viewer lines, relayed chat, donations and alert sounds,
   cards, `/api/mod` deletes and moderation, cache hints) go through one seam,
   [server/chat/chat-delivery.js](../server/chat/chat-delivery.js), to Chat's typed service-token ingress
   ([server/chat/chat-client.js](../server/chat/chat-client.js): `POST /internal/chat/messages|events|moderation|invalidate`,
@@ -57,8 +57,7 @@ path are deleted. Without Live's service credentials (development, tests) chat i
   `POST /internal/chat-effects/mirror` route in `live-context-routes.js`, its
   `live.chat_mirror.write` capability and the `chat-delivery.js` mirror helper. Nothing in chat mode
   read it any more: the two HOME_SERIES charts `messages` and `active` read Chat's site-daily series,
-  the AI context's "first time chatting here" flag reads Chat's first-chat read, and the
-  RobotStreamer `!sound` lookup reads Chat's sounds-by-command read — each through
+  and the AI context's "first time chatting here" flag reads Chat's first-chat read — each through
   [server/chat/chat-reads.js](../server/chat/chat-reads.js); an unreachable Chat answers a cached value,
   else null/empty, never a Live copy.
 - **Every chat table is Chat's** (roadmap T3). The staged set — `channel_moderators`,
