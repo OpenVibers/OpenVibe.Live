@@ -117,6 +117,7 @@ async function check(name, fn) {
             headers: { 'sec-fetch-site': 'same-origin' },
         });
         assert.strictEqual(put.status, 200, `share PUT answered ${put.status} ${JSON.stringify(put.data)}`);
+        await sharing._followed();
         await followed;
     };
     const guestTicket = async (as) => {
