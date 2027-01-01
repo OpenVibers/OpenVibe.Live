@@ -11,7 +11,8 @@
  *                             deleted), for a caller that may not act on "not shown" alone
  *   vodShown(id)            → true when that one VOD is public now
  *   aiClipsShown(clips, { waitMs, track }) → the AI clips (auto-clips) whose source recording (vod_id) is public now,
- *                             in order; when checkStream is set, the stream must also be shown. None at all when the answers do not come within waitMs (a page that lists them
+ *                             in order; with checkStream the stream it was cut from must be shown too (hidden-streams.js), and a clip
+ *                             for which no stream is known follows its recording alone. None at all when the answers do not come within waitMs (a page that lists them
  *                             must not wait on Media past its own budget). `track.partial` is set when Media did not
  *                             answer for one of them, so the caller keeps that page briefly
  *   clipsShown(clips, { waitMs, track }) → a mixed list with each AI clip held to aiClipsShown and people's clips kept,
@@ -110,11 +111,25 @@ async function aiClipsShown(clips, { waitMs = LOOKUP_MS, track = null, checkStre
         const shown = await vodsShown(rows.map((c) => c && c.vod_id), { unknown, streamIds: checkStream ? streamIds : null });
         const eligible = rows.filter((c) => c && shown.has(vodIdOf(c.vod_id)));
         if (!checkStream) return eligible;
-        // The recording's stream also has to be shown. Keep old clip rows that lack a stream id
-        // by using the recording's own stream id, without a second recording read.
-        const streamsOf = (c) => [...new Set([streamIds.get(vodIdOf(c.vod_id)), vodIdOf(c.stream_id)].filter((id) => id != null))];
+        // The stream the clip was cut from also has to be shown: the one Media files the recording under, the one the clip
+        // row names, and for a recording Media has under no stream (an upload, an old row, one another service started
+        // before Live had a stream row for it) the one Live's own history ties it to. A clip none of them names a stream
+        // for has no stream to be hidden, and follows its recording alone as before. A stream that is hidden, or cannot
+        // be read just now, keeps its clip off the list.
+        const history = new Map();   // vod id → the stream ids stream_history files it under
+        const loose = [...new Set(eligible.filter((c) => streamIds.get(vodIdOf(c.vod_id)) == null && vodIdOf(c.stream_id) == null).map((c) => vodIdOf(c.vod_id)))];
+        let historyRead = true;
+        if (loose.length) {
+            try {
+                const parts = await db.all(`SELECT DISTINCT stream_id, vod_id FROM stream_history WHERE kind = 'part' AND vod_id IN (${loose.map(() => '?').join(',')})`, loose);
+                for (const p of parts || []) {
+                    const vid = vodIdOf(p.vod_id), sid = vodIdOf(p.stream_id);
+                    if (vid != null && sid != null) history.set(vid, [...(history.get(vid) || []), sid]);
+                }
+            } catch { historyRead = false; streamPartial = true; }
+        }
+        const streamsOf = (c) => [...new Set([streamIds.get(vodIdOf(c.vod_id)), vodIdOf(c.stream_id), ...(history.get(vodIdOf(c.vod_id)) || [])].filter((id) => id != null))];
         const ids = [...new Set(eligible.flatMap(streamsOf))];
-        if (eligible.some((c) => !streamsOf(c).length)) streamPartial = true;
         const visible = new Set();
         const hidden = require('./hidden-streams');
         await Promise.all(ids.map(async (id) => {
@@ -123,7 +138,8 @@ async function aiClipsShown(clips, { waitMs = LOOKUP_MS, track = null, checkStre
         }));
         return eligible.filter((c) => {
             const ids = streamsOf(c);
-            return ids.length > 0 && ids.every((id) => visible.has(id));
+            if (!ids.length) return historyRead;
+            return ids.every((id) => visible.has(id));
         });
     };
     let timer;
