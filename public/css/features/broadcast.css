@@ -3851,6 +3851,27 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .bc-ws-restream-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; font-size: .82rem; color: var(--text-secondary, var(--text-muted)); }
 .bc-ws-restream-more span { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
 @media (pointer: coarse) { .bc-ws-restream-more .btn { min-height: 44px; min-width: 44px; } }
+/* Where it runs (2027-01-01, public/js/restream-where.js): one quiet row, two choices, a line under them; and its sheet. */
+.rs-where { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; font-size: .82rem; color: var(--text-muted); }
+.rs-where-label { flex: 0 0 auto; }
+.rs-where-opts { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; max-width: 100%; }
+.rs-where-opt { background: transparent; color: var(--text-secondary, var(--text-muted)); border: 0; padding: 6px 12px; font: inherit; cursor: pointer; min-height: 32px; }
+.rs-where-opt + .rs-where-opt { border-left: 1px solid var(--border); }
+.rs-where-opt[aria-pressed="true"] { background: var(--bg-tertiary, var(--bg-hover)); color: var(--text-primary); font-weight: 600; }
+.rs-where-opt:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rs-where-note { flex: 1 1 100%; margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.rs-where-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rs-where-more span { flex: 1 1 12em; min-width: 0; }
+.rs-where-sheet { width: min(460px, calc(100vw - 24px)); max-width: calc(100vw - 24px); box-sizing: border-box; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); color: var(--text-primary); padding: 18px; }
+.rs-where-sheet::backdrop { background: rgba(0, 0, 0, .5); }
+.rs-where-sheet h3 { margin: 0 0 6px; font-size: 1.05rem; }
+.rs-where-lede, .rs-where-step, .rs-where-wait { margin: 0 0 10px; font-size: .88rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+.rs-where-sheet a { color: var(--accent); }
+.rs-where-cmd { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 8px 10px; border-radius: 8px; background: var(--bg-input, var(--bg-secondary)); }
+.rs-where-cmd code { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-size: .82rem; color: var(--text-primary); }
+.rs-where-wait { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rs-where-close { display: block; margin-left: auto; }
+@media (pointer: coarse) { .rs-where-opt, .rs-where .btn, .rs-where-sheet .btn, .rs-where-sheet a { min-height: 44px; } .rs-where-sheet a { display: inline-flex; align-items: center; } .rs-where .btn, .rs-where-sheet .btn { min-width: 44px; } }
 
 /* The Go live card on a phone (UI note #182; Codex 12-09 at 320x568: the title clipped beside Suggest, the address cut
    off, and the floating Go Live over the details): the title has a row of its own with Suggest under it, the address
