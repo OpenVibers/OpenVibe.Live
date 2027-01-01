@@ -2,7 +2,7 @@
 /*
  * After a RobotStreamer passthrough ends for good, Live looks whether RobotStreamer shows the robot offline and signs
  * off again while it does not (server/integrations/rs-signoff.js). A fake RobotStreamer on 127.0.0.1 answers
- * everything (its page over plain HTTP, its SFU's protoo socket on a self-signed wss://, no mediasoup needed); nothing
+ * everything (its page over plain HTTP, its SFU's protoo socket on a self-signed wss:// that is the test's only root, no mediasoup needed); nothing
  * leaves the machine. Its robot is online while a broadcaster produces and offline when that line closes, unless `lose`
  * is above 0: then that sign-off is lost (online, last_online still moving), as RobotStreamer did on 12-31. `sender`
  * is somebody else sending there: a viewer's join gets a newConsumer.
@@ -38,8 +38,10 @@ console.warn = console.log;
 async function fakeRobotStreamer() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-signoff-'));
     const tls = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'key.pem', '-out', 'cert.pem',
-        '-days', '1', '-subj', '/CN=127.0.0.1'], { cwd: dir, encoding: 'utf8' });
+        '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], { cwd: dir, encoding: 'utf8' });
     if (tls.status !== 0) throw new Error(`openssl: ${tls.stderr}`);
+    // The line to the video server is checked (server/integrations/rs-tls.js): this certificate is the test's only root.
+    process.env.RS_TLS_TEST_CA = path.join(dir, 'cert.pem');
     const robot = { online: false, lastOnline: 0, lose: 0, sender: false, pages: 0, pageDelayMs: 0 };
     const calls = [], tokens = [], sockets = new Set();
     const sfu = https.createServer({ key: fs.readFileSync(path.join(dir, 'key.pem')), cert: fs.readFileSync(path.join(dir, 'cert.pem')) });
