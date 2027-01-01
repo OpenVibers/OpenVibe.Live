@@ -406,6 +406,53 @@ async function broadcastUnderThePlane() {
         assert.ok(other.closed, 'an untagged one closes, as in step 1');
         assert.ok(room.producers.has('p1') && room.consumers.has('c1'), 'with their producer and consumer');
         assert.notEqual(room.consumers.get('c1').peerId, 'peer-1', 'held under a peer id no new socket has');
+        // Who is watching is known at once: the held player with its consumer counts before its page is back (the one
+        // who left has no consumer and does not), and its page joining before it takes the transport back is not a second.
+        assert.equal(broadcast.getViewerCount(5), 1, 'right after the attach the stream still has its one viewer, not 0');
+        // Only a held player that still watches counts, by the same test as one on its socket (_sfuViewerWatching): ICE
+        // that drops, DTLS not connected or its consumer closed take it out at once, and the studio's count is sent again
+        // then, not 30 s later at the time limit; back up, it counts again.
+        const counts = [], changed = [];
+        const studioWs = { readyState: 1, bufferedAmount: 0, send: (m) => { const x = JSON.parse(m); if (x.type === 'viewer-count') counts.push(x.count); } };
+        broadcast.rooms.set(5, { broadcaster: studioWs, viewers: new Map() });
+        const onChanged = (e) => { changed.push(`${e.roomId} ${e.role}`); broadcast._onHeldCountChanged(e); };
+        sfu.on('held-changed', onChanged);
+        const settle = () => new Promise((resolve) => setImmediate(resolve));
+        const stateTo = async (k, v) => {
+            viewerT[k] = v;
+            viewerT.emit(k === 'iceState' ? 'icestatechange' : 'dtlsstatechange', v);
+            await settle();
+            return [sfu.heldViewers('stream-5'), broadcast.getViewerCount(5)];
+        };
+        assert.deepEqual(await stateTo('iceState', 'disconnected'), [0, 0], 'a held player whose ICE dropped is not watching');
+        assert.deepEqual(await stateTo('iceState', 'completed'), [1, 1], 'its ICE back: watching again');
+        assert.deepEqual(await stateTo('dtlsState', 'connecting'), [0, 0], 'DTLS not connected: not watching');
+        assert.deepEqual(await stateTo('dtlsState', 'connected'), [1, 1], 'DTLS back: watching again');
+        consumer.closed = true;
+        consumer.observer.emit('close');
+        await settle();
+        assert.deepEqual([sfu.heldViewers('stream-5'), broadcast.getViewerCount(5)], [0, 0], 'its consumer closed: nothing to watch');
+        assert.deepEqual(counts, [0, 1, 0, 1, 0], 'the studio hears each change when it happens');
+        assert.equal(changed.length, 5, 'each state change of the held player is told');
+        assert.ok(changed.every((c) => c === 'stream-5 viewer'));
+        consumer.closed = false;
+        assert.equal(broadcast.getViewerCount(5), 1);
+        sfu.off('held-changed', onChanged);
+        broadcast.rooms.delete(5);
+        const bound = broadcast._bindSfuEvents.toString();
+        assert.ok(bound.includes("webrtcSFU.on('held-changed'") && bound.includes("webrtcSFU.on('held-released'"), 'Live recounts on both');
+        const pageWs = { readyState: 1, bufferedAmount: 0, send() {} };
+        broadcast.rooms.set(5, { broadcaster: null, viewers: new Map([['peer-1', pageWs]]) });
+        broadcast.clients.set(pageWs, { role: 'viewer', streamId: 5, peerId: 'peer-1' });
+        assert.equal(broadcast.getViewerCount(5), 1, 'its page joined and has not taken the transport back: still one');
+        broadcast.rooms.delete(5);
+        broadcast.clients.delete(pageWs);
+        // A restart now cuts neither: the studio's producer is on a tagged transport in the plane. Off: it would.
+        assert.equal(sfu.carriedThroughRestart(5), true, 'a studio held in the plane goes on through a restart');
+        assert.equal(sfu.carriedThroughRestart(6), false, 'a stream with no room in the plane (RTMP, JSMPEG) is cut');
+        process.env.LIVE_MEDIA_PLANE = '';
+        assert.equal(sfu.carriedThroughRestart(5), false, 'switch off: every stream is cut');
+        process.env.LIVE_MEDIA_PLANE = '1';
 
         assert.equal(sfu.claimTransport('stream-5', 'tv', 'wrong'.padEnd(40, 'x'), 'viewer', 'peer-9'), null, 'a wrong key gets nothing');
         assert.equal(sfu.claimTransport('stream-5', 'tv', '', 'viewer', 'peer-9'), null, 'the id alone gets nothing');
@@ -413,6 +460,13 @@ async function broadcastUnderThePlane() {
         assert.equal(sfu.claimTransport('stream-6', 'tv', keys.viewer, 'viewer', 'peer-9'), null, 'nor from another stream');
         const viewer = sfu.claimTransport('stream-5', 'tv', keys.viewer, 'viewer', 'peer-1');
         assert.ok(viewer && viewer.transport === viewerT, 'its own key takes it back');
+        assert.equal(sfu.heldViewers('stream-5'), 0, 'taken back, it counts on its socket, no longer as held');
+        const afterClaim = [];
+        const onAfterClaim = (e) => afterClaim.push(e);
+        sfu.on('held-changed', onAfterClaim);
+        viewerT.emit('icestatechange', 'connected');
+        sfu.off('held-changed', onAfterClaim);
+        assert.deepEqual(afterClaim, [], 'taken back, its state changes are its socket\'s to count, not told as held');
         assert.deepEqual(viewer.consumers.map((c) => c.id), ['c1']);
         assert.equal(room.consumers.get('c1').peerId, 'peer-1');
         assert.ok(room.transports.get('peer-1-tv') === viewerT, 'under the new socket\'s peer id');
@@ -422,8 +476,9 @@ async function broadcastUnderThePlane() {
         assert.deepEqual(studio.producers.map((p) => p.id), ['p1'], 'the studio gets the same producer back');
         assert.equal(room.producers.get('p1').peerId, 'sfu-peer-1');
 
-        const removed = [];
+        const removed = [], released = [];
         sfu.on('producer-removed', (e) => removed.push(e.producerId));
+        sfu.on('held-released', (e) => released.push(`${e.roomId} ${e.role}`));
         await sleep(250);
         assert.ok(leftT.closed, 'a transport nobody took back is closed after the time limit');
         assert.ok(!viewerT.closed && !studioT.closed, 'the ones taken back stay');
@@ -459,10 +514,14 @@ async function broadcastUnderThePlane() {
         assert.ok(router2.closed && !sfu.rooms.has('stream-7'), 'the room left empty closes its router');
         assert.equal(sfu._held.size, 0, 'nothing is held any more');
         assert.equal(sfu.getViewerCount('stream-7'), 0);
+        assert.equal(broadcast.getViewerCount(7), 0, 'the held viewer nobody took back leaves the count');
+        assert.deepEqual(released.sort(), ['stream-5 viewer', 'stream-7 studio', 'stream-7 viewer', 'stream-8 studio'],
+            'each one let go is told, so the page\'s count is sent again');
     } finally {
         console.log = quiet;
         sfu.createTransport = create;
         sfu.removeAllListeners('producer-removed');
+        sfu.removeAllListeners('held-released');
         sfu._dropHeld();
         sfu.rooms.clear();
         sfu.worker = null;
@@ -717,6 +776,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
     const studioPage = await harness.openPage(browser, await browser.newContext());
     const state = async () => (await fetch(`${origin}/fixture/state/${agentId}`)).json();
     const studioState = async () => (await fetch(`${origin}/fixture/studio/${studioId}`)).json();
+    const restartCuts = async () => (await (await fetch(`${origin}/api/ready`)).json()).restart_cuts;
     let agentId, studioId;
     try {
         const first = await live.ready;
@@ -756,6 +816,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         assert.deepEqual({ live: studioWas.live, viewers: studioWas.viewers, broadcaster: studioWas.broadcaster, producers: studioWas.producers },
             { live: true, viewers: 1, broadcaster: true, producers: [studio.producerId] });
 
+        const cutsBefore = await restartCuts();
         const results = [];
         for (const signal of plane ? ['SIGTERM', 'SIGKILL'] : ['SIGTERM']) {
             const t0 = await page.evaluate('__now()');
@@ -768,6 +829,9 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
             live = startLive(env, `start after ${signal}`);
             lives.push(live);
             assert.equal((await live.ready).ready, true, live.log());
+            // Before the pages are back, the new Live already knows the player watching the studio's stream (not 0 until
+            // its page returns), and that a restart now would cut nothing.
+            const known = { viewers: (await studioState()).viewers, cuts: await restartCuts() };
             // Before the pages are back: somebody else's socket asks for their transports, without their keys.
             const stranger = plane ? await strangerAsks(origin, studioId, [
                 { type: 'sfu-viewer-resume', transportId: viewer.transportId, key: 'x'.repeat(32) },
@@ -776,7 +840,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
             ]) : null;
             await studioPage.evaluate('__b.hold = false');
             await sleep(plane ? 2500 : 8000);
-            results.push({ signal, report: await page.evaluate(`__report(${t0})`), recording: mediaFake.report(t0ms), state: await state(),
+            results.push({ signal, known, report: await page.evaluate(`__report(${t0})`), recording: mediaFake.report(t0ms), state: await state(),
                 broadcast: await studioPage.evaluate(`__breport(${b0})`), studio: await studioState(), stranger,
                 dest: dest && { report: dest.report(t0ms), pushers: dest.pushers() }, heard: heard && {
                     hasKey: heard.raw.includes(key), hello: heard.hello,
@@ -787,7 +851,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         const deleteWhip = await fetch(new URL(whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${first.seeded.ticket}` } });
         for (let i = 0; i < 20 && plane && mediaFake.report(0).stops < 1; i++) await sleep(100);
         for (let i = 0; dest && i < 80 && dest.pushers().length; i++) await sleep(100);
-        return { results, was, restream, studio, viewer, studioWas, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0),
+        return { results, cutsBefore, was, restream, studio, viewer, studioWas, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0),
             pushersAfterEnd: dest ? dest.pushers() : [],
             keyIn: { plane: !!planeProc && planeProc.log().includes(key), live: lives.some((l) => l.log().includes(key)) } };
     } finally {
@@ -855,8 +919,10 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         }
         // Step 4: the browser studio and the site's player.
         assert.ok(on.studio.resumable && on.viewer.resumable, 'on a plane that knows them, the studio and the player each get a key');
-        on.results.forEach(({ signal, broadcast: b, studio, stranger }, n) => {
+        assert.equal(on.cutsBefore, 0, 'both streams send into the plane: restart_cuts is 0, a deploy need not wait');
+        on.results.forEach(({ signal, broadcast: b, studio, stranger, known }, n) => {
             const seen = JSON.stringify(b);
+            assert.deepEqual(known, { viewers: 1, cuts: 0 }, `${signal}: before its page is back the player still counts as watching, and a restart still cuts nothing`);
             assert.deepEqual(stranger.map((a) => a.ok), [false, false, false], `${signal}: a wrong key, no key or the studio's key on a viewer socket gets nothing`);
             assert.ok(stranger.every((a) => a.consumers === undefined), `${signal}: and learns nothing`);
             assert.deepEqual(b.answers, { studio: Array(n + 1).fill(true), player: Array(n + 1).fill(true) }, `${signal}: the studio and the player took their transports back: ${seen}`);
@@ -890,6 +956,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         assert.ok(!off.studio.resumable && !off.viewer.resumable, 'switch off: no key is given to the studio or the player');
         assert.ok(offB.gap > 500, `switch off: the player's picture stops, as today: ${JSON.stringify(offB)}`);
         assert.deepEqual(offB.answers, { studio: [], player: [] }, 'switch off: nothing is asked back');
+        assert.ok(off.cutsBefore >= 2, `switch off: a restart cuts both streams, restart_cuts says so: ${off.cutsBefore}`);
         console.log(`media-plane-restart: off, Live SIGTERM + start: longest gap ${report.gap} ms, publisher ${report.pub} (today's behaviour)`);
     } finally {
         if (browser) await browser.close();

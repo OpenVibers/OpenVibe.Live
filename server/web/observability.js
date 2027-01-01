@@ -80,8 +80,10 @@ function registerDomainGauges(registry, { liveStreams, wsServers = {}, outboxSta
  *   mediaUrl                        optional (OpenVibe.Media: VODs, clips, thumbnails), checked by
  *                                   GET <mediaUrl>/healthz, cached 30 s
  *   networkKey()   -> true, or a PEM, when loaded   optional (sign-in: RS256 keys from OpenVibe.Network)
+ *   restartCuts()  -> number                        optional (`restart_cuts`: live streams a restart now would cut;
+ *                                                   null when it cannot be read, so a deploy waits)
  */
-function createLiveReadiness({ release, bootComplete, dbQuery, sfuReady, mediaPlane = null, mediaUrl, networkKey, drill = false, fetchImpl = globalThis.fetch }) {
+function createLiveReadiness({ release, bootComplete, dbQuery, sfuReady, mediaPlane = null, mediaUrl, networkKey, restartCuts = null, drill = false, fetchImpl = globalThis.fetch }) {
     return createReadiness({
         service: 'live',
         release: release && release.release,
@@ -111,9 +113,10 @@ function createLiveReadiness({ release, bootComplete, dbQuery, sfuReady, mediaPl
             { name: 'network_key', required: false, description: 'OpenVibe.Network RS256 key (sign-in)', check: () => { const k = networkKey(); return k === true || /BEGIN [A-Z ]*PUBLIC KEY/.test(String(k || '')) ? true : 'Network public key not loaded: sign-in cannot be verified'; } },
         ],
         // Fields the previous /api/ready served, so nothing that read them breaks.
-        details: (body) => ({
+        details: async (body) => ({
             // A restore-drill instance (LIVE_DRILL) says so: it serves reads from a restored copy only.
             ...(drill ? { mode: 'drill' } : {}),
+            ...(restartCuts ? { restart_cuts: await Promise.resolve().then(restartCuts).then((n) => (Number.isFinite(n) ? n : null), () => null) } : {}),
             uptime: Math.round(process.uptime()),
             optional: {
                 sfu: body.checks.sfu.status === 'ok',
