@@ -34,6 +34,7 @@ const clipScore = require('./clip-score');
 const aiActivity = require('./ai-activity');
 const clipTrim = require('./clip-trim');
 const highlightLive = require('./viewers/highlights-live');
+const chatMoments = require('./chat-moments');
 
 // ── Tunables ────────────────────────────────────────────────
 const CHECK_INTERVAL_MS = 90 * 1000;
@@ -229,14 +230,16 @@ async function _checkLiveStream(stream) {
 
         // Detect a clear chat spike in the recent chunk.
         const buckets = (await chatReads.liveChatBuckets(streamId, WINDOW_SEC, BUCKET_SEC)) || [];
-        if (buckets.length < 3) return;
         const counts = buckets.map(b => b.count);
-        const avg = counts.reduce((a, b) => a + b, 0) / counts.length;
-        const peak = buckets.reduce((mx, b) => (b.count > mx.count ? b : mx), buckets[0]);
-        if (peak.count < SPIKE_MIN_MSGS) return;
+        const avg = counts.length ? counts.reduce((a, b) => a + b, 0) / counts.length : 0;
+        let peak = buckets.reduce((mx, b) => (b.count > mx.count ? b : mx), buckets[0] || { count: 0, tsEpoch: 0 });
+        // Or several chats (OpenVibe, Twitch, Kick, YouTube …) that jumped within the same 20 seconds, with both
+        // switches on (server/ai/chat-moments.js). Its moment starts a little before the jump: people react late.
+        const moment = await chatMoments.forStream(stream).catch(() => null);
+        if (moment) peak = { count: Math.max(peak.count, moment.lines), tsEpoch: Math.floor(moment.startAt / 1000) };
 
         // Below the old floor the AI is not even asked (it costs a call). Above it, one score decides (server/ai/clip-score.js).
-        if (peak.count < Math.max(SPIKE_MIN_MSGS, 1.5 * avg)) return;
+        if (!moment && (buckets.length < 3 || peak.count < Math.max(SPIKE_MIN_MSGS, 1.5 * avg))) return;
         const verdict = await _confirmLiveMoment(stream);
         if (verdict.clip === false) return; // the AI's no is a veto
 
@@ -250,7 +253,9 @@ async function _checkLiveStream(stream) {
 
         // A moment the AI describes as sexual content is never clipped (server/ai/explicit.js).
         if (require('./explicit').isExplicit(verdict.desc, verdict.title)) { console.log(`[AutoClip] stream ${streamId}: skipped a moment the AI describes as sexual content`); return; }
-        const title = verdict.title ? require('./ai-moments-job').publicTitle(verdict.title, stream, momentOffset, verdict.desc) : 'Chat-Hyped Moment';
+        const title = verdict.title ? require('./ai-moments-job').publicTitle(verdict.title, stream, momentOffset, verdict.desc) : (moment ? moment.words : 'Chat-Hyped Moment');
+        // The clip says in plain words why it was made ("Three chats jumped at once."), before what the AI saw.
+        const desc = moment ? `${moment.words}.${verdict.desc ? ` ${verdict.desc}` : ''}` : (verdict.desc || '');
         // The live path used to skip the shared registry and record only AFTER cutting, so a moment
         // already turned into a paste/clip could be cut again here. Ask before spending a clip.
         let streamSec = momentOffset;   // transcripts are in stream time; momentOffset is in the VOD's time
@@ -264,7 +269,7 @@ async function _checkLiveStream(stream) {
         // The score: no clip beats a bad clip; a fair one is kept unlisted for the streamer; a clear one is public.
         const near = _speechNear(verdict.transcript, streamSec, 20);
         const chatters = await chatReads.recentChatters(streamId, BUCKET_SEC * 2).catch(() => null);
-        const rated = clipScore.score({ spike: { peak: peak.count, avg }, chatters, sounds: verdict.notable || verdict.sounds, speechWords: near ? near.split(/\s+/).length : 0, ai: { clip: verdict.clip } });
+        const rated = clipScore.score({ spike: { peak: peak.count, avg }, chatters, sounds: verdict.notable || verdict.sounds, speechWords: near ? near.split(/\s+/).length : 0, ai: { clip: verdict.clip }, chats: moment });
         if (rated.verdict === 'skip') { console.log(`[AutoClip] stream ${streamId}: skipped a weak moment (score ${rated.score}${rated.reasons.length ? `: ${rated.reasons.join('; ')}` : ''})`); return; }
         // A kept moment wakes the stream's AI viewers with its salience (only the number leaves, never its content).
         try { require('./viewers/engine').noteHighlight(stream, rated); } catch { /* AI viewers not loaded */ }
@@ -281,13 +286,13 @@ async function _checkLiveStream(stream) {
         const clip = await media.createClip({
             vod_id: rec.vodId, start_s: clipStart, end_s: clipEnd,
             title, user_id: stream.user_id,
-            stream_id: streamId, auto_generated: true, description: verdict.desc || '',
+            stream_id: streamId, auto_generated: true, description: desc,
             visibility,
         }).catch((e) => { console.warn(`[AutoClip] Media createClip failed for stream ${streamId}:`, e.message); return null; });
         if (clip) {
             // deduplicated: Media handed back a clip someone already cut of this window. It stays in
             // the log for the caps, but it is theirs, not the AI's (syncAutoClipFlags skips it).
-            await _logClip({ stream_id: streamId, vod_id: rec.vodId, start_time: clipStart, title, clip_id: clip.id, dedup: !!clip.deduplicated || undefined, desc: verdict.desc || '', speech, sig: _sceneSig(verdict.desc || title), score: rated.score, visibility: rated.verdict === 'public' ? 'public' : 'unlisted', bucket: rated.bucket, peak: peak.count, chatters: chatters == null ? undefined : chatters });
+            await _logClip({ stream_id: streamId, vod_id: rec.vodId, start_time: clipStart, title, clip_id: clip.id, dedup: !!clip.deduplicated || undefined, desc: verdict.desc || '', speech, sig: _sceneSig(verdict.desc || title), score: rated.score, visibility: rated.verdict === 'public' ? 'public' : 'unlisted', bucket: rated.bucket, peak: peak.count, chatters: chatters == null ? undefined : chatters, chats: moment ? moment.places : undefined });
             // Counted only once Media confirms a ready, public clip: here for a clip ready at once (or whose clip.ready came
             // before this log entry: Media is read again), else on clip.ready (ai-activity.js).
             await aiActivity.settleAiCut({ clip, requested: visibility });

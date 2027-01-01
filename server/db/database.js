@@ -272,6 +272,7 @@ async function getLiveStreams() {
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
                ms.browser_mode, ms.streaming_method, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+               COALESCE(ms.chat_moments, false) AS chat_moments,
                EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live') AS openre_live
         FROM streams s
         JOIN users u ON s.user_id = u.id
@@ -2398,7 +2399,7 @@ async function updateManagedStream(managedStreamId, userId, fields) {
         'default_vod_visibility', 'default_clip_visibility', 'slot_vod_recording_enabled', 'slot_clip_recording_enabled',
         'slot_clip_notify_enabled', 'slot_powerchat_relay', 'slot_powerchat_count_rs_views',
         'weather_zip', 'weather_detail', 'weather_show_location', 'mic_only_image',
-        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted', 'where_from',
+        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted', 'where_from', 'chat_moments',
     ]);
     const updates = [];
     const params = [];

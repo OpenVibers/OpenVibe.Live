@@ -67,4 +67,16 @@ async function accountsOf(userId) {
     return rows.length ? rows : null;
 }
 
-module.exports = { accountsOf, connectUrl, PLATFORMS };
+/**
+ * A place without a key (the add form): true when this person's restreams go through OpenRestream and their account of
+ * this platform is connected there with the `video` right, so its OPENRE_ACCOUNT_KEYS fills the key at go-live. A
+ * connection only Live has (`from: 'live'`) gives OpenRestream no key, and OpenRestream away is not connected.
+ */
+async function givesKey(userId, platform) {
+    if (!PLATFORMS.includes(platform)) return false;
+    const rows = await accountsOf(userId).catch(() => null);
+    const a = (rows || []).find((x) => x.platform === platform);
+    return !!a && a.state === 'connected' && !a.from && a.can.includes('video');
+}
+
+module.exports = { accountsOf, givesKey, connectUrl, PLATFORMS, NAMES };

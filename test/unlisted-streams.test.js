@@ -1,5 +1,5 @@
 'use strict';
-// Unlisted streams (migration 0078; the owner, 12-24: a stream that only feeds RobotStreamer has no place on the front
+// Unlisted streams (migration 0078; the owner, 12-24: a stream that only feeds another site has no place on the front
 // page, and no AI looks at it). On the real schema, over HTTP where a page asks:
 //   - it is on no list: Live Now, the home's featured stream, who streamed lately, the site menu, the sitemap's read;
 //   - its channel is offline to everybody who does not name the slot; /@name/slot (by its name) gets it and only it;
