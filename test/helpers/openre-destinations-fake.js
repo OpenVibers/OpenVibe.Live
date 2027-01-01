@@ -27,12 +27,14 @@ function install() {
         consecutive_failures: d.consecutive_failures || 0, cooldown_until: d.cooldown_until || null,
         cooldown_ms: d.cooldown_until && Date.parse(d.cooldown_until) > Date.now() ? Date.parse(d.cooldown_until) - Date.now() : 0,
         last_error: d.last_error || null, last_failed_at: d.last_failed_at || null, created_at: d.created_at, updated_at: d.updated_at,
+        // OpenRestream #686: where the key came from, and what the connected account could not do (never the key).
+        stream_key_from: d.key ? (d.from || 'typed') : null, stream_key_note: d.note || null,
     });
     const fields = (d, b) => {
         for (const k of ['name', 'server_url', 'srt_latency_ms', 'quality_preset', 'custom_video_bitrate', 'custom_audio_bitrate', 'custom_fps', 'custom_encoder_preset', 'enabled', 'auto_start']) {
             if (b[k] !== undefined) d[k] = b[k];
         }
-        if (b.stream_key !== undefined && b.stream_key !== '__keep__') d.key = b.stream_key || null;
+        if (b.stream_key !== undefined && b.stream_key !== '__keep__') Object.assign(d, { key: b.stream_key || null, from: null, note: null });   // a typed key wins
         if (b.srt_passphrase !== undefined && b.srt_passphrase !== '__keep__') d.pass = b.srt_passphrase || null;
         if (typeof d.enabled !== 'boolean' || typeof d.auto_start !== 'boolean') throw new Error('on/off go to OpenRestream as booleans');
         d.updated_at = at();

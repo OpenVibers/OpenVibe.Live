@@ -12,9 +12,11 @@
  *                      so a change is made wholly before the move (and compared) or wholly after it (on OpenRestream).
  *   settled(userId)    a stream start waits for its owner's move (restream-manager _fedToOpenre).
  *   watch(stream, …)   a moved person's first streams there (settings.streams): settings.watchMs after the feed, every
- *                      destination Live would have started (on, auto start, a key, not paused) must be live there, else
- *                      the person goes back by themselves: the feed stops, Live's own restreaming starts the stream's
- *                      destinations from Live's rows, and the admin status (report()) says who and why.
+ *                      destination Live would have started (on, auto start, a key, not paused) must be live there (a
+ *                      YouTube place linked to an account: with its broadcast, linked-ingest.js reached()), else
+ *                      the person goes back by themselves: what they changed there since the move is put on Live's
+ *                      rows (way-back.js pull), the feed stops, Live's own restreaming starts the stream's destinations
+ *                      from those rows, and the admin status (report()) says who, why and which fields may be old.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -139,8 +141,12 @@ async function check({ apply = false } = {}) {
     const out = { apply, people: people.length, same: 0, moved: 0, differs: 0, live_now: 0, busy: 0, back: 0, fields: {}, kept: [] };
     for (const userId of people) {
         const r = await exclusive(userId, async () => {
+            await require('./way-back').settled(userId);   // the boot's way back of this person, if one runs
             const had = await db.get('SELECT state FROM restream_moves WHERE user_id = ?', [userId]);
             if (had && had.state === 'back') return 'back';   // went back by themselves: moved again only by hand
+            const by = await require('./restream-by').restreamBy(userId);
+            // Moved, and there now: what they changed since is theirs, not a difference that sends them back.
+            if (by === 'openre' && had && (had.state === 'moved' || had.state === 'watched')) { out.same++; return 'same'; }
             // Live now, as the move begins: not moved (a later run does it). A stream that starts after this point waits
             // for the move (settled()) and then goes out the way it decided.
             const liveNow = (await db.getLiveStreamsByUserId(userId) || []).length > 0;
@@ -150,8 +156,10 @@ async function check({ apply = false } = {}) {
                 for (const k of differs) out.fields[k] = (out.fields[k] || 0) + 1;
                 out.kept.push(userId);
                 // Kept on Live; only somebody live on OpenRestream right now is not switched under their stream.
-                if (liveNow && await require('./restream-by').restreamBy(userId) === 'openre') return 'live_now';
+                if (liveNow && by === 'openre') return 'live_now';
                 if (apply) {
+                    // On OpenRestream until now: what they made there comes back with them.
+                    if (by === 'openre') await require('./way-back').pull(userId);
                     await db.run("UPDATE users SET restream_by = 'live' WHERE id = ?", [userId]);
                     await record(userId, 'differs', { differs: differs.join(',') });
                 }
@@ -200,7 +208,9 @@ async function look(streamId, userId) {
         const session = require('./live-feed').sessionOf(streamId);
         const outs = session ? await client.outputs.ofSession(session, { subject }) || [] : [];
         const live = new Set(outs.filter((o) => o.state === 'live' || o.live_at).map((o) => o.destination_id));
-        reached = want.filter((d) => live.has(d.id)).length;
+        // A linked YouTube place says live without a broadcast (nobody sees it there): it counts once its broadcast is made.
+        const linked = require('./linked-ingest');
+        for (const d of want) if (live.has(d.id) && await linked.reached(streamId, userId, d)) reached++;
     } catch (err) {
         console.warn(`[OpenRe.Stream] watch of stream ${streamId}: OpenRe.Stream did not answer (${err.message})`);
     }
@@ -215,8 +225,11 @@ async function look(streamId, userId) {
         // Checked again under the lock: another stream's watch, or the owner, may have decided meanwhile.
         const now = await db.get('SELECT state FROM restream_moves WHERE user_id = ?', [userId]);
         if (!now || now.state !== 'moved') return false;
+        // What they changed there since the move is on Live's rows before Live restreams anything. OpenRestream not
+        // read: they go back all the same, with Live's rows as they are, and the admin status names what may be old.
+        const stale = await require('./way-back').pull(userId);
         await db.run("UPDATE users SET restream_by = 'live' WHERE id = ?", [userId]);
-        await record(userId, 'back', { back });
+        await record(userId, 'back', { back, differs: stale.join(',') || null });
         return true;
     });
     if (sent !== true) return null;
@@ -238,7 +251,8 @@ async function report() {
     return {
         counts, watch_streams: settings.streams,
         kept: rows.filter((r) => r.state === 'differs').map((r) => ({ user_id: Number(r.user_id), differs: String(r.differs || '').split(',').filter(Boolean) })),
-        back: rows.filter((r) => r.state === 'back').map((r) => ({ user_id: Number(r.user_id), reason: r.back_reason, at: r.updated_at })),
+        back: rows.filter((r) => r.state === 'back').map((r) => ({ user_id: Number(r.user_id), reason: r.back_reason, at: r.updated_at,
+            may_be_old: String(r.differs || '').split(',').filter(Boolean) })),
         watching: rows.filter((r) => r.state === 'moved').map((r) => ({ user_id: Number(r.user_id), streams_watched: Number(r.streams_watched) })),
     };
 }

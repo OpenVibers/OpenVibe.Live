@@ -71,7 +71,7 @@ let server;
         managed_stream_id: slotId, channel_url: 'https://twitch.tv/backupbox', chat_relay: true, powerchat_relay: false, powerchat_count_views: false });
     assert.strictEqual(made.status, 200);
     const fresh = made.body.destination.id;
-    assert.ok(!(await db.getRestreamDestinationById(fresh)), 'made there: Live has no row of it');
+    assert.strictEqual(((await db.getRestreamDestinationById(fresh)) || {}).stream_key, 'backup-key-3344', 'made there: Live\'s row of its number keeps the key, for the way back');
 
     // ── The chat relay: the switches as set, the on/off as there ─────────────────────
     const streamId = Number((await db.createStream({ user_id: userId, channel_id: channelId, managed_stream_id: slotId, title: 'On', protocol: 'webrtc' })).lastInsertRowid);
@@ -85,7 +85,7 @@ let server;
 
     // ── Keep the title: turned off there, or the destination removed there: nothing goes out ──
     assert.strictEqual((await api('DELETE', `/destinations/${ids.paused}`)).status, 200);
-    assert.strictEqual(Number((await db.getRestreamDestinationById(ids.paused)).keep_title), 1, 'Live\'s old row of it is still there');
+    assert.ok(!(await db.getRestreamDestinationById(ids.paused)), 'removed in the tab: Live\'s old row of it goes too, for the way back');
     assert.deepStrictEqual(await pages.keepTitle({ id: slotId, user_id: userId }, 'A new title', { by: userId }), [],
         'YouTube\'s kept title off, Backup Twitch removed there: no title sent');
     quiet('  ✓ keep the title reads the destinations there: off or removed, no title is pushed');
