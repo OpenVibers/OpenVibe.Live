@@ -10,9 +10,8 @@
  *   down, under the title, method, capture mode, quality and devices.
  * - The camera buttons are visible once the camera runs: the live view used to show before capture started, which
  *   hid "Switch Cam" for the whole stream.
- * - The live controls say what they do: "watching" (not "total viewers"), no "WEBRTC" badge, RobotStreamer's line
- *   in words (no "VP8 passthrough · 75 ms to RS"), "Test chat voice" / "Skip spoken message" (not "Test TTS" /
- *   "Reset TTS"), and the studio script loads with the broadcast feature.
+ * - The live controls say what they do: "watching" (not "total viewers"), no "WEBRTC" badge, "Test chat voice" /
+ *   "Skip spoken message" (not "Test TTS" / "Reset TTS"), and the studio script loads with the broadcast feature.
  *
  * A real browser pass (Chrome's fake camera, phone, sideways phone and desktop) is in the PR; this is what `npm test`
  * can check without one.
@@ -227,8 +226,6 @@ function loadStudioWithCaptions() {
         for (const label of ['Flip camera', 'Choose camera', 'Mute', 'Camera off', 'Stream health', 'Test chat voice', 'Skip spoken message', 'Media requests', 'Hide preview', 'Watch as viewer']) assert.ok(fragment.includes(label), `"${label}"`);
         const status = extract(bc, 'updateBroadcastStatus');
         assert.ok(!/toUpperCase/.test(status) && /connected:\s+\{ text: '',/.test(status), 'no protocol badge ("WEBRTC") while connected');
-        const rs = extract(bc, 'rsDetailLine');
-        assert.ok(!/passthrough`|to RS`/.test(rs) && /ms delay/.test(rs) && /reconnected once/.test(rs), 'RobotStreamer in words');
     });
 
     await check('before going live on a phone, a "Go live" bar presses the slot\'s own button while it is off screen', async () => {

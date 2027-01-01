@@ -1740,6 +1740,8 @@ async function start() {
         // are pruned on the same minute (server/agent-streams/sweep.js).
         try { require('./agent-streams/sweep').start(); } catch (e) { console.warn('[AgentStream] sweep not started:', e.message); }
         try { require('./recap/recap').start(); } catch (e) { console.warn('[Recap] job not started:', e.message); }
+        // Who came from where: viewers on each place once a minute, for slots whose switch is on (analytics/where-from.js).
+        try { require('./analytics/where-from').start(); } catch (e) { console.warn('[WhereFrom] job not started:', e.message); }
         // Continuous audio → stream_timeline_events. Gated behind ai_timeline_enabled
         // (default off), so starting it is a no-op until switched on in admin.
         try { require('./ai/timeline-job').start(); } catch (e) { console.warn('[AI] timeline job not started:', e.message); }

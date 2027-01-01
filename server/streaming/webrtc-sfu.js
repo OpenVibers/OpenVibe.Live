@@ -218,14 +218,14 @@ class WebRTCSFU extends EventEmitter {
 
     /**
      * Rooms from what the plane holds. WHIP and WHEP connections, the recorder's plain transports, the restreams'
-     * (with their FFmpeg) and the site's player's and the browser studio's (held for their pages) outlive a Live; the
+     * (with their FFmpeg), OpenRestream's one feed and the site's player's and the browser studio's (held for their pages) outlive a Live; the
      * rest closed with it. An older plane may still hold a relay of the retired passthrough (`relay`): it is closed.
      */
     async _adoptPlane(objects) {
         for (const [roomId, room] of [...this.rooms]) if (!room.local) this._forgetPlaneRoom(roomId, room);   // Live's own rooms stay
         this._dropHeld();
         const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [];
-        const captures = new Map(), captureRuns = [], stills = [];
+        const captures = new Map(), captureRuns = [], stills = [], feeds = [];
         for (const o of objects) {
             if (o._t === 'relay') {
                 o.close();   // the plane closes the relay's own plain consumers with it (they are not in this list)
@@ -242,7 +242,7 @@ class WebRTCSFU extends EventEmitter {
                 byRouter.set(o.id, room);
             } else if (o._t === 'transport') {
                 const room = byRouter.get(o._parent);
-                if (room && (o.appData.recording || o.appData.restream || o.appData.capture || o.appData.still)) {
+                if (room && (o.appData.recording || o.appData.restream || o.appData.capture || o.appData.still || o.appData.openreFeed)) {
                     const carried = { ...(o.appData.recording || {}), mediaStartedAt: o.appData.mediaStartedAt || null,
                         roomId: room.router.appData.roomId, transport: o, consumer: null };
                     room.transports.set(`plain-${o.id}`, o);
@@ -250,6 +250,7 @@ class WebRTCSFU extends EventEmitter {
                     if (o.appData.recording) recordings.push(carried);
                     else if (o.appData.restream) restreams.set(o.id, carried);
                     else if (o.appData.capture) captures.set(o.id, carried);
+                    else if (o.appData.openreFeed) feeds.push(carried);   // OpenRestream's one feed (server/openre/live-feed.js)
                     else stills.push(carried);
                     continue;
                 }
@@ -288,6 +289,7 @@ class WebRTCSFU extends EventEmitter {
         require('./whep-handler').adoptPlaneSessions(onPlane);
         await require('./recorder').adoptPlaneRecordings(recordings);
         await require('./restream-manager').adoptPlaneRestreams(processes, restreams);
+        await require('../openre/live-feed').adopt(feeds);
     }
 
     /**
@@ -882,7 +884,9 @@ class WebRTCSFU extends EventEmitter {
 
         let consumer;
         try {
-            await transport.connect({ ip: remoteIp, port: remoteRtpPort, rtcpPort: remoteRtcpPort });
+            // No address yet (OpenRestream's one feed, server/openre/live-feed.js): its ports come back only after it
+            // was told this consumer's RTP parameters, so it connects later (connectPlainConsumer) and starts paused.
+            if (remoteIp) await transport.connect({ ip: remoteIp, port: remoteRtpPort, rtcpPort: remoteRtcpPort });
             consumer = await transport.consume({
                 producerId,
                 rtpCapabilities: room.router.rtpCapabilities,
@@ -987,6 +991,19 @@ class WebRTCSFU extends EventEmitter {
     async tagPlainTransport(roomId, transportId, appData) {
         const transport = this.rooms.get(roomId)?.transports.get(`plain-${transportId}`);
         if (transport && typeof transport.tag === 'function') await transport.tag(appData);
+    }
+
+    /** Point a plain consumer made without an address at where it sends (once; false when it is gone). */
+    async connectPlainConsumer(roomId, transportId, ip, port, rtcpPort) {
+        const transport = this.rooms.get(roomId)?.transports.get(`plain-${transportId}`);
+        if (!transport || transport.closed) return false;
+        await transport.connect({ ip, port, rtcpPort });
+        return true;
+    }
+
+    /** The plain consumer on this transport is still there (its producer or the room did not close it). */
+    hasPlainConsumer(roomId, transportId) {
+        return !!this.rooms.get(roomId)?.plainRecordingTransportConsumers.has(transportId);
     }
 
     /** Pause the old RTP output before any prepared replacement can send to Media. */

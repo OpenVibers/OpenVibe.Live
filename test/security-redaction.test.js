@@ -171,7 +171,8 @@ const ok = (name) => { pass++; console.log('  ok -', name); };
     assert(cb, 'the OAuth callback should still provision a destination');
     assert(/slot\.user_id !== userId/.test(cb[0]),
         'the callback must confirm the state\'s managed_stream_id belongs to the authenticating user');
-    assert(cb[0].indexOf('slot.user_id !== userId') < cb[0].indexOf('createRestreamDestination'),
+    // store.create: Live's rows, or the person's destinations on OpenRestream (server/openre/destinations.js).
+    assert(cb[0].includes('store.create(') && cb[0].indexOf('slot.user_id !== userId') < cb[0].indexOf('store.create('),
         'ownership must be checked before a destination is created');
     ok('restream OAuth callback will not provision onto another account\'s slot');
 }

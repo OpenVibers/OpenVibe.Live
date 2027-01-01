@@ -46,7 +46,6 @@ function createStreamState(streamData) {
         thumbnailCanvas: null,
         thumbnailCtx: null,
         statsPollPending: false,
-        robotStreamer: null,
         // Screen share + camera PiP composite state
         _screenStream: null,       // raw getDisplayMedia stream
         _cameraOverlayStream: null, // raw getUserMedia camera stream for PiP
@@ -424,17 +423,6 @@ let broadcastState = {
         micOnly: false,                      // mic-only mode (no video)
         cameraOnly: false,                   // camera-only mode (no audio)
         allowSounds: 'false', soundVolume: 800,
-    },
-    robotStreamer: {
-        loaded: false,
-        enabled: false,
-        mirrorChat: true,
-        hasToken: false,
-        robotId: '',
-        ownerId: '',
-        streamName: '',
-        ownerName: '',
-        availableRobots: [],
     },
 };
 

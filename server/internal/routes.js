@@ -146,4 +146,20 @@ router.get('/live-now/:subject', guard('live.live_now.read'), async (req, res) =
     }
 });
 
+// ── Live's one feed (live.openre.feed.write) ─────────
+// A new OpenRestream WebRTC worker took over a feed Live sends (its old one drains) and asks for it
+// (server/openre/live-feed.js move()). Only OpenRestream itself; the feed is announced again, so the answer is 202.
+const OPENRE_ONLY = { checkClaims: (c) => c.sub === 'svc:openre' && c.actor_type === 'service' && !c.on_behalf_of };
+router.put('/openre/feeds/:id', guard('live.openre.feed.write', OPENRE_ONLY), (req, res) => {
+    const ctx = http.requestContext(req.headers);
+    const b = req.body || {};
+    if (!/^[1-9][0-9]{0,15}$/.test(req.params.id) || typeof b.session_id !== 'string' || !b.session_id) {
+        return http.sendProblem(res, 400, 'request.invalid', { detail: 'a Live stream id and the session_id of the new worker', ctx });
+    }
+    if (!require('../openre/live-feed').move(Number(req.params.id), { sessionId: b.session_id })) {
+        return http.sendProblem(res, 404, 'live.feed_not_found', { detail: 'Live sends no feed for this stream', ctx });
+    }
+    return res.status(202).json({ live_stream_id: req.params.id, moving: true });
+});
+
 module.exports = router;
