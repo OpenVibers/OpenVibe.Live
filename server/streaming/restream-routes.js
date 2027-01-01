@@ -327,8 +327,17 @@ router.post('/destinations', requireAuth, async (req, res) => {
             });
         }
 
-        if (!stream_key || typeof stream_key !== 'string' || !stream_key.trim()) {
-            return res.status(400).json({ error: 'Stream key is required' });
+        const typedKey = typeof stream_key === 'string' ? stream_key.trim() : '';
+        if (!typedKey) {
+            // On OpenRestream a Twitch, Kick or YouTube place may have no key when that account is connected there: its
+            // OPENRE_ACCOUNT_KEYS fills it at go-live (server/openre/accounts.js givesKey). Anybody else types one.
+            const accounts = require('../openre/accounts');
+            const byAccount = store.by === 'openre' && accounts.PLATFORMS.includes(platform);
+            if (!byAccount) return res.status(400).json({ error: 'Stream key is required' });
+            if (!await accounts.givesKey(req.user.id, platform)) {
+                const name = accounts.NAMES[platform];
+                return res.status(400).json({ error: `Paste the stream key. Or connect your ${name} account under Your accounts first: then the key comes from it by itself.`, code: 'restream.key_needed' });
+            }
         }
 
         // Auto-fill server URL from platform preset if not provided
@@ -345,7 +354,7 @@ router.post('/destinations', requireAuth, async (req, res) => {
             managed_stream_id: resolvedSlotId,
             name: name?.trim() || PLATFORM_PRESETS[platform]?.name || platform,
             server_url: finalUrl,
-            stream_key: stream_key.trim(),
+            ...(typedKey ? { stream_key: typedKey } : {}),
             enabled: enabled !== false ? 1 : 0,
             auto_start: auto_start ? 1 : 0,
             quality_preset: quality_preset || 'auto',
@@ -528,7 +537,18 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
             return res.status(404).json({ error: 'Destination not found' });
         }
         if (await refuseIfOpenre(res, dest.managed_stream_id)) return;
-        if (!dest.server_url || !dest.stream_key) {
+        if (dest.server_url && !dest.stream_key && store.by === 'openre') {
+            // A place without a key (POST /destinations): OpenRestream's start below fills it from the connected account
+            // (OPENRE_ACCOUNT_KEYS), so a Start or Retry before its first fill goes through while that account still gives one.
+            const accounts = require('../openre/accounts');
+            if (!accounts.PLATFORMS.includes(dest.platform)) {
+                return res.status(400).json({ error: 'Destination is not fully configured (missing server URL or stream key)' });
+            }
+            if (!await accounts.givesKey(req.user.id, dest.platform)) {
+                const name = accounts.NAMES[dest.platform];
+                return res.status(400).json({ error: `Paste the stream key. Or connect your ${name} account under Your accounts first: then the key comes from it by itself.`, code: 'restream.key_needed' });
+            }
+        } else if (!dest.server_url || !dest.stream_key) {
             return res.status(400).json({ error: 'Destination is not fully configured (missing server URL or stream key)' });
         }
 
@@ -809,6 +829,35 @@ router.get('/accounts', requireAuth, async (req, res) => {
         res.json({ accounts: null });
     }
 });
+
+// ── /live-post — "Post when I go live" (server/openre/live-post.js): the person's Mastodon, Bluesky and Nostr on
+// OpenRestream, asked in their name. GET { live_post: null } while there is nothing to show (off there, not set up here,
+// away): the page then draws no row. PUT /live-post/:place { on, words?, at_end? }; POST /live-post/nostr { bunker }: the
+// places as they are now, or { live_post: null, saved: true } when OpenRestream took the change but the read after it failed.
+const livePostAnswer = async (req, res, run) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Change this on the site while signed in.' });
+    const livePost = require('../openre/live-post');
+    try {
+        const answer = await run(livePost);
+        // Saved there, but not read again: the change stands, and the page keeps what the person chose.
+        if (answer === livePost.SAVED) return res.json({ live_post: null, saved: true });
+        res.json({ live_post: answer });
+    } catch (err) {
+        if (err instanceof livePost.LivePostError) return res.status(err.status).json({ error: err.message, code: err.code });
+        console.error('[OpenRe.Stream] live post error:', err.message);
+        res.status(500).json({ error: 'That did not work. Nothing changed. Try again soon.' });
+    }
+};
+router.get('/live-post', requireAuth, async (req, res) => {
+    if (req.authSource === 'api_token') return res.set('Cache-Control', 'private, no-store').json({ live_post: null });
+    await livePostAnswer(req, res, (lp) => lp.placesOf(req.user.id).catch((err) => {
+        console.warn(`[OpenRe.Stream] live post not read for user ${req.user.id}: ${err.message}`);
+        return null;
+    }));
+});
+router.post('/live-post/nostr', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.nostr(req.user.id, req.body && req.body.bunker)));
+router.put('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.set(req.user.id, req.params.place, req.body || {})));
 
 // ── GET /oauth/:platform/start — begin authorization (opened in a popup)
 router.get('/oauth/:platform/start', requireAuth, async (req, res) => {

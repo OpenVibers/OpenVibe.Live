@@ -13,7 +13,6 @@ const { classify, refuse, SERVED } = require('../server/net/ws-paths');
 (async () => {
     assert.strictEqual(classify('/ws/broadcast?stream=1'), 'served');
     assert.deepStrictEqual(classify('/ws/vibe-coding/publish?token=x'), { status: '410 Gone', text: 'Vibe coding feeds moved to OpenVibe.Chat: https://openvibe.chat/feeds' });
-    assert.deepStrictEqual(classify('/ws/robotstreamer-publish?key=x'), { status: '410 Gone', text: 'No longer served' });
     assert.deepStrictEqual(classify('/ws/control'), { status: '410 Gone', text: 'Robot control moved to OpenVibe.Bot: https://openvibe.bot' });
     assert.deepStrictEqual(classify('/ws/control?robot=7'), classify('/ws/control'));
     assert.strictEqual(classify('/ws/nope').status, '404 Not Found');

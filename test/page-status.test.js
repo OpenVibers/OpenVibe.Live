@@ -158,7 +158,7 @@ async function main() {
         for (const p of ['/alice', '/alice/main']) assert.strictEqual((await get(p)).location, null, `${p} does not redirect`);
     });
 
-    // Other sites refuse an @ in a link (RobotStreamer's description): /to/<name> sends a visitor on to /@<name>.
+    // Other sites refuse an @ in a link (a page description there): /to/<name> sends a visitor on to /@<name>.
     await check('/to/<name> is a 302 to /@<name> for a name that is somebody\'s, a 404 for nobody\'s', async () => {
         for (const html of [false, true]) {
             for (const [p, to] of [['/to/alice', '/@alice'], ['/to/Alice/', '/@Alice'], ['/to/bob', '/@bob']]) {
