@@ -101,7 +101,7 @@ async function readsBack(page, reads) {
     await h.eventually(async () => {
         assert.ok(reads.seen > 0, 'the home made its reads');
         assert.deepEqual([...reads.out.values()], [], 'the home\'s reads are back');
-    }, { timeout: SOON0, every: 25 });
+    }, { timeout: SOON, every: 25 });
     await page.evaluate(FRAMES);
 }
 
@@ -169,7 +169,7 @@ async function walkHome([width, height, touch], { withoutScripts = false } = {})
             await page.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + recordFirstFrame + ')()' });
 
             // The first frame, and the page left alone.
-            const s = await visit(page);
+            await visit(page);
             const first = await page.evaluate('window.firstFrame');
             assert.ok(first && first.fold, `${label}: the head's attribute folds the home from the first frame: ${JSON.stringify(first)}`);
             assert.strictEqual(await page.evaluate('window.heroWhole'), true, `${label}: the first frame has the whole hero`);
@@ -177,9 +177,14 @@ async function walkHome([width, height, touch], { withoutScripts = false } = {})
                 if (b.h > 0 && b.top < first.ih) assert.ok(b.open, `${label}: ${b.name} is on the first screen and is never folded: ${JSON.stringify(first.blocks)}`);
                 if (b.top > first.ih * 2) assert.ok(!b.open && b.inner === 'none', `${label}: ${b.name}, far down, is folded at the first frame: ${JSON.stringify(b)}`);
             }
+            // What the reads filled moved the blocks, and the observer reports a frame or more later: asked until it holds.
+            const s = await h.eventually(async () => {
+                const at = await page.evaluate(STATE);
+                assert.ok(at.blocks.filter((b) => b.top + b.h > 0 && b.top < at.ih * 2 && b.h > 0).every((b) => b.open), `${label}: what is within a screen is open`);
+                return at;
+            }, { timeout: SOON, every: 50 });
             const far = s.blocks.filter((b) => b.top > s.ih * 2.2 && b.h > 0);
             assert.ok(far.length && far.every((b) => !b.open && !b.shown), `${label}: what is more than two screens down stays folded: ${JSON.stringify(s.blocks)}`);
-            assert.ok(s.blocks.filter((b) => b.top + b.h > 0 && b.top < s.ih * 2 && b.h > 0).every((b) => b.open), `${label}: what is within a screen is open`);
             assert.ok(far.every((b) => b.h >= 100), `${label}: a folded block keeps a place`);
             assert.ok(!block(s, 'updates').open && s.spinner, `${label}: the changelog is not written while it is folded`);
             assert.equal(s.tagged, 0, `${label}: the reveal tags nothing inside a folded block`);
