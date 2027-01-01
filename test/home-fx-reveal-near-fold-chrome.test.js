@@ -1,6 +1,6 @@
 'use strict';
-// A section just inside the true viewport must be revealed by the safety sweep,
-// even when outside the reveal animation's smaller observer. No home service or media.
+// A section just inside the true viewport must be revealed; the safety sweep also catches sections flung past.
+// No home service or media.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
