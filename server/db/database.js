@@ -2398,7 +2398,7 @@ async function updateManagedStream(managedStreamId, userId, fields) {
         'default_vod_visibility', 'default_clip_visibility', 'slot_vod_recording_enabled', 'slot_clip_recording_enabled',
         'slot_clip_notify_enabled', 'slot_powerchat_relay', 'slot_powerchat_count_rs_views',
         'weather_zip', 'weather_detail', 'weather_show_location', 'mic_only_image',
-        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted',
+        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted', 'where_from',
     ]);
     const updates = [];
     const params = [];

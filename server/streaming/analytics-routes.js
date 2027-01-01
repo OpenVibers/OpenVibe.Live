@@ -8,6 +8,7 @@
  *
  * Streamer-only:
  * GET /api/analytics/channel/:username/dashboard - Detailed dashboard (owner only)
+ * GET /api/analytics/where-from?stream=&tzo=     - Who came from where: the signed-in streamer's own streams only
  */
 'use strict';
 
@@ -15,7 +16,7 @@ const express = require('express');
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
 const { can, isStaff } = require('../auth/permissions');
-const { optionalAuth } = require('../auth/auth');
+const { optionalAuth, requireAuth } = require('../auth/auth');
 
 const router = express.Router();
 
@@ -111,6 +112,24 @@ router.get('/channel/:username/streams', optionalAuth, async (req, res) => {
     } catch (err) {
         console.error('[Analytics] Stream history error:', err.message);
         res.status(500).json({ error: 'Failed to load stream history' });
+    }
+});
+
+// ── Streamer-only: who came from where (server/analytics/where-from.js) ──
+// Only the streamer's own streams: another's stream number answers 404 as if it had none. tzo is the browser's
+// getTimezoneOffset(), so "by hour" is the streamer's own clock.
+router.get('/where-from', requireAuth, async (req, res) => {
+    try {
+        const stream = req.query.stream != null ? parseInt(req.query.stream, 10) : null;
+        if (stream != null && !(stream > 0)) return res.status(400).json({ error: 'Invalid stream' });
+        const tzo = Math.max(-840, Math.min(840, parseInt(req.query.tzo, 10) || 0));
+        const data = await require('../analytics/where-from').report(req.user.id, stream, { tzOffsetMin: tzo });
+        if (!data) return res.status(404).json({ error: 'Stream not found' });
+        res.set('Cache-Control', 'private, no-store');
+        res.json(data);
+    } catch (err) {
+        console.error('[Analytics] where-from error:', err.message);
+        res.status(500).json({ error: 'Failed to load who came from where' });
     }
 });
 
