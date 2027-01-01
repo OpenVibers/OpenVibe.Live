@@ -1,0 +1,206 @@
+'use strict';
+/**
+ * One title everywhere (server/openre/one-title.js, GET/PUT /api/restream/one-title): the title and category a streamer
+ * gives a slot also go to their Twitch and Kick through OpenRestream's PUT /api/v1/streams/:id/channel-info, faked here.
+ *  - absent while OpenRestream has it off (its /api/v1/categories answers 404), and off for each person until they
+ *    switch it on: until then Keep title writes Kick as before and nothing goes to OpenRestream;
+ *  - on: the owner's change goes once, as they wrote it (nothing added), in their name; Keep title rests on Kick;
+ *  - the same title saved again sends nothing; going live sends again only what did not reach every platform;
+ *  - staff's edit, and a slot that is not on air while another one is, send nothing;
+ *  - what each platform said is kept for the panel, with a connect link only of OpenRestream's own connect address;
+ *  - a refusal of the whole call is in plain words for each platform.
+ *   ov test test/openre-one-title.test.js
+ */
+const assert = require('assert');
+const http = require('http');
+
+process.env.NODE_ENV = 'test';
+process.env.AI_SERVICE = 'off';
+process.env.OPENRE_URL = 'http://127.0.0.1:9';
+process.env.OV_OAUTH_CLIENT_SECRET = 'test-secret';
+process.env.LIVE_RESTREAM_BY = 'person';
+delete process.env.LIVE_AUTO_TITLE_V2;
+const quiet = console.log;
+for (const k of ['log', 'warn', 'info']) console[k] = () => {};
+
+// Kick's own API, for Live's Keep title (server/profiles-elsewhere/kick.js).
+const KICK = 'kick-access-one-title';
+const kickTitles = [];
+const realFetch = global.fetch;
+global.fetch = async (url, opts = {}) => {
+    const u = new URL(String(url));
+    if (u.hostname === '127.0.0.1') return realFetch(url, opts);   // this test's own server
+    const method = String(opts.method || 'GET').toUpperCase();
+    const res = (body, status = 200) => ({ ok: status < 300, status, statusText: String(status), text: async () => (body == null ? '' : JSON.stringify(body)), json: async () => body });
+    if (u.host === 'api.kick.com' && u.pathname === '/public/v1/channels') {
+        if (method === 'GET') return res({ data: [{ slug: 'moved', stream_title: kickTitles[kickTitles.length - 1] || 'Old', category: { id: 15, name: 'Just Chatting' } }] });
+        if (method === 'PATCH') { kickTitles.push(JSON.parse(opts.body).stream_title); return res(null, 204); }
+    }
+    throw new Error(`unexpected fetch ${method} ${url}`);
+};
+
+const db = require('../server/db/database');
+const auth = require('../server/auth/auth');
+const signIn = async (req) => { const u = await db.getUserById(Number(req.headers['x-test-user'] || 0)); if (u) req.user = u; return u; };
+auth.requireAuth = async (req, res, next) => ((await signIn(req)) ? next() : res.status(401).json({ error: 'Authentication required' }));
+auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
+require('../server/integrations/chat-relay-service').startForStream = async () => {};
+require('../server/streaming/live-events').announceGoLive = () => {};
+const fake = require('./helpers/openre-destinations-fake');
+const client = require('../server/openre/openre-client');
+const oneTitle = require('../server/openre/one-title');
+const pages = require('../server/profiles-elsewhere');
+
+(async () => {
+    await db.initDb();
+    const ore = fake.install();
+    const { userId, slotId } = await fake.person();
+    await db.run("UPDATE users SET restream_by = 'openre' WHERE id = ?", [userId]);
+    await ore.move(slotId);
+    await db.run("INSERT INTO users (id, username, display_name, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (902, 'staffer', 'Staffer', 'x', 'admin')");
+    const chan = await db.getChannelByUserId(userId);
+    const other = Number((await db.createManagedStream({ user_id: userId, channel_id: chan.id, title: 'Second', slug: 'second', protocol: 'webrtc', stream_key: 'slotkey902'.padEnd(32, 'k') })).lastInsertRowid);
+    await ore.move(other);
+
+    // Keep title on the person's Kick place (their store on OpenRestream, reduced to that one row).
+    await db.setSetting('kick_client_id', 'k-client'); await db.setSetting('kick_client_secret', 'k-secret');
+    const kick = await db.upsertPlatformConnection(userId, 'kick', { platform_user_id: '9', platform_username: 'moved', channel_url: null, access_token: KICK,
+        refresh_token: null, token_expires_at: Date.now() + 3600e3, scope: 'user:read channel:read streamkey:read channel:write' });
+    const kickRow = { id: 'dst_kick', platform: 'kick', keep_title: 1, connection_id: kick.id };
+    require('../server/openre/destinations').forUser = async () => ({ forSlot: async () => [kickRow], setPageError: async () => {} });
+
+    // OpenRestream: its switch (categories 404 while off) and channel-info, answered by the test.
+    let open = false;    // true, false (404), or 'away' (no answer)
+    let answer = null;   // channel-info's answer, or an error to throw
+    const puts = [];
+    client.request = async (method, path, opts = {}) => {
+        if (method === 'GET' && path === '/api/v1/categories?q=') {
+            if (open === 'away') throw Object.assign(new Error('OpenRe.Stream unreachable'), { status: 0 });
+            if (!open) throw Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
+            return { categories: [] };
+        }
+        const m = /^\/api\/v1\/streams\/([^/]+)\/channel-info$/.exec(path);
+        assert.ok(method === 'PUT' && m, `unexpected ${method} ${path}`);
+        puts.push({ stream: decodeURIComponent(m[1]), body: opts.body, subject: opts.subject });
+        if (answer instanceof Error) throw answer;
+        return answer;
+    };
+
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/restream', require('../server/streaming/restream-routes'));
+    app.use('/api/streams', require('../server/streaming/routes'));
+    const server = http.createServer(app).listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const call = async (method, path, body, user = userId) => {
+        const r = await fetch(`http://127.0.0.1:${server.address().port}/api${path}`, { method, headers: { 'content-type': 'application/json', 'x-test-user': String(user) },
+            body: body ? JSON.stringify(body) : undefined });
+        return { status: r.status, body: await r.json().catch(() => null) };
+    };
+    // A title's sends start after the answer: wait for the person's queue, and for Keep title's write.
+    const settle = async () => { await oneTitle.send({ id: slotId, user_id: userId }, {}, { by: userId }); await new Promise((r) => setTimeout(r, 30)); };
+    const save = async (body, slot = slotId, user = userId) => { const r = await call('PUT', `/streams/managed/${slot}`, body, user); assert.strictEqual(r.status, 200, JSON.stringify(r.body)); await settle(); };
+
+    try {
+        // ── OpenRestream has it off: no switch, none can be switched on, Keep title writes Kick ─────────
+        assert.deepStrictEqual(await call('GET', '/restream/one-title'), { status: 200, body: { one_title: null } });
+        let r = await call('PUT', '/restream/one-title', { on: true });
+        assert.deepStrictEqual([r.status, r.body.code], [503, 'one_title.off']);
+        await save({ title: 'Off there' });
+        assert.deepStrictEqual([puts.length, kickTitles], [0, ['Off there']], 'off there: Keep title as before, nothing to OpenRestream');
+
+        // ── On there, off for the person until they switch it on ───────────────────────────────────
+        open = true;
+        oneTitle._reset();
+        r = await call('GET', '/restream/one-title');
+        assert.deepStrictEqual(r.body.one_title, { on: false, platforms: ['Twitch', 'Kick'], last: null, away: false }, 'the switch, off to begin with');
+        await save({ title: 'Still mine only' });
+        assert.deepStrictEqual([puts.length, kickTitles.length], [0, 2], 'off for them: nothing goes to OpenRestream');
+        assert.deepStrictEqual((await call('PUT', '/restream/one-title', { on: 'yes' })).status, 400);
+
+        r = await call('PUT', '/restream/one-title', { on: true });
+        assert.deepStrictEqual([r.status, r.body.one_title.on], [200, true]);
+        assert.strictEqual((await db.get('SELECT one_title FROM users WHERE id = ?', [userId])).one_title, true);
+
+        // ── The owner's change: once, as written, in their name; Keep title rests on Kick ────────────
+        answer = { platforms: [
+            { platform: 'twitch', name: 'Twitch', state: 'set', message: 'Twitch has the new title and category.', connect_url: null },
+            { platform: 'kick', name: 'Kick', state: 'no_right', message: 'Kick is connected without the right to change the channel. Connect Kick again and allow it.',
+                connect_url: 'https://openre.stream/accounts/kick/connect?for=channel' },
+        ] };
+        const title = 'Speedrun night: any% glitchless';
+        await save({ title, category: 'Minecraft' });
+        assert.deepStrictEqual(puts, [{ stream: `str_${slotId}`, body: { title, category: 'Minecraft' }, subject: fake.SUBJECT }],
+            'one call, the title exactly as written, nothing added');
+        assert.strictEqual(kickTitles.length, 2, 'Keep title rests on Kick while One title is on');
+        r = await call('GET', '/restream/one-title');
+        assert.deepStrictEqual(r.body.one_title.last.platforms, [
+            { platform: 'twitch', name: 'Twitch', state: 'set', message: 'Twitch has the new title and category.', connect_url: null },
+            { platform: 'kick', name: 'Kick', state: 'no_right', message: answer.platforms[1].message, connect_url: 'https://openre.stream/accounts/kick/connect' },
+        ], 'what each platform said, with OpenRestream\'s own connect address');
+        assert.strictEqual(r.body.one_title.last.slot_id, slotId);
+
+        // The page saves the title with every setting: the same one goes nowhere again.
+        await save({ title, category: 'Minecraft', description: 'changed' });
+        assert.strictEqual(puts.length, 1, 'the same title and category: not sent again');
+        // Staff may edit the slot; their title stays on OpenVibe.
+        await save({ title: 'Staff words' }, slotId, 902);
+        assert.strictEqual(puts.length, 1, 'staff\'s title never goes there');
+
+        // Going live: Kick did not take the last one, so the title and category go once more, and only once.
+        const live = await call('POST', '/streams', { managed_stream_id: slotId, title });
+        assert.strictEqual(live.status, 201, JSON.stringify(live.body));
+        await settle();
+        assert.deepStrictEqual(puts.slice(1).map((p) => p.body), [{ title, category: 'Minecraft' }], 'going live tries again what did not reach every platform');
+        answer.platforms[1] = { platform: 'kick', name: 'Kick', state: 'set', message: 'Kick has the new title.', connect_url: 'javascript:alert(1)' };
+        await save({ title: 'Boss fight' });
+        assert.deepStrictEqual(puts.slice(2).map((p) => p.body), [{ title: 'Boss fight' }], 'only what changed goes');
+        assert.strictEqual((await call('GET', '/restream/one-title')).body.one_title.last.platforms[1].connect_url, null, 'no link but OpenRestream\'s connect address');
+
+        // A slot that is not on air while another one is does not change the live one's channel.
+        await save({ title: 'Later show' }, other);
+        assert.strictEqual(puts.length, 3, 'the other slot waits while this one is live');
+        // The live stream's own title (PUT /api/streams/:id) is a change too.
+        r = await call('PUT', `/streams/${live.body.stream.id}`, { title: 'Final boss' });
+        assert.strictEqual(r.status, 200);
+        await settle();
+        assert.deepStrictEqual(puts[3].body, { title: 'Final boss' });
+
+        // ── OpenRestream away (no answer): not the same as off. The switch stays, Keep title keeps resting ─
+        open = 'away';
+        oneTitle._reset();
+        r = await call('GET', '/restream/one-title');
+        assert.deepStrictEqual([r.body.one_title.on, r.body.one_title.away], [true, true], 'away: still on, and the page says so');
+        const kicked = kickTitles.length;
+        answer = Object.assign(new Error('OpenRe.Stream unreachable (PUT)'), { status: 0 });
+        await save({ title: 'While away' });
+        assert.strictEqual(kickTitles.length, kicked, 'away is not off: Keep title still rests on Kick');
+        assert.match((await call('GET', '/restream/one-title')).body.one_title.last.platforms[0].message, /^Twitch: It could not be reached just now\. Nothing changed there/);
+        open = true;
+        oneTitle._reset();
+
+        // ── A refusal of the whole call, in plain words for each platform ───────────────────────────
+        answer = Object.assign(new Error('a title is 1 to 140 characters'), { status: 400, code: 'validation.title' });
+        await save({ title: 'One more' });
+        const said = (await call('GET', '/restream/one-title')).body.one_title.last.platforms;
+        assert.deepStrictEqual(said.map((p) => [p.platform, p.state, p.message]), [
+            ['twitch', 'failed', 'Twitch: It takes a title of 1 to 140 characters. Nothing changed there.'],
+            ['kick', 'failed', 'Kick: It takes a title of 1 to 140 characters. Nothing changed there.'],
+        ]);
+        for (const p of said) assert.doesNotMatch(p.message, /guest|token|secret/i);
+
+        // ── Switched off: Keep title writes Kick again, nothing to OpenRestream ──────────────────────
+        r = await call('PUT', '/restream/one-title', { on: false });
+        assert.strictEqual(r.body.one_title.on, false);
+        const before = puts.length;
+        await save({ title: 'Back to Keep title' });
+        assert.deepStrictEqual([puts.length, kickTitles[kickTitles.length - 1]], [before, 'Back to Keep title']);
+        assert.deepStrictEqual(await pages.keepTitle({ id: slotId, user_id: userId }, 'Auto words', { by: 902 }), [], 'keepTitle still takes only the owner\'s');
+
+        quiet('openre-one-title: ok');
+    } finally {
+        server.close();
+    }
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
