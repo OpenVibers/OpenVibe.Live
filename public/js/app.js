@@ -1384,6 +1384,103 @@ function ovViewAttr(kind, id) {
 }
 /** A paste card's ref: only a public paste is counted (a private one is its owner's alone). */
 function pasteViewAttr(p) { return p && (!p.visibility || p.visibility === 'public') ? ovViewAttr('paste', p.slug) : ''; }
+/** A place for the number of an AI moment whose own opaque ref the server explicitly supplied.
+ * This is display only: do not turn a displayed count into permission to record an impression. */
+function ovMomentCountPlace(item) {
+    if (!item || item.counted !== true || item.nsfw === true) return null;
+    const ref = typeof item.view_ref === 'string' ? item.view_ref : '';
+    if (!/^live:moment:[A-Za-z0-9_-]{24}$/.test(ref)) return null;
+    const span = document.createElement('span');
+    span.setAttribute('data-ov-view-count', ref);
+    return span;
+}
+// Like Rundown, don't arm a kept card until it comes into sight. Only Shared measures
+// the impression. A stale response, an opted-out browser or a withdrawn pick counts nothing.
+const ovWatchMoment = (() => {
+    const cards = new Map();
+    const seen = new WeakSet();
+    let io, timer;
+    function clear(card, c) {
+        clearTimeout(c.timer);
+        c.pending = false;
+        if (c.since && Date.now() - c.since >= 1000) seen.add(card);
+        c.since = 0;
+        card.removeAttribute('data-ov-view');
+        c.draw(null);
+    }
+    function forget(card) {
+        const c = cards.get(card);
+        if (!c) return;
+        cards.delete(card);
+        io.unobserve(card);
+        clear(card, c);
+    }
+    async function ask() {
+        timer = null;
+        const batch = [...cards].filter(([, c]) => c.pending === true);
+        const token = {};
+        for (const [, c] of batch) c.pending = token;
+        for (let i = 0; i < batch.length; i += 12) {
+            const group = batch.slice(i, i + 12).filter(([, c]) => c.pending === token);
+            if (!group.length) continue;
+            let items = [];
+            try {
+                const result = await api('/content/moments/views/check', { method: 'POST',
+                    body: { keys: group.map(([, c]) => c.key) }, signal: AbortSignal.timeout(5000) });
+                if (Array.isArray(result.items)) items = result.items;
+            } catch { /* no current answer */ }
+            for (const [card, c] of group) {
+                if (cards.get(card) !== c || c.pending !== token) continue;
+                c.pending = false;
+                if (!card.isConnected || document.hidden || card.hidden || ovViewsOptedOut()) continue;
+                const item = items.find(x => x && x.key === c.key);
+                if (!ovMomentCountPlace(item)) continue;
+                c.draw(item);
+                if (!seen.has(card)) {
+                    c.since = Date.now();
+                    card.setAttribute('data-ov-view', item.view_ref);
+                    // Shared counts once after one second. Don't leave a marker on a parked page.
+                    c.timer = setTimeout(() => {
+                        seen.add(card);
+                        card.removeAttribute('data-ov-view');
+                    }, 1500);
+                }
+            }
+        }
+    }
+    function init() {
+        io = new IntersectionObserver(entries => {
+            for (const { target, intersectionRatio, isIntersecting } of entries) {
+                const c = cards.get(target);
+                if (!c) continue;
+                if (!isIntersecting || intersectionRatio < .5 || document.hidden) clear(target, c);
+                else if (!c.since && !c.pending) {
+                    c.pending = true;
+                    if (!timer) timer = setTimeout(ask, 0);
+                }
+            }
+        }, { threshold: .5 });
+        document.addEventListener('visibilitychange', () => {
+            for (const [el, c] of cards) {
+                if (document.hidden) clear(el, c);
+                else { io.unobserve(el); io.observe(el); }
+            }
+        });
+        new MutationObserver(records => {
+            if (records.some(r => r.removedNodes.length)) for (const el of cards.keys()) if (!el.isConnected) forget(el);
+        }).observe(document.body, { childList: true, subtree: true });
+    }
+    return (card, key, draw) => {
+        if (typeof IntersectionObserver !== 'function' || typeof MutationObserver !== 'function') return;
+        if (!key || ovViewsOptedOut()) return forget(card);
+        if (cards.get(card)?.key === key) return;
+        if (cards.has(card)) { forget(card); seen.delete(card); }
+        if (!io) init();
+        cards.set(card, { key, draw, since: 0, pending: false });
+        io.observe(card);
+    };
+})();
+
 // OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
 // with a [data-ov-view] element. Code that needs it waits for the script (and does nothing before the pin has it).
 function whenOpenVibeViews(fn, tries) {

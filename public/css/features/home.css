@@ -283,6 +283,7 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .moment-card:hover { border-color: var(--accent); transform: translateY(-2px); }
 .moment-title { font-size: 0.78rem; font-weight: 700; color: #fff; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .moment-user { font-size: 0.75rem; color: rgba(255, 255, 255, 0.75); margin-top: 2px; }
+.moment-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 0.75rem; color: rgba(255, 255, 255, 0.75); }
 .digest-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .digest-title { font-size: 0.82rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.07em; color: var(--text-primary); }
 .digest-since { font-size: 0.76rem; font-weight: 600; color: var(--text-muted); }

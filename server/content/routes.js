@@ -53,6 +53,14 @@ function handler(name) {
     };
 }
 
+// Unlike the cached page, this answer is for the cards in sight now.
+router.post('/moments/views/check', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const keys = req.body?.keys;
+    try { res.json({ items: Array.isArray(keys) ? await require('./moment-views').check(keys.slice(0, 12)) : [] }); }
+    catch { res.json({ items: [] }); }
+});
+
 router.get('/feed', handler('content'));
 router.get('/moments', handler('moments'));
 

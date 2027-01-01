@@ -2430,7 +2430,7 @@ function _homeMomentKeys(href, title) {
     return keys;
 }
 /** One moment card (DOM, no markup strings): picture, title and who, a small label for a recap or a clip. */
-function homeMomentCard({ title, image, href, who, label }) {
+function homeMomentCard({ title, image, href, who, label, counted, view_ref, nsfw, created_at, key }) {
     const a = document.createElement('a');
     a.className = 'moment-card';
     a.href = href;
@@ -2456,6 +2456,9 @@ function homeMomentCard({ title, image, href, who, label }) {
     o.appendChild(t);
     a.appendChild(o);
     homeMomentWho(a, who);
+    if (typeof homeMomentCount === 'function') homeMomentCount(a, { counted, view_ref, nsfw, created_at });
+    if (typeof ovWatchMoment === 'function' && !nsfw) ovWatchMoment(a, key || 'hero:' + href, proof =>
+        homeMomentCount(a, proof && { ...proof, created_at: created_at || proof.created_at }));
     return a;
 }
 /** A card's credit line: set, renamed, or gone when nobody is known any more. */
@@ -2471,6 +2474,27 @@ function homeMomentWho(card, who) {
     }
     if (u.textContent !== who) u.textContent = who;
 }
+/** A moment's own time and count display. A fresh answer can withdraw the count without replacing the card. */
+function homeMomentCount(card, item) {
+    const overlay = card.querySelector('.moment-overlay');
+    if (!overlay) return;
+    let row = overlay.querySelector('.moment-meta');
+    const slot = typeof ovMomentCountPlace === 'function' ? ovMomentCountPlace(item) : null;
+    if (!slot) { if (row) row.remove(); return; }
+    const ref = slot.getAttribute('data-ov-view-count');
+    if (!row) { row = document.createElement('div'); row.className = 'moment-meta'; overlay.appendChild(row); }
+    const old = row.querySelector('[data-ov-view-count]');
+    if (!old || old.getAttribute('data-ov-view-count') !== ref) {
+        if (old) old.remove();
+        row.appendChild(slot);
+    }
+    let time = row.querySelector('time');
+    const date = typeof item.created_at === 'string' && Number.isFinite(Date.parse(item.created_at)) ? item.created_at : '';
+    if (!date) { if (time) time.remove(); return; }
+    if (!time) { time = document.createElement('time'); row.prepend(time); }
+    time.dateTime = date;
+    time.textContent = typeof timeAgo === 'function' ? timeAgo(date) : date.slice(0, 10);
+}
 /**
  * The AI's picks at the head of the row. The pulse is drawn twice (kept copy, then fresh) and again on every warm visit:
  * the same picks keep the row, the feed cards it has loaded since and the focus, but each pick's credit follows the
@@ -2481,7 +2505,7 @@ function homeMomentsPicks(row, ms) {
     const picks = JSON.stringify(ms.map((m) => [m.href, m.thumbnail]));
     if (row.dataset.picks !== picks || !row.childElementCount) {
         row.dataset.picks = picks;
-        row.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
+        row.replaceChildren(...ms.map((m) => homeMomentCard({ ...m, image: m.thumbnail, who: m.display_name || m.username })));
         homeMomentsStart(row, ms);
         return;
     }
@@ -2491,6 +2515,8 @@ function homeMomentsPicks(row, ms) {
         if (card && card.getAttribute('href') === m.href) {
             card.hidden = false;
             homeMomentWho(card, m.display_name || m.username || '');
+            if (typeof ovWatchMoment === 'function') ovWatchMoment(card, m.credit_status === 'unavailable' ? null : 'hero:' + m.href, proof => homeMomentCount(card, proof));
+            else if (typeof homeMomentCount === 'function') homeMomentCount(card, m);
         }
     });
 }
@@ -2511,7 +2537,7 @@ function _pulseAtDeadline(p, drawnBy) {
 /** The AI picks keep their nodes (and focus) but show no picture or name until a fresh answer has them again. */
 function homeMomentsWithhold(row) {
     if (!row || !row.dataset.picks) return;
-    for (const card of _homeMomentPickCards(row)) if (card) { homeMomentWho(card, ''); card.hidden = true; }
+    for (const card of _homeMomentPickCards(row)) if (card) { homeMomentWho(card, ''); if (typeof ovWatchMoment === 'function') ovWatchMoment(card, null); if (typeof homeMomentCount === 'function') homeMomentCount(card, null); card.hidden = true; }
 }
 /** A feed item as a moment card's fields, or null (no picture, or already shown). */
 function _homeMomentFromFeed(i) {
@@ -2526,7 +2552,7 @@ function _homeMomentFromFeed(i) {
     if (keys.some((k) => _homeMoments.seen.has(k))) return null;
     keys.forEach((k) => _homeMoments.seen.add(k));
     const label = i.kind === 'recap' ? 'Recap' : i.kind === 'clip' || i.kind === 'aiclip' ? 'Clip' : '';
-    return { title: i.title, image, href, who: i.channel && (i.channel.display_name || i.channel.username), label };
+    return { title: i.title, image, href, who: i.channel && (i.channel.display_name || i.channel.username), label, key: i.key, counted: i.counted, view_ref: i.view_ref, nsfw: i.nsfw, created_at: i.created_at };
 }
 function homeMomentsStart(row, picks) {
     if (_homeMoments.io) { _homeMoments.io.disconnect(); _homeMoments.io = null; }
