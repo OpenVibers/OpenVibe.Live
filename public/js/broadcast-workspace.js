@@ -5731,6 +5731,7 @@ function _wsPreviewOverlay() {
 const _GL_ONE_ICONS = { twitch: 'fa-brands fa-twitch', kick: 'fa-brands fa-kick', youtube: 'fa-brands fa-youtube' };
 let _glOneSeq = 0;      // the newest read
 let _glOneSaveSeq = 0;  // the newest save
+let _glOneSaving = Promise.resolve();   // the save under way: the next one is sent after it
 let _glOneAway = false;
 const _glOne = { chat: null, accounts: null };
 
@@ -5804,7 +5805,11 @@ function _glOneChat(chat, accounts) {
 async function _glOneSave(body, input) {
     input.disabled = true;
     let failed = false;
-    const seq = ++_glOneSaveSeq;   // an older save whose answer comes later draws nothing
+    const seq = ++_glOneSaveSeq;   // only the newest save draws
+    const before = _glOneSaving;
+    let over;
+    _glOneSaving = new Promise((r) => { over = r; });
+    await before;                  // one after the other, so the last answer is what the server has
     try {
         const s = await api('/chat/one-chat', { method: 'PUT', body });
         if (seq === _glOneSaveSeq) _glOne.chat = s && s.available === true ? s : (body.on === false ? null : _glOne.chat);
@@ -5814,11 +5819,12 @@ async function _glOneSave(body, input) {
         toast((e && e.message) || 'Could not save that. Try again.', 'error');
         if (seq === _glOneSaveSeq && e && e.data && e.data.code === 'one_chat.off') _glOne.chat = null;
     } finally {
+        over();
         input.disabled = false;
     }
     if (seq !== _glOneSaveSeq) return;   // the newer one draws
     _glOneSeq++;                         // a read still under way may have been answered before this save
-    if (failed) _glOneDraw();            // what the server really has (an answer dropped before may have changed it)
+    if (failed) _glOneDraw();            // what the server really has (a save before this one may have changed it)
     const box = document.getElementById('gl-one');
     const open = box ? box.open : false;
     _glOneRender();

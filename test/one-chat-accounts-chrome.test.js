@@ -231,17 +231,18 @@ window.drawn = _keepMineRow(document.querySelector('.chat-settings-panel')).then
             assert.deepEqual(await p.evaluate('[location.pathname + location.search, document.getElementById("gl-one").open, document.getElementById("bc-ws-restream-details").open, window.toasts.pop()]'),
                 ['/broadcast', true, true, ['Twitch is connected.', 'success']]);
         });
-        // Two saves, the first one's answer last: it is older, so it draws nothing.
+        // Two saves, the first one slow: the second is sent after it, so what is drawn last is what the server has.
         Object.assign(chat, { on: true, anons: true });
         await visit('/?part=1', 390, 'vibe', async (p) => {
             await p.evaluate(`{ const real = window.api; let saves = 0;
-                window.api = async (url, opts) => { const late = opts && opts.method === 'PUT' && ++saves === 1; const r = await real(url, opts); if (late) await new Promise((go) => { window.letGo = go; }); return r; }; }
-                document.getElementById("gl-one").open = true; document.getElementById("gl-one-anons").click()`);
-            await h.eventually(async () => assert.deepEqual(puts.pop(), { path: '/one-chat', body: { anons: false } }));
-            await p.evaluate('document.getElementById("gl-one-on").click()');
+                window.api = async (url, opts) => { if (opts && opts.method === 'PUT' && ++saves === 1) await new Promise((go) => { window.letGo = go; }); return real(url, opts); }; }
+                document.getElementById("gl-one").open = true; document.getElementById("gl-one-on").click(); document.getElementById("gl-one-anons").click()`);
+            await p.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+            assert.deepEqual(puts, [], 'the second waits for the first');
+            await p.evaluate('window.letGo()');
+            await h.eventually(async () => assert.deepEqual(puts.map((x) => x.body), [{ on: false }, { anons: false }], 'in the order they were pressed'));
             await h.eventually(async () => assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/));
-            await p.evaluate('window.letGo(); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
-            assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/, 'the older answer does not switch it back on');
+            assert.deepEqual([chat.on, chat.anons], [false, false]);
             assert.equal(await p.evaluate('!!document.getElementById("gl-one-anons")'), false);
         });
         puts.length = 0;
