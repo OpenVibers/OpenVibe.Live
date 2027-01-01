@@ -80,7 +80,10 @@ const server = http.createServer((req,res) => {
             const says=async(want)=>{let got;for(let t=Date.now();Date.now()-t<8000;await new Promise(r=>setTimeout(r,25))){got=await tab.evaluate(`[${button}.textContent,${button}.getAttribute('aria-expanded')]`);if(String(got)===String(want))return;}assert.deepEqual(got,want);};
             await says(['Less','true']);
             await new Promise(resolve=>setTimeout(resolve,100));
-            const point=await tab.evaluate(`(()=>{const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+            // The open summary pushes Less down: on a 390 px phone with the runner's fonts it ended below the screen, where a
+            // tap lands on nothing. A person scrolls to it first, and so does this (at once: the page scrolls smoothly).
+            const {h:high,w:wide,...point}=await tab.evaluate(`(()=>{${button}.scrollIntoView({block:'center',behavior:'instant'});const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2,h:innerHeight,w:innerWidth};})()`);
+            assert.ok(point.y>0&&point.y<high&&point.x>0&&point.x<wide,'Less is on the screen before it is pressed: '+JSON.stringify(point));
             if(width===390){await tab.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await tab.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await tab.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
             else {await tab.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});await tab.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});}
             await says(['More','false']);
