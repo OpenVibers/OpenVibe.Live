@@ -148,29 +148,6 @@ async function heroMedia(momentBatch) {
     return _shuffle(items.filter((it) => frontPageOk(it.title))).slice(0, 28);
 }
 
-// null is a confirmed absent credit. An unavailable read also withholds the name,
-// but callers must not treat an outage as evidence that the owner is gone.
-async function publicMomentOwner(vodId, signal) {
-    const id = Number(vodId);
-    if (!Number.isSafeInteger(id) || id <= 0) return null;
-    try {
-        // Live owns the broadcaster binding. Media confirms only the current audience
-        // of this exact finalized recording part, without serializing its details.
-        const binding = await db.get(`SELECT MIN(s.id) AS stream_id, MIN(s.user_id) AS user_id
-            FROM stream_history h JOIN streams s ON s.id = h.stream_id
-            WHERE h.kind = 'part' AND h.vod_id = ?
-            HAVING MIN(s.id) = MAX(s.id) AND COUNT(h.end_sec) = COUNT(*)`, [id]);
-        if (!binding) return undefined;
-        const proof = await media.rundownSourceAuthority(Number(binding.stream_id), id, { signal });
-        if (proof?.exists === false && proof.visibility === null) return null;
-        if (proof?.exists !== true) return undefined;
-        if (['private', 'link', 'people'].includes(proof.visibility)) return null;
-        if (proof.visibility !== 'public') return undefined;
-        const owner = Number(binding.user_id);
-        return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
-    } catch { return undefined; }
-}
-
 /**
  * The stored AI picks that may be shown at this instant, read from the stored set at every call, never from a kept copy:
  * a moment the job confirmed (ai-moments-job.js stamps freshUntil: the freshness policy's deadline, 48 hours after its
@@ -288,7 +265,7 @@ async function heroShownMoments({ now = Date.now() } = {}) {
     const list = await module.exports.heroMomentFrames({ now });
     const ids = [...new Set(list.map((m) => Number(m.vodId)))];
     const signal = AbortSignal.timeout(3000);
-    const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+    const proofs = await require('../media-proxy/recording-shown').momentOwners(ids, { signal });
     for (const [id, owner] of proofs) {
         if (!owner && owner !== null) continue;   // no answer: the last one stands
         const last = _heroAnswers.get(id);
