@@ -95,6 +95,21 @@ WHEP offer a share's ticket counts only while the share still lets its person in
 back. A switch to private asks again once the Share sheet's audience is saved: a viewer let in while it still said
 "everyone" goes then.
 
+A narrower audience chosen on the Share sheet narrows the stream too (`service.followShareAudience`): Only me or Specific
+people makes an unlisted or public stream private, and Anyone with the link makes a public one unlisted. It is the
+same change as the owner's own switch, so the old link stops opening it and every invited viewer's ticket stops at once;
+the sheet keeps the audience it was given. A wider audience on the sheet never widens the stream. The narrowing is made
+in the sheet's own transaction (the sharing system's `onAudienceChange` hook, on the stream's locked row): when the sheet
+answers `200` the stream is already narrowed, and when the narrowing cannot be made the sheet's write is refused and
+neither changes, so saving again is the retry. Saving the sheet's audience again unchanged checks the stream too, just
+before the save, in a transaction of its own (the sharing system asks Network for the sheet's people outside any
+transaction): a stream left wider than its sheet (by an older release, or a sheet narrowed before it followed) comes
+down to it, and a stream that already matches, or is narrower, is left as it is. When that check fails the save is
+refused and nothing moves.
+The viewers already watching a stream the sheet narrowed are closed once the sheet's write commits, and the share's
+viewers are asked again after its answer. A write that rolls back closes nobody, also when the stream's row could not
+be read back after it.
+
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.
 

@@ -323,13 +323,21 @@ async function update(row, { set = {}, event = null, expireGuestViews = false })
     });
     if (outbox || stepOutbox) require('../events/stream-events').kick();
     // And the guests already watching go too: their sockets and WHEP sessions, not only their next join (./viewers).
-    // A row that cannot be read back counts as not public.
+    // A row that cannot be read back counts as not public. A change made inside a caller's transaction (the Share
+    // sheet's, service.followShareAudience) closes them once that commits: closed before, a guest joining again in
+    // between still found the old row and its ticket running, and stayed; a write rolled back closes nobody, and that
+    // holds for a readback that fails too (its throw rolls the caller's transaction back, so the stream is unchanged).
+    const closeGuests = (next) => {
+        if (!expireGuestViews) return;
+        const close = () => require('./viewers').closeGuests(row.managed_stream_id, next);
+        if (db.getDb().inTransaction()) db.getDb().afterCommit(close); else close();
+    };
     let next;
     try { next = await getByManagedStreamId(row.managed_stream_id); } catch (err) {
-        if (expireGuestViews) require('./viewers').closeGuests(row.managed_stream_id, null);
+        closeGuests(null);
         throw err;
     }
-    if (expireGuestViews) require('./viewers').closeGuests(row.managed_stream_id, next);
+    closeGuests(next);
     return next;
 }
 
@@ -484,19 +492,62 @@ async function setPaused(row, { paused, by }) {
 
 async function setVisibility(row, visibility) {
     if (!VISIBILITIES.includes(visibility)) return null;
+    const { next, secret } = await writeVisibility(row, visibility);
+    await sharing.setAudience(row, visibility);
+    // The sharing system's audience follows the row only now: until it did, it still said "everyone" (or "anyone with
+    // the link") to a page asking for a share ticket, and a viewer let in with that ticket came after the guests were
+    // closed above. Its share viewers are asked again against the saved audience (tickets.expireEndedShares). A
+    // narrowing made on the Share sheet (followShareAudience) is asked again after the sheet's answer (watchShareWrite).
+    if (visibility !== 'public') {
+        try { await require('./tickets').expireEndedShares(next); } catch (e) { console.warn('[AgentStream] share viewers after visibility:', e.message); }
+    }
+    await afterVisibility(row, next, visibility);
+    if (secret) next.unlisted_secret = secret;
+    return next;
+}
+
+/** The widest visibility each Share sheet audience allows ("Specific people" is a private stream with a share). */
+const SHEET_CEILING = { private: 'private', people: 'private', link: 'unlisted', public: 'public' };
+const OPENNESS = { private: 0, unlisted: 1, public: 2 };
+
+/**
+ * The Share sheet narrowed the stream's audience (Only me or Specific people on an unlisted or public stream, Anyone
+ * with the link on a public one): the visibility follows it down, as the owner's own switch does, so the old link
+ * stops opening it and every guest's ticket stops at once. The sharing system's onAudienceChange hook
+ * (sharing.js), so it runs inside the sheet's own transaction: the narrowing commits with the sheet's audience or
+ * neither does, and the sheet never answers 200 for a change the stream did not follow. The row is locked and read
+ * there, so it narrows the latest state, never a copy read before. The sheet already holds the audience, so it is not
+ * told again (that would turn Specific people into Only me). A wider audience on the sheet never widens the stream.
+ * What reaches other services (Search, Chat, Media, the stream events) waits for the commit; the recordings' narrowing
+ * is written down inside it, so the sweep finishes it if the process stops first. A stream with no row changes nothing.
+ */
+async function followShareAudience(publicId, audience) {
+    if (!AGENT_ID_RE.test(String(publicId || ''))) return null;
+    await db.get(`SELECT a.managed_stream_id FROM agent_streams a JOIN managed_streams ms ON ms.id = a.managed_stream_id
+        WHERE ms.public_id = ? FOR UPDATE OF a`, [publicId]);
+    const row = await getByPublicId(publicId);
+    if (!row) return null;
+    const ceiling = SHEET_CEILING[audience] || 'private';
+    if (OPENNESS[ceiling] >= (OPENNESS[row.visibility] ?? 0)) return row;
+    const { next } = await writeVisibility(row, ceiling);
+    await require('./recording-privacy').queue(row.managed_stream_id);
+    db.getDb().afterCommit(() => afterVisibility(row, next, ceiling));
+    return next;
+}
+
+/** The visibility's own write: the row, its event, and the guests' tickets, in one commit (update). */
+async function writeVisibility(row, visibility) {
     const secret = visibility === 'unlisted' && !row.unlisted_secret_hash ? linkSecret() : null;
     const next = await update(row, {
         set: { visibility, ...(secret ? { unlisted_secret_hash: sha256(secret) } : {}) },
         event: { kind: 'visibility', extra: { visibility } },
         expireGuestViews: true,
     });
-    await sharing.setAudience(row, visibility);
-    // The sharing system's audience follows the row only now: until it did, it still said "everyone" (or "anyone with
-    // the link") to a page asking for a share ticket, and a viewer let in with that ticket came after the guests were
-    // closed above. Its share viewers are asked again against the saved audience (tickets.expireEndedShares).
-    if (visibility !== 'public') {
-        try { await require('./tickets').expireEndedShares(next); } catch (e) { console.warn('[AgentStream] share viewers after visibility:', e.message); }
-    }
+    return { next, secret };
+}
+
+/** What follows a committed visibility change outside the database: caches, Search, the stream events, Chat, Media. */
+async function afterVisibility(row, next, visibility) {
     // Who may see its sessions changed (database.js hiddenSlotSql): the public pages' 60 s answer goes now, and Search
     // hears it now. Its scan keys on streams, follows, users and channels moving, never on this row, so a document
     // that said "live" with the title stayed until the daily refresh (as streaming/unlisted.js does for a slot).
@@ -513,8 +564,6 @@ async function setVisibility(row, visibility) {
     // What was recorded goes private with the stream; a stream made public never widens its recording (plan 319).
     // Written down before Media is asked, and a slow Media never holds the owner's answer (./recording-privacy).
     if (visibility !== 'public') await require('./recording-privacy').narrowSoon(next);
-    if (secret) next.unlisted_secret = secret;
-    return next;
 }
 
 /**
@@ -666,6 +715,6 @@ module.exports = {
     sha256, token, agentId, iso, pageUrl, whipUrl, shareRef,
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
-    create, update, wipeEnabled, requestWipe, confirmWipe, markPublishing, end, pendingBotStops, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
+    create, update, wipeEnabled, requestWipe, confirmWipe, markPublishing, end, pendingBotStops, setVisibility, followShareAudience, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
     mayView, mayWatch, clipClosedTo, clipClosedFor, syncChatRoom, closeChatRoom,
 };
