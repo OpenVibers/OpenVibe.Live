@@ -1785,7 +1785,7 @@ async function initWebRTC(stream, options = {}) {
             for (let i = 0; i < 4 && before !== null; i++) {
                 await new Promise((r) => setTimeout(r, 250));
                 const n = await _arrivedCount(transport);
-                arriving = n !== null && n > before;
+                arriving = n === null ? null : n > before;
                 if (arriving || n === null) break;
             }
             if (!player || _myGen !== _playerGen || _viewerIntentionalClose || player._sfuRecvTransport !== transport) return;   // replaced meanwhile
