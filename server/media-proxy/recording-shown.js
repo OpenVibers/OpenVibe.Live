@@ -10,6 +10,8 @@
  *                             could not be asked about (an error, a timeout or an empty answer; a 404 is an answer,
  *                             deleted), for a caller that may not act on "not shown" alone
  *   vodShown(id)            → true when that one VOD is public now
+ *   momentOwners(ids, { signal }) → source-owner answers for the home moments; the home keeps its existing
+ *                             presentation freshness and confirmed/unknown distinction
  *   aiClipsShown(clips, { waitMs, track }) → the AI clips (auto-clips) whose source recording (vod_id) is public now,
  *                             in order; with checkStream the stream it was cut from must be shown too (hidden-streams.js), and a clip
  *                             for which no stream is known follows its recording alone. None at all when the answers do not come within waitMs (a page that lists them
@@ -83,6 +85,35 @@ async function vodsShown(ids, { unknown = null, streamIds = null } = {}) {
 async function vodShown(id) {
     const n = vodIdOf(id);
     return n != null && (await vodsShown([n])).has(n);
+}
+
+// null is a confirmed absent credit. An unavailable read also withholds the name,
+// but callers must not treat an outage as evidence that the owner is gone.
+async function momentOwner(vodId, signal) {
+    const id = Number(vodId);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    try {
+        // Live owns the broadcaster binding. Media confirms only the current audience
+        // of this exact finalized recording part, without serializing its details.
+        const binding = await db.get(`SELECT MIN(s.id) AS stream_id, MIN(s.user_id) AS user_id
+            FROM stream_history h JOIN streams s ON s.id = h.stream_id
+            WHERE h.kind = 'part' AND h.vod_id = ?
+            HAVING MIN(s.id) = MAX(s.id) AND COUNT(h.end_sec) = COUNT(*)`, [id]);
+        if (!binding) return undefined;
+        const proof = await media.rundownSourceAuthority(Number(binding.stream_id), id, { signal });
+        if (proof?.exists === false && proof.visibility === null) return null;
+        if (proof?.exists !== true) return undefined;
+        if (['private', 'link', 'people'].includes(proof.visibility)) return null;
+        if (proof.visibility !== 'public') return undefined;
+        const owner = Number(binding.user_id);
+        return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
+    } catch { return undefined; }
+}
+
+// One source proof per distinct recording, shared by the home presentations.
+// The caller retains its existing presentation freshness and response-order rules.
+async function momentOwners(ids, { signal } = {}) {
+    return new Map(await Promise.all(ids.map(async (id) => [id, await momentOwner(id, signal)])));
 }
 
 async function streamShown(streamId, extra = []) {
@@ -161,4 +192,4 @@ async function clipsShown(clips, opts = {}) {
 
 function _reset() { kept.clear(); }
 
-module.exports = { vodsShown, vodShown, streamShown, aiClipsShown, clipsShown, KEEP_MS, _reset };
+module.exports = { vodsShown, vodShown, momentOwners, streamShown, aiClipsShown, clipsShown, KEEP_MS, _reset };
