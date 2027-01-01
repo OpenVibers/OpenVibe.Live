@@ -6,6 +6,8 @@
 // Paper and Vibe, with real mouse input (also keyboard/touch outside #hero-apps): a click changes page in the site once (the row set up twice still sends one), a
 // Ctrl+click and the other apps' links stay links, a drag of the row opens nothing, and a row fetched for someone who
 // came from another page works the same.
+// The four cells with the row outside #hero-apps run in their own process, test/shell-app-row-links-chrome.test.js, so
+// each file stays inside the runner's 120 s a file (test/run.js): all eight in one file took longer than that in CI.
 //   node test/home-app-row-links-chrome.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -94,8 +96,11 @@ const server = http.createServer((req, res) => {
     const base = `http://127.0.0.1:${server.address().port}`;
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-app-row-links-')), args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
     try {
-        // Outside the home in all four cells, then the existing home SSR/fetched cells.
-        for (const [width, theme, mode, fetched, elsewhere] of [[390, 'paper', 'light', false, true], [390, 'vibe', 'dark', false, true], [1280, 'paper', 'light', false, true], [1280, 'vibe', 'dark', false, true], [390, 'paper', 'light', false], [390, 'vibe', 'dark', true], [1280, 'paper', 'light', true], [1280, 'vibe', 'dark', false]]) {
+        // Outside the home in all four cells (shell-app-row-links-chrome.test.js), or the home's SSR/fetched cells (this file).
+        const cells = process.env.OV_APP_ROW_CELLS === 'outside'
+            ? [[390, 'paper', 'light', false, true], [390, 'vibe', 'dark', false, true], [1280, 'paper', 'light', false, true], [1280, 'vibe', 'dark', false, true]]
+            : [[390, 'paper', 'light', false], [390, 'vibe', 'dark', true], [1280, 'paper', 'light', true], [1280, 'vibe', 'dark', false]];
+        for (const [width, theme, mode, fetched, elsewhere] of cells) {
             const label = `${width}px ${theme}${elsewhere ? ', row outside home' : fetched ? ', fetched row' : ''}`;
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width, height: 800 });
