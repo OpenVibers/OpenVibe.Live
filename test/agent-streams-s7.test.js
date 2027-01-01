@@ -344,6 +344,13 @@ async function check(name, fn) {
         chat.available = () => true;
         chat.agentRoom = async (body) => { roomCalls.push(body); return { ok: true }; };
         const media = inertSfu();
+        // The real stop, with a ceiling on Bot's answer that only a hang reaches. Bot's door here is in this process, and
+        // so is the database (PGlite): while end() tears down, its queries keep this process busy, so the stop's
+        // request is read only once the teardown is done. On a busy machine that came after the stop's own 2.5 s,
+        // and the stop gave up on a Bot that was answering (seen 12-31). Below, the test waits for the stop to land.
+        const kill = require('../server/bot/kill');
+        const realStop = kill.stop;
+        kill.stop = (row, opts) => realStop(row, { ...opts, timeoutMs: 120000 });
         try {
             await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run('rob_scenario1', channel.id);
             // The owner schedules inside the 24-hour window; Today's public feed (no channel named) shows it there,
@@ -456,6 +463,7 @@ async function check(name, fn) {
             assert.strictEqual(whip.sessions.size, 0, 'the refused publish opened nothing');
             assert.deepStrictEqual(roomCalls.slice(roomsBefore), [{ agent_stream_id: streamId, close: true }], 'Chat was told to close this stream\'s room, once');
         } finally {
+            kill.stop = realStop;
             media.restore();
             chat.available = originalAvailable;
             chat.agentRoom = originalAgentRoom;

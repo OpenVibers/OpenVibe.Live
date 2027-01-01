@@ -50,6 +50,9 @@ function getReader() {
     return reader;
 }
 
+/** Mount once. Only pages rendered with signals on name authors and trigger a read. */
+function readerForAgentLayer() { return getReader(); }
+
 /** Ask the reader in the background (it calls Network only when it has to); one read per person at a time. */
 function refresh(subject) {
     if (reading.has(subject)) return;
@@ -112,4 +115,4 @@ async function warm(db = require('../db/database')) {
 /** Tests: forget everything (the next read builds a new reader from the env). */
 function _reset() { reader = null; kept.clear(); reading.clear(); }
 
-module.exports = { enabled, trainNow, onEvent, subjectOf, signal, warm, _reset };
+module.exports = { enabled, trainNow, onEvent, subjectOf, signal, warm, readerForAgentLayer, _reset };

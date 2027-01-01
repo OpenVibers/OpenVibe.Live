@@ -53,6 +53,7 @@ const stats = { sent: 0, refused: 0, failed: 0, retried: 0, dropped: 0, byFamily
 let waiting = 0;
 let lastLog = null;
 let retryMs = RETRY_MS;
+let timeoutMs = TIMEOUT_MS;   // how long one call waits for Chat (a test whose Chat is in its own process may wait longer)
 
 function drill() { try { return require('../drill').enabled; } catch { return false; } }
 /** Whether Live can ask Chat at all: a Chat address, Live's service credentials, and not a restore drill. */
@@ -90,7 +91,7 @@ async function request(method, path, body, retried = false, prepare = null) {
         method,
         headers: { Accept: 'application/json', ...(sent ? { 'Content-Type': 'application/json' } : {}), ...auth },
         body: sent ? JSON.stringify(sent) : undefined,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.status === 401 && !retried) { principal.invalidate(AUDIENCE); return await request(method, path, body, true, prepare); }
     let data = null;
@@ -320,4 +321,5 @@ module.exports = {
     readStats, readMessages, readClipReplay, readViewerStyleMessages, readTimeline, readFirstChat, readFirstChats, readModerationMessageScope, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readArchiveRemovalRequests, readTtsVoice, previewTtsVoice,
     readSounds, readSoundByCommand, readDmBlockState, soundAsset, agentRoom, partyCount,
     _setRetryMs(ms) { retryMs = ms || RETRY_MS; },
+    _setTimeoutMs(ms) { timeoutMs = ms || TIMEOUT_MS; },
 };

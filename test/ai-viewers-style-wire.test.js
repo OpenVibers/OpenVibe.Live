@@ -12,12 +12,25 @@ let localOnlyOn = false; // "Nothing leaves this computer" (local-only.js), save
 let aiHeaders = 0;
 const posts = [], chatQueries = [];
 const db = require('../server/db/database');
+// The two clocks the style's freshness bound reads (Date.now and performance.now) stand still while a pass runs, and
+// move only as far as a case shifts them. On a busy machine the time a pass really took was added to each case's
+// shift, so a prompt Chat answer came out stale and its plan unstyled (12-31: "prompt confirming Chat read styles",
+// "the first attempt was styled").
+const { performance } = require('node:perf_hooks');
+const shift = { wall: 0, mono: 0 };
+async function still(pass) {
+    const realNow = Date.now, wall = realNow(), mono = performance.now();
+    Object.assign(shift, { wall: 0, mono: 0 });
+    Date.now = () => wall + shift.wall;
+    performance.now = () => mono + shift.mono;
+    try { return await pass(); } finally { Date.now = realNow; delete performance.now; }
+}
 
 function row(id, userId, over = {}) {
     return { id, user_id: userId, anon_id: null, username: `alias${id}`,
         message: 'ordinary calibration text?', message_type: 'chat', source_platform: null,
         channel_user_id: uid, stream_id: sid, metadata: null, is_global: 0, is_deleted: 0, is_filtered: 0,
-        auto_delete_at: null, timestamp: new Date().toISOString(), ...over };
+        auto_delete_at: null, timestamp: new Date(Date.now()).toISOString(), ...over };   // the still clock, inside a pass
 }
 function eligible() { return [row(3, 203), row(2, 202), row(1, 201)]; }
 const asJson = (res, status, body) => {
@@ -71,6 +84,11 @@ const mock = http.createServer(async (req, res) => {
     try {
         const principal = require('../server/net/network-principal');
         principal.configured = () => true;
+        // Live gives Chat 5 s to answer. Chat here is a server in this process, and a change a case makes "during the Chat
+        // read" happens when that server reads the request: had Live given up first, the pass went on without the change,
+        // and a change it never saw was counted against it (12-31, "Chat: the live tick sends nothing after an opt-out":
+        // 1 instead of 0, the plan sent before the opt-out was saved). Here Live waits for the answer.
+        require('../server/chat/chat-client')._setTimeoutMs(60000);
         principal.serviceHeaders = async (audience) => {
             if (audience === 'openvibe.ai') {
                 aiHeaders += 1;
@@ -118,8 +136,8 @@ const mock = http.createServer(async (req, res) => {
             stream: await db.getStreamById(sid), bots: [{ username: 'fixturebot' }], intents: [],
             lastChatId: 0, stats: { ticks: 0, cost: 0, skips: 0 }, scheduler: { botShare: () => 0, pending: () => 0, stop: () => {} } };
         engine.workers.set(sid, worker);
-        const tick = () => engine._tick(worker);
-        const preview = () => engine.preview(uid);
+        const tick = () => still(() => engine._tick(worker));
+        const preview = () => still(() => engine.preview(uid));
         const reset = async () => {
             posts.length = chatQueries.length = schedules.length = 0;
             chatRows = eligible();
@@ -317,20 +335,20 @@ const mock = http.createServer(async (req, res) => {
             }
             // Chat's answer is judged at dispatch: stale confirmation or a retained line that
             // expired while Live's last snapshot was read means unstyled.
-            for (const [label, shift, rows] of [
+            for (const [label, moved, rows] of [
                 ['stale Chat confirmation', 5000, () => eligible()],
                 ['expiry at dispatch', 1500, () => [row(3, 203, { auto_delete_at: new Date(Date.now() + 1000).toISOString() }), ...eligible().slice(1)]],
             ]) {
                 await reset();
                 chatRows = rows();
-                const original = db.getCurrentViewerDirectorStream, realNow = Date.now;
+                const original = db.getCurrentViewerDirectorStream;
                 let reads = 0;
                 db.getCurrentViewerDirectorStream = async (...args) => {
                     const value = await original(...args);
-                    if (++reads === 3 * (earlier + 1)) { const at = realNow() + shift; Date.now = () => at; }
+                    if (++reads === 3 * (earlier + 1)) shift.wall = moved;
                     return value;
                 };
-                try { await enter(); } finally { db.getCurrentViewerDirectorStream = original; Date.now = realNow; }
+                try { await enter(); } finally { db.getCurrentViewerDirectorStream = original; }
                 assert.equal(posts.length, earlier + 1, `${name}: ${label} still plans`);
                 if (earlier) assert.ok(posts[0].includes(heading), `${name}: ${label}: the first attempt was styled`);
                 assert.ok(!posts[earlier].includes(heading), `${name}: ${label} sends no style`);
@@ -339,16 +357,14 @@ const mock = http.createServer(async (req, res) => {
             // snapshot may be from the start of a slow read, so a read that alone outlasts the bound is
             // stale even when the final Live checks after it are instant. Both clocks move, as in a
             // real slow answer; a prompt read still styles.
-            const { performance } = require('node:perf_hooks');
-            for (const [label, shift, styled] of [['slow confirming Chat read', 3000, false], ['prompt confirming Chat read', 1000, true]]) {
+            for (const [label, moved, styled] of [['slow confirming Chat read', 3000, false], ['prompt confirming Chat read', 1000, true]]) {
                 await reset();
-                const realNow = Date.now, realPerf = performance.now;
+                const realPerf = performance.now;
                 gateChat = async () => {
                     if (chatQueries.length !== confirmingRead) return;
-                    Date.now = () => realNow() + shift;
-                    performance.now = () => realPerf.call(performance) + shift;
+                    shift.wall = shift.mono = moved;
                 };
-                try { await enter(); } finally { Date.now = realNow; delete performance.now; }
+                await enter();
                 assert.equal(performance.now, realPerf, 'performance clock restored');
                 assert.equal(chatQueries.length, confirmingRead, `${name}: ${label} was reached`);
                 assert.equal(posts.length, earlier + 1, `${name}: ${label} still plans`);
@@ -373,6 +389,19 @@ const mock = http.createServer(async (req, res) => {
         };
         try { await tick(); assert.equal(posts.length, 0, 'Pause arriving during the final DB read still wins'); }
         finally { db.getCurrentViewerDirectorStream = original; }
+        // The creator opts out while the live tick reads its snapshots: even where the snapshot only takes the style away,
+        // the fence the run awaits last asks the tick's gate (consent among it), so the tick sends nothing at all.
+        for (const at of [1, 2, 3]) {
+            await reset();
+            let seen = 0;
+            db.getCurrentViewerDirectorStream = async (...args) => {
+                if (++seen === at) await optOut();
+                return await original(...args);
+            };
+            try { await tick(); } finally { db.getCurrentViewerDirectorStream = original; }
+            assert.ok(seen >= at, `snapshot ${at} was read`);
+            assert.equal(posts.length, 0, `an opt-out landing in the tick's snapshot ${at} sends no plan`);
+        }
 
         // "Nothing leaves this computer" (main's local-only fence) is read after every read the style
         // preparation awaits, right before the POST: turned on during the confirming Chat read, the final
