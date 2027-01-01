@@ -155,6 +155,7 @@ async function main() {
         try { sfu.closeAll(); } catch { /* as server/index.js */ }
         server.closeAllConnections();
         server.close();
+        await require('../../server/integrations/rs-signoff').settled();   // as server/index.js: the end's write first
         await db.close().catch(() => {});
         process.exit(0);
     });
