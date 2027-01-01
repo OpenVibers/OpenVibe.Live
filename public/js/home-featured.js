@@ -477,8 +477,6 @@
         kick: { icon: 'zap', label: 'Kick' },
         youtube: { icon: 'play', label: 'YouTube' },
         yt: { icon: 'play', label: 'YouTube' },
-        rs: { icon: 'robot', label: 'RobotStreamer' },
-        robotstreamer: { icon: 'robot', label: 'RobotStreamer' },
         vip: { icon: 'crown', label: 'VIP' },
     };
     const safeChatColor = (c) => (typeof c === 'string' && SAFE_CHAT_COLOR.test(c.trim()) ? c.trim() : '');

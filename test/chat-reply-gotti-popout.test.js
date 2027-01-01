@@ -79,7 +79,7 @@ test('channel popout acquires the policy from the channel read before using lean
 test('the live status endpoint reads only requested public limits, preserving the pinned stream', async () => {
     const routes = fs.readFileSync(path.join(__dirname,'../server/streaming/routes.js'),'utf8');
     const routePath = '/channel/:username/live', calls = []; let handle, modReads=0, body;
-    const ctx = vm.createContext({process:{env:{}},console, router:{get:(route,fn)=>{assert.equal(route,routePath); handle=fn;}},
+    const ctx = vm.createContext({process:{env:{}},console, optionalAuth:noop, router:{get:(route,...fns)=>{assert.equal(route,routePath); handle=fns[fns.length-1];}},
         db:{getChannelByUsername:async()=>({id:4, user_id:5, username:'fixture'}),getChannelLiveStreams:async(id,opt)=>{calls.push([id,opt.stream,opt.slot]);return [];}},
         moderation:{getChannelModeration:async(id)=>{assert.equal(id,4); modReads++;return {settings:{max_message_length:12,tts_max_length:30,private_value:'never public'},moderator_ids:[17]};}},
         require: () => ({attach:noop, markListed:noop, subjectOf:async()=>null}), attachPlaybackOffers:noop, config:{baseUrl:'https://fixture.invalid'}});
@@ -87,7 +87,7 @@ test('the live status endpoint reads only requested public limits, preserving th
     vm.runInContext(projection + '\n' + slice(routes,"router.get('/channel/:username/live'",'// ── Get Own Channel'),ctx);
     for(const enabled of [false,true]) {
         await handle({params:{username:'fixture'},query:{slot:'s',stream:'8',...(enabled?{chatLimits:'1'}:{})}},
-            {set:noop,json:x=>{body=x;}});
+            {set:noop,vary:noop,json:x=>{body=x;}});
         assert.deepEqual(JSON.parse(JSON.stringify(body.channel.chat_limits ?? null)),enabled?{max_message_length:12,tts_max_length:30}:null);
         assert.equal(modReads,enabled?1:0);
     }

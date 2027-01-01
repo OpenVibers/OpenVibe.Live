@@ -112,7 +112,7 @@ function load({ streaming = false, overrides = {} } = {}) {
     const calls = [];
     const makeBox = (children = []) => {
         const box = {
-            innerHTML: '', children: [],
+            innerHTML: '', children: [], dataset: {},
             get firstChild() { return this.children[0] || null; },
             get childNodes() { return this.children; },
             appendChild(n) {
@@ -138,6 +138,7 @@ function load({ streaming = false, overrides = {} } = {}) {
     assert.strictEqual(state.chatStreamId, 502, 'rejoined the same channel on the same socket');
     assert.strictEqual(newBox.children[0] && newBox.children[0].kind, 'old-row', 'rendered scrollback was transplanted');
     assert.deepStrictEqual(calls, [[502, newBox]], 'the new part history/events are caught up after rejoin');
+    assert.strictEqual(newBox.dataset.channel, '1', 'the transplanted rows stay marked for their channel');
     assert.deepStrictEqual(sent.at(-1), { type: 'join', streamId: 502, channelUserId: 1, token: 'tok' });
     const genAfterRejoin = state._chatRejoinGen;
     const sentAfterRejoin = sent.length;
@@ -154,7 +155,7 @@ function load({ streaming = false, overrides = {} } = {}) {
     const cls = (...names) => ({ contains: (c) => names.includes(c) });
     const host = (children) => {
         const box = {
-            innerHTML: '', children: [], classList: cls('ovs-host', 'ovs-overlay'),
+            innerHTML: '', children: [], dataset: {}, classList: cls('ovs-host', 'ovs-overlay'),
             get childNodes() { return this.children; },
             querySelectorAll(sel) {
                 assert.strictEqual(sel, ':scope > .ovs-rail, :scope > .ovs-end');

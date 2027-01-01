@@ -153,17 +153,9 @@ class RemoteProcess extends Remote {
 }
 
 /**
- * The RobotStreamer passthrough the plane runs (step 3b), in a process of its own: its status (rs-passthrough-relay.js
- * status(), never the token) as 'status', its end as 'exit'. token() hands it the token again, close() stops it.
- */
-class RemoteRelay extends RemoteProcess {
-    token(token, retry = false) { return this._call('token', token, retry); }
-}
-
-/**
  * A look at the plane that does not take it over from the attached Live (the health check, the deploy's idle wait):
  * → { protocol, release, pid, workerPid, startedAt, can, attached, rooms, held: { router, transport, producer,
- * consumer, process, relay }, sending, idle }, numbers only. Rejects when nothing answers on the socket, or the plane
+ * consumer, process }, sending, idle }, numbers only. Rejects when nothing answers on the socket, or the plane
  * closes it (a wrong secret).
  */
 function look({ file = planeSocket(), secret = planeSecret(), timeoutMs = 3000 } = {}) {
@@ -185,7 +177,7 @@ function look({ file = planeSocket(), secret = planeSecret(), timeoutMs = 3000 }
     });
 }
 
-const KINDS = { router: RemoteRouter, transport: RemoteTransport, consumer: RemoteConsumer, process: RemoteProcess, relay: RemoteRelay };
+const KINDS = { router: RemoteRouter, transport: RemoteTransport, consumer: RemoteConsumer, process: RemoteProcess };
 const build = (plane, d) => new (KINDS[d.t] || Remote)(plane, d);
 
 /**
@@ -261,7 +253,6 @@ class Plane extends EventEmitter {
         if (!o) return;
         if (ev === 'state' && STATE_EVENTS[k]) { o[k] = v; o.emit(STATE_EVENTS[k], v); }
         else if (ev === 'state' && k === 'state') o.state = v;
-        else if (ev === 'state' && k === 'relay') { o.status = v; o.emit('status', v); }
         else if (ev === 'out' && o instanceof RemoteProcess) (s === 'stderr' ? o.stderr : o.stdout).emit('data', String(d));
         else if (ev === 'exit' && o instanceof RemoteProcess) o._exit(code, signal, error);
         else if (ev === 'trace') o.emit('trace', e);
@@ -282,7 +273,7 @@ class Plane extends EventEmitter {
         this.objects.clear();
         if (!was || this._detached) return;
         this.emit('died');
-        // A plane that died took its FFmpeg and relays with it: each ends now, so its restart rules run on Live's own
+        // A plane that died took its FFmpeg with it: each ends now, so its restart rules run on Live's own
         // worker at once instead of waiting for a plane that may not come back.
         // `lost`: it ended with the plane, not by itself (stream-audio.js starts a speech capture again without a pause).
         for (const o of objects) if (o instanceof RemoteProcess) { o.lost = true; o._exit(null, 'SIGKILL'); }
@@ -290,11 +281,11 @@ class Plane extends EventEmitter {
 
     /**
      * Everything the plane holds, as stand-ins, parents before children (routers, transports, producers, consumers).
-     * They are built as the answer arrives, so no event after it is lost. A process or relay is held: its end waits
+     * They are built as the answer arrives, so no event after it is lost. A process is held: its end waits
      * for release(), once Live watches it.
      */
     snapshot() {
-        return this.request('state', {}, (list) => list.map((d) => Object.assign(build(this, d), d.t === 'process' || d.t === 'relay' ? { _held: true } : {})));
+        return this.request('state', {}, (list) => list.map((d) => Object.assign(build(this, d), d.t === 'process' ? { _held: true } : {})));
     }
 
     createRouter(options) { return this.request('make', { fn: 'createRouter', options }).then((d) => build(this, d)); }
@@ -308,17 +299,6 @@ class Plane extends EventEmitter {
         this.request('spawn', { id: proc.id, program, bin, args, sdp, appData })
             .then((d) => proc._set(d), (err) => proc._exit(null, null, err.message));
         return proc;
-    }
-
-    /**
-     * Start a RobotStreamer passthrough in the plane (`can` has 'rs-relay'). The token goes over this socket only, and
-     * the plane keeps it out of the relay's tag, its list, its log lines and its errors.
-     */
-    relay({ streamId, robotId, roomId, token }) {
-        const relay = new RemoteRelay(this, { t: 'relay', id: crypto.randomUUID(), pid: null, state: 'starting', appData: { rsRelay: { streamId, robotId } } });
-        this.request('relay', { id: relay.id, streamId, robotId, roomId, token })
-            .then((d) => relay._set(d), (err) => relay._exit(null, null, err.message));
-        return relay;
     }
 
     /** Let go without closing anything there: the plane keeps every connection for the next Live. */
@@ -338,4 +318,4 @@ function awayReason(err) {
     return 'error';
 }
 
-module.exports = { awayReason, PROTOCOL, SDP_ARG, PROGRAMS, opensslFfmpegPath, enabled, draining, planeSocket, planeSecret, look, Plane, RemoteProcess, RemoteRelay };
+module.exports = { awayReason, PROTOCOL, SDP_ARG, PROGRAMS, opensslFfmpegPath, enabled, draining, planeSocket, planeSecret, look, Plane, RemoteProcess };

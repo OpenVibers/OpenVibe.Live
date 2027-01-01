@@ -18,7 +18,6 @@ process.env.NODE_ENV = 'test';
     const signIn = async (req) => { const u = await db.getUserById(Number(req.headers['x-test-user'] || 0)); if (u) req.user = u; return u; };
     auth.requireAuth = async (req, res, next) => ((await signIn(req)) ? next() : res.status(401).json({ error: 'Authentication required' }));
     auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
-    require('../server/integrations/robotstreamer-service').startForStream = async () => {};
     require('../server/integrations/chat-relay-service').startForStream = async () => {};
     require('../server/streaming/live-events').announceGoLive = () => {};
     const rule = require('../server/streaming/category');
