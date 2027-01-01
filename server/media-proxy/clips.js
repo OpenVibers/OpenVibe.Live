@@ -12,6 +12,7 @@ const media = require('../media-client');
 const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
+const { isPublic } = require('./lookups');
 const purge = require('./purge');
 const contentLabels = require('../labels');
 const { commentCount } = require('./comments');
@@ -342,7 +343,7 @@ router.get('/', async (req, res) => {
         const spread = q.spread === 'recording';
         delete q.spread;
         const out = spread ? await spreadPage((query) => media.listClips(query), q, q.offset, q.limit) : await media.listClips(q);
-        const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).map(withUserFields))).map((c) => takeViews(c));
+        const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).filter(isPublic).map(withUserFields))).map((c) => takeViews(c));
         res.json({
             clips,
             total: out?.total ?? clips.length,
