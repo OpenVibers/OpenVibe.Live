@@ -87,7 +87,7 @@ function render(state) {
         assert.equal(frames[1].request.username, 'ocean');
         assert.equal(raw.username, 'river');
         await queue.broadcastNowPlaying(1, { user_id: null, username: 'river' });
-        assert.deepEqual(frames[2].request, { user_id: null, username: 'river' }, 'tip aliases stay text, even when the handle belongs to B');
+        assert.deepEqual(frames[2].request, { user_id: null, username: 'river', failed: false }, 'tip aliases stay text, even when the handle belongs to B');
         const { document, studio, card, player } = render(state);
         assert.equal(studio.getElementById('bc-media-pip-requester').textContent, 'Requested by OcEaN');
         assert.deepEqual(Array.from(studio.querySelectorAll('.bc-pip-queue-user'), e => e.textContent), ['OcEaN', 'RIVER', 'Twitch <Guest>']);
