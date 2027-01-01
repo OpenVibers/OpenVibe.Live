@@ -744,12 +744,12 @@ let dvrState = {
     linkSeekLiveProbeAt: 0, // when history was last re-read while waiting for a future shared moment to enter the stream
 };
 
-function loadExternalScriptOnce(src) {
+function loadExternalScriptOnce(src, ready) {
     if (!src) return Promise.reject(new Error('Missing script URL'));
     if (externalScriptPromises.has(src)) return externalScriptPromises.get(src);
 
-    const promise = new Promise((resolve, reject) => {
-        const key = encodeURIComponent(src);
+    const key = encodeURIComponent(src);
+    const request = new Promise((resolve, reject) => {
         const existing = document.querySelector(`script[data-external-src="${key}"]`);
         if (existing) {
             if (existing.dataset.loaded === 'true') {
@@ -771,7 +771,14 @@ function loadExternalScriptOnce(src) {
         };
         script.onerror = () => reject(new Error(`Failed to load ${src}`));
         document.head.appendChild(script);
-    }).catch((err) => {
+    });
+    // A caller that needs an export may reject an empty download. Forget its tag as well as the promise.
+    const promise = (ready ? request.then(() => {
+        if (!ready()) {
+            document.querySelector(`script[data-external-src="${key}"]`)?.remove();
+            throw new Error(`Incomplete script load: ${src}`);
+        }
+    }) : request).catch((err) => {
         externalScriptPromises.delete(src);
         throw err;
     });
