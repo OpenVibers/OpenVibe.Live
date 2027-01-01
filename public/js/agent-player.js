@@ -24,6 +24,7 @@
     function create(options) {
         const { streamId, viewTicket: ticketOption = '', video, state: stateEl, curtain: curtainEl, viewers: viewersEl, onViewers } = options;
         const setState = (text) => { if (stateEl) { stateEl.textContent = text; stateEl.hidden = !text; } };
+        if (stateEl) stateEl.classList?.remove('is-link-changed');
         let ws = null;
         let closed = false;
         let retries = 0;
@@ -347,9 +348,16 @@
                         break;
                 }
             });
-            socket.addEventListener('close', () => {
+            socket.addEventListener('close', (event) => {
                 if (socket !== ws) return;
                 ws = null;
+                if (!closed && event?.code === 4003) {
+                    closeViewer();
+                    // A terminal message covers the old picture without changing the privacy curtain.
+                    if (stateEl) stateEl.classList?.add('is-link-changed');
+                    setState("This stream's link changed");
+                    return;
+                }
                 clearTimeout(watchTimer);
                 clearWaiters();
                 stopFrameWatch();

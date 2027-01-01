@@ -39,7 +39,7 @@ let server;
     client.request = async (method, path, opts) => {
         asked.push({ method, path, subject: opts && opts.subject });
         if (there instanceof Error) throw there;
-        return there;
+        return typeof there === 'function' ? there(method, path) : there;
     };
 
     const express = require('express');
@@ -96,6 +96,33 @@ let server;
     there.accounts[0] = { platform: 'twitch', state: 'connect_again', login: 'moved', message: 'Connect Twitch again.', connect_url: 'javascript:alert(1)' };
     r = await get('/accounts');
     assert.deepStrictEqual(r.body.accounts.map((a) => [a.platform, a.state, a.connect_url]), [['twitch', 'connect_again', null]], 'a connection that needs them is always said');
+
+    // ── Disconnect: OpenRestream forgets it in the person's name, then the rows as they are now ──────
+    const del = async (platform, headers = {}) => {
+        const x = await fetch(`http://127.0.0.1:${server.address().port}/api/restream/accounts/${platform}`, { method: 'DELETE', headers: { 'x-test-user': String(userId), ...headers } });
+        return { status: x.status, body: await x.json().catch(() => null) };
+    };
+    there = { accounts: [{ platform: 'kick', state: 'connected', login: 'moved', can: ['video'], connect_url: 'https://openre.stream/accounts/kick/connect' }] };
+    asked.length = 0;
+    r = await del('twitch');
+    assert.deepStrictEqual(asked.map((a) => [a.method, a.path, a.subject]), [['DELETE', '/api/v1/accounts/twitch', fake.SUBJECT], ['GET', '/api/v1/accounts', fake.SUBJECT]]);
+    assert.deepStrictEqual([r.status, r.body.removed, r.body.accounts.map((a) => a.platform)], [200, true, ['kick']], 'gone, and the rows as they are now');
+    there = (method) => { if (method === 'GET') throw off(0, null); return { platform: 'kick', removed: true }; };
+    r = await del('kick');
+    assert.deepStrictEqual([r.status, r.body], [200, { accounts: null, removed: true }], 'the read after it failed: gone all the same, never "Nothing changed"');
+    there = off(503, 'x');
+    r = await del('kick');
+    assert.deepStrictEqual([r.status, r.body.code], [502, 'accounts.away']);
+    assert.match(r.body.error, /Nothing changed/);
+    there = off(404, 'openre.not_found');
+    r = await del('kick');
+    assert.deepStrictEqual([r.status, r.body.code], [404, 'accounts.off'], 'off there');
+    asked.length = 0;
+    for (const [platform, headers, status] of [['discord', {}, 404], ['kick', { 'x-test-token': '1' }, 403]]) {
+        r = await del(platform, headers);
+        assert.strictEqual(r.status, status, `${platform} ${JSON.stringify(headers)}`);
+    }
+    assert.deepStrictEqual(asked, [], 'no such platform, or an API token: OpenRestream is not asked');
 
     // ── An API token, and OpenRestream not set up here: nothing, and OpenRestream is not asked ───────
     const n = asked.length;

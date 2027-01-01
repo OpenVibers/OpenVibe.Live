@@ -3,7 +3,7 @@
 /**
  * mediasoup-client for the browser, from Live itself (2026-11-19).
  *
- * The WebRTC viewer, the agent player and the RobotStreamer broadcast imported it from https://esm.sh at run time: a new
+ * The WebRTC viewer, the agent player and a relay to another site imported it from https://esm.sh at run time: a new
  * origin to look up and connect to, then a waterfall of a dozen modules and their dependencies, on every cold start of a
  * stream (619 ms on a desktop line in Chrome, against 28 ms from Live; a phone's round trips make it longer). This
  * builds the same version as one ES module with the package's own named exports:

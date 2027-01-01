@@ -1113,7 +1113,7 @@ const waitFor = async (pred, what, ms = 3000) => {
         }
 
         // 11b. The last three mirror readers read Chat now (roadmap T3 J4c): the home daily series,
-        // the AI context's first-chat flag and the RobotStreamer !sound lookup.
+        // the AI context's first-chat flag and a relayed line's !sound lookup.
         {
             const chatReads = require('../server/chat/chat-reads');
             const d2 = require('../server/db/database');
