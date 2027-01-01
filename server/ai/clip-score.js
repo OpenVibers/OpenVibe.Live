@@ -10,7 +10,7 @@
  *   unlisted  — worth keeping, not worth the public feed: the streamer can still find it and make it public;
  *   public    — a clear moment.
  *
- *   score({ spike: { peak, avg }, chatters, sounds: [{ label, confidence }], speechWords, ai: { clip } })
+ *   score({ spike: { peak, avg }, chatters, sounds: [{ label, confidence }], speechWords, ai: { clip }, chats: { places, people, chorus, words } })
  *     → { score, verdict, parts, reasons, bucket, evidence }
  *
  * The AI's "no" is a veto. With the AI off (ai.clip === null) its part is neutral and both bars rise, as the cutter's
@@ -39,15 +39,20 @@ const STRONG_SOUND = /laugh|cheer|applause|clap|crowd|scream|shout|explosion|gun
 const clamp = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
 const ramp = (v, lo, hi) => clamp((Number(v) - lo) / (hi - lo));
 
-function score({ spike = {}, chatters = null, sounds = [], speechWords = 0, ai = {} } = {}) {
+function score({ spike = {}, chatters = null, sounds = [], speechWords = 0, ai = {}, chats = null } = {}) {
     const peak = Math.max(0, Number(spike.peak) || 0);
     const avg = Math.max(0, Number(spike.avg) || 0);
     const ratio = peak / Math.max(1, avg);
+    // Several chats that jumped within the same 20 seconds (server/ai/chat-moments.js), each against its own usual: two
+    // places weigh far more than one, more people and the same words from many make it stronger.
+    const places = chats && Number(chats.places) >= 2 ? Number(chats.places) : 0;
+    const chatsPart = places ? clamp((0.55 + 0.2 * (places - 2)) * (0.6 + 0.4 * ramp(chats.people, 5, 15)) + (chats.chorus ? 0.1 : 0)) : 0;
     // A spike is strong when it is far above the window's average AND big in absolute terms (6 messages in a quiet
     // room is a ratio of 6 but a weak signal; 40 in a busy one at 2× is a real one).
-    const spikePart = 0.6 * ramp(ratio, 1.5, 6) + 0.4 * ramp(peak, 6, 30);
+    const spikePart = Math.max(0.6 * ramp(ratio, 1.5, 6) + 0.4 * ramp(peak, 6, 30), chatsPart);
     // How many different people reacted: one excited viewer is not a moment. Unknown → it follows the spike.
-    const breadthPart = chatters == null ? spikePart : ramp(chatters, 2, 10);
+    const reacted = places ? Math.max(Number(chatters) || 0, Number(chats.people) || 0) : chatters;
+    const breadthPart = reacted == null ? spikePart : ramp(reacted, 2, 10);
     const loud = (sounds || []).filter((s) => s && STRONG_SOUND.test(String(s.label || '')));
     const soundPart = loud.length ? clamp(Math.max(...loud.map((s) => Number(s.confidence) || 0))) : 0;
     const speechPart = ramp(speechWords, 0, 40);
@@ -57,19 +62,20 @@ function score({ spike = {}, chatters = null, sounds = [], speechWords = 0, ai =
     const raise = ai.clip == null ? BARS.noAiRaise : 0;
     const reasons = [];
     if (ai.clip === false) reasons.push('the AI said it is not a moment');
+    if (places) reasons.push(String(chats.words || `${places} chats jumped at once`));
     if (spikePart < 0.3) reasons.push(`a weak chat spike (${peak} messages, ${ratio.toFixed(1)}× the average)`);
     if (chatters != null && chatters < 3) reasons.push(`only ${chatters} people reacted`);
     if (loud.length) reasons.push(`heard: ${loud.map((s) => s.label).slice(0, 3).join(', ')}`);
     const strongSound = loud.some((s) => Number(s.confidence) >= EVIDENCE.soundConfidence);
-    const evidence = (ratio >= EVIDENCE.ratio && peak >= EVIDENCE.peak) || strongSound || Number(speechWords) >= EVIDENCE.words;
-    const bucket = peak <= 0 ? 'A' : peak <= 5 ? 'B' : peak < REACTED.peak || !(chatters >= REACTED.people) ? 'C' : 'D';
+    const evidence = (ratio >= EVIDENCE.ratio && peak >= EVIDENCE.peak) || strongSound || Number(speechWords) >= EVIDENCE.words || places >= 2;
+    const bucket = peak <= 0 ? 'A' : peak <= 5 ? 'B' : peak < REACTED.peak || !(reacted >= REACTED.people) ? 'C' : 'D';
     let verdict;
     if (ai.clip === false) verdict = 'skip';
     else if (!evidence) { verdict = 'skip'; reasons.push('nothing but the AI\'s yes: no real spike, strong sound or speech'); }
     else if (total >= BARS.public + raise && bucket === 'D') verdict = 'public';
     else if (total >= BARS.keep + raise) verdict = 'unlisted';
     else verdict = 'skip';
-    if (verdict === 'unlisted' && total >= BARS.public + raise && bucket !== 'D') reasons.push(chatters == null ? 'kept unlisted: how many people reacted is unknown' : `kept unlisted: ${peak} messages from ${chatters} people is not a crowd yet`);
+    if (verdict === 'unlisted' && total >= BARS.public + raise && bucket !== 'D') reasons.push(reacted == null ? 'kept unlisted: how many people reacted is unknown' : `kept unlisted: ${peak} messages from ${reacted} people is not a crowd yet`);
     return { score: Math.round(total * 1000) / 1000, verdict, parts, reasons, bucket, evidence };
 }
 
