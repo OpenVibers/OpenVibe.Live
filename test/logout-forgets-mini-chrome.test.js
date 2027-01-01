@@ -6,6 +6,8 @@
  *     the next page draws no small player; the tab's other session data stays; a second pass is harmless;
  *   - Live's own sign-out (app.js logout(), which the navbar calls instead of its own sign-out) removes it too, and
  *     stops a small player that is open.
+ * Both also forget chat.js's copies of the rooms ('ovchat:v1:<who>:<room>'): a moderator's copy keeps the lines automod
+ * held back, readable in devtools by whoever uses the browser next. Other kept settings stay.
  * At 390 and 1280 px.
  *   node test/logout-forgets-mini-chrome.test.js
  */
@@ -36,6 +38,14 @@ assert.ok(logoutSrc.startsWith('function logout() {') && logoutSrc.length < 4000
 // A record as mini.js writes it: a public video of OpenVibe.Video, carried here.
 const RECORD = { src: 'https://openvibe.video/f/abc.mp4', page: 'https://openvibe.video/watch?v=abc', title: 'A video', by: 'kim',
     t: 12, rate: 1, volume: 1, muted: false, playing: false, at: Date.now(), pub: true, from: 'openvibe.video', who: 'account:kim' };
+
+// chat.js's copies: a moderator's, with a held line, and a guest's. ov_chat_autotr is a setting that is not chat's history.
+const HELD = 'automod held this line';
+const COPIES = { 'ovchat:v1:u1:global': { at: Date.now(), who: 'ovchat:v1:u1:', kind: 'global', scope: 'global', data: { messages: [{ id: 2, message: HELD, held: { why: 'word' } }] } },
+    'ovchat:v1:u1:s9': { at: Date.now(), who: 'ovchat:v1:u1:', kind: 'stream', scope: 'c7', data: { messages: [{ id: 3, message: HELD, held: { why: 'word' } }] } },
+    'ovchat:v1:anon:global': { at: Date.now(), who: 'ovchat:v1:anon:', kind: 'global', scope: 'global', data: { messages: [{ id: 1, message: 'hi' }] } } };
+const keepCopies = `Object.entries(${JSON.stringify(COPIES)}).forEach(([k, v]) => localStorage.setItem(k, JSON.stringify(v))); localStorage.setItem('ov_chat_autotr', '1');`;
+const chatLeft = `({ copies: Object.keys(localStorage).filter((k) => k.startsWith('ovchat:')), held: Object.values(localStorage).some((v) => String(v).includes(${JSON.stringify(HELD)})), setting: localStorage.getItem('ov_chat_autotr') })`;
 
 const page = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>t</title><body>${body}</body>`;
 
@@ -77,7 +87,7 @@ const page = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewpor
             };
             await gotoReady(tab, base + '/start');
             await tab.evaluate(`sessionStorage.setItem('ov-mini', ${JSON.stringify(JSON.stringify(RECORD))});
-                sessionStorage.setItem('ov-keep', '1'); localStorage.setItem('ov_token', 'x'); true`);
+                sessionStorage.setItem('ov-keep', '1'); localStorage.setItem('ov_token', 'x'); ${keepCopies} true`);
             await passThrough();
             await new Promise((r) => setTimeout(r, 300));   // mini.js resumes on load: give it the time to draw
             // Every sign-out tells this site's other open windows, also one that follows another: the mark is new each time.
@@ -92,6 +102,10 @@ const page = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewpor
             assert.equal(after.hint, 'guest', 'the marker says signed out ' + at);
             assert.equal(after.token, null, 'the token is gone ' + at);
             assert.equal(after.wide, false, 'no sideways scroll ' + at);
+            const chatAfterPass = await tab.evaluate(chatLeft);
+            assert.deepEqual(chatAfterPass.copies, [], "the sign-out page forgets chat's copies of the rooms " + at);
+            assert.equal(chatAfterPass.held, false, 'no held line is left in storage ' + at);
+            assert.equal(chatAfterPass.setting, '1', 'a chat setting stays ' + at);
 
             // 2. Twice: a second pass with nothing to forget is harmless.
             await passThrough();
@@ -115,14 +129,17 @@ const page = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewpor
                 window.OpenVibeMini = { close() { window.__closed++; } };
                 window._setSsoHint = (v) => localStorage.setItem('ov_sso_hint', v);
                 window.onAuthChange = window.toast = window.navigate = () => {}; window.currentPage = 'home'; window.currentUser = { id: 1 };
-                sessionStorage.setItem('ov-mini', ${JSON.stringify(JSON.stringify(RECORD))});
+                sessionStorage.setItem('ov-mini', ${JSON.stringify(JSON.stringify(RECORD))}); ${keepCopies}
                 (0, eval)(${JSON.stringify(logoutSrc)});
                 logout();
                 await Promise.race([window.__posted, new Promise((r) => setTimeout(r, 3000))]);
-                return { mini: sessionStorage.getItem('ov-mini'), closed: window.__closed };
+                return { mini: sessionStorage.getItem('ov-mini'), closed: window.__closed, chat: ${chatLeft} };
             })()`);
             assert.equal(own.mini, null, "Live's own sign-out forgets the video " + at);
             assert.equal(own.closed, 1, "Live's own sign-out stops an open small player " + at);
+            assert.deepEqual(own.chat.copies, [], "Live's own sign-out forgets chat's copies of the rooms " + at);
+            assert.equal(own.chat.held, false, 'no held line is left in storage ' + at);
+            assert.equal(own.chat.setting, '1', 'a chat setting stays ' + at);
 
             // Without the small player loaded (Live today), it still forgets the record.
             const bare = await tab.evaluate(`(async () => {
@@ -132,7 +149,7 @@ const page = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewpor
             assert.equal(bare, null, 'without mini.js loaded it still forgets the record ' + at);
             await tab.close?.();
         }
-        quiet('logout-forgets-mini-chrome: the sign-out page and Live\'s own sign-out forget the small player\'s video at 390 and 1280 px');
+        quiet('logout-forgets-mini-chrome: the sign-out page and Live\'s own sign-out forget the small player\'s video and chat\'s copies at 390 and 1280 px');
     } finally {
         await browser?.close();
         server.close();

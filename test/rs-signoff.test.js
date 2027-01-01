@@ -259,6 +259,28 @@ async function until(what, fn, ms = 15000) {
             await db.clearRobotStreamerEnded(id, await endedAt(id));
         }
 
+        // ── …and the shutdown waits for that write before it closes the database (a slow one, a failed one) ──
+        {
+            reset(); fake.robot.online = false;
+            const s1 = await slot('stop-slow'), id = await rsRow(s1, '53');
+            const s2 = await slot('stop-fail'), bad = await rsRow(s2, '54');
+            const real = db.markRobotStreamerEnded; const done = [];
+            db.markRobotStreamerEnded = async (rowId, at) => {
+                await new Promise((r) => setTimeout(r, 300));
+                if (rowId === bad) throw new Error('no answer');
+                await real(rowId, at); done.push(rowId);
+            };
+            try {
+                relay.sessions.set(78, relay._newSession({ id: 78, user_id: 901 }, await db.getRobotStreamerIntegrationBySlot(901, s1)));
+                relay.sessions.set(79, relay._newSession({ id: 79, user_id: 901 }, await db.getRobotStreamerIntegrationBySlot(901, s2)));
+                assert.equal(relay.stopAll(), 2);
+                await signoff.settled();
+                assert.deepEqual(done, [id], 'settled() came after the slow write, and a failed one did not hold it up');
+                assert.ok((await endedAt(id)) != null, 'the end is on the row before the database closes');
+            } finally { db.markRobotStreamerEnded = real; }
+            await db.clearRobotStreamerEnded(id, await endedAt(id));
+        }
+
         for (const v of [1798768020, 1798768020000, 1798768020000000, '1798768020000000', '2027-01-01T01:47:00.000000Z', '2027-01-01 01:47:00']) {
             const at = signoff.robotState({ last_online: v }, '1').lastOnline;
             assert.equal(at, 1798768020000, `last_online ${v}`);

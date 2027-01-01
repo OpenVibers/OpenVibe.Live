@@ -410,7 +410,9 @@ async function trending(limit = 12, days = 7) {
 }
 
 // The public listing's historical defaults are not permission to send a topic to AI. Only takes still KEPT: one of an
-// episode staff hid is still 'live' and still Everyone, but never sent.
+// episode staff hid is still 'live' and still Everyone, but never sent. Nor a take of a private agent stream
+// (AGENT_OPEN_SQL), whatever its episode and recording say, nor of a stream on no list (db.listedSql: an unlisted slot,
+// or a hidden slot deleted since, whose sessions only kept_unlisted remembers): no AI on those (migration 0078).
 const SLOGAN_SOURCE_LIMIT = 12;
 async function sloganTakeTitles() {
     const since = daysAgo(7);
@@ -431,7 +433,8 @@ async function sloganTakeTitles() {
         GROUP BY r.topic_id, r.recent_streamers, r.recent_takes, r.latest
         HAVING COUNT(DISTINCT (s.stream_id, s.vod_id)) <= @limit AND bool_and(s.status = 'live' AND st.id IS NOT NULL AND d.stream_id IS NULL AND ao.user_id IS NULL
             AND s.vod_id IS NOT NULL AND sh.audience IS NOT DISTINCT FROM 'public'
-            AND v.vod_audience IS NOT DISTINCT FROM 'public' AND ${KEPT('s')})
+            AND v.vod_audience IS NOT DISTINCT FROM 'public' AND ${KEPT('s')} AND ${visibility.AGENT_OPEN_SQL('s.stream_id')}
+            AND ${db.listedSql('st')})
         ORDER BY r.recent_streamers DESC, r.recent_takes DESC, r.latest DESC, r.topic_id LIMIT @limit`, { since, limit: SLOGAN_SOURCE_LIMIT });
 
     const candidates = await read();

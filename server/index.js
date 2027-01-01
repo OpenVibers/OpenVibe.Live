@@ -234,6 +234,8 @@ const stopper = gracefulStop({
         async () => { try { await analyticsStore.close(); } catch (err) { console.error('[Analytics] Shutdown:', err); } },
         async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },   // request telemetry flushes while the database is open
         async () => {
+            // A RobotStreamer passthrough's end, written by its stopAll() above, lands before the database closes.
+            await require('./integrations/rs-signoff').settled();
             await db.close();
             console.log('[Server] Goodbye — keep the vibe alive.');
         },
