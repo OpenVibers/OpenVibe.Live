@@ -26,6 +26,7 @@ function chunkOpensVod(stream, buffer) {
 const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
+const { isPublic } = require('./lookups');
 const { inVodTime, resolveMapping, streamBounds } = require('./vod-time');
 const { captionLang, speechRowLang, trackLang } = require('../ai/caption-lang');
 const { mediaPlanOf, verifiedSourceRevision } = require('./source-revision');
@@ -427,7 +428,7 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
 router.get('/', optionalAuth, async (req, res) => {
     try {
         const out = await media.listVods(await usernameToUserId(req.query), { whole: true });
-        const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(v => !isGhostVod(v)).map(withUserFields))).map((v) => takeViews(v));
+        const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(isPublic).filter(v => !isGhostVod(v)).map(withUserFields))).map((v) => takeViews(v));
         res.json({
             vods,
             total: out?.total ?? vods.length,
