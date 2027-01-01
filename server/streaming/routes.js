@@ -1492,7 +1492,9 @@ router.get('/', optionalAuth, async (req, res) => {
             const rows = await require('../agent-streams/service').listPublic({ liveOnly: true, limit: 24 });
             agents = rows.map(require('../agent-streams/service').cardView);
         } catch { agents = []; }
-        res.json({ streams: enriched, agents });
+        // For an operator (docs/media-plane.md): how many live streams a restart of Live now would cut; null unread.
+        const restartCuts = await require('./restart-cuts').restartCuts().catch(() => null);
+        res.json({ streams: enriched, agents, restart_cuts: restartCuts });
     } catch (err) {
         console.error('[Streams] List error:', err.message);
         res.status(500).json({ error: 'Failed to list streams' });

@@ -1133,6 +1133,7 @@ const readiness = observability.createLiveReadiness({
     // A drill asks no other service anything, Media's health included.
     mediaUrl: drill.enabled ? null : mediaClient.MEDIA_URL,
     networkKey: () => require('./auth/auth').networkKeysLoaded(),
+    restartCuts: require('./streaming/restart-cuts').restartCuts,
     drill: drill.enabled,
 });
 app.get('/api/ready', readiness.handler);

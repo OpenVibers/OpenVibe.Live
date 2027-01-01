@@ -411,6 +411,10 @@ the plane. So the transports stay, and each page takes its own back after its so
   A viewer's transport that has no consumer left (its producer went while Live was away) is closed and answered
   `ok: false`: it would show nothing. A page that wakes while its socket is dead leaves such a transport to this ask
   and sends no watch beside it (`OVWake.wakeAction` `take-back`, 12-30).
+- **The count.** While a player's transport is held, with a consumer on it, that player counts as watching
+  (`heldViewers`): from the new Live's first answer, the channel page, `/api/streams` and the studio say the same number as
+  before the restart, never 0 on the way. A page that joins before it takes its transport back is not counted twice; one
+  that never comes back leaves the count when its transport is let go (`held-released`).
 - **The answer** is `sfu-viewer-resumed` or `sfu-resumed`, `{ ok }`. With `ok: true` nothing is made again: the picture
   never stops, no spinner shows, the player keeps its consumer and is counted once, and the studio keeps its
   producers (viewers stay on them). With `ok: false` (the plane no longer holds it, the key is wrong, no consumer is
@@ -551,6 +555,11 @@ This one restart still cuts, because the in-process worker goes. After it, `/api
   plane and on Live's own worker. Away is `degraded` (HTTP 200), never down: `sfu` stays ok, on Live's worker. Live's
   journal says `media plane attached (release …, worker PID …, N room(s) carried on…)` at each attach and
   `media plane away (…)` once when it goes, not at each try.
+- **`restart_cuts`** in `/api/ready` and `/api/streams`: how many live streams a restart of Live now would cut, one
+  number (`server/streaming/restart-cuts.js`). A stream is carried when its source sends into the attached plane on a
+  transport the next Live takes back (a WHIP ingest, or a browser studio on a plane that says `broadcast`); every other
+  live stream counts (RTMP, JSMPEG, Live's own worker, the switch off or `drain`). `null` when it cannot be read. A
+  deploy can restart Live at once while it is 0.
 - **A look at the plane** that does not take it over: `scripts/media-plane-look.js` (above, Upgrading the plane
   itself). It says the plane's release, protocol and `can`, whether a Live is attached, and what it holds in
   numbers; `--json` for a monitor. A plane with a different protocol from Live's still answers it, so the look tells

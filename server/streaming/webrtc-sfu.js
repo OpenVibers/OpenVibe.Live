@@ -339,6 +339,7 @@ class WebRTCSFU extends EventEmitter {
             for (const [id, entry] of list) if (entry.transportId === transport.id) list.delete(id);
         }
         for (const p of held.producers) this.emit('producer-removed', { roomId, producerId: p.id, kind: p.kind });
+        this.emit('held-released', { roomId, role: transport.appData.broadcast.role });   // a viewer nobody took back leaves the count
         if (this.rooms.get(roomId) === room && !room.transports.size) {
             room.router.close();
             this.rooms.delete(roomId);
@@ -349,6 +350,34 @@ class WebRTCSFU extends EventEmitter {
     _dropHeld() {
         for (const { timer } of (this._held || new Map()).values()) clearTimeout(timer);
         this._held = new Map();
+    }
+
+    /**
+     * The site's players of a room still watching across a restart while their pages come back: a held viewer
+     * transport, not closed, with a consumer on it. Its page takes it back within a second or two, or it is let go.
+     */
+    heldViewers(roomId) {
+        let n = 0;
+        for (const held of (this._held || new Map()).values()) {
+            if (held.roomId !== roomId || held.transport.closed || held.transport.appData.broadcast.role !== 'viewer') continue;
+            for (const e of held.room.consumers.values()) if (e.transportId === held.transport.id) { n++; break; }
+        }
+        return n;
+    }
+
+    /**
+     * Does this stream's source send into the media plane on a transport the next Live takes back (a WHIP ingest, or a
+     * browser studio's tagged send transport)? Then a restart of Live now does not cut it. Off, draining onto Live's
+     * own worker, or anything else (RTMP, JSMPEG, an older plane's studio): it is cut.
+     */
+    carriedThroughRestart(streamId) {
+        const room = mediaPlane.enabled() && this.worker && this.worker.attached ? this.rooms.get(`stream-${streamId}`) : null;
+        if (!room || room.local) return false;
+        for (const { peerId, transportId } of room.producers.values()) {
+            const t = room.transports.get(`${peerId}-${transportId}`);
+            if (t && !t.closed && t.appData && (t.appData.whip || t.appData.broadcast)) return true;
+        }
+        return false;
     }
 
     /**
