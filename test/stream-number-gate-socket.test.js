@@ -9,8 +9,8 @@
 //     it) joins for its streamer and staff only, as its number counts up;
 //   - an agent stream is still decided by its view ticket alone (a ticket holder is neither streamer nor staff);
 //   - the links handed out name the slot: the channel read's stream carries the name the player and the PIP add, and the
-//     page's public playback offer (whose viewer address carries only streamId and role) is not made for a stream that
-//     opens by name only.
+//     page's public playback offer (whose viewer address carries only streamId and role) is not made for an unlisted
+//     slot's stream, named or not: each stream offered joins by that bare address.
 //   node test/stream-number-gate-socket.test.js
 const assert = require('assert');
 const { EventEmitter } = require('events');
@@ -131,7 +131,9 @@ function fakeSocket() {
     const card = (await db.getChannelLiveStreams(ann, { slot: name })).find((s) => Number(s.id) === sid);
     assert.ok(card && card.unlisted && card.managed_stream_slug === name, 'the stream the page gets carries its slot\'s name');
     const offered = (await db.getPublicLocalPlaybackStreamIds([sid, keptSid, openSid, unnamedSid])).map(Number).sort((a, b) => a - b);
-    assert.deepStrictEqual(offered, [openSid, unnamedSid].sort((a, b) => a - b), 'no public offer for a stream that opens by name only');
+    assert.deepStrictEqual(offered, [openSid], 'no public offer for a stream that opens by name only, or to its streamer only');
+    // The offer is anonymous (its address carries streamId and role only): each stream offered joins by that address.
+    for (const id of offered) assert.strictEqual(await join(id), 'joins', `stream ${id} is offered and joins by its bare address`);
 
     quiet('stream-number-gate-socket: the WebRTC picture of a stream by its number asks the same question');
     process.exit(0);

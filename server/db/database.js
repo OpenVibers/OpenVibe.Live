@@ -451,7 +451,7 @@ async function getLiveStreamsByUserId(userId) {
  * Public playback discovery only: positively identify an ordinary, Live-owned session with actual media.
  * No positive cache, agent tickets here, or inheritance from the (different) VOD/clip visibility fields.
  * The offer's viewer address names a stream by its number only (streamId and role): never for one whose number does
- * not open it (streaming/stream-gate.js), a named unlisted slot's or a session kept unlisted after its slot went.
+ * not open it (streaming/stream-gate.js), an unlisted slot's (named or not) or a session kept unlisted after its slot went.
  */
 async function getPublicLocalPlaybackStreamIds(streamIds) {
     if (!streamIds.length) return [];
@@ -467,7 +467,7 @@ async function getPublicLocalPlaybackStreamIds(streamIds) {
           AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'
                AND m.ingest_authority = 'live' AND m.is_nsfw = 0))
           AND NOT COALESCE(s.kept_unlisted, false)
-          AND NOT (COALESCE(m.unlisted, false) AND btrim(COALESCE(m.slug, '')) <> '')
+          AND NOT COALESCE(m.unlisted, false)
           AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
           AND NOT EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id)
     `, streamIds);
