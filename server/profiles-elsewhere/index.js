@@ -205,22 +205,27 @@ function check({ site: name, field, value }) {
 
 /**
  * A title the streamer saved on OpenVibe, to each other site switched on for the slot (the destination's
- * keep_title, off to begin with; on OpenRestream for a person restreaming there: server/openre/destinations.js). by: who set it. Only the slot's owner's own title (theirs, or their Auto title)
+ * keep_title, off to begin with; on OpenRestream for a person restreaming there: server/openre/destinations.js). by: who set it.
+ * With their One title everywhere on (server/openre/one-title.js, `category` goes with it) the title goes to Twitch and
+ * Kick that way, and Keep title rests there: never two writers for one channel. Only the slot's owner's own title (theirs, or their Auto title)
  * goes there: staff who edit someone's slot change it on OpenVibe, never on the streamer's account elsewhere, which
  * the page editor does not let them change either. Each site alone: its result is written on its own row (page_error, null when it
  * took it), and one failing stops no other.
  * → [{ platform, destination_id, error }]
  */
 const titleTurn = new Map();   // slot → the newest keepTitle call: an older one still looking up its link stands down
-async function keepTitle(slot, title, { by } = {}) {
+async function keepTitle(slot, title, { by, category } = {}) {
     const text = String(title || '').trim();
     if (!slot?.id || !slot.user_id || !text || by == null || Number(by) !== Number(slot.user_id)) return [];
     const turn = (titleTurn.get(slot.id) || 0) + 1;
     titleTurn.set(slot.id, turn);
+    const oneTitle = require('../openre/one-title');
+    const rests = await oneTitle.rests(slot.user_id).catch(() => []);
+    if (rests.length) oneTitle.send(slot, { title: text, category }, { by }).catch((err) => console.warn('[OneTitle]', err.message));
     // The person's own store: Live's rows, or what the Restream tab saved for a person on OpenRestream.
     const store = await require('../openre/destinations').forUser(slot.user_id);
     const rows = (await store.forSlot(slot.user_id, slot.id) || [])
-        .filter(d => Number(d.keep_title) === 1 && d.connection_id != null && Object.hasOwn(SITES, d.platform));
+        .filter(d => Number(d.keep_title) === 1 && d.connection_id != null && Object.hasOwn(SITES, d.platform) && !rests.includes(d.platform));
     return Promise.all(rows.map(async (d) => {
         const site = SITES[d.platform];
         let error = null;
