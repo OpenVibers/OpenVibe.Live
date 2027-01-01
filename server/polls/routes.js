@@ -6,7 +6,7 @@
  * start and end one, and passes on a signed-in person's vote as theirs.
  *
  * Off unless LIVE_POLLS=1 with OpenRestream configured (OpenRestream needs OPENRE_POLLS=on): every route answers 404.
- * For each slot off until its streamer switches it on (managed_streams.everybody_plays, migration 0115).
+ * For each slot off until its streamer switches it on (managed_streams.everybody_plays, migration 0116).
  *
  *   GET  /api/polls/stream/:id        whoever may see the stream: { on, poll } — the running poll, or the last one for a
  *                                     minute after its end: { id, question, state, options: [{ n, label, votes }],

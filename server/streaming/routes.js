@@ -2404,7 +2404,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         if (hasOwn(req.body, 'where_from')) fields.where_from = !!cleanBooleanFlag(req.body.where_from);
         // Moments from all chats (migration 0113): clips when several chats jump at once; off to begin with.
         if (hasOwn(req.body, 'chat_moments')) fields.chat_moments = !!cleanBooleanFlag(req.body.chat_moments);
-        // Everybody plays (migration 0115): "Ask everybody" in the live controls; off to begin with.
+        // Everybody plays (migration 0116): "Ask everybody" in the live controls; off to begin with.
         if (hasOwn(req.body, 'everybody_plays')) fields.everybody_plays = !!cleanBooleanFlag(req.body.everybody_plays);
         // An unlisted slot keeps its name, and one with none is named, in the write itself (db.updateManagedStream): a
         // check here would read the slot as it was before a save running beside this one named it.
