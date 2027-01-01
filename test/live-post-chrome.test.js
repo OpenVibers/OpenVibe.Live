@@ -30,7 +30,8 @@ const { BUILTIN_THEMES } = require(path.join(shared, 'builtin-themes.js'));
 const { gotoReady } = require('./helpers/chrome-ready');
 const db = require('../server/db/database');
 const auth = require('../server/auth/auth');
-auth.requireAuth = async (req, res, next) => { req.user = await db.getUserById(901); next(); };
+let signedIn = 901;   // who the browser's token is now: another account when switched in another tab
+auth.requireAuth = async (req, res, next) => { req.user = await db.getUserById(signedIn); next(); };
 const fake = require('./helpers/openre-destinations-fake');
 const client = require('../server/openre/openre-client');
 
@@ -53,6 +54,9 @@ const part = section(workspace, '/* ── One chat everywhere, and your account
     await db.run('DELETE FROM platform_connections WHERE user_id = 901');
     await ore.move(slotId);
     await db.run("UPDATE users SET restream_by = 'openre' WHERE id = 901");
+    // A second account of the same person's browser, also on OpenRestream.
+    await db.run("INSERT INTO users (id, username, display_name, password_hash, role, restream_by) OVERRIDING SYSTEM VALUE VALUES (902, 'other', 'Other', 'x', 'streamer', 'openre')");
+    await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (902, 'network', '92', 'usr_01J0000000000000000000000U')");
 
     let accounts = null;
     let places = null;   // OpenRestream's live-post places; null: OPENRE_LIVE_POST off (404)
@@ -91,14 +95,15 @@ function _wsRenderRestreamConnect() {}
 function _wsShowOverlay(o) { document.body.appendChild(o); }
 function _wsHideOverlay(o) { o.remove(); }
 async function _wsConfirmUnsaved() { return 'discard'; }
-function _wsConfirmAction(message, o) { window.asked = [o.title, message, o.okLabel]; return Promise.resolve(window.answer === true); }
+function _wsConfirmAction(message, o) { window.asked = [o.title, message, o.okLabel]; return Promise.resolve(window.answer).then((a) => a === true); }
 function _glOpenFold(id) { const d = document.getElementById(id); if (d) d.open = true; }
 async function _wsLoadOAuthStatus() { return {}; }
 function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function api(url, opts = {}) {
     if (url === '/restream/places') return null;
-    const r = await fetch('/api' + url, { method: opts.method || 'GET', headers: { 'content-type': 'application/json' }, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const r = await fetch('/api' + url, { method: opts.method || 'GET', headers: { 'content-type': 'application/json', ...(opts.headers || {}) }, body: opts.body ? JSON.stringify(opts.body) : undefined });
     const data = await r.json().catch(() => ({}));
+    if (window.holdPut && opts.method === 'PUT') { const held = window.holdPut; window.holdPut = null; window.putAnswered(); await held; }
     if (!r.ok) throw { status: r.status, message: data.error || 'Request failed', data };
     return data;
 }`;
@@ -254,6 +259,30 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await windo
             await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-ask-nostr")'), true, 'gone: it can be connected again'));
             assert.deepEqual(await p.evaluate('[window.toasts.pop(), document.activeElement === document.querySelector("#gl-post > summary")]'),
                 [['Nostr is disconnected. Also remove OpenVibe from your Nostr signer.', 'success'], true]);
+
+            // Pressed as this account, Yes pressed once signed in as another (accounts switched in another tab): that
+            // account keeps its Mastodon, and OpenRestream is not asked.
+            sent.length = 0;
+            await p.evaluate('window.asked = null; window.answer = new Promise((r) => { window.sayYes = r; }); document.querySelector("[data-place=mastodon] .gl-one-off").click()');
+            await h.eventually(async () => assert.equal((await p.evaluate('window.asked'))[0], 'Disconnect Mastodon?'));
+            signedIn = 902;
+            await p.evaluate('window.sayYes(true)');
+            await h.eventually(async () => assert.deepEqual(await p.evaluate('window.toasts.pop()'), ['You changed accounts since pressing Disconnect: nothing was changed.', 'error']));
+            signedIn = 901;
+            assert.deepEqual(sent, [], 'nothing disconnected on the other account');
+            assert.deepEqual(await p.evaluate('[!!document.getElementById("gl-post-mastodon"), document.querySelector("[data-place=mastodon] .gl-one-off").disabled]'), [true, false]);
+
+            // A switch saved just before Disconnect, whose answer comes after it: the place stays disconnected on screen.
+            await p.evaluate('window.holdPut = new Promise((r) => { window.letPut = r; }); window.putIn = new Promise((r) => { window.putAnswered = r; }); document.getElementById("gl-post-mastodon").click()');
+            await p.evaluate('window.putIn');
+            assert.deepEqual(sent.pop(), { method: 'PUT', path: '/api/v1/live-post/mastodon', body: { on: true } });
+            await p.evaluate('window.answer = true; document.querySelector("[data-place=mastodon] .gl-one-off").click()');
+            await h.eventually(async () => assert.deepEqual(sent.pop(), { method: 'DELETE', path: '/api/v1/live-post/mastodon', body: undefined }));
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-ask-mastodon")'), true, 'gone'));
+            await p.evaluate('window.letPut(); new Promise((r) => setTimeout(r))');   // the held answer, and what it draws
+            assert.deepEqual(await p.evaluate('[!!document.getElementById("gl-post-ask-mastodon"), !!document.getElementById("gl-post-mastodon")]'), [true, false],
+                'the older answer draws nothing: still disconnected');
+            assert.match(await p.evaluate('document.querySelector("#gl-post > summary").innerText'), /Off/);
 
             // Live here: Connect opens a new tab, so the stream goes on.
             await p.evaluate('broadcastState.streams.set(1, {}); document.getElementById("gl-post-ask-bluesky").value = "alex.bsky.social"; document.querySelector("[data-place=bluesky] .gl-one-go").click()');

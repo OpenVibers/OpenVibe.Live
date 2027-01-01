@@ -5977,12 +5977,13 @@ function _glOneAccounts(accounts) {
 
 /** One question first, saying what stops; then OpenRestream forgets the account, and the part shows what it has now. */
 async function _glOneDisconnect(a, button) {
+    const by = _glOneBy();   // the account that pressed it, before the question
     const stops = `Your places on ${a.name} stop getting their key from it, and ${['twitch', 'kick'].includes(a.platform) ? 'your chat, title and bans no longer reach it'
         : 'your chat no longer reaches it'}. You can connect it again later.`;
     if (!await _glOneAsk(`Disconnect ${a.name}?`, stops)) return;
     button.disabled = true;
     try {
-        const r = await api(`/restream/accounts/${a.platform}`, { method: 'DELETE' });
+        const r = await api(`/restream/accounts/${a.platform}`, { method: 'DELETE', headers: by });
         _glOneSeq++;   // a read still under way may have been answered before this change
         _glOne.accounts = r && Array.isArray(r.accounts) ? r.accounts
             : (_glOne.accounts || []).map((x) => (x.platform === a.platform ? { ...x, state: 'not_connected', login: null, can: [] } : x));
@@ -5993,6 +5994,12 @@ async function _glOneDisconnect(a, button) {
         return;
     }
     _glOneRedraw();
+}
+
+/** Disconnect names the account that pressed it: switched to another one meanwhile (in another tab), the server refuses,
+ *  and that account keeps its connection. */
+function _glOneBy() {
+    return typeof currentUser !== 'undefined' && currentUser && currentUser.id != null ? { 'X-OV-Expected-Account': String(currentUser.id) } : {};
 }
 
 function _glOneAsk(title, message) {
@@ -6203,10 +6210,12 @@ async function _glPostSave(place, body, input) {
 
 /** One question first, saying what stops; then OpenRestream forgets the place and signs out there. */
 async function _glPostDisconnect(p, button) {
+    const by = _glOneBy();
     if (!await _glOneAsk(`Disconnect ${p.name}?`, `Nothing more is posted to ${p.name} when you go live, and OpenVibe signs out there. You can connect it again later.`)) return;
     button.disabled = true;
     try {
-        const r = await api(`/restream/live-post/${p.place}`, { method: 'DELETE' });
+        const r = await api(`/restream/live-post/${p.place}`, { method: 'DELETE', headers: by });
+        _glPostSeq++;   // a switch, words or end saved before it whose answer comes later draws nothing: the place is gone
         _glPostTake(r && r.saved && !r.live_post ? _glPostKept(p.place, { state: 'not_connected', on: false, handle: null, last: null }) : r);
         toast(p.place === 'nostr' ? 'Nostr is disconnected. Also remove OpenVibe from your Nostr signer.' : `${p.name} is disconnected.`, 'success');
         const box = document.getElementById('gl-post');

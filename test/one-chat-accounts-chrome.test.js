@@ -30,7 +30,8 @@ const { BUILTIN_THEMES } = require(path.join(shared, 'builtin-themes.js'));
 const { gotoReady } = require('./helpers/chrome-ready');
 const db = require('../server/db/database');
 const auth = require('../server/auth/auth');
-auth.requireAuth = async (req, res, next) => { req.user = await db.getUserById(901); next(); };
+let signedIn = 901;   // who the browser's token is now: another account when switched in another tab
+auth.requireAuth = async (req, res, next) => { req.user = await db.getUserById(signedIn); next(); };
 const fake = require('./helpers/openre-destinations-fake');
 const client = require('../server/openre/openre-client');
 
@@ -55,6 +56,9 @@ const keepRows = section(chatJs, '<label class="csp-row" data-keep-mine', '<p cl
     await db.run("DELETE FROM platform_connections WHERE user_id = 901");   // this picture: nothing Live connected
     await ore.move(slotId);
     await db.run("UPDATE users SET restream_by = 'openre' WHERE id = 901");
+    // A second account of the same person's browser, also on OpenRestream.
+    await db.run("INSERT INTO users (id, username, display_name, password_hash, role, restream_by) OVERRIDING SYSTEM VALUE VALUES (902, 'other', 'Other', 'x', 'streamer', 'openre')");
+    await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (902, 'network', '92', 'usr_01J0000000000000000000000U')");
 
     // OpenRestream's accounts (OPENRE_ACCOUNTS) and Chat's one-chat (CHAT_OPENRE_OUT), each switched by the test.
     let accounts = null;
@@ -98,13 +102,13 @@ window.toasts = [];
 function toast(m, t) { window.toasts.push([m, t]); }
 function _glSyncRestreams() {}
 function _wsConnectPlatform() {}
-function _wsConfirmAction(message, o) { window.asked = [o.title, message, o.okLabel]; return Promise.resolve(window.answer === true); }
+function _wsConfirmAction(message, o) { window.asked = [o.title, message, o.okLabel]; return Promise.resolve(window.answer).then((a) => a === true); }
 function _glOpenFold(id) { const d = document.getElementById(id); if (d) d.open = true; }
 async function _wsLoadOAuthStatus() { return {}; }
 function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function api(url, opts = {}) {
     if (url === '/restream/places') return null;   // Billing's offer: not part of this picture
-    const r = await fetch('/api' + url, { method: opts.method || 'GET', headers: { 'content-type': 'application/json' }, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const r = await fetch('/api' + url, { method: opts.method || 'GET', headers: { 'content-type': 'application/json', ...(opts.headers || {}) }, body: opts.body ? JSON.stringify(opts.body) : undefined });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw { status: r.status, message: data.error || 'Request failed', data };
     return data;
@@ -355,6 +359,17 @@ window.drawn = _keepMineRow(document.querySelector('.chat-settings-panel')).then
             assert.match(words, /Your places on Twitch stop getting their key from it, and your chat, title and bans no longer reach it\./);
             await p.evaluate('new Promise((r) => setTimeout(r, 50))');
             assert.deepEqual(deleted, [], 'No: nothing asked of OpenRestream');
+            // Yes, pressed once signed in as another account (switched in another tab while the question was open): that
+            // account keeps its Twitch, and OpenRestream is not asked.
+            await p.evaluate('window.asked = null; window.answer = new Promise((r) => { window.sayYes = r; }); document.querySelector(".gl-one-off").click()');
+            await h.eventually(async () => assert.equal((await p.evaluate('window.asked'))[0], 'Disconnect Twitch?'));
+            signedIn = 902;
+            await p.evaluate('window.sayYes(true)');
+            await h.eventually(async () => assert.deepEqual(await p.evaluate('window.toasts.pop()'), ['You changed accounts since pressing Disconnect: nothing was changed.', 'error']));
+            signedIn = 901;
+            assert.deepEqual(deleted, [], 'nothing disconnected on the other account');
+            assert.deepEqual(await p.evaluate('[document.querySelector(\'.gl-one-acct[data-platform="twitch"] .gl-one-acct-state\').textContent.startsWith("Connected"), document.querySelector(".gl-one-off").disabled]'),
+                [true, false], 'still connected here, and it can be pressed again');
             await p.evaluate('window.answer = true; document.querySelector(".gl-one-off").focus()');
             for (const type of ['keyDown', 'keyUp']) await p.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}) });
             await h.eventually(async () => assert.deepEqual(deleted, ['twitch']));

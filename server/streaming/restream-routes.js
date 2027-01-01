@@ -830,10 +830,22 @@ router.get('/accounts', requireAuth, async (req, res) => {
     }
 });
 
+// Disconnect names the account that pressed it (X-OV-Expected-Account, the Go live panel): a request that now signs in as
+// another one (accounts switched in another tab while the question was open) is refused before OpenRestream is asked, so
+// that account keeps its connection. A caller that does not send the header is unchanged.
+function otherAccount(req, res) {
+    const expected = req.get('X-OV-Expected-Account');
+    if (expected === undefined || String(req.user.id) === expected) return false;
+    res.set('Cache-Control', 'private, no-store').status(409)
+        .json({ error: 'You changed accounts since pressing Disconnect: nothing was changed.', code: 'account_changed' });
+    return true;
+}
+
 // DELETE /accounts/:platform — Disconnect: OpenRestream forgets that account (accounts.js disconnect); { accounts, removed }.
 router.delete('/accounts/:platform', requireAuth, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     if (req.authSource === 'api_token') return res.status(403).json({ error: 'Disconnect it on the Go live page.' });
+    if (otherAccount(req, res)) return undefined;
     try {
         res.json(await require('../openre/accounts').disconnect(req.user.id, req.params.platform));
     } catch (err) {
@@ -897,7 +909,8 @@ router.get('/live-post', requireAuth, async (req, res) => {
 });
 router.post('/live-post/nostr', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.nostr(req.user.id, req.body && req.body.bunker)));
 router.put('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.set(req.user.id, req.params.place, req.body || {})));
-router.delete('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.remove(req.user.id, req.params.place)));
+router.delete('/live-post/:place', requireAuth, (req, res) => (req.authSource !== 'api_token' && otherAccount(req, res) ? undefined
+    : livePostAnswer(req, res, (lp) => lp.remove(req.user.id, req.params.place))));
 
 // ── GET /oauth/:platform/start — begin authorization (opened in a popup)
 router.get('/oauth/:platform/start', requireAuth, async (req, res) => {

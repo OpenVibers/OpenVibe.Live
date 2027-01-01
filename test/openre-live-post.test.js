@@ -169,6 +169,9 @@ let server;
     assert.deepStrictEqual([r.status, asked.length], [404, 0], 'no such place: OpenRestream is not asked');
     r = await call('DELETE', '/live-post/mastodon', null, { 'x-test-token': '1' });
     assert.deepStrictEqual([r.status, asked.length], [403, 0], 'an API token disconnects nothing');
+    asked.length = 0;
+    r = await call('DELETE', '/live-post/mastodon', null, { 'x-ov-expected-account': String(userId + 1) });
+    assert.deepStrictEqual([r.status, r.body.code, asked.length], [409, 'account_changed', 0], 'pressed as another account: nothing disconnected');
 
     // ── An API token: nothing to read, nothing to change ──────────────────────────────────────────
     asked.length = 0;

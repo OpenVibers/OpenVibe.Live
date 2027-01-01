@@ -188,7 +188,9 @@ the accounts, One chat everywhere, One title everywhere and Ban once ("Post when
   asked twice. While this browser is live, the link opens a new tab so the stream goes on.
   **Disconnect** asks one question first, saying what stops, then `DELETE /api/restream/accounts/:platform`
   (OpenRestream's `DELETE /api/v1/accounts/:platform`, in the person's name) answers `{ accounts, removed }`.
-  A connection only Live has is not offered a Disconnect here.
+  A connection only Live has is not offered a Disconnect here. Both Disconnects (this one and the live-post places')
+  name the account that pressed them (`X-OV-Expected-Account`): signed in as another account by the time Yes is
+  pressed (switched in another tab), they answer 409 `account_changed` and OpenRestream is not asked.
 - **One title everywhere** (`GET/PUT /api/restream/one-title`, `server/openre/one-title.js`) sits beside the
   accounts while OpenRestream has it on (`OPENRE_CHANNEL_INFO` and `OPENRE_ACCOUNTS` there: its
   `GET /api/v1/categories` answers 404 while off). Each streamer switches it on (`users.one_title`, off to begin

@@ -123,6 +123,15 @@ let server;
         assert.strictEqual(r.status, status, `${platform} ${JSON.stringify(headers)}`);
     }
     assert.deepStrictEqual(asked, [], 'no such platform, or an API token: OpenRestream is not asked');
+    // Pressed as one account, sent as another (accounts switched in another tab while the question was open): the
+    // account signed in now keeps its connection, and OpenRestream is not asked.
+    there = { accounts: [] };
+    r = await del('kick', { 'x-ov-expected-account': String(userId + 1) });
+    assert.deepStrictEqual([r.status, r.body.code, asked], [409, 'account_changed', []], 'another account: nothing disconnected');
+    assert.match(r.body.error, /nothing was changed/);
+    r = await del('kick', { 'x-ov-expected-account': String(userId) });
+    assert.deepStrictEqual([r.status, asked.map((a) => a.method)], [200, ['DELETE', 'GET']], 'the same account: disconnected');
+    asked.length = 0;
 
     // ── An API token, and OpenRestream not set up here: nothing, and OpenRestream is not asked ───────
     const n = asked.length;
