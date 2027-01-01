@@ -136,7 +136,7 @@ async function begin(id, run) {
     // Held for the same slot and kind: this announce goes on in it. Another slot or kind is another stream: it ends.
     for (const h of [...holds.values()]) {
         if (Number(h.userId) !== Number(stream.user_id)) continue;
-        if (Number(h.slotId) !== Number(stream.managed_stream_id) || h.protocol !== stream.protocol) await endHeld(h, 'source_changed');
+        if (Number(h.slotId) !== Number(stream.managed_stream_id) || h.protocol !== stream.protocol) await endHeldQuietly(h, 'source_changed');
     }
     if (stream.protocol !== 'webrtc' && !SOURCES[stream.protocol]) return null;
     if (refused.has(id)) return null;
@@ -247,7 +247,7 @@ function fed(feed, what) {
     for (const h of [...holds.values()]) {
         if (Number(h.userId) !== Number(feed.userId) || Number(h.slotId) !== Number(feed.slotId)) continue;
         if (h.sessionId === feed.sessionId) { forgetHeld(h); console.log(`[OpenRe.Stream] held session ${h.sessionId} goes on with stream ${feed.streamId}`); }
-        else endHeld(h, 'source_changed').catch(() => {});   // a new session there: the old one is over
+        else endHeldQuietly(h, 'source_changed');   // a new session there: the old one is over
     }
     runPending(feed.streamId);
     return 'fed';
@@ -262,7 +262,7 @@ async function announceSource(feed) {
         r = await client.announceFeed(body, { subject: feed.subject });
     }
     feed.sessionId = (r.feed && r.feed.session_id) || null;
-    if (!current(feed)) { await endThere(feed, feed.sessionId, 'stream_ended'); return 'busy'; }
+    if (!current(feed)) { const sid = feed.sessionId; feed.sessionId = null; await settleLate(feed, sid); return 'busy'; }
     if (!feed.sessionId) throw new Error('OpenRe.Stream gave no session');
     feed.announcedUrl = feed.source.url;
     return fed(feed, `${feed.source.kind} from Live`);
@@ -273,15 +273,21 @@ async function stop(streamId, reason = 'stream_ended') {
     refused.delete(Number(streamId));
     pending.delete(Number(streamId));
     const h = holds.get(Number(streamId));
-    if (h) await endHeld(h, reason);
     const feed = feeds.get(Number(streamId));
-    if (!feed) return !!h;
-    feeds.delete(feed.streamId);
+    if (feed) feeds.delete(feed.streamId);
+    let failed = null;
+    if (h) {
+        // A feed still waiting for its answer may be answered with this same session: that answer ends nothing again.
+        if (feed) feed.endedThere = h.sessionId;
+        try { await endHeld(h, reason); } catch (err) { failed = err; if (feed) feed.endedThere = null; }
+    }
+    if (!feed) { if (failed) throw failed; return !!h; }
     if (feed.timer) clearTimeout(feed.timer);
     closeConsumers(feed);
     const sid = feed.sessionId;
     feed.sessionId = null;
     await endThere(feed, sid, reason);
+    if (failed) throw failed;   // the held one is still held: End now tries again
     return true;
 }
 
@@ -293,27 +299,76 @@ function forgetHeld(h) {
     clearTimeout(h.timer);
     return true;
 }
+/**
+ * Ends a held session there; it is forgotten only once OpenRestream said so (or has it no more: 404, 409 already
+ * ended), and only if it is still this hold. A failure is thrown and the hold stays, so End now can be pressed again.
+ */
 async function endHeld(h, reason = 'stream_ended') {
-    if (!forgetHeld(h)) return false;
+    if (holds.get(h.streamId) !== h) return false;
     console.log(`[OpenRe.Stream] held session ${h.sessionId} of stream ${h.streamId} ends (${reason})`);
-    await endThere(h, h.sessionId, reason);
+    try { await client.endSession(h.sessionId, { subject: h.subject, reason }); } catch (err) {
+        if (err.status !== 404 && err.status !== 409) {
+            console.warn(`[OpenRe.Stream] held session ${h.sessionId} of stream ${h.streamId}: ending it failed: ${err.message}`);
+            throw err;
+        }
+    }
+    forgetHeld(h);
     return true;
 }
+const endHeldQuietly = (h, reason) => endHeld(h, reason).catch(() => false);   // kept held: End now ends it later
 
-/** The source of a fed stream was lost, not ended: an RTMP feed is let go without an end (held there), any other stops. */
-async function release(streamId) {
-    const id = Number(streamId);
-    const feed = feeds.get(id);
-    if (!holdOn() || !feed || feed.state !== 'fed' || !feed.sessionId || !feed.source || feed.source.kind !== 'flv') return await stop(id);
-    for (const run of looking.get(id) || []) run.cancelled = true;
-    pending.delete(id);
-    feeds.delete(id);
-    if (feed.timer) clearTimeout(feed.timer);
-    const h = { streamId: id, userId: feed.userId, slotId: feed.slotId, subject: feed.subject, sessionId: feed.sessionId, protocol: feed.protocol, at: Date.now(), timer: null };
+/** A fed RTMP feed whose encoder was lost: its session stays there, on the card, held by Live until a come-back or an end. */
+function hold(feed, sessionId) {
+    const id = feed.streamId;
+    const h = { streamId: id, userId: feed.userId, slotId: feed.slotId, subject: feed.subject, sessionId, protocol: feed.protocol, at: Date.now(), timer: null };
+    const old = holds.get(id);
+    if (old) forgetHeld(old);
     // OpenRestream ends it by itself after the person's minutes (60 at most); Live forgets it a minute after that.
     h.timer = setTimeout(() => forgetHeld(h), settings.heldMs);
     if (h.timer.unref) h.timer.unref();
     holds.set(id, h);
+    return h;
+}
+
+/**
+ * The answer to an announce that came after its feed was let go (current() false). A newer feed of the same slot and
+ * kind owns that session now (OpenRestream has one per slot): it is left alone. A feed lost meanwhile (release) keeps
+ * the session held, as a loss after the answer would; one whose stop ended that session already ends nothing again;
+ * any other is ended, as before.
+ */
+async function settleLate(feed, sessionId) {
+    if (!sessionId) return;
+    const newer = [...feeds.values()].some((f) => Number(f.userId) === Number(feed.userId) && Number(f.slotId) === Number(feed.slotId) && f.protocol === feed.protocol);
+    if (newer) return;
+    if (feed.lost && holdOn()) {
+        const h = heldOf(feed.userId, feed.slotId);
+        if (h && h.sessionId === sessionId) return;
+        if (h) await endHeldQuietly(h, 'source_changed');
+        hold(feed, sessionId);
+        console.log(`[OpenRe.Stream] stream ${feed.streamId} was lost before its answer came: session ${sessionId} is held there`);
+        return;
+    }
+    if (feed.endedThere === sessionId) return;
+    await endThere(feed, sessionId, 'stream_ended');
+}
+
+/**
+ * The source of a stream was lost, not ended: an RTMP feed is let go without an end (held there), any other stops. A
+ * session held already stays held on a loss again, also while a come-back's announce still waits for its answer (that
+ * feed is let go and its answer settled by settleLate, not ended).
+ */
+async function release(streamId) {
+    const id = Number(streamId);
+    const feed = feeds.get(id);
+    const flv = !!feed && !!feed.source && feed.source.kind === 'flv';
+    if (!holdOn() || (feed && !flv) || (!feed && !holds.has(id))) return await stop(id);
+    for (const run of looking.get(id) || []) run.cancelled = true;
+    pending.delete(id);
+    if (!feed) return true;
+    feeds.delete(id);
+    if (feed.timer) clearTimeout(feed.timer);
+    if (feed.state !== 'fed' || !feed.sessionId) { feed.lost = true; return true; }
+    const h = hold(feed, feed.sessionId);
     console.log(`[OpenRe.Stream] stream ${id} lost its source: session ${h.sessionId} is held there, not ended`);
     return true;
 }

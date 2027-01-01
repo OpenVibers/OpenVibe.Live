@@ -90,7 +90,22 @@ let server;
         return { status: 201, feed: { session_id: s.id, source: kind } };
     };
     client.endSession = async (id, { reason }) => { ended.push([id, reason]); const s = sessions.find((x) => x.id === id); if (s) s.state = 'ended'; };
-    client.getSession = async (id) => { const s = sessions.find((x) => x.id === id); return s ? { id: s.id, state: s.state, media_info: { source_lost_at: new Date().toISOString() } } : null; };
+    let lostAtOnce = null;   // one read of the session says OBS was lost at this time
+    client.getSession = async (id) => {
+        const s = sessions.find((x) => x.id === id);
+        const at = lostAtOnce || new Date().toISOString();
+        lostAtOnce = null;
+        return s ? { id: s.id, state: s.state, media_info: { source_lost_at: at } } : null;
+    };
+    // A gate holds the next answer of a call (computed already, not yet landed) until the test opens it.
+    const gated = () => { let open; const g = { waiting: false, p: null }; g.p = new Promise((r) => { open = r; }); g.open = open; return g; };
+    const gatedCall = (name, pick) => {
+        const real = client[name];
+        client[name] = async (...a) => { const r = await real(...a); const g = pick(); if (g) { g.waiting = true; await g.p; } return r; };
+    };
+    let announceGate = null, readGate = null;
+    gatedCall('announceFeed', () => { const g = announceGate; announceGate = null; return g; });
+    gatedCall('getSession', () => { const g = readGate; readGate = null; return g; });
     let holdMinutes = 5;
     const slotDef = client.streamForSlot;
     client.streamForSlot = async (id) => { const d = await slotDef(id); return d && { ...d, hold: { minutes: holdMinutes } }; };
@@ -102,7 +117,8 @@ let server;
     rtmp.resumeGrace = createResumeGrace({ graceMs: 90000, onExpire: (info) => rtmp._onResumeExpired(info),
         setTimer: (fn) => { graceTimers.set(++t, fn); return t; }, clearTimer: (id) => graceTimers.delete(id) });
     rtmp.start();
-    rtmp.on('publish', ({ streamId, userId: uid, streamKey }) => { manager.autoStartForStream(streamId, uid, { protocol: 'rtmp', streamKey }).catch(() => {}); });
+    let lastStart = Promise.resolve();   // the latest publish's start, to await its late answer
+    rtmp.on('publish', ({ streamId, userId: uid, streamKey }) => { lastStart = manager.autoStartForStream(streamId, uid, { protocol: 'rtmp', streamKey }).catch(() => {}); });
     rtmp.on('unpublish', ({ streamId, lost }) => manager.stopAllForStream(streamId, { lost }));
     await waitFor(() => rtmp.hasIngestListener(), 'the RTMP listener');
 
@@ -158,14 +174,26 @@ let server;
     assert.deepStrictEqual([unread.held, unread.minutes_left], [true, null], 'minutes unread there: still held, no number made up');
     const other = await fetch(`http://127.0.0.1:${server.address().port}/api/restream/hold?managed_stream_id=${slotId}`, { headers: { 'x-test-user': '1' } });
     assert.strictEqual(other.status === 401 || !(await other.json()).held, true, 'nobody else sees it');
+    // Lost five minutes and a moment ago, with the person's five: the card is over there, no "1 more minute".
+    lostAtOnce = new Date(Date.now() - 5 * 60000 - 1).toISOString();
+    assert.strictEqual((await holdLine()).held, false, 'minutes over: no line');
     console.info('  ✓ OBS killed without a goodbye: the session is held there, not ended; the tab says for how long');
 
     // ── Back within Live's grace (20 s in the owner's test): the same Live stream, the same session ─────
+    // resume-during-read: OBS comes back while the tab's read of OpenRestream is on its way: that read says not held.
+    readGate = gated();
+    const rg = readGate;
+    const reading = holdLine();
+    await waitFor(() => rg.waiting, 'the tab\'s read at OpenRestream');
     const b = await obs();
+    rg.open();
+    assert.strictEqual((await reading).held, false, 'back during the read: no stale held line');
     assert.deepStrictEqual([b.streamId, b.session, ended], [a.streamId, 'ses_1', []], 'the same stream goes on everywhere');
     assert.strictEqual(feed.heldOf(userId, slotId), null, 'no longer held');
     assert.strictEqual((await holdLine()).held, false);
-    console.info('  ✓ back within the grace: the same Live stream and the same session there');
+    const late = await api('POST', '/restream/hold/end', { managed_stream_id: slotId });
+    assert.deepStrictEqual([late.status, late.body.ended, ended], [200, false, []], 'End now from a stale line ends nothing and says so');
+    console.info('  ✓ back within the grace: the same Live stream and the same session there; a read or End now from before says not held');
 
     // ── Back after Live's grace: a new Live stream, the same session there ─────────────
     await kill(b.c);
@@ -205,8 +233,14 @@ let server;
     // ── End now in the tab; Stop on a place; the studio (another kind) ──────────────────
     const f = await obs();
     await kill(f.c);
+    // end-retry: OpenRestream not reached: an error, and the hold stays for the next press.
+    const endReal = client.endSession;
+    client.endSession = async () => { client.endSession = endReal; throw Object.assign(new Error('unavailable'), { status: 503 }); };
+    const refusedEnd = await api('POST', '/restream/hold/end', { managed_stream_id: slotId });
+    assert.deepStrictEqual([refusedEnd.status, ended.length, (feed.heldOf(userId, slotId) || {}).sessionId], [502, 3, f.session], 'not ended there: 502, still held');
+    assert.strictEqual((await holdLine()).held, true, 'the line stays, End now can be pressed again');
     const now = await api('POST', '/restream/hold/end', { managed_stream_id: slotId });
-    assert.deepStrictEqual([now.status, now.body.ended, ended[3]], [200, true, [f.session, 'stream_ended']]);
+    assert.deepStrictEqual([now.status, now.body.ended, ended[3], ended.length], [200, true, [f.session, 'stream_ended'], 4], 'the retry ends it, once');
     assert.strictEqual((await holdLine()).held, false);
     const g = await obs();
     await kill(g.c);
@@ -233,11 +267,39 @@ let server;
     assert.strictEqual(feed.heldOf(userId, slotId), null, 'and forgets it');
     console.info('  ✓ not back: it ends there by itself and the line goes');
 
+    // ── second-loss: OBS back within the grace and lost again before OpenRestream's answer lands ──────
+    const k = await obs();
+    await kill(k.c);
+    const n0 = ended.length;
+    const backAndLost = async (leave) => {
+        announceGate = gated();
+        const g = announceGate;
+        const c2 = new NodeRtmpClient(`rtmp://127.0.0.1:${port}/live/${KEY}`);
+        c2.on('error', () => {});
+        c2.startPush();
+        await waitFor(() => g.waiting, 'the come-back\'s announce on its way');
+        await leave(c2);
+        g.open();
+        await lastStart;
+    };
+    await backAndLost((c2) => kill(c2));
+    assert.deepStrictEqual([ended.length, (feed.heldOf(userId, slotId) || {}).sessionId, feed.sessionOf(k.streamId)], [n0, k.session, null],
+        'lost again before the answer: still held, nothing ended, then or when the answer lands');
+    const k2 = await obs();   // the answer first: fed, then a loss holds it
+    assert.deepStrictEqual([k2.streamId, k2.session, feed.heldOf(userId, slotId)], [k.streamId, k.session, null]);
+    await kill(k2.c);
+    assert.deepStrictEqual([ended.length, (feed.heldOf(userId, slotId) || {}).sessionId], [n0, k.session], 'answer first, then lost: held');
+    await backAndLost(async (c2) => { c2.stop(); await waitFor(() => ended.length > n0, 'the end there'); });
+    assert.deepStrictEqual([ended.slice(n0), feed.heldOf(userId, slotId)], [[[k.session, 'stream_ended']], null], 'a goodbye before the answer ends it, once');
+    await graceOver(k.streamId);
+    console.info('  ✓ lost again before the come-back\'s answer: still held, nothing ended; a goodbye then ends it once');
+
     // ── A Live restart is a loss; with the switch off a loss ends it, as before ─────────
     const j = await obs();
+    const n1 = ended.length;
     rtmp.stop();
     await waitFor(() => feed.heldOf(userId, slotId), 'held over a Live restart');
-    assert.strictEqual(ended.length, 6, 'not ended');
+    assert.strictEqual(ended.length, n1, 'not ended');
     await feed.endHeldFor(userId, slotId);
     delete process.env.LIVE_OPENRE_HOLD;
     feed._feeds.set(j.streamId, { streamId: j.streamId, userId, slotId, subject: fake.SUBJECT, state: 'fed', sessionId: 'ses_x', transports: [], source: { kind: 'flv' } });

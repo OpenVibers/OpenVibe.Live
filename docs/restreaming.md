@@ -163,14 +163,21 @@ stream everywhere. OpenRestream holds a session whose source was lost (its `OPEN
 - Live's own stream does exactly what it did: it waits 90 s for the same key (`resume-grace.js`) and then ends, with its
   page, notices, recording and points as before.
 - **A come-back** announces the same slot and kind again. Within Live's 90 s it is the same Live stream; after them it
-  is a new one, and OpenRestream goes on in the held session (201 `resumed`), so no platform reconnects.
+  is a new one, and OpenRestream goes on in the held session (201 `resumed`), so no platform reconnects. OBS lost again
+  before OpenRestream's answer to that announce lands is a loss too: the session stays held, and the late answer
+  (`live-feed.js settleLate`) ends nothing; a goodbye then ends it once.
+- **An end that does not reach OpenRestream** (5xx, timeout) keeps the session held: End now answers 502 and can be
+  pressed again; a held session is forgotten only once OpenRestream confirmed the end (or has it no more: 404, 409).
 - **Nobody comes back:** OpenRestream ends the session by itself after the person's minutes.
 
 While a session is held, the Restream tab has one line above the places (`public/js/restream-hold.js`):
 "Your places show 'Back in a moment' for up to 4 more minutes", with **End now**, which ends it on every place.
 `GET /api/restream/hold?managed_stream_id=N` answers `{ held, minutes_left, since }` (`minutes_left` null when the
-person's minutes could not be read there); `POST /api/restream/hold/end { managed_stream_id }` ends it. Only the
-person's own slot is found.
+person's minutes could not be read there; `held: false` when OBS came back while OpenRestream was read, or the minutes
+are over); `POST /api/restream/hold/end { managed_stream_id }` ends it (`ended: false` when nothing was held any more:
+the tab then says so, not "Ended"; 502 when OpenRestream was not reached). Only the person's own slot is found. The tab
+asks again every 30 s while the Restreams fold is open and the page in view, held or not, and at once when the fold is
+opened, so a loss after the panel was opened gets its line without a reload.
 
 So far only OBS (RTMP) streams are held; the studio, phones, WHIP and JSMPEG end their session on a loss as before. The
 minutes and the card's two colours are set on OpenRestream's stream page for now.
@@ -308,8 +315,10 @@ never a real site).
 
 - `test/openre-hold-rtmp.test.js`: the real RTMP server and a real RTMP publisher: killed without a goodbye (held, not
   ended), back within the grace and after it (a new Live stream, the same session), a goodbye, End pressed while OBS
-  is away, End now, Stop on a place, the studio after OBS, not back, a Live restart and the switch off.
-- `test/restream-hold-chrome.test.js`: the held line and End now at 390 and 1280, dark and light.
+  is away, End now (and its retry after a 503), Stop on a place, the studio after OBS, not back, a come-back during the
+  tab's read, a second loss before the come-back's answer, a Live restart and the switch off.
+- `test/restream-hold-chrome.test.js`: the held line and End now at 390 and 1280, dark and light; a loss after the
+  panel opened (the fold opened, then the poll); End now answered `ended: false`.
 - `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,
   connect addresses, and a key from the account or typed.
 - `test/one-chat-accounts-chrome.test.js`: the part in Chrome at 390 and 1280 px, light and dark. It is

@@ -13,17 +13,36 @@ if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) { console.log(
 const ROOT = path.join(__dirname, '..');
 const page = (theme) => `<!doctype html><html lang="en" data-theme="${theme}" data-theme-mode="${theme}" class="${theme === 'light' ? 'theme-light' : ''}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/broadcast.css"><title>Hold</title>${theme === 'light' ? '<style>:root{--bg-primary:#f6f7fb;--bg-card:#fff;--text-primary:#14161c;--text-secondary:#4a5060;--text-muted:#5f6675;color-scheme:light}body{background:#f6f7fb!important;color:#14161c}</style>' : ''}</head><body style="padding:16px">
-<div style="max-width:640px"><div id="a"><p class="bc-ws-restream-places">You have 10 places.</p><div id="list-a"></div></div><div id="b"><div id="list-b"></div></div></div>
+<div style="max-width:640px"><div id="a"><p class="bc-ws-restream-places">You have 10 places.</p><div id="list-a"></div></div><div id="b"><div id="list-b"></div></div>
+<details id="fold"><summary>Restreams</summary><div id="c"><div id="list-c"></div></div></details></div>
 <script>
 window.calls = [];
 window.held = { held: true, minutes_left: 4, since: new Date().toISOString() };
+window.held3 = { held: false };   // slot 3: nothing held when the panel opens, OBS lost later
+window.endAnswer = { ok: true, ended: true };
 window.api = async (p, o) => {
     calls.push(((o && o.method) || 'GET') + ' ' + p + (o && o.body ? ' ' + JSON.stringify(o.body) : ''));
     if (p.includes('managed_stream_id=2')) return { held: false };
-    if (o && o.method === 'POST') { held = { held: false }; return { ok: true, ended: true }; }
+    if (p.includes('managed_stream_id=3')) return JSON.parse(JSON.stringify(held3));
+    if (o && o.method === 'POST') { held = { held: false }; return endAnswer; }
     return JSON.parse(JSON.stringify(held));
 };
-window.toast = () => {};
+window.toasts = [];
+window.toast = (m, k) => toasts.push(k + ': ' + m);
+// Resolves once the selector is drawn (or false after ms): the page's own clock, no sleeps in the test.
+window.drawn = (sel, ms) => new Promise((resolve) => {
+    if (document.querySelector(sel)) return resolve(true);
+    const mo = new MutationObserver(() => { if (document.querySelector(sel)) { mo.disconnect(); resolve(true); } });
+    mo.observe(document.body, { childList: true, subtree: true });
+    setTimeout(() => { mo.disconnect(); resolve(!!document.querySelector(sel)); }, ms);
+});
+// Resolves once fn() is true (or false after ms), looked at on every change of the page.
+window.until = (fn, ms) => new Promise((resolve) => {
+    if (fn()) return resolve(true);
+    const mo = new MutationObserver(() => { if (fn()) { mo.disconnect(); resolve(true); } });
+    mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+    setTimeout(() => { mo.disconnect(); resolve(fn()); }, ms);
+});
 </script>
 <script src="/js/restream-hold.js"></script></body></html>`;
 
@@ -74,10 +93,40 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
             const after = JSON.parse(await p.evaluate(`JSON.stringify({ n: document.querySelectorAll('.rs-hold').length, calls })`));
             assert.strictEqual(after.n, 0, `${at}: the line goes`);
             assert.strictEqual(after.calls.filter((c) => c.startsWith('POST')).join(), 'POST /restream/hold/end {"managed_stream_id":1}', `${at}: ended once`);
+            assert.deepStrictEqual(JSON.parse(await p.evaluate('JSON.stringify(toasts)')), ['success: Ended on your places.'], `${at}: says it ended`);
             await p.close();
             await ctx.dispose();
         }
-        console.log('restream-hold-chrome: one line above the places with End now while held, none otherwise; End now ends it once; 390/1280 dark/light inside the screen, 44 px on touch');
+        // loss-after-open: the panel read "not held"; OBS is lost later: opening the Restreams fold asks again and draws
+        // the line; while it stays open it is asked again (shortened here) and no loss draws no row.
+        {
+            const ctx = await browser.newContext();
+            const p = await harness.openPage(browser, ctx, { width: 1280, height: 900 });
+            await p.goto(`${base}/page-dark`, { maxMs: 8000 });
+            await p.evaluate(`ovRestreamHold.POLL_MS = 40; ovRestreamHold.show(document.getElementById('list-c'), 3, {})`);
+            assert.strictEqual(await p.evaluate(`drawn('#c .rs-hold', 200)`), false, 'no loss: no row, also after polls');
+            const polled = await p.evaluate(`calls.filter((c) => c.includes('managed_stream_id=3')).length`);
+            assert.strictEqual(polled, 1, 'the fold is closed: not asked again while out of view');
+            // The next look a minute away, so only the fold's opening can ask now.
+            await p.evaluate(`ovRestreamHold.POLL_MS = 60000; ovRestreamHold.show(document.getElementById('list-c'), 3, {})`);
+            await p.evaluate(`held3 = { held: true, minutes_left: 5, since: new Date().toISOString() }; document.getElementById('fold').open = true`);
+            assert.strictEqual(await p.evaluate(`drawn('#c .rs-hold .btn', 2000)`), true, 'opened after the loss: the line and End now, at once');
+            await p.evaluate(`held3 = { held: false }; ovRestreamHold.POLL_MS = 40; document.getElementById('fold').open = false; document.getElementById('fold').open = true`);
+            assert.strictEqual(await p.evaluate(`until(() => !document.querySelector('#c .rs-hold'), 2000)`), true, 'opened again, back: the line goes');
+            await p.evaluate(`held3 = { held: true, minutes_left: 2, since: new Date().toISOString() }`);
+            assert.strictEqual(await p.evaluate(`until(() => /2 more/.test((document.querySelector('#c .rs-hold-text') || {}).textContent || ''), 3000)`), true,
+                'open and not held, then lost: the poll draws the line without a reload');
+            // End now on a line whose stream came back meanwhile: ended false is no "Ended" toast.
+            await p.evaluate(`endAnswer = { ok: true, ended: false }; held3 = { held: false }; document.querySelector('#c .rs-hold .btn').click()`);
+            await p.evaluate(`until(() => toasts.length > 0 && !document.querySelector('#c .rs-hold'), 2000)`);
+            const toasts = JSON.parse(await p.evaluate('JSON.stringify(toasts)'));
+            assert.ok(!toasts.some((t) => t.startsWith('success')), `ended false: no success toast (${toasts})`);
+            assert.ok(toasts.some((t) => t.startsWith('info: Nothing was held')), 'it says nothing was held any more');
+            assert.strictEqual(await p.evaluate(`document.querySelectorAll('#c .rs-hold').length`), 0, 'and the line goes');
+            await p.close();
+            await ctx.dispose();
+        }
+        console.log('restream-hold-chrome: a loss after the panel opened gets its line (fold opened, or the poll); ended false is no success; one line above the places with End now while held, none otherwise; End now ends it once; 390/1280 dark/light inside the screen, 44 px on touch');
     } finally {
         await browser.close().catch(() => {});
         server.close();

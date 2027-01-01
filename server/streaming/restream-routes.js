@@ -302,11 +302,13 @@ router.get('/hold', requireAuth, async (req, res) => {
         const m = Number((((await client.streamForSlot(slotId)) || {}).hold || {}).minutes);
         if (HOLD_MINUTES.includes(m)) minutes = m;
     } catch { /* not read: the line says it without a number (unknown is not "off") */ }
+    // OBS came back (or it was ended) while OpenRestream was read: that hold is over, whatever the reads said.
+    if (liveFeed.heldOf(req.user.id, slotId) !== h) return res.json({ held: false });
     const since = new Date(lostAt).toISOString();
     if (minutes === null) return res.json({ held: true, minutes_left: null, since });
-    const left = Math.ceil((lostAt + minutes * 60000 - Date.now()) / 60000);
-    if (!minutes || left < 0) return res.json({ held: false });   // no card (off), or it ends there any moment
-    res.json({ held: true, minutes_left: Math.max(1, left), since });
+    const msLeft = lostAt + minutes * 60000 - Date.now();
+    if (!minutes || msLeft <= 0) return res.json({ held: false });   // no card (off), or its minutes are over there
+    res.json({ held: true, minutes_left: Math.max(1, Math.ceil(msLeft / 60000)), since });
 });
 router.post('/hold/end', requireAuth, async (req, res) => {
     try {
