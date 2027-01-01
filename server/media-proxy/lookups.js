@@ -388,7 +388,7 @@ async function topContentRanges(user, { track = null } = {}) {
     };
     const vods = rowsOf(vNew, 'vods');
     // Lazy: recording-shown.js requires this file.
-    const shownClips = (rows) => require('./recording-shown').clipsShown(rows.filter((r) => r && isPublic(r) && finished(r)), { waitMs: AI_SOURCE_WAIT_MS, track });
+    const shownClips = (rows) => require('./recording-shown').clipsShown(rows.filter((r) => r && isPublic(r) && finished(r)), { waitMs: AI_SOURCE_WAIT_MS, track, checkStream: true });
     const [clips, clipsTop] = await Promise.all([shownClips(rowsOf(cNew, 'clips')), shownClips(rowsOf(cTop, 'clips'))]);
     const week = Date.now() - 7 * 86400_000;
     const month = (() => { const d = new Date(); d.setUTCMonth(d.getUTCMonth() - 1); return d.getTime(); })();

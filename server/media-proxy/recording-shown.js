@@ -11,7 +11,7 @@
  *                             deleted), for a caller that may not act on "not shown" alone
  *   vodShown(id)            → true when that one VOD is public now
  *   aiClipsShown(clips, { waitMs, track }) → the AI clips (auto-clips) whose source recording (vod_id) is public now,
- *                             in order; none at all when the answers do not come within waitMs (a page that lists them
+ *                             in order; when checkStream is set, the stream must also be shown. None at all when the answers do not come within waitMs (a page that lists them
  *                             must not wait on Media past its own budget). `track.partial` is set when Media did not
  *                             answer for one of them, so the caller keeps that page briefly
  *   clipsShown(clips, { waitMs, track }) → a mixed list with each AI clip held to aiClipsShown and people's clips kept,
@@ -51,7 +51,7 @@ function ask(id) {
     // job never stamping a streamer whose one public note pointed at a deleted recording).
     const unknownNow = () => { entry.ttl = KEEP_ERROR_MS; return null; };
     entry.promise = media.getVod(id, { timeoutMs: LOOKUP_MS }).then(
-        (v) => (v && vodIdOf(v.id) === id ? isPublic(v) : unknownNow()),
+        (v) => (v && vodIdOf(v.id) === id ? (isPublic(v) ? { streamId: vodIdOf(v.stream_id) } : false) : unknownNow()),
         (err) => (err && (err.status === 404 || err.status === 410) ? false : unknownNow()),
     );
     kept.delete(id);
@@ -60,7 +60,7 @@ function ask(id) {
     return entry.promise;
 }
 
-async function vodsShown(ids, { unknown = null } = {}) {
+async function vodsShown(ids, { unknown = null, streamIds = null } = {}) {
     const list = [...new Set((Array.isArray(ids) ? ids : []).map(vodIdOf))];
     const shown = new Set();
     if (list.includes(null)) list.splice(list.indexOf(null), 1);
@@ -69,7 +69,10 @@ async function vodsShown(ids, { unknown = null } = {}) {
         while (next < list.length) {
             const id = list[next++];
             const answer = await ask(id);
-            if (answer) shown.add(id);
+            if (answer) {
+                shown.add(id);
+                if (streamIds) streamIds.set(id, answer.streamId);
+            }
             else if (answer === null && unknown) unknown.add(id);
         }
     }));
@@ -97,16 +100,37 @@ async function streamShown(streamId, extra = []) {
     return ids.every((n) => shown.has(n)) && !(await require('./hidden-streams').isHidden(sid).catch(() => true));
 }
 
-async function aiClipsShown(clips, { waitMs = LOOKUP_MS, track = null } = {}) {
+async function aiClipsShown(clips, { waitMs = LOOKUP_MS, track = null, checkStream = false } = {}) {
     const rows = Array.isArray(clips) ? clips : [];
     if (!rows.length) return [];
     const unknown = new Set();
+    const streamIds = new Map();
+    let streamPartial = false;
+    const read = async () => {
+        const shown = await vodsShown(rows.map((c) => c && c.vod_id), { unknown, streamIds: checkStream ? streamIds : null });
+        const eligible = rows.filter((c) => c && shown.has(vodIdOf(c.vod_id)));
+        if (!checkStream) return eligible;
+        // The recording's stream also has to be shown. Keep old clip rows that lack a stream id
+        // by using the recording's own stream id, without a second recording read.
+        const streamsOf = (c) => [...new Set([streamIds.get(vodIdOf(c.vod_id)), vodIdOf(c.stream_id)].filter((id) => id != null))];
+        const ids = [...new Set(eligible.flatMap(streamsOf))];
+        if (eligible.some((c) => !streamsOf(c).length)) streamPartial = true;
+        const visible = new Set();
+        const hidden = require('./hidden-streams');
+        await Promise.all(ids.map(async (id) => {
+            if (await hidden.isHidden(id).catch(() => true) === false) visible.add(id);
+            else streamPartial = true;
+        }));
+        return eligible.filter((c) => {
+            const ids = streamsOf(c);
+            return ids.length > 0 && ids.every((id) => visible.has(id));
+        });
+    };
     let timer;
     const late = new Promise((resolve) => { timer = setTimeout(resolve, waitMs, null); });
-    const shown = await Promise.race([vodsShown(rows.map((c) => c && c.vod_id), { unknown }).catch(() => null), late]).finally(() => clearTimeout(timer));
-    if (track && (!shown || unknown.size)) track.partial = true;
-    if (!shown) return [];
-    return rows.filter((c) => c && shown.has(vodIdOf(c.vod_id)));
+    const shown = await Promise.race([read().catch(() => null), late]).finally(() => clearTimeout(timer));
+    if (track && (!shown || unknown.size || streamPartial)) track.partial = true;
+    return shown || [];
 }
 
 const isAiClip = (c) => !!(c && (c.auto_generated === true || Number(c.auto_generated) === 1));
