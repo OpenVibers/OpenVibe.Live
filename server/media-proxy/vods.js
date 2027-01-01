@@ -138,11 +138,16 @@ async function loadVisibleVod(req, res, id, readOpts, { watch = false } = {}) {
  * A viewer let in by a private agent stream's share gets the recording's bytes signed (Media's plain /v/:id is the
  * missing answer for a private VOD to anyone but its owner), once the share is asked again: it may have been taken back
  * while the page was put together. → true when answered (404, or 502 "try again" when Media signed nothing).
+ * Only that 15-minute file: Media signs a private VOD's HLS playlist (its own, or the joined recording's) for
+ * MEDIA_HLS_PLAYLIST_TTL_S, six hours by default, and Live cannot ask for less, so a person taken off the share would
+ * keep playing it, and anyone they pass it to, for hours. The joined recording is not presented to them for the same
+ * reason (presentRecording `join`).
  */
 async function sharedWatchRefused(req, res, vod) {
     if (!res.locals.vodViaShare) return false;
     if (await access.canWatchVod(req.user, vod) !== 'share') { vodNotFound(res); return true; }
-    if (vod.hls_url) return false;   // Media's playlist of a private VOD comes signed
+    delete vod.hls_url;
+    delete vod.hls_expires_at;
     let signed = null;
     try { signed = await media.signedMediaUrl('vod', vod.id, 900); } catch (err) { console.warn('[VODs proxy] shared recording not signed:', err.message); }
     if (!signed || !signed.url) { res.status(502).json({ error: 'The recording could not be opened just now: try again', retry: true }); return true; }
@@ -865,7 +870,10 @@ router.get('/:id', optionalAuth, async (req, res) => {
         } catch { /* */ }
 
         // One video over a stream recorded in parts (streaming/recordings.js; OpenVibe.Media docs/recordings.md).
-        try { await presentRecording(vod); } catch (err) { console.warn('[VOD] recording:', err.message); }
+        // A person let in by a private agent stream's share is not handed the joined recording's six-hour playlist
+        // (sharedWatchRefused): they get this part, the same shape as a recording whose parts are not joined yet.
+        const join = !res.locals.vodViaShare;
+        try { await presentRecording(vod, { join }); } catch (err) { console.warn('[VOD] recording:', err.message); }
         // Only a complete bounded VOD proof is emitted. Keep Live’s local time mapping
         // separate from raw Media fields and never substitute this stamp for viewer access.
         const sourceRevision = await verifiedSourceRevision(vod, presentedMediaPlan, {
@@ -878,7 +886,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 const partNow = await history.partForVod(raw.id, { strict: true });
                 const current = { ...raw, stream_started_at: streamNow.started_at, stream_ended_at: streamNow.ended_at };
                 if (partNow) current.stream_offset_sec = partNow.at;
-                await presentRecordingShape(current, { strict: true });
+                await presentRecordingShape(current, { strict: true }, { join });
                 return current;
             }, { isolation: 'repeatable read', readOnly: true, retries: 0 }),
         });
@@ -1688,13 +1696,13 @@ async function pipsForVod(vod, stream) {
     return out.slice(0, 200);
 }
 
-async function presentRecordingShape(vod, opts) {
+async function presentRecordingShape(vod, opts, { join = true } = {}) {
     const rec = vod.recording;
     if (!rec || !Array.isArray(rec.parts) || rec.parts.length < 2) { delete vod.recording; return null; }
     const recordings = require('../streaming/recordings');
     const parts = await recordings.presentParts(rec, opts);
     const mine = parts.find((p) => p.vod_id === Number(vod.id)) || null;
-    const joined = !!rec.hls_url;
+    const joined = !!rec.hls_url && join;
     const first = Number(rec.vod_id) === Number(vod.id);
     vod.recording = { id: rec.id, vod_id: Number(rec.vod_id), joined, duration_seconds: Math.round(Number(rec.duration_ms) / 1000),
         start_sec: mine ? mine.start_sec : 0, parts };
@@ -1708,8 +1716,8 @@ async function presentRecordingShape(vod, opts) {
     return parts;
 }
 
-async function presentRecording(vod) {
-    const parts = await presentRecordingShape(vod);
+async function presentRecording(vod, { join = true } = {}) {
+    const parts = await presentRecordingShape(vod, undefined, { join });
     if (!parts) return;
     const segs = [];
     let live = false;

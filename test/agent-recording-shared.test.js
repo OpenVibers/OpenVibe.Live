@@ -86,7 +86,11 @@ async function check(name, fn) {
         if (!v) throw new media.MediaApiError('VOD not found', 404, { error: 'VOD not found' });
         return { ...v };
     };
-    media.signedMediaUrl = async (kind, id, ttl) => { signed.push([kind, Number(id), ttl]); return { url: `/v/${id}?exp=9999999999&sig=stub`, expires_at: '9999-01-01T00:00:00Z' }; };
+    media.signedMediaUrl = async (kind, id, ttl) => {
+        signed.push([kind, Number(id), ttl]);
+        const exp = Math.floor(Date.now() / 1000) + Number(ttl);
+        return { url: `/v/${id}?exp=${exp}&sig=stub`, expires_at: new Date(exp * 1000).toISOString() };
+    };
     media.listClips = async () => ({ clips: [] });
     let clipRow = null;
     media.getClip = async () => (clipRow ? { ...clipRow } : null);
@@ -183,6 +187,47 @@ async function check(name, fn) {
                 assert.strictEqual(await ticket(id, as), yes ? 200 : 403, `ticket for ${as}`);
                 assert.strictEqual((await watch(desk.vodId, as)).status, yes ? 200 : 404, `recording for ${as}`);
             }
+        });
+
+        // Media signs a private recording's HLS playlist for MEDIA_HLS_PLAYLIST_TTL_S (6 h by default) and Live cannot
+        // ask for less: a person on the share gets no URL that outlives the 15 minutes, so taking them off closes it.
+        const longest = (data) => Math.max(0, ...[...JSON.stringify(data).matchAll(/exp=(\d+)/g)].map((m) => Number(m[1]) - Math.floor(Date.now() / 1000)));
+        const sixHours = () => Math.floor(Date.now() / 1000) + 21600;
+
+        await check('a recording with a 6-hour signed playlist: the person on the share gets only the 15-minute file', async () => {
+            const hls = `https://media.test/o/med_rs/master.m3u8?exp=${sixHours()}&sig=six`;
+            vods.set(desk.vodId, { ...vods.get(desk.vodId), hls_url: hls, hls_expires_at: new Date(Date.now() + 21600e3).toISOString() });
+            try {
+                const r = await watch(desk.vodId, BOB);
+                assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+                assert.ok(!r.data.vod.hls_url && !r.data.vod.hls_expires_at, `hls handed over: ${r.data.vod.hls_url}`);
+                assert.match(r.data.vod.playback_url, new RegExp(`/v/${desk.vodId}\\?exp=\\d+&sig=stub$`));
+                assert.ok(longest(r.data) <= 900, `a URL lives ${longest(r.data)} s`);
+                const own = await watch(desk.vodId, ANN);
+                assert.strictEqual(own.data.vod.hls_url, hls, 'the owner keeps the playlist');
+            } finally {
+                const v = vods.get(desk.vodId); delete v.hls_url; delete v.hls_expires_at;
+            }
+        });
+
+        await check('a recording in parts joined by a 6-hour playlist: the person on the share gets the part, not the playlist', async () => {
+            const first = await recorded('private');
+            await shareWith(first.row.public_id, [SID.bob]);
+            const second = first.vodId + 5000;
+            vods.set(second, { ...vods.get(first.vodId), id: second, duration_seconds: 300 });
+            const hls = `https://media.test/o/rec_rs/master.m3u8?exp=${sixHours()}&sig=six`;
+            vods.get(first.vodId).recording = { id: 'rec_rs', vod_id: first.vodId, hls_url: hls, hls_expires_at: new Date(Date.now() + 21600e3).toISOString(),
+                duration_ms: 900000, parts: [{ vod_id: first.vodId, start_ms: 0, duration_ms: 600000 }, { vod_id: second, start_ms: 600000, duration_ms: 300000 }] };
+            const own = await watch(first.vodId, ANN);
+            assert.strictEqual(own.data.vod.hls_url, hls, 'the owner plays the joined recording');
+            assert.strictEqual(own.data.vod.duration_seconds, 900);
+            const r = await watch(first.vodId, BOB);
+            assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+            assert.ok(!r.data.vod.hls_url && !r.data.vod.hls_expires_at, `hls handed over: ${r.data.vod.hls_url}`);
+            assert.ok(longest(r.data) <= 900, `a URL lives ${longest(r.data)} s`);
+            assert.strictEqual(r.data.vod.recording.joined, false, 'the parts are played one by one');
+            assert.strictEqual(r.data.vod.duration_seconds, 600, 'the part\'s own length');
+            assert.strictEqual(r.data.vod.recording.parts.length, 2);
         });
 
         await check('the owner\'s own read is unchanged: not signed by Live, the plain file', async () => {
