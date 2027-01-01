@@ -30,8 +30,14 @@ const insights = require('../server/chat/insight-client');
         return Number((await db.run("INSERT INTO rundown_topics (slug, title, kind, first_seen_at, last_seen_at) VALUES (?, ?, 'tech', ?, ?) RETURNING id", [slug, title, now, now])).lastInsertRowid);
     };
     const take = async ({ topicId, title, own = 'public', vod = 'public', authority = { exists: true, visibility: 'public' },
-        date = now, status = 'live', noVod = false, episode = null } = {}) => {
+        date = now, status = 'live', noVod = false, episode = null, agent = undefined } = {}) => {
         const streamId = Number((await db.createStream({ user_id: user, title: 'Fixture stream', category: 'Other', protocol: 'rtmp' })).lastInsertRowid);
+        if (agent !== undefined) {   // a session of an agent stream; null = an agent slot with no agent_streams row
+            const slot = Number((await db.run("INSERT INTO managed_streams (user_id, title, kind, public_id) VALUES (?, 'Agent desk', 'agent', ?) RETURNING id",
+                [user, `ags_01J0000000000000000000SL${streamId}`])).lastInsertRowid);
+            if (agent) await db.run("INSERT INTO agent_streams (managed_stream_id, task, visibility, mode, state, allow_sites, started_at) VALUES (?, '{}'::jsonb, ?, 'watch', 'ended', '[]'::jsonb, now())", [slot, agent]);
+            await db.run('UPDATE streams SET managed_stream_id = ? WHERE id = ?', [slot, streamId]);
+        }
         if (own) await share.register(streamId, SUB, own);
         if (vod) await visibility.noteVodVisibility(streamId, vod);
         const vodId = noVod ? null : ++next;
@@ -75,9 +81,23 @@ const insights = require('../server/chat/insight-client');
         ['hidden take', { status: 'hidden' }], ['old take', { date: '2020-01-01 00:00:00' }],
         // Staff hid the episode, but this take of it is still 'live' (KEPT, server/rundown/read.js).
         ['hidden episode', { episode: 'hidden' }],
+        // Episode and recording Everyone, but the agent stream is private, or its slot has no agent_streams row.
+        ['private agent stream', { agent: 'private' }], ['unlisted agent stream', { agent: 'unlisted' }], ['agent slot with no row', { agent: null }],
     ]) await take({ topicId: await topic(label), title: 'Excluded fixture ' + label, ...change });
+    const agentTake = await take({ topicId: await topic('Public agent catalog'), title: 'Public agent desk take', agent: 'public' });
     const titles = await read.sloganTakeTitles();
-    assert.equal(titles.length, 2);
+    assert.equal(titles.length, 3, titles.join(' | '));
+    assert.ok(titles.includes('Public agent desk take'), 'a public agent stream answers as before');
+    // The agent stream made private while Media answered: the read after the answers leaves its take out.
+    duringProof = async (sid) => {
+        if (sid !== agentTake.streamId) return;
+        duringProof = null;
+        await db.run('UPDATE agent_streams SET visibility = \'private\' WHERE managed_stream_id = (SELECT managed_stream_id FROM streams WHERE id = ?)', [sid]);
+    };
+    const afterPrivate = await read.sloganTakeTitles();
+    assert.equal(duringProof, null, 'Media was asked about the agent take');
+    assert.ok(!afterPrivate.includes('Public agent desk take'), afterPrivate.join(' | '));
+    assert.equal(afterPrivate.length, 2);
     assert.ok(titles.includes('Repairing a public radio'));
     assert.ok(titles.some((s) => /a public telescope/.test(s)));
     assert.equal(titles.filter((s) => /telescope/.test(s)).length, 1, 'one actual take title per wholly proven topic');
