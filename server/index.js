@@ -1607,12 +1607,13 @@ async function start() {
         restreamManager.autoStartForStream(streamId, userId, { protocol: 'rtmp', streamKey }).catch(err => {
             console.warn(`[Restream] RTMP auto-start error for stream ${streamId}:`, err.message);
         });
+        // OBS started: the chats of their other platforms and their AI bots start with the ingest (streaming/on-air.js).
+        require('./streaming/on-air').start(streamId).catch((err) => console.warn(`[RTMP] stream ${streamId}: ${err.message}`));
     });
     rtmpServer.on('unpublish', ({ streamId, lost }) => {
         restreamManager.stopAllForStream(streamId, { lost });   // lost: OBS went without a goodbye
         // OBS stopped: the chat relays and AI bots end with the ingest.
-        try { chatRelayService.stopForStream(streamId); } catch { /* non-critical */ }
-        try { require('./integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* non-critical */ }
+        require('./streaming/on-air').stop(streamId);
     });
 
     // 6c. Hook WebRTC SFU events for auto-start restreams

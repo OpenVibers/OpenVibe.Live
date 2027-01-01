@@ -204,7 +204,7 @@ self.onmessage = (e) => {
     // placed by its own box first: placing anything inside it made the browser render the whole section to answer (1,160
     // elements, 250 ms of a slow laptop's first seconds per sweep, 11-20). Below the screen: nothing in it is shown yet;
     // above it (passed): all of it is; on screen: each element is looked at by the full-viewport observer, whose first
-    // report shows it if it is on screen or passed. The animation's smaller root must not leave visible content hidden.
+    // report shows it if it is on screen or passed. A fling can still skip a report on the way past a section.
     // Places come from observers, worked out with the browser's next frame (12-29): getBoundingClientRect, even window.innerHeight, on a page that had just changed made it restyle and lay out
     // the whole page then and there, on every sweep (the sweep timer was one 515 ms task at 390 px, processor slowed 4x).
     function revealOnScreen() {
@@ -252,8 +252,9 @@ self.onmessage = (e) => {
     function attachReveal(roots) {
         if (!('IntersectionObserver' in window)) return;
         // Seen, or scrolled past before the observer caught it (a fast swipe): either way it shows. A section passed
-        // over stayed at opacity 0 until the reader came back to it, a blank band on the way down (2026-11-02).
-        if (!io) io = new IntersectionObserver((entries) => { for (const en of entries) if (en.isIntersecting || en.boundingClientRect.bottom < 0) { en.target.classList.add('is-in'); io.unobserve(en.target); } }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
+        // over stayed at opacity 0 until the reader came back to it, a blank band on the way down (2026-11-02). Watch the
+        // entire viewport: a resize or layout shift can bring a section just into view after the safety sweeps end.
+        if (!io) io = new IntersectionObserver((entries) => { for (const en of entries) if (en.isIntersecting || en.boundingClientRect.bottom < 0) { en.target.classList.add('is-in'); io.unobserve(en.target); } }, { rootMargin: '0px', threshold: 0 });
         if (!lateIo) lateIo = new IntersectionObserver((entries) => {
             for (const en of entries) {
                 const el = en.target; lateIo.unobserve(el);
