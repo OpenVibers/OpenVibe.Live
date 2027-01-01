@@ -5754,7 +5754,9 @@ async function _glOneDraw() {
         api('/restream/accounts').then((r) => (r && Array.isArray(r.accounts) && r.accounts.length ? r.accounts : null)).catch(() => null),
     ]);
     if (seq !== _glOneSeq) return;
-    _glOne.chat = chat && chat.available === true ? chat : null;
+    // It writes as the connected accounts: for a person who has no such part (their restreams still run on Live) there is
+    // nothing it could do, so it is not offered.
+    _glOne.chat = accounts && chat && chat.available === true ? chat : null;
     _glOne.accounts = accounts;
     _glOneRender();
     _glOneCameBack();
