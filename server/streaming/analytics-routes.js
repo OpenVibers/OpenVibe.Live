@@ -21,7 +21,7 @@ const router = express.Router();
 
 // Unlisted streams (migration 0078) are on no public list, so not on these either: the channel's summary, history and
 // counts leave them out (db.listedSql) for everybody but the streamer and staff, and one stream's figures and chart
-// open to them, or to a read that names its slot (?slot=<name>, or its number while it has no name). Stricter than
+// open to them, or to a read that names its slot (?slot=<name>). Stricter than
 // the stream routes' unlistedStreamClosed: a stream's number alone opens none of these, named slot or not.
 const seesAll = (req, userId) => !!(req.user && (Number(req.user.id) === Number(userId) || isStaff(req.user)));
 // A private or unlisted agent stream's session (getStreamById's agent_hidden) opens to its streamer and staff only.

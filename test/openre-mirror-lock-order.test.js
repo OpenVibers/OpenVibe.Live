@@ -17,7 +17,7 @@ process.env.OPENRE_EVENTS_SECRET = 'whsec_mirror_lock_order';
     require('../server/streaming/first-media').note = async () => {};
     require('../server/openre/recording-link').linkSession = async () => {};
     db.computeAndCacheStreamAnalytics = async () => {};
-    for (const name of ['robotstreamer-service', 'chat-relay-service', 'ai-chatbot-service']) {
+    for (const name of ['chat-relay-service', 'ai-chatbot-service']) {
         require(`../server/integrations/${name}`).stopForStream = () => {};
     }
     const delivery = require('../server/chat/chat-delivery');

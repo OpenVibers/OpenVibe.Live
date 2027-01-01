@@ -661,6 +661,8 @@ module.exports = {
     ytQuotaNote,
     ytQuotaPressure,
     YT_QUOTA_HARD,
+    YT_QUOTA_SOFT,
     getJson,
+    postForm,
     sendJson,
 };

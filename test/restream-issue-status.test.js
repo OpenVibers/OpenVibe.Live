@@ -21,7 +21,6 @@ saved('../server/db/database', {
     markRestreamDestinationFailure: async (id, failure) => { failures.push([id, failure]); return { cooldownMinutes: 5 }; },
 });
 saved('../server/auth/auth', { requireAuth(req, _res, next) { req.user = { id: 23 }; next(); } });
-saved('../server/integrations/rs-passthrough-relay', { status: () => null });
 saved('../server/integrations/chat-relay-service', {});
 const router = require('../server/streaming/restream-routes');
 const app = express();

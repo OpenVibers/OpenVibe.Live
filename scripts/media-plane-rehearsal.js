@@ -7,8 +7,8 @@
  *
  * From a release directory, all of its own under one fresh temporary directory: a media plane (its own socket and
  * secret), a second Live (test/helpers/media-plane-live.js: Live's SFU, WHIP, WHEP, /ws/broadcast, recorder,
- * restream, RobotStreamer, stills and speech code) on a free 127.0.0.1 port with its own DATA_DIR and a throwaway
- * PGlite database, a fake Media, a fake restream destination and a fake RobotStreamer. Headless Chrome publishes a
+ * restream, stills and speech code) on a free 127.0.0.1 port with its own DATA_DIR and a throwaway PGlite database,
+ * a fake Media and a fake restream destination. Headless Chrome publishes a
  * picture and a tone and watches it; a studio page and a player page do the same over /ws/broadcast. Live is stopped
  * with SIGTERM and SIGKILL in turn and started again, and a table says, for each part, whether it is the same before
  * and after and its longest gap. Then the plane is killed with everything running, and a second table says how long
@@ -34,12 +34,12 @@ const LIMIT_MS = 500, MAX_MS = 5 * 60 * 1000, MAX_BYTES = 1.5 * 1024 ** 3;
 // What the running Live and its neighbours use (.env.example, docs/media-plane.md): never the rehearsal's.
 const TAKEN = [['production\'s HTTP port', 3000, 3000], ['production\'s RTP range', 10000, 10100],
     ['Media\'s RTP ingest', 12000, 12199], ['the held stills', 27100, 27399]];
-const PARTS = ['publisher', 'viewer', 'player page', 'studio', 'recording', 'ffmpeg restream', 'RobotStreamer', 'speech', 'thumbnail'];
+const PARTS = ['publisher', 'viewer', 'player page', 'studio', 'recording', 'ffmpeg restream', 'speech', 'thumbnail'];
 const BACK_MS = 30000;   // the third act: how long a part may take to come back on Live's own worker
 // The third act: how long a part fed by the WHIP stream may take once its source is back (the publisher's new offer, a
 // wait that is the encoder's: Chrome seeing a dead connection). What it takes after that is Live's own, and the destination's.
 const AFTER_SOURCE_MS = 6000;
-const FROM_SOURCE = ['viewer', 'recording', 'ffmpeg restream', 'RobotStreamer', 'speech', 'thumbnail'];
+const FROM_SOURCE = ['viewer', 'recording', 'ffmpeg restream', 'speech', 'thumbnail'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hex = (n) => crypto.randomBytes(n).toString('hex');
 
@@ -71,7 +71,7 @@ function udpTarget(fn, args, connected) {
     return { host: address == null ? undefined : address, port: Number(port) };
 }
 
-// Loaded with -r into the rehearsal's Live and plane (and the plane's relays): nothing leaves the run's own ports on
+// Loaded with -r into the rehearsal's Live and plane: nothing leaves the run's own ports on
 // 127.0.0.1 (OV_REHEARSAL_PORTS) or its own directory, as nothing leaves a LIVE_DRILL instance. To Live every other
 // service looks down, also one whose default is a port on 127.0.0.1 (OpenVibe.AI's 4700, Chat's 4400 ...).
 function guardOutside(dir, ports = process.env.OV_REHEARSAL_PORTS) {
@@ -97,7 +97,6 @@ function guardOutside(dir, ports = process.env.OV_REHEARSAL_PORTS) {
             try { connected = fn === 'send' && !!this.remoteAddress(); } catch { /* not connected */ }
             const t = udpTarget(fn, args, connected);
             if (!t || ok(t.host, t.port)) return orig.apply(this, args);
-            if (fn === 'send' && stunAnswered(this, args, t)) return undefined;
             refuse(`UDP to ${t.host || 'localhost'}:${t.port}`);
             const cb = args[args.length - 1];
             if (typeof cb === 'function') process.nextTick(cb, refusal());
@@ -106,39 +105,6 @@ function guardOutside(dir, ports = process.env.OV_REHEARSAL_PORTS) {
     }
 }
 
-const STUN_COOKIE = 0x2112A442;
-/**
- * The guard's answer to a STUN binding request for a server outside (werift's server-reflexive query, which the
- * RobotStreamer relay makes at each start: stun.l.google.com by default, which production reaches): a binding success
- * with the socket's own address, given here as the server would, and nothing leaves. Dropped, it cost the relay
- * werift's 5 s STUN timeout at each start, a wait production does not have (RobotStreamer was back 12 s after the
- * plane died, 5 s of them this). → true when it was one and is answered.
- */
-function stunAnswered(socket, args, t) {
-    const msg = Array.isArray(args[0]) && args[0].length === 1 ? args[0][0] : args[0];
-    if (!Buffer.isBuffer(msg) || msg.length < 20 || msg.readUInt16BE(0) !== 0x0001 || msg.readUInt32BE(4) !== STUN_COOKIE) return false;
-    let local;
-    try { local = socket.address(); } catch { return false; }
-    if (!net.isIPv4(local.address) || !net.isIPv4(String(t.host || ''))) return false;
-    const host = local.address === '0.0.0.0' ? '127.0.0.1' : local.address;
-    const out = Buffer.alloc(32);
-    out.writeUInt16BE(0x0101, 0);   // binding success
-    out.writeUInt16BE(12, 2);
-    out.writeUInt32BE(STUN_COOKIE, 4);
-    msg.copy(out, 8, 8, 20);        // its transaction id
-    out.writeUInt16BE(0x0020, 20);  // XOR-MAPPED-ADDRESS, IPv4
-    out.writeUInt16BE(8, 22);
-    out.writeUInt16BE(0x0001, 24);
-    out.writeUInt16BE(local.port ^ (STUN_COOKIE >>> 16), 26);
-    out.writeUInt32BE((host.split('.').reduce((a, o) => a * 256 + Number(o), 0) ^ STUN_COOKIE) >>> 0, 28);
-    console.warn(`[rehearsal] answered a STUN binding request for ${t.host}:${t.port} here (nothing left)`);
-    const cb = args[args.length - 1];
-    setImmediate(() => {
-        socket.emit('message', out, { address: t.host, family: 'IPv4', port: t.port, size: out.length });
-        if (typeof cb === 'function') cb(null, msg.length);
-    });
-    return true;
-}
 
 // Every port something on this machine has bound or connected from (/proc/net).
 function boundPorts() {
@@ -281,7 +247,6 @@ async function rehearse(opts, tmp, run, closers, say) {
     const mediasoup = require('mediasoup');
     const { fakeMedia, startLive, stopLive, servePages } = require('../test/helpers/media-plane-scene');
     const { fakeDestination, askPlane } = require('../test/helpers/media-plane-restream');
-    const { fakeRobotStreamer } = require('../test/helpers/fake-robotstreamer');
     const [lo, hi] = opts.ports, mid = lo + Math.floor((hi - lo + 1) / 2);
     // The plane's half of its range and Live's own worker's (config.mediasoup.splitPorts()).
     const half = Math.floor((lo + mid - 1) / 2), onOwn = (port) => port > half && port < mid;
@@ -291,22 +256,21 @@ async function rehearse(opts, tmp, run, closers, say) {
     const port = await freePort(), origin = `http://127.0.0.1:${port}`;
     const media = await fakeMedia({ audio: true }); closers.push(() => media.close());
     const key = `live_${hex(12)}`, dest = await fakeDestination(key); closers.push(() => dest.close());
-    const rs = await fakeRobotStreamer(tmp, { minPort: mid, maxPort: hi }); closers.push(() => rs.close());
     const env = { PATH: process.env.PATH, HOME: tmp, LANG: 'C.UTF-8', TMPDIR: path.join(tmp, 'tmp'), [MARK]: run, OV_REHEARSAL_GUARD: tmp, NODE_ENV: 'test',
         ...(process.env.MEDIASOUP_WORKER_BIN ? { MEDIASOUP_WORKER_BIN: process.env.MEDIASOUP_WORKER_BIN } : {}),
         HOST: '127.0.0.1', PORT: String(port), DATA_DIR: path.join(tmp, 'data'), INDEXNOW_KEY: '', OV_OAUTH_CLIENT_SECRET: '', OV_CHAT_INTERNAL_URL: '',
         OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9', MEDIA_URL: media.url, VOD_AUDIO_WAIT_MS: '500', AI_HEAR_SEGMENT_SEC: '5',
         MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: String(lo), MEDIASOUP_MAX_PORT: String(mid - 1),
-        LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'plane.sock'), LIVE_MEDIA_PLANE_SECRET: hex(32), RS_API_TEST_ORIGIN: rs.origin,
-        // The only ports its Live, plane and relays may reach (the guard): its RTP range, its Live and its fakes.
-        OV_REHEARSAL_PORTS: [`${lo}-${hi}`, port, new URL(media.url).port, new URL(dest.url).port, new URL(rs.origin).port, rs.sfuPort].join(',') };
+        LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'plane.sock'), LIVE_MEDIA_PLANE_SECRET: hex(32),
+        // The only ports its Live and plane may reach (the guard): its RTP range, its Live and its fakes.
+        OV_REHEARSAL_PORTS: [`${lo}-${hi}`, port, new URL(media.url).port, new URL(dest.url).port].join(',') };
     const unsafe = require('../server/drill').problems(env, { repoRoot: REPO, cwd: tmp });
     if (unsafe.length) throw Object.assign(new Error(unsafe.join('; ')), { refused: true });
     say(`release    ${REPO}`);
     say(`Live       ${origin}, DATA_DIR ${env.DATA_DIR}, database: embedded PGlite made now (no DATABASE_URL)`);
     say(`plane      socket ${env.LIVE_MEDIA_PLANE_SOCKET}, secret: 64 random hex characters made now (not shown)`);
-    say(`RTP ports  plane ${lo}-${half}, Live's own worker ${half + 1}-${mid - 1}, fake RobotStreamer ${mid}-${hi} (free; clear of ${TAKEN.map(([, a, b]) => `${a}-${b}`).join(', ')})`);
-    say(`fakes      Media ${media.url}, restream destination ${dest.url}, RobotStreamer ${rs.origin}`);
+    say(`RTP ports  plane ${lo}-${half}, Live's own worker ${half + 1}-${mid - 1} (free; clear of ${TAKEN.map(([, a, b]) => `${a}-${b}`).join(', ')})`);
+    say(`fakes      Media ${media.url}, restream destination ${dest.url}`);
     say(`outside    no env file read; nothing connects anywhere but ports ${env.OV_REHEARSAL_PORTS} on 127.0.0.1; limits: nice ${os.getPriority()}, 1.5 GB, 5 minutes`);
 
     const plane = spawn(process.execPath, ['-r', __filename, path.join(REPO, 'server', 'media-plane', 'server.js')], { cwd: tmp, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -317,7 +281,7 @@ async function rehearse(opts, tmp, run, closers, say) {
     if (!/ready on/.test(planeLog)) throw new Error(`the media plane did not start: ${planeLog.slice(-1500)}`);
     let starts = 0;
     const begin = (extra, label) => startLive({ ...env, ...extra }, label, { cwd: tmp, nodeArgs: ['-r', __filename], logTo: path.join(logs, `live-${starts++}.log`) });
-    let live = begin({ SEED: '1', RS_TOKEN: `rs_${hex(16)}`, DEST_URL: dest.url, DEST_KEY: key }, 'first start');
+    let live = begin({ SEED: '1', DEST_URL: dest.url, DEST_KEY: key }, 'first start');
     closers.push(() => stopLive(live, 'SIGTERM'));
     const first = await live.ready;
     if (!first.ready) throw new Error(`Live's SFU did not attach to the plane:\n${live.log().slice(-2000)}`);
@@ -354,12 +318,12 @@ async function rehearse(opts, tmp, run, closers, say) {
     const watch = setInterval(() => { try { for (const n of fs.readdirSync(speech.spool)) if (/^seg-\d{6}\.wav$/.test(n) && !segments.has(n)) segments.set(n, Date.now()); } catch { /* not yet */ } }, 50);
     closers.push(() => clearInterval(watch));
     for (let i = 0; i < 200 && !(media.report(Date.now() - 1000).packets > 10 && dest.report(Date.now() - 1000).chunks > 10
-        && rs.report(Date.now() - 1000).packets > 10 && segments.size > 1); i++) await sleep(200);
+        && segments.size > 1); i++) await sleep(200);
     const was = await state(), still = await grab();
     const before = { publisher: whip.split('/').pop(), viewer: whep.split('/').pop(), 'player page': player.consumerId, studio: studio.producerId,
-        recording: was.recording, 'ffmpeg restream': was.restreams.map((r) => r.pid).join(' '), RobotStreamer: rs.report(0).producers.join(' '),
+        recording: was.recording, 'ffmpeg restream': was.restreams.map((r) => r.pid).join(' '),
         speech: pidsWith(speech.spool, 'ffmpeg').join(' ') };
-    say(`flowing    recording, restream, RobotStreamer and speech; a thumbnail and an AI frame took ${still.took} ms`);
+    say(`flowing    recording, restream and speech; a thumbnail and an AI frame took ${still.took} ms`);
 
     const gap = Object.fromEntries(PARTS.map((p) => [p, 0])), bad = Object.fromEntries(PARTS.map((p) => [p, []]));
     const t0all = Date.now();
@@ -379,7 +343,7 @@ async function rehearse(opts, tmp, run, closers, say) {
         const left = r.states.pub.some(([t, s]) => t >= t0 && s !== 'connecting' && s !== 'connected') || r.pub !== 'connected';
         const seen = { publisher: left ? Infinity : 0, viewer: r.view === 'connected' ? r.gap : Infinity, 'player page': b.gap,
             studio: b.studioStates.some((s) => s !== 'connecting' && s !== 'connected') ? Infinity : b.sentGap, recording: media.report(t0ms).gap,
-            'ffmpeg restream': dest.report(t0ms).gap, RobotStreamer: rs.report(t0ms).gap, thumbnail: grabbed.wait };
+            'ffmpeg restream': dest.report(t0ms).gap, thumbnail: grabbed.wait };
         for (const [p, v] of Object.entries(seen)) gap[p] = Math.max(gap[p], v);
         if (b.answers.player.some((ok) => !ok)) bad['player page'].push('not taken back');
         if (b.answers.studio.some((ok) => !ok)) bad.studio.push('not taken back');
@@ -390,15 +354,14 @@ async function rehearse(opts, tmp, run, closers, say) {
     const seg = [...segments].sort(([a], [b]) => a.localeCompare(b)), nums = seg.map(([f]) => Number(f.slice(4, 10)));
     for (let k = 1; k < seg.length; k++) if (seg[k][1] > t0all) gap.speech = Math.max(gap.speech, seg[k][1] - seg[k - 1][1] - 5000);
     if (nums.some((x, k) => k && x !== nums[k - 1] + 1)) bad.speech.push('a segment is missing');
-    const end = await state(), media0 = media.report(0), dest0 = dest.report(0), rs0 = rs.report(0);
+    const end = await state(), media0 = media.report(0), dest0 = dest.report(0);
     if (media0.vods !== 1 || media0.stops !== 0) bad.recording.push(`${media0.vods} VOD(s), finished ${media0.stops} time(s)`);
     if (dest0.connections !== 1) bad['ffmpeg restream'].push(`${dest0.connections} publishers at the destination`);
-    if (rs0.connections !== 1) bad.RobotStreamer.push(`${rs0.connections} sockets to RobotStreamer`);
     // Live still holds both sessions (a DELETE would reach them; the third act's own get one at the end).
     const held = (id) => (end.sessions.includes(id) ? id : 'gone');
     const after = { publisher: held(before.publisher), viewer: held(before.viewer),
         'player page': last.b.consumerId, studio: last.b.producerId, recording: end.recording,
-        'ffmpeg restream': end.restreams.map((r) => r.pid).join(' '), RobotStreamer: rs0.producers.join(' '),
+        'ffmpeg restream': end.restreams.map((r) => r.pid).join(' '),
         speech: pidsWith(speech.spool, 'ffmpeg').join(' '), thumbnail: last.held };
     const rows = PARTS.map((p) => {
         const same = before[p] && before[p] === after[p];
@@ -417,19 +380,17 @@ async function rehearse(opts, tmp, run, closers, say) {
     const t0 = Date.now();
     const away = Object.fromEntries(PARTS.map((p) => [p, Infinity])), where = {}, bad3 = Object.fromEntries(PARTS.map((p) => [p, []]));
     const since = () => Date.now() - t0;
-    // Its FFmpeg and relays end by themselves (docs/media-plane.md): an FFmpeg on the plane's death signal (setpriv), a
-    // relay when its IPC channel closes. Nothing here ends them; one still running after 2 s is ended and counted.
+    // Its FFmpeg end by themselves (docs/media-plane.md), on the plane's death signal (setpriv). Nothing here ends them; one still running after 2 s is ended and counted.
     const running = (pid) => { try { return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return false; } };
     const kidsGone = (async () => {
         for (let i = 0; i < 40 && planeKids.some(running); i++) await sleep(50);
         const left = planeKids.filter(running);
         for (const pid of left) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
-        if (left.length) bad3['ffmpeg restream'].push(`${left.length} FFmpeg or relay process(es) of the plane outlived it`);
+        if (left.length) bad3['ffmpeg restream'].push(`${left.length} FFmpeg process(es) of the plane outlived it`);
         return { left: left.length, at: since() };
     })();
     const sdpPort = (sdp) => Number((/a=candidate:\S+ \d+ udp \d+ \S+ (\d+)/i.exec(sdp || '') || [])[1]);
     const oldPid = { restream: before['ffmpeg restream'], speech: before.speech };
-    const oldProducers = before.RobotStreamer.split(' ');
     const publisher = (async () => {
         for (let i = 0; i < BACK_MS / 100 && await page.evaluate('__pub.connectionState') === 'connected'; i++) await sleep(100);
         await page.evaluate('__pub.close(); __view.close(); true');
@@ -449,7 +410,7 @@ async function rehearse(opts, tmp, run, closers, say) {
             await sleep(200);
         }
     });
-    let newPusher = null, newRsAt = null;
+    let newPusher = null;
     for (let i = 0; i < BACK_MS / 100 && PARTS.some((p) => p !== 'thumbnail' && away[p] === Infinity); i++) {
         await sleep(100);
         if (i % 20 === 19) await post('speech').catch(() => {});   // the timeline job's tick, every 2 s
@@ -469,15 +430,13 @@ async function rehearse(opts, tmp, run, closers, say) {
             if (pid) newPusher = { pid, at: Date.now(), parent: parentOf(pid) };
         }
         if (away['ffmpeg restream'] === Infinity && newPusher && dest.report(newPusher.at).chunks > 5) away['ffmpeg restream'] = since();
-        if (!newRsAt && rs.report(0).producers.some((id) => !oldProducers.includes(id))) newRsAt = Date.now();
-        if (away.RobotStreamer === Infinity && newRsAt && rs.report(newRsAt).packets > 5) away.RobotStreamer = since();
         if (away.speech === Infinity && pidsWith(speech.spool, 'ffmpeg').some((pid) => String(pid) !== oldPid.speech)
             && fs.readdirSync(speech.spool).some((f) => { try { return fs.statSync(path.join(speech.spool, f)).mtimeMs > t0 + 200; } catch { return false; } })) away.speech = since();
     }
     await publisher;
     away.thumbnail = await thumbnail;
     const kids = await kidsGone;
-    say(`plane      killed (SIGKILL) with everything running; its ${planeKids.length} FFmpeg and relay process(es) ${kids.left
+    say(`plane      killed (SIGKILL) with everything running; its ${planeKids.length} FFmpeg process(es) ${kids.left
         ? `did not all end with it: ${kids.left} ended here after 2 s` : `ended by themselves within ${kids.at} ms`}`);
     const ready = await (await fetch(`${origin}/api/ready`)).json(), plane3 = ready.checks.media_plane.detail || {};
     const allOwn = plane3.attached === false && plane3.streams && plane3.streams.plane === 0 && plane3.streams.live >= 1;
@@ -487,7 +446,7 @@ async function rehearse(opts, tmp, run, closers, say) {
     where.studio = (await studioPage.evaluate('__ports("studio")'))[0];
     where['player page'] = (await studioPage.evaluate('__ports("player")'))[0];
     const own = { publisher: onOwn(where.publisher), viewer: onOwn(where.viewer), studio: onOwn(where.studio), 'player page': onOwn(where['player page']),
-        recording: allOwn, RobotStreamer: allOwn, thumbnail: allOwn && away.thumbnail !== Infinity,
+        recording: allOwn, thumbnail: allOwn && away.thumbnail !== Infinity,
         'ffmpeg restream': !!newPusher && newPusher.parent === live.child.pid,
         speech: ownProcess(pidsWith(speech.spool, 'ffmpeg').filter((pid) => String(pid) !== oldPid.speech)) };
     const now3 = await state();

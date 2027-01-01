@@ -8,7 +8,7 @@
 //  - "Also live" names only another live stream of the channel, never the one the popout is in;
 //  - the lines of one person within 3 minutes stand together (picture and name once), a wrapped line stays right of
 //    the name's start, there is more air between two people than within one, at 390 and 1080 px;
-//  - a RobotStreamer line's badge says so ("from RobotStreamer").
+//  - a relayed Kick line's badge says so ("from Kick").
 //   OV_SHOTS=<folder> also writes the pictures (dark and light).
 const assert = require('assert');
 const fs = require('fs');
@@ -38,7 +38,7 @@ const first = () => [
     line(4, 'quinn', 100, 'hi alex', { hatFX: { hatChar: '\u{1F9E2}' } }),
     line(5, 'quinn', 110, 'how is it going', { hatFX: { hatChar: '\u{1F9E2}' }, particleFX: { chars: ['*'], cssClass: 'px-stars' } }),
     line(6, 'alex', 400, 'back after a while'),            // more than 3 minutes after Alex's last: a new head
-    { type: 'chat', id: 7, user_id: null, username: '[RS] robofan', display_name: 'robofan', source_platform: 'robotstreamer', role: 'external', message: 'from the robot site', timestamp: at(410), stream_id: 100, channel_user_id: 7 },
+    { type: 'chat', id: 7, user_id: null, username: '[Kick] kickfan', display_name: 'kickfan', source_platform: 'kick', role: 'external', message: 'from the other site', timestamp: at(410), stream_id: 100, channel_user_id: 7 },
     // A reply starts a run of its own (it names who it answers); the next line stands with it, with its spoiler and its card.
     line(9, 'alex', 415, 'it is going well', { reply_to: { id: 5, username: 'quinn', display_name: 'Quinn', message: 'how is it going' } }),
     line(10, 'alex', 420, 'the end is ||a secret|| see https://openvibe.live/@alex', { embeds: [{ url: 'https://openvibe.live/@alex', title: 'Alex on OpenVibe.Live', kind: 'link', site: 'OpenVibe.Live' }] }),
@@ -148,7 +148,7 @@ const GEOMETRY = `(() => {
             assert.ok(g.lines >= 2, `the long line wraps (${JSON.stringify(g)})`);
             assert.ok(g.wrapLeft >= g.nameLeft - 1 && g.wrapLeft > g.avatarRight, `a wrapped line stays right of the name's start, never under the picture (${JSON.stringify(g)})`);
             assert.ok(g.between >= g.within + 4, `more air between people than within one (${JSON.stringify(g)})`);
-            assert.strictEqual(f.relay, 'from RobotStreamer', 'the relay badge names its site');
+            assert.strictEqual(f.relay, 'from Kick', 'the relay badge names its site');
             assert.deepStrictEqual(f.hops, [], '"Also live" does not name the stream the popout is in');
             await h.eventually(async () => assert.strictEqual((await facts()).placeholder, 'Message as Guest-4F2A (not signed in)', 'the box to write in names who you are'), { timeout: 5000, every: 50 });
             f = await facts();
